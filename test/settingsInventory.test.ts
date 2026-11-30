@@ -83,17 +83,32 @@ describe("settings inventory", () => {
     const npmrc = fs.readFileSync(path.join(process.cwd(), ".npmrc"), "utf8");
     expect(npmrc).not.toMatch(/^min-release-age=/m);
     expect(npmrc).not.toMatch(/legacy-peer-deps/);
-    const read = (key: string, cwd = process.cwd()) =>
-      execFileSync("aube", ["config", "get", key, "--workspace-root"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
+    const read = (key: string, cwd = process.cwd()) => {
+      try {
+        return execFileSync("aube", ["config", "get", key, "--workspace-root"], {
+          cwd,
+          encoding: "utf8",
+        }).trim();
+      } catch (error) {
+        const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
+        if (missing) {
+          throw new Error("aube is not on PATH. Install it with scripts/install-aube.sh.", {
+            cause: error,
+          });
+        }
+        throw error;
+      }
+    };
+    const site = path.join(process.cwd(), "site");
     expect(read("minimumReleaseAge")).toBe("10080");
     expect(read("minimumReleaseAgeExclude")).toBe("@tanstack/redact,@interfere/landmines");
     expect(read("autoInstallPeers")).toBe("false");
     expect(read("ignoreScripts")).toBe("true");
     expect(read("engineStrict")).toBe("true");
-    expect(read("minimumReleaseAge", path.join(process.cwd(), "site"))).toBe("10080");
+    expect(read("minimumReleaseAge", site)).toBe("10080");
+    expect(read("autoInstallPeers", site)).toBe("false");
+    expect(read("ignoreScripts", site)).toBe("true");
+    expect(read("engineStrict", site)).toBe("true");
   });
 
   it("the root lock includes each workspace and its declared dependencies", () => {

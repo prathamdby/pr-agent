@@ -14,11 +14,23 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const site = JSON.parse(readFileSync(path.join(root, "site/package.json"), "utf8"));
-const frontendOnly = new Set([site.name, ...Object.keys(site.dependencies)]);
-const forbiddenEvlogPeers = new Set(["express", "hono", "next", "react", "vite"]);
+const forbidden = new Set([
+  site.name,
+  ...Object.keys(site.dependencies),
+  "express",
+  "hono",
+  "next",
+  "nitro",
+]);
 const installation = mkdtempSync(path.join(homedir(), ".pr-agent-production-"));
+const installationReal = realpathSync(installation);
 
-function walk(dir, insideEvlog, seen, hits) {
+function leavesInstall(real) {
+  const relative = path.relative(installationReal, real);
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
+function walk(dir, seen, hits) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -35,6 +47,11 @@ function walk(dir, insideEvlog, seen, hits) {
       continue;
     }
     if (seen.has(real)) continue;
+    seen.add(real);
+    if (leavesInstall(real)) {
+      hits.add(`path leaves the install directory (${path.relative(installation, full)})`);
+      continue;
+    }
     let isDirectory = false;
     try {
       isDirectory = statSync(real).isDirectory();
@@ -42,7 +59,6 @@ function walk(dir, insideEvlog, seen, hits) {
       continue;
     }
     if (!isDirectory) continue;
-    seen.add(real);
     let name;
     try {
       const parsed = JSON.parse(readFileSync(path.join(real, "package.json"), "utf8"));
@@ -50,12 +66,8 @@ function walk(dir, insideEvlog, seen, hits) {
     } catch {
       name = undefined;
     }
-    if (name) {
-      const location = path.relative(installation, real);
-      if (frontendOnly.has(name)) hits.add(`${name} (${location})`);
-      if (insideEvlog && forbiddenEvlogPeers.has(name)) hits.add(`evlog > ${name} (${location})`);
-    }
-    walk(real, insideEvlog || name === "evlog", seen, hits);
+    if (name && forbidden.has(name)) hits.add(`${name} (${path.relative(installation, real)})`);
+    walk(real, seen, hits);
   }
 }
 
@@ -91,11 +103,11 @@ try {
     throw error;
   }
   const hits = new Set();
-  walk(path.join(installation, "node_modules"), false, new Set(), hits);
+  walk(path.join(installation, "node_modules"), new Set(), hits);
   if (hits.size > 0) {
     console.error(
       [
-        "Production dependency graph includes frontend-only packages or evlog framework adapter peers:",
+        "Production dependency graph includes a frontend package, a forbidden framework package, or a path outside the install:",
         ...[...hits].toSorted((a, b) => a.localeCompare(b)).map((hit) => `- ${hit}`),
       ].join("\n"),
     );
