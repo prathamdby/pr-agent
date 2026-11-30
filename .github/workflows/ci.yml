@@ -162,8 +162,68 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: pr-agent:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Assert runtime layout without catalog
+        run: |
+          docker run --rm --entrypoint sh pr-agent:ci -c '
+            test -f /app/package.json &&
+            test -f /app/dist/index.js &&
+            test -f /app/migrations/001_agent_work.sql &&
+            test -n "$(ls /app/node_modules)" &&
+            test ! -e /app/models.json
+          '
+      - name: Assert runtime layout with catalog
+        run: |
+          cp models.json.example models.json
+          expected_sha=$(sha256sum models.json | awk '{print $1}')
+          docker buildx build --load -t pr-agent:ci-models-present .
+          actual_sha=$(docker run --rm --entrypoint sh pr-agent:ci-models-present -c 'sha256sum /app/models.json' | awk '{print $1}')
+          actual_stat=$(docker run --rm --entrypoint sh pr-agent:ci-models-present -c 'stat -c "%a %U:%G" /app/models.json' | tr -d '\r')
+          test "$actual_sha" = "$expected_sha"
+          test "$actual_stat" = "644 node:node"
+          docker run --rm --entrypoint sh pr-agent:ci-models-present -c '
+            test -f /app/package.json &&
+            test -f /app/dist/index.js &&
+            test -f /app/migrations/001_agent_work.sql &&
+            test -n "$(ls /app/node_modules)"
+          '
+      - name: Assert image and Compose health ownership
+        run: |
+          cat > ci-compose.env <<'EOF'
+          GITHUB_APP_ID=1
+          GITHUB_APP_PRIVATE_KEY=ci-unused
+          WEBHOOK_SECRET=ci-unused
+          EOF
+          docker inspect pr-agent:ci --format '{{json .Config.Healthcheck}}' > image-health.json
+          PR_AGENT_ENV_FILE="$PWD/ci-compose.env" docker compose -f docker-compose.yml config --format json > compose-base.json
+          PR_AGENT_ENV_FILE="$PWD/ci-compose.env" docker compose -f docker-compose.dev.yml config --format json > compose-dev.json
+          python3 - <<'PY'
+          import json
+
+          health = json.load(open("image-health.json"))
+          assert health["Test"][:3] == ["CMD", "node", "-e"]
+          probe = health["Test"][3]
+          assert "process.env.PORT" in probe
+          assert "/health" in probe
+          assert health["Interval"] == 30_000_000_000
+          assert health["Timeout"] == 5_000_000_000
+          assert health["StartPeriod"] == 15_000_000_000
+          assert health["Retries"] == 3
+
+          base = json.load(open("compose-base.json"))
+          dev = json.load(open("compose-dev.json"))
+          for config in (base, dev):
+              services = config["services"]
+              assert "healthcheck" not in services["pr-agent-web"]
+              worker_probe = " ".join(map(str, services["pr-agent-worker"]["healthcheck"]["test"]))
+              assert "/ready" in worker_probe
+
+          cloudflared_web = dev["services"]["cloudflared"]["depends_on"]["pr-agent-web"]
+          assert cloudflared_web["condition"] == "service_healthy"
+          PY
 
   site:
     needs: changes
