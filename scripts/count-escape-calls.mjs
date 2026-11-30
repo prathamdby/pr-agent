@@ -1,12 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import * as ts from "tsrs/unstable/ast";
-import { API } from "tsrs/unstable/sync";
+import * as ts from "typescript/unstable/ast";
+import { API } from "typescript/unstable/sync";
 
 export function countEscapeCalls(root) {
   let count = 0;
   const api = new API();
-  const config = path.join(path.dirname(root), "tsconfig.json");
+  const config = path.resolve(path.dirname(root), "tsconfig.json");
   let snapshot;
   let project;
   const walk = (directory) => {
@@ -59,7 +59,7 @@ export function countEscapeCalls(root) {
     }
   };
   try {
-    snapshot = api.createSnapshot({ openProjects: [config] });
+    snapshot = api.updateSnapshot({ openProjects: [config] });
     project = snapshot.getProject(config);
     if (!project) throw new Error(`missing TypeScript project for ${root}`);
     walk(root);

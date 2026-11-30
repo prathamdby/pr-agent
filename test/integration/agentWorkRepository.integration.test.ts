@@ -976,8 +976,9 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
   ] as const)(
     "own verdict independently retains applicability across restart for %s",
     async (mode) => {
-      const { createReviewCapabilityPolicy, availableInstallationCapabilities } =
-        await import("../../src/github/installationCapabilities.ts");
+      const { createReviewCapabilityPolicy, availableInstallationCapabilities } = await import(
+        "../../src/github/installationCapabilities.ts"
+      );
       const id = await insertWorkItem({ status: "completed" });
       const identity = {
         workItemId: id,
@@ -1023,8 +1024,9 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
           [randomUUID(), id, `review:check_run:${id}`],
         );
       if (mode === "pending_status_revoked") {
-        const { reviewCommitStatusOperationKey } =
-          await import("../../src/agentWork/publishOnce.ts");
+        const { reviewCommitStatusOperationKey } = await import(
+          "../../src/agentWork/publishOnce.ts"
+        );
         await pool.query(
           `INSERT INTO operation_intents (id, work_item_id, operation_key, mutation_kind, status, detail)
            VALUES ($1, $2, $3, 'github.review_commit_status', 'pending', '{"__result":null}'::jsonb)`,
@@ -1088,8 +1090,9 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
   );
 
   it("own verdict reconciles saved status acceptance without Checks access after restart", async () => {
-    const { createReviewCapabilityPolicy, availableInstallationCapabilities } =
-      await import("../../src/github/installationCapabilities.ts");
+    const { createReviewCapabilityPolicy, availableInstallationCapabilities } = await import(
+      "../../src/github/installationCapabilities.ts"
+    );
     const { reviewCommitStatusOperationKey } = await import("../../src/agentWork/publishOnce.ts");
     const id = await insertWorkItem({ status: "completed" });
     const identity = {

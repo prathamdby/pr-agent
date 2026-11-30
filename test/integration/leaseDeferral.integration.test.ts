@@ -904,8 +904,9 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
       [id, resourceKey],
     );
     try {
-      const { getWorkItemCore: getCore } =
-        await import("../../src/agentWork/workItemStateRepository.ts");
+      const { getWorkItemCore: getCore } = await import(
+        "../../src/agentWork/workItemStateRepository.ts"
+      );
       const core = await getCore(pool, id);
       if (core == null || core.type !== "review") throw new Error("missing review core");
       let attempts = 0;

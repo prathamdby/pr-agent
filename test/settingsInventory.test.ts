@@ -79,39 +79,21 @@ describe("settings inventory", () => {
     }
   });
 
-  it("npm applies the shared install policy from both workspace directories", () => {
-    const cli = process.env.npm_execpath;
-    expect(cli).toBeTruthy();
-    if (!cli) throw new Error("Run the suite through npm run test");
-    const config = JSON.parse(
-      execFileSync(process.execPath, [cli, "config", "list", "--json"], {
+  it("aube applies the registry install policy from the workspace root and from site", () => {
+    const npmrc = fs.readFileSync(path.join(process.cwd(), ".npmrc"), "utf8");
+    expect(npmrc).not.toMatch(/^min-release-age=/m);
+    expect(npmrc).not.toMatch(/legacy-peer-deps/);
+    const read = (key: string, cwd = process.cwd()) =>
+      execFileSync("aube", ["config", "get", key, "--workspace-root"], {
+        cwd,
         encoding: "utf8",
-      }),
-    );
-    expect(config["min-release-age"]).toBe(7);
-    expect(config["min-release-age-exclude"]).toEqual(["@tanstack/redact", "@interfere/landmines"]);
-    expect(config["legacy-peer-deps"]).toBe(true);
-    expect(config["ignore-scripts"]).toBe(true);
-    expect(config["engine-strict"]).toBe(true);
-    const environment = execFileSync(process.execPath, [cli, "run", "env"], {
-      cwd: path.join(process.cwd(), "site"),
-      encoding: "utf8",
-    })
-      .split("\n")
-      .filter((line) =>
-        /^(npm_config_local_prefix|npm_config_ignore_scripts|npm_config_legacy_peer_deps|npm_config_engine_strict)=/.test(
-          line,
-        ),
-      )
-      .toSorted();
-    expect(environment).toEqual(
-      [
-        `npm_config_local_prefix=${process.cwd()}`,
-        "npm_config_ignore_scripts=true",
-        "npm_config_legacy_peer_deps=true",
-        "npm_config_engine_strict=true",
-      ].toSorted(),
-    );
+      }).trim();
+    expect(read("minimumReleaseAge")).toBe("10080");
+    expect(read("minimumReleaseAgeExclude")).toBe("@tanstack/redact,@interfere/landmines");
+    expect(read("autoInstallPeers")).toBe("false");
+    expect(read("ignoreScripts")).toBe("true");
+    expect(read("engineStrict")).toBe("true");
+    expect(read("minimumReleaseAge", path.join(process.cwd(), "site"))).toBe("10080");
   });
 
   it("the root lock includes each workspace and its declared dependencies", () => {

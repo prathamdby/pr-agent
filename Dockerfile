@@ -1,19 +1,32 @@
 # syntax=docker/dockerfile:1
 
+FROM node:24.22.1-bookworm-slim AS aube
+ARG TARGETARCH
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/*
+COPY scripts/install-aube.sh /tmp/install-aube.sh
+RUN sh /tmp/install-aube.sh /usr/local/bin \
+  && rm /tmp/install-aube.sh
+
 FROM node:24.22.1-bookworm-slim AS deps
 WORKDIR /app
+COPY --from=aube /usr/local/bin/aube /usr/local/bin/aube
 COPY package.json package-lock.json .npmrc ./
-RUN --mount=type=cache,id=npm,target=/root/.npm \
-  npm ci --workspaces=false
+COPY scripts/prepare-backend-install.mjs scripts/prepare-backend-install.mjs
+RUN node scripts/prepare-backend-install.mjs \
+  && aube install --frozen-lockfile --ignore-scripts --disable-global-virtual-store
 
 FROM node:24.22.1-bookworm-slim AS prod-deps
 WORKDIR /app
+COPY --from=aube /usr/local/bin/aube /usr/local/bin/aube
 COPY package.json package-lock.json .npmrc ./
-RUN --mount=type=cache,id=npm,target=/root/.npm \
-  npm ci --omit=dev --workspaces=false
+COPY scripts/prepare-backend-install.mjs scripts/prepare-backend-install.mjs
+RUN node scripts/prepare-backend-install.mjs --prod \
+  && aube install --prod --frozen-lockfile --ignore-scripts --disable-global-virtual-store
 
 FROM deps AS build
-COPY tsconfig.base.json tsconfig.build.json ./
+COPY babel.config.js tsconfig.base.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build
 

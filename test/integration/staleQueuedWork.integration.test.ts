@@ -2038,8 +2038,9 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
   ] as const)(
     "finds pending own-verdict selections only when %s remains applicable",
     async (state) => {
-      const { claimOwnVerdict, recordOwnVerdictSurfaceState } =
-        await import("../../src/agentWork/publishRecordRepository.ts");
+      const { claimOwnVerdict, recordOwnVerdictSurfaceState } = await import(
+        "../../src/agentWork/publishRecordRepository.ts"
+      );
       const { id, resourceKey } = await insertAgedQueuedWork();
       await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [id]);
       const identity = {
@@ -2074,8 +2075,9 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       );
       if (state === "pending_status_without_check") {
         expect(row.rows).toEqual([]);
-        const { createReviewCapabilityPolicy, availableInstallationCapabilities } =
-          await import("../../src/github/installationCapabilities.ts");
+        const { createReviewCapabilityPolicy, availableInstallationCapabilities } = await import(
+          "../../src/github/installationCapabilities.ts"
+        );
         const available = availableInstallationCapabilities({
           appId: makeTestConfig().github.appId,
           installationId: 1,
@@ -2125,8 +2127,9 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           loadGithubCapabilityObservation,
           recordGithubCapabilityDenial,
         } = await import("../../src/agentWork/githubCapabilityRepository.ts");
-        const { availableInstallationCapabilities } =
-          await import("../../src/github/installationCapabilities.ts");
+        const { availableInstallationCapabilities } = await import(
+          "../../src/github/installationCapabilities.ts"
+        );
         const availability = availableInstallationCapabilities({
           appId: makeTestConfig().github.appId,
           installationId: 1,

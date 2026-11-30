@@ -230,47 +230,50 @@ const sanitizeObject: (
   }
 };
 
-const sanitizeValue: (
-  value: unknown,
-  ancestors: WeakSet<object>,
-  depth: number,
-) => SanitizedValue = (value: unknown, ancestors: WeakSet<object>, depth: number) => {
-  if (typeof value === "string") {
-    const sanitized = sanitizeString(value);
-    return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
-      value: sanitized,
-      changed: sanitized !== value,
-    });
-  }
-  if (value === null || value === undefined || typeof value === "boolean") {
-    return ((pinnedReturn: SanitizedValue) => pinnedReturn)({ value, changed: false });
-  }
-  if (typeof value === "number") {
+const sanitizeValue: (value: unknown, ancestors: WeakSet<object>, depth: number) => SanitizedValue =
+  (value: unknown, ancestors: WeakSet<object>, depth: number) => {
+    if (typeof value === "string") {
+      const sanitized = sanitizeString(value);
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
+        value: sanitized,
+        changed: sanitized !== value,
+      });
+    }
+    if (value === null || value === undefined || typeof value === "boolean") {
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)({ value, changed: false });
+    }
+    if (typeof value === "number") {
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)(
+        Number.isFinite(value)
+          ? { value, changed: false }
+          : { value: String(value), changed: true },
+      );
+    }
+    if (typeof value === "bigint")
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
+        value: value.toString(),
+        changed: true,
+      });
+    if (typeof value === "symbol") {
+      const description = value.description;
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
+        value: description === undefined ? "Symbol" : `Symbol(${sanitizeString(description)})`,
+        changed: true,
+      });
+    }
+    if (typeof value === "function")
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
+        value: UNSUPPORTED_VALUE,
+        changed: true,
+      });
+    if (value instanceof Error)
+      return ((pinnedReturn: SanitizedValue) => pinnedReturn)(
+        sanitizeError(value, ancestors, depth),
+      );
     return ((pinnedReturn: SanitizedValue) => pinnedReturn)(
-      Number.isFinite(value) ? { value, changed: false } : { value: String(value), changed: true },
+      sanitizeObject(value, ancestors, depth),
     );
-  }
-  if (typeof value === "bigint")
-    return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
-      value: value.toString(),
-      changed: true,
-    });
-  if (typeof value === "symbol") {
-    const description = value.description;
-    return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
-      value: description === undefined ? "Symbol" : `Symbol(${sanitizeString(description)})`,
-      changed: true,
-    });
-  }
-  if (typeof value === "function")
-    return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
-      value: UNSUPPORTED_VALUE,
-      changed: true,
-    });
-  if (value instanceof Error)
-    return ((pinnedReturn: SanitizedValue) => pinnedReturn)(sanitizeError(value, ancestors, depth));
-  return ((pinnedReturn: SanitizedValue) => pinnedReturn)(sanitizeObject(value, ancestors, depth));
-};
+  };
 
 export function sanitizeTelemetryString(value: string) {
   return ((pinnedReturn: string) => pinnedReturn)(sanitizeString(value));

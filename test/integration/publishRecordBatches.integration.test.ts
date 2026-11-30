@@ -1315,7 +1315,7 @@ try {
         });
       const maxBytes = REVIEW_ARTIFACT_BUDGET_BYTES - 64;
       let bytes = Buffer.byteLength(JSON.stringify(reportWith()), "utf8");
-      for (let segments = 400; segments > 0;) {
+      for (let segments = 400; segments > 0; ) {
         const read = {
           version: 1 as const,
           kind: "file_range" as const,

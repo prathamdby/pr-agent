@@ -408,11 +408,11 @@ DATABASE_URL=postgres://pr_agent:pr_agent@localhost:5432/pr_agent npm run test:i
 npm run check:code
 ```
 
-Vitest does not load `.env` for you. Export `DATABASE_URL` in the shell for integration runs. Inventory-only suite that may skip DB cases and the Docker-dependent compose suite when those dependencies are absent: `npm run test:integration:inventory`.
+Vitest does not load `.env`. Export `DATABASE_URL` in the shell for integration runs. Inventory-only suite that may skip DB cases and the Docker-dependent compose suite when those dependencies are absent: `npm run test:integration:inventory`.
 
-For host development, install Node 24.22.1 LTS with npm 11.19.1 or a newer npm 11 release, then run `npm ci`. The supported Node range is `^24.22.1`. `npm run dev` watches imported TypeScript and loads `.env` when present. Restart after environment or configuration changes. Give web and worker distinct `PORT` values.
+For host development, install Node 24.22.1 LTS, npm 11.19.1 or a newer npm 11 release, Bun 1.4.5, and aube 2.11.1 (`sh scripts/install-aube.sh`, `sh scripts/install-bun.sh`). Then run `aube ci`. The supported Node range is `^24.22.1`. `npm run` still launches scripts. `npm run dev` watches imported TypeScript and loads `.env` when present. Restart after environment or configuration changes. Give web and worker distinct `PORT` values.
 
-One root `package-lock.json` covers the backend and landing workspace. Use `npm ci --workspaces=false` for backend build dependencies, `npm ci --omit=dev --workspaces=false` for backend production, or `npm ci --workspace=pr-agent-landing --include-workspace-root=false` for the site. `.npmrc` owns the seven-day release-age policy, disabled dependency lifecycle scripts, legacy peer resolution, and strict engines. The only release-age exclusion is `@tanstack/redact`.
+One root `package-lock.json` covers the backend and landing workspace. `aube ci` installs it. Docker builds the backend from that lock with the site workspace removed. `.npmrc` is the aube install policy: a seven-day release age (`minimum-release-age=10080`), no automatic peer installs, disabled lifecycle scripts, and strict engines. The release-age exclusions are `@tanstack/redact` and `@interfere/landmines`.
 
 More scripts and edge cases: [docs/operations.md](docs/operations.md#development).
 

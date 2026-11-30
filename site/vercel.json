@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "tanstack-start",
-  "installCommand": "npm install --global --prefix /tmp/pr-agent-npm --ignore-scripts --engine-strict --min-release-age=7 npm@11.19.1 && cd .. && /tmp/pr-agent-npm/bin/npm ci --workspace=pr-agent-landing --include-workspace-root=false",
-  "buildCommand": "/tmp/pr-agent-npm/bin/npm run build --workspaces=false"
+  "installCommand": "mkdir -p /tmp/pr-agent-tools/bin && cd .. && sh scripts/install-aube.sh /tmp/pr-agent-tools/bin && sh scripts/install-bun.sh /tmp/pr-agent-tools/bin && export PATH=\"/tmp/pr-agent-tools/bin:$PATH\" && aube ci --ignore-scripts --disable-global-virtual-store",
+  "buildCommand": "export PATH=\"/tmp/pr-agent-tools/bin:$PATH\" && npm run build --workspaces=false"
 }

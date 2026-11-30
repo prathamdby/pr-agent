@@ -96,8 +96,9 @@ describe("analytics facade", () => {
     "keeps send identity on the lifecycle trail and off ordinary PostHog (PostHog=$posthog, audit=$audit)",
     async ({ posthog, audit }) => {
       const analytics = await import("../src/analytics/index.ts");
-      const { createFeaturePiSession } =
-        await import("../src/agent/runtime/createFeatureSession.ts");
+      const { createFeaturePiSession } = await import(
+        "../src/agent/runtime/createFeatureSession.ts"
+      );
       const { createFakePiSession } = await import("../src/agent/runtime/fakePiSession.ts");
       const { makeTestConfig } = await import("./helpers/config.ts");
       const { Pool } = await import("pg");
@@ -505,8 +506,9 @@ describe("analytics facade", () => {
   });
 
   it("initNoOpAnalytics keeps capture paths no-op without constructing PostHog", async () => {
-    const { captureEvent, initNoOpAnalytics, isAnalyticsEnabled } =
-      await import("../src/analytics/index.ts");
+    const { captureEvent, initNoOpAnalytics, isAnalyticsEnabled } = await import(
+      "../src/analytics/index.ts"
+    );
     initNoOpAnalytics();
     captureEvent({ distinctId: "server", event: "webhook received" });
     captureEvent({

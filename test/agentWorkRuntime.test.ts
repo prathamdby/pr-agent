@@ -118,8 +118,9 @@ describe("agent work runtime teardown", () => {
   it("releases the pool after the boss drain when Boss is provided before Pool", async () => {
     runtimeMocks.trace.length = 0;
     runtimeMocks.shutdownAnalytics.mockClear();
-    const { AgentWorkBossLive, AgentWorkExecutionsLive, AgentWorkPoolLive } =
-      await import("../src/agentWork/runtime.ts");
+    const { AgentWorkBossLive, AgentWorkExecutionsLive, AgentWorkPoolLive } = await import(
+      "../src/agentWork/runtime.ts"
+    );
     const cfg = makeTestConfig({ runtime: { role: "worker" } });
 
     const Worker = Context.Service<"Worker", void>("Worker");

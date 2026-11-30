@@ -3164,8 +3164,9 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       601,
     );
 
-    const { publishVerificationFailure, clearVerificationFailureSignal } =
-      await import("../../src/agent/verification/publishVerificationFailure.ts");
+    const { publishVerificationFailure, clearVerificationFailureSignal } = await import(
+      "../../src/agent/verification/publishVerificationFailure.ts"
+    );
     await publishVerificationFailure({
       pool,
       workItemId,

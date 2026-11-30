@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -108,9 +107,4 @@ const lines = [
 
 const outPath = process.argv[2] ?? path.join(ROOT, "docs", "feature-map.md");
 fs.writeFileSync(outPath, lines.join("\n"));
-execFileSync(
-  path.join(ROOT, "node_modules", ".bin", process.platform === "win32" ? "oxfmt.cmd" : "oxfmt"),
-  [outPath],
-  { cwd: ROOT, encoding: "utf8" },
-);
 console.log(`Wrote ${path.relative(ROOT, outPath)} (${rows.length} rows).`);

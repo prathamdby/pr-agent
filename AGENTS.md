@@ -69,7 +69,7 @@ This file gives agents the operating model for this repository. Direct maintaine
 ## Check
 
 Check against the committed lockfile. If installed dependencies differ, run
-`npm ci` before interpreting
+`aube ci` before interpreting
 typecheck failures or changing dependency-shaped fixtures.
 
 Before every push, run the backend check job from [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
@@ -80,6 +80,7 @@ npm run check:prod-deps
 npm run check:code
 npm run check:guards
 npm run test
+npm run deadcode
 npm run build
 ```
 

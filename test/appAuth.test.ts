@@ -337,8 +337,9 @@ describe("installationOctokit", () => {
     await adapter.preflight(params);
     lookupInstallation.mockResolvedValueOnce(null);
     const result = await adapter.preflight(params);
-    const { createReviewCapabilityPolicy } =
-      await import("../src/github/installationCapabilities.ts");
+    const { createReviewCapabilityPolicy } = await import(
+      "../src/github/installationCapabilities.ts"
+    );
     await adapter.create({
       ...params,
       prNumber: 5,

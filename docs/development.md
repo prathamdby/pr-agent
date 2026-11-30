@@ -344,7 +344,7 @@ entry. Token refresh and credential-identity isolation remain product policy.
 
 ## Static guards and generated maps
 
-`npm run lint` and `npm run lint:backend` require zero warnings (`--deny-warnings`). Backend lint denies explicit `any` and non-null assertions. Narrow from runtime evidence using existing guards and control flow; literal tables check own keys. Typed publication results require a decoder; the erased PR-surface boundary returns `unknown`. `escape()` has one reviewed cast line and zero callers. The guard ledger also counts `(oxlint|eslint)-disable` markers under `lint-suppressions(src)` (4) and `lint-suppressions(test)` (0). These counts may shrink, not grow.
+`npm run lint` and `npm run lint:backend` run Biome. `npm run lint:policy` is Oxlint with `--deny-warnings`. Backend policy lint denies explicit `any` and non-null assertions. Narrow from runtime evidence using existing guards and control flow; literal tables check own keys. Typed publication results require a decoder; the erased PR-surface boundary returns `unknown`. `escape()` has one reviewed cast line and zero callers. The guard ledger also counts `(oxlint|eslint)-disable` markers under `lint-suppressions(src)` (4) and `lint-suppressions(test)` (0). These counts may shrink, not grow.
 
 The explicit-any and non-null counters force the selected rule on after removing its config overrides. CLI `--deny` alone does not beat a file override. Escape calls with type arguments count too.
 

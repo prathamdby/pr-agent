@@ -55,8 +55,9 @@ describe("integration worker database setup", () => {
     "provisions and selects matching databases with $cores cores",
     async ({ cores, databases }) => {
       vi.doMock("node:os", () => ({ availableParallelism: () => cores }));
-      const { assignWorkerDatabaseUrl, integrationWorkerCount, workerDatabaseNames } =
-        await import("./integration/workerDatabases.ts");
+      const { assignWorkerDatabaseUrl, integrationWorkerCount, workerDatabaseNames } = await import(
+        "./integration/workerDatabases.ts"
+      );
       const adminUrl = "postgres://localhost/fixture";
       expect(integrationWorkerCount).toBe(databases.length);
       expect(workerDatabaseNames(adminUrl)).toEqual(databases);

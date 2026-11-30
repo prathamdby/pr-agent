@@ -27,8 +27,9 @@ vi.mock("../src/db/postgres.ts", () => ({
 vi.unmock("../src/agentWork/reconcilePendingIntents.ts");
 
 const { queryOne } = await import("../src/db/postgres.ts");
-const { reconcilePendingIntents, findCompletedPublishRecordId } =
-  await import("../src/agentWork/reconcilePendingIntents.ts");
+const { reconcilePendingIntents, findCompletedPublishRecordId } = await import(
+  "../src/agentWork/reconcilePendingIntents.ts"
+);
 
 const pool = {} as Pool;
 

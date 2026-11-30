@@ -34,11 +34,8 @@ describe("feature map", () => {
   it("matches the generator output (do not hand-edit docs/feature-map.md)", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "feature-map-"));
     const out = path.join(tmp, "feature-map.md");
-    execFileSync(process.execPath, ["scripts/gen-feature-map.mjs", out], {
-      cwd: process.cwd(),
-      encoding: "utf8",
-    });
-    execFileSync(path.join(process.cwd(), "node_modules", ".bin", "oxfmt"), [out], {
+    const node = process.env.npm_node_execpath || "node";
+    execFileSync(node, ["scripts/gen-feature-map.mjs", out], {
       cwd: process.cwd(),
       encoding: "utf8",
     });

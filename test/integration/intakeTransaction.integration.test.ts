@@ -1191,7 +1191,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       expect(
         (
           await boss.findJobs<import("../../src/agentWork/types.ts").TriageJobData>(
-            (await import("../../src/settings/index.ts")).TRIAGE_QUEUE,
+            (
+              await import("../../src/settings/index.ts")
+            ).TRIAGE_QUEUE,
             {},
           )
         ).filter((job) => job.data.workItemId === row.id),

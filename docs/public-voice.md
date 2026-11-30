@@ -16,4 +16,4 @@ The main site's human-facing copy is permission-gated (see [Non-negotiables](../
 - Optional extras under Data privacy are separate `<details>` blocks: Logging and PostHog. Do not add a standalone analytics heading.
 - Sentence-case headings except `Pratham's way of hosting`. Short sentences. No puffery, no em dashes, no chatbot filler. If a sentence could sit in another project's README unchanged, cut it.
 - Long traps stay in `<details>`. The open page stays short.
-- After README or docs edits, run `npm run fmt` so `oxfmt --check` stays green.
+- After README or docs edits, run `npm run fmt` so `biome format` stays green. Code and JSON are formatted. Markdown and CSS are left as written.

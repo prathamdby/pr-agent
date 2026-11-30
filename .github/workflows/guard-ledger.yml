@@ -25,9 +25,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          cache: npm
           node-version-file: .node-version
-      - run: npm ci --workspaces=false
+      - name: Install aube
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          sh scripts/install-aube.sh "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: aube ci --ignore-scripts --disable-global-virtual-store
       - id: ledger
         run: node scripts/check-guard-ledger.mjs --report --base-tree . --head-tree head
 

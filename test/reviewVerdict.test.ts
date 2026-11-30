@@ -204,8 +204,9 @@ describe("review check run lifecycle", () => {
   it.each(["denied", "unknown"] as const)(
     "skips a never-started check during terminal cleanup after %s essential admission",
     async (access) => {
-      const { availableInstallationCapabilities, createReviewCapabilityPolicy } =
-        await import("../src/github/installationCapabilities.ts");
+      const { availableInstallationCapabilities, createReviewCapabilityPolicy } = await import(
+        "../src/github/installationCapabilities.ts"
+      );
       const surface = makePrSurface();
       const observation = availableInstallationCapabilities({
         appId: "test",
@@ -234,8 +235,9 @@ describe("review check run lifecycle", () => {
   );
 
   it("starts a pending status independently when Checks are denied", async () => {
-    const { availableInstallationCapabilities, createReviewCapabilityPolicy } =
-      await import("../src/github/installationCapabilities.ts");
+    const { availableInstallationCapabilities, createReviewCapabilityPolicy } = await import(
+      "../src/github/installationCapabilities.ts"
+    );
     const surface = makePrSurface();
     const observation = availableInstallationCapabilities({
       appId: "test",

@@ -44,7 +44,7 @@ A retrieved guide does not override this file, `DESIGN.md`, or the copy gate in 
 - Recipes are the exact class strings from the code, in backticks. Copy them, never paraphrase.
 - Token tables keep their columns: token, value, then purpose. The File map keeps one row per file that owns part of the system.
 - Match the file's voice: sentence-case headings, short sentences, no em dashes, and its spelling (colour, behaviour).
-- Run `npm run fmt` after editing. oxfmt realigns the tables, so do not align them by hand.
+- Run `npm run fmt` after editing code or JSON. Biome does not reformat Markdown or CSS, so keep those tables aligned yourself.
 
 ## The check
 
