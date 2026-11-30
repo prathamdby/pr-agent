@@ -5,10 +5,8 @@
 **/.env.*
 !.env.example
 
-# Backend image needs site/package.json so the workspace lockfile stays valid
-# under frozen installs; exclude the rest of the landing package.
+# The backend image does not build the landing workspace.
 site/**
-!site/package.json
 docs
 .github
 test
