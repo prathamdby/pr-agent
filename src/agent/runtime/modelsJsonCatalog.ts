@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { AppError } from "../../errors/appError.ts";
 import { isPlainObject } from "../../util/typeGuards.ts";
 
@@ -156,10 +156,9 @@ function envTemplateName(value: string) {
   return ENV_BRACED_RE.exec(value)?.[1] ?? ENV_BARE_RE.exec(value)?.[1];
 }
 
-export function expandEnvTemplate(value: string, referencedEnv?: Set<string>) {
+export function expandEnvTemplate(value: string) {
   const name = envTemplateName(value);
   if (!name) return ((pinnedReturn: string) => pinnedReturn)(value);
-  referencedEnv?.add(name);
   return ((pinnedReturn: string) => pinnedReturn)(process.env[name] ?? "");
 }
 
@@ -273,7 +272,7 @@ function parseModel(value: unknown, label: string) {
   });
 }
 
-function parseProvider(value: unknown, label: string, referencedEnv?: Set<string>) {
+function parseProvider(value: unknown, label: string) {
   if (!isPlainObject(value)) throw invalidSchema(`${label} must be an object`);
   assertAllowedKeys(value, PROVIDER_KEYS, label);
   if (value.models === undefined || !Array.isArray(value.models) || value.models.length === 0) {
@@ -283,7 +282,7 @@ function parseProvider(value: unknown, label: string, referencedEnv?: Set<string
     ...(value.name !== undefined ? { name: asOptionalString(value.name, `${label}.name`) } : {}),
     baseUrl: asString(value.baseUrl, `${label}.baseUrl`),
     api: asString(value.api, `${label}.api`),
-    apiKey: expandEnvTemplate(asString(value.apiKey, `${label}.apiKey`), referencedEnv),
+    apiKey: expandEnvTemplate(asString(value.apiKey, `${label}.apiKey`)),
     ...(value.authHeader !== undefined
       ? { authHeader: asBoolean(value.authHeader, `${label}.authHeader`) }
       : {}),
@@ -295,7 +294,7 @@ function parseProvider(value: unknown, label: string, referencedEnv?: Set<string
   });
 }
 
-function parseModelsJsonCatalogInternal(text: string, referencedEnv?: Set<string>) {
+function parseModelsJsonCatalogInternal(text: string) {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -308,7 +307,7 @@ function parseModelsJsonCatalogInternal(text: string, referencedEnv?: Set<string
   const providers: Record<string, ModelsJsonProvider> = {};
   for (const [id, provider] of Object.entries(parsed.providers)) {
     if (id.trim().length === 0) throw invalidSchema("provider id must be non-empty");
-    providers[id] = parseProvider(provider, `providers.${id}`, referencedEnv);
+    providers[id] = parseProvider(provider, `providers.${id}`);
   }
   return ((pinnedReturn: ModelsJsonCatalog) => pinnedReturn)({ providers });
 }
@@ -317,46 +316,10 @@ export function parseModelsJsonCatalog(text: string) {
   return ((pinnedReturn: ModelsJsonCatalog) => pinnedReturn)(parseModelsJsonCatalogInternal(text));
 }
 
-type CachedModelsJsonCatalog = {
-  readonly mtimeMs: number;
-  readonly size: number;
-  readonly ino: number;
-  readonly envSnapshot: readonly (readonly [string, string | undefined])[];
-  readonly catalog: ModelsJsonCatalog;
-};
-
-const MODELS_JSON_CACHE_MAX_ENTRIES = 16;
-const modelsJsonCatalogCache = new Map<string, CachedModelsJsonCatalog>();
-
 export async function loadModelsJsonCatalog(path: string) {
   try {
-    const fileStat = await stat(path);
-    const cached = modelsJsonCatalogCache.get(path);
-    if (
-      cached &&
-      cached.mtimeMs === fileStat.mtimeMs &&
-      cached.size === fileStat.size &&
-      cached.ino === fileStat.ino &&
-      cached.envSnapshot.every(([name, val]) => process.env[name] === val)
-    ) {
-      return ((pinnedReturn: ModelsJsonCatalog | Promise<ModelsJsonCatalog>) => pinnedReturn)(
-        cached.catalog,
-      );
-    }
-    const referencedEnv = new Set<string>();
-    const catalog = parseModelsJsonCatalogInternal(await readFile(path, "utf8"), referencedEnv);
-    if (modelsJsonCatalogCache.size >= MODELS_JSON_CACHE_MAX_ENTRIES) {
-      modelsJsonCatalogCache.clear();
-    }
-    modelsJsonCatalogCache.set(path, {
-      mtimeMs: fileStat.mtimeMs,
-      size: fileStat.size,
-      ino: fileStat.ino,
-      envSnapshot: [...referencedEnv].map((name) => [name, process.env[name]] as const),
-      catalog,
-    });
     return ((pinnedReturn: ModelsJsonCatalog | Promise<ModelsJsonCatalog>) => pinnedReturn)(
-      catalog,
+      parseModelsJsonCatalog(await readFile(path, "utf8")),
     );
   } catch (error) {
     if (error instanceof AppError) throw error;

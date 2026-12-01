@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseFrontmatterYaml as parseYaml } from "../src/util/frontmatterYaml.ts";
+import { parse as parseYaml } from "yaml";
 import { PROMPT_ROLES } from "./lint/prompts.mjs";
 
 const rootArgIndex = process.argv.indexOf("--root");

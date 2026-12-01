@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { loadModelsJsonCatalog } from "../src/agent/runtime/modelsJsonCatalog.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -92,6 +93,32 @@ describe("modelsJson helpers", () => {
         piModel: "llama3.1:8b",
       }),
     ).resolves.toBe("openai-completions");
+  });
+
+  it("reloads a same-size edit whose mtime and inode are unchanged", async () => {
+    const dir = tempDir();
+    const path = join(dir, "models.json");
+    const catalog = (name: string) =>
+      JSON.stringify({
+        providers: {
+          custom: {
+            name,
+            baseUrl: "http://127.0.0.1:11434/v1",
+            api: "openai-completions",
+            apiKey: "key",
+            models: [{ id: "model" }],
+          },
+        },
+      });
+    writeFileSync(path, catalog("alpha"));
+    const modified = new Date("2020-01-01T00:00:00Z");
+    utimesSync(path, modified, modified);
+    expect((await loadModelsJsonCatalog(path)).providers.custom?.name).toBe("alpha");
+
+    writeFileSync(path, catalog("bravo"));
+    utimesSync(path, modified, modified);
+
+    expect((await loadModelsJsonCatalog(path)).providers.custom?.name).toBe("bravo");
   });
 
   it("assertPiModelSelection accepts built-in pairs when models.json is present", async () => {

@@ -413,6 +413,35 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
     );
     expect(rows).toHaveLength(1);
     expect(rows[0]?.def).toMatch(/BEFORE INSERT OR UPDATE OF checks ON .*pr_head_ci_state/i);
+
+    const headSha = `trigger-scope-${randomUUID()}`;
+    const triggerScopeSql = await readFile(
+      join(MIGRATIONS_DIR, "047_ci_state_checks_trigger_scope.sql"),
+      "utf8",
+    );
+    await pool.query("DROP TRIGGER pr_head_ci_state_checks_source_qualified ON pr_head_ci_state");
+    try {
+      await pool.query(
+        `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version)
+         VALUES ('migration-shape-it', 'app', $1, $2::jsonb, 'passing', 1)`,
+        [headSha, JSON.stringify({ lint: {} })],
+      );
+      await pool.query(triggerScopeSql);
+      await expect(
+        pool.query(
+          `UPDATE pr_head_ci_state
+           SET version = 2, authored = '{"status":"pending"}'::jsonb
+           WHERE head_sha = $1`,
+          [headSha],
+        ),
+      ).resolves.toMatchObject({ rowCount: 1 });
+      await expect(
+        pool.query("UPDATE pr_head_ci_state SET checks = checks WHERE head_sha = $1", [headSha]),
+      ).rejects.toThrow(/source-qualified/);
+    } finally {
+      await pool.query("DELETE FROM pr_head_ci_state WHERE head_sha = $1", [headSha]);
+      await pool.query(triggerScopeSql);
+    }
   });
 
   it("upgrades legacy head CI rows and marks them for projection repair", async () => {

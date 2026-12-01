@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import {
-  CODE_MODE_EXECUTOR_POOL_SIZE,
+  CODE_MODE_EXECUTOR_ACTIVE_LIMIT,
+  CODE_MODE_EXECUTOR_IDLE_LIMIT,
   CODE_MODE_EXECUTOR_QUEUE_LENGTH,
   CODE_MODE_EXECUTOR_QUEUE_WAIT_MS,
   type CodeModeExecutorKind,
@@ -73,7 +74,6 @@ function createLease(kind: CodeModeExecutorKind) {
 
 function postToWorker(worker: Worker, message: unknown) {
   try {
-    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
     worker.postMessage(message);
   } catch {}
 }
@@ -97,7 +97,7 @@ function checkoutWorker() {
 }
 
 function parkWorker(worker: Worker) {
-  if (idleWorkers.length >= CODE_MODE_EXECUTOR_POOL_SIZE) {
+  if (idleWorkers.length >= CODE_MODE_EXECUTOR_IDLE_LIMIT) {
     void worker.terminate();
     return;
   }
@@ -127,6 +127,7 @@ function canReuseWorkerAfter(result: QuickJsCellResult) {
 }
 
 async function runInWorker(params: QuickJsCellParams) {
+  if (params.signal.aborted) throw hostCancelHalt();
   const worker = checkoutWorker();
   let settled = false;
   let reusable = false;
@@ -224,12 +225,14 @@ async function runInWorker(params: QuickJsCellParams) {
   } finally {
     params.signal.removeEventListener("abort", onAbort);
     worker.off("message", onMessage);
-    worker.off("error", onError);
-    worker.off("exit", onExit);
     if (reusable) {
+      worker.off("error", onError);
+      worker.off("exit", onExit);
       parkWorker(worker);
     } else {
       await worker.terminate();
+      worker.off("error", onError);
+      worker.off("exit", onExit);
     }
   }
 }
@@ -248,7 +251,7 @@ export async function acquireExecutor(signal: AbortSignal, kind: CodeModeExecuto
   if (signal.aborted) {
     throw hostCancelHalt();
   }
-  if (active < CODE_MODE_EXECUTOR_POOL_SIZE) {
+  if (active < CODE_MODE_EXECUTOR_ACTIVE_LIMIT) {
     active += 1;
     return ((pinnedReturn: ExecutorLease | Promise<ExecutorLease>) => pinnedReturn)(
       createLease(kind),

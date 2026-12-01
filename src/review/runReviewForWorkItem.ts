@@ -52,10 +52,6 @@ import { policyProvenance } from "./policySnapshotUse.ts";
 import { buildTrustedReviewContextForReview } from "../prompts/orchestrator/prompt.ts";
 import { fetchPriorInlineFeedbackBlockForReview } from "./run/reviewTrustedContext.ts";
 import {
-  loadRawFindingInventory,
-  type RawFindingInventory,
-} from "./findingIdentity/findingInventory.ts";
-import {
   resolveAgentEventsContext,
   safeEmitCoverageEvent,
 } from "../agent/runtime/agentEventSink.ts";
@@ -454,7 +450,6 @@ async function buildPriorInlineFeedbackPromise(args: {
   readonly item: ReviewWorkItem;
   readonly reviewLens: ReviewMode;
   readonly prSurface: PrSurface;
-  readonly loadRawFindingInventory: () => Promise<RawFindingInventory>;
 }) {
   const { cfg, item, reviewLens, prSurface } = args;
   const logPriorFeedbackError = (error: unknown) => {
@@ -477,7 +472,6 @@ async function buildPriorInlineFeedbackPromise(args: {
         reviewLens,
         maintainerDecisionAssociations: cfg.associations.maintainerDecision,
         onPriorFeedbackError: logPriorFeedbackError,
-        loadRawFindingInventory: args.loadRawFindingInventory,
       }),
     });
   } catch (error: unknown) {
@@ -643,29 +637,27 @@ async function handleReviewPublishResult(args: {
       publishAttempts: result.publishAttempts,
       publishStepCount: result.publishStepCount,
     });
-    if (!result.verdictClosed) {
-      const composed = closeOutcomeForCoverage(result.coverage, result.findingCheck);
-      await closeStoredReviewVerdict({
-        pool,
-        item,
-        reviewLens,
-        prSurface,
-        leaseEpoch,
-        commitStatusEnabled,
-        outcome:
-          composed.kind === "not_published"
-            ? result.findingCheck != null
-              ? { kind: "published", ...result.findingCheck }
-              : ownVerdictFromSummaryDetail(
-                  await createPublishContext(pool, {
-                    workItemId: item.id,
-                    resourceKey: item.resourceKey,
-                    reviewLens,
-                  }).completed("summary_comment"),
-                )
-            : composed,
-      });
-    }
+    const composed = closeOutcomeForCoverage(result.coverage, result.findingCheck);
+    await closeStoredReviewVerdict({
+      pool,
+      item,
+      reviewLens,
+      prSurface,
+      leaseEpoch,
+      commitStatusEnabled,
+      outcome:
+        composed.kind === "not_published"
+          ? result.findingCheck != null
+            ? { kind: "published", ...result.findingCheck }
+            : ownVerdictFromSummaryDetail(
+                await createPublishContext(pool, {
+                  workItemId: item.id,
+                  resourceKey: item.resourceKey,
+                  reviewLens,
+                }).completed("summary_comment"),
+              )
+          : composed,
+    });
   }
   const degradation: ReviewDegradationReason[] = [];
   if (!(result.published || result.publishSuperseded)) degradation.push("publish_not_completed");
@@ -765,7 +757,6 @@ async function runFullReviewAgainstRepositoryView(args: {
   readonly publishAbortState: { staleHead?: boolean };
   readonly staleHeadAtPublish: { value: boolean };
   readonly priorInlineFeedback: Promise<SettledPriorInlineFeedback>;
-  readonly loadRawFindingInventory: () => Promise<RawFindingInventory>;
   readonly repositoryView: PrRepositoryView;
   readonly leaseEpoch: number | null;
   readonly commitStatusEnabled: boolean;
@@ -968,7 +959,6 @@ async function runFullReviewAgainstRepositoryView(args: {
     signal,
     escalation,
     createSession,
-    loadRawFindingInventory: args.loadRawFindingInventory,
   });
 
   if (result.stopReason === "host_abort" && !result.published) {
@@ -1162,21 +1152,12 @@ async function runClaimedReview(args: {
     return ((pinnedReturn: DurableExecutionResult | Promise<DurableExecutionResult>) =>
       pinnedReturn)(lightweight.result);
 
-  let rawFindingInventoryPromise: Promise<RawFindingInventory> | undefined;
-  const getRawFindingInventory = () => {
-    if (rawFindingInventoryPromise == null) {
-      rawFindingInventoryPromise = loadRawFindingInventory(prSurface);
-      void rawFindingInventoryPromise.catch(() => undefined);
-    }
-    return rawFindingInventoryPromise;
-  };
   const priorInlineFeedback = buildPriorInlineFeedbackPromise({
     getBotIdentity: args.getBotIdentity,
     cfg,
     item,
     reviewLens,
     prSurface,
-    loadRawFindingInventory: getRawFindingInventory,
   });
 
   const rateLimitCircuit = await openRunRateLimitCircuit({
@@ -1214,7 +1195,6 @@ async function runClaimedReview(args: {
             publishAbortState,
             staleHeadAtPublish,
             priorInlineFeedback,
-            loadRawFindingInventory: getRawFindingInventory,
             repositoryView,
             leaseEpoch: env.leaseEpoch,
             commitStatusEnabled,

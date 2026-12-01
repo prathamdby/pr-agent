@@ -162,6 +162,7 @@ import {
 } from "../src/github/rateLimitCircuit.ts";
 import * as verdictOwner from "../src/agentWork/reviewVerdict.ts";
 import * as publishCloseOutcomeReview from "../src/review/publish/publishCloseOutcomeReview.ts";
+import * as findingInventory from "../src/review/findingIdentity/findingInventory.ts";
 import * as prSurfaceModule from "../src/github/prSurface.ts";
 import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
@@ -1241,6 +1242,85 @@ describe("review work definition", () => {
       expect.objectContaining({ summaryCommentId: 77 }),
     );
     expect(publishClose).toHaveBeenCalledWith(expect.objectContaining({ summaryCommentId: 77 }));
+  });
+
+  it("reconciles the terminal verdict after the orchestrator's close attempt", async () => {
+    const publishClose = vi.spyOn(publishCloseOutcomeReview, "tryPublishCloseOutcomeReview");
+    mocks.runOrchestratedPrReview.mockResolvedValue({
+      published: true,
+      publishAttempts: 1,
+      publishStepCount: 3,
+      publishSuperseded: false,
+      findingCheck: { conclusion: "failure", blockingCount: 1 },
+      coverage: { kind: "full" },
+    });
+
+    await runExecution();
+
+    expect(publishClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a transient inventory failure for the post-clone orchestrator read", async () => {
+    const getBotLogin = vi
+      .spyOn(durableSurfaceBundle.surface, "getBotLogin")
+      .mockRejectedValueOnce(new Error("temporary"))
+      .mockResolvedValue("pr-agent[bot]");
+    mocks.fetchPriorFeedback.mockImplementationOnce(async () => {
+      await findingInventory
+        .loadFindingInventory(durableSurfaceBundle.surface, {
+          renames: new Map(),
+          deletedPaths: new Set(),
+        })
+        .catch(() => undefined);
+      return undefined;
+    });
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async () => {
+      await findingInventory.loadFindingInventoryOrUnavailable(durableSurfaceBundle.surface, {
+        renames: new Map(),
+        deletedPaths: new Set(),
+      });
+      return {
+        published: true,
+        publishAttempts: 0,
+        publishStepCount: 0,
+        publishSuperseded: false,
+      };
+    });
+
+    await runExecution();
+
+    expect(getBotLogin).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-reads the finding inventory for the orchestrator after repository admission", async () => {
+    vi.spyOn(durableSurfaceBundle.surface, "getBotLogin").mockResolvedValue("pr-agent[bot]");
+    const listInlineReviewThreads = vi
+      .spyOn(durableSurfaceBundle.surface, "listInlineReviewThreads")
+      .mockResolvedValueOnce({ status: "unavailable", threads: [], byRootCommentId: new Map() })
+      .mockResolvedValueOnce({ status: "ok", threads: [], byRootCommentId: new Map() });
+    mocks.fetchPriorFeedback.mockImplementationOnce(async () => {
+      await findingInventory.loadFindingInventory(durableSurfaceBundle.surface, {
+        renames: new Map(),
+        deletedPaths: new Set(),
+      });
+      return undefined;
+    });
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async () => {
+      await findingInventory.loadFindingInventoryOrUnavailable(durableSurfaceBundle.surface, {
+        renames: new Map(),
+        deletedPaths: new Set(),
+      });
+      return {
+        published: true,
+        publishAttempts: 0,
+        publishStepCount: 0,
+        publishSuperseded: false,
+      };
+    });
+
+    await runExecution();
+
+    expect(listInlineReviewThreads).toHaveBeenCalledTimes(2);
   });
 
   it("completes an existing check as action_required when publish is exhausted", async () => {

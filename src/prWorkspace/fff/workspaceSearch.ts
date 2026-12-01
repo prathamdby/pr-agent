@@ -104,48 +104,11 @@ export type WorkspaceFileSearchResult = {
   readonly truncated: boolean;
 };
 
-const BINARY_SNIFF_BYTES = 8192;
-const BINARY_SNIFF_CONCURRENCY = 32;
-
 type FffIndexState = {
   readonly indexed: readonly string[];
   readonly indexedSet: ReadonlySet<string>;
   readonly searchable: ReadonlySet<string>;
-  readonly binarySkipped: ReadonlySet<string>;
-  readonly defaultRemainder: readonly string[];
-  readonly defaultDenied: readonly string[];
 };
-
-async function isBinaryFileHead(fullPath: string) {
-  let handle: FileHandle | undefined;
-  try {
-    handle = await open(fullPath, "r");
-    const buffer = Buffer.allocUnsafe(BINARY_SNIFF_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, BINARY_SNIFF_BYTES, 0);
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-      bytesRead > 0 && buffer.subarray(0, bytesRead).includes(0),
-    );
-  } catch {
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  } finally {
-    await handle?.close();
-  }
-}
-
-async function detectBinarySkippedPaths(root: string, candidates: readonly string[]) {
-  const skipped = new Set<string>();
-  for (let offset = 0; offset < candidates.length; offset += BINARY_SNIFF_CONCURRENCY) {
-    const chunk = candidates.slice(offset, offset + BINARY_SNIFF_CONCURRENCY);
-    const flags = await Promise.all(chunk.map((path) => isBinaryFileHead(join(root, path))));
-    for (let i = 0; i < chunk.length; i += 1) {
-      if (flags[i]) {
-        const candidate = chunk[i];
-        if (candidate !== undefined) skipped.add(candidate);
-      }
-    }
-  }
-  return ((pinnedReturn: Set<string> | Promise<Set<string>>) => pinnedReturn)(skipped);
-}
 
 const FFF_SKIPPED_EXTENSIONS = new Set(
   (
@@ -243,37 +206,17 @@ export function createFffWorkspaceSearch(params: {
           pinnedReturn)(null);
       }
       const searchable = new Set<string>();
-      const binaryCandidates: string[] = [];
       for (const file of result.files) {
-        if (!checkoutPaths.has(file.path)) continue;
-        if (fffSkipsExtension(file.path)) {
-          binaryCandidates.push(file.path);
-          continue;
-        }
-        if (file.size <= LOCAL_WORKSPACE_FFF_MAX_FILE_BYTES) searchable.add(file.path);
+        if (
+          checkoutPaths.has(file.path) &&
+          file.size <= LOCAL_WORKSPACE_FFF_MAX_FILE_BYTES &&
+          !fffSkipsExtension(file.path)
+        )
+          searchable.add(file.path);
       }
       const indexed = result.files.map((file) => file.path);
-      const indexedSet = new Set(indexed);
-      for (const path of sortedCheckoutPaths) {
-        if (!indexedSet.has(path) && fffSkipsExtension(path)) binaryCandidates.push(path);
-      }
-      const binarySkipped =
-        binaryCandidates.length > 0
-          ? await detectBinarySkippedPaths(root, binaryCandidates)
-          : new Set<string>();
-      const defaultRemainder = sortedCheckoutPaths.filter(
-        (path) => !searchable.has(path) && !binarySkipped.has(path),
-      );
-      const defaultDenied = indexed.filter((path) => !searchable.has(path));
       return ((pinnedReturn: (FffIndexState | null) | Promise<FffIndexState | null>) =>
-        pinnedReturn)({
-        indexed,
-        indexedSet,
-        searchable,
-        binarySkipped,
-        defaultRemainder,
-        defaultDenied,
-      });
+        pinnedReturn)({ indexed, indexedSet: new Set(indexed), searchable });
     } catch {
       index = null;
       logWarn("workspace_search_fff_fallback", { stage: "open", reason: "host_failure" });
@@ -373,15 +316,12 @@ export function createFffWorkspaceSearch(params: {
       return ((pinnedReturn: GitGrepWorkspaceResult | Promise<GitGrepWorkspaceResult>) =>
         pinnedReturn)(searchGit(request));
 
+    const allowed = request.paths ?? sortedCheckoutPaths;
     const allowedSet = request.paths ? new Set(request.paths) : checkoutPaths;
-    const remainder = request.paths
-      ? request.paths.filter(
-          (path) => !state.searchable.has(path) && !state.binarySkipped.has(path),
-        )
-      : state.defaultRemainder;
-    const denied = request.paths
-      ? state.indexed.filter((path) => !(state.searchable.has(path) && allowedSet.has(path)))
-      : state.defaultDenied;
+    const remainder = allowed.filter((path) => !state.searchable.has(path));
+    const denied = state.indexed.filter(
+      (path) => !(state.searchable.has(path) && allowedSet.has(path)),
+    );
     const limit = request.maxResults + 1;
 
     let fffResult;

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { githubAppIdentityKey } from "./appIdentityKey.ts";
 import { createAppAuth, type InstallationAccessTokenAuthentication } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
 import { retry } from "@octokit/plugin-retry";
@@ -224,28 +224,10 @@ export function prewarmAppBotIdentity(cfg: Pick<Config, "github">) {
   });
 }
 
-const appIdentityKeyCache = new WeakMap<
-  Pick<Config, "github">["github"],
-  { readonly appId: string; readonly privateKey: string; readonly hash: string }
->();
-
-function appIdentityKey(cfg: Pick<Config, "github">) {
-  const github = cfg.github;
-  const cached = appIdentityKeyCache.get(github);
-  if (cached && cached.appId === github.appId && cached.privateKey === github.privateKey) {
-    return ((pinnedReturn: string) => pinnedReturn)(cached.hash);
-  }
-  const hash = createHash("sha256")
-    .update(JSON.stringify([github.appId, github.privateKey]))
-    .digest("hex");
-  appIdentityKeyCache.set(github, { appId: github.appId, privateKey: github.privateKey, hash });
-  return ((pinnedReturn: string) => pinnedReturn)(hash);
-}
-
 export function createAppBotIdentityLookup() {
   const appBotIdentityByAppId = new Map<string, BotIdentity | Promise<BotIdentity>>();
   async function getAppBotIdentity(cfg: Pick<Config, "github">) {
-    const identityKey = appIdentityKey(cfg);
+    const identityKey = githubAppIdentityKey(cfg);
     const cached = appBotIdentityByAppId.get(identityKey);
     if (cached) return ((pinnedReturn: BotIdentity | Promise<BotIdentity>) => pinnedReturn)(cached);
 

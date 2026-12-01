@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Plugin } from "vite";
+import { normalizePath, type Plugin } from "vite";
 import { llmsNudgeTitle, renderLlmsTxt } from "./llmsKnowledge.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
@@ -75,8 +75,8 @@ export function llmsClientNudgePlugin() {
     name: "llms-client-nudge-inline",
     enforce: "pre",
     load(id, options) {
-      const cleanId = id.split("?", 1)[0];
-      if (cleanId !== nudgeModulePath) return null;
+      const cleanId = normalizePath(id.split("?", 1)[0]).replaceAll("\\", "/");
+      if (cleanId !== normalizePath(nudgeModulePath).replaceAll("\\", "/")) return null;
       const isClient =
         this.environment !== undefined ? this.environment.name === "client" : options?.ssr !== true;
       if (!isClient) return null;

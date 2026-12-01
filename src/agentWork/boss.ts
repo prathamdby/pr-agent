@@ -147,7 +147,7 @@ export async function ensureAgentQueues(boss: PgBoss, cfg: QueueConfig) {
       if (leased.has(name) && queue?.policy !== "standard") {
         logError("agent_queue_policy_mismatch", { queue: name, policy: queue?.policy });
       }
-      if (queue != null && !queue.notify && typeof boss.updateQueue === "function") {
+      if (queue != null && !queue.notify) {
         await boss.updateQueue(name, { notify: true });
       }
     }),

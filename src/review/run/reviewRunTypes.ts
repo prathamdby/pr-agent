@@ -5,7 +5,6 @@ import type { ClassifiedFailure } from "../../errors/classifiedFailure.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import type { LocalPrWorkspace } from "../../prWorkspace/localPrWorkspace.ts";
 import type { WorkSource } from "../reviewSchema.ts";
-import type { RawFindingInventory } from "../findingIdentity/findingInventory.ts";
 import type { FindingCheck } from "../findingIdentity/findingLifecycle.ts";
 import type { AcceptedPlacement, ReviewCoverage } from "../orchestrator/orchestratorTypes.ts";
 import type { RecordPublishStepWithCoordination } from "../publish/reviewSummaryComment.ts";
@@ -46,13 +45,11 @@ export type ReviewRunParams = {
   readonly severityFloor?: number;
   readonly repoPolicy?: RepoPolicyResult;
   readonly signal?: AbortSignal;
-  readonly loadRawFindingInventory?: () => Promise<RawFindingInventory>;
 };
 
 export type ReviewRunResult = {
   readonly lastAssistant: AssistantMessage;
   readonly published: boolean;
-  readonly verdictClosed?: boolean;
   readonly publishAttempts: number;
   readonly publishStepCount: number;
   readonly publishSuperseded: boolean;

@@ -82,7 +82,6 @@ parentPort.on("message", (message: HostMessage) => {
             callId,
             name,
             args,
-            // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
           });
         }),
     })
@@ -93,7 +92,6 @@ parentPort.on("message", (message: HostMessage) => {
           type: "done",
           executionId: message.executionId,
           result,
-          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
         });
       })
       .catch((error: unknown) => {
@@ -109,7 +107,6 @@ parentPort.on("message", (message: HostMessage) => {
               message: errorMessage(error),
             },
           },
-          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
         });
       });
   }

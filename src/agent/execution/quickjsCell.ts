@@ -243,7 +243,7 @@ function createCpuMeter(params: QuickJsCellParams) {
         reason = "abort";
         return true;
       }
-      if (Date.now() > cellDeadline) {
+      if (Date.now() >= cellDeadline) {
         reason = "timeout";
         return true;
       }
@@ -275,7 +275,7 @@ function createCpuMeter(params: QuickJsCellParams) {
       return Math.max(0, cellDeadline - Date.now());
     },
     checkWallTimeout() {
-      if (Date.now() > cellDeadline) {
+      if (Date.now() >= cellDeadline) {
         reason ??= "timeout";
         return "timeout";
       }
@@ -411,17 +411,34 @@ async function pumpUntilSettled(
 ) {
   let resolved: Awaited<ReturnType<QuickJSContext["resolvePromise"]>> | undefined;
   let pumpDone = false;
-  void vm.resolvePromise(promiseHandle).then((result) => {
-    if (pumpDone) {
-      disposeResolved(result);
-      return;
-    }
-    resolved = result;
-    wake.notify();
-  });
+  void vm.resolvePromise(promiseHandle).then(
+    (result) => {
+      if (pumpDone) {
+        disposeResolved(result);
+        return;
+      }
+      resolved = result;
+      wake.notify();
+    },
+    (error: unknown) => {
+      if (pumpDone) return;
+      hostHalt.current = new CodeModeHostHalt("EXECUTION_ERROR", errorMessage(error));
+      wake.notify();
+    },
+  );
   const onAbort = () => wake.notify();
   params.signal.addEventListener("abort", onAbort, { once: true });
-  const deadlineTimer = setTimeout(() => wake.notify(), meter.remainingWallMs() + 1);
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  const armWakeTimer = () => {
+    wakeTimer = setTimeout(
+      () => {
+        wake.notify();
+        armWakeTimer();
+      },
+      Math.max(1, Math.min(25, meter.remainingWallMs())),
+    );
+  };
+  armWakeTimer();
   try {
     while (true) {
       if (hostHalt.current) throw hostHalt.current;
@@ -478,7 +495,7 @@ async function pumpUntilSettled(
     pumpDone = true;
     disposeResolved(resolved);
     resolved = undefined;
-    clearTimeout(deadlineTimer);
+    clearTimeout(wakeTimer);
     params.signal.removeEventListener("abort", onAbort);
   }
 }

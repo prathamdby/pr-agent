@@ -1,11 +1,12 @@
-import { Effect, Fiber, Layer } from "effect";
+import { Effect, Exit, Fiber, Layer } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import type { PgBoss } from "pg-boss";
 import { createExecutionTracker } from "../src/agentWork/executionTracker.ts";
 import { AgentWorkExecutions, AgentWorkExecutionsLive } from "../src/agentWork/runtime.ts";
 import { AgentWorkerLive, stopWorkerConsumers } from "../src/agentWork/worker.ts";
+import * as workerHealthModule from "../src/agentWork/workerHealth.ts";
 import { WORKER_CONSUMER_QUEUES } from "../src/agentWork/workerHealth.ts";
-import { ACK_QUEUE } from "../src/settings/index.ts";
+import { ACK_QUEUE, RETENTION_QUEUE } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
 const shutdownHarness = vi.hoisted(() => {
@@ -67,6 +68,14 @@ vi.mock("../src/agentWork/workerHealth.ts", async (importOriginal) => {
   };
 });
 
+function signal() {
+  let resolve = () => undefined as void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe("stopWorkerConsumers", () => {
   it("calls offWork with wait:false so stopBoss can bound the drain", async () => {
     const offWork = vi.fn(async () => undefined);
@@ -78,6 +87,118 @@ describe("stopWorkerConsumers", () => {
     for (const queue of WORKER_CONSUMER_QUEUES) {
       expect(offWork).toHaveBeenCalledWith(queue, { wait: false });
     }
+  });
+});
+
+describe("worker startup diagnostics and queue polling", () => {
+  function launchWorker(boss: PgBoss, cfg = makeTestConfig({ runtime: { role: "worker" } })) {
+    return Effect.runFork(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* Layer.launch(AgentWorkerLive(cfg, {} as never, boss, createExecutionTracker()));
+          yield* Effect.never;
+        }),
+      ),
+    );
+  }
+
+  function registrationBoss(options?: Map<string, unknown>, onRegistered?: () => void) {
+    return {
+      work: vi.fn(async (queue: string, workOptions: unknown) => {
+        options?.set(queue, workOptions);
+        onRegistered?.();
+        return "worker-id";
+      }),
+      offWork: vi.fn(async () => undefined),
+    } as unknown as PgBoss;
+  }
+
+  it("pins the notify backstop to the configured poll for every notify-enabled queue", async () => {
+    const options = new Map<string, unknown>();
+    const registered = signal();
+    const cfg = makeTestConfig({ runtime: { role: "worker" } });
+    const boss = registrationBoss(options, () => {
+      if (options.size === WORKER_CONSUMER_QUEUES.length) registered.resolve();
+    });
+    const fiber = launchWorker(boss, cfg);
+    try {
+      await registered.promise;
+      for (const queue of WORKER_CONSUMER_QUEUES) {
+        if (queue === RETENTION_QUEUE) continue;
+        expect(options.get(queue)).toMatchObject({
+          pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+          notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+        });
+      }
+    } finally {
+      await Effect.runPromise(Fiber.interrupt(fiber));
+    }
+  });
+
+  it("fails worker startup when the initial diagnostics sweep fails", async () => {
+    vi.mocked(workerHealthModule.collectQueueDiagnostics).mockRejectedValueOnce(
+      new Error("diagnostics boot failure"),
+    );
+    vi.mocked(workerHealthModule.startWorkerHealthServer).mockClear();
+    const fiber = launchWorker(registrationBoss());
+    try {
+      const outcome = await Promise.race([
+        Effect.runPromise(Fiber.await(fiber)).then((exit) =>
+          Exit.isFailure(exit) ? ("failed" as const) : ("completed" as const),
+        ),
+        new Promise<"running">((resolve) => setTimeout(() => resolve("running"), 50)),
+      ]);
+      expect(outcome).toBe("failed");
+      expect(workerHealthModule.startWorkerHealthServer).not.toHaveBeenCalled();
+    } finally {
+      await Effect.runPromise(Fiber.interrupt(fiber));
+    }
+  });
+
+  it("holds health startup and consumer shutdown ordering behind a pending initial sweep", async () => {
+    let releaseDiagnostics = () => undefined as void;
+    const pending = new Promise<{
+      readonly at: string;
+      readonly queues: readonly never[];
+      readonly deadLetters: readonly never[];
+      readonly oldestRunningWorkItemAgeMs: null;
+      readonly staleQueuedWorkItems: readonly never[];
+      readonly lostRunningWorkItems: readonly never[];
+    }>((resolve) => {
+      releaseDiagnostics = () =>
+        resolve({
+          at: new Date().toISOString(),
+          queues: [],
+          deadLetters: [],
+          oldestRunningWorkItemAgeMs: null,
+          staleQueuedWorkItems: [],
+          lostRunningWorkItems: [],
+        });
+    });
+    const diagnosticsStarted = signal();
+    const healthStarted = signal();
+    vi.mocked(workerHealthModule.collectQueueDiagnostics).mockClear();
+    vi.mocked(workerHealthModule.collectQueueDiagnostics).mockImplementationOnce(() => {
+      diagnosticsStarted.resolve();
+      return pending;
+    });
+    vi.mocked(workerHealthModule.startWorkerHealthServer).mockClear();
+    vi.mocked(workerHealthModule.startWorkerHealthServer).mockImplementationOnce(() => {
+      healthStarted.resolve();
+      return { close: async () => undefined } as never;
+    });
+    const boss = registrationBoss();
+    const fiber = launchWorker(boss);
+    try {
+      await diagnosticsStarted.promise;
+      expect(workerHealthModule.startWorkerHealthServer).not.toHaveBeenCalled();
+      releaseDiagnostics();
+      await healthStarted.promise;
+    } finally {
+      releaseDiagnostics();
+      await Effect.runPromise(Fiber.interrupt(fiber));
+    }
+    expect(boss.offWork).toHaveBeenCalledTimes(WORKER_CONSUMER_QUEUES.length);
   });
 });
 

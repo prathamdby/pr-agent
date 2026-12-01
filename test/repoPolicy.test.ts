@@ -286,6 +286,48 @@ Always enforce this rule.
       expect(rule.globs.filter((glob) => !globMatchesTrackedFile(glob, trackedFiles))).toEqual([]);
     }
   });
+  it("parses multiline flow-sequence globs with comments and a trailing comma", async () => {
+    const root = await policyFixture({
+      "flow.mdc": `---
+globs: [
+  "src/auth/**", # authentication files
+  'src/session/**',
+]
+alwaysApply: false
+---
+
+Check session boundaries.
+`,
+    });
+
+    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+
+    expect(result.kind).toBe("ok");
+    if (result.kind !== "ok") return;
+    expect(result.policy.rules[0]).toMatchObject({
+      alwaysApply: false,
+      globs: ["src/auth/**", "src/session/**"],
+      body: "Check session boundaries.",
+    });
+  });
+
+  it("rejects a mapping instead of a string or string array for globs", async () => {
+    const root = await policyFixture({
+      "mapping.mdc": `---
+globs: { pattern: "src/**" }
+alwaysApply: false
+---
+
+Check paths.
+`,
+    });
+
+    await expect(loadRepoPolicy(root, MAX_REPO_POLICY_BYTES)).resolves.toEqual({
+      kind: "invalid",
+      reason: "no usable .mdc rules",
+      drops: [{ filename: "mapping.mdc", reason: "file-skipped" }],
+    });
+  });
 });
 
 describe("policy body integrity", () => {

@@ -23,11 +23,12 @@ export function createPathPolicy(
 ) {
   let realRootPromise: Promise<string> | undefined;
   const resolveRealRoot = () => {
-    realRootPromise ??= realpath(root);
+    realRootPromise ??= realpath(root).catch((error: unknown) => {
+      realRootPromise = undefined;
+      throw error;
+    });
     return realRootPromise;
   };
-  const verificationSearchCache =
-    profile.kind === "verification" ? new Map<string, Promise<boolean>>() : null;
 
   const normalize = (path: string) =>
     profile.kind === "triage" ? normalizeRepoRelativePath(path) : normalizeEvidencePath(path);
@@ -53,15 +54,6 @@ export function createPathPolicy(
   };
   const allowsSearch = (path: string) => {
     if (profile.kind === "investigation") return Promise.resolve(allows(path));
-    if (verificationSearchCache) {
-      const cached = verificationSearchCache.get(path);
-      if (cached) return cached;
-      const pending = resolveRealRoot().then((realRoot) =>
-        isAllowedTriageSearchPath(root, realRoot, path),
-      );
-      verificationSearchCache.set(path, pending);
-      return pending;
-    }
     return resolveRealRoot().then((realRoot) => isAllowedTriageSearchPath(root, realRoot, path));
   };
   return ((pinnedReturn: PathPolicy) => pinnedReturn)({

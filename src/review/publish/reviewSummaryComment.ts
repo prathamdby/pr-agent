@@ -145,7 +145,9 @@ async function upsertSummaryCommentWithoutRevision(params: SummaryCommentUpsertP
   const storedId = await getSummaryCommentGithubId(pool, resourceKey, reviewLens);
   const hintId = params.hintCommentId ?? storedId ?? null;
   const knownFromStored =
-    hintId == null ? null : await resolveKnownSummaryCommentRef(prSurface, sentinel, hintId);
+    params.alreadyScanned || hintId == null
+      ? null
+      : await resolveKnownSummaryCommentRef(prSurface, sentinel, hintId);
   if (knownFromStored) {
     return ((pinnedReturn: SummaryCommentUpsertResult | Promise<SummaryCommentUpsertResult>) =>
       pinnedReturn)(prSurface.upsertProgressComment(body, sentinel, knownFromStored));
@@ -381,19 +383,7 @@ async function upsertSummaryCommentAtRevision(params: RevisionedUpsertParams) {
         },
       },
       async (client) => {
-        let currentComment: IssueCommentRef | null;
-        if (params.hintCommentId != null) {
-          const resolved = await params.prSurface.resolveProgressComment(
-            params.sentinel,
-            params.hintCommentId,
-          );
-          currentComment =
-            resolved != null && resolved.body != null
-              ? resolved
-              : await params.prSurface.findProgressComment(params.sentinel);
-        } else {
-          currentComment = await params.prSurface.findProgressComment(params.sentinel);
-        }
+        const currentComment = await params.prSurface.findProgressComment(params.sentinel);
         const prepared = await prepareSummaryCommentAtRevision(
           { ...params, progressRevision, currentComment },
           client,

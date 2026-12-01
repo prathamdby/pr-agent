@@ -142,7 +142,7 @@ describe("evlog wide events", () => {
       redact: false,
       suppressDrainWarning: true,
     });
-    const output = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const output = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const thrown = new AppError({
       domain: "review",
       kind: "specialist_failed",
@@ -156,7 +156,7 @@ describe("evlog wide events", () => {
       }),
     ).rejects.toBe(thrown);
 
-    const emitted = output.mock.calls.map((call) => String(call[0])).join("");
+    const emitted = JSON.stringify(output.mock.calls);
     expect(output).toHaveBeenCalled();
     expect(emitted).not.toContain("opaque-provider-key");
     expect(emitted).toContain("[redacted]");
@@ -164,7 +164,7 @@ describe("evlog wide events", () => {
 
   it("sanitizes the global logger fallback", () => {
     evlog.initEvlog("error", { silent: false, pretty: false, suppressDrainWarning: true });
-    const output = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const output = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
     evlog.logError("worker_failed", {
       password: "opaque-password",
@@ -174,6 +174,7 @@ describe("evlog wide events", () => {
     expect(output).toHaveBeenCalledTimes(1);
     const parsed = JSON.parse(String(output.mock.calls[0]?.[0])) as Record<string, unknown>;
     expect(parsed).toMatchObject({
+      level: "error",
       event: "worker_failed",
       password: "[redacted]",
       safeId: "work-1",
@@ -192,6 +193,122 @@ describe("evlog wide events", () => {
     expect(
       (logger.getContext().events as Array<Record<string, unknown>>).map((e) => e.event),
     ).toEqual(["kept"]);
+  });
+  it.each([
+    { redact: true, expected: "a***@***.com" },
+    { redact: false, expected: "alice@example.com" },
+  ])("applies redact=$redact to emitted PII", ({ redact, expected }) => {
+    evlog.initEvlog("info", {
+      silent: true,
+      pretty: false,
+      redact,
+      suppressDrainWarning: true,
+    });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    logger.set({ contact: "alice@example.com" });
+
+    const wide = logger.emit();
+
+    expect(wide).toMatchObject({ contact: expected });
+  });
+
+  it("returns a shallow copy from getContext", () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    const nested = { count: 1 };
+    logger.set({ nested });
+
+    const snapshot = logger.getContext();
+    snapshot.method = "MUTATED";
+
+    expect(snapshot).not.toBe(logger.getContext());
+    expect(snapshot.nested).toBe(nested);
+    expect(logger.getContext().method).toBe("JOB");
+  });
+
+  it("sanitizes the whole initial context including requestId before emitting", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({
+      method: "JOB",
+      path: `/test/${TOKEN}`,
+      requestId: `request Bearer ${TOKEN}`,
+    });
+    vi.spyOn(logger, "emit").mockResolvedValue(null);
+
+    await evlog.emitOperationLogger(logger);
+
+    const serialized = JSON.stringify(logger.getContext());
+    expect(serialized).not.toContain(TOKEN);
+    expect(logger.getContext().requestId).toContain("[redacted]");
+    expect(logger.getContext().path).toContain("[redacted]");
+  });
+
+  it("attaches an empty events array when no sub-events were recorded", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    vi.spyOn(logger, "emit").mockResolvedValue(null);
+
+    await evlog.emitOperationLogger(logger);
+
+    expect(logger.getContext().events).toEqual([]);
+  });
+
+  it("concatenates recorded sub-events with an existing events array", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    logger.set({ events: [{ event: "existing", level: "info" }] });
+    evlog.recordEvent(logger, "added", { value: 1 }, "info");
+    vi.spyOn(logger, "emit").mockResolvedValue(null);
+
+    await evlog.emitOperationLogger(logger);
+
+    const events = logger.getContext().events as Array<Record<string, unknown>>;
+    expect(events.map((entry) => entry.event)).toEqual(["existing", "added"]);
+  });
+
+  it("keeps an error sub-event at info stream level", async () => {
+    evlog.initEvlog("info", { silent: false, pretty: false, suppressDrainWarning: true });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    evlog.recordEvent(logger, "nested_failure", {}, "error");
+
+    await evlog.emitOperationLogger(logger);
+
+    expect(error).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledTimes(1);
+    const wide = JSON.parse(String(info.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(wide.level).toBe("info");
+    expect(wide.events).toEqual([
+      expect.objectContaining({ event: "nested_failure", level: "error" }),
+    ]);
+  });
+
+  it("emits a direct logger error at error stream level", async () => {
+    evlog.initEvlog("info", { silent: false, pretty: false, suppressDrainWarning: true });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    logger.error(new Error("boom"));
+
+    await evlog.emitOperationLogger(logger);
+
+    expect(info).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+    const wide = JSON.parse(String(error.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(wide).toMatchObject({
+      level: "error",
+      error: expect.objectContaining({ message: "boom" }),
+    });
+  });
+
+  it("emits formatted duration and numeric durationMs", () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+
+    const wide = logger.emit();
+
+    expect(wide).toMatchObject({ duration: expect.any(String), durationMs: expect.any(Number) });
   });
 });
 

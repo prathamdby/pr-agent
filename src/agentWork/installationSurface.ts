@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { githubAppIdentityKey } from "../github/appIdentityKey.ts";
 import type { Config } from "../settings/index.ts";
 import {
   getAppBotIdentity,
@@ -44,25 +44,8 @@ export type InstallationPreflightResult = {
   readonly installation?: InstallationToken;
 };
 
-const identityKeyCache = new WeakMap<
-  AppConfig["github"],
-  { readonly appId: string; readonly privateKey: string; readonly hash: string }
->();
-
-const identityKey = (cfg: AppConfig) => {
-  const github = cfg.github;
-  const cached = identityKeyCache.get(github);
-  if (cached && cached.appId === github.appId && cached.privateKey === github.privateKey) {
-    return cached.hash;
-  }
-  const hash = createHash("sha256")
-    .update(JSON.stringify([github.appId, github.privateKey]))
-    .digest("hex");
-  identityKeyCache.set(github, { appId: github.appId, privateKey: github.privateKey, hash });
-  return hash;
-};
 const repositoryKey = (params: InstallationPreflightParams) =>
-  `${identityKey(params.cfg)}:${params.installationId}:${params.owner.toLowerCase()}/${params.repo.toLowerCase()}`;
+  `${githubAppIdentityKey(params.cfg)}:${params.installationId}:${params.owner.toLowerCase()}/${params.repo.toLowerCase()}`;
 const permissionKey = (permissions: InstallationPermissions) =>
   JSON.stringify(Object.entries(permissions).toSorted(([a], [b]) => a.localeCompare(b)));
 type ScopedTokenEntry = {
@@ -285,7 +268,7 @@ export function openInstallationSurface(
   }
 
   function botIdentity(cfg: AppConfig) {
-    const key = identityKey(cfg);
+    const key = githubAppIdentityKey(cfg);
     const cached = bots.get(key);
     if (cached) return ((pinnedReturn: Promise<BotIdentity>) => pinnedReturn)(cached);
     const pending = dependencies.resolveBot(cfg).catch((error: unknown) => {
@@ -300,7 +283,7 @@ export function openInstallationSurface(
     cfg: AppConfig,
     installationId: number,
   ) => {
-    const key = `${identityKey(cfg)}:${installationId}`;
+    const key = `${githubAppIdentityKey(cfg)}:${installationId}`;
     const cached = tokens.get(key);
     if (cached) {
       const value = await cached;

@@ -70,6 +70,12 @@
   },
   "overrides": [
     {
+      "files": ["src/agent/execution/**", "test/codeMode.test.ts"],
+      "rules": {
+        "unicorn/require-post-message-target-origin": "off"
+      }
+    },
+    {
       "files": ["src/**"],
       "rules": {
         "pr-agent/prompt-style": "error"

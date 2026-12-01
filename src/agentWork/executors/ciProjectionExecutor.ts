@@ -792,7 +792,7 @@ export async function executeCiProjectionJob(
     await storePrNumbersForHead(pool, data.owner, data.repo, data.headSha, prNumbers);
   }
   if (observation != null) {
-    scopedAvailability ??= await loadGithubCiSourceAvailability(pool, data);
+    scopedAvailability = await loadGithubCiSourceAvailability(pool, data);
     row = await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);
     if (row != null) row = withSourceAvailability(row, scopedAvailability);
   }

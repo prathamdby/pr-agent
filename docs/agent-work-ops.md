@@ -8,6 +8,8 @@ Queue inspection, retry, and recovery for pg-boss workers. For behaviour and dep
 - `pr-agent-worker` processes acknowledgement, review, ask, description, triage, verification, CI-projection, and retention queues.
 - `postgres` stores pg-boss jobs plus app-owned workflow tables.
 
+Worker consumers use LISTEN/NOTIFY to wake promptly for immediate inserts. `QUEUE_POLLING_INTERVAL_SECONDS` is both the ordinary polling interval and the notify backstop, so deferred, retried, and backlog delivery retains the same polling bound. pg-boss opens a dedicated session-pinned connection for the listener. Transaction-mode PgBouncer cannot preserve that subscription; pg-boss warns and falls back to ordinary polling. Use direct Postgres or session pooling when notify wakeups are required.
+
 `intake/delivery.ts::runDelivery` commits accepted events, dedupe evidence, work,
 quota admission, and queue jobs before response success. Its transactional events
 emit only after commit; rollback emits none. `askQuota.ts::admitAsk` serializes

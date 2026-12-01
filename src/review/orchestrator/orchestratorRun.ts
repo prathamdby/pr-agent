@@ -83,10 +83,8 @@ import { buildPublishThreadTool } from "./publishThreadTool.ts";
 import { buildDeclareDuplicateTool } from "./declareDuplicateTool.ts";
 import { judgmentInventory } from "./judgmentInventory.ts";
 import {
-  buildFindingInventoryFromRaw,
   loadFindingInventoryOrUnavailable,
   openReviewThreads,
-  unavailableFindingInventory,
   type AcceptedOpenThread,
   type FindingInventory,
 } from "../findingIdentity/findingInventory.ts";
@@ -243,29 +241,9 @@ async function loadReviewFindingInventory(params: OrchestratedReviewRunParams) {
     if (file.status === "renamed" && file.oldPath != null) renames.set(file.oldPath, file.path);
     if (file.status === "deleted") deletedPaths.add(file.path);
   }
-  if (params.loadRawFindingInventory == null) {
-    return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
-      loadFindingInventoryOrUnavailable(params.prSurface, { renames, deletedPaths }),
-    );
-  }
-  try {
-    return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
-      buildFindingInventoryFromRaw(await params.loadRawFindingInventory(), {
-        renames,
-        deletedPaths,
-      }),
-    );
-  } catch (error) {
-    logWarn("review_finding_inventory_failed", {
-      owner: params.prSurface.owner,
-      repo: params.prSurface.repo,
-      pr: params.prSurface.prNumber,
-      message: error instanceof Error ? error.message : String(error),
-    });
-    return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
-      unavailableFindingInventory({ renames, deletedPaths }),
-    );
-  }
+  return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
+    loadFindingInventoryOrUnavailable(params.prSurface, { renames, deletedPaths }),
+  );
 }
 
 export function reviewRunCoverage(
@@ -608,7 +586,6 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   );
   const recoveredSources = new Set<SpecialistId>();
   let recoveredSummary = false;
-  let recoveredVerdictClosed = false;
   let settledPublicationStopped = false;
   let recoveredCheck: FindingCheck | null = null;
   for (const decision of recoveredDecisions) {
@@ -641,7 +618,6 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
         recoveryDecision: decision,
       });
       recoveredSummary = result.kind === "published";
-      recoveredVerdictClosed = result.kind === "published" && publishSession.verdict != null;
       recoveredCheck = result.kind === "published" ? result.check : null;
       restoreCoverageLists(canonical.coverage);
     }
@@ -662,7 +638,6 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       staleReview: inputs.staleReview,
     });
     recoveredSummary = result.kind === "published";
-    recoveredVerdictClosed = result.kind === "published" && publishSession.verdict != null;
     recoveredCheck = result.kind === "published" ? result.check : null;
     restoreCoverageLists(inputs.coverage);
   }
@@ -670,7 +645,6 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   state.briefFallback = recovery?.getBriefFallback() ?? false;
   const summaryState = createPublishSummaryState({
     published: recoveredSummary || params.initialPublishState?.published,
-    verdictClosed: recoveredVerdictClosed,
     check: recoveredCheck,
   });
   const publishSummary = buildPublishSummaryTool({
@@ -1219,7 +1193,6 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       return;
     }
     summaryState.published = true;
-    summaryState.verdictClosed = publishSession.verdict != null;
     summaryState.check = result.check;
     state.summary = { kind: "published" };
   };
@@ -1698,7 +1671,6 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   return ((pinnedReturn: ReviewRunResult | Promise<ReviewRunResult>) => pinnedReturn)({
     lastAssistant,
     published: summaryState.published,
-    ...(summaryState.verdictClosed ? { verdictClosed: true } : {}),
     publishAttempts,
     publishStepCount,
     publishSuperseded: state.lifecycle.kind === "stopped",

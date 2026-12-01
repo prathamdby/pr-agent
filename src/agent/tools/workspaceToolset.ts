@@ -1018,8 +1018,9 @@ function buildVerificationTools(workspace: PinnedRepositoryReader) {
   let cachedSearchPaths:
     | Promise<{ readonly allowedPaths: readonly string[]; readonly filteredCount: number }>
     | undefined;
-  const getVerificationSearchPaths = () => {
-    cachedSearchPaths ??= (async () => {
+  const getVerificationSearchPaths = async () => {
+    if (cachedSearchPaths) return cachedSearchPaths;
+    const pending = (async () => {
       const all = workspace.sortedCheckoutPaths;
       const allowedPaths: string[] = [];
       let filteredCount = 0;
@@ -1035,7 +1036,13 @@ function buildVerificationTools(workspace: PinnedRepositoryReader) {
       }
       return { allowedPaths, filteredCount };
     })();
-    return cachedSearchPaths;
+    cachedSearchPaths = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (cachedSearchPaths === pending) cachedSearchPaths = undefined;
+      throw error;
+    }
   };
   const readWorkspaceFile = defineLocalTool({
     description:

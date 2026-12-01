@@ -223,12 +223,13 @@ describe("createReviewSummaryComment", () => {
     );
   });
 
-  it("uses stored id without scanning when verified", async () => {
+  it("uses the freshly scanned comment without resolving a stored id", async () => {
     const { pool: lockedPool } = createLockedPool();
     vi.mocked(getSummaryCommentGithubId).mockResolvedValue(55);
-    harness.resolveProgressComment.mockResolvedValue({
+    harness.findProgressComment.mockResolvedValue({
       id: 55,
       url: "https://example.com/55",
+      body: REVIEW_SUMMARY_SENTINEL,
     });
 
     await writeSummary({ ...claimBase(), pool: lockedPool, progressRevision: 2 });
@@ -240,6 +241,54 @@ describe("createReviewSummaryComment", () => {
       REVIEW_SUMMARY_SENTINEL,
       { id: 55, url: "https://example.com/55" },
     );
+  });
+
+  it("uses the latest scanned comment instead of an older hint", async () => {
+    const { pool: lockedPool } = createLockedPool();
+    const hinted = {
+      id: 55,
+      url: "https://example.com/55",
+      body: `${REVIEW_SUMMARY_SENTINEL}\n<!-- pr-agent:progress-revision workItemId=wi-1 value=6 -->`,
+    };
+    const latest = {
+      id: 77,
+      url: "https://example.com/77",
+      body: `${REVIEW_SUMMARY_SENTINEL}\n<!-- pr-agent:progress-revision workItemId=wi-1 value=6 -->`,
+    };
+    harness.resolveProgressComment.mockResolvedValue(hinted);
+    harness.findProgressComment.mockResolvedValue(latest);
+
+    await writeSummary({
+      ...claimBase(),
+      pool: lockedPool,
+      progressRevision: 7,
+      hintCommentId: hinted.id,
+    });
+
+    expect(harness.findProgressComment).toHaveBeenCalledTimes(1);
+    expect(harness.upsertProgressComment).toHaveBeenCalledWith(
+      expect.stringContaining("summary body"),
+      REVIEW_SUMMARY_SENTINEL,
+      { id: latest.id, url: latest.url },
+    );
+  });
+
+  it("scans once when neither the hint nor the latest-comment scan finds a comment", async () => {
+    const { pool: lockedPool } = createLockedPool();
+    harness.resolveProgressComment.mockImplementation(async (sentinel) => {
+      await harness.findProgressComment(sentinel);
+      return null;
+    });
+
+    await writeSummary({
+      ...claimBase(),
+      pool: lockedPool,
+      progressRevision: 7,
+      hintCommentId: 55,
+    });
+
+    expect(harness.findProgressComment).toHaveBeenCalledTimes(1);
+    expect(harness.resolveProgressComment).not.toHaveBeenCalled();
   });
 
   it("updates polled id when claim lost", async () => {
@@ -508,9 +557,10 @@ describe("createReviewSummaryComment", () => {
       url: "https://example.com/88",
       body: `${REVIEW_SUMMARY_SENTINEL}\n<!-- pr-agent:progress-revision workItemId=wi-old value=6 -->`,
     });
-    harness.resolveProgressComment.mockResolvedValue({
+    harness.findProgressComment.mockResolvedValue({
       id: 88,
       url: "https://example.com/88",
+      body: REVIEW_SUMMARY_SENTINEL,
     });
 
     await expect(
@@ -1176,9 +1226,10 @@ describe("publishReview summary coordination", () => {
     vi.mocked(getProgressCommentRevision).mockResolvedValue(null);
     vi.mocked(getSummaryCommentGithubId).mockResolvedValue(88);
     vi.mocked(claimSummaryCommentCreation).mockResolvedValue(true);
-    harness.resolveProgressComment.mockResolvedValue({
+    harness.findProgressComment.mockResolvedValue({
       id: 88,
       url: "https://example.com/88",
+      body: REVIEW_SUMMARY_SENTINEL,
     });
     harness.upsertProgressComment.mockResolvedValue({ id: 88, updated: true });
   });
