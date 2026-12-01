@@ -185,98 +185,106 @@ export async function collectQueueDiagnostics(params: {
   const diagnosticQueues = params.diagnosticQueues ?? WORKER_DIAGNOSTIC_QUEUES;
   const dlqQueues = params.dlqQueues ?? WORKER_DLQ_QUEUES;
 
-  const queues = await Promise.all(diagnosticQueues.map((queue) => laneStats(params.boss, queue)));
-  const deadLetters = await Promise.all(
-    dlqQueues.map(async (queue) => {
-      const lane = await laneStats(params.boss, queue);
-      return { queue, queued: lane.queued, total: lane.total };
-    }),
-  );
-
-  let oldestRunningWorkItemAgeMs: number | null = null;
-  let staleQueuedWorkItems: StaleQueuedWorkItem[] = [];
-  let lostRunningWorkItems: LostRunningWorkItem[] = [];
   const lostRunningMinAgeSeconds =
     params.lostRunningMinAgeSeconds ??
     DEFAULT_PR_ACTOR_LEASE_TTL_SECONDS + STALE_QUEUED_WORK_GRACE_SECONDS;
-  try {
-    const result = await params.pool.query<{ age_ms: string | number | null }>(
-      `SELECT EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000 AS age_ms
-         FROM agent_work_items
-        WHERE status = 'running' AND started_at IS NOT NULL
-        ORDER BY started_at ASC
-        LIMIT 1`,
-      [params.now.toISOString()],
-    );
-    const raw = result.rows[0]?.age_ms;
-    if (raw != null) {
-      const age = typeof raw === "number" ? raw : Number(raw);
-      if (Number.isFinite(age)) oldestRunningWorkItemAgeMs = Math.max(0, age);
-    }
+  const nowIso = params.now.toISOString();
 
-    const stale = await params.pool.query<{
-      id: string;
-      resource_key: string;
-      work_type: string;
-      age_seconds: string | number;
-    }>(
-      `SELECT w.id::text AS id,
-              w.resource_key,
-              w.type AS work_type,
-              EXTRACT(EPOCH FROM ($1::timestamptz - w.created_at)) AS age_seconds
-         FROM agent_work_items w
-        WHERE w.type IN ('review', 'description', 'triage', 'verification', 'ask')
-          AND w.status = 'queued'
-          AND w.created_at < $1::timestamptz - ($2 * interval '1 second')
-          ${staleQueuedWorkLivenessSql("$1::timestamptz")}
-        ORDER BY w.created_at ASC
-        LIMIT $3::int`,
-      [params.now.toISOString(), STALE_QUEUED_WORK_GRACE_SECONDS, STALE_QUEUED_WORK_BATCH_SIZE],
-    );
-    staleQueuedWorkItems = stale.rows.map((row) => {
-      const age = typeof row.age_seconds === "number" ? row.age_seconds : Number(row.age_seconds);
-      return {
-        workItemId: row.id,
-        resourceKey: row.resource_key,
-        workType: row.work_type,
-        ageSeconds: Number.isFinite(age) ? Math.floor(age) : null,
-      };
-    });
-
-    const lost = await params.pool.query<{
-      id: string;
-      resource_key: string;
-      work_type: string;
-      age_seconds: string | number;
-    }>(
-      `SELECT w.id::text AS id,
-              w.resource_key,
-              w.type AS work_type,
-              EXTRACT(EPOCH FROM ($1::timestamptz - w.started_at)) AS age_seconds
-         FROM agent_work_items w
-        WHERE w.type IN ('review', 'description', 'triage', 'verification', 'ask')
-          AND w.status = 'running'
-          AND w.started_at IS NOT NULL
-          AND w.started_at < $1::timestamptz - ($2 * interval '1 second')
-          ${lostRunningWorkLivenessSql("$1::timestamptz")}
-        ORDER BY w.started_at ASC
-        LIMIT $3::int`,
-      [params.now.toISOString(), lostRunningMinAgeSeconds, STALE_QUEUED_WORK_BATCH_SIZE],
-    );
-    lostRunningWorkItems = lost.rows.map((row) => {
-      const age = typeof row.age_seconds === "number" ? row.age_seconds : Number(row.age_seconds);
-      return {
-        workItemId: row.id,
-        resourceKey: row.resource_key,
-        workType: row.work_type,
-        ageSeconds: Number.isFinite(age) ? Math.floor(age) : null,
-      };
-    });
-  } catch {
-    oldestRunningWorkItemAgeMs = null;
-    staleQueuedWorkItems = [];
-    lostRunningWorkItems = [];
-  }
+  const [queues, deadLetters, dbStats] = await Promise.all([
+    Promise.all(diagnosticQueues.map((queue) => laneStats(params.boss, queue))),
+    Promise.all(
+      dlqQueues.map(async (queue) => {
+        const lane = await laneStats(params.boss, queue);
+        return { queue, queued: lane.queued, total: lane.total };
+      }),
+    ),
+    (async () => {
+      try {
+        const oldestQuery = params.pool.query<{ age_ms: string | number | null }>(
+          `SELECT EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000 AS age_ms
+             FROM agent_work_items
+            WHERE status = 'running' AND started_at IS NOT NULL
+            ORDER BY started_at ASC
+            LIMIT 1`,
+          [nowIso],
+        );
+        const staleQuery = params.pool.query<{
+          id: string;
+          resource_key: string;
+          work_type: string;
+          age_seconds: string | number;
+        }>(
+          `SELECT w.id::text AS id,
+                  w.resource_key,
+                  w.type AS work_type,
+                  EXTRACT(EPOCH FROM ($1::timestamptz - w.created_at)) AS age_seconds
+             FROM agent_work_items w
+            WHERE w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+              AND w.status = 'queued'
+              AND w.created_at < $1::timestamptz - ($2 * interval '1 second')
+              ${staleQueuedWorkLivenessSql("$1::timestamptz")}
+            ORDER BY w.created_at ASC
+            LIMIT $3::int`,
+          [nowIso, STALE_QUEUED_WORK_GRACE_SECONDS, STALE_QUEUED_WORK_BATCH_SIZE],
+        );
+        const lostQuery = params.pool.query<{
+          id: string;
+          resource_key: string;
+          work_type: string;
+          age_seconds: string | number;
+        }>(
+          `SELECT w.id::text AS id,
+                  w.resource_key,
+                  w.type AS work_type,
+                  EXTRACT(EPOCH FROM ($1::timestamptz - w.started_at)) AS age_seconds
+             FROM agent_work_items w
+            WHERE w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+              AND w.status = 'running'
+              AND w.started_at IS NOT NULL
+              AND w.started_at < $1::timestamptz - ($2 * interval '1 second')
+              ${lostRunningWorkLivenessSql("$1::timestamptz")}
+            ORDER BY w.started_at ASC
+            LIMIT $3::int`,
+          [nowIso, lostRunningMinAgeSeconds, STALE_QUEUED_WORK_BATCH_SIZE],
+        );
+        const [result, stale, lost] = await Promise.all([oldestQuery, staleQuery, lostQuery]);
+        let oldestRunningWorkItemAgeMs: number | null = null;
+        const raw = result.rows[0]?.age_ms;
+        if (raw != null) {
+          const age = typeof raw === "number" ? raw : Number(raw);
+          if (Number.isFinite(age)) oldestRunningWorkItemAgeMs = Math.max(0, age);
+        }
+        const staleQueuedWorkItems: StaleQueuedWorkItem[] = stale.rows.map((row) => {
+          const age =
+            typeof row.age_seconds === "number" ? row.age_seconds : Number(row.age_seconds);
+          return {
+            workItemId: row.id,
+            resourceKey: row.resource_key,
+            workType: row.work_type,
+            ageSeconds: Number.isFinite(age) ? Math.floor(age) : null,
+          };
+        });
+        const lostRunningWorkItems: LostRunningWorkItem[] = lost.rows.map((row) => {
+          const age =
+            typeof row.age_seconds === "number" ? row.age_seconds : Number(row.age_seconds);
+          return {
+            workItemId: row.id,
+            resourceKey: row.resource_key,
+            workType: row.work_type,
+            ageSeconds: Number.isFinite(age) ? Math.floor(age) : null,
+          };
+        });
+        return { oldestRunningWorkItemAgeMs, staleQueuedWorkItems, lostRunningWorkItems };
+      } catch {
+        return {
+          oldestRunningWorkItemAgeMs: null,
+          staleQueuedWorkItems: [] as StaleQueuedWorkItem[],
+          lostRunningWorkItems: [] as LostRunningWorkItem[],
+        };
+      }
+    })(),
+  ]);
+  const { oldestRunningWorkItemAgeMs, staleQueuedWorkItems, lostRunningWorkItems } = dbStats;
 
   return ((pinnedReturn: QueueDiagnosticsReport | Promise<QueueDiagnosticsReport>) => pinnedReturn)(
     {

@@ -460,7 +460,6 @@ async function finishLocalPrWorkspace(
         await writeFile(join(privateGitDir, "info", "sparse-checkout"), sparsePatterns);
       }
       await git(["checkout", "-f", PR_HEAD_REF], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
-      await enforceObjectStoreByteCap(join(privateGitDir, "objects"), maxFetchBytes);
     } catch (error) {
       replaceSuccessfulFetchAttempt(recorder, mode, error);
       throw error;

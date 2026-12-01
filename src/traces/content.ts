@@ -8,10 +8,14 @@ export function createTraceRedactor(
   cfg: Pick<Config, "github" | "models" | "webhook" | "runtime" | "posthog">,
 ) {
   const secrets = new Set<string>();
+  let sortedSecrets: string[] = [];
+  let dirty = false;
   const addSecret = (value: string | undefined) => {
     if (!value) return;
+    const before = secrets.size;
     secrets.add(value);
     secrets.add(JSON.stringify(value).slice(1, -1));
+    if (secrets.size !== before) dirty = true;
   };
   [
     cfg.github.privateKey,
@@ -23,8 +27,12 @@ export function createTraceRedactor(
   return {
     addSecret,
     redact(text: string) {
+      if (dirty) {
+        sortedSecrets = [...secrets].toSorted((a, b) => b.length - a.length);
+        dirty = false;
+      }
       let body = text;
-      for (const secret of [...secrets].toSorted((a, b) => b.length - a.length)) {
+      for (const secret of sortedSecrets) {
         if (!body.includes(secret)) continue;
         body = body.split(secret).join("[redacted]");
       }

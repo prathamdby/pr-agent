@@ -7,7 +7,7 @@ import { emitOperationLogger, recordEvent, type RequestLogger } from "../../evlo
 import { WebhookParseError, parseGithubPayload } from "../../webhook/parseGithubPayload.ts";
 import { verifyGithubWebhookSignature } from "../../webhook/verifySignature.ts";
 import { toIntakeCommand } from "../../webhook/intakeCommand.ts";
-import { getAppBotIdentity } from "../../github/appAuth.ts";
+
 import { errorMessage } from "../../errors/errorMessage.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 
@@ -142,7 +142,10 @@ const dispatchGithubEvent = Effect.fn("webhook.dispatch")(function* (input: Disp
     let command = toIntakeCommand(cfg, headers, parsed);
     if (command.kind === "auth_required") {
       const bot = yield* Effect.tryPromise({
-        try: () => getAppBotIdentity(cfg),
+        try: async () => {
+          const { getAppBotIdentity } = await import("../../github/appAuth.ts");
+          return getAppBotIdentity(cfg);
+        },
         catch: (cause) => {
           const message = errorMessage(cause);
           recordEvent(

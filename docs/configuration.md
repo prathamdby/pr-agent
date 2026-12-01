@@ -738,7 +738,7 @@ Pinned searches run on the fff host with `git grep` for the remainder; writable 
 | `CODE_MODE_GUEST_HEAP_BYTES`           | 8388608                                                                                             |
 | `CODE_MODE_GUEST_STACK_BYTES`          | 524288                                                                                              |
 | `CODE_MODE_PENDING_JOBS_PER_PUMP`      | 64                                                                                                  |
-| `CODE_MODE_EXECUTOR_POOL_SIZE`         | 2                                                                                                   |
+| `CODE_MODE_EXECUTOR_POOL_SIZE`         | 4                                                                                                   |
 | `CODE_MODE_EXECUTOR_QUEUE_LENGTH`      | 8                                                                                                   |
 | `CODE_MODE_EXECUTOR_QUEUE_WAIT_MS`     | 10000                                                                                               |
 | `CODE_MODE_EXECUTOR_KINDS`             | `worker_threads` \| `in_process`. `Config.codeMode.executorKind` (`src/settings/slices/service.ts`) |

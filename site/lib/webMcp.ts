@@ -1,7 +1,12 @@
 import { AGENT_RESOURCES } from "./agentResources.ts";
 import { PAGE_SECTIONS, WEB_MCP_TOOLS } from "./agentTools.ts";
 
+let cachedWebMcpScript: string | undefined;
+
 export function renderWebMcpScript() {
+  if (cachedWebMcpScript !== undefined) {
+    return ((pinnedReturn: string) => pinnedReturn)(cachedWebMcpScript);
+  }
   const payload = JSON.stringify({
     tools: WEB_MCP_TOOLS,
     sections: PAGE_SECTIONS,
@@ -11,7 +16,7 @@ export function renderWebMcpScript() {
     })),
   }).replaceAll("<", "\\u003c");
 
-  return ((pinnedReturn: string) => pinnedReturn)(`(function () {
+  cachedWebMcpScript = `(function () {
   var root = document.modelContext;
   if (!root || typeof root.registerTool !== "function") return;
   var controller = new AbortController();
@@ -55,5 +60,6 @@ export function renderWebMcpScript() {
     }, { signal: controller.signal })).catch(function () {});
   });
 })();
-`);
+`;
+  return ((pinnedReturn: string) => pinnedReturn)(cachedWebMcpScript);
 }

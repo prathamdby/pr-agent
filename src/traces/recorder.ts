@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { createPostHogAiCapture, type AiCapture } from "../analytics/posthogSink.ts";
+import type { AiCapture } from "../analytics/posthogSink.ts";
 import { isAppError } from "../errors/appError.ts";
 import { logWarn } from "../evlog.ts";
 import { type Config, SHUTDOWN_SETTLE_TIMEOUT_MS } from "../settings/index.ts";
@@ -111,13 +111,37 @@ class TraceRecorder {
   private flushing: Promise<void> | undefined;
   private closed = false;
   private readonly timer;
-  private readonly capture: AiCapture;
+  private resolvedCapture: AiCapture | undefined;
+  private readonly loadCapture: (() => Promise<AiCapture>) | undefined;
+  private loadingCapture: Promise<AiCapture> | undefined;
 
-  constructor(cfg: Config, capture: AiCapture) {
-    this.capture = capture;
+  constructor(cfg: Config, capture: AiCapture | (() => Promise<AiCapture>)) {
+    if (typeof capture === "function") {
+      this.loadCapture = capture;
+    } else {
+      this.resolvedCapture = capture;
+    }
     this.redactor = createTraceRedactor(cfg);
     this.timer = setInterval(() => void this.flush(), FLUSH_MS);
     this.timer.unref();
+  }
+
+  private async ensureCapture() {
+    if (this.resolvedCapture !== undefined) return this.resolvedCapture;
+    if (this.loadingCapture === undefined) {
+      const loader = this.loadCapture;
+      if (loader === undefined) return undefined;
+      this.loadingCapture = loader()
+        .then((sink) => {
+          this.resolvedCapture = sink;
+          return sink;
+        })
+        .catch((error) => {
+          this.loadingCapture = undefined;
+          throw error;
+        });
+    }
+    return this.loadingCapture;
   }
 
   addSecret(value: string | undefined) {
@@ -138,9 +162,9 @@ class TraceRecorder {
       if (!fitted) {
         logWarn("agent_trace_event_degraded", { kind: draft.spanName, bytes: TRACE_EVENT_BYTES });
       }
-      let properties = fitted ?? metadataOnly(full);
+      let properties = fitted ? fitted.properties : metadataOnly(full);
       let degraded = fitted === undefined;
-      let bytes = eventBytes(properties);
+      let bytes = fitted ? fitted.bytes : eventBytes(properties);
       const reserve = this.queued >= MAX_QUEUED || this.queuedBytes + bytes > MAX_QUEUED_BYTES;
       if (reserve && !degraded && !isExecutionSpan(draft)) {
         logWarn("agent_trace_span_degraded", { kind: draft.spanName, bytes });
@@ -159,7 +183,7 @@ class TraceRecorder {
         return;
       }
       if (degraded) execution.degraded += 1;
-      else if (fitted !== full) execution.truncated += 1;
+      else if (fitted && fitted.properties !== full) execution.truncated += 1;
       this.queue.push({
         event: draft.event,
         distinctId: distinctId(execution),
@@ -203,14 +227,16 @@ class TraceRecorder {
       else bytes += entry.bytes;
     }
     try {
+      const capture = await this.ensureCapture();
+      if (capture === undefined) return;
       for (const entry of batch) {
-        this.capture.capture({
+        capture.capture({
           distinctId: entry.distinctId,
           event: entry.event,
           properties: entry.properties,
         });
       }
-      await this.capture.flush();
+      await capture.flush();
     } catch {
       logWarn("agent_trace_send_failed", { count: batch.length });
     } finally {
@@ -233,8 +259,11 @@ class TraceRecorder {
         (async () => {
           await this.flushing;
           while (this.queue.length > 0) await this.flush();
-          const remaining = Math.max(0, deadline - Date.now());
-          await this.capture.shutdown(remaining);
+          const capture = this.resolvedCapture;
+          if (capture !== undefined) {
+            const remaining = Math.max(0, deadline - Date.now());
+            await capture.shutdown(remaining);
+          }
         })(),
         new Promise<void>((resolve) => {
           timeout = setTimeout(
@@ -266,7 +295,11 @@ export function initTraces(cfg: Config, capture?: AiCapture) {
   try {
     active = new TraceRecorder(
       cfg,
-      capture ?? createPostHogAiCapture({ projectToken: token, host: cfg.posthog.host }),
+      capture ??
+        (async () => {
+          const { createPostHogAiCapture } = await import("../analytics/posthogSink.ts");
+          return createPostHogAiCapture({ projectToken: token, host: cfg.posthog.host });
+        }),
     );
     recorder = active;
   } catch {
@@ -510,44 +543,78 @@ function eventBytes(properties: Record<string, unknown>) {
   return ((pinnedReturn: number) => pinnedReturn)(Buffer.byteLength(JSON.stringify(properties)));
 }
 
+type FittedProperties = {
+  readonly properties: Record<string, unknown>;
+  readonly bytes: number;
+};
+
 function fitProperties(properties: Record<string, unknown>) {
-  if (eventBytes(properties) <= TRACE_EVENT_BYTES)
-    return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(properties);
+  let bytes = eventBytes(properties);
+  if (bytes <= TRACE_EVENT_BYTES)
+    return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({ properties, bytes });
   let next = properties;
   if (next.$ai_input !== undefined) {
     next = { ...next, $ai_input: elideInput(next.$ai_input) };
-    if (eventBytes(next) <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+    bytes = eventBytes(next);
+    if (bytes <= TRACE_EVENT_BYTES)
+      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+        properties: next,
+        bytes,
+      });
     next = { ...next, $ai_input: [{ role: "user", content: MARKER }] };
-    if (eventBytes(next) <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+    bytes = eventBytes(next);
+    if (bytes <= TRACE_EVENT_BYTES)
+      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+        properties: next,
+        bytes,
+      });
   }
   if (next.codemode_host_calls !== undefined) {
     next = { ...next, codemode_host_calls: shrinkHostCalls(next.codemode_host_calls) };
-    if (eventBytes(next) <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+    bytes = eventBytes(next);
+    if (bytes <= TRACE_EVENT_BYTES)
+      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+        properties: next,
+        bytes,
+      });
     next = { ...next, codemode_host_calls: MARKER };
-    if (eventBytes(next) <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+    bytes = eventBytes(next);
+    if (bytes <= TRACE_EVENT_BYTES)
+      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+        properties: next,
+        bytes,
+      });
   }
   if (next.$ai_tools !== undefined) {
     next = { ...next, $ai_tools: MARKER };
-    if (eventBytes(next) <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+    bytes = eventBytes(next);
+    if (bytes <= TRACE_EVENT_BYTES)
+      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+        properties: next,
+        bytes,
+      });
   }
   for (const key of ["$ai_input_state", "$ai_output_state"] as const) {
     if (next[key] !== undefined) {
       next = { ...next, [key]: MARKER };
-      if (eventBytes(next) <= TRACE_EVENT_BYTES)
-        return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+      bytes = eventBytes(next);
+      if (bytes <= TRACE_EVENT_BYTES)
+        return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+          properties: next,
+          bytes,
+        });
     }
   }
   if (next.$ai_output_choices !== undefined) {
     next = { ...next, $ai_output_choices: truncateChoices(next.$ai_output_choices) };
-    if (eventBytes(next) <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(next);
+    bytes = eventBytes(next);
+    if (bytes <= TRACE_EVENT_BYTES)
+      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
+        properties: next,
+        bytes,
+      });
   }
-  return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(undefined);
+  return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)(undefined);
 }
 
 function metadataOnly(properties: Record<string, unknown>) {

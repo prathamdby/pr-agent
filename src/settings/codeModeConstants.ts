@@ -36,7 +36,7 @@ export const CODE_MODE_EXECUTOR_KINDS = ["in_process", "worker_threads"] as cons
 
 export type CodeModeExecutorKind = (typeof CODE_MODE_EXECUTOR_KINDS)[number];
 
-export const CODE_MODE_EXECUTOR_POOL_SIZE = 2;
+export const CODE_MODE_EXECUTOR_POOL_SIZE = 4;
 
 export const CODE_MODE_EXECUTOR_QUEUE_LENGTH = 8;
 

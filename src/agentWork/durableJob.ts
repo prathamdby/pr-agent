@@ -164,10 +164,17 @@ export function createDurableExecutionContext(
     beginAttempt: admit,
     withAdmittedRepositoryView: async (options, run) => {
       await admit();
+      const resolvedBaseSha =
+        options.baseSha ??
+        (typeof context.pullRequest?.base?.sha === "string" &&
+        context.pullRequest.base.sha.trim().length > 0
+          ? context.pullRequest.base.sha.trim()
+          : undefined);
       try {
         return await withPrRepositoryView(
           {
             ...options,
+            ...(resolvedBaseSha !== undefined ? { baseSha: resolvedBaseSha } : {}),
             owner: item.owner,
             repo: item.repo,
             prNumber: item.prNumber,

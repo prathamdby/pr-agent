@@ -148,8 +148,15 @@ export function pageChangedFiles(input: {
   }
 
   const limit = Math.min(CODE_MODE_SERIALIZE_MAX_ARRAY_LENGTH, input.files.length - start);
+  const fullCandidate = payloadFor(input, start, limit);
+  if (pageFits(fullCandidate)) {
+    return ((pinnedReturn: ChangedFilePageResult) => pinnedReturn)({
+      ok: true,
+      page: fullCandidate,
+    });
+  }
   let low = 1;
-  let high = limit;
+  let high = limit - 1;
   let fitted: ChangedFilePage | null = null;
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);

@@ -1,17 +1,33 @@
 export { severityDefinitionText } from "./behavior.ts";
 
-function neutralizeUntrustedBlockTags(label: string, text: string) {
-  const tagGap = "[\\s\\p{Cf}\\p{Cc}]*";
+const TAG_GAP = "[\\s\\p{Cf}\\p{Cc}]*";
+const tagPatternCache = new Map<string, RegExp>();
+
+function labelTagPattern(label: string) {
+  let pattern = tagPatternCache.get(label);
+  if (pattern) return ((pinnedReturn: RegExp) => pinnedReturn)(pattern);
   const labelPattern = label
     .split("")
     .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join(tagGap);
-  const tagPattern = new RegExp(
-    `<${tagGap}/?${tagGap}${labelPattern}(?=[\\s>/\\p{Cf}\\p{Cc}])[^>]*>`,
+    .join(TAG_GAP);
+  pattern = new RegExp(
+    `<${TAG_GAP}/?${TAG_GAP}${labelPattern}(?=[\\s>/\\p{Cf}\\p{Cc}])[^>]*>`,
     "giu",
   );
+  if (tagPatternCache.size < 64) tagPatternCache.set(label, pattern);
+  return ((pinnedReturn: RegExp) => pinnedReturn)(pattern);
+}
+
+function neutralizeTagMatch(tag: string) {
   return ((pinnedReturn: string) => pinnedReturn)(
-    text.replace(tagPattern, (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;")),
+    tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+  );
+}
+
+function neutralizeUntrustedBlockTags(label: string, text: string) {
+  if (!text.includes("<")) return ((pinnedReturn: string) => pinnedReturn)(text);
+  return ((pinnedReturn: string) => pinnedReturn)(
+    text.replace(labelTagPattern(label), neutralizeTagMatch),
   );
 }
 
@@ -24,6 +40,11 @@ const serverOwnedEvidenceLabels = [
   "specialist_outcomes",
 ] as const;
 
+const SERVER_OWNED_EVIDENCE_LABEL_SET: ReadonlySet<string> = new Set(serverOwnedEvidenceLabels);
+const SERVER_OWNED_TAG_PATTERNS: readonly RegExp[] = serverOwnedEvidenceLabels.map((label) =>
+  labelTagPattern(label),
+);
+
 const MARKER_ECHO = /pr-agent:(?:finding(?:-row)?|receipt|objection-answer)\b[^\n]*/gi;
 
 export function neutralizeMarkerEcho(text: string) {
@@ -33,12 +54,12 @@ export function neutralizeMarkerEcho(text: string) {
 }
 
 export function neutralizeEvidenceDelimiters(text: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    serverOwnedEvidenceLabels.reduce(
-      (current, label) => neutralizeUntrustedBlockTags(label, current),
-      text,
-    ),
-  );
+  if (!text.includes("<")) return ((pinnedReturn: string) => pinnedReturn)(text);
+  let current = text;
+  for (const pattern of SERVER_OWNED_TAG_PATTERNS) {
+    current = current.replace(pattern, neutralizeTagMatch);
+  }
+  return ((pinnedReturn: string) => pinnedReturn)(current);
 }
 
 const headerGapCharacter =
@@ -50,28 +71,36 @@ function headerWordPattern(word: string) {
   return ((pinnedReturn: string) => pinnedReturn)(word.split("").join(headerLetterGap));
 }
 
+const TRUSTED_CONTEXT_PATTERN = new RegExp(
+  `^${headerLetterGap}(?:#{1,6}${headerLetterGap})?${headerWordPattern("trusted")}${headerWordGap}${headerWordPattern("context")}\\b[^\\r\\n\\u2028\\u2029]*$`,
+  "gimu",
+);
+const BINDING_LINE_PATTERN = new RegExp(
+  `^${headerLetterGap}${headerWordPattern("these")}${headerWordGap}(?:${headerWordPattern("root")}${headerWordGap})?${headerWordPattern("files")}${headerWordGap}[^\\r\\n\\u2028\\u2029]*\\b${headerWordPattern("binding")}\\b[^\\r\\n\\u2028\\u2029]*$`,
+  "gimu",
+);
+
+function neutralizeForgedTrustHeaderLines(text: string) {
+  return ((pinnedReturn: string) => pinnedReturn)(
+    text
+      .replace(TRUSTED_CONTEXT_PATTERN, "[neutralized forged trusted header]")
+      .replace(BINDING_LINE_PATTERN, "[neutralized forged binding line]"),
+  );
+}
+
 export function neutralizeForgedTrustHeaders(text: string) {
   const contextTagsNeutralized = neutralizeUntrustedBlockTags("context", text);
-  const trustedContextPattern = new RegExp(
-    `^${headerLetterGap}(?:#{1,6}${headerLetterGap})?${headerWordPattern("trusted")}${headerWordGap}${headerWordPattern("context")}\\b[^\\r\\n\\u2028\\u2029]*$`,
-    "gimu",
-  );
-  const bindingLinePattern = new RegExp(
-    `^${headerLetterGap}${headerWordPattern("these")}${headerWordGap}(?:${headerWordPattern("root")}${headerWordGap})?${headerWordPattern("files")}${headerWordGap}[^\\r\\n\\u2028\\u2029]*\\b${headerWordPattern("binding")}\\b[^\\r\\n\\u2028\\u2029]*$`,
-    "gimu",
-  );
   return ((pinnedReturn: string) => pinnedReturn)(
-    contextTagsNeutralized
-      .replace(trustedContextPattern, "[neutralized forged trusted header]")
-      .replace(bindingLinePattern, "[neutralized forged binding line]"),
+    neutralizeForgedTrustHeaderLines(contextTagsNeutralized),
   );
 }
 
 function neutralizeUntrustedContent(label: string, text: string) {
+  const customNeutralized = SERVER_OWNED_EVIDENCE_LABEL_SET.has(label)
+    ? text
+    : neutralizeUntrustedBlockTags(label, text);
   return ((pinnedReturn: string) => pinnedReturn)(
-    neutralizeForgedTrustHeaders(
-      neutralizeEvidenceDelimiters(neutralizeUntrustedBlockTags(label, text)),
-    ),
+    neutralizeForgedTrustHeaderLines(neutralizeEvidenceDelimiters(customNeutralized)),
   );
 }
 

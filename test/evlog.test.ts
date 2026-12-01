@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { log as globalLog } from "evlog";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
 
@@ -143,7 +142,7 @@ describe("evlog wide events", () => {
       redact: false,
       suppressDrainWarning: true,
     });
-    const output = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const output = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     const thrown = new AppError({
       domain: "review",
       kind: "specialist_failed",
@@ -157,24 +156,28 @@ describe("evlog wide events", () => {
       }),
     ).rejects.toBe(thrown);
 
-    const emitted = JSON.stringify(output.mock.calls);
+    const emitted = output.mock.calls.map((call) => String(call[0])).join("");
     expect(output).toHaveBeenCalled();
     expect(emitted).not.toContain("opaque-provider-key");
     expect(emitted).toContain("[redacted]");
   });
 
   it("sanitizes the global logger fallback", () => {
-    evlog.initEvlog("error", { silent: true, suppressDrainWarning: true });
-    const error = vi.spyOn(globalLog, "error").mockImplementation(() => undefined);
+    evlog.initEvlog("error", { silent: false, pretty: false, suppressDrainWarning: true });
+    const output = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 
     evlog.logError("worker_failed", {
       password: "opaque-password",
       safeId: "work-1",
     });
 
-    expect(error).toHaveBeenCalledWith(
-      expect.objectContaining({ password: "[redacted]", safeId: "work-1" }),
-    );
+    expect(output).toHaveBeenCalledTimes(1);
+    const parsed = JSON.parse(String(output.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      event: "worker_failed",
+      password: "[redacted]",
+      safeId: "work-1",
+    });
   });
 
   it("recordEvent skips debug-level entries when LOG_LEVEL is info", () => {

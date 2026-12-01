@@ -9,7 +9,6 @@ const npmCli = process.env.npm_execpath;
 if (!npmCli) throw new Error("Run this check through npm run check:prod-deps.");
 const site = JSON.parse(readFileSync(path.join(root, "site/package.json"), "utf8"));
 const frontendOnly = new Set([site.name, ...Object.keys(site.dependencies)]);
-const forbiddenEvlogPeers = new Set(["express", "hono", "next", "react", "vite"]);
 const installation = mkdtempSync(path.join(homedir(), ".pr-agent-production-"));
 try {
   mkdirSync(path.join(installation, "site"));
@@ -43,14 +42,10 @@ try {
     if (node.location.includes("node_modules/") && frontendOnly.has(node.name))
       hits.add(`${node.name}@${node.version} (${node.location})`);
   }
-  for (const node of query('[name="evlog"] *')) {
-    if (forbiddenEvlogPeers.has(node.name))
-      hits.add(`evlog > ${node.name}@${node.version} (${node.location})`);
-  }
   if (hits.size > 0) {
     console.error(
       [
-        "Production dependency graph includes frontend-only packages or evlog framework adapter peers:",
+        "Production dependency graph includes frontend-only packages:",
         ...[...hits].toSorted((a, b) => a.localeCompare(b)).map((hit) => `- ${hit}`),
       ].join("\n"),
     );

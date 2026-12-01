@@ -180,26 +180,28 @@ export async function readCiStatusSources(params: {
       ) => pinnedReturn)({ items: [], source: { access: "unknown", complete: false } });
     }
   };
-  const checks = await read("checksRead", async () => {
-    const result = await listCheckRunsForHead(
-      params.token,
-      params.owner,
-      params.repo,
-      params.headSha,
-      params.expiresAtTs,
-    );
-    return { items: result.checkRuns, complete: !result.truncated };
-  });
-  const statuses = await read("statusesRead", async () => {
-    const result = await listLegacyCommitStatusesForHeadDetailed(
-      params.token,
-      params.owner,
-      params.repo,
-      params.headSha,
-      params.expiresAtTs,
-    );
-    return { items: result.legacyStatuses, complete: !result.truncated };
-  });
+  const [checks, statuses] = await Promise.all([
+    read("checksRead", async () => {
+      const result = await listCheckRunsForHead(
+        params.token,
+        params.owner,
+        params.repo,
+        params.headSha,
+        params.expiresAtTs,
+      );
+      return { items: result.checkRuns, complete: !result.truncated };
+    }),
+    read("statusesRead", async () => {
+      const result = await listLegacyCommitStatusesForHeadDetailed(
+        params.token,
+        params.owner,
+        params.repo,
+        params.headSha,
+        params.expiresAtTs,
+      );
+      return { items: result.legacyStatuses, complete: !result.truncated };
+    }),
+  ]);
   return ((pinnedReturn: CiStatusSourcesResult | Promise<CiStatusSourcesResult>) => pinnedReturn)({
     checkRuns: checks.items,
     legacyStatuses: statuses.items,

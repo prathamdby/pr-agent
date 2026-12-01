@@ -4,7 +4,7 @@ import type { Config } from "../../settings/index.ts";
 import { MAX_TOOL_ROUNDS, ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS } from "../../settings/index.ts";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
 import { resolveModelPolicy } from "../../agent/runtime/modelPolicy.ts";
-import { assertPiModelSelection } from "../../agent/runtime/modelsJson.ts";
+
 import { SPECIALIST_SYSTEM_PROMPTS } from "../orchestrator/specialistRun.ts";
 import { orchestratorSystemPrompt } from "../../prompts/orchestrator/prompt.ts";
 import { encodeReviewArtifact, REVIEW_CONTRACT_VERSION } from "./reviewArtifacts.ts";
@@ -29,6 +29,7 @@ export async function reviewRecoveryModelApis(cfg: Config, escalation?: Escalati
     boundPolicyJudge: policy.generalPrimary,
     fallback: policy.fallback,
   };
+  const { assertPiModelSelection } = await import("../../agent/runtime/modelsJson.ts");
   const selected = new Map<string, Promise<string>>();
   return Object.fromEntries(
     await Promise.all(

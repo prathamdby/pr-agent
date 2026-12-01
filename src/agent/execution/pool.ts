@@ -5,8 +5,9 @@ import {
   CODE_MODE_EXECUTOR_QUEUE_WAIT_MS,
   type CodeModeExecutorKind,
 } from "../../settings/index.ts";
+import { unrefTimer } from "../../util/unrefTimer.ts";
 import { CodeModeHostHalt, encodeHostCallFailure, hostCancelHalt } from "./hostHalt.ts";
-import { runQuickJsCell, type QuickJsCellParams, type QuickJsCellResult } from "./quickjsCell.ts";
+import type { QuickJsCellParams, QuickJsCellResult } from "./quickjsCell.ts";
 
 type Waiter = {
   readonly kind: CodeModeExecutorKind;
@@ -14,12 +15,20 @@ type Waiter = {
   readonly reject: (error: unknown) => void;
 };
 
+type IdleWorker = {
+  readonly worker: Worker;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly onIdleDrop: () => void;
+};
+
 export type ExecutorLease = {
   readonly run: (params: QuickJsCellParams) => Promise<QuickJsCellResult>;
   readonly release: () => void;
 };
 
+const WORKER_IDLE_TTL_MS = 30_000;
 const waiters: Waiter[] = [];
+const idleWorkers: IdleWorker[] = [];
 let active = 0;
 
 function useWorkerThreads(kind: CodeModeExecutorKind) {
@@ -51,6 +60,7 @@ function createLease(kind: CodeModeExecutorKind) {
       if (useWorkerThreads(kind)) {
         return runInWorker(params);
       }
+      const { runQuickJsCell } = await import("./quickjsCell.ts");
       return runQuickJsCell(params);
     },
     release() {
@@ -68,9 +78,59 @@ function postToWorker(worker: Worker, message: unknown) {
   } catch {}
 }
 
+function detachIdleEntry(entry: IdleWorker) {
+  clearTimeout(entry.timer);
+  entry.worker.off("error", entry.onIdleDrop);
+  entry.worker.off("exit", entry.onIdleDrop);
+}
+
+function checkoutWorker() {
+  const idle = idleWorkers.pop();
+  if (idle) {
+    detachIdleEntry(idle);
+    idle.worker.ref();
+    return ((pinnedReturn: Worker) => pinnedReturn)(idle.worker);
+  }
+  return ((pinnedReturn: Worker) => pinnedReturn)(
+    new Worker(new URL("./executorWorker.js", import.meta.url)),
+  );
+}
+
+function parkWorker(worker: Worker) {
+  if (idleWorkers.length >= CODE_MODE_EXECUTOR_POOL_SIZE) {
+    void worker.terminate();
+    return;
+  }
+  const onIdleDrop = () => {
+    const index = idleWorkers.indexOf(entry);
+    if (index >= 0) idleWorkers.splice(index, 1);
+    detachIdleEntry(entry);
+  };
+  const timer = setTimeout(() => {
+    onIdleDrop();
+    void worker.terminate();
+  }, WORKER_IDLE_TTL_MS);
+  unrefTimer(timer);
+  const entry: IdleWorker = { worker, timer, onIdleDrop };
+  worker.on("error", onIdleDrop);
+  worker.on("exit", onIdleDrop);
+  worker.unref();
+  idleWorkers.push(entry);
+}
+
+function canReuseWorkerAfter(result: QuickJsCellResult) {
+  if (result.ok) return ((pinnedReturn: boolean) => pinnedReturn)(true);
+  const code = result.error.code;
+  return ((pinnedReturn: boolean) => pinnedReturn)(
+    code !== "TIMEOUT" && code !== "EXECUTION_BUDGET_EXCEEDED" && code !== "LIMIT_EXCEEDED",
+  );
+}
+
 async function runInWorker(params: QuickJsCellParams) {
-  const worker = new Worker(new URL("./executorWorker.js", import.meta.url));
+  const worker = checkoutWorker();
   let settled = false;
+  let reusable = false;
+  let inFlightHostCalls = 0;
   let resolveResult!: (result: QuickJsCellResult) => void;
   let rejectResult!: (error: unknown) => void;
   const completed = new Promise<QuickJsCellResult>((resolve, reject) => {
@@ -80,20 +140,26 @@ async function runInWorker(params: QuickJsCellParams) {
   const succeed = (result: QuickJsCellResult) => {
     if (settled) return;
     settled = true;
+    reusable =
+      !params.signal.aborted &&
+      params.isCurrent() &&
+      inFlightHostCalls === 0 &&
+      canReuseWorkerAfter(result);
     resolveResult(result);
   };
   const fail = (error: unknown) => {
     if (settled) return;
     settled = true;
+    reusable = false;
     rejectResult(error);
   };
   const onAbort = () => {
     postToWorker(worker, { type: "abort", executionId: params.executionId });
     fail(hostCancelHalt());
   };
-  worker.on("message", (message: WorkerMessage) => {
+  const onMessage = (message: WorkerMessage) => {
     if (message.type === "hostCall") {
-      if (!params.isCurrent() || message.executionId !== params.executionId) {
+      if (settled || !params.isCurrent() || message.executionId !== params.executionId) {
         postToWorker(worker, {
           type: "hostResult",
           callId: message.callId,
@@ -102,9 +168,12 @@ async function runInWorker(params: QuickJsCellParams) {
         });
         return;
       }
+      inFlightHostCalls += 1;
       void params
         .hostCall(message.name, message.args, message.callId, params.signal)
         .then((value) => {
+          inFlightHostCalls -= 1;
+          if (settled) return;
           postToWorker(worker, {
             type: "hostResult",
             callId: message.callId,
@@ -113,6 +182,8 @@ async function runInWorker(params: QuickJsCellParams) {
           });
         })
         .catch((error) => {
+          inFlightHostCalls -= 1;
+          if (settled) return;
           postToWorker(worker, {
             type: "hostResult",
             callId: message.callId,
@@ -121,16 +192,19 @@ async function runInWorker(params: QuickJsCellParams) {
         });
       return;
     }
-    if (message.type === "done") {
+    if (message.type === "done" && message.executionId === params.executionId) {
       succeed(message.result);
     }
-  });
-  worker.on("error", fail);
-  worker.on("exit", (code) => {
+  };
+  const onError = (error: unknown) => fail(error);
+  const onExit = (code: number) => {
     fail(
       new CodeModeHostHalt("EXECUTION_ERROR", `Executor worker exited before completion (${code})`),
     );
-  });
+  };
+  worker.on("message", onMessage);
+  worker.on("error", onError);
+  worker.on("exit", onExit);
   params.signal.addEventListener("abort", onAbort, { once: true });
   try {
     if (params.signal.aborted) {
@@ -149,7 +223,14 @@ async function runInWorker(params: QuickJsCellParams) {
     );
   } finally {
     params.signal.removeEventListener("abort", onAbort);
-    await worker.terminate();
+    worker.off("message", onMessage);
+    worker.off("error", onError);
+    worker.off("exit", onExit);
+    if (reusable) {
+      parkWorker(worker);
+    } else {
+      await worker.terminate();
+    }
   }
 }
 
@@ -161,7 +242,7 @@ type WorkerMessage =
       readonly name: string;
       readonly args: Record<string, unknown>;
     }
-  | { readonly type: "done"; readonly result: QuickJsCellResult };
+  | { readonly type: "done"; readonly executionId: string; readonly result: QuickJsCellResult };
 
 export async function acquireExecutor(signal: AbortSignal, kind: CodeModeExecutorKind) {
   if (signal.aborted) {

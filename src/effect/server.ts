@@ -75,7 +75,10 @@ function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number) {
       }
 
       function onEnd() {
-        settle({ kind: "ok", rawBody: Buffer.concat(chunks) });
+        settle({
+          kind: "ok",
+          rawBody: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes),
+        });
       }
 
       function onError(error: Error) {

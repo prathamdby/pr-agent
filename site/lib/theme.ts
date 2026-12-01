@@ -7,8 +7,7 @@ export const THEME_CHROME: Record<Theme, string> = {
   dark: "#0b111c",
 };
 
-export function renderThemeScript() {
-  return ((pinnedReturn: string) => pinnedReturn)(`(function () {
+const THEME_SCRIPT = `(function () {
   var theme;
   try {
     var stored = localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)});
@@ -22,5 +21,8 @@ export function renderThemeScript() {
   document.documentElement.dataset.theme = theme;
   var chrome = document.querySelector('meta[name="theme-color"]');
   if (chrome) chrome.setAttribute("content", ${JSON.stringify(THEME_CHROME)}[theme]);
-})();`);
+})();`;
+
+export function renderThemeScript() {
+  return ((pinnedReturn: string) => pinnedReturn)(THEME_SCRIPT);
 }

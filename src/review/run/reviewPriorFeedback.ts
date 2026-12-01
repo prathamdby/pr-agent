@@ -13,10 +13,12 @@ import type { PrSurface } from "../../github/prSurfaceTypes.ts";
 import type { FindingId } from "../findingIdentity/findingMarker.ts";
 import { commentCarriesObjectionAnswer, isBotAuthor } from "../findingIdentity/findingMarker.ts";
 import {
+  buildFindingInventoryFromRaw,
   loadFindingInventory,
   unavailableFindingInventory,
   type FindingInventory,
   type InventoryFinding,
+  type RawFindingInventory,
 } from "../findingIdentity/findingInventory.ts";
 
 export type PriorInlineFeedbackThread = {
@@ -574,8 +576,10 @@ export async function fetchPriorInlineFeedback(
     readonly botUserId: number;
     readonly currentLens: AnyReviewLens;
     readonly maintainerDecisionAssociations?: ReadonlySet<string>;
+    readonly loadRawFindingInventory?: () => Promise<RawFindingInventory>;
   },
 ) {
+  const emptyContext = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
   const [assembled, inventory] = await Promise.all([
     assembleBotThreadsForPullRequest(prSurface, {
       botUserId: params.botUserId,
@@ -583,9 +587,12 @@ export async function fetchPriorInlineFeedback(
       maintainerDecisionAssociations:
         params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
     }),
-    loadFindingInventory(prSurface, { renames: new Map(), deletedPaths: new Set() }).catch(() =>
-      unavailableFindingInventory({ renames: new Map(), deletedPaths: new Set() }),
-    ),
+    (params.loadRawFindingInventory
+      ? params
+          .loadRawFindingInventory()
+          .then((raw) => buildFindingInventoryFromRaw(raw, emptyContext))
+      : loadFindingInventory(prSurface, emptyContext)
+    ).catch(() => unavailableFindingInventory(emptyContext)),
   ]);
   return ((pinnedReturn: PriorInlineFeedbackThread[] | Promise<PriorInlineFeedbackThread[]>) =>
     pinnedReturn)(

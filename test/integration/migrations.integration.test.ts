@@ -66,6 +66,7 @@ const EXPECTED_MIGRATIONS = [
   "044_agent_feedback.sql",
   "045_source_qualified_ci_facts.sql",
   "046_relight_unknown_ci_rollup.sql",
+  "047_ci_state_checks_trigger_scope.sql",
 ].toSorted();
 
 function migrationFilesOnDisk() {
@@ -402,6 +403,18 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
     expect(repairCol.rows[0]?.column_default).toContain("false");
   });
 
+  it("scopes the pr_head_ci_state checks validation trigger to INSERT or UPDATE OF checks", async () => {
+    const { rows } = await pool.query<{ def: string }>(
+      `SELECT pg_get_triggerdef(t.oid) AS def
+         FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE c.relname = 'pr_head_ci_state'
+          AND t.tgname = 'pr_head_ci_state_checks_source_qualified'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.def).toMatch(/BEFORE INSERT OR UPDATE OF checks ON .*pr_head_ci_state/i);
+  });
+
   it("upgrades legacy head CI rows and marks them for projection repair", async () => {
     const fact: CiCheckFact = {
       name: "lint",
@@ -431,6 +444,11 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
       await pool.query(
         "ALTER TABLE pr_head_ci_state ENABLE TRIGGER pr_head_ci_state_checks_source_qualified",
       );
+      const triggerScopeSql = await readFile(
+        join(MIGRATIONS_DIR, "047_ci_state_checks_trigger_scope.sql"),
+        "utf8",
+      );
+      await pool.query(triggerScopeSql);
     }
 
     const { rows } = await pool.query<{

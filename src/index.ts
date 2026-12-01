@@ -31,7 +31,10 @@ const boot = Effect.fn("process.boot")(function* () {
     model: cfg.models.model,
   });
   if (cfg.runtime.role === "worker") {
-    const { startAgentWorker } = yield* Effect.promise(() => import("./worker.ts"));
+    const [{ prewarmAppBotIdentity }, { startAgentWorker }] = yield* Effect.promise(() =>
+      Promise.all([import("./github/appAuth.ts"), import("./worker.ts")]),
+    );
+    prewarmAppBotIdentity(cfg);
     yield* startAgentWorker(cfg);
     return;
   }

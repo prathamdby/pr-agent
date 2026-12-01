@@ -140,10 +140,23 @@ function mapGuestFailure(error: { name?: string; message: string }) {
   }) => pinnedReturn)({ code: "EXECUTION_ERROR", message });
 }
 
-function jsonToHandle(vm: QuickJSContext, value: unknown) {
+type JsonParserHandles = {
+  readonly jsonObject: QuickJSHandle;
+  readonly parseFn: QuickJSHandle;
+};
+
+function createJsonParserHandles(vm: QuickJSContext) {
+  const jsonObject = vm.getProp(vm.global, "JSON");
+  const parseFn = vm.getProp(jsonObject, "parse");
+  return ((pinnedReturn: JsonParserHandles) => pinnedReturn)({ jsonObject, parseFn });
+}
+
+function jsonToHandle(vm: QuickJSContext, parser: JsonParserHandles, value: unknown) {
   const json = JSON.stringify(value);
   if (json == null) return ((pinnedReturn: QuickJSHandle) => pinnedReturn)(vm.null);
-  const result = vm.evalCode(`(${json})`);
+  const jsonStr = vm.newString(json);
+  const result = vm.callFunction(parser.parseFn, parser.jsonObject, jsonStr);
+  jsonStr.dispose();
   if (result.error) {
     const dumped = dumpError(vm, result.error);
     result.error.dispose();
@@ -212,6 +225,8 @@ type CpuMeter = {
   pause: () => void;
   resume: () => void;
   reason: () => "abort" | "cpu" | "timeout" | null;
+  remainingWallMs: () => number;
+  checkWallTimeout: () => "timeout" | null;
 };
 
 function createCpuMeter(params: QuickJsCellParams) {
@@ -256,16 +271,58 @@ function createCpuMeter(params: QuickJsCellParams) {
     reason() {
       return reason;
     },
+    remainingWallMs() {
+      return Math.max(0, cellDeadline - Date.now());
+    },
+    checkWallTimeout() {
+      if (Date.now() > cellDeadline) {
+        reason ??= "timeout";
+        return "timeout";
+      }
+      return null;
+    },
+  });
+}
+
+type PumpWake = {
+  readonly notify: () => void;
+  readonly wait: () => Promise<void>;
+};
+
+function createPumpWake() {
+  let pending = false;
+  let resolver: (() => void) | null = null;
+  return ((pinnedReturn: PumpWake) => pinnedReturn)({
+    notify() {
+      if (resolver) {
+        const next = resolver;
+        resolver = null;
+        next();
+        return;
+      }
+      pending = true;
+    },
+    wait() {
+      if (pending) {
+        pending = false;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        resolver = resolve;
+      });
+    },
   });
 }
 
 function installHostTools(
   vm: QuickJSContext,
+  parser: JsonParserHandles,
   params: QuickJsCellParams,
   callSeq: { n: number },
   meter: CpuMeter,
   deferreds: QuickJSDeferredPromise[],
   onHostHalt: (error: CodeModeHostHalt) => void,
+  wake: PumpWake,
 ) {
   const toolsHandle = vm.newObject();
   for (const name of params.capabilityNames) {
@@ -274,6 +331,7 @@ function installHostTools(
       deferreds.push(deferred);
       if (!vm.alive || !params.isCurrent() || params.signal.aborted) {
         onHostHalt(hostCancelHalt());
+        wake.notify();
         return deferred.handle;
       }
       const dumped = argsHandle ? vm.dump(argsHandle) : {};
@@ -286,27 +344,43 @@ function installHostTools(
           meter.resume();
           if (!vm.alive || !deferred.alive || !params.isCurrent()) {
             if (deferred.alive) deferred.dispose();
+            wake.notify();
             return;
           }
-          const handle = jsonToHandle(vm, value);
-          deferred.resolve(handle);
-          handle.dispose();
+          try {
+            const handle = jsonToHandle(vm, parser, value);
+            deferred.resolve(handle);
+            handle.dispose();
+          } catch (error) {
+            if (isCodeModeHostHalt(error)) {
+              onHostHalt(error);
+              if (deferred.alive) deferred.dispose();
+            } else {
+              const errHandle = vm.newError(errorMessage(error));
+              deferred.reject(errHandle);
+              errHandle.dispose();
+            }
+          }
+          wake.notify();
         })
         .catch((error) => {
           meter.resume();
           if (isCodeModeHostHalt(error)) {
             onHostHalt(error);
             if (deferred.alive) deferred.dispose();
+            wake.notify();
             return;
           }
           if (!vm.alive || !deferred.alive || !params.isCurrent()) {
             if (deferred.alive) deferred.dispose();
+            wake.notify();
             return;
           }
           const message = errorMessage(error);
           const errHandle = vm.newError(message);
           deferred.reject(errHandle);
           errHandle.dispose();
+          wake.notify();
         });
       return deferred.handle;
     });
@@ -317,6 +391,15 @@ function installHostTools(
   toolsHandle.dispose();
 }
 
+function disposeResolved(entry: Awaited<ReturnType<QuickJSContext["resolvePromise"]>> | undefined) {
+  if (!entry) return;
+  if (entry.error) {
+    if (entry.error.alive) entry.error.dispose();
+  } else if (entry.value.alive) {
+    entry.value.dispose();
+  }
+}
+
 async function pumpUntilSettled(
   runtime: QuickJSRuntime,
   vm: QuickJSContext,
@@ -324,49 +407,79 @@ async function pumpUntilSettled(
   params: QuickJsCellParams,
   meter: CpuMeter,
   hostHalt: { current: CodeModeHostHalt | null },
+  wake: PumpWake,
 ) {
-  const native = vm.resolvePromise(promiseHandle);
-  while (true) {
-    if (hostHalt.current) throw hostHalt.current;
-    const interruptReason = meter.reason();
-    if (interruptReason) throw haltFromInterrupt(interruptReason);
-    if (params.signal.aborted || !params.isCurrent()) {
-      throw hostCancelHalt();
+  let resolved: Awaited<ReturnType<QuickJSContext["resolvePromise"]>> | undefined;
+  let pumpDone = false;
+  void vm.resolvePromise(promiseHandle).then((result) => {
+    if (pumpDone) {
+      disposeResolved(result);
+      return;
     }
-    const jobs = runtime.executePendingJobs(CODE_MODE_PENDING_JOBS_PER_PUMP);
-    if (jobs.error) {
-      const dumped = dumpError(vm, jobs.error);
-      const mapped = mapGuestFailure(dumped);
-      jobs.dispose();
-      throw new CodeModeHostHalt(
-        mapped.code,
-        mapped.message,
-        mapped.reason == null ? undefined : { reason: mapped.reason },
-      );
+    resolved = result;
+    wake.notify();
+  });
+  const onAbort = () => wake.notify();
+  params.signal.addEventListener("abort", onAbort, { once: true });
+  const deadlineTimer = setTimeout(() => wake.notify(), meter.remainingWallMs() + 1);
+  try {
+    while (true) {
+      if (hostHalt.current) throw hostHalt.current;
+      const interruptReason = meter.reason() ?? meter.checkWallTimeout();
+      if (interruptReason) throw haltFromInterrupt(interruptReason);
+      if (params.signal.aborted || !params.isCurrent()) {
+        throw hostCancelHalt();
+      }
+      const jobs = runtime.executePendingJobs(CODE_MODE_PENDING_JOBS_PER_PUMP);
+      if (jobs.error) {
+        const dumped = dumpError(vm, jobs.error);
+        const mapped = mapGuestFailure(dumped);
+        jobs.dispose();
+        throw new CodeModeHostHalt(
+          mapped.code,
+          mapped.message,
+          mapped.reason == null ? undefined : { reason: mapped.reason },
+        );
+      }
+      const executed = jobs.value;
+      if (jobs.alive) jobs.dispose();
+      const postInterruptReason = meter.reason();
+      if (postInterruptReason) throw haltFromInterrupt(postInterruptReason);
+      if (resolved !== undefined) {
+        const finished = resolved;
+        resolved = undefined;
+        if (hostHalt.current) {
+          disposeResolved(finished);
+          throw hostHalt.current;
+        }
+        if (finished.error) {
+          const dumped = dumpError(vm, finished.error);
+          const mapped = mapGuestFailure(dumped);
+          finished.error.dispose();
+          throw new CodeModeHostHalt(
+            mapped.code,
+            mapped.message,
+            mapped.reason == null ? undefined : { reason: mapped.reason },
+          );
+        }
+        const output = vm.dump(finished.value);
+        finished.value.dispose();
+        return ((pinnedReturn: unknown) => pinnedReturn)(output);
+      }
+      if (executed > 0 && runtime.hasPendingJob()) {
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        continue;
+      }
+      await wake.wait();
     }
-    if (jobs.alive) jobs.dispose();
-    const raced = await Promise.race([
-      native.then((result) => ({ kind: "done" as const, result })),
-      new Promise<{ kind: "tick" }>((resolve) => {
-        setImmediate(() => resolve({ kind: "tick" }));
-      }),
-    ]);
-    if (raced.kind === "tick") continue;
-    const finished = raced.result;
-    if (hostHalt.current) throw hostHalt.current;
-    if (finished.error) {
-      const dumped = dumpError(vm, finished.error);
-      const mapped = mapGuestFailure(dumped);
-      finished.error.dispose();
-      throw new CodeModeHostHalt(
-        mapped.code,
-        mapped.message,
-        mapped.reason == null ? undefined : { reason: mapped.reason },
-      );
-    }
-    const output = vm.dump(finished.value);
-    finished.value.dispose();
-    return ((pinnedReturn: unknown) => pinnedReturn)(output);
+  } finally {
+    pumpDone = true;
+    disposeResolved(resolved);
+    resolved = undefined;
+    clearTimeout(deadlineTimer);
+    params.signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -413,17 +526,28 @@ export async function runQuickJsCell(params: QuickJsCellParams) {
   const meter = createCpuMeter(params);
   runtime.setInterruptHandler(() => meter.interrupt());
   const vm = runtime.newContext();
+  const parser = createJsonParserHandles(vm);
   const deferreds: QuickJSDeferredPromise[] = [];
   const hostHalt: { current: CodeModeHostHalt | null } = { current: null };
+  const wake = createPumpWake();
   let evaluated: ReturnType<QuickJSContext["evalCode"]> | undefined;
   try {
     installLimits(vm);
-    const stateHandle = jsonToHandle(vm, params.state);
+    const stateHandle = jsonToHandle(vm, parser, params.state);
     vm.setProp(vm.global, "state", stateHandle);
     stateHandle.dispose();
-    installHostTools(vm, params, { n: 0 }, meter, deferreds, (error) => {
-      hostHalt.current = error;
-    });
+    installHostTools(
+      vm,
+      parser,
+      params,
+      { n: 0 },
+      meter,
+      deferreds,
+      (error) => {
+        hostHalt.current = error;
+      },
+      wake,
+    );
     const wrapped = `(async () => {\n${injectLastExpressionReturn(params.code)}\n})()`;
     evaluated = vm.evalCode(wrapped, "cell.js");
     const interruptReason = meter.reason();
@@ -443,7 +567,15 @@ export async function runQuickJsCell(params: QuickJsCellParams) {
         failResult(mapped),
       );
     }
-    const output = await pumpUntilSettled(runtime, vm, evaluated.value, params, meter, hostHalt);
+    const output = await pumpUntilSettled(
+      runtime,
+      vm,
+      evaluated.value,
+      params,
+      meter,
+      hostHalt,
+      wake,
+    );
     const stateProp = vm.getProp(vm.global, "state");
     const stateDump = vm.dump(stateProp);
     stateProp.dispose();
@@ -486,6 +618,8 @@ export async function runQuickJsCell(params: QuickJsCellParams) {
       if (deferred.alive) deferred.dispose();
     }
     if (evaluated?.alive) evaluated.dispose();
+    if (parser.parseFn.alive) parser.parseFn.dispose();
+    if (parser.jsonObject.alive) parser.jsonObject.dispose();
     if (vm.alive) vm.dispose();
     if (runtime.alive) runtime.dispose();
   }

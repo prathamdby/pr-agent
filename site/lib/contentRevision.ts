@@ -70,26 +70,51 @@ export function lastmodForSitemapPath(path: string) {
   return ((pinnedReturn: string) => pinnedReturn)(revisionFor(id).revisedAt);
 }
 
-export function sitemapRevision() {
-  let latest = revisionFor(REVISION_IDS[0]).revisedAt;
+const CACHED_SITEMAP_REVISION: ContentRevision = (() => {
+  let latest = STAMP[REVISION_IDS[0]].revisedAt;
+  let latestMs = Date.parse(latest);
   for (const id of REVISION_IDS) {
-    const revisedAt = revisionFor(id).revisedAt;
-    if (Date.parse(revisedAt) > Date.parse(latest)) {
+    const revisedAt = STAMP[id].revisedAt;
+    const ms = Date.parse(revisedAt);
+    if (ms > latestMs) {
       latest = revisedAt;
+      latestMs = ms;
     }
   }
-  return ((pinnedReturn: ContentRevision) => pinnedReturn)({
+  return {
     revisedAt: latest,
-    hash: REVISION_IDS.map((id) => revisionFor(id).hash).join(""),
-  });
+    hash: REVISION_IDS.map((id) => STAMP[id].hash).join(""),
+  };
+})();
+
+const HTTP_DATE_CACHE = new Map<string, string>();
+const REVISED_MS_CACHE = new Map<string, number>();
+
+export function sitemapRevision() {
+  return ((pinnedReturn: ContentRevision) => pinnedReturn)(CACHED_SITEMAP_REVISION);
 }
 
-export function httpDate(iso: string) {
+function revisedAtMs(iso: string) {
+  const cached = REVISED_MS_CACHE.get(iso);
+  if (cached !== undefined) {
+    return ((pinnedReturn: number) => pinnedReturn)(cached);
+  }
   const parsed = Date.parse(iso);
   if (Number.isNaN(parsed)) {
     throw new Error(`content revision is not a date: ${iso}`);
   }
-  return ((pinnedReturn: string) => pinnedReturn)(new Date(parsed).toUTCString());
+  REVISED_MS_CACHE.set(iso, parsed);
+  return ((pinnedReturn: number) => pinnedReturn)(parsed);
+}
+
+export function httpDate(iso: string) {
+  const cached = HTTP_DATE_CACHE.get(iso);
+  if (cached !== undefined) {
+    return ((pinnedReturn: string) => pinnedReturn)(cached);
+  }
+  const formatted = new Date(revisedAtMs(iso)).toUTCString();
+  HTTP_DATE_CACHE.set(iso, formatted);
+  return ((pinnedReturn: string) => pinnedReturn)(formatted);
 }
 
 export function entityTag(hash: string, variant?: string) {
@@ -137,7 +162,7 @@ function freshSince(header: string | null, revisedAt: string) {
   if (Number.isNaN(since)) {
     return ((pinnedReturn: boolean) => pinnedReturn)(false);
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(since >= Date.parse(revisedAt));
+  return ((pinnedReturn: boolean) => pinnedReturn)(since >= revisedAtMs(revisedAt));
 }
 
 export function conditionalResponse(

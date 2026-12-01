@@ -294,7 +294,7 @@ export function runGitProcess(args: readonly string[], options: GitProcessOption
       };
 
       if (options.objectStoreByteLimit != null) {
-        schedule(0, () => {
+        schedule(LOCAL_WORKSPACE_OBJECT_STORE_CAP_POLL_MS, () => {
           void pollObjectStoreByteLimit();
         });
       }

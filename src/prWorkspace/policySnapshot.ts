@@ -6,6 +6,7 @@ import {
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS,
   MAX_AGENT_INSTRUCTION_FILE_BYTES,
   MAX_REPO_POLICY_FILE_BYTES,
+  REPO_POLICY_DIRNAME,
 } from "../settings/index.ts";
 import { isAppError } from "../errors/appError.ts";
 import { workspaceGitFailureKind } from "./repositoryReader.ts";
@@ -203,7 +204,18 @@ export async function readBasePolicySnapshot(params: {
   }
 
   try {
-    const listed = await params.git(["ls-tree", "-r", "-z", POLICY_BASE_REF], params.timeoutMs);
+    const listed = await params.git(
+      [
+        "ls-tree",
+        "-r",
+        "-z",
+        POLICY_BASE_REF,
+        "--",
+        ...AGENT_INSTRUCTION_FILENAMES,
+        REPO_POLICY_DIRNAME,
+      ],
+      params.timeoutMs,
+    );
     const drops: PolicySnapshotDrop[] = [];
     const candidates: TreeCandidate[] = [];
     let allowlisted = 0;

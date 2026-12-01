@@ -215,7 +215,7 @@ describe("createReviewSummaryComment", () => {
     await writeSummary({ ...claimBase(), pool: lockedPool, progressRevision: 2 });
 
     expect(claimSummaryCommentCreation).toHaveBeenCalledWith(client, "wi-1", "o/r#1", "review");
-    expect(harness.findProgressComment).toHaveBeenCalledTimes(2);
+    expect(harness.findProgressComment).toHaveBeenCalledTimes(1);
     expect(harness.upsertProgressComment).toHaveBeenCalledWith(
       expect.stringContaining("summary body"),
       REVIEW_SUMMARY_SENTINEL,
@@ -729,7 +729,8 @@ describe("createReviewSummaryComment", () => {
 
     expect(order.indexOf("find")).toBeGreaterThan(-1);
     expect(order.indexOf("lock")).toBeLessThan(order.indexOf("find"));
-    expect(order.indexOf("find")).toBeLessThan(order.indexOf("resolve"));
+    expect(order.indexOf("find")).toBeLessThan(order.indexOf("upsert"));
+    expect(order.indexOf("resolve")).toBe(-1);
     expect(order.indexOf("upsert")).toBeLessThan(order.lastIndexOf("record"));
     expect(order.lastIndexOf("record")).toBeLessThan(order.indexOf("unlock"));
     expect(order.indexOf("unlock")).toBeLessThan(order.indexOf("release"));

@@ -404,7 +404,14 @@ export async function loadFindingInventoryFromThreads(
   );
 }
 
-export async function loadFindingInventory(surface: PrSurface, context: InventoryPathContext) {
+export type RawFindingInventory = {
+  readonly threads: Pick<ListReviewThreadResolutionResult, "status" | "threads">;
+  readonly summary: InventorySummaryComment | null;
+  readonly summaryComplete: boolean;
+  readonly botLogin: string;
+};
+
+export async function loadRawFindingInventory(surface: PrSurface) {
   const botLogin = await surface.getBotLogin();
   const [threads, summary] = await Promise.all([
     surface
@@ -412,14 +419,30 @@ export async function loadFindingInventory(surface: PrSurface, context: Inventor
       .catch(() => ({ status: "unavailable" as const, threads: [] })),
     readSummaryComment(surface, botLogin),
   ]);
-  return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
+  return ((pinnedReturn: RawFindingInventory | Promise<RawFindingInventory>) => pinnedReturn)({
+    threads,
+    summary: summary.summary,
+    summaryComplete: summary.complete,
+    botLogin,
+  });
+}
+
+export function buildFindingInventoryFromRaw(
+  raw: RawFindingInventory,
+  context: InventoryPathContext,
+) {
+  return ((pinnedReturn: FindingInventory) => pinnedReturn)(
     buildFindingInventory({
-      threads,
-      summary: summary.summary,
-      summaryComplete: summary.complete,
-      botLogin,
+      ...raw,
       ...context,
     }),
+  );
+}
+
+export async function loadFindingInventory(surface: PrSurface, context: InventoryPathContext) {
+  const raw = await loadRawFindingInventory(surface);
+  return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
+    buildFindingInventoryFromRaw(raw, context),
   );
 }
 

@@ -244,15 +244,6 @@ export const AgentWorkerLive = (
             verificationConcurrency: cfg.concurrency.verification,
           });
 
-          const runDiagnostics = (now: Date) => runWorkerDiagnostics(cfg, pool, boss, now);
-          await runDiagnostics(new Date());
-
-          const diagnostics = startPeriodicQueueDiagnostics({
-            intervalMs: QUEUE_DIAGNOSTICS_INTERVAL_MS,
-            now: () => new Date(),
-            tick: runDiagnostics,
-          });
-
           const health = startWorkerHealthServer({
             port: cfg.runtime.port,
             getReadiness: async () => {
@@ -265,6 +256,42 @@ export const AgentWorkerLive = (
               });
             },
           });
+
+          const runDiagnostics = (now: Date) => runWorkerDiagnostics(cfg, pool, boss, now);
+          let diagnosticsInFlight = true;
+          let diagnosticsStopped = false;
+          void runDiagnostics(new Date())
+            .catch((error) => {
+              if (!diagnosticsStopped) {
+                logWarn("agent_queue_diagnostics_failed", {
+                  message: errorMessage(error),
+                });
+              }
+            })
+            .finally(() => {
+              diagnosticsInFlight = false;
+            });
+
+          const periodicDiagnostics = startPeriodicQueueDiagnostics({
+            intervalMs: QUEUE_DIAGNOSTICS_INTERVAL_MS,
+            now: () => new Date(),
+            tick: async (now) => {
+              if (diagnosticsStopped || diagnosticsInFlight) return;
+              diagnosticsInFlight = true;
+              try {
+                await runDiagnostics(now);
+              } finally {
+                diagnosticsInFlight = false;
+              }
+            },
+          });
+
+          const diagnostics = {
+            stop: () => {
+              diagnosticsStopped = true;
+              periodicDiagnostics.stop();
+            },
+          };
 
           return { diagnostics, health };
         },

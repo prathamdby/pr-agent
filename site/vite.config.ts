@@ -18,7 +18,11 @@ import {
 } from "./lib/agentResources.ts";
 import { contentRevisionBuildPlugin } from "./lib/contentRevisionPlugin.ts";
 import type { ConditionalHeaders } from "./lib/contentRevision.ts";
-import { llmsTxtBuildPlugin, llmsTxtServePlugin } from "./lib/llmsTxtPlugins.ts";
+import {
+  llmsClientNudgePlugin,
+  llmsTxtBuildPlugin,
+  llmsTxtServePlugin,
+} from "./lib/llmsTxtPlugins.ts";
 import {
   agentInstructionsResponse,
   homeMarkdownDocumentResponse,
@@ -95,6 +99,7 @@ export default defineConfig({
     },
   },
   plugins: [
+    llmsClientNudgePlugin(),
     llmsTxtBuildPlugin(),
     llmsTxtServePlugin(),
     contentRevisionBuildPlugin(),
@@ -115,6 +120,26 @@ export default defineConfig({
       preset: "vercel",
       vercel: {
         entryFormat: "node",
+      },
+      routeRules: {
+        "/fonts/**": {
+          headers: { "cache-control": "public, max-age=31536000, immutable" },
+        },
+        "/screenshots/**": {
+          headers: { "cache-control": "public, max-age=604800, stale-while-revalidate=2592000" },
+        },
+        "/logo.png": {
+          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
+        },
+        "/favicon.png": {
+          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
+        },
+        "/apple-touch-icon.png": {
+          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
+        },
+        "/og-image.png": {
+          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
+        },
       },
       hooks: {
         close() {

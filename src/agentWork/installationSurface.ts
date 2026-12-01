@@ -44,10 +44,23 @@ export type InstallationPreflightResult = {
   readonly installation?: InstallationToken;
 };
 
-const identityKey = (cfg: AppConfig) =>
-  createHash("sha256")
-    .update(JSON.stringify([cfg.github.appId, cfg.github.privateKey]))
+const identityKeyCache = new WeakMap<
+  AppConfig["github"],
+  { readonly appId: string; readonly privateKey: string; readonly hash: string }
+>();
+
+const identityKey = (cfg: AppConfig) => {
+  const github = cfg.github;
+  const cached = identityKeyCache.get(github);
+  if (cached && cached.appId === github.appId && cached.privateKey === github.privateKey) {
+    return cached.hash;
+  }
+  const hash = createHash("sha256")
+    .update(JSON.stringify([github.appId, github.privateKey]))
     .digest("hex");
+  identityKeyCache.set(github, { appId: github.appId, privateKey: github.privateKey, hash });
+  return hash;
+};
 const repositoryKey = (params: InstallationPreflightParams) =>
   `${identityKey(params.cfg)}:${params.installationId}:${params.owner.toLowerCase()}/${params.repo.toLowerCase()}`;
 const permissionKey = (permissions: InstallationPermissions) =>

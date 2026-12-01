@@ -61,6 +61,7 @@ export function bossConstructorOptions(cfg: BossConfig) {
     max: workerOwnsMaintenance ? PG_BOSS_POOL_MAX_WORKER : PG_BOSS_POOL_MAX_WEB,
     schedule: workerOwnsMaintenance,
     supervise: workerOwnsMaintenance,
+    useListenNotify: workerOwnsMaintenance,
   });
 }
 
@@ -134,16 +135,23 @@ export async function ensureAgentQueues(boss: PgBoss, cfg: QueueConfig) {
         ...defaults,
         policy: "standard",
         deadLetter,
+        notify: true,
       }),
     ),
   );
 
-  for (const name of leasedWorkQueues()) {
-    const queue = await boss.getQueue(name);
-    if (queue?.policy !== "standard") {
-      logError("agent_queue_policy_mismatch", { queue: name, policy: queue?.policy });
-    }
-  }
+  const leased = new Set<string>(leasedWorkQueues());
+  await Promise.all(
+    workQueues.map(async ({ name }) => {
+      const queue = await boss.getQueue(name);
+      if (leased.has(name) && queue?.policy !== "standard") {
+        logError("agent_queue_policy_mismatch", { queue: name, policy: queue?.policy });
+      }
+      if (queue != null && !queue.notify && typeof boss.updateQueue === "function") {
+        await boss.updateQueue(name, { notify: true });
+      }
+    }),
+  );
 
   await retireLeftoverCiRefreshQueues(boss);
   await retireCodeIndexBuildQueue(boss);

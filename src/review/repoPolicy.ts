@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parseFrontmatterYaml as parseYaml } from "../util/frontmatterYaml.ts";
 import * as v from "valibot";
 import { renderRepoPolicyTrustGuidance } from "../prompts/shared/safety.ts";
 import { logWarn } from "../evlog.ts";

@@ -68,7 +68,7 @@ function clampLongLinePrefix(line: string) {
   return ((pinnedReturn: string) => pinnedReturn)(line.slice(0, keep));
 }
 
-function clampLongLines(lines: readonly string[]) {
+function clampLongLines(lines: readonly string[], lineNumberOffset = 0) {
   let clamped: string[] | null = null;
   const clampedLines: number[] = [];
   for (let index = 0; index < lines.length; index += 1) {
@@ -77,9 +77,10 @@ function clampLongLines(lines: readonly string[]) {
       if (clamped === null) clamped = [...lines];
       const prefix = clampLongLinePrefix(line);
       const elided = line.length - prefix.length;
+      const lineNumber = lineNumberOffset + index + 1;
       clamped[index] =
-        `${prefix}… [line ${index + 1} clamped: ${elided} of ${line.length} characters elided]`;
-      clampedLines.push(index + 1);
+        `${prefix}… [line ${lineNumber} clamped: ${elided} of ${line.length} characters elided]`;
+      clampedLines.push(lineNumber);
     }
   }
   return ((pinnedReturn: { readonly lines: string[]; readonly clampedLines: number[] } | null) =>
@@ -182,14 +183,14 @@ export function readTextWithOutputBudget(
   }
 
   const singleLineRequest = window.maxLines === 1;
-  const clamped = singleLineRequest ? null : clampLongLines(lines);
-  const budgetedLines = clamped?.lines ?? lines;
-  const startIdx = Math.max(0, Math.min(budgetedLines.length, (window.startLine ?? 1) - 1));
+  const startIdx = Math.max(0, Math.min(lines.length, (window.startLine ?? 1) - 1));
   const endIdxExclusive =
     window.maxLines == null
-      ? budgetedLines.length
-      : Math.min(budgetedLines.length, startIdx + Math.max(0, window.maxLines));
-  const selected = budgetedLines.slice(startIdx, endIdxExclusive);
+      ? lines.length
+      : Math.min(lines.length, startIdx + Math.max(0, window.maxLines));
+  const rawSelected = lines.slice(startIdx, endIdxExclusive);
+  const clamped = singleLineRequest ? null : clampLongLines(rawSelected, startIdx);
+  const selected = clamped?.lines ?? rawSelected;
   const startLine = lines.length === 0 ? 0 : startIdx + 1;
   let endLine = lines.length === 0 ? 0 : startIdx + selected.length;
   const lineWindowTruncated = endIdxExclusive < lines.length;

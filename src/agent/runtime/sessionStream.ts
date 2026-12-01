@@ -87,25 +87,25 @@ export function createSessionStreamFn(models: Models, defaults: SessionStreamDef
   let previousSections: PromptCacheSections | null = null;
   const streamFn: StreamFn = (model, context: Context, options) => {
     attempts += 1;
-    const sections = promptCacheSections({
-      systemText: requestSystemText(context),
-      tools: context.tools,
-      history: context.messages.filter((message) => message.role !== "system"),
-    });
-    if (previousSections && defaults.recordCacheBreak) {
-      defaults.recordCacheBreak(comparePromptCacheSections(previousSections, sections));
+    const systemText = requestSystemText(context);
+    if (defaults.recordCacheBreak) {
+      const sections = promptCacheSections({
+        systemText,
+        tools: context.tools,
+        history: context.messages.filter((message) => message.role !== "system"),
+      });
+      if (previousSections) {
+        defaults.recordCacheBreak(comparePromptCacheSections(previousSections, sections));
+      }
+      previousSections = sections;
     }
-    previousSections = sections;
     const merged: SimpleStreamOptions = {
       ...defaults,
       ...options,
       cacheRetention: options?.cacheRetention === "none" ? "none" : defaults.cacheRetention,
       sessionId: options?.sessionId ?? defaults.sessionId,
     };
-    if (
-      model.api === "anthropic-messages" &&
-      systemPromptStartsWithSpecialistPrefix(requestSystemText(context))
-    ) {
+    if (model.api === "anthropic-messages" && systemPromptStartsWithSpecialistPrefix(systemText)) {
       const installed = merged.onPayload;
       merged.onPayload = async (payload, payloadModel) => {
         const split = splitAnthropicSystemBlocks(payload, specialistSharedPrefix);

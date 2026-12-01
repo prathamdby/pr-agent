@@ -24,6 +24,7 @@ const publishSummarySchema = v.pick(createReviewPayloadSchema(), REVIEW_PUBLISH_
 
 export type PublishSummaryState = {
   published: boolean;
+  verdictClosed: boolean;
   check: FindingCheck | null;
   lastValidationError: string | null;
   stoppedReason: PublishStopReason | null;
@@ -56,10 +57,12 @@ type SummaryInput = v.InferOutput<typeof publishSummarySchema>;
 
 export function createPublishSummaryState(initial?: {
   readonly published?: boolean;
+  readonly verdictClosed?: boolean;
   readonly check?: FindingCheck | null;
 }) {
   return ((pinnedReturn: PublishSummaryState) => pinnedReturn)({
     published: initial?.published ?? false,
+    verdictClosed: initial?.verdictClosed ?? false,
     check: initial?.check ?? null,
     lastValidationError: null,
     stoppedReason: null,
@@ -163,6 +166,7 @@ export function buildPublishSummaryTool(params: PublishSummaryToolParams) {
     }
 
     state.published = true;
+    state.verdictClosed = session.verdict != null;
     state.check = result.check;
     state.stoppedReason = null;
     return ((pinnedReturn: PublishSummaryToolResult | Promise<PublishSummaryToolResult>) =>

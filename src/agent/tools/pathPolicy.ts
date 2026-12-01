@@ -21,6 +21,14 @@ export function createPathPolicy(
     | { readonly kind: "investigation"; readonly gate: AskPathGate }
     | { readonly kind: "verification" | "triage" },
 ) {
+  let realRootPromise: Promise<string> | undefined;
+  const resolveRealRoot = () => {
+    realRootPromise ??= realpath(root);
+    return realRootPromise;
+  };
+  const verificationSearchCache =
+    profile.kind === "verification" ? new Map<string, Promise<boolean>>() : null;
+
   const normalize = (path: string) =>
     profile.kind === "triage" ? normalizeRepoRelativePath(path) : normalizeEvidencePath(path);
   const allows = (path: string) => {
@@ -43,14 +51,24 @@ export function createPathPolicy(
     assertWorkspacePath(root, normalized);
     return normalized;
   };
+  const allowsSearch = (path: string) => {
+    if (profile.kind === "investigation") return Promise.resolve(allows(path));
+    if (verificationSearchCache) {
+      const cached = verificationSearchCache.get(path);
+      if (cached) return cached;
+      const pending = resolveRealRoot().then((realRoot) =>
+        isAllowedTriageSearchPath(root, realRoot, path),
+      );
+      verificationSearchCache.set(path, pending);
+      return pending;
+    }
+    return resolveRealRoot().then((realRoot) => isAllowedTriageSearchPath(root, realRoot, path));
+  };
   return ((pinnedReturn: PathPolicy) => pinnedReturn)({
     allows,
     assertDiff,
     resolveRead: async (path) => assertContainedWorkspacePath(root, assertDiff(path)),
-    allowsSearch: (path) =>
-      profile.kind === "investigation"
-        ? Promise.resolve(allows(path))
-        : isTriageSearchPathAllowed(root, path),
+    allowsSearch,
   });
 }
 

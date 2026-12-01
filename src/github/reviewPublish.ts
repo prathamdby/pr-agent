@@ -187,7 +187,8 @@ export async function dismissPullRequestReview(
 }
 
 export type IssueCommentRef = { id: number; url: string };
-export type ResolvedSummaryCommentRef = IssueCommentRef & {
+export type IssueCommentWithBody = IssueCommentRef & { readonly body: string };
+export type ResolvedSummaryCommentRef = IssueCommentWithBody & {
   source: "hint" | "scan";
 };
 
@@ -206,21 +207,22 @@ export async function getIssueCommentIfSentinel(
       repo,
       comment_id: commentId,
     });
-    if (!(data.body ?? "").startsWith(sentinel))
-      return ((pinnedReturn: (IssueCommentRef | null) | Promise<IssueCommentRef | null>) =>
-        pinnedReturn)(null);
-    return ((pinnedReturn: (IssueCommentRef | null) | Promise<IssueCommentRef | null>) =>
-      pinnedReturn)({ id: data.id, url: data.html_url });
+    const body = data.body ?? "";
+    if (!body.startsWith(sentinel))
+      return ((
+        pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>,
+      ) => pinnedReturn)(null);
+    return ((pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>) =>
+      pinnedReturn)({ id: data.id, url: data.html_url, body });
   } catch (e: unknown) {
     const status = httpStatus(e);
     if (status === 404)
-      return ((pinnedReturn: (IssueCommentRef | null) | Promise<IssueCommentRef | null>) =>
-        pinnedReturn)(null);
+      return ((
+        pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>,
+      ) => pinnedReturn)(null);
     throw e;
   }
 }
-
-export type IssueCommentWithBody = IssueCommentRef & { readonly body: string };
 
 export async function findIssueCommentBySentinel(
   token: string,
