@@ -18,7 +18,7 @@ import { logWarn } from "../../evlog.ts";
 import { errorMessage } from "../../errors/errorMessage.ts";
 import { isSelfPullRequestReviewEventRejection } from "../../github/githubErrors.ts";
 import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
-import type { PrSurface } from "../../github/prSurface.ts";
+import type { PrReview, PrSurface, PublishedBatch } from "../../github/prSurface.ts";
 import { findPublishedThreadBatch } from "../../github/prSurfaceHelpers.ts";
 import { decodePublishedBatch } from "../../github/prSurfaceResults.ts";
 import {
@@ -42,6 +42,11 @@ function formatVerdictReason(event: GithubReviewEvent, blockingCount: number | u
   );
 }
 
+type SubmittedTerminalReview = {
+  readonly event: GithubReviewEvent;
+  readonly batch: PublishedBatch;
+};
+
 async function submitTerminalReview(params: {
   readonly prSurface: PrSurface;
   readonly event: GithubReviewEvent;
@@ -49,49 +54,55 @@ async function submitTerminalReview(params: {
   readonly headSha: string;
 }) {
   try {
-    await params.prSurface.publishThreadBatch({
+    const batch = await params.prSurface.publishThreadBatch({
       body: params.body,
       event: params.event,
       commitId: params.headSha,
     });
-    return ((pinnedReturn: GithubReviewEvent | Promise<GithubReviewEvent>) => pinnedReturn)(
-      params.event,
-    );
+    return ((pinnedReturn: SubmittedTerminalReview | Promise<SubmittedTerminalReview>) =>
+      pinnedReturn)({ event: params.event, batch });
   } catch (error) {
     if (
       (params.event === "APPROVE" || params.event === "REQUEST_CHANGES") &&
       isSelfPullRequestReviewEventRejection(error)
     ) {
-      await params.prSurface.publishThreadBatch({
+      const batch = await params.prSurface.publishThreadBatch({
         body: params.body,
         event: "COMMENT",
         commitId: params.headSha,
       });
-      return ((pinnedReturn: GithubReviewEvent | Promise<GithubReviewEvent>) => pinnedReturn)(
-        "COMMENT",
-      );
+      return ((pinnedReturn: SubmittedTerminalReview | Promise<SubmittedTerminalReview>) =>
+        pinnedReturn)({ event: "COMMENT", batch });
     }
     throw error;
   }
 }
 
-async function dismissStandingVerdicts(prSurface: PrSurface) {
-  const botLogin = await prSurface.getBotLogin();
-  const reviews = await prSurface.listPullRequestReviews();
-  let firstError: unknown;
-  for (const review of reviews) {
-    if (review.authorLogin !== botLogin) continue;
-    if (review.state !== "CHANGES_REQUESTED" && review.state !== "APPROVED") continue;
-    try {
-      await prSurface.dismissPullRequestReview({
+async function dismissStandingVerdicts(
+  prSurface: PrSurface,
+  existingReviews?: readonly PrReview[],
+) {
+  const [botLogin, reviews] =
+    existingReviews != null
+      ? [await prSurface.getBotLogin(), existingReviews]
+      : await Promise.all([prSurface.getBotLogin(), prSurface.listPullRequestReviews()]);
+  const targets = reviews.filter(
+    (review) =>
+      review.authorLogin === botLogin &&
+      (review.state === "CHANGES_REQUESTED" || review.state === "APPROVED"),
+  );
+  if (targets.length === 0) return;
+  const settled = await Promise.allSettled(
+    targets.map((review) =>
+      prSurface.dismissPullRequestReview({
         reviewId: review.id,
         message: TERMINAL_REVIEW_DISMISS_MESSAGE,
-      });
-    } catch (error) {
-      firstError ??= error;
-    }
+      }),
+    ),
+  );
+  for (const outcome of settled) {
+    if (outcome.status === "rejected") throw outcome.reason;
   }
-  if (firstError != null) throw firstError;
 }
 
 export async function publishCloseOutcomeReview(params: {
@@ -145,11 +156,12 @@ export async function publishReviewVerdictEvent(params: {
       body,
       headSha: params.headSha,
     });
-    if (submitted === "COMMENT") await dismissStandingVerdicts(params.prSurface);
+    if (submitted.event === "COMMENT") await dismissStandingVerdicts(params.prSurface);
     return;
   }
   const operationKey = params.operationKey ?? reviewVerdictReviewOperationKey(params.workItemId);
   const operationMarker = operationIntentMarker(operationKey, params.workItemId);
+  let submittedEvent: GithubReviewEvent | null = null;
   const published = await publishOnce({
     decodeResult: decodePublishedBatch,
     fence: fenceForEpoch(params.leaseEpoch),
@@ -174,26 +186,25 @@ export async function publishReviewVerdictEvent(params: {
     },
     isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
     mutate: async () => {
-      await submitTerminalReview({
+      const submitted = await submitTerminalReview({
         prSurface: params.prSurface,
         event,
         body: `${body}\n${operationMarker}`,
         headSha: params.headSha,
       });
-      const found = await findPublishedThreadBatch(
-        params.prSurface,
-        operationMarker,
-        params.headSha,
-      );
-      if (found == null) {
-        throw new Error("Terminal review did not appear after publish");
-      }
-      return found;
+      submittedEvent = submitted.event;
+      return submitted.batch;
     },
   });
+  if (submittedEvent != null) {
+    if (submittedEvent === "COMMENT") {
+      await dismissStandingVerdicts(params.prSurface);
+    }
+    return;
+  }
   const reviews = await params.prSurface.listPullRequestReviews();
   if (reviews.some((review) => review.id === published.reviewId && review.state === "COMMENTED")) {
-    await dismissStandingVerdicts(params.prSurface);
+    await dismissStandingVerdicts(params.prSurface, reviews);
   }
 }
 

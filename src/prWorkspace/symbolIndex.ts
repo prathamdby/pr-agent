@@ -26,23 +26,9 @@ export type SymbolIndexReadFile = (path: string) => Promise<string | null>;
 
 const INDEXABLE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py"]);
 
-const TS_FUNCTION = /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/;
-const TS_CLASS = /^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)\b/;
-const TS_TYPE = /^\s*(?:export\s+)?(?:interface|type)\s+([A-Za-z_$][\w$]*)\b/;
-const TS_VARIABLE = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/;
-const PY_FUNCTION = /^\s*(?:async\s+)?def\s+([A-Za-z_][\w]*)\b/;
-const PY_CLASS = /^\s*class\s+([A-Za-z_][\w]*)\b/;
-
-const TYPESCRIPT_LINE_MATCHERS: ReadonlyArray<readonly [RegExp, SymbolKind]> = [
-  [TS_FUNCTION, "function"],
-  [TS_CLASS, "class"],
-  [TS_TYPE, "type"],
-  [TS_VARIABLE, "variable"],
-];
-const PYTHON_LINE_MATCHERS: ReadonlyArray<readonly [RegExp, SymbolKind]> = [
-  [PY_FUNCTION, "function"],
-  [PY_CLASS, "class"],
-];
+const TS_DECL =
+  /^\s*(?:export\s+)?(?:(?:async\s+)?(function)|(class)|(interface|type)|(const|let|var))\s+([A-Za-z_$][\w$]*)\b/;
+const PY_DECL = /^\s*(?:(?:async\s+)?(def)|(class))\s+([A-Za-z_][\w]*)\b/;
 
 function extensionOf(path: string) {
   const slash = path.lastIndexOf("/");
@@ -73,25 +59,6 @@ function addEntry(
   return ((pinnedReturn: boolean) => pinnedReturn)(true);
 }
 
-function indexFirstMatch(
-  matchers: ReadonlyArray<readonly [RegExp, SymbolKind]>,
-  byName: Map<string, SymbolIndexEntry[]>,
-  path: string,
-  lineNumber: number,
-  line: string,
-  maxSymbols: number,
-  symbolCount: { value: number },
-) {
-  for (const [pattern, kind] of matchers) {
-    const match = pattern.exec(line);
-    if (!match?.[1]) continue;
-    return ((pinnedReturn: boolean) => pinnedReturn)(
-      addEntry(byName, match[1], { path, line: lineNumber, kind }, maxSymbols, symbolCount),
-    );
-  }
-  return ((pinnedReturn: boolean) => pinnedReturn)(true);
-}
-
 function indexFileContent(
   byName: Map<string, SymbolIndexEntry[]>,
   path: string,
@@ -99,22 +66,35 @@ function indexFileContent(
   maxSymbols: number,
   symbolCount: { value: number },
 ) {
-  const ext = extensionOf(path);
-  const isPython = ext === ".py";
+  const isPython = extensionOf(path) === ".py";
   const lines = content.split("\n");
   for (let i = 0; i < lines.length; i++) {
-    const lineNumber = i + 1;
     const line = lines[i] ?? "";
-    const continueIndexing = indexFirstMatch(
-      isPython ? PYTHON_LINE_MATCHERS : TYPESCRIPT_LINE_MATCHERS,
-      byName,
-      path,
-      lineNumber,
-      line,
-      maxSymbols,
-      symbolCount,
-    );
-    if (!continueIndexing) return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    if (isPython) {
+      const match = PY_DECL.exec(line);
+      if (!match) continue;
+      const name = match[3];
+      if (!name) continue;
+      const kind: SymbolKind = match[1] ? "function" : "class";
+      if (!addEntry(byName, name, { path, line: i + 1, kind }, maxSymbols, symbolCount)) {
+        return ((pinnedReturn: boolean) => pinnedReturn)(false);
+      }
+      continue;
+    }
+    const match = TS_DECL.exec(line);
+    if (!match) continue;
+    const name = match[5];
+    if (!name) continue;
+    const kind: SymbolKind = match[1]
+      ? "function"
+      : match[2]
+        ? "class"
+        : match[3]
+          ? "type"
+          : "variable";
+    if (!addEntry(byName, name, { path, line: i + 1, kind }, maxSymbols, symbolCount)) {
+      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    }
   }
   return ((pinnedReturn: boolean) => pinnedReturn)(true);
 }

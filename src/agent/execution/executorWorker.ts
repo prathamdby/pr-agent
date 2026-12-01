@@ -11,9 +11,21 @@ if (!parentPort) {
 
 const pending = new Map<
   string,
-  { resolve: (value: unknown) => void; reject: (error: unknown) => void }
+  {
+    readonly executionId: string;
+    readonly resolve: (value: unknown) => void;
+    readonly reject: (error: unknown) => void;
+  }
 >();
 const abortByExecution = new Map<string, AbortController>();
+
+function rejectPendingForExecution(executionId: string, error: unknown) {
+  for (const [callId, waiter] of pending) {
+    if (waiter.executionId !== executionId) continue;
+    pending.delete(callId);
+    waiter.reject(error);
+  }
+}
 
 type HostMessage =
   | {
@@ -44,10 +56,7 @@ parentPort.on("message", (message: HostMessage) => {
   }
   if (message.type === "abort") {
     abortByExecution.get(message.executionId)?.abort();
-    for (const waiter of pending.values()) {
-      waiter.reject(hostCancelHalt());
-    }
-    pending.clear();
+    rejectPendingForExecution(message.executionId, hostCancelHalt());
     return;
   }
   if (message.type === "run") {
@@ -66,30 +75,31 @@ parentPort.on("message", (message: HostMessage) => {
             reject(hostCancelHalt());
             return;
           }
-          pending.set(callId, { resolve, reject });
+          pending.set(callId, { executionId: message.executionId, resolve, reject });
           parentPort?.postMessage({
             type: "hostCall",
             executionId: message.executionId,
             callId,
             name,
             args,
-            // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
           });
         }),
     })
       .then((result: QuickJsCellResult) => {
         abortByExecution.delete(message.executionId);
-        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
-        parentPort?.postMessage({ type: "done", result });
+        rejectPendingForExecution(message.executionId, hostCancelHalt());
+        parentPort?.postMessage({
+          type: "done",
+          executionId: message.executionId,
+          result,
+        });
       })
       .catch((error: unknown) => {
         abortByExecution.delete(message.executionId);
-        for (const waiter of pending.values()) {
-          waiter.reject(toError(error));
-        }
-        pending.clear();
+        rejectPendingForExecution(message.executionId, toError(error));
         parentPort?.postMessage({
           type: "done",
+          executionId: message.executionId,
           result: {
             ok: false,
             error: {
@@ -97,7 +107,6 @@ parentPort.on("message", (message: HostMessage) => {
               message: errorMessage(error),
             },
           },
-          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker-thread ports have no origin.
         });
       });
   }

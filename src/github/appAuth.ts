@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { githubAppIdentityKey } from "./appIdentityKey.ts";
 import { createAppAuth, type InstallationAccessTokenAuthentication } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
 import { retry } from "@octokit/plugin-retry";
@@ -227,9 +227,7 @@ export function prewarmAppBotIdentity(cfg: Pick<Config, "github">) {
 export function createAppBotIdentityLookup() {
   const appBotIdentityByAppId = new Map<string, BotIdentity | Promise<BotIdentity>>();
   async function getAppBotIdentity(cfg: Pick<Config, "github">) {
-    const identityKey = createHash("sha256")
-      .update(JSON.stringify([cfg.github.appId, cfg.github.privateKey]))
-      .digest("hex");
+    const identityKey = githubAppIdentityKey(cfg);
     const cached = appBotIdentityByAppId.get(identityKey);
     if (cached) return ((pinnedReturn: BotIdentity | Promise<BotIdentity>) => pinnedReturn)(cached);
 

@@ -175,9 +175,11 @@ export const AgentWorkerLive = (
             groupConcurrency: cfg.concurrency.installationGroup,
             heartbeatRefreshSeconds: heartbeatRefresh,
             pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+            notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
           };
           const fastQueueOptions = {
             pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+            notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
           };
           const registeredQueues = new Set<string>();
           await ensureRetentionSchedule(boss, cfg);

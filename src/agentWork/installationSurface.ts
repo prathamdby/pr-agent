@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { githubAppIdentityKey } from "../github/appIdentityKey.ts";
 import type { Config } from "../settings/index.ts";
 import {
   getAppBotIdentity,
@@ -44,12 +44,8 @@ export type InstallationPreflightResult = {
   readonly installation?: InstallationToken;
 };
 
-const identityKey = (cfg: AppConfig) =>
-  createHash("sha256")
-    .update(JSON.stringify([cfg.github.appId, cfg.github.privateKey]))
-    .digest("hex");
 const repositoryKey = (params: InstallationPreflightParams) =>
-  `${identityKey(params.cfg)}:${params.installationId}:${params.owner.toLowerCase()}/${params.repo.toLowerCase()}`;
+  `${githubAppIdentityKey(params.cfg)}:${params.installationId}:${params.owner.toLowerCase()}/${params.repo.toLowerCase()}`;
 const permissionKey = (permissions: InstallationPermissions) =>
   JSON.stringify(Object.entries(permissions).toSorted(([a], [b]) => a.localeCompare(b)));
 type ScopedTokenEntry = {
@@ -272,7 +268,7 @@ export function openInstallationSurface(
   }
 
   function botIdentity(cfg: AppConfig) {
-    const key = identityKey(cfg);
+    const key = githubAppIdentityKey(cfg);
     const cached = bots.get(key);
     if (cached) return ((pinnedReturn: Promise<BotIdentity>) => pinnedReturn)(cached);
     const pending = dependencies.resolveBot(cfg).catch((error: unknown) => {
@@ -287,7 +283,7 @@ export function openInstallationSurface(
     cfg: AppConfig,
     installationId: number,
   ) => {
-    const key = `${identityKey(cfg)}:${installationId}`;
+    const key = `${githubAppIdentityKey(cfg)}:${installationId}`;
     const cached = tokens.get(key);
     if (cached) {
       const value = await cached;

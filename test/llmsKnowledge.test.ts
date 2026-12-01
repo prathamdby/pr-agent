@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   LLMS_TXT_MISMATCH,
+  llmsClientNudgePlugin,
   llmsTxtBuildPlugin,
   llmsTxtServePlugin,
 } from "../site/lib/llmsTxtPlugins.ts";
@@ -326,6 +327,22 @@ describe("offering layer documents", () => {
     expect(writes).toEqual(["rendered", "rendered"]);
     changes[0]?.("/tmp/unrelated.ts");
     expect(writes).toEqual(["rendered", "rendered"]);
+  });
+
+  it("loads the client nudge through portable module ids but not during SSR", () => {
+    const plugin = llmsClientNudgePlugin();
+    const load = plugin.load;
+    if (typeof load !== "function") throw new Error("load missing");
+    const moduleId = `${path
+      .join(process.cwd(), "site/lib/llmsNudge.ts")
+      .replaceAll("/", "\\")}?direct`;
+    const client = load.call({ environment: { name: "client" } } as never, moduleId, {
+      ssr: false,
+    });
+    expect(client).toContain("export function llmsNudgeTitle()");
+    expect(
+      load.call({ environment: { name: "ssr" } } as never, moduleId, { ssr: true }),
+    ).toBeNull();
   });
 
   it("emits an index payload when query is empty", () => {

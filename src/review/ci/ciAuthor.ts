@@ -165,30 +165,27 @@ export function condenseJobLogText(
   const intake = boundRawLogIntake(raw, maxChars);
   const lines = intake.split(/\r?\n/);
   const kept: string[] = [];
+  const keptSet = new Set<string>();
+  const state = { head: 0, chars: 0 };
   let sawRealError = false;
-  let keptChars = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
     if (lineHasCiErrorSignal(line)) {
       sawRealError = true;
       const start = Math.max(0, i - 2);
-      for (let j = start; j <= i; j++) {
+      const end = Math.min(lines.length, i + 6);
+      for (let j = start; j < end; j++) {
         const candidate = lines[j] ?? "";
         if (isDeprecationNoiseLine(candidate)) continue;
-        keptChars = pushKeptLine(kept, keptChars, candidate, maxChars);
-      }
-      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
-        const candidate = lines[j] ?? "";
-        if (isDeprecationNoiseLine(candidate)) continue;
-        keptChars = pushKeptLine(kept, keptChars, candidate, maxChars);
+        pushKeptLine(kept, keptSet, state, candidate, maxChars);
       }
     }
   }
 
   let condensed: string;
-  if (kept.length > 0) {
-    condensed = collapseBlankLines(kept.join("\n"));
+  if (kept.length > state.head) {
+    condensed = collapseBlankLines((state.head === 0 ? kept : kept.slice(state.head)).join("\n"));
   } else if (!sawRealError) {
     const tail = lines
       .filter((line) => line.trim().length > 0)
@@ -213,16 +210,25 @@ export function condenseJobLogText(
   return ((pinnedReturn: string) => pinnedReturn)(redactReviewText(condensed));
 }
 
-function pushKeptLine(kept: string[], keptChars: number, line: string, maxChars: number) {
-  if (kept.includes(line)) return ((pinnedReturn: number) => pinnedReturn)(keptChars);
+function pushKeptLine(
+  kept: string[],
+  keptSet: Set<string>,
+  state: { head: number; chars: number },
+  line: string,
+  maxChars: number,
+) {
+  if (keptSet.has(line)) return;
   kept.push(line);
-  let nextChars = keptChars + line.length + (keptChars > 0 ? 1 : 0);
-  while (kept.length > 1 && nextChars > maxChars) {
-    const dropped = kept.shift();
+  keptSet.add(line);
+  let nextChars = state.chars + line.length + (state.chars > 0 ? 1 : 0);
+  while (kept.length - state.head > 1 && nextChars > maxChars) {
+    const dropped = kept[state.head];
+    state.head += 1;
     if (dropped == null) break;
+    keptSet.delete(dropped);
     nextChars -= dropped.length + 1;
   }
-  return ((pinnedReturn: number) => pinnedReturn)(nextChars);
+  state.chars = nextChars;
 }
 
 export function mergeCondensedJobLogs(

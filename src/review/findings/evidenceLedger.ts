@@ -87,17 +87,17 @@ export function segmentsExcluding(
 
 export function recordDeliveredFileRead(ledger: EvidenceLedger, params: DeliveredFileRead) {
   if (params.content.length === 0 || params.startLine <= 0 || params.endLine <= 0) return;
+  const segments = segmentsExcluding(params.startLine, params.endLine, params.clampedLines);
+  if (segments.length === 0) return;
   const lines = params.content.replace(/\r\n/g, "\n").split("\n");
-  for (const [startLine, endLine] of segmentsExcluding(
-    params.startLine,
-    params.endLine,
-    params.clampedLines,
-  )) {
+  const fullHash = hashNormalizedLineText(params.content);
+  const normalizedPath = normalizeEvidencePath(params.path);
+  for (const [startLine, endLine] of segments) {
     ledger.record({
       path: params.path,
       startLine,
       endLine,
-      contentHash: hashNormalizedLineText(params.content),
+      contentHash: fullHash,
       headSha: params.headSha,
       tool: params.tool,
       ...(endLine - params.startLine < lines.length
@@ -105,7 +105,7 @@ export function recordDeliveredFileRead(ledger: EvidenceLedger, params: Delivere
             descriptor: {
               version: 1 as const,
               kind: "file_range" as const,
-              path: normalizeEvidencePath(params.path),
+              path: normalizedPath,
               startLine,
               endLine,
               contentHash: hashNormalizedLineText(
@@ -180,6 +180,7 @@ export type EvidenceLedger = {
 
 export function createEvidenceLedger(headSha: string) {
   const reads: EvidenceRead[] = [];
+  const readsByPath = new Map<string, EvidenceRead[]>();
   const opened = new Set<string>();
 
   return ((pinnedReturn: EvidenceLedger) => pinnedReturn)({
@@ -187,11 +188,15 @@ export function createEvidenceLedger(headSha: string) {
     record(read) {
       const path = normalizeEvidencePath(read.path);
       opened.add(path);
-      reads.push({
+      const entry: EvidenceRead = {
         ...read,
         path,
         recordedAt: new Date().toISOString(),
-      });
+      };
+      reads.push(entry);
+      const bucket = readsByPath.get(path);
+      if (bucket) bucket.push(entry);
+      else readsByPath.set(path, [entry]);
     },
     noteOpened(path) {
       opened.add(normalizeEvidencePath(path));
@@ -204,9 +209,10 @@ export function createEvidenceLedger(headSha: string) {
     },
     covers(path, startLine, endLine) {
       const normalized = normalizeEvidencePath(path);
-      return reads.some((read) => {
+      const bucket = readsByPath.get(normalized);
+      if (!bucket) return false;
+      return bucket.some((read) => {
         if (read.headSha !== headSha) return false;
-        if (read.path !== normalized) return false;
         const evidenceStart = read.startLine ?? 1;
         const evidenceEnd = read.endLine ?? evidenceStart;
         return lineRangeCovers(evidenceStart, evidenceEnd, startLine, endLine);

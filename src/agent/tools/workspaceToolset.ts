@@ -569,6 +569,22 @@ function buildInvestigationTools(
   };
   const policy = createPathPolicy(workspace.agentCwd, { kind: "investigation", gate: pathGate });
   primePathGate(workspace, pathGate, opts?.extraAllowedPaths);
+  const staticPathGate = opts?.pathGate == null;
+  let cachedInvestigationAllowed:
+    | { readonly allowedPaths: readonly string[]; readonly fullCoverage: boolean }
+    | undefined;
+  const getInvestigationAllowedPaths = () => {
+    if (staticPathGate && cachedInvestigationAllowed !== undefined) {
+      return cachedInvestigationAllowed;
+    }
+    const allowedPaths = workspace.sortedCheckoutPaths.filter((path) => policy.allows(path));
+    const entry = {
+      allowedPaths,
+      fullCoverage: allowedPaths.length === workspace.sortedCheckoutPaths.length,
+    };
+    if (staticPathGate) cachedInvestigationAllowed = entry;
+    return entry;
+  };
 
   const listChangedFiles = defineLocalTool({
     description:
@@ -780,7 +796,7 @@ function buildInvestigationTools(
     }),
     run: async ({ query, terms, maxResults: requestedMaxResults }) => {
       const maxResults = Math.min(requestedMaxResults, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
-      const allowedPaths = workspace.sortedCheckoutPaths.filter((path) => policy.allows(path));
+      const { allowedPaths, fullCoverage } = getInvestigationAllowedPaths();
       const pathsSearched = allowedPaths.length;
       if (allowedPaths.length === 0) {
         return { matches: [], truncated: false, pathsSearched: 0, filesScanned: 0 };
@@ -797,7 +813,6 @@ function buildInvestigationTools(
           { recordSearchTruncated, checkoutCoverage },
         );
       }
-      const fullCoverage = allowedPaths.length === workspace.sortedCheckoutPaths.length;
       const result = fullCoverage
         ? await workspace.grepLiteral({
             query,
@@ -942,8 +957,7 @@ function buildInvestigationTools(
       maxResults: v.optional(maxResultsParam, 20),
     }),
     run: async ({ query, maxResults }) => {
-      const allowedPaths = workspace.sortedCheckoutPaths.filter((path) => policy.allows(path));
-      const fullCoverage = allowedPaths.length === workspace.sortedCheckoutPaths.length;
+      const { allowedPaths, fullCoverage } = getInvestigationAllowedPaths();
       return workspace.findFiles({
         query,
         maxResults,
@@ -996,9 +1010,40 @@ export function defineToolset(tools: Record<string, LocalTool>, mode?: "sequenti
   };
 }
 
+const VERIFICATION_SEARCH_CHECK_CONCURRENCY = 64;
+
 function buildVerificationTools(workspace: PinnedRepositoryReader) {
   const root = workspace.agentCwd;
   const policy = createPathPolicy(root, { kind: "verification" });
+  let cachedSearchPaths:
+    | Promise<{ readonly allowedPaths: readonly string[]; readonly filteredCount: number }>
+    | undefined;
+  const getVerificationSearchPaths = async () => {
+    if (cachedSearchPaths) return cachedSearchPaths;
+    const pending = (async () => {
+      const all = workspace.sortedCheckoutPaths;
+      const allowedPaths: string[] = [];
+      let filteredCount = 0;
+      for (let offset = 0; offset < all.length; offset += VERIFICATION_SEARCH_CHECK_CONCURRENCY) {
+        const chunk = all.slice(offset, offset + VERIFICATION_SEARCH_CHECK_CONCURRENCY);
+        const results = await Promise.all(chunk.map((path) => policy.allowsSearch(path)));
+        for (let i = 0; i < chunk.length; i += 1) {
+          const entry = chunk[i];
+          if (entry === undefined) continue;
+          if (results[i]) allowedPaths.push(entry);
+          else filteredCount += 1;
+        }
+      }
+      return { allowedPaths, filteredCount };
+    })();
+    cachedSearchPaths = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (cachedSearchPaths === pending) cachedSearchPaths = undefined;
+      throw error;
+    }
+  };
   const readWorkspaceFile = defineLocalTool({
     description:
       "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive and control paths return `refused` with a reason.",
@@ -1029,15 +1074,7 @@ function buildVerificationTools(workspace: PinnedRepositoryReader) {
     }),
     run: async ({ query, maxResults: requestedMaxResults }) => {
       const maxResults = Math.min(requestedMaxResults, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
-      const allowedPaths: string[] = [];
-      let filteredCount = 0;
-      for (const path of workspace.sortedCheckoutPaths) {
-        if (await policy.allowsSearch(path)) {
-          allowedPaths.push(path);
-        } else {
-          filteredCount += 1;
-        }
-      }
+      const { allowedPaths, filteredCount } = await getVerificationSearchPaths();
       const fullCoverage = allowedPaths.length === workspace.sortedCheckoutPaths.length;
       const result =
         allowedPaths.length === 0

@@ -511,22 +511,55 @@ export function parseAgentQuery(raw: string) {
   return ((pinnedReturn: AgentQuery) => pinnedReturn)({ kind: "terms", raw: safe, tokens });
 }
 
-function scoreChunk(chunk: KnowledgeChunk, tokens: readonly string[]) {
-  const title = chunk.title.toLowerCase();
-  const body = chunk.body.toLowerCase();
-  const terms = new Set(chunk.terms.map((term) => term.toLowerCase()));
+type IndexedChunk = {
+  readonly chunk: KnowledgeChunk;
+  readonly titleLower: string;
+  readonly bodyLower: string;
+  readonly termsSet: ReadonlySet<string>;
+};
+
+const INDEXED_CHUNKS: readonly IndexedChunk[] = KNOWLEDGE_CHUNKS.map((chunk) => ({
+  chunk,
+  titleLower: chunk.title.toLowerCase(),
+  bodyLower: chunk.body.toLowerCase(),
+  termsSet: new Set(chunk.terms.map((term) => term.toLowerCase())),
+}));
+
+const TOPIC_INDEX: readonly string[] = KNOWLEDGE_CHUNKS.map(
+  (chunk) => `${chunk.id}: ${chunk.title}`,
+);
+
+const TOPIC_IDS: readonly KnowledgeTopic[] = KNOWLEDGE_CHUNKS.map((chunk) => chunk.id);
+
+const FULL_MATCHES = KNOWLEDGE_CHUNKS.map((chunk) => ({
+  id: chunk.id,
+  title: chunk.title,
+  body: chunk.body,
+}));
+
+const INDEX_TEXT = [
+  "PR Agent agent knowledge index.",
+  "Pass ?query= to fetch matching sections. Broad queries (all, everything, full, profile) return /llms.txt.",
+  `Full profile: /llms.txt (~${LLMS_TXT_TOKEN_ESTIMATE} tokens). JSON: /llms/json?query=`,
+  "",
+  "Topics:",
+  ...TOPIC_INDEX.map((line) => `- ${line}`),
+  "",
+].join("\n");
+
+function scoreIndexedChunk(entry: IndexedChunk, tokens: readonly string[]) {
   let score = 0;
   for (const token of tokens) {
-    if (chunk.id === token) {
+    if (entry.chunk.id === token) {
       score += 4;
     }
-    if (terms.has(token)) {
+    if (entry.termsSet.has(token)) {
       score += 3;
     }
-    if (title.includes(token)) {
+    if (entry.titleLower.includes(token)) {
       score += 2;
     }
-    if (body.includes(token)) {
+    if (entry.bodyLower.includes(token)) {
       score += 1;
     }
   }
@@ -540,22 +573,23 @@ export function answerAgentQuery(query: AgentQuery) {
     case "broad":
       return ((pinnedReturn: KnowledgeAnswer) => pinnedReturn)({ kind: "full", raw: query.raw });
     case "terms": {
-      const hits = KNOWLEDGE_CHUNKS.map((chunk) => ({
-        chunk,
-        score: scoreChunk(chunk, query.tokens),
-      }))
-        .filter((hit) => hit.score > 0)
-        .toSorted(
-          (left, right) => right.score - left.score || left.chunk.id.localeCompare(right.chunk.id),
-        )
-        .slice(0, MAX_HITS);
+      const hits: KnowledgeHit[] = [];
+      for (const entry of INDEXED_CHUNKS) {
+        const score = scoreIndexedChunk(entry, query.tokens);
+        if (score > 0) {
+          hits.push({ chunk: entry.chunk, score });
+        }
+      }
       if (hits.length === 0) {
         return ((pinnedReturn: KnowledgeAnswer) => pinnedReturn)({ kind: "index" });
       }
+      hits.sort(
+        (left, right) => right.score - left.score || left.chunk.id.localeCompare(right.chunk.id),
+      );
       return ((pinnedReturn: KnowledgeAnswer) => pinnedReturn)({
         kind: "hits",
         raw: query.raw,
-        hits,
+        hits: hits.length > MAX_HITS ? hits.slice(0, MAX_HITS) : hits,
       });
     }
     default: {
@@ -566,23 +600,11 @@ export function answerAgentQuery(query: AgentQuery) {
 }
 
 export function topicIndex() {
-  return ((pinnedReturn: readonly string[]) => pinnedReturn)(
-    KNOWLEDGE_CHUNKS.map((chunk) => `${chunk.id}: ${chunk.title}`),
-  );
+  return ((pinnedReturn: readonly string[]) => pinnedReturn)(TOPIC_INDEX);
 }
 
 function renderIndexText() {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [
-      "PR Agent agent knowledge index.",
-      "Pass ?query= to fetch matching sections. Broad queries (all, everything, full, profile) return /llms.txt.",
-      `Full profile: /llms.txt (~${LLMS_TXT_TOKEN_ESTIMATE} tokens). JSON: /llms/json?query=`,
-      "",
-      "Topics:",
-      ...topicIndex().map((line) => `- ${line}`),
-      "",
-    ].join("\n"),
-  );
+  return ((pinnedReturn: string) => pinnedReturn)(INDEX_TEXT);
 }
 
 function renderHitsText(answer: Extract<KnowledgeAnswer, { kind: "hits" }>) {
@@ -620,14 +642,13 @@ export type LlmsJsonBody = {
 };
 
 export function renderAnswerJson(answer: KnowledgeAnswer) {
-  const topics = KNOWLEDGE_CHUNKS.map((chunk) => chunk.id);
   switch (answer.kind) {
     case "index":
       return ((pinnedReturn: LlmsJsonBody) => pinnedReturn)({
         query: "",
         mode: "index",
         tokenEstimate: LLMS_TXT_TOKEN_ESTIMATE,
-        topics,
+        topics: TOPIC_IDS,
         matches: [],
       });
     case "full":
@@ -635,19 +656,15 @@ export function renderAnswerJson(answer: KnowledgeAnswer) {
         query: answer.raw,
         mode: "full",
         tokenEstimate: LLMS_TXT_TOKEN_ESTIMATE,
-        topics,
-        matches: KNOWLEDGE_CHUNKS.map((chunk) => ({
-          id: chunk.id,
-          title: chunk.title,
-          body: chunk.body,
-        })),
+        topics: TOPIC_IDS,
+        matches: FULL_MATCHES,
       });
     case "hits":
       return ((pinnedReturn: LlmsJsonBody) => pinnedReturn)({
         query: answer.raw,
         mode: "hits",
         tokenEstimate: LLMS_TXT_TOKEN_ESTIMATE,
-        topics,
+        topics: TOPIC_IDS,
         matches: answer.hits.map((hit) => ({
           id: hit.chunk.id,
           title: hit.chunk.title,

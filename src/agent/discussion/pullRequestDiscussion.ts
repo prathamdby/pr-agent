@@ -92,29 +92,31 @@ export function commentThreadGroups(all: readonly ThreadComment[]) {
 }
 
 export async function loadPullRequestDiscussion(prSurface: PrSurface) {
+  const conversationPromise = prSurface.listConversationComments().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
   const reviewThreads = await prSurface.listInlineReviewThreads();
-  try {
-    const conversation = await prSurface.listConversationComments();
-    return ((pinnedReturn: PullRequestDiscussion | Promise<PullRequestDiscussion>) => pinnedReturn)(
-      {
-        reviewThreads,
-        conversation: {
-          loaded: true,
-          comments: conversation.comments,
-          groups: commentThreadGroups(conversation.comments),
-          truncated: conversation.truncated,
-        },
-      },
-    );
-  } catch (error) {
+  const conversationResult = await conversationPromise;
+  if (!conversationResult.ok) {
     logWarn("pull_request_discussion_conversation_failed", {
       owner: prSurface.owner,
       repo: prSurface.repo,
       pr: prSurface.prNumber,
-      message: errorMessage(error),
+      message: errorMessage(conversationResult.error),
     });
     return ((pinnedReturn: PullRequestDiscussion | Promise<PullRequestDiscussion>) => pinnedReturn)(
       { reviewThreads, conversation: { loaded: false } },
     );
   }
+  const conversation = conversationResult.value;
+  return ((pinnedReturn: PullRequestDiscussion | Promise<PullRequestDiscussion>) => pinnedReturn)({
+    reviewThreads,
+    conversation: {
+      loaded: true,
+      comments: conversation.comments,
+      groups: commentThreadGroups(conversation.comments),
+      truncated: conversation.truncated,
+    },
+  });
 }

@@ -149,10 +149,15 @@ function asNonNegativeNumber(value: unknown, label: string) {
   return asFiniteNumber(value, label, (number) => number < 0, "must be a non-negative number");
 }
 
+const ENV_BRACED_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const ENV_BARE_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+
+function envTemplateName(value: string) {
+  return ENV_BRACED_RE.exec(value)?.[1] ?? ENV_BARE_RE.exec(value)?.[1];
+}
+
 export function expandEnvTemplate(value: string) {
-  const braced = value.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/);
-  const bare = value.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
-  const name = braced?.[1] ?? bare?.[1];
+  const name = envTemplateName(value);
   if (!name) return ((pinnedReturn: string) => pinnedReturn)(value);
   return ((pinnedReturn: string) => pinnedReturn)(process.env[name] ?? "");
 }
@@ -289,7 +294,7 @@ function parseProvider(value: unknown, label: string) {
   });
 }
 
-export function parseModelsJsonCatalog(text: string) {
+function parseModelsJsonCatalogInternal(text: string) {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -305,6 +310,10 @@ export function parseModelsJsonCatalog(text: string) {
     providers[id] = parseProvider(provider, `providers.${id}`);
   }
   return ((pinnedReturn: ModelsJsonCatalog) => pinnedReturn)({ providers });
+}
+
+export function parseModelsJsonCatalog(text: string) {
+  return ((pinnedReturn: ModelsJsonCatalog) => pinnedReturn)(parseModelsJsonCatalogInternal(text));
 }
 
 export async function loadModelsJsonCatalog(path: string) {

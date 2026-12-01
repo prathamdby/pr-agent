@@ -1,8 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Plugin } from "vite";
-import { renderLlmsTxt } from "./llmsKnowledge.ts";
+import { normalizePath, type Plugin } from "vite";
+import { llmsNudgeTitle, renderLlmsTxt } from "./llmsKnowledge.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
 
@@ -65,6 +65,22 @@ export function llmsTxtServePlugin(io: LlmsTxtIo = {}) {
       server.watcher.on("change", (file) => {
         if (watched.includes(file)) rewrite();
       });
+    },
+  });
+}
+
+export function llmsClientNudgePlugin() {
+  const nudgeModulePath = resolve(siteDir, "lib/llmsNudge.ts");
+  return ((pinnedReturn: Plugin) => pinnedReturn)({
+    name: "llms-client-nudge-inline",
+    enforce: "pre",
+    load(id, options) {
+      const cleanId = normalizePath(id.split("?", 1)[0]).replaceAll("\\", "/");
+      if (cleanId !== normalizePath(nudgeModulePath).replaceAll("\\", "/")) return null;
+      const isClient =
+        this.environment !== undefined ? this.environment.name === "client" : options?.ssr !== true;
+      if (!isClient) return null;
+      return `export function llmsNudgeTitle() { return ${JSON.stringify(llmsNudgeTitle())}; }\n`;
     },
   });
 }

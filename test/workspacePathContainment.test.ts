@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stripWorkspaceSymlinks } from "../src/prWorkspace/localPrWorkspace.ts";
 import { assertContainedWorkspacePath } from "../src/prWorkspace/repositoryReader.ts";
+import { createPathPolicy } from "../src/agent/tools/pathPolicy.ts";
 
 describe("workspace path containment", () => {
   const roots: string[] = [];
@@ -48,6 +49,36 @@ describe("workspace path containment", () => {
     await expect(assertContainedWorkspacePath(root, "notes.md")).rejects.toMatchObject({
       code: "pr_workspace.symlink_escape",
     });
+  });
+
+  it("rejects search paths through outside and control-path symlinks", async () => {
+    const root = await tempRoot("ws-search-policy-");
+    const outside = await tempRoot("ws-search-outside-");
+    await mkdir(join(root, "docs"), { recursive: true });
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src/safe.ts"), "export {};\n");
+    await writeFile(join(root, "package.json"), "{}\n");
+    await writeFile(join(outside, "secret.env"), "TOKEN=leak\n");
+    await symlink(join(outside, "secret.env"), join(root, "docs/escape.ts"));
+    await symlink("../package.json", join(root, "docs/control.ts"));
+
+    for (const kind of ["verification", "triage"] as const) {
+      const policy = createPathPolicy(root, { kind });
+      await expect(policy.allowsSearch("src/safe.ts")).resolves.toBe(true);
+      await expect(policy.allowsSearch("docs/escape.ts")).resolves.toBe(false);
+      await expect(policy.allowsSearch("docs/control.ts")).resolves.toBe(false);
+    }
+  });
+
+  it("retries search root resolution after a transient failure", async () => {
+    const parent = await tempRoot("ws-search-recovery-");
+    const root = join(parent, "checkout");
+    const policy = createPathPolicy(root, { kind: "verification" });
+    await expect(policy.allowsSearch("src/safe.ts")).rejects.toThrow();
+
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src/safe.ts"), "export {};\n");
+    await expect(policy.allowsSearch("src/safe.ts")).resolves.toBe(true);
   });
 
   it("stripWorkspaceSymlinks removes links and leaves regular files", async () => {

@@ -1,4 +1,3 @@
-import { createPiSessionImpl } from "./piSessionImpl.ts";
 import type { PiSession, PiSessionCreateParams } from "./types.ts";
 
 export type { PiSession, PiSessionCreateParams } from "./types.ts";
@@ -20,6 +19,7 @@ export type {
 } from "./promptCachePolicy.ts";
 
 export async function createPiSession(params: PiSessionCreateParams) {
+  const { createPiSessionImpl } = await import("./piSessionImpl.ts");
   return ((pinnedReturn: PiSession | Promise<PiSession>) => pinnedReturn)(
     createPiSessionImpl(params),
   );

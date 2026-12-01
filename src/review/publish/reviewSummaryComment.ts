@@ -116,6 +116,8 @@ type SummaryCommentUpsertParams = {
   body: string;
   sentinel: string;
   hintCommentId?: number | null;
+  knownExisting?: IssueCommentRef | null;
+  alreadyScanned?: boolean;
   progressRevision?: ProgressCommentRevision;
   ciHeadSha?: string;
   ciVersion?: number;
@@ -130,16 +132,29 @@ type RevisionedUpsertParams = Omit<SummaryCommentUpsertParams, "pool" | "progres
 async function upsertSummaryCommentWithoutRevision(params: SummaryCommentUpsertParams) {
   const { pool, workItemId, resourceKey, reviewLens, prSurface, body, sentinel } = params;
 
+  if (params.knownExisting != null) {
+    return ((pinnedReturn: SummaryCommentUpsertResult | Promise<SummaryCommentUpsertResult>) =>
+      pinnedReturn)(
+      prSurface.upsertProgressComment(body, sentinel, {
+        id: params.knownExisting.id,
+        url: params.knownExisting.url,
+      }),
+    );
+  }
+
   const storedId = await getSummaryCommentGithubId(pool, resourceKey, reviewLens);
   const hintId = params.hintCommentId ?? storedId ?? null;
-  const knownFromStored = await resolveKnownSummaryCommentRef(prSurface, sentinel, hintId);
+  const knownFromStored =
+    params.alreadyScanned || hintId == null
+      ? null
+      : await resolveKnownSummaryCommentRef(prSurface, sentinel, hintId);
   if (knownFromStored) {
     return ((pinnedReturn: SummaryCommentUpsertResult | Promise<SummaryCommentUpsertResult>) =>
       pinnedReturn)(prSurface.upsertProgressComment(body, sentinel, knownFromStored));
   }
 
   if (workItemId == null) {
-    const scanned = await prSurface.findProgressComment(sentinel);
+    const scanned = params.alreadyScanned ? null : await prSurface.findProgressComment(sentinel);
     return ((pinnedReturn: SummaryCommentUpsertResult | Promise<SummaryCommentUpsertResult>) =>
       pinnedReturn)(prSurface.upsertProgressComment(body, sentinel, scanned));
   }
@@ -155,7 +170,7 @@ async function upsertSummaryCommentWithoutRevision(params: SummaryCommentUpsertP
           params.leaseEpoch,
         );
   if (claimWon) {
-    const scanned = await prSurface.findProgressComment(sentinel);
+    const scanned = params.alreadyScanned ? null : await prSurface.findProgressComment(sentinel);
     return ((pinnedReturn: SummaryCommentUpsertResult | Promise<SummaryCommentUpsertResult>) =>
       pinnedReturn)(prSurface.upsertProgressComment(body, sentinel, scanned));
   }
@@ -381,6 +396,8 @@ async function upsertSummaryCommentAtRevision(params: RevisionedUpsertParams) {
           pool: client,
           body: prepared.body,
           hintCommentId: prepared.hintCommentId,
+          knownExisting: currentComment,
+          alreadyScanned: true,
         });
         if (params.workItemId != null) {
           await createPublishContext(client, {

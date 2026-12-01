@@ -234,14 +234,14 @@ function initialLedger(params: OrchestratedReviewRunParams) {
   });
 }
 
-function loadReviewFindingInventory(params: OrchestratedReviewRunParams) {
+async function loadReviewFindingInventory(params: OrchestratedReviewRunParams) {
   const renames = new Map<string, string>();
   const deletedPaths = new Set<string>();
   for (const file of params.workspace.reader.changedFiles) {
     if (file.status === "renamed" && file.oldPath != null) renames.set(file.oldPath, file.path);
     if (file.status === "deleted") deletedPaths.add(file.path);
   }
-  return ((pinnedReturn: Promise<FindingInventory>) => pinnedReturn)(
+  return ((pinnedReturn: FindingInventory | Promise<FindingInventory>) => pinnedReturn)(
     loadFindingInventoryOrUnavailable(params.prSurface, { renames, deletedPaths }),
   );
 }

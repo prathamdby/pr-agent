@@ -576,6 +576,7 @@ export async function fetchPriorInlineFeedback(
     readonly maintainerDecisionAssociations?: ReadonlySet<string>;
   },
 ) {
+  const emptyContext = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
   const [assembled, inventory] = await Promise.all([
     assembleBotThreadsForPullRequest(prSurface, {
       botUserId: params.botUserId,
@@ -583,8 +584,8 @@ export async function fetchPriorInlineFeedback(
       maintainerDecisionAssociations:
         params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
     }),
-    loadFindingInventory(prSurface, { renames: new Map(), deletedPaths: new Set() }).catch(() =>
-      unavailableFindingInventory({ renames: new Map(), deletedPaths: new Set() }),
+    loadFindingInventory(prSurface, emptyContext).catch(() =>
+      unavailableFindingInventory(emptyContext),
     ),
   ]);
   return ((pinnedReturn: PriorInlineFeedbackThread[] | Promise<PriorInlineFeedbackThread[]>) =>

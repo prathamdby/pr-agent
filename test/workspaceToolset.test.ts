@@ -2342,6 +2342,24 @@ describe("local workspace tools", () => {
         });
       });
 
+      it("retries the verification path traversal after a transient root failure", async () => {
+        const parent = await mkdtemp(join(tmpdir(), "verification-ws-recovery-"));
+        sources.push(parent);
+        const root = join(parent, "repo");
+        const workspace = mockWorkspace(root, ["src/safe.ts"]);
+        const { executors } = buildWorkspaceTools({
+          profile: "verification",
+          reader: workspace.reader,
+        });
+        await expect(executors.searchWorkspace({ query: "needle" })).rejects.toThrow();
+
+        await writeWorkspaceFiles(root, { "src/safe.ts": "export const needle = true;\n" });
+        await expect(executors.searchWorkspace({ query: "needle" })).resolves.toEqual({
+          matches: [{ path: "src/safe.ts", line: 1, text: "export const needle = true;" }],
+          truncated: false,
+        });
+      });
+
       it("filters blocked paths before applying the result cap", async () => {
         const blockedText = "verify-private-value-540";
         const { executors } = await setup({
@@ -2516,6 +2534,39 @@ describe("local workspace tools", () => {
         expect(reference.matches.find((match) => match.path === "src/long.ts")?.text).toHaveLength(
           `export const pad = '${"x".repeat(600)}'; // fffNeedle`.length,
         );
+      });
+
+      it("matches git binary handling at the sniff boundary and through attributes", async () => {
+        const files = {
+          ".gitattributes": "src/forced.bin diff\nsrc/genuine.bin -diff\n",
+          "src/boundary.bin": `${"a".repeat(8_000)}\0binaryNeedle boundary\n`,
+          "src/forced.bin": "\0binaryNeedle attribute\n",
+          "src/genuine.bin": "\0binaryNeedle binary\n",
+          "src/misleading.png": "binaryNeedle plain text\n",
+        };
+        const { workspace } = await setup(files);
+        const { executors } = buildWorkspaceTools(workspace.reader, { limits: testLimits() });
+        const reference = await gitGrepWorkspace(workspace, {
+          query: "binaryNeedle",
+          maxResults: 20,
+          timeoutMs: 10_000,
+        });
+
+        expect(reference.matches.map((match) => match.path)).toEqual([
+          "src/boundary.bin",
+          "src/forced.bin",
+          "src/misleading.png",
+        ]);
+        await expect(
+          executors.searchWorkspace({ query: "binaryNeedle", maxResults: 20 }),
+        ).resolves.toMatchObject({
+          matches: reference.matches,
+          truncated: false,
+        });
+        await expect(executors.findFiles({ query: "misleading" })).resolves.toEqual({
+          paths: ["src/misleading.png"],
+          truncated: false,
+        });
       });
 
       it("truncates in git grep path order when hits span fff and git grep", async () => {

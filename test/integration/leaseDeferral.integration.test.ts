@@ -946,6 +946,68 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
     }
   });
 
+  it("drains delayed, retried, and backlogged jobs with the worker notify backstop pinned", async () => {
+    const workerBoss = await createStartedBoss(
+      makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "worker" } }),
+    );
+    const caseId = randomUUID();
+    const handled: string[] = [];
+    try {
+      await ensureAgentQueues(workerBoss, queueConfig);
+      await workerBoss.work<{ caseId: string; kind: string }>(
+        REVIEW_QUEUE,
+        {
+          localConcurrency: 1,
+          pollingIntervalSeconds: queueConfig.queue.pollingIntervalSeconds,
+          notifyPollingIntervalSeconds: queueConfig.queue.pollingIntervalSeconds,
+        },
+        async ([job]) => {
+          handled.push(job.data.kind);
+          if (job.data.kind === "backlog") {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          if (
+            job.data.kind === "retry" &&
+            handled.filter((kind) => kind === "retry").length === 1
+          ) {
+            throw new Error("synthetic retry");
+          }
+        },
+      );
+
+      await workerBoss.send(REVIEW_QUEUE, { caseId, kind: "delayed" }, { startAfter: 1 });
+      await vi.waitFor(() => expect(handled).toContain("delayed"), {
+        timeout: 5_000,
+        interval: 50,
+      });
+
+      await workerBoss.send(
+        REVIEW_QUEUE,
+        { caseId, kind: "retry" },
+        { retryLimit: 1, retryDelay: 1, retryBackoff: false },
+      );
+      await vi.waitFor(() => expect(handled.filter((kind) => kind === "retry")).toHaveLength(2), {
+        timeout: 5_000,
+        interval: 50,
+      });
+
+      for (let index = 0; index < 4; index += 1) {
+        await workerBoss.send(REVIEW_QUEUE, { caseId, kind: "backlog", index });
+      }
+      await vi.waitFor(() => expect(handled.filter((kind) => kind === "backlog")).toHaveLength(4), {
+        timeout: 5_000,
+        interval: 50,
+      });
+    } finally {
+      await workerBoss.offWork(REVIEW_QUEUE, { wait: false }).catch(() => undefined);
+      await stopBoss(workerBoss, 5_000).catch(() => undefined);
+      await pool.query(`DELETE FROM pgboss.job WHERE name = $1 AND data->>'caseId' = $2`, [
+        REVIEW_QUEUE,
+        caseId,
+      ]);
+    }
+  });
+
   it("flips pre-existing key_strict_fifo queue policies when migration 023 replays", async () => {
     const { rows: regclass } = await pool.query<{ reg: string | null }>(
       `SELECT to_regclass('pgboss.queue')::text AS reg`,

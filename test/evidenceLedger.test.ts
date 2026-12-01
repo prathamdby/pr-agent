@@ -4,6 +4,7 @@ import {
   createEvidenceLedger,
   hashNormalizedLineText,
   normalizeEvidencePath,
+  recordDeliveredFileRead,
   unreadChangedFilesNote,
   unreadChangedPaths,
 } from "../src/review/findings/evidenceLedger.ts";
@@ -124,6 +125,71 @@ describe("evidenceLedger", () => {
     expect(ledger.hasOpened("src/a.ts")).toBe(true);
     expect(ledger.hasOpened("src/empty.ts")).toBe(true);
     expect(ledger.covers("src/a.ts", 1, 1)).toBe(false);
+  });
+
+  it("records only surviving segments around clamped lines", () => {
+    const ledger = createEvidenceLedger(headSha);
+    recordDeliveredFileRead(ledger, {
+      path: "src/clamped.ts",
+      headSha,
+      tool: "readWorkspaceFile",
+      startLine: 10,
+      endLine: 13,
+      content: "one\ntwo\nthree\nfour",
+      clampedLines: [11],
+    });
+
+    expect(ledger.covers("src/clamped.ts", 10, 10)).toBe(true);
+    expect(ledger.covers("src/clamped.ts", 11, 11)).toBe(false);
+    expect(ledger.covers("src/clamped.ts", 12, 13)).toBe(true);
+    expect(ledger.covers("src/clamped.ts", 10, 13)).toBe(false);
+
+    recordDeliveredFileRead(ledger, {
+      path: "src/fully-clamped.ts",
+      headSha,
+      tool: "readWorkspaceFile",
+      startLine: 20,
+      endLine: 21,
+      content: "one\ntwo",
+      clampedLines: [20, 21],
+    });
+    expect(ledger.snapshot().filter((read) => read.path === "src/fully-clamped.ts")).toEqual([]);
+  });
+
+  it("keeps indexed coverage equivalent to the snapshot scan across paths", () => {
+    const ledger = createEvidenceLedger(headSha);
+    for (const [path, startLine] of [
+      ["src/a.ts", 1],
+      ["src/b.ts", 5],
+    ] as const) {
+      ledger.record({
+        path,
+        startLine,
+        endLine: startLine + 2,
+        contentHash: hashNormalizedLineText(path),
+        headSha,
+        tool: "readWorkspaceFile",
+      });
+    }
+
+    for (const [path, startLine, endLine] of [
+      ["src/a.ts", 1, 3],
+      ["src/a.ts", 2, 4],
+      ["src/b.ts", 5, 7],
+      ["src/b.ts", 1, 3],
+      ["src/missing.ts", 1, 3],
+    ] as const) {
+      const expected = ledger.snapshot().some((read) => {
+        const evidenceStart = read.startLine ?? 1;
+        return (
+          read.path === path &&
+          read.headSha === headSha &&
+          evidenceStart <= startLine &&
+          (read.endLine ?? evidenceStart) >= endLine
+        );
+      });
+      expect(ledger.covers(path, startLine, endLine)).toBe(expected);
+    }
   });
 
   it("treats a sibling open as read for coverage and unread for covers", () => {

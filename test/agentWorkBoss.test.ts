@@ -134,7 +134,8 @@ describe("ensureAgentQueues", () => {
     });
     const boss = {
       createQueue,
-      getQueue: vi.fn(async () => ({ policy: "standard" })),
+      updateQueue: vi.fn(async () => undefined),
+      getQueue: vi.fn(async () => ({ policy: "standard", notify: true })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
       getDb: () => ({ executeSql: vi.fn(async () => ({ rows: [] })) }),
@@ -202,7 +203,11 @@ describe("ensureAgentQueues", () => {
     };
     const boss = {
       createQueue,
-      getQueue: vi.fn(async (name: string) => ({ policy: policies[name] ?? "standard" })),
+      updateQueue: vi.fn(async () => undefined),
+      getQueue: vi.fn(async (name: string) => ({
+        policy: policies[name] ?? "standard",
+        notify: true,
+      })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
       getDb: () => ({ executeSql: vi.fn(async () => ({ rows: [] })) }),
@@ -220,7 +225,8 @@ describe("ensureAgentQueues", () => {
   function bossWithJobIndex(executeSql: (sql: string) => Promise<{ rows: [] }>) {
     return ((pinnedReturn: PgBoss) => pinnedReturn)({
       createQueue: vi.fn(async () => undefined),
-      getQueue: vi.fn(async () => ({ policy: "standard" })),
+      updateQueue: vi.fn(async () => undefined),
+      getQueue: vi.fn(async () => ({ policy: "standard", notify: true })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
       getDb: () => ({ executeSql }),

@@ -662,6 +662,74 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect((await loadGithubCiSourceAvailability(pool, scope)).generation).toBe(2);
   });
 
+  it("re-reads source availability after concurrent denial during PR discovery", async () => {
+    const headSha = "capability-concurrent-denial";
+    await insertSeededHead(headSha, { lint: ciStateFact({ conclusion: "success" }) }, "passing", 1);
+    const workItemId = await insertReviewWorkItem(headSha);
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "available", statusesRead: "available" },
+      },
+    });
+    for (const source of ["checks", "statuses"] as const) {
+      await recordGithubCiSourceRead(pool, {
+        ...scope,
+        source,
+        generation: 1,
+        access: "available",
+        complete: true,
+      });
+    }
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setHeadSha(headSha);
+    fake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 1, workItemId),
+      501,
+    );
+    let discoveryEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      discoveryEntered = resolve;
+    });
+    let finishDiscovery!: () => void;
+    const discoveryGate = new Promise<void>((resolve) => {
+      finishDiscovery = resolve;
+    });
+    vi.spyOn(fake.surface, "listPullsForHead").mockImplementationOnce(async () => {
+      discoveryEntered();
+      await discoveryGate;
+      return [{ number: PR_NUMBER }];
+    });
+
+    const projection = executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      { ...scope, kind: "ci_projection" },
+      { createSurface: async () => fake.surface, author: stubCiAuthor([]) },
+    );
+    await entered;
+    await recordGithubCapabilityDenial(pool, {
+      ...scope,
+      generation: 1,
+      operation: "checksRead",
+    });
+    finishDiscovery();
+    await projection;
+
+    expect(fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body).toContain(
+      "Partial CI view",
+    );
+    expect(
+      parseCiSummaryMarkerVersion(
+        fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body ?? "",
+      ),
+    ).toBeGreaterThanOrEqual(2);
+  });
+
   function factIn(
     checks: Readonly<Record<string, CiCheckFact>> | undefined,
     name: string,

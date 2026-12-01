@@ -816,6 +816,46 @@ describe("publishReviewSummaryOnly", () => {
     expect(publishThreadBatch).toHaveBeenCalledTimes(1);
   });
 
+  it("repairs a failed dismissal on retry without duplicating the terminal review", async () => {
+    const pool = { connect: vi.fn() } as unknown as Pool;
+    const { surface, controls } = configuredSummarySurface();
+    controls.setPullRequestReviews([
+      {
+        id: 31,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "standing request",
+        commitId: "old",
+        htmlUrl: "https://github.com/o/r/pull/1#pullrequestreview-31",
+        state: "CHANGES_REQUESTED",
+      },
+    ]);
+    const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
+    const dismissPullRequestReview = vi
+      .spyOn(surface, "dismissPullRequestReview")
+      .mockRejectedValueOnce(new Error("temporary dismissal failure"));
+    const params = {
+      prSurface: surface,
+      outcome: { kind: "partial" as const, note: "Coverage was partial." },
+      headSha: "sha",
+      workItemId: "wi-1",
+      pool,
+      leaseEpoch: null,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+    };
+
+    await expect(publishCloseOutcomeReview(params)).rejects.toThrow("temporary dismissal failure");
+    await publishCloseOutcomeReview(params);
+
+    expect(publishThreadBatch).toHaveBeenCalledTimes(1);
+    expect(dismissPullRequestReview).toHaveBeenCalledTimes(2);
+    expect(await surface.listPullRequestReviews()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 31, state: "DISMISSED" })]),
+    );
+  });
+
   it("keeps the published summary when the terminal review fails", async () => {
     const pool = { connect: vi.fn() } as unknown as Pool;
     const { surface } = configuredSummarySurface();

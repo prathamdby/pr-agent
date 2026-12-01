@@ -325,40 +325,39 @@ async function projectOnePr(params: {
     });
   }
 
-  if (!staleHead) {
-    await reconcileOwnVerdicts({
-      cfg: params.cfg,
-      pool: params.pool,
-      prSurface: params.prSurface,
-      owner: params.data.owner,
-      repo: params.data.repo,
-      prNumber: params.prNumber,
-      headSha: params.data.headSha,
-    });
-  }
-
-  const injectFailure = await verificationFailureActive(
-    params.pool,
-    resourceKey,
-    params.data.headSha,
-  );
+  const [, injectFailure, commentsResult] = await Promise.all([
+    staleHead
+      ? Promise.resolve()
+      : reconcileOwnVerdicts({
+          cfg: params.cfg,
+          pool: params.pool,
+          prSurface: params.prSurface,
+          owner: params.data.owner,
+          repo: params.data.repo,
+          prNumber: params.prNumber,
+          headSha: params.data.headSha,
+        }),
+    verificationFailureActive(params.pool, resourceKey, params.data.headSha),
+    params.prSurface.listConversationComments().then(
+      (result) => ({ ok: true as const, comments: result.comments }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
+  ]);
   const nextCell = renderProjectedCell(params.row, injectFailure);
   const actionPhrase = projectedActionPhrase(params.row);
 
-  let comments: readonly PrConversationComment[];
-  try {
-    comments = (await params.prSurface.listConversationComments()).comments;
-  } catch (error) {
+  if (!commentsResult.ok) {
     logWarn("ci_projection_list_comments_failed", {
       owner: params.data.owner,
       repo: params.data.repo,
       pr: params.prNumber,
-      message: errorMessage(error),
+      message: errorMessage(commentsResult.error),
     });
     return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
       "retry",
     );
   }
+  const comments = commentsResult.comments;
 
   const triageResult = await patchTriageRollupComments({
     comments,
@@ -434,10 +433,23 @@ async function projectOnePr(params: {
       continue;
     }
 
-    let latest: PrConversationComment | undefined;
+    let latestBody: string | undefined;
     try {
-      const reread = (await params.prSurface.listConversationComments()).comments;
-      latest = reread.find((entry) => entry.id === comment.id);
+      const sentinel = SUMMARY_SENTINELS.find((candidate) => comment.body.startsWith(candidate));
+      if (sentinel != null) {
+        const resolved = await params.prSurface.resolveProgressComment(sentinel, comment.id);
+        if (resolved != null && resolved.id === comment.id) {
+          if (resolved.body != null) {
+            latestBody = resolved.body;
+          } else {
+            const reread = (await params.prSurface.listConversationComments()).comments;
+            latestBody = reread.find((entry) => entry.id === comment.id)?.body;
+          }
+        }
+      } else {
+        const reread = (await params.prSurface.listConversationComments()).comments;
+        latestBody = reread.find((entry) => entry.id === comment.id)?.body;
+      }
     } catch (error) {
       logWarn("ci_projection_reread_failed", {
         owner: params.data.owner,
@@ -450,8 +462,8 @@ async function projectOnePr(params: {
         "retry",
       );
     }
-    if (latest == null) continue;
-    const secondRevision = parseProgressRevisionState(latest.body);
+    if (latestBody == null) continue;
+    const secondRevision = parseProgressRevisionState(latestBody);
     if (
       firstRevision?.revision !== secondRevision?.revision ||
       firstRevision?.workItemId !== secondRevision?.workItemId
@@ -468,7 +480,7 @@ async function projectOnePr(params: {
     }
 
     const writeApply = applyCiProjectionBodyUpdate(
-      latest.body,
+      latestBody,
       nextCell,
       params.data.headSha,
       params.row.version,

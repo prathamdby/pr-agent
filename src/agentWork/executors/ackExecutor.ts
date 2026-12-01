@@ -70,7 +70,7 @@ type AckInstallation = Awaited<ReturnType<typeof productionInstallationSurface.t
 async function ackPrSurface(
   cfg: Config,
   data: Pick<AckJobData, "installationId" | "owner" | "repo" | "prNumber">,
-  installation: AckInstallation,
+  installation?: AckInstallation,
   capabilities?: ReviewCapabilityPolicy,
 ) {
   return productionInstallationSurface.create({
@@ -85,38 +85,32 @@ async function ackPrSurface(
   });
 }
 
+type AckPrSurface = Awaited<ReturnType<typeof ackPrSurface>>;
+
 async function publishAckProgress(
   cfg: Config,
   pool: Pool,
   data: AckJobData & { readonly progress: NonNullable<AckJobData["progress"]> },
-  installation: AckInstallation,
+  prSurface: AckPrSurface,
   resourceKey: string,
   boss?: PgBoss,
-  capabilities?: ReviewCapabilityPolicy,
 ) {
-  const prSurface = await ackPrSurface(cfg, data, installation, capabilities);
   if ((prSurface.capabilities?.access("commentsWrite") ?? "available") !== "available") return;
   const deferredHead = data.progress.headSha === DEFERRED_HEAD_SHA;
   const headSha = deferredHead ? await prSurface.getHeadSha() : data.progress.headSha;
-  const rendered = await loadRenderableHeadCi(
-    pool,
-    data.owner,
-    data.repo,
-    headSha,
-    data.installationId,
-  );
+  const [rendered, queuePosition] = await Promise.all([
+    loadRenderableHeadCi(pool, data.owner, data.repo, headSha, data.installationId),
+    data.workItemId == null
+      ? Promise.resolve<ReviewQueuePosition | null>(null)
+      : getReviewQueuePosition(pool, data.workItemId).catch((e: unknown) => {
+          logWarn("ack_queue_position_failed", {
+            workItemId: data.workItemId,
+            message: errorMessage(e),
+          });
+          return null;
+        }),
+  ]);
   const ciSummary = rendered.summary;
-  let queuePosition: ReviewQueuePosition | null = null;
-  if (data.workItemId != null) {
-    try {
-      queuePosition = await getReviewQueuePosition(pool, data.workItemId);
-    } catch (e) {
-      logWarn("ack_queue_position_failed", {
-        workItemId: data.workItemId,
-        message: errorMessage(e),
-      });
-    }
-  }
   const body = renderReviewProgressComment({
     mode: data.progress.lens,
     headSha,
@@ -137,37 +131,37 @@ async function publishAckProgress(
     ciHeadSha: headSha,
     ciVersion: rendered.version,
   });
-  await requestHeadCiProjection(
-    boss,
-    { installationId: data.installationId, owner: data.owner, repo: data.repo, headSha },
-    { kind: "when_due", pool, renderedVersion: rendered.version },
-  );
-  if (data.workItemId && !deferredHead) {
-    await reviewVerdict({
-      pool,
-      commitStatusEnabled: cfg.features.commitStatus,
-      summaryCommentId: null,
-      prSurface,
-      owner: data.owner,
-      repo: data.repo,
-      prNumber: data.prNumber,
-      headSha,
-      workItemId: data.workItemId,
-      resourceKey,
-      reviewLens: data.progress.lens,
-    }).pending();
-  }
+  await Promise.all([
+    requestHeadCiProjection(
+      boss,
+      { installationId: data.installationId, owner: data.owner, repo: data.repo, headSha },
+      { kind: "when_due", pool, renderedVersion: rendered.version },
+    ),
+    data.workItemId && !deferredHead
+      ? reviewVerdict({
+          pool,
+          commitStatusEnabled: cfg.features.commitStatus,
+          summaryCommentId: null,
+          prSurface,
+          owner: data.owner,
+          repo: data.repo,
+          prNumber: data.prNumber,
+          headSha,
+          workItemId: data.workItemId,
+          resourceKey,
+          reviewLens: data.progress.lens,
+        }).pending()
+      : Promise.resolve(),
+  ]);
 }
 
 async function publishCancelProgress(
   cfg: Config,
   pool: Pool,
   data: AckJobData & { readonly cancelProgress: NonNullable<AckJobData["cancelProgress"]> },
-  installation: AckInstallation,
+  prSurface: AckPrSurface,
   resourceKey: string,
-  capabilities?: ReviewCapabilityPolicy,
 ) {
-  const prSurface = await ackPrSurface(cfg, data, installation, capabilities);
   const commentsAvailable =
     (prSurface.capabilities?.access("commentsWrite") ?? "available") === "available";
   const existing = commentsAvailable
@@ -236,13 +230,15 @@ async function publishTriageCancellation(
 }
 
 export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, boss?: PgBoss) {
-  try {
-    const bot = await productionInstallationSurface.botIdentity(cfg);
-    if (data.commenterId != null && bot.userId === data.commenterId) return;
-  } catch (e) {
-    logWarn("ack_bot_identity_check_failed", {
-      message: errorMessage(e),
-    });
+  if (data.commenterId != null) {
+    try {
+      const bot = await productionInstallationSurface.botIdentity(cfg);
+      if (bot.userId === data.commenterId) return;
+    } catch (e) {
+      logWarn("ack_bot_identity_check_failed", {
+        message: errorMessage(e),
+      });
+    }
   }
   const scope = { installationId: data.installationId, owner: data.owner, repo: data.repo };
   const stored = await loadGithubCapabilityObservation(pool, scope);
@@ -254,7 +250,6 @@ export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, b
       String(stored.generation),
     );
     observation = { ...unknown, availability: { ...unknown.availability, ...stored.capabilities } };
-    installation = await productionInstallationSurface.token(cfg, data.installationId);
   } else {
     const fresh = await productionInstallationSurface.preflight({
       cfg,
@@ -308,9 +303,8 @@ export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, b
         cfg,
         pool,
         { ...data, cancelProgress: data.cancelProgress },
-        installation,
+        prSurface,
         resourceKey,
-        capabilities,
       );
     } catch (error) {
       logWarn("ack_cancel_progress_failed", {
@@ -348,26 +342,10 @@ export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, b
           reviewLens: progressData.progress.lens,
         });
       } else {
-        await publishAckProgress(
-          cfg,
-          pool,
-          progressData,
-          installation,
-          resourceKey,
-          boss,
-          capabilities,
-        );
+        await publishAckProgress(cfg, pool, progressData, prSurface, resourceKey, boss);
       }
     } else {
-      await publishAckProgress(
-        cfg,
-        pool,
-        progressData,
-        installation,
-        resourceKey,
-        boss,
-        capabilities,
-      );
+      await publishAckProgress(cfg, pool, progressData, prSurface, resourceKey, boss);
     }
   }
 

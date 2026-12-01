@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { Worker } from "node:worker_threads";
+import { describe, expect, it, vi } from "vitest";
 import * as evlog from "../src/evlog.ts";
 import {
   initReviewRunMetrics,
@@ -19,11 +21,15 @@ import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
 import { boundJsonValue } from "../src/agent/execution/marshal.ts";
 import type { AgentLifecycleEvent } from "../src/agent/runtime/lifecycleEvents.ts";
 import { createExecutionSessionStore } from "../src/agent/execution/sessionStore.ts";
+import { runQuickJsCell } from "../src/agent/execution/quickjsCell.ts";
+import type { QuickJsCellResult } from "../src/agent/execution/quickjsCell.ts";
 import { AppError } from "../src/errors/appError.ts";
 import { startWorkerHealthServer } from "../src/agentWork/workerHealth.ts";
 import { createEvidenceLedger } from "../src/review/findings/evidenceLedger.ts";
 import { readTextWithOutputBudget } from "../src/agent/tools/toolOutputBudget.ts";
 import {
+  CODE_MODE_EXECUTOR_ACTIVE_LIMIT,
+  CODE_MODE_EXECUTOR_IDLE_LIMIT,
   CODE_MODE_MAX_TOOL_CALLS,
   LOCAL_WORKSPACE_READ_MAX_LINE_CHARACTERS,
 } from "../src/settings/index.ts";
@@ -104,6 +110,149 @@ async function deliverChangedFiles(
 
 function asResult(value: unknown) {
   return ((pinnedReturn: CodeModeResult) => pinnedReturn)(value as CodeModeResult);
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function runOnExecutorWorker(
+  worker: Worker,
+  input: { code: string; executionId: string; signal?: AbortSignal; holdHostCall?: boolean },
+) {
+  const result = createDeferred<QuickJsCellResult>();
+  const hostEntered = createDeferred<void>();
+  const onMessage = (message: {
+    type: string;
+    executionId?: string;
+    callId?: string;
+    result?: QuickJsCellResult;
+  }) => {
+    if (message.executionId !== input.executionId) return;
+    if (message.type === "hostCall") {
+      hostEntered.resolve();
+      if (!input.holdHostCall) {
+        worker.postMessage({
+          type: "hostResult",
+          callId: message.callId,
+          ok: true,
+          value: null,
+        });
+      }
+      return;
+    }
+    if (message.type === "done" && message.result) result.resolve(message.result);
+  };
+  const onError = (error: unknown) => result.reject(error);
+  const onAbort = () => {
+    worker.postMessage({ type: "abort", executionId: input.executionId });
+  };
+  worker.on("message", onMessage);
+  worker.on("error", onError);
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+  worker.postMessage({
+    type: "run",
+    executionId: input.executionId,
+    code: input.code,
+    state: {},
+    capabilityNames: input.holdHostCall ? ["hold"] : [],
+  });
+  return {
+    hostEntered: hostEntered.promise,
+    result: result.promise.finally(() => {
+      worker.off("message", onMessage);
+      worker.off("error", onError);
+      input.signal?.removeEventListener("abort", onAbort);
+    }),
+  };
+}
+
+type FakeWorkerMode = "success" | "timeout" | "pending";
+class FakeExecutorWorker extends EventEmitter {
+  static instances: FakeExecutorWorker[] = [];
+  static mode: FakeWorkerMode = "success";
+  static errorOnTerminate = false;
+  terminated = 0;
+  constructor() {
+    super();
+    FakeExecutorWorker.instances.push(this);
+  }
+  ref() {}
+  unref() {}
+  async terminate() {
+    this.terminated += 1;
+    if (FakeExecutorWorker.errorOnTerminate) this.emit("error", new Error("late worker error"));
+    return 0;
+  }
+  postMessage(message: { type: string; executionId?: string; code?: string; callId?: string }) {
+    if (message.type !== "run") return;
+    queueMicrotask(() => {
+      if (FakeExecutorWorker.mode === "pending") {
+        this.emit("message", {
+          type: "hostCall",
+          executionId: message.executionId,
+          callId: "pending-call",
+          name: "hold",
+          args: {},
+        });
+        this.emit("message", {
+          type: "done",
+          executionId: message.executionId,
+          result: { ok: true, output: null, stagedState: {} },
+        });
+        return;
+      }
+      this.emit("message", {
+        type: "done",
+        executionId: message.executionId,
+        result:
+          FakeExecutorWorker.mode === "timeout"
+            ? { ok: false, error: { code: "TIMEOUT", message: "timeout" } }
+            : { ok: true, output: message.code, stagedState: {} },
+      });
+    });
+  }
+}
+
+async function withFakePool<T>(
+  run: (pool: typeof import("../src/agent/execution/pool.ts")) => Promise<T>,
+) {
+  vi.resetModules();
+  FakeExecutorWorker.instances = [];
+  FakeExecutorWorker.mode = "success";
+  FakeExecutorWorker.errorOnTerminate = false;
+  vi.doMock("node:worker_threads", () => ({ Worker: FakeExecutorWorker }));
+  try {
+    return await run(await import("../src/agent/execution/pool.ts"));
+  } finally {
+    vi.doUnmock("node:worker_threads");
+    vi.resetModules();
+  }
+}
+
+function fakeCell(
+  overrides: {
+    code?: string;
+    signal?: AbortSignal;
+    isCurrent?: () => boolean;
+    hostCall?: () => Promise<unknown>;
+  } = {},
+) {
+  return {
+    code: overrides.code ?? "1",
+    state: {},
+    capabilityNames: [],
+    executionId: randomUUID(),
+    signal: overrides.signal ?? new AbortController().signal,
+    isCurrent: overrides.isCurrent ?? (() => true),
+    hostCall: overrides.hostCall ?? (async () => null),
+  };
 }
 
 describe("Code Mode", () => {
@@ -1317,5 +1466,239 @@ describe("Code Mode", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.output).toBe("SEARCH_TRUNCATED");
+  });
+
+  it.each(["in_process", "worker_threads"] as const)(
+    "contains guest promise assimilation rejection in %s",
+    async (executorKind) => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (error: unknown) => unhandled.push(error);
+      process.on("unhandledRejection", onUnhandled);
+      const worker =
+        executorKind === "worker_threads"
+          ? new Worker(new URL("../src/agent/execution/executorWorker.ts", import.meta.url))
+          : undefined;
+      try {
+        const executionId = randomUUID();
+        const running = worker
+          ? runOnExecutorWorker(worker, {
+              code: 'Promise.prototype.then = function () { throw new Error("guest-boom"); }; 1',
+              executionId,
+            }).result
+          : runQuickJsCell(
+              fakeCell({
+                code: 'Promise.prototype.then = function () { throw new Error("guest-boom"); }; 1',
+              }),
+            );
+        const result = await running;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(unhandled).toEqual([]);
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.code).toBe("EXECUTION_ERROR");
+          expect(result.error.message).toContain("guest-boom");
+        }
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        await worker?.terminate();
+      }
+    },
+  );
+
+  it("wakes a pending cell when its session is invalidated", async () => {
+    const controller = new AbortController();
+    let current = true;
+    const running = runQuickJsCell(
+      fakeCell({
+        code: "new Promise(() => {})",
+        signal: controller.signal,
+        isCurrent: () => current,
+      }),
+    );
+    setTimeout(() => {
+      current = false;
+    }, 10);
+    const outcome = await Promise.race([
+      running,
+      new Promise<"stuck">((resolve) => setTimeout(() => resolve("stuck"), 250)),
+    ]);
+    controller.abort();
+    expect(outcome).not.toBe("stuck");
+    if (outcome !== "stuck") {
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) expect(outcome.error.code).toBe("CANCELLED");
+    }
+  });
+
+  it("re-arms the cell deadline after unrelated wakes", async () => {
+    vi.useFakeTimers();
+    try {
+      const running = runQuickJsCell(fakeCell({ code: "new Promise(() => {})" }));
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(15_001);
+      const result = await running;
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.code).toBe("TIMEOUT");
+        expect(result.error.reason).toBe("cell_wall");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a warm worker when the next run is pre-aborted", async () => {
+    await withFakePool(async (pool) => {
+      const first = await pool.acquireExecutor(new AbortController().signal, "worker_threads");
+      await first.run(fakeCell());
+      first.release();
+      const controller = new AbortController();
+      const second = await pool.acquireExecutor(controller.signal, "worker_threads");
+      controller.abort();
+      await expect(second.run(fakeCell({ signal: controller.signal }))).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+      second.release();
+      expect(FakeExecutorWorker.instances).toHaveLength(1);
+      expect(FakeExecutorWorker.instances[0]?.terminated).toBe(0);
+    });
+  });
+
+  it("reuses successful workers and keeps real worker guest state isolated", async () => {
+    await withFakePool(async (pool) => {
+      for (let index = 0; index < 2; index += 1) {
+        const lease = await pool.acquireExecutor(new AbortController().signal, "worker_threads");
+        await lease.run(fakeCell());
+        lease.release();
+      }
+      expect(FakeExecutorWorker.instances).toHaveLength(1);
+    });
+    const worker = new Worker(new URL("../src/agent/execution/executorWorker.ts", import.meta.url));
+    try {
+      const first = await runOnExecutorWorker(worker, {
+        code: "globalThis.retained = 7; retained",
+        executionId: randomUUID(),
+      }).result;
+      const second = await runOnExecutorWorker(worker, {
+        code: "retained",
+        executionId: randomUUID(),
+      }).result;
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(false);
+      if (!second.ok) expect(second.error.code).toBe("EXECUTION_ERROR");
+    } finally {
+      await worker.terminate();
+    }
+  });
+
+  it("terminates timeout and aborted workers", async () => {
+    await withFakePool(async (pool) => {
+      FakeExecutorWorker.mode = "timeout";
+      const timeoutLease = await pool.acquireExecutor(
+        new AbortController().signal,
+        "worker_threads",
+      );
+      await timeoutLease.run(fakeCell());
+      timeoutLease.release();
+      const controller = new AbortController();
+      const abortLease = await pool.acquireExecutor(controller.signal, "worker_threads");
+      FakeExecutorWorker.mode = "pending";
+      const aborted = abortLease.run(fakeCell({ signal: controller.signal }));
+      controller.abort();
+      await expect(aborted).rejects.toMatchObject({ code: "CANCELLED" });
+      abortLease.release();
+      expect(FakeExecutorWorker.instances.map((worker) => worker.terminated)).toEqual([1, 1]);
+    });
+  });
+
+  it("terminates stale and pending-host-call workers", async () => {
+    await withFakePool(async (pool) => {
+      const staleLease = await pool.acquireExecutor(new AbortController().signal, "worker_threads");
+      await staleLease.run(fakeCell({ isCurrent: () => false }));
+      staleLease.release();
+      const pendingLease = await pool.acquireExecutor(
+        new AbortController().signal,
+        "worker_threads",
+      );
+      FakeExecutorWorker.mode = "pending";
+      await pendingLease.run(fakeCell({ hostCall: () => new Promise(() => {}) }));
+      pendingLease.release();
+      expect(FakeExecutorWorker.instances.map((worker) => worker.terminated)).toEqual([1, 1]);
+    });
+  });
+
+  it("keeps error listeners attached through worker termination", async () => {
+    await withFakePool(async (pool) => {
+      FakeExecutorWorker.mode = "timeout";
+      FakeExecutorWorker.errorOnTerminate = true;
+      const lease = await pool.acquireExecutor(new AbortController().signal, "worker_threads");
+      await lease.run(fakeCell());
+      lease.release();
+      expect(FakeExecutorWorker.instances[0]?.terminated).toBe(1);
+    });
+  });
+
+  it("expires idle workers and retains four independently of two active leases", async () => {
+    vi.useFakeTimers();
+    try {
+      await withFakePool(async (pool) => {
+        const leases = [
+          await pool.acquireExecutor(new AbortController().signal, "worker_threads"),
+          await pool.acquireExecutor(new AbortController().signal, "worker_threads"),
+        ];
+        let thirdAcquired = false;
+        const third = pool
+          .acquireExecutor(new AbortController().signal, "worker_threads")
+          .then((lease) => {
+            thirdAcquired = true;
+            return lease;
+          });
+        await Promise.resolve();
+        expect(thirdAcquired).toBe(false);
+        leases[0]?.release();
+        (await third).release();
+        leases[1]?.release();
+        expect(CODE_MODE_EXECUTOR_ACTIVE_LIMIT).toBe(2);
+        expect(CODE_MODE_EXECUTOR_IDLE_LIMIT).toBe(4);
+        for (let wave = 0; wave < 1; wave += 1) {
+          const waveLeases = [
+            await pool.acquireExecutor(new AbortController().signal, "worker_threads"),
+            await pool.acquireExecutor(new AbortController().signal, "worker_threads"),
+          ];
+          await Promise.all(waveLeases.map((lease) => lease.run(fakeCell())));
+          waveLeases.forEach((lease) => lease.release());
+        }
+        expect(
+          FakeExecutorWorker.instances.filter((worker) => worker.terminated === 0),
+        ).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(FakeExecutorWorker.instances.every((worker) => worker.terminated > 0)).toBe(true);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers a real worker after aborting a pending host call", async () => {
+    const worker = new Worker(new URL("../src/agent/execution/executorWorker.ts", import.meta.url));
+    try {
+      const controller = new AbortController();
+      const aborted = runOnExecutorWorker(worker, {
+        code: "await tools.hold({})",
+        executionId: randomUUID(),
+        signal: controller.signal,
+        holdHostCall: true,
+      });
+      await aborted.hostEntered;
+      controller.abort();
+      await expect(aborted.result).resolves.toMatchObject({ ok: false });
+      const healthy = await runOnExecutorWorker(worker, {
+        code: "40 + 2",
+        executionId: randomUUID(),
+      }).result;
+      expect(healthy).toMatchObject({ ok: true, output: 42 });
+    } finally {
+      await worker.terminate();
+    }
   });
 });

@@ -191,6 +191,13 @@ export function llmsProfileResponse(conditional: ConditionalHeaders = NO_VALIDAT
   return ((pinnedReturn: Response) => pinnedReturn)(response);
 }
 
+let cachedOpenApiJson: string | undefined;
+
+function openApiJsonBody() {
+  cachedOpenApiJson ??= JSON.stringify(renderOpenApiDocument());
+  return ((pinnedReturn: string) => pinnedReturn)(cachedOpenApiJson);
+}
+
 export function openApiResponse(conditional: ConditionalHeaders = NO_VALIDATORS) {
   const revision = revisionFor("openapi");
   const cached = conditionalResponse(conditional, revision, {
@@ -204,13 +211,12 @@ export function openApiResponse(conditional: ConditionalHeaders = NO_VALIDATORS)
     return ((pinnedReturn: Response) => pinnedReturn)(cached);
   }
   const headers = new Headers({
+    "Content-Type": "application/json",
     "Cache-Control": DOCUMENT_CACHE_CONTROL,
     "X-Content-Type-Options": "nosniff",
   });
   applyRevisionHeaders(headers, revision);
-  return ((pinnedReturn: Response) => pinnedReturn)(
-    Response.json(renderOpenApiDocument(), { headers }),
-  );
+  return ((pinnedReturn: Response) => pinnedReturn)(new Response(openApiJsonBody(), { headers }));
 }
 
 export function sitemapResponse(

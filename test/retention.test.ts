@@ -9,6 +9,14 @@ const RETENTION = makeTestConfig({
   agentEvents: { retentionSeconds: 0 },
 });
 
+function signal() {
+  let resolve = () => undefined as void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe("runRetention batched delete loop", () => {
   it("keeps deleting until a short batch is returned, accumulating row counts", async () => {
     const workBatches = [RETENTION_DELETE_BATCH_SIZE, 2];
@@ -198,5 +206,111 @@ describe("runRetention batched delete loop", () => {
 
     expect(result.prHeadCiStateDeleted).toBe(RETENTION_DELETE_BATCH_SIZE + 4);
     expect(stateCalls).toBe(2);
+  });
+});
+
+function deletedTable(text: string) {
+  return text.match(/DELETE FROM\s+(\w+)/)?.[1] ?? "unknown";
+}
+
+describe("runRetention bounded scheduling", () => {
+  it("caps concurrent cleanup at two and maps every task result to its field", async () => {
+    const counts: Record<string, number> = {
+      agent_work_items: 1,
+      webhook_events: 2,
+      webhook_delivery_duplicates: 3,
+      agent_events: 4,
+      agent_feedback: 5,
+      ask_quota_buckets: 6,
+      pr_head_ci_state: 7,
+      pr_review_approvals: 8,
+      github_repository_capabilities: 9,
+    };
+    let active = 0;
+    let peak = 0;
+    const pool = {
+      query: vi.fn(async (text: string) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          return { rowCount: counts[deletedTable(text)] ?? 0 };
+        } finally {
+          active -= 1;
+        }
+      }),
+    } as unknown as Pool;
+
+    const result = await runRetention(pool, {
+      ...RETENTION,
+      agentEvents: { ...RETENTION.agentEvents, retentionSeconds: 86_400 },
+    });
+
+    expect(peak).toBe(2);
+    expect(result).toEqual({
+      workItemsDeleted: 1,
+      webhookEventsDeleted: 2,
+      webhookDuplicatesDeleted: 3,
+      agentEventsDeleted: 4,
+      agentFeedbackDeleted: 5,
+      askQuotaBucketsDeleted: 6,
+      prHeadCiStateDeleted: 7,
+      reviewApprovalsDeleted: 8,
+    });
+  });
+
+  it("drains every task after multiple failures and rejects with the earliest failure after settling", async () => {
+    const firstFailure = new Error("work item cleanup failed");
+    const secondFailure = new Error("webhook cleanup failed");
+    let releaseRemaining = () => undefined as void;
+    const remaining = new Promise<void>((resolve) => {
+      releaseRemaining = resolve;
+    });
+    const remainingStarted = signal();
+    const attempted: string[] = [];
+    const pool = {
+      query: vi.fn(async (text: string) => {
+        const table = deletedTable(text);
+        attempted.push(table);
+        if (table === "agent_work_items") throw firstFailure;
+        if (table === "webhook_events") throw secondFailure;
+        remainingStarted.resolve();
+        await remaining;
+        return { rowCount: 0 };
+      }),
+    } as unknown as Pool;
+    let settled = false;
+    const observed = runRetention(pool, {
+      ...RETENTION,
+      agentEvents: { ...RETENTION.agentEvents, retentionSeconds: 86_400 },
+    }).then(
+      () => {
+        settled = true;
+        return null;
+      },
+      (error: unknown) => {
+        settled = true;
+        return error;
+      },
+    );
+
+    await remainingStarted.promise;
+    expect(settled).toBe(false);
+    releaseRemaining();
+    await expect(observed).resolves.toBe(firstFailure);
+    expect(new Set(attempted)).toEqual(
+      new Set([
+        "agent_work_items",
+        "webhook_events",
+        "webhook_delivery_duplicates",
+        "agent_events",
+        "agent_feedback",
+        "ask_quota_buckets",
+        "pr_head_ci_state",
+        "pr_review_approvals",
+      ]),
+    );
+    expect(attempted).not.toContain("github_repository_capabilities");
+    expect(attempted).toHaveLength(8);
   });
 });
