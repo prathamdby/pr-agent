@@ -65,6 +65,7 @@ const EXPECTED_MIGRATIONS = [
   "043_index_usage.sql",
   "044_agent_feedback.sql",
   "045_source_qualified_ci_facts.sql",
+  "046_drop_code_index.sql",
 ].toSorted();
 
 function migrationFilesOnDisk() {
@@ -142,6 +143,14 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
       "SELECT to_regclass('repo_finding_history') AS history",
     );
     expect(rows).toEqual([{ history: null }]);
+  });
+
+  it("drops the retired code index tables", async () => {
+    const { rows } = await pool.query<{ snapshots: string | null; chunks: string | null }>(
+      `SELECT to_regclass('code_index_snapshots') AS snapshots,
+              to_regclass('code_index_chunks') AS chunks`,
+    );
+    expect(rows).toEqual([{ snapshots: null, chunks: null }]);
   });
 
   it("creates retention-supporting indexes", async () => {

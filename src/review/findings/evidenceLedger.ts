@@ -244,7 +244,3 @@ export function unreadChangedFilesNote(paths: readonly string[]) {
     `${UNREAD_CHANGED_FILES_LABEL} ${shown.join(", ")}${more}.`,
   );
 }
-
-export function noteListsUnreadFiles(note: string) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(note.includes(UNREAD_CHANGED_FILES_LABEL));
-}

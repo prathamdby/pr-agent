@@ -225,18 +225,6 @@ export function legacyStatusToFact(
   });
 }
 
-export function classifyGithubSnapshot(
-  checks: readonly CiCheckRunSnapshot[],
-  statuses: readonly CiLegacyStatus[],
-) {
-  return ((pinnedReturn: CiRollup) => pinnedReturn)(
-    classifySnapshot([
-      ...checks.map((run) => checkRunSnapshotToFact(run)),
-      ...statuses.map((status) => legacyStatusToFact(status)),
-    ]),
-  );
-}
-
 export function observedAtFromGithub(...candidates: Array<string | null | undefined>) {
   for (const value of candidates) {
     if (value != null && value.length > 0 && !Number.isNaN(Date.parse(value))) {

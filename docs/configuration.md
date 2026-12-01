@@ -747,7 +747,7 @@ Review, ask, and verification expose one model-visible `execute` tool. Scripts c
 
 ### Removed settings
 
-`CODE_INDEX_MODE`, `CODE_INDEX_WAIT_MS`, and `CODE_INDEX_RETENTION_SECONDS` are not settings.
+`CODE_INDEX_MODE`, `CODE_INDEX_WAIT_MS`, and `CODE_INDEX_RETENTION_SECONDS` are not settings. Migration `046_drop_code_index.sql` drops `code_index_snapshots` and `code_index_chunks`.
 
 ### Postgres pool
 
