@@ -65,6 +65,7 @@ const EXPECTED_MIGRATIONS = [
   "043_index_usage.sql",
   "044_agent_feedback.sql",
   "045_source_qualified_ci_facts.sql",
+  "046_relight_unknown_ci_rollup.sql",
 ].toSorted();
 
 function migrationFilesOnDisk() {
@@ -451,6 +452,62 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
     expect(empty?.checks).toEqual({});
     expect(empty?.rollup).toBe("none");
     expect(empty?.projection_repair_pending).toBe(false);
+  });
+
+  it("re-arms unknown heads whose source record says the listing is current", async () => {
+    const fact: CiCheckFact = {
+      name: "lint",
+      source: "check_run",
+      status: "completed",
+      conclusion: "success",
+      url: null,
+      external_id: null,
+      app_id: null,
+      check_run_id: 1,
+      observed_at: "2026-01-01T00:00:00.000Z",
+    };
+    const headSha = `relight-${randomUUID()}`;
+    const key = ciCheckFactStorageKey(fact);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, seeded_at, projection_repair_pending)
+       VALUES ('migration-shape-it', 'app', $1, $2::jsonb, 'unknown', 2, now(), false),
+              ('migration-shape-it', 'app', $3, '{}'::jsonb, 'unknown', 2, now(), false)`,
+      [headSha, JSON.stringify({ [key]: fact }), `${headSha}-empty`],
+    );
+    await pool.query(
+      `INSERT INTO github_head_ci_sources
+         (installation_id, owner, repo, head_sha, source, generation, access, listing_required)
+       VALUES (1, 'migration-shape-it', 'app', $1, 'checks', 1, 'available', false),
+              (1, 'migration-shape-it', 'app', $1, 'statuses', 1, 'denied', false)`,
+      [headSha],
+    );
+    const sql = await readFile(join(MIGRATIONS_DIR, "046_relight_unknown_ci_rollup.sql"), "utf8");
+    await pool.query(sql);
+
+    const state = await pool.query<{ head_sha: string; projection_repair_pending: boolean }>(
+      `SELECT head_sha, projection_repair_pending
+         FROM pr_head_ci_state
+        WHERE owner = 'migration-shape-it' AND head_sha = ANY($1::text[])`,
+      [[headSha, `${headSha}-empty`]],
+    );
+    const sources = await pool.query<{ source: string; listing_required: boolean }>(
+      `SELECT source, listing_required
+         FROM github_head_ci_sources
+        WHERE owner = 'migration-shape-it' AND head_sha = $1
+        ORDER BY source`,
+      [headSha],
+    );
+    expect(state.rows.find((row) => row.head_sha === headSha)?.projection_repair_pending).toBe(
+      true,
+    );
+    expect(
+      state.rows.find((row) => row.head_sha === `${headSha}-empty`)?.projection_repair_pending,
+    ).toBe(false);
+    expect(sources.rows).toEqual([
+      { source: "checks", listing_required: true },
+      { source: "statuses", listing_required: false },
+    ]);
   });
 
   it("rejects head CI fact maps whose keys are not source-qualified", async () => {
