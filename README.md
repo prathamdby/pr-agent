@@ -51,38 +51,15 @@ With no open findings, verification skips the agent. It checks the live head fir
 <details>
 <summary>Review rules and slash matching</summary>
 
-Review runs four specialists (correctness, security, quality, tests) under one orchestrator and posts one `## PR Agent Review` summary. A tool-using session can call `report_obstacle` when a tool, prompt, input, or instruction blocks its step. The report is stored in Postgres (`agent_feedback`) after credential-shaped text is replaced, and it is not shown to another reviewer. A finding is published only when it meets the causal-publication contract. The orchestrator re-applies that contract during judgment. A report whose judgment did not finish is not published, and the summary says the review was not fully judged. Open findings at or above `REVIEW_CHECK_FAIL_SEVERITY` fail the review check run, including findings from earlier reviews. The default is `P2`. `P3` fails only when the threshold is `P3`. When two open threads report the same defect, review keeps one, replies on the copy with a link to it, and resolves the copy unless someone has replied there. Docs-only trivial PRs can take a short auto path instead of a full orchestrated run.
+A review posts one `## PR Agent Review` summary. Four specialists read the change: correctness, security, quality, and tests. They stay separate. A finding is posted only when it names the defect, what triggers it, the impact, and a bounded fix.
 
-Slash commands are case-sensitive. The command must be the first non-empty line of a **new** (`created`) comment. Who may run them is controlled by `SLASH_ALLOWED_ASSOCIATIONS` (default `OWNER,MEMBER,COLLABORATOR`). Mention matching uses the App bot login, not the word `@bot`. `/ask` and `/help` do not need a mention.
+Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, not the word `@bot`.
 
-Concurrent attempts to finish a review keep the first verdict. A later cancellation or recovery does not replace it.
+`/review force` cancels the active review and starts a fresh one on the latest commit. `/cancel` stops new review output once the worker sees the cancellation. A request already in flight still finishes. After a close or a merge, `/review` asks you to reopen a closed pull request and refuses a merged one.
 
-`/cancel` blocks new review output when the worker's final publication check sees the cancellation. Requests already in flight cannot be withdrawn. The cancellation notice and check closure still run.
-If a stale review fails before handing off its replacement, that pending replacement is cancelled even if it has just started or a delivery races the abort. Successfully handed-off replacements remain unchanged. Unconfirmed cancellation is logged as an error.
-Retrying a stale review keeps changes already saved on its replacement.
+Asking the same comment twice does not post twice. Post a new comment to ask again. Set `FEATURE_DESCRIBE=off`, `FEATURE_ASK=off`, and the matching switch when you want that feature to stop calling the model.
 
-`/review force` cancels the active review and starts a fresh one on the latest commit. Concurrent restarts are applied in sequence, not treated as already-in-progress requests.
-
-After an interrupted publish, PR Agent checks the saved result and available evidence. If it cannot confirm the result, it stops that run rather than repeat the change. An unpublished review gets the usual failure notice with `/review` guidance. Failed or incomplete evidence reads can retry.
-
-Recovering a run does not use another retry unless PR Agent starts another work attempt. An interrupted work attempt still counts. Previously failed runs are not reopened automatically.
-
-A restart can reuse a validated brief or report. Evidence is read again.
-Publication uses the normal gates. It does not restore a conversation. See
-[operations.md](docs/operations.md#review-reliability-rollout).
-
-After PR Agent accepts a close or merge, automated review requests and `/review`
-(including `force`) and stale-head replacements cannot start another review. A closed command receives a
-reply asking you to reopen first; a merged command is refused. A newer
-provider-observed reopen permits review but does not start one automatically.
-Equal close/reopen timestamps stay closed. Coverage begins with an accepted
-close after upgrade, not historical PR state. See [operations.md](docs/operations.md).
-
-Repeated `/review`, `/describe`, `/triage`, and `/verify` commands are acknowledged without duplicate active slash work. A cancellation racing that decision no longer causes a missing-winner intake failure. A cancellation or completion that finishes first can allow a fresh run.
-
-Asking the same comment twice does not post twice. Repeat deliveries of one `/ask` or App-bot mention join the retained run — queued, running, or finished — without a second answer or quota charge. Post a new comment to ask again.
-
-Optional labels, commit status, and title rewrite are separate `FEATURE_*` flags. Set `FEATURE_DESCRIBE=off`, `FEATURE_ASK=off`, and similar when you want those features to stop calling the model.
+The checks, the races, and recovery are in [docs/features.md](docs/features.md) and [docs/operations.md](docs/operations.md).
 
 </details>
 
@@ -113,24 +90,9 @@ Create the GitHub App and paste a real private key before you start Compose. The
 | Actions         | Read         | Required to subscribe to `workflow_run`. Condensed job logs when CI fails.      |
 | Commit statuses | Read         | Legacy `status` events and CI facts. Add write if `FEATURE_COMMIT_STATUS=true`. |
 
-Before a new review, PR Agent checks the App's current grants for that repository.
-Missing code or PR reads, reviews, or conversation publication stops the run
-before it reads a checkout or calls the model. Checks, commit statuses, labels,
-and reactions are optional. Missing access disables only those operations and
-adds one notice to the review. GitHub will not offer `workflow_run` without
-Actions: Read. Skipping that grant drops workflow-start admission and
-Actions-completion CI refresh. Condensed job logs are the degrade-only piece.
-Conversation comments and labels accept Issues or Pull requests grants at the
-required level. Reviews do not require Contents write.
+Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write.
 
-An incomplete or inaccessible CI source cannot show passing or no-CI copy.
-Known failures remain visible with a partial-view notice. Restore the grant and
-start a new review to refresh CI and retry applicable verdict repair. A timeout
-or rate limit reports an unavailable access check, not missing permission.
-An already-published review can finish from exact saved receipts without new
-publication permission.
-
-`workflow_run` or `check_suite` (completed) refreshes the CI row and action line on an existing review summary when Actions finish later. After you push, a finished review's CI row and action line follow the new head. The footer still names the reviewed commit. `check_run` (`created`, `completed`) and `status` are recorded for the head even when no PR is known yet. Opening, synchronizing, or reopening a pull request also enqueues a snapshot when that head has no seeded row. Ack and publish do the same after they write the comment. A missing or unseeded snapshot shows **Waiting for CI**. A complete snapshot with no external checks shows **No CI checks on this head**. Own-App `check_run` and `check_suite` deliveries are ignored.
+A timeout or a rate limit is reported as an unavailable access check, not a missing permission. An already-published review can finish from saved receipts. What the review comment says about CI is in [docs/operations.md](docs/operations.md#the-review-comment).
 
 ### 2. Create the environment file
 
@@ -256,16 +218,13 @@ Then open a small PR on an **installed** repo. Comment `/help` as an owner, memb
 
 | Expect                                      | Where                                      |
 | ------------------------------------------- | ------------------------------------------ |
-| Eyes reaction soon after intake             | PR or triggering comment                   |
+| Eyes reaction when a review is admitted     | PR or triggering comment                   |
+| One notice and no eyes reaction             | A fork still waiting for approval          |
 | `## PR Agent Review` progress comment       | PR conversation (auto review or `/review`) |
 | Inline findings on the Files tab            | When the bot can anchor them               |
 | Final summary replaces the progress comment | Same conversation comment                  |
 
-Late older ticks from the same review do not replace newer progress or its final summary.
-
-Crash recovery serializes its failure decision with lease renewals and restarted jobs. Busy or timed-out recovery passes leave the review alone and try again later.
-
-Default `FEATURE_VERIFICATION=auto` spends tokens on `synchronize` pushes with open findings, and on an authorized maintainer reply in an inline review thread. Switch it to `manual` or `off` if that bill is too high.
+Default `FEATURE_VERIFICATION=auto` spends tokens on pushes that still have open findings, and on an authorized maintainer reply in an inline review thread. Switch it to `manual` or `off` if that bill is too high. What the probes miss, and what a quiet pull request usually means, is below.
 
 <details>
 <summary>What the probes do not prove</summary>
@@ -412,7 +371,7 @@ Vitest does not load `.env` for you. Export `DATABASE_URL` in the shell for inte
 
 For host development, install Node 24.22.1 LTS with npm 11.19.1 or a newer npm 11 release, then run `npm ci`. The supported Node range is `^24.22.1`. `npm run dev` watches imported TypeScript and loads `.env` when present. Restart after environment or configuration changes. Give web and worker distinct `PORT` values.
 
-One root `package-lock.json` covers the backend and landing workspace. Use `npm ci --workspaces=false` for backend build dependencies, `npm ci --omit=dev --workspaces=false` for backend production, or `npm ci --workspace=pr-agent-landing --include-workspace-root=false` for the site. `.npmrc` owns the seven-day release-age policy, disabled dependency lifecycle scripts, legacy peer resolution, and strict engines. The only release-age exclusion is `@tanstack/redact`.
+One root `package-lock.json` covers the backend and landing workspace. Use `npm ci --workspaces=false` for backend build dependencies, `npm ci --omit=dev --workspaces=false` for backend production, or `npm ci --workspace=pr-agent-landing --include-workspace-root=false` for the site. `.npmrc` owns the seven-day release-age policy, disabled dependency lifecycle scripts, legacy peer resolution, and strict engines. The release-age exclusions are `@tanstack/redact` and `@interfere/landmines`.
 
 More scripts and edge cases: [docs/operations.md](docs/operations.md#development).
 
@@ -470,12 +429,13 @@ Env catalog: [docs/configuration.md](docs/configuration.md).
 
 ## Documentation
 
-| Document                                             | What it covers                                |
-| ---------------------------------------------------- | --------------------------------------------- |
-| [DeepWiki](https://deepwiki.com/prathamdby/pr-agent) | Ask questions against this repository         |
-| [Features](docs/features.md)                         | `FEATURE_*` modes and slash commands          |
-| [Configuration](docs/configuration.md)               | Env vars, defaults, and code constants        |
-| [Operations](docs/operations.md)                     | TLS, host panels, scripts, production overlay |
-| [Queue runbook](docs/agent-work-ops.md)              | Inspect and recover durable work              |
-| [Development](docs/development.md)                   | Module layout and import rules                |
-| [Domain terms](CONTEXT.md)                           | Product vocabulary                            |
+| Document                                             | What it covers                         |
+| ---------------------------------------------------- | -------------------------------------- |
+| [DeepWiki](https://deepwiki.com/prathamdby/pr-agent) | Ask questions against this repository  |
+| [Features](docs/features.md)                         | `FEATURE_*` modes and slash commands   |
+| [Configuration](docs/configuration.md)               | Env vars, defaults, and code constants |
+| [Operations](docs/operations.md)                     | What the app does on a pull request    |
+| [Topology](docs/topology.md)                         | Web, worker, and Postgres              |
+| [Queue runbook](docs/agent-work-ops.md)              | Inspect and recover a stuck run        |
+| [Development](docs/development.md)                   | Where to change the code               |
+| [Domain terms](CONTEXT.md)                           | Product vocabulary                     |
