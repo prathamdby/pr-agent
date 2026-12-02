@@ -193,7 +193,7 @@ File owners for intake and the worker are in [development.md](development.md).
 
 Skip this on a first install. When you upgrade workers that already have terminal jobs, stop every worker, then start them all on the same new build. One new worker does not stop an old worker from extending a chain. Do not run a laptop worker against the production queue. Do not delete rows.
 
-Write down the image you are leaving and the pull requests that still have a review in flight. After the new workers are up, watch those pull requests until each review finishes and no new review starts from the old worker. Check again after five minutes. A run that finishes during the upgrade may leave one brief follow-up. It should end within five minutes and should not start another. Readiness should stay healthy. Trust the pull request going quiet and a healthy ready check. A skip line in the worker log only supports that.
+Write down the image you are leaving and the work items that still have live jobs. After the new workers are up, follow those jobs with the recorded-job query in [the queue runbook](agent-work-ops.md#terminal-watchdog-deliveries) until they have left `created`, `retry`, and `active` and have not come back. A quiet pull request and a healthy ready check do not show that. A skip line in the worker log only supports the job rows.
 
 If shutdown hits its cutoff, leave the work and lease rows for the next worker. Do not edit work, lease, or job rows by hand. Start the new workers and let them take what is left.
 
