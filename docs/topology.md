@@ -1,60 +1,8 @@
 # Topology
 
-## How it works
+Three processes run the app. GitHub calls the web process. The web process writes to Postgres and returns. The worker reads that queue, runs the model, and posts back to the pull request.
 
-Lifecycle claims and watchdog hops do not spend work retries. Executors admit
-fresh work through the runner's memoized `beginAttempt`, backed by a short
-lease-first transaction in `workItemStateRepository.ts`. Actual resumed work
-still charges; recovery-only completion remains possible at the cap.
-
-Web verifies/parses signed GitHub webhooks and commits deduplication, `agent_work_items`, and pg-boss jobs in Postgres. Pure `toIntakeCommand` requires bot identity or requests authentication. Scheduler submits to `runDelivery`, which owns transactions and post-commit events. `DeliveryTx.withReviewIntake` owns the review lock and separate retained lifecycle read; insertion finalizes event decisions. Automatic/slash review intake shares a per-PR transaction lock: concurrent `/review force` requests cancel/replace in intake order. Queued/running leased cores seed recovery before atomic PR actor lease acquire-and-claim. Completed/failed deliveries finish without seeding or acquiring. Stale active snapshots leave copies that drain. Upgrade all workers together; rollback restores loops. Keep work, leases, intents, and publish records ([runbook](agent-work-ops.md#terminal-watchdog-deliveries)). Publication uses `PrSurface`; lease epochs fence writes.
-
-Close and reopen also hold the review intake lock. Accepted lifecycle observations
-write `pr_review_lifecycle` in the same transaction as cancellation or admission.
-Automated and slash review intake read that predicate in a separate statement
-after acquiring the lock. Known closed or merged PRs cannot create intake review
-work or transfer progress ownership; slash commands receive an explanatory reply.
-Only a newer provider-observed reopen restores admission, without automatically
-starting a review. Terminal state wins timestamp ties; merged never reopens.
-The marker outlives webhook/work retention. Worker-side stale-head replacement
-insertion takes the same intake lock and reads lifecycle in a subsequent statement,
-before locking the parent lease and item. Closed/merged refusal cannot transfer
-progress ownership; close sees any replacement committed before it acquires the lock.
-
-Approval mode decides trust on open. Trusted authors enter automatic review;
-untrusted forks insert one `pr_review_approvals` awaiting row and acknowledgement
-notice. Synchronize moves its head under the review intake lock. A matching PR
-workflow start consumes the awaiting row except when `workflow_start_admits` is
-false. An authorized approving PR review or slash review consumes the awaiting
-row once. Close/merge withdraws it. Delayed notices reread state under
-the progress-publication lock before writing. Details:
-[review approvals](agent-work-ops.md#review-approvals).
-
-Duplicates commit metadata-only `webhook_delivery_duplicates` rows in the intake transaction, with no new work or jobs. Each rejected arrival records its incoming delivery ID, body fingerprint, and guard reason. Evidence expires by its own arrival age using `WEBHOOK_EVENTS_RETENTION_SECONDS`, independently of accepted events and replay reservations. These patterns do not prove malicious intent.
-
-Interrupted mutation recovery requires exact evidence. Missing usable results
-stop terminally with `outcome_unknown`; failed/incomplete reads stay transient.
-Validated review artifacts are stored for a review that binds a base sha. They are not transcripts or evidence authority; child-only denial receipts, audit/analytics, and committed terminals remain independent ([review reliability](operations.md#review-reliability-rollout)).
-
-Leased execution surfaces reread durable cancellation at entry and immediately
-before each mutation callback, then reassert lease ownership. Visible cancellation
-blocks feature output even before the observer aborts the signal. Terminal notices
-and verdict cleanup retain their existing signal and epoch fences. A request
-already in flight cannot be withdrawn.
-
-Stale-head replacement retries merge incoming defaults with the stored child
-payload in the conflict statement. Stored values win collisions, including across
-lease epochs, so retry cannot erase another writer's changes. A new replacement
-still receives the complete original source and slash-command context.
-
-Review's terminal hook cancels a pending stale-head replacement even when its
-claim wins concurrently or a delivery races the abort. Queue existence cannot veto
-the state-predicated cancellation write. Successful in-attempt enqueue and the
-terminal fallback's persisted enqueued marker remain exempt. Leftover deliveries
-for cancelled work cannot publish feature output. After a queued miss, cancellation fixes the replacement's
-recorded epoch and locks its lease before updating the item. It never follows a
-newer epoch or clears a holder. Unconfirmed cancellation emits
-`agent_work_replacement_cancel_failed` at error level and rejects.
+Lifecycle claims and watchdog hops do not spend work retries. A fresh piece of work does. Completing a run from saved receipts, with no new model work, is still allowed after the attempt cap.
 
 ```mermaid
 flowchart LR
@@ -70,95 +18,42 @@ flowchart LR
   Surface --> GitHub
 ```
 
-Review runs recon, correctness/security/quality/tests specialists, judgment, and
-publication. Repository-scoped preflight gates new work; exact head-bound receipts
-recover before admission. `reviewVerdict(...).close` selects immutable check/status
-output with independent applicability and repair. See
-[review reliability](operations.md#review-reliability-rollout).
+## What each process does
 
-`check_run` and `status` facts commit with intake under `(source, name)` identity, so same display names in the two GitHub namespaces remain separate facts. PR-open/head-change and completed
-workflow events request `ci-projection`; ack, ticks, and publish request it after
-comment writes when a seed or newer revision is needed. `requestHeadCiProjection`
-owns enqueue. Projection joins shared facts with installation-scoped source access;
-unknown sources have bounded retries, denied sources do not poll, and restored
-sources need a fresh complete listing. Verification signal transitions share the
-head revision and enqueue transaction.
+The web process checks the webhook signature, parses the event, and commits deduplication, the work item, and the pg-boss job in one transaction. It returns success only after that commit. A duplicate delivery stores metadata and does not create another job. The metadata is the incoming delivery id, a fingerprint of the body, and the reason it was rejected. Those rows do not prove that anyone is attacking you. They expire on their own arrival age.
 
-Ask work is deliberately unleased and relies on publish-record idempotency. Canonical ask intake resolves the triggering mention — installation, PR resource, comment surface, and comment ID — under a transaction-scoped advisory lock before quota admission, so repeated accepted deliveries of one mention quietly join its retained work item in any status instead of creating a sibling; the agreement ends when retention deletes the item. Triage may push a branch and uses separate publish records for thread actions.
+The worker runs the queues. Review, description, triage, and verification each take a per-pull-request lease so one run of that type is active. Ask does not take that lease. Its safety is the publish record, so a repeat delivery does not post a second answer. Publication goes through `PrSurface`. The lease epoch fences a write, so a holder that lost the lease cannot publish for the new holder.
 
-A slash `/review`, `/describe`, `/triage`, or `/verify` that reaches insertion
-resolves active work in one value-preserving UPSERT. Its conflict row stays
-locked through intake commit, including triage's ID-pinned payload read.
-Cancellation or completion that finishes first allows a fresh item; otherwise
-intake commits the normal in-progress acknowledgement before that transition.
-`/verify` also has an unchanged, nonlocking active-work precheck.
-These row locks are separate from review advisory ordering and execution leases.
+Only a queued or running leased job seeds recovery before it tries to acquire the lease. A delivery for work that is already completed or failed stops there. It does not acquire a lease, run the model, or publish. Upgrade the workers together. A rollback keeps the rows and can restart a leftover chain. Keep the work rows, the leases, the operation intents, and the publish records. The inspection steps are in the [queue runbook](agent-work-ops.md#terminal-watchdog-deliveries).
 
-Concurrent own-verdict closes select the first output by CAS on the existing
-per-work-item check row. A verdict-only session try-lock spans check/status
-application, with autocommitted SQL and separate acceptance receipts. Pool
-admission retains a connection for leased surface queries; unsafe unlock
-destroys the client. Repair uses saved selection and exact child acceptance, never guessed success
-from check creation. Unknown intents stay fail-closed. Upgrade affected workers
-together and preserve selections/intents on rollback
-([recovery](agent-work-ops.md#own-verdict-recovery)).
+## Review, close, and approval
 
-Verification checks cancellation/supersession and bound/live head equality before its empty-inventory completion, as well as at the existing late non-empty publish gate. Stale empty work completes degraded without clearing a verification failure signal.
+A review runs reconnaissance, then four specialists in parallel. They are correctness, security, quality, and tests. Judgment and publication follow. Correctness, security, quality, and tests stay four separate reviewers. A new review checks the App's grants for that repository before it reads a checkout. The check run and the optional commit status are closed by one writer. If two attempts finish together, the first verdict stands. Recovery of that verdict is in the [queue runbook](agent-work-ops.md#own-verdict-recovery).
 
-Non-degraded verification refreshes a changed standing app review from fresh
-finding state. An open same-id copy at or above the check threshold is a
-blocker even when the oldest thread for that id is resolved or below the
-threshold. The review check counts that same open copy. Its inventory read
-and publication share the resource's existing
-thread-mutation session lock with full-review terminal publication, so a starting
-full review cannot publish its verdict first and then be overwritten.
-Bounded lock timeouts skip the best-effort terminal review, not the run.
+Close and reopen take the same lock as review intake. After the app has accepted a close or a merge, it will not start another review, transfer the progress comment, or create a stale-head replacement. A slash command gets a reply that says so. A newer reopen from GitHub allows admission again and does not start a review by itself. A timestamp tie stays closed. Merged does not reopen. The record outlives webhook and work retention.
 
-CI projection intake retains accepted delivery/event pairs in the job's
-`correlations` array, including when debounce absorbs a delivery. That metadata
-commits in the intake transaction; a missing target or failed attribution write
-rolls back intake. The original top-level correlation remains the worker log
-identity. Projection still renders from head state. Inspection and retention:
-[the queue runbook](agent-work-ops.md#ci-projection-delivery-attribution).
+`FEATURE_REVIEW=approval` decides trust when the pull request opens. The trust rules are in [features.md](features.md). An untrusted fork gets one awaiting row and one notice. A matching pull request workflow start, an authorized approving review, or `/review` consumes that row once. Close or merge withdraws it. A delayed notice reads the row again before it writes. The queries are in [review approvals](agent-work-ops.md#review-approvals).
 
-Worker shutdown is ordered and bounded. Intake closes first, pg-boss drains on
-`SHUTDOWN_DRAIN_TIMEOUT_SECONDS`, all in-flight queue handlers settle for
-`SHUTDOWN_SETTLE_TIMEOUT_MS`, and the five durable work queues then get one more
-`SHUTDOWN_SETTLE_TIMEOUT_MS` window, concurrent with the bounded analytics
-flush, before the Postgres pool ends. A dispatch still running at that cutoff
-logs `agent_worker_shutdown_incomplete`; the cutoff ends the wait, not the
-dispatch, so its late terminal write fails against the ended pool. A later
-worker recovers the row through the existing watchdog chain, lost-running
-sweep, or stale-queued sweep.
+A review that can bind a base commit stores a validated, redacted artifact. That store is not a transcript and it is not evidence by itself. Receipts, audit rows, and a committed terminal state stay independent. The rollout is in [operations.md](operations.md#review-reliability-rollout).
 
-Lost-running diagnostics are advisory. The sweeper locks the lease key and
-excludes job writes before a fresh READ COMMITTED failure statement. A missing
-lease key takes a table lock against first acquisition. Lock contention or a
-protected-query timeout leaves the item unchanged for a later pass. Query and
-idle-in-transaction limits are local to that transaction (1,000 ms each).
-Only a committed mark permits a candidate's crashed verdict close; revived work
-stays running. Terminal reviews with open checks still have a separate repair lane.
-Stale-queued diagnostics use the same lock-and-recheck path for dead `queued`
-rows of all five durable types, with key-level lease liveness for leased types
-and no lease lock for ask. A committed `queue_delivery_lost` mark does not emit
-`"work completed"`.
+## Pushes, cancellation, and a moved head
 
-Progress publish records remain owner-gated independently of the actor lease.
-A zero-row progress write rechecks the lease, then warns and raises
-`agent_work.progress_comment_ownership_conflict` if the lease still holds or
-the writer is unleased. Preflight foreign-owner ticks above revision zero warn
-and skip. Neither path reassigns the replacement's progress record.
+A slash `/review`, `/describe`, `/triage`, or `/verify` that reaches insertion resolves the active row in one upsert and holds that row until intake commits. If cancellation or completion wins first, the new command can start. Otherwise you get the in-progress acknowledgement. `/verify` also has a separate early check that does not take this lock. These locks are not the review advisory lock and they are not the execution lease.
 
-`src/db/sessionLock.ts` owns shared progress/verdict/thread half-pool admission,
-typed `SessionLockKey` encoding, session try-locks, bounded progress waits,
-and safe unlock/release precedence. Callers cannot supply admission capacity.
-`src/agentWork/fencedWrite.ts` owns numeric-epoch precheck/write/zero-row
-recheck sequencing; each repository retains its exact SQL predicates and
-its existing choice of checks.
+Leased work reads cancellation again at the start and immediately before each mutation, then checks that it still holds the lease. A visible cancellation blocks new output. A request already in flight cannot be withdrawn. The cancellation notice and verdict cleanup still run.
 
-Revisioned progress and summary upserts serialize the fresh comment read,
-claim, GitHub write, and result record under one resource/lens advisory lock.
-Claims stay autocommitted. Contenders release clients before bounded backoff;
-per-pool admission leaves at least half the connections for nested mutation
-checks and unrelated database work. A slow GitHub call retains its holder's
-client. CI projection and direct comment edits do not share this lock.
+If the pull request head moves, the stale run is cancelled and one replacement is enqueued for the latest head. The replacement keeps the progress comment. A retry merges into the stored child payload. Stored values win. Fields that exist only on the incoming payload are added. That holds across lease epochs. If the parent fails before the handoff, the pending replacement is cancelled even when a claim or a delivery races the abort. A replacement that was handed off stays. An unconfirmed cancellation is logged at error level. Inspect the parent marker, the replacement, and the lease before you treat the cancel as done. The [queue runbook](agent-work-ops.md) has the queries.
+
+## CI, verification, and shutdown
+
+`check_run` and `status` are stored as separate facts, even when the display name matches. Opening, synchronizing, or reopening a pull request asks for a CI projection when that head has no seeded row. A completed workflow or check suite asks for the same projection. Acknowledgement, progress ticks, and publish ask again after they write a comment, when a seed or a newer revision is needed. The projection joins those facts with the installation's access to each CI source. An unknown source retries a bounded number of times. A denied source is not polled. A restored grant needs a fresh complete listing. Verification's failure signal moves with the head revision in the same transaction as the enqueue.
+
+Verification checks cancellation and that the bound head is still the live head before it completes an empty inventory, and again at the later publish gate. A stale empty run completes as degraded and does not clear a verification failure signal. When the inventory is fresh, verification refreshes a changed standing app review. An open copy of the same finding id at or above the check threshold is a blocker even when the oldest thread for that id is resolved or below it. The review check counts that copy. The inventory read and the publication share the pull request's thread lock with the end of a full review, so a full review cannot publish first and then be overwritten. A bounded lock timeout skips that best-effort review update and does not fail the run.
+
+CI projection keeps the accepted delivery and event ids on the job, including when a later delivery is folded into a job that is already queued. That write commits with intake. If it fails, intake rolls back. Worker logs still name the original delivery. The rendered cell comes from the head row. How to trace an absorbed delivery is in the [queue runbook](agent-work-ops.md#ci-projection-delivery-attribution).
+
+On shutdown the worker stops taking jobs, waits for pg-boss to drain, waits for in-flight handlers, then gives the five durable queues one more wait while analytics flushes. Then the Postgres pool ends. Work that is still running at the cutoff is recovered by a later worker. A lost-running pass is advisory. If the lock is busy, the row is left for the next pass. Only a committed mark may close that run's check. A dead queued row of any of the five durable types is handled on the same path. Ask does not take the lease lock. A committed `queue_delivery_lost` mark does not emit a "work completed" event.
+
+The progress comment has one owner, separate from the actor lease. A replacement keeps that comment. A late tick from the previous run is skipped or rejected, even if that run's lease has not expired yet. A revisioned update of the progress comment or the summary takes one lock around the read, the claim, the GitHub write, and the saved result. CI projection and a direct comment edit do not take that lock.
+
+File ownership for these paths is in [development.md](development.md). Settings are in [configuration.md](configuration.md).
