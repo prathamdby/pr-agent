@@ -621,7 +621,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     },
   );
 
-  it("keeps one deferred verification item for a reply, a duplicate, and an active run", async () => {
+  it("keeps one queued verification for replies and queues one more behind a running verification", async () => {
     const ref = makePrRef();
     const cfg = makeTestConfig({
       features: {
@@ -678,6 +678,27 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     ).rows;
     expect(afterActive).toEqual([{ id: rows[0].id }]);
     expect(await jobsFor(rows[0].id)).toHaveLength(1);
+    await pool.query("UPDATE agent_work_items SET status = 'running' WHERE id = $1", [rows[0].id]);
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      { ...command, headers: headers("created", randomUUID()) },
+      intakeLog(),
+    );
+    const afterRunning = (
+      await pool.query<{ id: string; status: string }>(
+        `SELECT id, status FROM agent_work_items
+          WHERE resource_key = $1 AND type = 'verification'
+          ORDER BY created_at`,
+        [resourceKey],
+      )
+    ).rows;
+    expect(afterRunning).toEqual([
+      { id: rows[0].id, status: "running" },
+      { id: expect.any(String), status: "queued" },
+    ]);
+    expect(await jobsFor(afterRunning[1].id)).toHaveLength(1);
   });
 
   it("HTTP timeout waits for actual delivery rollback and publishes no transactional events", async () => {

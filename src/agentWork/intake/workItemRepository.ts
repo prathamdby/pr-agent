@@ -576,15 +576,19 @@ export async function createVerificationWorkItem(
   ) => pinnedReturn)(insert.id);
 }
 
-export async function fetchActiveVerificationWorkItem(client: PoolClient, resourceKey: string) {
+export async function fetchActiveVerificationWorkItem(
+  client: PoolClient,
+  resourceKey: string,
+  statuses: readonly ("queued" | "running")[] = ["queued", "running"],
+) {
   const result = await client.query<{ id: string }>(
     `SELECT id
 			   FROM agent_work_items
 			  WHERE resource_key = $1
 			    AND type = 'verification'
-			    AND status IN ('queued', 'running')
+			    AND status = ANY($2::text[])
 			  LIMIT 1`,
-    [resourceKey],
+    [resourceKey, statuses],
   );
   const row = result.rows[0];
   if (!row)
