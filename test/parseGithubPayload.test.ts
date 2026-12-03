@@ -3,6 +3,7 @@ import * as v from "valibot";
 import { AppError } from "../src/errors/appError.ts";
 import { WebhookParseError, parseGithubPayload } from "../src/webhook/parseGithubPayload.ts";
 import { prNumbersForCiHead, toCiHeadSource } from "../src/webhook/payloads/ciHeadSource.ts";
+import { codeAnchorFromReviewComment } from "../src/webhook/payloads/pullRequestReviewCommentEvent.ts";
 
 describe("WebhookParseError", () => {
   it("preserves eventName and valibotError through AppError", () => {
@@ -354,6 +355,34 @@ describe("parseGithubPayload", () => {
     }
     expect(p.data.comment.in_reply_to_id).toBe(100);
     expect(p.data.comment.pull_request_review_id).toBe(55);
+  });
+
+  it("parses replies on outdated review threads without a current line", () => {
+    const raw = {
+      action: "created",
+      installation: { id: 42 },
+      repository: { owner: { login: "o" }, name: "r" },
+      pull_request: { number: 3 },
+      comment: {
+        id: 102,
+        user: { id: 15, type: "User" },
+        author_association: "MEMBER",
+        body: "Fixed in abc.",
+        in_reply_to_id: 100,
+        path: "src/hook.ts",
+        line: null,
+        start_line: null,
+        original_line: 12,
+        side: "RIGHT",
+      },
+    };
+
+    const p = parseGithubPayload("pull_request_review_comment", raw);
+    if (p.name !== "pull_request_review_comment") {
+      throw new Error("expected pull_request_review_comment payload");
+    }
+    expect(p.data.comment.in_reply_to_id).toBe(100);
+    expect(codeAnchorFromReviewComment(p.data.comment)).toBeUndefined();
   });
 
   it("accepts null in_reply_to_id on top-level review comments", () => {
