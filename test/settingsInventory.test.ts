@@ -2,11 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
+import { parse as parseYaml } from "yaml";
 import { ENV, EXTERNAL_ENV } from "../src/settings/index.ts";
 
 const ENV_EXAMPLE_PATH = path.join(process.cwd(), ".env.example");
 const LOCK_PATH = path.join(process.cwd(), "package-lock.json");
 const PACKAGE_JSON_PATH = path.join(process.cwd(), "package.json");
+const CI_PATH = path.join(process.cwd(), ".github", "workflows", "ci.yml");
 
 function parseEnvExampleKeys(content: string) {
   const keys: string[] = [];
@@ -59,6 +61,39 @@ describe("settings inventory", () => {
     for (const key of featureKeys) {
       expect(featuresDoc.includes(key), `missing ${key} in docs/features.md`).toBe(true);
     }
+  });
+
+  it("docs/configuration.md documents every ENV and EXTERNAL_ENV key", () => {
+    const configurationDoc = fs.readFileSync(
+      path.join(process.cwd(), "docs", "configuration.md"),
+      "utf8",
+    );
+    for (const key of [...Object.values(ENV), ...Object.values(EXTERNAL_ENV)]) {
+      expect(
+        new RegExp(`(?<![A-Z0-9_])${key}(?![A-Z0-9_])`).test(configurationDoc),
+        `missing ${key} in docs/configuration.md; add a row for every env key`,
+      ).toBe(true);
+    }
+  });
+
+  it("keeps the CI check job and npm run check on one ordered step list", () => {
+    const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    const checkScript = pkg.scripts?.["check"];
+    expect(typeof checkScript, "package.json must define the check script").toBe("string");
+    const workflow = parseYaml(fs.readFileSync(CI_PATH, "utf8")) as {
+      jobs?: { check?: { steps?: { run?: string }[] } };
+    };
+    const runSteps = (workflow.jobs?.check?.steps ?? [])
+      .map((step) => step.run)
+      .filter((run): run is string => typeof run === "string");
+    const installIndex = runSteps.indexOf("npm ci");
+    expect(installIndex, "the CI check job must run npm ci").toBeGreaterThanOrEqual(0);
+    expect(
+      runSteps.slice(installIndex + 1),
+      "CI check job and npm run check must list the same steps in the same order; edit both",
+    ).toEqual((checkScript ?? "").split(" && "));
   });
 
   it(".env.example documents every loadConfig env key", () => {

@@ -438,4 +438,5 @@ Env catalog: [docs/configuration.md](docs/configuration.md).
 | [Topology](docs/topology.md)                         | Web, worker, and Postgres              |
 | [Queue runbook](docs/agent-work-ops.md)              | Inspect and recover a stuck run        |
 | [Development](docs/development.md)                   | Where to change the code               |
+| [Feature map](docs/feature-map.md)                   | Generated queue and executor map       |
 | [Domain terms](CONTEXT.md)                           | Product vocabulary                     |

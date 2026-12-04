@@ -4,6 +4,7 @@
   "specifierPrefix": "@earendil-works/",
   "skipTypeOnly": true,
   "allow": ["src/agent/runtime/"],
+  "fix": "Import from src/agent/runtime/piSession.ts (createPiSession) or src/agent/runtime/createFeatureSession.ts (createFeaturePiSession) instead of the Pi SDK directly.",
   "mustCatch": [
     "import { createAgentSession } from \"@earendil-works/pi-agent-core\";",
     "const sdk = await import(\"@earendil-works/pi-ai\");"

@@ -4,6 +4,7 @@
   "specifierPrefix": "@octokit/",
   "skipTypeOnly": false,
   "allow": ["src/github/"],
+  "fix": "Import from src/github/prSurface.ts (createPrSurface) instead of @octokit/* directly.",
   "mustCatch": [
     "const { Octokit } = await import(\"@octokit/rest\");",
     "const rest = require(\"@octokit/rest\");",

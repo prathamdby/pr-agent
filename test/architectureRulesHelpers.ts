@@ -21,6 +21,7 @@ export type CodeRow = {
   receiver?: string;
   method?: string;
   skipTypeOnly?: boolean;
+  fix?: string;
   allow: string[];
   mustCatch: string[];
 };
@@ -30,6 +31,36 @@ function specifierMatches(row: CodeRow, specifier: string) {
     row.specifierPrefix != null &&
       (specifier === row.specifierPrefix || specifier.startsWith(row.specifierPrefix)),
   );
+}
+
+function mayMatchCodeRow(row: CodeRow, text: string) {
+  switch (row.kind) {
+    case "module":
+      return row.specifierPrefix != null && text.includes(row.specifierPrefix);
+    case "identifier":
+    case "call":
+      return row.identifier != null && text.includes(row.identifier);
+    case "process-env":
+      return text.includes("process");
+    case "escape-call":
+      return text.includes("escape");
+    case "console-call":
+      return text.includes("console");
+    case "member-call":
+      return row.method != null && text.includes(row.method);
+    case "optional-field":
+      return (row.identifiers ?? []).some((identifier) => text.includes(identifier));
+    case "fence-literal":
+      return text.includes("kind");
+    case "github-list":
+      return text.includes("list");
+    case "sql-status":
+      return /update\s+agent_work_items/i.test(text);
+    default: {
+      const exhaustive: never = row.kind;
+      return exhaustive;
+    }
+  }
 }
 
 function assignsWorkItemStatus(text: string) {
@@ -45,6 +76,7 @@ function assignsWorkItemStatus(text: string) {
 
 export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: string) {
   void fileName;
+  if (!mayMatchCodeRow(row, text)) return ((pinnedReturn: boolean) => pinnedReturn)(false);
   let typeOnlyStatement = false;
   let lastWord = "";
   let pendingSpecifier = false;
