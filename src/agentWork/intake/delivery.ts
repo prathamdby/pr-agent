@@ -1441,7 +1441,7 @@ async function applyVerificationReplyIntake(
   };
   const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
   await acquireAutoWorkIntakeLock(tx.client, { kind: "verification", resourceKey });
-  if (await fetchActiveVerificationWorkItem(tx.client, resourceKey))
+  if (await fetchActiveVerificationWorkItem(tx.client, resourceKey, ["queued"]))
     return ((pinnedReturn: DeferredIntakeEvent[] | Promise<DeferredIntakeEvent[]>) => pinnedReturn)(
       events,
     );

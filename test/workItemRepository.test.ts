@@ -284,7 +284,8 @@ describe("fetchActiveVerificationWorkItem", () => {
 
     await expect(fetchActiveVerificationWorkItem(client, "o/r#1")).resolves.toEqual({ id: "v-1" });
     expect(String(query.mock.calls[0]?.[0])).toContain("type = 'verification'");
-    expect(String(query.mock.calls[0]?.[0])).toContain("status IN ('queued', 'running')");
+    expect(String(query.mock.calls[0]?.[0])).toContain("status = ANY($2::text[])");
+    expect(query.mock.calls[0]?.[1]).toEqual(["o/r#1", ["queued", "running"]]);
   });
 
   it("returns null when no verification work is active", async () => {

@@ -92,7 +92,7 @@ Questions aimed at the bot's own instructions or secrets can get a short refusal
 
 ## Verification
 
-`/verify` re-checks open bot findings against the current head. When `FEATURE_VERIFICATION=auto`, a push does too, and so does an authorized maintainer reply on an inline thread. `off` stops new work. Work already queued still runs. The run does not push commits. On success it posts no eyes reaction, no progress comment, and no new summary. It can edit a stub, resolve a fixed thread, and change this app's review when the verdict changes.
+`/verify` re-checks open bot findings against the current head. When `FEATURE_VERIFICATION=auto`, a push does too, and so does an authorized maintainer reply on an inline thread. A queued verification absorbs that reply. A reply during a running verification queues one more run, because the running inventory already read the threads. `off` stops new work. Work already queued still runs. The run does not push commits. On success it posts no eyes reaction, no progress comment, and no new summary. It can edit a stub, resolve a fixed thread, and change this app's review when the verdict changes.
 
 Fixed and already-resolved threads are resolved without a new verdict reply. An existing verification stub is edited in place so it does not keep saying the finding is open. An unanswered finding objection gets one separate reply. That reply starts with `**Verification reply**:` and is not an edit of the stub. One run answers at most 8 objections. That cap is compiled, not an environment variable. A still-open finding on a file this push changed updates one stub in place. Dismissed findings need an authorized maintainer decision on that thread. Verification then edits the stub and resolves the thread.
 
