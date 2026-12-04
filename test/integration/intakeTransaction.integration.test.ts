@@ -699,6 +699,33 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       { id: expect.any(String), status: "queued" },
     ]);
     expect(await jobsFor(afterRunning[1].id)).toHaveLength(1);
+    const queuedBehindRunningDelivery = randomUUID();
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      { ...command, headers: headers("created", queuedBehindRunningDelivery) },
+      intakeLog(),
+    );
+    const afterRunningAndQueued = (
+      await pool.query<{ id: string; status: string }>(
+        `SELECT id, status FROM agent_work_items
+          WHERE resource_key = $1 AND type = 'verification'
+          ORDER BY created_at`,
+        [resourceKey],
+      )
+    ).rows;
+    expect(afterRunningAndQueued).toEqual([
+      { id: rows[0].id, status: "running" },
+      { id: afterRunning[1].id, status: "queued" },
+    ]);
+    expect(await jobsFor(rows[0].id)).toHaveLength(1);
+    expect(await jobsFor(afterRunning[1].id)).toHaveLength(1);
+    expect(
+      (await boss.findJobs<VerificationJobData>(VERIFICATION_QUEUE, {})).filter(
+        (job) => job.data.delivery === queuedBehindRunningDelivery,
+      ),
+    ).toHaveLength(0);
   });
 
   it("HTTP timeout waits for actual delivery rollback and publishes no transactional events", async () => {
