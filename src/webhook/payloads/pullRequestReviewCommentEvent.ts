@@ -26,7 +26,7 @@ export const pullRequestReviewCommentWebhookSchema = v.object({
     in_reply_to_id: v.nullish(githubSafeIdSchema),
     pull_request_review_id: v.nullish(githubSafeIdSchema),
     path: v.optional(v.string()),
-    line: v.optional(v.number()),
+    line: v.nullish(v.number()),
     start_line: v.optional(v.nullable(v.number())),
     side: v.optional(v.picklist(["LEFT", "RIGHT"])),
     diff_hunk: v.optional(v.string()),
