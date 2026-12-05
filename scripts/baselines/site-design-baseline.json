@@ -37,5 +37,17 @@
   },
   "docs-token-parity": {
     "count": 0
+  },
+  "docs-contents-order": {
+    "count": 0
+  },
+  "docs-token-table-columns": {
+    "count": 0
+  },
+  "docs-recipe-verbatim": {
+    "count": 0
+  },
+  "token-role-comment": {
+    "count": 55
   }
 }

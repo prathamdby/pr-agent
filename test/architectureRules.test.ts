@@ -11,12 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { API } from "tsrs/unstable/sync";
 import {
   exportedSignatureTexts,
   forbiddenExportedParam,
   isCodeRowAllowed,
   sourceMatchesCodeRow,
+  sourceModuleSpecifiers,
   type CodeRow,
 } from "./architectureRulesHelpers.ts";
 
@@ -77,13 +79,19 @@ function walkTsFiles(dir: string) {
   return ((pinnedReturn: string[]) => pinnedReturn)(files);
 }
 
-function codeRowViolations(row: CodeRow) {
+function codeRowViolations(rows: CodeRow[]) {
+  const files = walkTsFiles(SRC_ROOT).map((file) => ({
+    file,
+    rel: relative(process.cwd(), file),
+    text: readFileSync(file, "utf8"),
+  }));
   const violations: string[] = [];
-  for (const file of walkTsFiles(SRC_ROOT)) {
-    const rel = relative(process.cwd(), file);
-    if (isCodeRowAllowed(rel, row.allow)) continue;
-    const text = readFileSync(file, "utf8");
-    if (sourceMatchesCodeRow(row, file, text)) violations.push(`${row.id}: ${rel}`);
+  for (const row of rows) {
+    for (const { file, rel, text } of files) {
+      if (isCodeRowAllowed(rel, row.allow)) continue;
+      if (sourceMatchesCodeRow(row, file, text))
+        violations.push(`${row.id}: ${rel}${row.fix == null ? "" : `: ${row.fix}`}`);
+    }
   }
   return ((pinnedReturn: string[]) => pinnedReturn)(violations);
 }
@@ -568,6 +576,33 @@ const PROMPT_STYLE_PROBE: Record<string, string> = {
 };
 
 describe("architecture rules", () => {
+  let moduleParser: API | undefined;
+  afterAll(() => moduleParser?.close());
+
+  function moduleSpecifiers(fileName: string, text: string) {
+    moduleParser ??= new API();
+    return ((pinnedReturn: string[]) => pinnedReturn)(
+      sourceModuleSpecifiers(moduleParser, fileName, text),
+    );
+  }
+
+  function settingsBarrelViolations(fileName: string, text: string) {
+    const violations = moduleSpecifiers(fileName, text)
+      .filter((specifier) => {
+        const settings = specifier.match(/(?:^|\/)settings(?:\/(.*))?$/);
+        return settings != null && settings[1] !== "index.ts";
+      })
+      .map((specifier) => `${fileName}: ${specifier}`);
+    return ((pinnedReturn: string[]) => pinnedReturn)(violations);
+  }
+
+  function relativeImportViolations(fileName: string, text: string) {
+    const violations = moduleSpecifiers(fileName, text)
+      .filter((specifier) => specifier.startsWith(".") && !specifier.endsWith(".ts"))
+      .map((specifier) => `${fileName}: ${specifier}`);
+    return ((pinnedReturn: string[]) => pinnedReturn)(violations);
+  }
+
   it("locks prompt wording while preserving contracts, identifiers, and frozen exports", () => {
     expect(
       lintWithPlugin(PROMPT_STYLE_PROBE, {
@@ -696,7 +731,7 @@ describe("architecture rules", () => {
   it("keeps code rows inside their allowlists and catches each snippet", () => {
     const rows = loadCodeRows();
     expect(rows.length).toBeGreaterThan(0);
-    const violations = rows.flatMap(codeRowViolations);
+    const violations = codeRowViolations(rows);
     expect(violations).toEqual([]);
     for (const row of rows) {
       expect(row.mustCatch.length).toBeGreaterThan(0);
@@ -796,6 +831,86 @@ export function buildThing(
     expect(isCodeRowAllowed("src/github-extra/foo.ts", ["src/github/"])).toBe(false);
     expect(isCodeRowAllowed("src/index.ts", ["src/index.ts"])).toBe(true);
     expect(isCodeRowAllowed("src/index.ts.bak", ["src/index.ts"])).toBe(false);
+  });
+
+  it("imports shared settings through the settings barrel outside src/settings/", () => {
+    const violations: string[] = [];
+    for (const file of walkTsFiles(SRC_ROOT)) {
+      const rel = relative(process.cwd(), file).replace(/\\/g, "/");
+      if (rel.startsWith("src/settings/")) continue;
+      violations.push(...settingsBarrelViolations(rel, readFileSync(file, "utf8")));
+    }
+    expect(
+      violations,
+      "Shared settings are imported through src/settings/index.ts (the barrel), not another settings module; export it from the barrel and import it there",
+    ).toEqual([]);
+  });
+
+  it("flags direct settings imports through every module form", () => {
+    const fixtures = [
+      ["const config = require('../settings/config.ts');", "../settings/config.ts"],
+      ["const slice = await import('../settings/slices/a.ts');", "../settings/slices/a.ts"],
+      ["export * from '../settings/envKeys.ts';", "../settings/envKeys.ts"],
+      ["import '../settings/defaults.ts';", "../settings/defaults.ts"],
+      [
+        "import { REVIEW_QUEUE } from '../settings/queueConstants.ts';",
+        "../settings/queueConstants.ts",
+      ],
+    ] as const;
+    for (const [fixture, specifier] of fixtures) {
+      expect(settingsBarrelViolations("src/banned/probe.ts", fixture)).toEqual([
+        `src/banned/probe.ts: ${specifier}`,
+      ]);
+    }
+    expect(
+      settingsBarrelViolations(
+        "src/banned/probe.ts",
+        "import type { Config } from '../settings/index.ts';",
+      ),
+    ).toEqual([]);
+  });
+
+  it("allows index.ts only as the app entry and the two barrels", () => {
+    const allowed = new Set(["src/index.ts", "src/settings/index.ts", "src/analytics/index.ts"]);
+    const barrels = walkTsFiles(SRC_ROOT)
+      .map((file) => relative(process.cwd(), file).replace(/\\/g, "/"))
+      .filter((rel) => rel.endsWith("/index.ts") && !allowed.has(rel));
+    expect(
+      barrels,
+      "Only src/settings/index.ts and src/analytics/index.ts are barrels, and src/index.ts is the app entry; import the concrete module instead of adding another index.ts",
+    ).toEqual([]);
+  });
+
+  it("keeps relative imports ending in .ts", () => {
+    const violations: string[] = [];
+    for (const file of [...walkTsFiles(SRC_ROOT), ...walkTsFiles(join(process.cwd(), "test"))]) {
+      const rel = relative(process.cwd(), file);
+      violations.push(...relativeImportViolations(rel, readFileSync(file, "utf8")));
+    }
+    expect(
+      violations,
+      "Relative imports must name a real .ts file; change each extensionless or .js specifier to end in .ts",
+    ).toEqual([]);
+  });
+
+  it("checks relative import syntax instead of quoted fixture text", () => {
+    expect(
+      relativeImportViolations(
+        "test/probe.ts",
+        `const fixture = 'import { x } from "./module.js"';`,
+      ),
+    ).toEqual([]);
+    for (const fixture of [
+      "import { x } from './module.js';",
+      "import './module.js';",
+      "const module = await import('./module.js');",
+      "const module = require('./module.js');",
+      "export * from './module.js';",
+    ]) {
+      expect(relativeImportViolations("test/probe.ts", fixture)).toEqual([
+        "test/probe.ts: ./module.js",
+      ]);
+    }
   });
 
   it("ignores type-only pg imports and comment-only seam names", () => {

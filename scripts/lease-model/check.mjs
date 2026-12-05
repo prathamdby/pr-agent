@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = join(here, "..", "..", "..");
+const repoRoot = join(here, "..", "..");
 const jarUrl = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar";
 const jarSha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 const jarPath = join(tmpdir(), "tla2tools-1.7.4.jar");
@@ -32,6 +32,51 @@ const runs = [
     name: "broken-fence",
     config: "broken-fence.cfg",
     expectViolation: "NoStaleDurable",
+  },
+];
+
+const configExpectations = [
+  {
+    config: "safety.cfg",
+    constants: [
+      ["FenceOn", "TRUE"],
+      ["AllowExpire", "TRUE"],
+    ],
+    invariants: [
+      "TypeOk",
+      "OneHolder",
+      "AtMostOneSendPerWorkItem",
+      "SendImpliesIntent",
+      "NoStaleDurable",
+    ],
+    properties: ["MonotonicEpoch"],
+  },
+  {
+    config: "exactly-once.cfg",
+    constants: [
+      ["FenceOn", "TRUE"],
+      ["AllowExpire", "TRUE"],
+    ],
+    invariants: ["TypeOk", "AtMostOneGithubSend"],
+    properties: [],
+  },
+  {
+    config: "supersede.cfg",
+    constants: [
+      ["FenceOn", "TRUE"],
+      ["AllowExpire", "FALSE"],
+    ],
+    invariants: ["TypeOk", "AtMostOneGithubSend"],
+    properties: [],
+  },
+  {
+    config: "broken-fence.cfg",
+    constants: [
+      ["FenceOn", "FALSE"],
+      ["AllowExpire", "TRUE"],
+    ],
+    invariants: ["TypeOk", "NoStaleDurable"],
+    properties: [],
   },
 ];
 
@@ -91,6 +136,41 @@ function requireOrder(label, text, snippets) {
   }
 }
 
+function checkConfigs() {
+  const present = readdirSync(here)
+    .filter((name) => name.endsWith(".cfg"))
+    .toSorted();
+  const configured = configExpectations.map((entry) => entry.config).toSorted();
+  if (present.join(",") !== configured.join(",")) {
+    fail(
+      `lease model configs on disk are ${present.join(", ")}; check.mjs runs ${configured.join(", ")}. Register every config in check.mjs and give it an expectation, or delete the stale file.`,
+    );
+  }
+  for (const entry of configExpectations) {
+    const text = readFileSync(join(here, entry.config), "utf8");
+    for (const [key, value] of entry.constants) {
+      const line = new RegExp(`^\\s*${key}\\s*=\\s*${value}\\s*$`, "m");
+      if (!line.test(text)) {
+        fail(
+          `${entry.config} must set ${key} = ${value}. Restore it; the TLC result means nothing otherwise.`,
+        );
+      }
+    }
+    for (const invariant of entry.invariants) {
+      if (!new RegExp(`^INVARIANT ${invariant}$`, "m").test(text)) {
+        fail(
+          `${entry.config} must declare INVARIANT ${invariant}. Do not delete an invariant to keep this command green.`,
+        );
+      }
+    }
+    for (const property of entry.properties) {
+      if (!new RegExp(`^PROPERTY ${property}$`, "m").test(text)) {
+        fail(`${entry.config} must declare PROPERTY ${property}.`);
+      }
+    }
+  }
+}
+
 function checkAnchors() {
   const lease = readRepo("src/agentWork/prActorLease.ts");
   const acquire = sliceExport(lease, "export async function acquirePrActorLease");
@@ -137,7 +217,7 @@ function checkAnchors() {
   const surface = readRepo("src/github/prSurfaceMutation.ts");
   const run = surface.slice(surface.indexOf("const run = ("));
   requireOrder("withPrSurfaceMutationBoundary", run, [
-    "throwIfAborted(boundary.signal);",
+    'throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });',
     "await boundary.confirmLeaseHeld();",
     "return mutate();",
   ]);
@@ -146,7 +226,7 @@ function checkAnchors() {
   const body = sliceExport(publish, "async function publishOnceBody");
   requireOrder("publishOnceBody", body, [
     "findInFlightMutatingIntent(",
-    "return recoverAfterMutatingWithoutResult(params, inFlight);",
+    "recoverAfterMutatingWithoutResult(params, inFlight),",
     "[OPERATION_INTENT_MUTATING_KEY]: true,",
     "const result = await params.mutate();",
   ]);
@@ -213,6 +293,13 @@ function sha256(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+function requireJava() {
+  const result = spawnSync("java", ["-version"], { encoding: "utf8" });
+  if (result.error || result.status !== 0) {
+    fail("java not found: install a JRE to run the lease model");
+  }
+}
+
 function ensureJar() {
   if (!existsSync(jarPath) || sha256(jarPath) !== jarSha256) {
     const download = spawnSync("curl", ["-fsSL", "-o", jarPath, "-L", jarUrl], {
@@ -259,7 +346,9 @@ function violationName(output) {
   return match?.[1] ?? null;
 }
 
+checkConfigs();
 checkAnchors();
+requireJava();
 ensureJar();
 
 for (const run of runs) {

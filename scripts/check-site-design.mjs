@@ -140,6 +140,46 @@ function themeTokens(css) {
     .filter((name) => name && !name.endsWith("-"));
 }
 
+function headingSlug(text) {
+  return text
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+function splitTableRow(line) {
+  let row = line.trim();
+  if (row.startsWith("|")) row = row.slice(1);
+  if (row.endsWith("|")) row = row.slice(0, -1);
+  return row.split("|").map((cell) => cell.trim());
+}
+
+function markdownTables(text) {
+  const lines = text.split("\n");
+  const tables = [];
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!/^\s*\|/.test(lines[i]) || !/^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) continue;
+    const rows = [];
+    let j = i + 2;
+    while (j < lines.length && /^\s*\|/.test(lines[j])) {
+      rows.push({ cells: splitTableRow(lines[j]), line: j + 1 });
+      j++;
+    }
+    tables.push({ header: splitTableRow(lines[i]), rows, line: i + 1 });
+    i = j - 1;
+  }
+  return tables;
+}
+
+function isRecipeCandidate(value) {
+  if (!/^[a-z]/.test(value)) return false;
+  const tokens = value.split(/\s+/);
+  if (tokens.some((token) => /^[a-z-]+\(/.test(token))) return false;
+  if (tokens.length >= 2) return true;
+  return /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$/.test(value);
+}
+
 async function collect() {
   const files = SCAN_DIRS.flatMap(walk).map((file) => ({
     file: path.relative(ROOT, file),
@@ -190,6 +230,87 @@ async function collect() {
         match: `${m[0]} is not in @theme`,
       })),
   ];
+  const docLines = doc.split("\n");
+  const tables = markdownTables(doc);
+  const contentsStart = docLines.findIndex((line) => /^##\s+Contents\s*$/.test(line));
+  const contentsItems = [];
+  if (contentsStart !== -1) {
+    for (let i = contentsStart + 1; i < docLines.length; i++) {
+      if (/^##\s+/.test(docLines[i])) break;
+      const item = /^\s*\d+\.\s+\[([^\]]+)\]\(#([^)]+)\)\s*$/.exec(docLines[i]);
+      if (item) contentsItems.push({ text: item[1], href: item[2], line: i + 1 });
+    }
+  }
+  const docHeadings = docLines
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => /^##\s+/.test(line) && !/^##\s+Contents\s*$/.test(line))
+    .map(({ line, index }) => ({
+      text: line.replace(/^##\s+/, "").trim(),
+      href: headingSlug(line.replace(/^##\s+/, "").trim()),
+      line: index + 1,
+    }));
+  const contentsOrder = [];
+  for (let i = 0; i < Math.max(contentsItems.length, docHeadings.length); i++) {
+    const item = contentsItems[i];
+    const heading = docHeadings[i];
+    if (item && heading && item.text === heading.text && item.href === heading.href) continue;
+    contentsOrder.push({
+      file: docFile,
+      line: item?.line ?? heading?.line ?? 0,
+      match: `entry ${i + 1} is ${item ? `\`${item.text}\`` : "missing"}; heading is ${heading ? `\`${heading.text}\`` : "missing"}`,
+    });
+  }
+  const tokenColumns = tables
+    .filter((table) => table.header[0]?.toLowerCase() === "token")
+    .flatMap((table) => {
+      const header = table.header.map((cell) => cell.toLowerCase());
+      const expected = ["token", "value", "purpose"];
+      if (header.length === expected.length && header.every((cell, i) => cell === expected[i]))
+        return [];
+      return [
+        {
+          file: docFile,
+          line: table.line,
+          match: `header is \`${table.header.join(" | ")}\`, not \`Token | Value | Purpose\``,
+        },
+      ];
+    });
+  const sourceTexts = files.map((file) => file.text);
+  const recipeHits = tables
+    .filter((table) => table.header.some((cell) => cell.toLowerCase() === "recipe"))
+    .flatMap((table) => {
+      const recipeIndex = table.header.findIndex((cell) => cell.toLowerCase() === "recipe");
+      return table.rows.flatMap((row) =>
+        [...(row.cells[recipeIndex] ?? "").matchAll(/`([^`]+)`/g)].flatMap((m) => {
+          const recipe = m[1].trim();
+          if (!isRecipeCandidate(recipe)) return [];
+          if (sourceTexts.some((text) => text.includes(recipe))) return [];
+          return [
+            {
+              file: docFile,
+              line: row.line,
+              match: `\`${recipe}\` does not appear verbatim in site source`,
+            },
+          ];
+        }),
+      );
+    });
+  const cssLines = cssText.split("\n");
+  const tokenRoleComments = css.declarations
+    .filter((d) => d.stack[0] === "@theme")
+    .flatMap((d) => {
+      const name = /^(--[a-z0-9-]+)\s*:/.exec(d.text)?.[1];
+      if (!name || name.endsWith("-")) return [];
+      const index = lineAt(cssText, d.index) - 1;
+      const line = cssLines[index] ?? "";
+      const previous = (cssLines[index - 1] ?? "").trim();
+      const commented =
+        line.includes("/*") ||
+        (!previous.startsWith("--") &&
+          (previous.startsWith("/*") || previous.startsWith("*") || previous.endsWith("*/")));
+      if (commented) return [];
+      return [{ file: cssFile, line: index + 1, match: `${name} has no role comment` }];
+    });
 
   return {
     "palette-reset": css.declarations.some(
@@ -230,6 +351,10 @@ async function collect() {
       ({ file }) => path.join(ROOT, file) !== SECTION_PATH,
     ),
     "docs-token-parity": docParity,
+    "docs-contents-order": contentsOrder,
+    "docs-token-table-columns": tokenColumns,
+    "docs-recipe-verbatim": recipeHits,
+    "token-role-comment": tokenRoleComments,
   };
 }
 
@@ -249,6 +374,13 @@ const HINTS = {
   "chip-clone": "Use the `.chip` class.",
   "section-title-clone": "Use `SectionTitle` or `SectionHeading` from components/section.tsx.",
   "docs-token-parity": "Document every @theme token in site/DESIGN.md, and only name real tokens.",
+  "docs-contents-order":
+    "Reorder site/DESIGN.md Contents so each entry matches its `##` heading and anchor.",
+  "docs-token-table-columns":
+    "Give the token table the columns `Token | Value | Purpose` in that order.",
+  "docs-recipe-verbatim": "Copy the class recipe from site source into site/DESIGN.md unchanged.",
+  "token-role-comment":
+    "Give the @theme token a role comment on its line or the line above it in site/app/globals.css.",
 };
 
 const hits = await collect();

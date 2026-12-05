@@ -1,10 +1,24 @@
 # Configuration
 
-Change a setting in `.env`, then recreate the web and worker containers so they read it. The nine `FEATURE_*` switches, and what they do, are in [features.md](features.md). They are not repeated here. What the running app does is in [operations.md](operations.md).
+Change a setting in `.env`, then recreate the web and worker containers so they read it. The nine `FEATURE_*` switches are listed below, and what they do is in [features.md](features.md). What the running app does is in [operations.md](operations.md).
 
 A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Defaults for environment variables live in `src/settings/defaults.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`.
 
-The files to edit when you add a setting are in [Development](development.md#how-to-change-the-code).
+The files to edit when you add a setting are in [Development](development.md#add-a-setting).
+
+## Feature switches
+
+| Name           | Env var                  | Default    | Values                         |
+| -------------- | ------------------------ | ---------- | ------------------------------ |
+| Review         | `FEATURE_REVIEW`         | `approval` | `manual`, `auto`, `approval`   |
+| Review cadence | `FEATURE_REVIEW_CADENCE` | `once`     | `once`, `every_push`           |
+| Description    | `FEATURE_DESCRIBE`       | `auto`     | `off`, `manual`, `auto`        |
+| Verification   | `FEATURE_VERIFICATION`   | `auto`     | `off`, `manual`, `auto`        |
+| Ask            | `FEATURE_ASK`            | `manual`   | `off`, `manual`                |
+| Triage         | `FEATURE_TRIAGE`         | `manual`   | `off`, `manual`                |
+| Review labels  | `FEATURE_REVIEW_LABELS`  | `size`     | `off`, `size`, `size+security` |
+| Commit status  | `FEATURE_COMMIT_STATUS`  | `false`    | `false`, `true`                |
+| Title rewrite  | `FEATURE_TITLE_REWRITE`  | `true`     | `false`, `true`                |
 
 ## Required settings
 

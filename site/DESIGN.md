@@ -145,13 +145,13 @@ Weights are tokens (see [Type scale](#type-scale)): 400 for body copy and ghost 
 
 Stock Tailwind steps (`text-xs` 12px, `text-sm` 14px, `text-base` 16px, `text-lg` and up) cover most text. The sizes between them are `@theme` tokens named by the job they do. Each sets `font-size` only, so line height and weight stay with the caller. Never write a fixed `text-[…px]` or `text-[…rem]`; display headings keep their fluid `text-[clamp(…)]`.
 
-| Token          | Value       | Utility      | Purpose                                                               |
-| -------------- | ----------- | ------------ | --------------------------------------------------------------------- |
-| `--text-badge` | `0.625rem`  | `text-badge` | 10px. The bot badge and counters inside mock chrome                   |
-| `--text-meta`  | `0.6875rem` | `text-meta`  | 11px. Meta lines, inline code, pills, and `pre` blocks inside mocks   |
-| `--text-label` | `0.8125rem` | `text-label` | 13px. Eyebrows, small print, compact controls, code blocks            |
-| `--text-ui`    | `0.9375rem` | `text-ui`    | 15px. Card copy, row and FAQ headings, tabs, menu links, product name |
-| `--text-lead`  | `1.0625rem` | `text-lead`  | 17px. Card titles, and section descriptions from `sm`                 |
+| Token          | Value       | Purpose                                                                          |
+| -------------- | ----------- | -------------------------------------------------------------------------------- |
+| `--text-badge` | `0.625rem`  | 10px. `text-badge`: the bot badge and counters inside mock chrome                |
+| `--text-meta`  | `0.6875rem` | 11px. `text-meta`: meta lines, inline code, pills, and `pre` blocks inside mocks |
+| `--text-label` | `0.8125rem` | 13px. `text-label`: eyebrows, small print, compact controls, code blocks         |
+| `--text-ui`    | `0.9375rem` | 15px. `text-ui`: card copy, row and FAQ headings, tabs, menu links, product name |
+| `--text-lead`  | `1.0625rem` | 17px. `text-lead`: card titles, and section descriptions from `sm`               |
 
 The tokens are `rem`, so they follow a reader's browser font size the way `text-sm` already does.
 
@@ -159,22 +159,22 @@ The tokens are `rem`, so they follow a reader's browser font size the way `text-
 
 Weight, tracking, and line height are `@theme` tokens too, so a recipe names the job (`font-display`) rather than a number. Each is a utility: `--font-weight-*` gives `font-*`, `--tracking-*` gives `tracking-*`, `--leading-*` gives `leading-*`.
 
-| Token                   | Value              | Utility               | Purpose                                                 |
-| ----------------------- | ------------------ | --------------------- | ------------------------------------------------------- |
-| `--font-weight-body`    | `400`              | `font-body`           | Body copy, set on `body`                                |
-| `--font-weight-display` | `480`              | `font-display`        | Hero, CTA, 404, section `h2`, and tab panel `h3`        |
-| `--font-weight-title`   | `520`              | `font-title`          | Card titles, step titles, eyebrows                      |
-| `--font-weight-heading` | `530`              | `font-heading`        | Row headings, FAQ questions, comparison rows, menu rows |
-| `--font-weight-pill`    | `560`              | `font-pill`           | Step pills and step labels                              |
-| `--tracking-display`    | `-0.04em`          | `tracking-display`    | Hero, CTA, and 404 headings                             |
-| `--tracking-title`      | `-0.005em`         | `tracking-title`      | Card titles                                             |
-| `--tracking-label`      | `0.01em`           | `tracking-label`      | Eyebrows                                                |
-| `--tracking-pill`       | `0.02em`           | `tracking-pill`       | Step pills and step labels                              |
-| `--leading-display`     | `1`                | `leading-display`     | Hero, CTA, and 404 headings                             |
-| `--leading-support`     | `calc(1.5 + air)`  | `leading-support`     | Hero support and the CTA sentence                       |
-| `--leading-description` | `calc(1.55 + air)` | `leading-description` | Section descriptions                                    |
-| `--leading-body`        | `calc(1.6 + air)`  | `leading-body`        | Card body, muted detail, FAQ answers, code blocks       |
-| `--leading-mock`        | `calc(1.65 + air)` | `leading-mock`        | Text inside the GitHub mocks                            |
+| Token                   | Value              | Purpose                                                                 |
+| ----------------------- | ------------------ | ----------------------------------------------------------------------- |
+| `--font-weight-body`    | `400`              | `font-body`. Body copy, set on `body`                                   |
+| `--font-weight-display` | `480`              | `font-display`. Hero, CTA, 404, section `h2`, and tab panel `h3`        |
+| `--font-weight-title`   | `520`              | `font-title`. Card titles, step titles, eyebrows                        |
+| `--font-weight-heading` | `530`              | `font-heading`. Row headings, FAQ questions, comparison rows, menu rows |
+| `--font-weight-pill`    | `560`              | `font-pill`. Step pills and step labels                                 |
+| `--tracking-display`    | `-0.04em`          | `tracking-display`. Hero, CTA, and 404 headings                         |
+| `--tracking-title`      | `-0.005em`         | `tracking-title`. Card titles                                           |
+| `--tracking-label`      | `0.01em`           | `tracking-label`. Eyebrows                                              |
+| `--tracking-pill`       | `0.02em`           | `tracking-pill`. Step pills and step labels                             |
+| `--leading-display`     | `1`                | `leading-display`. Hero, CTA, and 404 headings                          |
+| `--leading-support`     | `calc(1.5 + air)`  | `leading-support`. Hero support and the CTA sentence                    |
+| `--leading-description` | `calc(1.55 + air)` | `leading-description`. Section descriptions                             |
+| `--leading-body`        | `calc(1.6 + air)`  | `leading-body`. Card body, muted detail, FAQ answers, code blocks       |
+| `--leading-mock`        | `calc(1.65 + air)` | `leading-mock`. Text inside the GitHub mocks                            |
 
 `air` is `--leading-air`, `0` in light and `0.05` in dark. Light type on a dark ground blooms and looks heavier than the same type the other way round, so dark compensates in the primitives rather than in components. The weight tokens read `--weight-*` primitives (light: body 400, display 480, title 520, heading 530; dark: body 380, display 470, title 490, heading 500), body text takes `--tracking-body: 0.005em` (set on `body` with the body weight), and the line heights gain `0.05` (body 1.65, mock 1.7).
 
@@ -199,16 +199,16 @@ The pattern: weights in the 480–530 range, tighter tracking as the size grows 
 
 ### Body and labels
 
-| Role                | Recipe                                                                                   |
-| ------------------- | ---------------------------------------------------------------------------------------- |
-| Hero support        | `max-w-155 text-base leading-support text-text-secondary sm:text-lg`                     |
-| Section description | `max-w-[58ch] text-base leading-description text-text-secondary sm:text-lead`            |
-| Card body           | `text-ui leading-body text-text-secondary` or `text-sm leading-body text-text-secondary` |
-| Muted detail        | `text-sm leading-body text-text-tertiary`                                                |
-| Eyebrow             | `text-label font-title tracking-label text-accent-text` on a `sky-tint` pill             |
-| Step pill           | `text-xs font-pill tracking-pill text-accent-text` on a `sky-tint` pill                  |
-| Small print         | `text-label text-text-tertiary`                                                          |
-| Mock body           | `text-xs leading-mock text-text`, `text-meta` for meta, `text-badge` for the bot badge   |
+| Role                | Recipe                                                                                    |
+| ------------------- | ----------------------------------------------------------------------------------------- |
+| Hero support        | `max-w-155 text-base leading-support text-text-secondary sm:text-lg`                      |
+| Section description | `max-w-[58ch] text-base leading-description text-text-secondary sm:text-lead`             |
+| Card body           | `text-ui leading-body text-text-secondary` or `text-sm leading-body text-text-secondary`  |
+| Muted detail        | `text-sm leading-body text-text-tertiary`                                                 |
+| Eyebrow             | `text-label font-title tracking-label text-accent-text` on a `sky-tint` pill              |
+| Step pill           | `text-xs font-pill tracking-pill whitespace-nowrap text-accent-text` on a `sky-tint` pill |
+| Small print         | `text-label text-text-tertiary`                                                           |
+| Mock body           | `text-xs leading-mock text-text`, `text-meta` for meta, `text-badge` for the bot badge    |
 
 Numbers that count or line up take `.tabular` (`font-variant-numeric: tabular-nums`): `$0`, `Step 1`, `#284`, tab counts, the copyright year.
 
@@ -267,7 +267,7 @@ The scrim values are `rgb(15 21 34 / 0.22)` and `rgb(3 6 12 / 0.55)`. Non-colour
 
 `@theme` declares `--color-*: initial` first. That removes Tailwind’s stock palette, so `bg-red-500` does not exist and only the tokens below become utilities (`bg-surface`, `text-accent-text`, `divide-line`, `border-line`, `bg-surface/85`, and so on).
 
-| Token                       | Primitive         | Purpose                                                                                                                                |
+| Token                       | Value             | Purpose                                                                                                                                |
 | --------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `--color-bg`                | backdrop          | Backdrop behind the page sheet                                                                                                         |
 | `--color-surface`           | surface           | Page sheet, cards, mock windows, secondary buttons, selected tab                                                                       |
@@ -327,7 +327,7 @@ Light is the default set of values; dark re-points a subset of them. There is on
 
 ## Radii
 
-| Token          | Value | Typical use                                                                                                |
+| Token          | Value | Purpose                                                                                                    |
 | -------------- | ----- | ---------------------------------------------------------------------------------------------------------- |
 | `--radius-xs`  | 6px   | Chips, inline code, small logos, compact copy buttons, `GhPre`                                             |
 | `--radius-sm`  | 8px   | Buttons, icon tiles, check-run boxes, the inline `GhComment` frame, the PR Agent comparison row on a phone |
@@ -369,7 +369,7 @@ In dark the same tokens flip their weights instead of getting new values: `--sha
 
 Apply shadows through the `shadow-*` utilities, or `@apply shadow-*` inside a component class. Never write `box-shadow: var(--shadow-*)`: a custom property resolves `--shadow-ink` where it is declared, on `:root`, so the wash ink would never reach it.
 
-| Token                   | Layers                                                                                             | Where                                                                                                                                                                                                                               |
+| Token                   | Value                                                                                              | Purpose                                                                                                                                                                                                                             |
 | ----------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--shadow-ring`         | `0 0 0 1px` at 7%                                                                                  | Chips, wells, the bot badge, the URL pill, check-run boxes, neutral pills, code block shells. A border without a border                                                                                                             |
 | `--shadow-soft`         | 1px hairline at 5%, then `1, 2, 4, 8` at 3%                                                        | Secondary buttons, the hero pill link, eyebrows, step pills, feature step tiles, the `CodeBlock` code box, inline `GhComment`, `.tabs-panel` and the selected tab, pricing panels and price pills, the word pills and their avatars |
@@ -542,17 +542,17 @@ Both labels occupy the same grid cell, so the button keeps the width of the long
 
 `site/components/github-output/primitives.tsx` renders bot output the way GitHub’s light theme does, so the examples look like the real thing.
 
-| Primitive   | Recipe                                                                                                                                                                                                                                                                                                                                                                     |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GhComment` | `article overflow-hidden text-xs leading-mock text-text` in a `window` frame or the inline `rounded-sm bg-surface shadow-soft`; header `border-b border-line bg-surface-raised px-3 py-2` with the logo, `pr-agent`, a `bot` badge (`rounded-xs px-1 py-px text-badge font-medium text-text-secondary shadow-ring`), “commented just now”, and the `surface` label on `sm` |
-| `GhTitle`   | `border-b border-line pb-1.5 text-sm font-semibold text-text`, a markdown `##` as GitHub renders it                                                                                                                                                                                                                                                                        |
-| `GhNote`    | `border-l-[3px] border-accent-solid py-0.5 pl-3 text-text-secondary` with an `Info` icon and “Note” in `text-accent-text`                                                                                                                                                                                                                                                  |
-| `GhCode`    | `rounded-xs bg-surface-raised px-1 py-px font-mono text-meta text-text`                                                                                                                                                                                                                                                                                                    |
-| `GhLabel`   | `font-semibold text-text`                                                                                                                                                                                                                                                                                                                                                  |
-| `GhKvTable` | `w-full border-collapse text-left`, rows `border-b border-line align-top last:border-b-0`, `th` `w-24 py-2 pr-3 font-semibold sm:w-28`, no header row                                                                                                                                                                                                                      |
-| `GhDetails` | `details.disclosure.group` with a `ChevronRight size-3.5` that rotates 90° on open                                                                                                                                                                                                                                                                                         |
-| `GhPill`    | `inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-meta font-medium whitespace-nowrap` plus a tone                                                                                                                                                                                                                                                              |
-| `GhPre`     | `overflow-x-auto rounded-xs bg-surface-raised p-2.5 font-mono text-meta leading-mock text-text`                                                                                                                                                                                                                                                                            |
+| Primitive   | Recipe                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GhComment` | `overflow-hidden text-xs leading-mock text-text` on an `<article>`, in a `window` frame or the inline `rounded-sm bg-surface shadow-soft`; header `border-b border-line bg-surface-raised px-3 py-2` with the logo, `pr-agent`, a `bot` badge (`rounded-xs px-1 py-px text-badge font-medium text-text-secondary shadow-ring`), “commented just now”, and the `surface` label on `sm` |
+| `GhTitle`   | `border-b border-line pb-1.5 text-sm font-semibold text-text`, a markdown `##` as GitHub renders it                                                                                                                                                                                                                                                                                   |
+| `GhNote`    | `border-l-[3px] border-accent-solid py-0.5 pl-3 text-text-secondary` with an `Info` icon and “Note” in `text-accent-text`                                                                                                                                                                                                                                                             |
+| `GhCode`    | `rounded-xs bg-surface-raised px-1 py-px font-mono text-meta text-text`                                                                                                                                                                                                                                                                                                               |
+| `GhLabel`   | `font-semibold text-text`                                                                                                                                                                                                                                                                                                                                                             |
+| `GhKvTable` | `w-full border-collapse text-left`, rows `border-b border-line align-top last:border-b-0`, `th` `w-24 py-2 pr-3 font-semibold text-text sm:w-28`, no header row                                                                                                                                                                                                                       |
+| `GhDetails` | `disclosure group` on a `<details>`, with a `ChevronRight size-3.5` that rotates 90° on open                                                                                                                                                                                                                                                                                          |
+| `GhPill`    | `inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-meta font-medium whitespace-nowrap` plus a tone                                                                                                                                                                                                                                                                         |
+| `GhPre`     | `overflow-x-auto rounded-xs bg-surface-raised p-2.5 font-mono text-meta leading-mock text-text`                                                                                                                                                                                                                                                                                       |
 
 Pill tones: `success` is `bg-success-soft text-success`, `danger` is `bg-danger-soft text-danger`, `warning` is `bg-warning-soft text-warning`, `neutral` is `bg-surface-raised text-text-secondary shadow-ring`, `accent` is `bg-accent-soft text-accent-text`. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `triage-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
 
@@ -806,21 +806,25 @@ Run these before calling a site change done. They are the checks the maintainer 
 
    `check:site-design` (`scripts/check-site-design.mjs`, also in the CI `site` job) scans `site/app` and `site/components` and fails when any rule's count rises above `scripts/baselines/site-design-baseline.json`. Most counts are zero. `raw-color`, `primitive-read`, and `arbitrary-value` carry today's stock and may only shrink.
 
-   | Rule                    | Fails on                                                                                                            |
-   | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
-   | `palette-reset`         | `@theme` losing `--color-*: initial`                                                                                |
-   | `undefined-color-token` | a colour utility Tailwind does not build (an undeclared token or a stock colour), or an undeclared `var(--color-*)` |
-   | `raw-color`             | a hex, `rgb()`, `hsl()`, `oklch()`, or `oklab()` literal outside the `:root` primitives                             |
-   | `primitive-read`        | `var(--palette-*)` outside `:root` and `@theme`                                                                     |
-   | `shadow-var`            | `var(--shadow-*)` other than `--shadow-ink`                                                                         |
-   | `arbitrary-type-size`   | a `text-[…]` size other than a fluid `clamp()`                                                                      |
-   | `arbitrary-value`       | any `name-[…]` utility                                                                                              |
-   | `transition-all`        | `transition-all` or `transition: all`                                                                               |
-   | `hover-unguarded`       | a `:hover` rule in CSS outside `@media (hover: hover)`                                                              |
-   | `card-clone`            | `rounded-lg`, `bg-surface`, and `shadow-card` in one class string instead of `.card`                                |
-   | `chip-clone`            | the `.chip` recipe spelled out in one class string                                                                  |
-   | `section-title-clone`   | the section `h2` size outside `site/components/section.tsx`                                                         |
-   | `docs-token-parity`     | an `@theme` token missing from this file, or a `--color-*` named here that does not exist                           |
+   | Rule                       | Fails on                                                                                                            |
+   | -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+   | `palette-reset`            | `@theme` losing `--color-*: initial`                                                                                |
+   | `undefined-color-token`    | a colour utility Tailwind does not build (an undeclared token or a stock colour), or an undeclared `var(--color-*)` |
+   | `raw-color`                | a hex, `rgb()`, `hsl()`, `oklch()`, or `oklab()` literal outside the `:root` primitives                             |
+   | `primitive-read`           | `var(--palette-*)` outside `:root` and `@theme`                                                                     |
+   | `shadow-var`               | `var(--shadow-*)` other than `--shadow-ink`                                                                         |
+   | `arbitrary-type-size`      | a `text-[…]` size other than a fluid `clamp()`                                                                      |
+   | `arbitrary-value`          | any `name-[…]` utility                                                                                              |
+   | `transition-all`           | `transition-all` or `transition: all`                                                                               |
+   | `hover-unguarded`          | a `:hover` rule in CSS outside `@media (hover: hover)`                                                              |
+   | `card-clone`               | `rounded-lg`, `bg-surface`, and `shadow-card` in one class string instead of `.card`                                |
+   | `chip-clone`               | the `.chip` recipe spelled out in one class string                                                                  |
+   | `section-title-clone`      | the section `h2` size outside `site/components/section.tsx`                                                         |
+   | `docs-token-parity`        | an `@theme` token missing from this file, or a `--color-*` named here that does not exist                           |
+   | `docs-contents-order`      | a Contents entry that does not match its `##` heading and anchor, in order                                          |
+   | `docs-token-table-columns` | a token table header other than `Token`, `Value`, `Purpose`                                                         |
+   | `docs-recipe-verbatim`     | a backticked class recipe in a recipe table that does not appear verbatim in site source                            |
+   | `token-role-comment`       | an `@theme` token with no role comment on its line or the line above it                                             |
 
    The check reads source text, so it cannot see contrast, behaviour, or class names built at runtime. A red rule is a finding: fix the code rather than raise the baseline. `--bootstrap` rewrites the baseline and refuses to run under `CI=true`.
 
