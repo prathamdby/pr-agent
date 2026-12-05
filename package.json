@@ -31,7 +31,7 @@
     "check:site-design": "node scripts/check-site-design.mjs",
     "check:agent-context": "node scripts/check-agent-context.mjs",
     "check:lease-model": "node scripts/lease-model/check.mjs",
-    "check:guards": "node scripts/check-guard-ledger.mjs && node scripts/check-static-baseline.mjs && node scripts/check-domain-guards.mjs && node scripts/check-agent-context.mjs",
+    "check:guards": "node scripts/check-guard-ledger.mjs && node scripts/check-static-baseline.mjs && node scripts/check-domain-guards.mjs && node scripts/check-agent-context.mjs && npm run check:lease-model",
     "check:commit-messages": "node scripts/check-commit-messages.mjs",
     "gen:feature-map": "node scripts/gen-feature-map.mjs",
     "gen:migration": "node scripts/gen-migration.mjs",

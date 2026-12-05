@@ -5,7 +5,7 @@ import {
   REVIEW_QUEUE,
   TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
-} from "../settings/queueConstants.ts";
+} from "../settings/index.ts";
 import type { ReviewMode } from "../review/reviewSchema.ts";
 import type { WorkSource } from "../review/reviewSchema.ts";
 

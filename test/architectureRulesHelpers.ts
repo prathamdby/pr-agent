@@ -1,3 +1,37 @@
+import * as ts from "tsrs/unstable/ast";
+import type { Node } from "tsrs/unstable/ast";
+import { API } from "tsrs/unstable/sync";
+
+export function sourceModuleSpecifiers(api: API, fileName: string, text: string) {
+  const retained = api.createSourceFile(fileName, text);
+  try {
+    const specifiers: string[] = [];
+    const visit = (node: Node) => {
+      if (
+        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+        node.moduleSpecifier &&
+        ts.isStringLiteral(node.moduleSpecifier)
+      ) {
+        specifiers.push(node.moduleSpecifier.text);
+      }
+      if (ts.isCallExpression(node)) {
+        const [argument] = node.arguments;
+        const isModuleCall =
+          node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(node.expression) && node.expression.text === "require");
+        if (isModuleCall && argument && ts.isStringLiteral(argument)) {
+          specifiers.push(argument.text);
+        }
+      }
+      node.forEachChild(visit);
+    };
+    visit(retained.sourceFile);
+    return ((pinnedReturn: string[]) => pinnedReturn)(specifiers);
+  } finally {
+    retained.dispose();
+  }
+}
+
 const EXPORT_DECLARATION =
   /^export\s+(?:default\s+)?(?:async\s+)?(?:function|type|interface|const|class)\b/;
 

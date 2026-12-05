@@ -20,11 +20,11 @@ If a repository rule conflicts with the task, say so and wait before you break i
 
 `test/settingsInventory.test.ts` checks that env keys reach `.env.example`, `docs/configuration.md`, and `docs/features.md`. It does not check the code wiring:
 
-| Change                       | Also update                                                |
-| ---------------------------- | ---------------------------------------------------------- |
-| New or changed feature       | `featureModes.ts`, `envKeys.ts`, `config.ts`               |
-| New or renamed env var       | `envKeys.ts`, `defaults.ts`, `config.ts`                   |
-| New or changed code constant | `constants.ts`, the code-constant rows in configuration.md |
+| Change                       | Also update                                                        |
+| ---------------------------- | ------------------------------------------------------------------ |
+| New or changed feature       | `featureModes.ts`, `envKeys.ts`, `slices/features.ts`, `config.ts` |
+| New or renamed env var       | `envKeys.ts`, `defaults.ts`, the owning slice reader, `config.ts`  |
+| New or changed code constant | `constants.ts`, the code-constant rows in configuration.md         |
 
 Keep one copy of each default in `src/settings/defaults.ts`. A named constant with one production owner stays private to that module.
 
@@ -50,4 +50,4 @@ When a change alters runtime topology, update the Mermaid diagram in [docs/topol
 
 ## Checks
 
-Run `npm run check` before finishing. Counts may shrink; they do not grow without the guard-loosening approval.
+Run `npm run check` before finishing. The lease-model check needs a Java runtime. Counts may shrink; they do not grow without the guard-loosening approval.

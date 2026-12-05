@@ -211,10 +211,9 @@ function linkTargets(rel, body) {
     const raw = match[1];
     if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("mailto:"))
       continue;
-    if (raw.startsWith("#")) continue;
     const [filePart] = raw.split("#");
-    if (filePart.length === 0) continue;
-    const abs = path.resolve(ROOT, dir, filePart);
+    const targetPart = filePart.length === 0 ? path.basename(rel) : filePart;
+    const abs = filePart.length === 0 ? path.join(ROOT, rel) : path.resolve(ROOT, dir, filePart);
     const rooted = path.relative(ROOT, abs);
     if (rooted.startsWith("..") || path.isAbsolute(rooted)) {
       fail(
@@ -229,11 +228,11 @@ function linkTargets(rel, body) {
       continue;
     }
     const anchor = raw.slice(filePart.length + 1);
-    if (anchor.length === 0 || !filePart.endsWith(".md")) continue;
+    if (anchor.length === 0 || !targetPart.endsWith(".md")) continue;
     const slug = decodeURIComponent(anchor).toLowerCase();
     if (!headingSlugs(fs.readFileSync(abs, "utf8")).has(slug)) {
       fail(
-        `Rule: every markdown anchor link in ${rel} names a heading in its target. Fix: restore the heading in ${filePart} or drop the anchor: ${raw}`,
+        `Rule: every markdown anchor link in ${rel} names a heading in its target. Fix: restore the heading in ${targetPart} or drop the anchor: ${raw}`,
       );
     }
   }
@@ -271,7 +270,7 @@ const markdownDocs = new Set([
   ...walkFiles(path.join(ROOT, "docs"), (name) => name.endsWith(".md")),
   ...walkFiles(path.join(ROOT, "skills"), (name) => name.endsWith(".md")),
   ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name.endsWith(".md")),
-  ...["site/AGENTS.md", "site/CLAUDE.md"].filter(exists),
+  ...walkFiles(path.join(ROOT, "site"), (name) => name.endsWith(".md")),
 ]);
 for (const rel of markdownDocs) linkTargets(rel, readIfExists(rel));
 
