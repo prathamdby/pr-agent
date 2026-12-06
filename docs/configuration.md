@@ -552,7 +552,7 @@ Writing policy is computed once per description run from workspace size stats (`
 
 | Symbol                                    | Default / role                                                                                     |
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `MAX_TOOL_ROUNDS_DESCRIBE`                | 16                                                                                                 |
+| `MAX_TOOL_ROUNDS_DESCRIBE`                | 16 evidence rounds, plus one reserved `submitDescription` round                                    |
 | `DESCRIPTION_MAP_OMIT_MAX_FILES`          | 5. S body scale + omit map when at or under this file count (and line-change bound, not truncated) |
 | `DESCRIPTION_MAP_OMIT_MAX_LINE_CHANGES`   | 300. S body scale + omit map when under this total line changes                                    |
 | `DESCRIPTION_MAP_MAX_ENTRIES`             | 5. publish cap for review-map `prFiles`                                                            |
@@ -568,6 +568,8 @@ Writing policy is computed once per description run from workspace size stats (`
 | `DESCRIPTION_AGENT_BODY_BEGIN` / `_END`   | HTML markers wrapping the agent description block in the PR body                                   |
 | `DESCRIPTION_AGENT_HEADER`                | `## PR Agent Description`                                                                          |
 | `DESCRIPTION_REVIEW_MAP_HEADING`          | `### Review map`                                                                                   |
+
+A description turn blocks workspace tools after its evidence rounds, so the remaining round can only call `submitDescription`. Each submit-only nudge has `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same reserved round.
 
 ### Triage
 

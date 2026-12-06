@@ -55,11 +55,13 @@ export async function runFullPrDescription(params: {
         maxToolRounds: escalatedToolRounds(MAX_TOOL_ROUNDS_DESCRIBE, params.escalation),
         phase: "description",
         checkpointId: "description:description",
+        reservedTerminalTool: "submitDescription",
       },
       finalize: {
         maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS,
         phase: "description",
         checkpointId: "description:description",
+        reservedTerminalTool: "submitDescription",
       },
       nudge: DESCRIPTION_SUBMIT_ONLY_NUDGE,
       nudgeRounds: DESCRIPTION_PRE_SUBMIT_NUDGE_ROUNDS,

@@ -3,6 +3,10 @@ import { createAssistantMessageEventStream, type AssistantMessage } from "@earen
 import { makeTestConfig } from "./helpers/config.ts";
 import type { AgentLifecycleEvent } from "../src/agent/runtime/types.ts";
 import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared/repair.ts";
+import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts";
+import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { MAX_TOOL_ROUNDS_DESCRIBE, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
+import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 
 const runAgentLoop = vi.hoisted(() => vi.fn());
 const realAgentLoop = vi.hoisted(
@@ -793,5 +797,94 @@ describe("createPiSession seam", () => {
         }
       }
     }
+  });
+});
+
+describe("description run tool budget", () => {
+  it("reserves submitDescription after the evidence rounds of each description turn", async () => {
+    const turns: Array<{ reads: number; readBlocked: boolean; submitBlocked: boolean }> = [];
+    runAgentLoop.mockImplementation(async (_prompts, context, config, emit) => {
+      const loop = config as unknown as {
+        beforeToolCall: (ctx: {
+          assistantMessage: unknown;
+          toolCall: unknown;
+          args: unknown;
+          context: unknown;
+        }) => Promise<{ block?: boolean } | undefined>;
+        finishTurn: (turn: {
+          message: unknown;
+          toolResults: unknown[];
+          context: unknown;
+          newMessages: unknown[];
+        }) => { action: string } | undefined | Promise<{ action: string } | undefined>;
+      };
+      const blocked = async (name: string, id: string) => {
+        const toolCall = { id, name, arguments: {} };
+        const decision = await loop.beforeToolCall({
+          assistantMessage: { role: "assistant", content: [{ type: "toolCall", ...toolCall }] },
+          toolCall,
+          args: {},
+          context,
+        });
+        return decision?.block === true;
+      };
+      let reads = 0;
+      for (;;) {
+        const id = `read-${turns.length}-${reads}`;
+        if (await blocked("readWorkspaceFile", id)) {
+          turns.push({
+            reads,
+            readBlocked: true,
+            submitBlocked: await blocked("submitDescription", `submit-${turns.length}`),
+          });
+          break;
+        }
+        reads += 1;
+        const message = {
+          role: "assistant" as const,
+          content: [{ type: "toolCall" as const, id, name: "readWorkspaceFile", arguments: {} }],
+        };
+        const toolResults = [
+          {
+            role: "toolResult" as const,
+            toolCallId: id,
+            toolName: "readWorkspaceFile",
+            content: [{ type: "text" as const, text: "ok" }],
+            isError: false,
+            timestamp: Date.now(),
+          },
+        ];
+        const decision = await loop.finishTurn({ message, toolResults, context, newMessages: [] });
+        await emit({ type: "turn_end", toolResults, message });
+        if (decision?.action === "end") {
+          turns.push({ reads, readBlocked: false, submitBlocked: false });
+          break;
+        }
+      }
+      await emit({
+        type: "turn_end",
+        toolResults: [],
+        message: { role: "assistant", content: [{ type: "text", text: "still reading" }] },
+      });
+      return [];
+    });
+
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const result = await runFullPrDescription({
+      cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+      prSurface: surface,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      headSha: "a".repeat(40),
+      workspace: mockLocalPrWorkspace(),
+    });
+
+    expect(result.published).toBe(false);
+    expect(turns).toEqual([
+      { reads: MAX_TOOL_ROUNDS_DESCRIBE, readBlocked: true, submitBlocked: false },
+      { reads: SUBMIT_ONLY_MAX_TOOL_ROUNDS, readBlocked: true, submitBlocked: false },
+      { reads: SUBMIT_ONLY_MAX_TOOL_ROUNDS, readBlocked: true, submitBlocked: false },
+    ]);
   });
 });
