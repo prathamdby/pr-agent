@@ -15,6 +15,7 @@ import {
 import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
 import { sleepForRetry, type createSendActivity } from "./sendActivity.ts";
 import type { createSessionCompaction } from "./sessionCompaction.ts";
+import { toolCallArgumentFailure } from "./toolCallArgumentGuard.ts";
 import { dropTrailingErrorAssistant } from "./transcriptCompaction.ts";
 
 type SessionTurnRuntime = {
@@ -103,7 +104,8 @@ export async function runSessionTurn(prompt: string, rt: SessionTurnRuntime) {
   while (rt.shouldContinue()) {
     const assistant = lastAssistant(messages);
     if (!assistant || assistant.stopReason !== "error" || isProviderRefusal(assistant)) break;
-    if (isContextOverflow(assistant, rt.config.model.contextWindow)) {
+    const argumentFailure = toolCallArgumentFailure(assistant);
+    if (!argumentFailure && isContextOverflow(assistant, rt.config.model.contextWindow)) {
       if (!(await rt.compaction.recoverOverflow(messages))) break;
       try {
         await rt.activity.run(continueLoop());
@@ -114,7 +116,8 @@ export async function runSessionTurn(prompt: string, rt: SessionTurnRuntime) {
       }
       continue;
     }
-    if (!isRetryableAssistantError(assistant) || turnRetries >= SESSION_TURN_RETRY_MAX) break;
+    const retryable = argumentFailure !== undefined || isRetryableAssistantError(assistant);
+    if (!retryable || turnRetries >= SESSION_TURN_RETRY_MAX) break;
     dropTrailingErrorAssistant(messages);
     turnRetries += 1;
     rt.onRetry(turnRetries);

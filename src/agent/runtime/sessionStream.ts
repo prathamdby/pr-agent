@@ -1,6 +1,8 @@
 import {
   contentText,
   createAssistantMessageEventStream,
+  getCurrentTools,
+  normalizeContext,
   type AssistantMessage,
   type Context,
   type Model,
@@ -11,6 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { errorMessage } from "../../errors/errorMessage.ts";
+import { logWarn } from "../../evlog.ts";
 import { specialistSharedPrefix } from "../../prompts/shared/prefix.ts";
 import {
   comparePromptCacheSections,
@@ -21,6 +24,7 @@ import {
   type PromptCacheRetention,
   type PromptCacheSections,
 } from "./promptCachePolicy.ts";
+import { guardToolCallArguments } from "./toolCallArgumentGuard.ts";
 
 const EMPTY_USAGE: Usage = {
   input: 0,
@@ -46,14 +50,19 @@ export type SessionStream = {
   readonly getAttempts: () => number;
 };
 
-function failureMessage(model: Model<Api>, stopReason: "error" | "aborted", reason: string) {
+function failureMessage(
+  model: Model<Api>,
+  stopReason: "error" | "aborted",
+  reason: string,
+  usage = EMPTY_USAGE,
+) {
   return ((pinnedReturn: AssistantMessage) => pinnedReturn)({
     role: "assistant",
     content: [],
     api: model.api,
     provider: model.provider,
     model: model.id,
-    usage: EMPTY_USAGE,
+    usage,
     stopReason,
     errorMessage: reason,
     timestamp: Date.now(),
@@ -114,11 +123,34 @@ export function createSessionStreamFn(models: Models, defaults: SessionStreamDef
         return next === undefined ? split : next;
       };
     }
+    const runawayStop = new AbortController();
+    merged.signal = merged.signal
+      ? AbortSignal.any([merged.signal, runawayStop.signal])
+      : runawayStop.signal;
     lastOptions = merged;
     try {
-      return models.streamSimple(model, context, merged);
+      return guardToolCallArguments({
+        stream: models.streamSimple(model, context, merged),
+        toolNames: new Set(
+          getCurrentTools(normalizeContext(context).messages).map((tool) => tool.name),
+        ),
+        stop: (error) => runawayStop.abort(error),
+        failure: (error, usage) =>
+          failureMessage(
+            model,
+            merged.signal?.aborted ? "aborted" : "error",
+            errorMessage(error),
+            usage,
+          ),
+        onRunaway: (runaway) =>
+          logWarn("tool_call_arguments_exceeded", {
+            provider: model.provider,
+            model: model.id,
+            ...runaway,
+          }),
+      });
     } catch (error) {
-      const aborted = merged.signal?.aborted === true;
+      const aborted = merged.signal.aborted;
       return encodeFailureStream(model, aborted ? "aborted" : "error", error);
     }
   };

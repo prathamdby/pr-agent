@@ -537,6 +537,8 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `SESSION_CACHE_ID_MAX_LENGTH`                | 64. OpenAI-style `prompt_cache_key` clamp for Pi session ids                                                                                                    |
 | `SESSION_TURN_RETRY_MAX`                     | 1. Core `runAgentLoopContinue` after a retryable assistant error with no admitted tool from that turn                                                           |
 | `SESSION_TURN_RETRY_BASE_DELAY_MS`           | 250. base delay before the first turn retry; doubles on each later retry                                                                                        |
+| `SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS`       | 65536 UTF-16 code units of encoded arguments per tool call, except Code Mode `execute`                                                                          |
+| `SESSION_CODE_MODE_ARGUMENT_MAX_CHARS`       | 393227 UTF-16 code units for encoded `execute` arguments, allowing for JSON escaping at the decoded source limit                                                |
 | `SESSION_OVERFLOW_COMPACT_MAX`               | 1. compact-and-continue after a context-overflow assistant error; a second overflow is terminal                                                                 |
 | `SPECIALIST_EXECUTE_NUDGE_AT`                | 3 identical `execute` results for one code. The next specialist request carries one nudge                                                                       |
 | `SPECIALIST_EXECUTE_STOP_AT`                 | 6 identical `execute` results for one code. That specialist's turn ends and a submitted report is kept. Other specialists continue                              |
@@ -545,6 +547,12 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `PUBLISH_RECOVERY_ROUNDS`                    | 2 summary recovery sends                                                                                                                                        |
 | `ReviewValidationFailureKind`                | Validation failure metric categories                                                                                                                            |
 | `ReviewPhase`                                | Review metric categories                                                                                                                                        |
+
+#### Tool call argument limits
+
+The worker checks streamed argument deltas and the JSON encoding of final tool arguments. If either exceeds the per-call limit, the worker stops the provider request before tools run, logs `tool_call_arguments_exceeded`, and retries the turn only if its shared retry budget remains. Provider usage reported before the cutoff still counts.
+
+Code Mode's `execute` gets room for the worst-case JSON encoding of a 64 KiB script. The sandbox still enforces its separate 64 KiB limit on decoded UTF-8 source.
 
 ### Description
 
