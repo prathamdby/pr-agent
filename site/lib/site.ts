@@ -84,6 +84,7 @@ export function requestOrigin(request: Request) {
   return ((pinnedReturn: string) => pinnedReturn)(SITE_ORIGIN);
 }
 
+export const PUBLIC_SITE_URL = "https://pr-agent-site.vercel.app";
 export const REPO_URL = "https://github.com/prathamdby/pr-agent";
 export const DOCS_URL = `${REPO_URL}#installation`;
 export const LICENSE_URL = `${REPO_URL}/blob/main/LICENSE`;
