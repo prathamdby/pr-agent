@@ -1,4 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { TurnEnd } from "../providers/interface.ts";
 import {
   type Config,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,
@@ -24,6 +25,8 @@ export type DescriptionRunResult = {
   lastAssistant: AssistantMessage;
   published: boolean;
   publishSuperseded: boolean;
+  lastEnd?: TurnEnd;
+  validationFailed?: true;
 };
 
 export async function runFullPrDescription(params: {
@@ -46,7 +49,7 @@ export async function runFullPrDescription(params: {
   const { cfg, owner, repo, prNumber } = params;
   const providerName = cfg.models.provider;
   const setup = buildDescriptionRunSetup(params);
-  const { lastText } = await runFeatureAgent(
+  const { lastText, lastEnd } = await runFeatureAgent(
     {
       state: setup.submitState,
       shouldContinue: () => shouldContinueDescriptionRun(setup),
@@ -91,5 +94,7 @@ export async function runFullPrDescription(params: {
     lastAssistant: assistantFromText(cfg, lastText, providerName),
     published: setup.submitState.published,
     publishSuperseded: setup.submitState.publishSuperseded,
+    ...(lastEnd === undefined ? {} : { lastEnd }),
+    ...(setup.submitState.lastValidationError == null ? {} : { validationFailed: true }),
   });
 }

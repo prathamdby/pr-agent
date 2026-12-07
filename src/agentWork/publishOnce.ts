@@ -122,6 +122,10 @@ export function descriptionPrBodyOperationKey(resourceKey: string) {
   return ((pinnedReturn: string) => pinnedReturn)(`description:pr_body:${resourceKey}`);
 }
 
+export function descriptionFailureReplyOperationKey(resourceKey: string) {
+  return ((pinnedReturn: string) => pinnedReturn)(`description:failure_reply:${resourceKey}`);
+}
+
 export function reviewInlineBatchOperationKey(batchId: string) {
   return ((pinnedReturn: string) => pinnedReturn)(`review:inline:${batchId}`);
 }

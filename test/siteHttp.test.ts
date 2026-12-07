@@ -11,6 +11,7 @@ import {
 } from "../site/lib/agentResources.ts";
 import {
   conditionalResponse,
+  httpDate,
   revisionFor,
   type ConditionalHeaders,
 } from "../site/lib/contentRevision.ts";
@@ -448,24 +449,25 @@ describe("content revision validators", () => {
     await expectFresh304(sitemapResponse, "application/xml; charset=utf-8");
   });
 
-  it("matches a fractional revision at the advertised second, but not one second earlier", () => {
-    const revision = { ...revisionFor("llms"), revisedAt: "2026-12-07T11:38:38.392Z" };
-    const options = { honorModifiedSince: true };
-    expect(
-      conditionalResponse(
-        { ifNoneMatch: null, ifModifiedSince: "Mon, 07 Dec 2026 11:38:38 GMT" },
-        revision,
-        options,
-      )?.status,
-    ).toBe(304);
-    expect(
-      conditionalResponse(
-        { ifNoneMatch: null, ifModifiedSince: "Mon, 07 Dec 2026 11:38:37 GMT" },
-        revision,
-        options,
-      ),
-    ).toBeNull();
-  });
+  it.each([
+    ["2026-12-07T11:38:38.392Z", "Mon, 07 Dec 2026 11:38:38 GMT", "Mon, 07 Dec 2026 11:38:37 GMT"],
+    ["2026-12-07T11:38:45.142Z", "Mon, 07 Dec 2026 11:38:45 GMT", "Mon, 07 Dec 2026 11:38:44 GMT"],
+  ])(
+    "matches the advertised second of fractional revision %s",
+    (revisedAt, expectedDate, priorDate) => {
+      const revision = { ...revisionFor("llms"), revisedAt };
+      const options = { honorModifiedSince: true };
+      const lastModified = httpDate(revision.revisedAt);
+      expect(lastModified).toBe(expectedDate);
+      expect(
+        conditionalResponse({ ifNoneMatch: null, ifModifiedSince: lastModified }, revision, options)
+          ?.status,
+      ).toBe(304);
+      expect(
+        conditionalResponse({ ifNoneMatch: null, ifModifiedSince: priorDate }, revision, options),
+      ).toBeNull();
+    },
+  );
 
   it("keeps the report-only policy off document and discovery responses", () => {
     const sniffed = [
