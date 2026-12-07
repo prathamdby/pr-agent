@@ -103,6 +103,7 @@ export const APP_ERROR_KINDS = {
     "protocol_invalid",
     "refusal",
     "request_failed",
+    "tool_call_arguments_exceeded",
   ],
   publish_store: ["invalid_detail"],
   review: [
