@@ -2,7 +2,7 @@ import { createFeaturePiSession } from "./createFeatureSession.ts";
 import type { PiSessionSendOptions } from "./types.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type Config, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../../settings/index.ts";
-import type { AgentRunnerTurn } from "../providers/interface.ts";
+import type { AgentRunnerTurn, TurnEnd } from "../providers/interface.ts";
 import type { PiSession } from "./types.ts";
 
 export function assistantFromText(cfg: Config, text: string, provider: string) {
@@ -108,6 +108,11 @@ export async function runFeatureAgent<P>(
 ) {
   const session = await (rt.createSession ?? createFeaturePiSession)(rt.session);
   let lastText = "";
+  let lastEnd: TurnEnd | undefined;
+  const track = (turn: AgentRunnerTurn) => {
+    lastEnd = turn.end;
+    return turn;
+  };
   const repair = () =>
     runValidationRepairLoop({
       rounds: spec.repairRounds,
@@ -120,11 +125,11 @@ export async function runFeatureAgent<P>(
         spec.state.lastValidationError = error;
       },
       repair: async (error) => {
-        lastText = (
+        lastText = track(
           await session.send(spec.repairPrompt(error), {
             ...spec.finalize,
             traceValidationRepair: true,
-          })
+          }),
         ).text;
       },
     });
@@ -135,14 +140,14 @@ export async function runFeatureAgent<P>(
         {
           name: "investigation",
           run: async () => {
-            lastText = (await session.send(spec.userContent, spec.investigation)).text;
+            lastText = track(await session.send(spec.userContent, spec.investigation)).text;
           },
         },
         {
           name: "pre_submit",
           run: async () => {
             for (let nudge = 0; nudge < spec.nudgeRounds && spec.shouldContinue(); nudge++) {
-              const text = (await session.send(spec.nudge, spec.finalize)).text;
+              const text = track(await session.send(spec.nudge, spec.finalize)).text;
               if (!spec.preserveTextOnNudgeError || !spec.state.lastValidationError)
                 lastText = text;
               await repair();
@@ -153,8 +158,10 @@ export async function runFeatureAgent<P>(
       ],
     });
     return ((
-      pinnedReturn: { readonly lastText: string } | Promise<{ readonly lastText: string }>,
-    ) => pinnedReturn)({ lastText });
+      pinnedReturn:
+        | { readonly lastText: string; readonly lastEnd?: TurnEnd }
+        | Promise<{ readonly lastText: string; readonly lastEnd?: TurnEnd }>,
+    ) => pinnedReturn)(lastEnd === undefined ? { lastText } : { lastText, lastEnd });
   } finally {
     await session.dispose();
   }

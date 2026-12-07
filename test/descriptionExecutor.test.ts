@@ -194,6 +194,35 @@ describe("description work definition", () => {
     });
   });
 
+  it("posts the failure comment when an automatic description is not published", async () => {
+    durablePrSurfaceControls().setPullRequestBody("manual pr body");
+    mocks.runDescriptionRun.mockResolvedValue({
+      published: false,
+      publishSuperseded: false,
+      lastEnd: "tool_budget",
+    });
+    mockDurableExecution(descriptionItem("auto"));
+
+    await runExecution();
+
+    expect(durablePrSurfaceControls().replies.map((reply) => reply.body)).toEqual([
+      DESCRIPTION_FAILURE_MESSAGE,
+    ]);
+  });
+
+  it("stays silent for an unpublished description after the lease is lost", async () => {
+    vi.mocked(prActorLease.isPrActorLeaseHeld).mockResolvedValue(false);
+    mocks.runDescriptionRun.mockResolvedValue({
+      published: false,
+      publishSuperseded: false,
+    });
+    mockDurableExecution(descriptionItem("auto"));
+
+    await runExecution();
+
+    expect(durablePrSurfaceControls().replies).toHaveLength(0);
+  });
+
   it("does not mark publish degraded when description publishes successfully", async () => {
     const escalation = { attempt: 2, kinds: ["tool_rounds"] } as const;
     mockDurableExecution(descriptionItem(), { escalation });

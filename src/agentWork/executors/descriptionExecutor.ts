@@ -1,4 +1,6 @@
 import type { WorkExecution, WorkExecutionDependencies } from "../workDefinition.ts";
+import type { PrSurface } from "../../github/prSurface.ts";
+import type { DescriptionWorkItem } from "../types.ts";
 import { createPublishContext } from "../publishOnce.ts";
 import { runFullPrDescription } from "../../agent/description/descriptionRun.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
@@ -7,6 +9,17 @@ import { prBodyHasAgentDescriptionBlock } from "../../agent/description/descript
 import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../settings/index.ts";
 
 type DescriptionDegradationReason = "publish_not_completed";
+
+async function replyDescriptionFailure(item: DescriptionWorkItem, prSurface: PrSurface) {
+  if (item.payload.source !== "slash") {
+    const { pullRequest } = await prSurface.getHead();
+    if (prBodyHasAgentDescriptionBlock(pullRequest.body)) return;
+  }
+  await prSurface.replyAt(
+    { kind: "prConversation", prNumber: item.prNumber },
+    DESCRIPTION_FAILURE_MESSAGE,
+  );
+}
 
 export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDependencies) {
   return ((pinnedReturn: WorkExecution<"description">) => pinnedReturn)({
@@ -58,7 +71,21 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
               repo: item.repo,
               pr: item.prNumber,
               ...classifiedFailureLogFields(failure),
+              ...(result.lastEnd === undefined ? {} : { turnEnd: result.lastEnd }),
+              ...(result.lastValidationError === undefined
+                ? {}
+                : { validationError: result.lastValidationError }),
             });
+            if (!(await env.shouldAbortPublish())) {
+              await replyDescriptionFailure(item, prSurface).catch((error: unknown) =>
+                logWarn("description_failure_notice_failed", {
+                  owner: item.owner,
+                  repo: item.repo,
+                  pr: item.prNumber,
+                  ...classifiedFailureLogFields(classifyFailure(error, { phase: "publish" })),
+                }),
+              );
+            }
             return {
               kind: "completed",
               degradation: [
@@ -89,15 +116,7 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
     },
     onTerminalFailure: async (item, prSurface) => {
       if (!prSurface) return;
-      const payload = item.payload;
-      if (payload.source !== "slash") {
-        const { pullRequest } = await prSurface.getHead();
-        if (prBodyHasAgentDescriptionBlock(pullRequest.body)) return;
-      }
-      await prSurface.replyAt(
-        { kind: "prConversation", prNumber: item.prNumber },
-        DESCRIPTION_FAILURE_MESSAGE,
-      );
+      await replyDescriptionFailure(item, prSurface);
     },
   });
 }
