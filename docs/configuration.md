@@ -537,6 +537,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `SESSION_CACHE_ID_MAX_LENGTH`                | 64. OpenAI-style `prompt_cache_key` clamp for Pi session ids                                                                                                    |
 | `SESSION_TURN_RETRY_MAX`                     | 1. Core `runAgentLoopContinue` after a retryable assistant error with no admitted tool from that turn                                                           |
 | `SESSION_TURN_RETRY_BASE_DELAY_MS`           | 250. base delay before the first turn retry; doubles on each later retry                                                                                        |
+| `SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS`       | 65536 streamed argument characters per tool call. A larger call stops the request, logs `tool_call_arguments_exceeded`, and retries the turn                    |
 | `SESSION_OVERFLOW_COMPACT_MAX`               | 1. compact-and-continue after a context-overflow assistant error; a second overflow is terminal                                                                 |
 | `SPECIALIST_EXECUTE_NUDGE_AT`                | 3 identical `execute` results for one code. The next specialist request carries one nudge                                                                       |
 | `SPECIALIST_EXECUTE_STOP_AT`                 | 6 identical `execute` results for one code. That specialist's turn ends and a submitted report is kept. Other specialists continue                              |

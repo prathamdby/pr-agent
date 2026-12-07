@@ -11,7 +11,9 @@ import {
 } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { errorMessage } from "../../errors/errorMessage.ts";
+import { logWarn } from "../../evlog.ts";
 import { specialistSharedPrefix } from "../../prompts/shared/prefix.ts";
+import { SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS } from "../../settings/index.ts";
 import {
   comparePromptCacheSections,
   promptCacheSections,
@@ -21,6 +23,7 @@ import {
   type PromptCacheRetention,
   type PromptCacheSections,
 } from "./promptCachePolicy.ts";
+import { guardToolCallArguments } from "./toolCallArgumentGuard.ts";
 
 const EMPTY_USAGE: Usage = {
   input: 0,
@@ -114,11 +117,26 @@ export function createSessionStreamFn(models: Models, defaults: SessionStreamDef
         return next === undefined ? split : next;
       };
     }
+    const runawayStop = new AbortController();
+    merged.signal = merged.signal
+      ? AbortSignal.any([merged.signal, runawayStop.signal])
+      : runawayStop.signal;
     lastOptions = merged;
     try {
-      return models.streamSimple(model, context, merged);
+      return guardToolCallArguments({
+        stream: models.streamSimple(model, context, merged),
+        maxArgumentChars: SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS,
+        stop: () => runawayStop.abort(),
+        failure: (reason) => failureMessage(model, "error", reason),
+        onRunaway: (runaway) =>
+          logWarn("tool_call_arguments_exceeded", {
+            provider: model.provider,
+            model: model.id,
+            ...runaway,
+          }),
+      });
     } catch (error) {
-      const aborted = merged.signal?.aborted === true;
+      const aborted = merged.signal.aborted;
       return encodeFailureStream(model, aborted ? "aborted" : "error", error);
     }
   };

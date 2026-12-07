@@ -15,6 +15,7 @@ import {
 import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
 import { sleepForRetry, type createSendActivity } from "./sendActivity.ts";
 import type { createSessionCompaction } from "./sessionCompaction.ts";
+import { isToolCallArgumentRunaway } from "./toolCallArgumentGuard.ts";
 import { dropTrailingErrorAssistant } from "./transcriptCompaction.ts";
 
 type SessionTurnRuntime = {
@@ -114,7 +115,8 @@ export async function runSessionTurn(prompt: string, rt: SessionTurnRuntime) {
       }
       continue;
     }
-    if (!isRetryableAssistantError(assistant) || turnRetries >= SESSION_TURN_RETRY_MAX) break;
+    const retryable = isRetryableAssistantError(assistant) || isToolCallArgumentRunaway(assistant);
+    if (!retryable || turnRetries >= SESSION_TURN_RETRY_MAX) break;
     dropTrailingErrorAssistant(messages);
     turnRetries += 1;
     rt.onRetry(turnRetries);

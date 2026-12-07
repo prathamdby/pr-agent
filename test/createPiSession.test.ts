@@ -112,8 +112,15 @@ import {
 import { toCoreTool } from "../src/agent/runtime/coreTools.ts";
 import * as coreToolsModule from "../src/agent/runtime/coreTools.ts";
 import { createSessionStreamFn } from "../src/agent/runtime/sessionStream.ts";
+import { TOOL_CALL_ARGUMENTS_EXCEEDED } from "../src/agent/runtime/toolCallArgumentGuard.ts";
+import * as evlog from "../src/evlog.ts";
 import type { ThinkingPolicy } from "../src/agent/runtime/types.ts";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  normalizeContext,
+  type AssistantMessage,
+  type AssistantMessageEvent,
+} from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { specialistSharedPrefix } from "../src/prompts/shared/prefix.ts";
 import { isAppError } from "../src/errors/appError.ts";
@@ -599,9 +606,12 @@ describe("createPiSession terminal provider outcomes", () => {
     expect(JSON.stringify(events)).not.toMatch(/\b429\b/);
   });
 
-  it("returns text after an error turn and a successful turn retry", async () => {
+  it.each([
+    "502 Bad Gateway",
+    `${TOOL_CALL_ARGUMENTS_EXCEEDED} 65536 characters in submit_specialist_brief`,
+  ])("returns text after a %s turn and a successful turn retry", async (errorMessage) => {
     runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
-      await emit(makeProviderErrorTurn("502 Bad Gateway"));
+      await emit(makeProviderErrorTurn(errorMessage));
       return [];
     });
     runAgentLoopContinue.mockImplementation(async (_context, _config, emit: LoopEmit) => {
@@ -1034,6 +1044,62 @@ describe("createPiSession prompt cache identity", () => {
       maxRetries: 0,
       maxRetryDelayMs: 60_000,
     });
+  });
+
+  it("stops a stream whose tool call arguments exceed the cap", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    let providerSignal: AbortSignal | undefined;
+    const streamSimple = vi.fn((_model, _context, options: { signal?: AbortSignal }) => {
+      providerSignal = options.signal;
+      const provider = createAssistantMessageEventStream();
+      const partial = {
+        ...makeAssistant("", { stopReason: "toolUse" }),
+        content: [{ type: "toolCall", id: "call", name: "submit_specialist_brief", arguments: {} }],
+      } as unknown as AssistantMessage;
+      provider.push({ type: "start", partial });
+      provider.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"brief":"ok"', partial });
+      for (let chunk = 0; chunk < 17; chunk += 1) {
+        provider.push({
+          type: "toolcall_delta",
+          contentIndex: 0,
+          delta: " ".repeat(4096),
+          partial,
+        });
+      }
+      return provider;
+    });
+    const { streamFn } = createSessionStreamFn({ streamSimple } as never, {
+      cacheRetention: "short",
+      sessionId: "sess",
+      timeoutMs: 12,
+      maxRetries: 0,
+      maxRetryDelayMs: 1000,
+    });
+    const stream = await streamFn(
+      { id: "m", provider: "openai", api: "openai-responses" } as never,
+      normalizeContext({ messages: [] }),
+      {},
+    );
+    const events: AssistantMessageEvent[] = [];
+    for await (const event of stream) events.push(event);
+    const result = await stream.result();
+
+    expect(providerSignal?.aborted).toBe(true);
+    expect(events.filter((event) => event.type === "toolcall_delta")).toHaveLength(16);
+    expect(events.at(-1)?.type).toBe("error");
+    expect(result).toMatchObject({
+      stopReason: "error",
+      errorMessage: `${TOOL_CALL_ARGUMENTS_EXCEEDED} 65536 characters in submit_specialist_brief`,
+    });
+    expect(warn).toHaveBeenCalledWith("tool_call_arguments_exceeded", {
+      provider: "openai",
+      model: "m",
+      toolName: "submit_specialist_brief",
+      argumentChars: 65_549,
+      whitespaceChars: 65_536,
+      longestWhitespaceRun: 65_536,
+    });
+    warn.mockRestore();
   });
 
   it("merges short cacheRetention onto streamSimple options", async () => {
