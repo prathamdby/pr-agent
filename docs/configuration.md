@@ -522,7 +522,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | Symbol                                       | Default / role                                                                                                                                                  |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MAX_TOOL_ROUNDS`                            | 2000 for orchestrator reconnaissance and specialist investigation. The specialist timeout and the review deadline stop the run first.                           |
-| `ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS`      | 4 evidence rounds per specialist judgment turn, plus one reserved publish round (at most one extra round; evidence gathering can never starve `publish_thread`) |
+| `ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS`      | 4 evidence rounds per specialist judgment turn. After those rounds, the next model request offers only `publish_thread` with one retry if the call is rejected. |
 | `MAX_PR_FILES_LISTED`                        | 300, within the GitHub API cap                                                                                                                                  |
 | `MAX_PR_FILES_PATCH_BYTES`                   | 500000                                                                                                                                                          |
 | `REVIEW_ANCHOR_MENU_MAX_RANGES_PER_FILE`     | 20                                                                                                                                                              |
@@ -552,7 +552,7 @@ Writing policy is computed once per description run from workspace size stats (`
 
 | Symbol                                    | Default / role                                                                                     |
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `MAX_TOOL_ROUNDS_DESCRIBE`                | 16 evidence rounds, plus one reserved `submitDescription` round                                    |
+| `MAX_TOOL_ROUNDS_DESCRIBE`                | 16 evidence rounds, followed by a request that offers only `submitDescription`                     |
 | `DESCRIPTION_MAP_OMIT_MAX_FILES`          | 5. S body scale + omit map when at or under this file count (and line-change bound, not truncated) |
 | `DESCRIPTION_MAP_OMIT_MAX_LINE_CHANGES`   | 300. S body scale + omit map when under this total line changes                                    |
 | `DESCRIPTION_MAP_MAX_ENTRIES`             | 5. publish cap for review-map `prFiles`                                                            |
@@ -569,7 +569,7 @@ Writing policy is computed once per description run from workspace size stats (`
 | `DESCRIPTION_AGENT_HEADER`                | `## PR Agent Description`                                                                          |
 | `DESCRIPTION_REVIEW_MAP_HEADING`          | `### Review map`                                                                                   |
 
-A description turn blocks workspace tools after its evidence rounds, so the remaining round can only call `submitDescription`. Each submit-only nudge has `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same reserved round.
+When a description turn uses all its evidence rounds, the next model request offers only `submitDescription`. The worker also blocks workspace calls at that point. Each nudge or validation repair starts a new turn with `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same handoff. A rejected submission can be retried once within the turn.
 
 ### Triage
 

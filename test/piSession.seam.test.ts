@@ -1,5 +1,9 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  getCurrentTools,
+  type AssistantMessage,
+} from "@earendil-works/pi-ai";
 import { makeTestConfig } from "./helpers/config.ts";
 import type { AgentLifecycleEvent } from "../src/agent/runtime/types.ts";
 import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared/repair.ts";
@@ -801,75 +805,68 @@ describe("createPiSession seam", () => {
 });
 
 describe("description run tool budget", () => {
-  it("reserves submitDescription after the evidence rounds of each description turn", async () => {
-    const turns: Array<{ reads: number; readBlocked: boolean; submitBlocked: boolean }> = [];
-    runAgentLoop.mockImplementation(async (_prompts, context, config, emit) => {
-      const loop = config as unknown as {
-        beforeToolCall: (ctx: {
-          assistantMessage: unknown;
-          toolCall: unknown;
-          args: unknown;
-          context: unknown;
-        }) => Promise<{ block?: boolean } | undefined>;
-        finishTurn: (turn: {
-          message: unknown;
-          toolResults: unknown[];
-          context: unknown;
-          newMessages: unknown[];
-        }) => { action: string } | undefined | Promise<{ action: string } | undefined>;
-      };
-      const blocked = async (name: string, id: string) => {
-        const toolCall = { id, name, arguments: {} };
-        const decision = await loop.beforeToolCall({
-          assistantMessage: { role: "assistant", content: [{ type: "toolCall", ...toolCall }] },
-          toolCall,
-          args: {},
-          context,
-        });
-        return decision?.block === true;
-      };
-      let reads = 0;
-      for (;;) {
-        const id = `read-${turns.length}-${reads}`;
-        if (await blocked("readWorkspaceFile", id)) {
-          turns.push({
-            reads,
-            readBlocked: true,
-            submitBlocked: await blocked("submitDescription", `submit-${turns.length}`),
-          });
-          break;
-        }
-        reads += 1;
-        const message = {
-          role: "assistant" as const,
-          content: [{ type: "toolCall" as const, id, name: "readWorkspaceFile", arguments: {} }],
-        };
-        const toolResults = [
-          {
-            role: "toolResult" as const,
-            toolCallId: id,
-            toolName: "readWorkspaceFile",
-            content: [{ type: "text" as const, text: "ok" }],
-            isError: false,
-            timestamp: Date.now(),
-          },
-        ];
-        const decision = await loop.finishTurn({ message, toolResults, context, newMessages: [] });
-        await emit({ type: "turn_end", toolResults, message });
-        if (decision?.action === "end") {
-          turns.push({ reads, readBlocked: false, submitBlocked: false });
-          break;
-        }
-      }
-      await emit({
-        type: "turn_end",
-        toolResults: [],
-        message: { role: "assistant", content: [{ type: "text", text: "still reading" }] },
-      });
-      return [];
+  it.each([
+    { phase: "investigation", publishOnNudge: false },
+    { phase: "nudge", publishOnNudge: true },
+  ])("hands off from $phase reads to a single publication", async ({ publishOnNudge }) => {
+    const actions: string[] = [];
+    let sends = 0;
+    runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) => {
+      const skipSubmit = ++sends === 1 && publishOnNudge;
+      return realAgentLoop.current!(
+        prompts,
+        context,
+        config,
+        emit,
+        signal,
+        async (_model, llmContext) => {
+          const toolNames = getCurrentTools(llmContext.messages).map((tool) => tool.name);
+          const canRead = toolNames.includes("listChangedFiles");
+          const textOnly = !canRead && skipSubmit;
+          const action = canRead ? "listChangedFiles" : textOnly ? "text" : "submitDescription";
+          actions.push(action);
+          if (!canRead) expect(toolNames).toEqual(["submitDescription"]);
+          const message: AssistantMessage = {
+            role: "assistant",
+            api: "openai-completions",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stopReason: textOnly ? "stop" : "toolUse",
+            timestamp: 1,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            content: textOnly
+              ? [{ type: "text", text: "The widget changed." }]
+              : [
+                  {
+                    type: "toolCall",
+                    id: `call-${actions.length}`,
+                    name: action,
+                    arguments: canRead
+                      ? {}
+                      : {
+                          title: "Update widget",
+                          type: ["Enhancement"],
+                          description: "- Update the widget.",
+                          visuals: [],
+                        },
+                  },
+                ],
+          };
+          const stream = createAssistantMessageEventStream();
+          stream.end(message);
+          return stream;
+        },
+      );
     });
 
-    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
     const result = await runFullPrDescription({
       cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
       prSurface: surface,
@@ -880,11 +877,14 @@ describe("description run tool budget", () => {
       workspace: mockLocalPrWorkspace(),
     });
 
-    expect(result.published).toBe(false);
-    expect(turns).toEqual([
-      { reads: MAX_TOOL_ROUNDS_DESCRIBE, readBlocked: true, submitBlocked: false },
-      { reads: SUBMIT_ONLY_MAX_TOOL_ROUNDS, readBlocked: true, submitBlocked: false },
-      { reads: SUBMIT_ONLY_MAX_TOOL_ROUNDS, readBlocked: true, submitBlocked: false },
+    expect(result.published).toBe(true);
+    expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(1);
+    expect(actions).toEqual([
+      ...Array.from({ length: MAX_TOOL_ROUNDS_DESCRIBE }, () => "listChangedFiles"),
+      ...(publishOnNudge
+        ? ["text", ...Array.from({ length: SUBMIT_ONLY_MAX_TOOL_ROUNDS }, () => "listChangedFiles")]
+        : []),
+      "submitDescription",
     ]);
   });
 });

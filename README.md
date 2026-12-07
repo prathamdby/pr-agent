@@ -46,6 +46,8 @@ CodeRabbit and the other hosted reviewers charge per person and keep your keys. 
 
 Defaults match [`.env.example`](.env.example) and [docs/features.md](docs/features.md). `FEATURE_REVIEW` accepts `manual`, `auto`, or `approval`. `off` crashes startup. `FEATURE_ASK` and `FEATURE_TRIAGE` accept only `off` or `manual`. `auto` aborts startup. `FEATURE_REVIEW_CADENCE` accepts `once` or `every_push`. `every_push` together with `FEATURE_REVIEW=manual` crashes startup.
 
+If a PR description uses all its workspace reads, the next model request offers only the tool that submits the description. This applies both on open and to `/describe`.
+
 With no open findings, verification skips the agent. It checks the live head first. An older-head run completes degraded instead of clean and leaves any existing verification failure signal in place.
 
 <details>
