@@ -246,6 +246,7 @@ export const KNOWLEDGE_CHUNKS: readonly KnowledgeChunk[] = [
       "Check web with curl http://127.0.0.1:7224/health (ok) and /ready (ready when Postgres is up).",
       "Those probes do not prove GitHub can reach /webhooks or that a provider key is set. An empty provider key still boots. Reviews fail later on the worker. Host curl to 7224/ready is web Postgres, not worker consumers.",
       "Both web and worker must run. If webhooks return 200 and the PR stays quiet, the worker is down, missing a provider key, missing an App install, or the commenter is outside SLASH_ALLOWED_ASSOCIATIONS.",
+      "The worker stops a model request if streamed or final encoded tool arguments exceed 65,536 UTF-16 code units per call. Code Mode execute has a larger encoded limit for JSON escaping; its decoded script limit stays 64 KiB. The worker logs tool_call_arguments_exceeded, keeps usage already reported by the provider, and retries the turn only if its retry budget remains.",
     ]),
   },
   {

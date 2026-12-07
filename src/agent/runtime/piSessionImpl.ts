@@ -47,6 +47,7 @@ import {
   specialistExecuteCalls,
 } from "./specialistExecuteRepeat.ts";
 import { isProviderRefusal, lastAssistant, runSessionTurn } from "./sessionTurnLoop.ts";
+import { toolCallArgumentFailure } from "./toolCallArgumentGuard.ts";
 import type { PiSession, PiSessionCreateParams } from "./types.ts";
 
 function isOrchestratorPhaseTool(name: string): name is OrchestratorPhaseTool {
@@ -192,7 +193,7 @@ export async function createPiSessionImpl(params: PiSessionCreateParams) {
       const budget = createTurnToolBudget(opts);
       let repeatedExecuteStop = false;
       let finalText = "";
-      let terminalProviderError: string | undefined;
+      let terminalProviderError: AppError | undefined;
       let refused = false;
       let aggregatedUsage: ReturnType<typeof exactUsageFromProviderUsage> | undefined;
       const activity = createSendActivity(
@@ -314,7 +315,13 @@ export async function createPiSessionImpl(params: PiSessionCreateParams) {
         if (!sessionMessages.includes(assistant)) sessionMessages.push(assistant);
         if (isProviderRefusal(assistant)) refused = true;
         if (assistant.stopReason === "error" && assistant.errorMessage?.trim()) {
-          terminalProviderError = assistant.errorMessage;
+          terminalProviderError =
+            toolCallArgumentFailure(assistant) ??
+            new AppError({
+              domain: "provider",
+              kind: "request_failed",
+              message: assistant.errorMessage,
+            });
         } else if (assistant.stopReason !== "error") {
           terminalProviderError = undefined;
         }
@@ -437,11 +444,7 @@ export async function createPiSessionImpl(params: PiSessionCreateParams) {
         }
         const turnStopped = budget.stopped || repeatedExecuteStop;
         if (terminalProviderError !== undefined && !turnStopped) {
-          throw new AppError({
-            domain: "provider",
-            kind: "request_failed",
-            message: terminalProviderError,
-          });
+          throw terminalProviderError;
         }
         if (loopError !== undefined && !turnStopped) {
           throw toAppError(loopError, { domain: "provider", kind: "request_failed" });

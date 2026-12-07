@@ -1,8 +1,13 @@
+import { CODE_MODE_MAX_SOURCE_BYTES } from "./codeModeConstants.ts";
+
 export const SESSION_TURN_RETRY_MAX = 1;
 
 export const SESSION_TURN_RETRY_BASE_DELAY_MS = 250;
 
 export const SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS = 65_536;
+
+export const SESSION_CODE_MODE_ARGUMENT_MAX_CHARS =
+  CODE_MODE_MAX_SOURCE_BYTES * 6 + '{"code":""}'.length;
 
 export const SESSION_OVERFLOW_COMPACT_MAX = 1;
 

@@ -181,6 +181,8 @@ GitHub must reach `POST /webhooks` on the web service over HTTPS. Localhost is t
 
 LLM calls run on the **worker** only.
 
+The worker stops a model request if a tool call's arguments exceed its size limit. It logs `tool_call_arguments_exceeded` and retries the turn if its retry budget remains. See [tool call limits](docs/configuration.md#tool-call-argument-limits).
+
 | What                    | Env vars                                            | Used for                                                               |
 | ----------------------- | --------------------------------------------------- | ---------------------------------------------------------------------- |
 | General primary         | `PI_PROVIDER`, `PI_MODEL`                           | Specialists, ask, describe, triage, verification, CI-summary authoring |

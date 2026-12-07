@@ -112,7 +112,6 @@ import {
 import { toCoreTool } from "../src/agent/runtime/coreTools.ts";
 import * as coreToolsModule from "../src/agent/runtime/coreTools.ts";
 import { createSessionStreamFn } from "../src/agent/runtime/sessionStream.ts";
-import { TOOL_CALL_ARGUMENTS_EXCEEDED } from "../src/agent/runtime/toolCallArgumentGuard.ts";
 import * as evlog from "../src/evlog.ts";
 import type { ThinkingPolicy } from "../src/agent/runtime/types.ts";
 import {
@@ -124,6 +123,7 @@ import {
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { specialistSharedPrefix } from "../src/prompts/shared/prefix.ts";
 import { isAppError } from "../src/errors/appError.ts";
+import { CODE_MODE_MAX_SOURCE_BYTES } from "../src/settings/index.ts";
 import type { Config } from "../src/settings/index.ts";
 
 const cfg = makeTestConfig({
@@ -606,12 +606,9 @@ describe("createPiSession terminal provider outcomes", () => {
     expect(JSON.stringify(events)).not.toMatch(/\b429\b/);
   });
 
-  it.each([
-    "502 Bad Gateway",
-    `${TOOL_CALL_ARGUMENTS_EXCEEDED} 65536 characters in submit_specialist_brief`,
-  ])("returns text after a %s turn and a successful turn retry", async (errorMessage) => {
+  it("returns text after a 502 turn and a successful turn retry", async () => {
     runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
-      await emit(makeProviderErrorTurn(errorMessage));
+      await emit(makeProviderErrorTurn("502 Bad Gateway"));
       return [];
     });
     runAgentLoopContinue.mockImplementation(async (_context, _config, emit: LoopEmit) => {
@@ -637,6 +634,29 @@ describe("createPiSession terminal provider outcomes", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("does not retry provider text that resembles a local tool argument cutoff", async () => {
+    const message = "Tool call arguments exceeded 65536 characters in inspect_example";
+    runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
+      await emit(makeProviderErrorTurn(message));
+      return [];
+    });
+    const session = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "test",
+      tools: [],
+      executors: {},
+    });
+    try {
+      await expect(session.send("question", ASK_SEND_OPTS)).rejects.toMatchObject({
+        code: "provider.request_failed",
+        message,
+      });
+      expect(runAgentLoopContinue).not.toHaveBeenCalled();
+    } finally {
+      await session.dispose();
     }
   });
 
@@ -1048,13 +1068,19 @@ describe("createPiSession prompt cache identity", () => {
 
   it("stops a stream whose tool call arguments exceed the cap", async () => {
     const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
-    let providerSignal: AbortSignal | undefined;
-    const streamSimple = vi.fn((_model, _context, options: { signal?: AbortSignal }) => {
-      providerSignal = options.signal;
+    const streamSimple = vi.fn((_model, _context, _options: { signal?: AbortSignal }) => {
       const provider = createAssistantMessageEventStream();
       const partial = {
         ...makeAssistant("", { stopReason: "toolUse" }),
         content: [{ type: "toolCall", id: "call", name: "submit_specialist_brief", arguments: {} }],
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
       } as unknown as AssistantMessage;
       provider.push({ type: "start", partial });
       provider.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"brief":"ok"', partial });
@@ -1077,19 +1103,19 @@ describe("createPiSession prompt cache identity", () => {
     });
     const stream = await streamFn(
       { id: "m", provider: "openai", api: "openai-responses" } as never,
-      normalizeContext({ messages: [] }),
+      normalizeContext({ messages: [], tools: [objectTool("submit_specialist_brief", "Submit")] }),
       {},
     );
     const events: AssistantMessageEvent[] = [];
     for await (const event of stream) events.push(event);
     const result = await stream.result();
 
-    expect(providerSignal?.aborted).toBe(true);
+    expect(streamSimple.mock.calls[0]?.[2].signal?.aborted).toBe(true);
     expect(events.filter((event) => event.type === "toolcall_delta")).toHaveLength(16);
     expect(events.at(-1)?.type).toBe("error");
     expect(result).toMatchObject({
       stopReason: "error",
-      errorMessage: `${TOOL_CALL_ARGUMENTS_EXCEEDED} 65536 characters in submit_specialist_brief`,
+      errorMessage: "Tool call arguments exceeded 65536 characters",
     });
     expect(warn).toHaveBeenCalledWith("tool_call_arguments_exceeded", {
       provider: "openai",
@@ -1462,6 +1488,7 @@ function anthropicMessage(params: {
   readonly model: string;
   readonly blocks: readonly Record<string, unknown>[];
   readonly stop: string;
+  readonly inputTokens?: number;
 }) {
   const events: Record<string, unknown>[] = [
     {
@@ -1472,7 +1499,7 @@ function anthropicMessage(params: {
         role: "assistant",
         model: params.model,
         content: [],
-        usage: { input_tokens: 0, output_tokens: 0 },
+        usage: { input_tokens: params.inputTokens ?? 0, output_tokens: 0 },
       },
     },
   ];
@@ -2109,6 +2136,207 @@ describe("Pi 1.0 compatibility", () => {
       await session.dispose();
     } finally {
       await drip.close();
+    }
+  });
+
+  it("rejects final-only oversized Responses arguments before executing the tool", async () => {
+    const item = {
+      type: "function_call",
+      id: "fc_test",
+      call_id: "call_test",
+      name: "inspect_example",
+    };
+    const execute = vi.fn(async () => ({ ok: true }));
+    const loop = await startLoopback((_request, response, index) => {
+      if (index >= 2) {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "Unexpected third request" } }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(
+        sse([
+          { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+          { type: "response.function_call_arguments.delta", output_index: 0, delta: '{"text":"' },
+          {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { ...item, arguments: JSON.stringify({ text: "x".repeat(66_000) }) },
+          },
+          {
+            type: "response.completed",
+            response: { id: "resp_test", status: "completed", output: [] },
+          },
+        ]),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-responses",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [
+          {
+            name: item.name,
+            description: "Inspect",
+            parameters: {
+              type: "object",
+              properties: { text: { type: "string" } },
+              required: ["text"],
+            },
+          },
+        ],
+        executors: { [item.name]: execute },
+      });
+      try {
+        await expectAppCode(
+          session.send("inspect", { ...ASK_SEND_OPTS, deadlineMs: 2500 }),
+          "provider.tool_call_arguments_exceeded",
+        );
+        expect(execute).not.toHaveBeenCalled();
+        expect(loop.requests).toHaveLength(2);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("preserves Anthropic usage on cutoff and retries without compacting", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const events: Array<{ kind: string; reason?: string; inputTokens?: number }> = [];
+    const loop = await startLoopback((_request, response, index) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (index > 0) {
+        response.end(
+          anthropicMessage({
+            model: "lab-model",
+            blocks: [{ type: "text", text: "retried" }],
+            stop: "end_turn",
+            inputTokens: 79,
+          }),
+        );
+        return;
+      }
+      response.write(
+        sse([
+          {
+            type: "message_start",
+            message: {
+              id: "msg_test",
+              type: "message",
+              role: "assistant",
+              model: "lab-model",
+              content: [],
+              usage: { input_tokens: 321, output_tokens: 0 },
+            },
+          },
+          {
+            type: "content_block_start",
+            index: 0,
+            content_block: {
+              type: "tool_use",
+              id: "toolu_test",
+              name: "request_too_large",
+              input: {},
+            },
+          },
+          {
+            type: "content_block_delta",
+            index: 0,
+            delta: {
+              type: "input_json_delta",
+              partial_json: JSON.stringify({ text: " ".repeat(66_000) }),
+            },
+          },
+        ]),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: loop.origin,
+        api: "anthropic-messages",
+        apiKey: EXPLICIT_ANTHROPIC_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+        eventSink: (event) => events.push(event),
+      });
+      try {
+        const result = await session.send("inspect", { ...ASK_SEND_OPTS, deadlineMs: 2500 });
+        expect(result.text).toBe("retried");
+        expect(result.usage).toMatchObject({ inputTokens: 400, totalTokens: 400 });
+        expect(events.filter((event) => event.kind === "retry")).toHaveLength(1);
+        expect(events.some((event) => event.kind === "compaction")).toBe(false);
+        expect(loop.requests).toHaveLength(2);
+        expect(loop.requests[1]?.hasCheckpointPrompt).toBe(false);
+        expect(warn).toHaveBeenCalledWith(
+          "tool_call_arguments_exceeded",
+          expect.objectContaining({ toolName: "unknown" }),
+        );
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      await loop.close();
+      warn.mockRestore();
+    }
+  });
+
+  it("admits Code Mode source at its decoded byte limit even when JSON escapes every byte", async () => {
+    const code = `/*${"\0".repeat(CODE_MODE_MAX_SOURCE_BYTES - 4)}*/`;
+    const args = JSON.stringify({ code });
+    const execute = vi.fn(async () => ({ ok: true }));
+    const loop = await startLoopback((_request, response, index) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(
+        index === 0
+          ? openAiTools([{ id: "call_bound", name: "execute", arguments: args }])
+          : openAiText("admitted"),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [
+          {
+            name: "execute",
+            description: "Run Code Mode",
+            parameters: {
+              type: "object",
+              properties: { code: { type: "string" } },
+              required: ["code"],
+            },
+          },
+        ],
+        executors: { execute },
+      });
+      try {
+        expect((await session.send("run", ASK_SEND_OPTS)).text).toBe("admitted");
+        expect(execute).toHaveBeenCalledExactlyOnceWith({ code }, expect.any(Object));
+        expect(loop.requests).toHaveLength(2);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      await loop.close();
     }
   });
 

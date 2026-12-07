@@ -1,6 +1,8 @@
 import {
   contentText,
   createAssistantMessageEventStream,
+  getCurrentTools,
+  normalizeContext,
   type AssistantMessage,
   type Context,
   type Model,
@@ -13,7 +15,6 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { errorMessage } from "../../errors/errorMessage.ts";
 import { logWarn } from "../../evlog.ts";
 import { specialistSharedPrefix } from "../../prompts/shared/prefix.ts";
-import { SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS } from "../../settings/index.ts";
 import {
   comparePromptCacheSections,
   promptCacheSections,
@@ -49,14 +50,19 @@ export type SessionStream = {
   readonly getAttempts: () => number;
 };
 
-function failureMessage(model: Model<Api>, stopReason: "error" | "aborted", reason: string) {
+function failureMessage(
+  model: Model<Api>,
+  stopReason: "error" | "aborted",
+  reason: string,
+  usage = EMPTY_USAGE,
+) {
   return ((pinnedReturn: AssistantMessage) => pinnedReturn)({
     role: "assistant",
     content: [],
     api: model.api,
     provider: model.provider,
     model: model.id,
-    usage: EMPTY_USAGE,
+    usage,
     stopReason,
     errorMessage: reason,
     timestamp: Date.now(),
@@ -125,9 +131,17 @@ export function createSessionStreamFn(models: Models, defaults: SessionStreamDef
     try {
       return guardToolCallArguments({
         stream: models.streamSimple(model, context, merged),
-        maxArgumentChars: SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS,
-        stop: () => runawayStop.abort(),
-        failure: (reason) => failureMessage(model, "error", reason),
+        toolNames: new Set(
+          getCurrentTools(normalizeContext(context).messages).map((tool) => tool.name),
+        ),
+        stop: (error) => runawayStop.abort(error),
+        failure: (error, usage) =>
+          failureMessage(
+            model,
+            merged.signal?.aborted ? "aborted" : "error",
+            errorMessage(error),
+            usage,
+          ),
         onRunaway: (runaway) =>
           logWarn("tool_call_arguments_exceeded", {
             provider: model.provider,
