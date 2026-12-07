@@ -44,7 +44,7 @@ export function isPrSurfaceMutationMethod(
   return typeof property === "string" && Object.hasOwn(PR_SURFACE_WIRE_NAMES, property);
 }
 
-function firstOperationIntentMarker(text: string) {
+export function firstOperationIntentMarker(text: string) {
   return ((pinnedReturn: string | undefined) => pinnedReturn)(
     OPERATION_INTENT_MARKER_RE.exec(text)?.[0],
   );
@@ -199,6 +199,14 @@ async function recoverReplyAt(surface: PrSurface, detail: Record<string, unknown
     );
   }
 
+  return recoverMarkedConversationReply(surface, marker, botLogin);
+}
+
+export async function recoverMarkedConversationReply(
+  surface: PrSurface,
+  marker: string,
+  botLogin: string,
+) {
   const comments = (await surface.listConversationComments()).comments;
   const commentId = findCommentIdByMarker(
     comments,

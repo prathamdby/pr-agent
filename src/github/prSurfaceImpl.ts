@@ -55,6 +55,7 @@ import type {
   ThreadBatchReview,
 } from "./prSurfaceTypes.ts";
 import { prReviewState } from "./prSurfaceHelpers.ts";
+import { firstOperationIntentMarker } from "./recoverPrSurfaceMutation.ts";
 import { errorMessage } from "../errors/errorMessage.ts";
 import { AppError } from "../errors/appError.ts";
 import {
@@ -430,6 +431,7 @@ async function postSlashReply(
     repo,
     issue_number: target.prNumber,
     body,
+    ...(firstOperationIntentMarker(body) === undefined ? {} : { request: { retries: 0 } }),
   });
   return ((pinnedReturn: { commentId: number } | Promise<{ commentId: number }>) => pinnedReturn)({
     commentId: data.id,

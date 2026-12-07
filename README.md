@@ -48,6 +48,8 @@ Defaults match [`.env.example`](.env.example) and [docs/features.md](docs/featur
 
 If a PR description uses all its workspace reads, the next model request offers only the tool that submits the description. This applies both on open and to `/describe`.
 
+If PR Agent finishes without writing a description, it tries to leave a comment on the pull request. An automatic run stays quiet if the PR already has an agent description. A retry does not report failure if that run already published or might have published.
+
 With no open findings, verification skips the agent. It checks the live head first. An older-head run completes degraded instead of clean and leaves any existing verification failure signal in place.
 
 <details>
