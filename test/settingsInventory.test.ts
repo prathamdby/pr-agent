@@ -164,4 +164,18 @@ describe("settings inventory", () => {
       expect(lock.packages[workspace]?.devDependencies).toEqual(manifest.devDependencies);
     }
   });
+
+  it("keeps the supported Node range in sync across installs and CI", () => {
+    const range = "^22.22.0 || >=24.11.0";
+    const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
+    const site = JSON.parse(fs.readFileSync(path.join(process.cwd(), "site/package.json"), "utf8"));
+    const lock = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
+    const workflow = parseYaml(fs.readFileSync(CI_PATH, "utf8"));
+    expect(pkg.engines?.node).toBe(range);
+    expect(pkg.devEngines?.runtime?.version).toBe(range);
+    expect(site.engines?.node).toBe(range);
+    expect(lock.packages[""]?.engines?.node).toBe(range);
+    expect(lock.packages.site?.engines?.node).toBe(range);
+    expect(workflow.jobs?.check?.strategy?.matrix?.node).toContain("22.22.0");
+  });
 });

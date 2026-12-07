@@ -86,12 +86,27 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [pinned, "22.22.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           cache: npm
           node-version-file: .node-version
+      - name: Prepare npm for the Node 22 check
+        if: matrix.node != 'pinned'
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --prefix "$RUNNER_TEMP/pr-agent-npm" --ignore-scripts --engine-strict --min-release-age=7 npm@11.19.1
+      - uses: actions/setup-node@v4
+        if: matrix.node != 'pinned'
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Select the prepared npm
+        if: matrix.node != 'pinned'
+        run: echo "$RUNNER_TEMP/pr-agent-npm/bin" >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run check:effect-versions
       - run: npm run check:prod-deps
