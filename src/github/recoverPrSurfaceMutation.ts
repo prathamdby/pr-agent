@@ -199,6 +199,14 @@ async function recoverReplyAt(surface: PrSurface, detail: Record<string, unknown
     );
   }
 
+  return recoverMarkedConversationReply(surface, marker, botLogin);
+}
+
+export async function recoverMarkedConversationReply(
+  surface: PrSurface,
+  marker: string,
+  botLogin: string,
+) {
   const comments = (await surface.listConversationComments()).comments;
   const commentId = findCommentIdByMarker(
     comments,

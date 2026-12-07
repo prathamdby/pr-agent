@@ -346,41 +346,55 @@ describe("description work definition", () => {
     expect(durablePrSurfaceControls().replies).toHaveLength(0);
   });
 
-  it("recovers an accepted failure reply without posting a second comment", async () => {
-    const item = descriptionItem();
-    const raw = fakeDurablePrSurface();
-    const replyAt = raw.replyAt.bind(raw);
-    const post = vi.spyOn(raw, "replyAt").mockImplementationOnce(async (target, body) => {
-      await replyAt(target, body);
-      throw new Error("GitHub accepted the comment but the connection dropped");
-    });
-    const wrap = (leaseEpoch: number) =>
-      prSurfaceModule.withPrSurfaceMutationBoundary(
-        raw,
-        createLeaseMutationBoundary({
-          pool,
+  it.each([false, true])(
+    "recovers an accepted failure reply without reposting (surface fence: %s)",
+    async (fenced) => {
+      const item = descriptionItem();
+      const raw = fakeDurablePrSurface();
+      const replyAt = raw.replyAt.bind(raw);
+      const post = vi.spyOn(raw, "replyAt").mockImplementationOnce(async (target, body) => {
+        await replyAt(target, body);
+        throw new Error("GitHub accepted the comment but the connection dropped");
+      });
+      const surfaceFor = (leaseEpoch: number) =>
+        !fenced
+          ? raw
+          : prSurfaceModule.withPrSurfaceMutationBoundary(
+              raw,
+              createLeaseMutationBoundary({
+                pool,
+                workItemId: item.id,
+                resourceKey: item.resourceKey,
+                leaseEpoch,
+                signal: new AbortController().signal,
+              }),
+            );
+      mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
+
+      mockDurableExecution(item, { prSurface: surfaceFor(1) });
+      await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
+      expect(reconcileOperationIntent).toHaveBeenCalledWith(
+        pool,
+        expect.objectContaining({
           workItemId: item.id,
-          resourceKey: item.resourceKey,
-          leaseEpoch,
-          signal: new AbortController().signal,
+          operationKey: `description:failure_reply:${item.resourceKey}`,
+          status: "reconciled",
+          detail: expect.objectContaining({ __result: { commentId: expect.any(Number) } }),
         }),
       );
+      mockDurableExecution(item, { prSurface: surfaceFor(2) });
+      await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(durablePrSurfaceControls().replies).toHaveLength(1);
+    },
+  );
+
+  it("reuses the feature notice receipt even on a surface without a mutation boundary", async () => {
     mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
 
-    mockDurableExecution(item, { prSurface: wrap(1) });
-    await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
-    expect(reconcileOperationIntent).toHaveBeenCalledWith(
-      pool,
-      expect.objectContaining({
-        workItemId: item.id,
-        operationKey: expect.stringMatching(/^pr-surface:replyAt:/),
-        status: "reconciled",
-        detail: expect.objectContaining({ __result: { commentId: expect.any(Number) } }),
-      }),
-    );
-    mockDurableExecution(item, { prSurface: wrap(2) });
-    await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
-    expect(post).toHaveBeenCalledTimes(1);
+    await runExecution();
+    await runExecution();
+
     expect(durablePrSurfaceControls().replies).toHaveLength(1);
   });
 

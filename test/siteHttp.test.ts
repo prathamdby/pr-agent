@@ -11,6 +11,7 @@ import {
 } from "../site/lib/agentResources.ts";
 import {
   conditionalResponse,
+  httpDate,
   revisionFor,
   type ConditionalHeaders,
 } from "../site/lib/contentRevision.ts";
@@ -446,6 +447,23 @@ describe("content revision validators", () => {
     await expectFresh304(llmsProfileResponse);
     await expectFresh304(openApiResponse);
     await expectFresh304(sitemapResponse, "application/xml; charset=utf-8");
+  });
+
+  it("accepts the advertised HTTP date for a revision with milliseconds", () => {
+    const revision = { ...revisionFor("llms"), revisedAt: "2026-12-07T11:38:45.142Z" };
+    const options = { honorModifiedSince: true };
+    const lastModified = httpDate(revision.revisedAt);
+    expect(
+      conditionalResponse({ ifNoneMatch: null, ifModifiedSince: lastModified }, revision, options)
+        ?.status,
+    ).toBe(304);
+    expect(
+      conditionalResponse(
+        { ifNoneMatch: null, ifModifiedSince: "Mon, 07 Dec 2026 11:38:44 GMT" },
+        revision,
+        options,
+      ),
+    ).toBeNull();
   });
 
   it("keeps the report-only policy off document and discovery responses", () => {

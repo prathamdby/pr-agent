@@ -3,6 +3,7 @@ import type { PrSurface } from "../../github/prSurface.ts";
 import type { DescriptionWorkItem } from "../types.ts";
 import {
   createPublishContext,
+  descriptionFailureReplyOperationKey,
   descriptionPrBodyOperationKey,
   operationIntentMarker,
   OPERATION_INTENT_MUTATING_KEY,
@@ -12,6 +13,9 @@ import { runFullPrDescription } from "../../agent/description/descriptionRun.ts"
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { logWarn } from "../../evlog.ts";
 import { prBodyHasAgentDescriptionBlock } from "../../agent/description/descriptionBodyMerge.ts";
+import { recoverMarkedConversationReply } from "../../github/recoverPrSurfaceMutation.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
+import { decodePostedReply } from "../../github/prSurfaceResults.ts";
 import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../settings/index.ts";
 
 type DescriptionDegradationReason = "publish_not_completed";
@@ -42,14 +46,22 @@ async function reportUnpublishedDescription(
   )
     return false;
 
-  const noticeMarker = operationIntentMarker(
-    `description:failure_reply:${item.resourceKey}`,
-    item.id,
-  );
-  await prSurface.replyAt(
-    { kind: "prConversation", prNumber: item.prNumber },
-    `${DESCRIPTION_FAILURE_MESSAGE}\n\n${noticeMarker}`,
-  );
+  const operationKey = descriptionFailureReplyOperationKey(item.resourceKey);
+  const noticeMarker = operationIntentMarker(operationKey, item.id);
+  await publication.once({
+    operationKey,
+    mutationKind: "github.description_failure_reply",
+    detail: { resourceKey: item.resourceKey, operationMarker: noticeMarker },
+    decodeResult: decodePostedReply,
+    recover: async () =>
+      recoverMarkedConversationReply(prSurface, noticeMarker, await prSurface.getBotLogin()),
+    isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
+    mutate: () =>
+      prSurface.replyAt(
+        { kind: "prConversation", prNumber: item.prNumber },
+        `${DESCRIPTION_FAILURE_MESSAGE}\n\n${noticeMarker}`,
+      ),
+  });
   return false;
 }
 

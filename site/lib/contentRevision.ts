@@ -162,7 +162,9 @@ function freshSince(header: string | null, revisedAt: string) {
   if (Number.isNaN(since)) {
     return ((pinnedReturn: boolean) => pinnedReturn)(false);
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(since >= revisedAtMs(revisedAt));
+  return ((pinnedReturn: boolean) => pinnedReturn)(
+    Math.floor(since / 1000) >= Math.floor(revisedAtMs(revisedAt) / 1000),
+  );
 }
 
 export function conditionalResponse(
