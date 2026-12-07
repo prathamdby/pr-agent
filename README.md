@@ -375,7 +375,7 @@ npm run check:code
 
 Vitest does not load `.env` for you. Export `DATABASE_URL` in the shell for integration runs. Inventory-only suite that may skip DB cases and the Docker-dependent compose suite when those dependencies are absent: `npm run test:integration:inventory`.
 
-For host development, install Node 24.22.1 LTS with npm 11.19.1 or a newer npm 11 release, then run `npm ci`. The supported Node range is `^24.22.1`. `npm run dev` watches imported TypeScript and loads `.env` when present. Restart after environment or configuration changes. Give web and worker distinct `PORT` values.
+For host development, use Node `^22.22.0 || >=24.11.0` with npm 11.19.1 or a newer npm 11 release, then run `npm ci`. CI and Docker still use Node 24.22.1 LTS. `npm run dev` watches imported TypeScript and loads `.env` when present. Restart after environment or configuration changes. Give web and worker distinct `PORT` values.
 
 One root `package-lock.json` covers the backend and landing workspace. Use `npm ci --workspaces=false` for backend build dependencies, `npm ci --omit=dev --workspaces=false` for backend production, or `npm ci --workspace=pr-agent-landing --include-workspace-root=false` for the site. `.npmrc` owns the seven-day release-age policy, disabled dependency lifecycle scripts, legacy peer resolution, and strict engines. The release-age exclusions are `@tanstack/redact` and `@interfere/landmines`.
 
