@@ -1,7 +1,7 @@
 import contentRevision from "../content-revision.json" with { type: "json" };
 import { KNOWLEDGE_QUERY_TEXT } from "./agentResources.ts";
 import { ALTERNATIVE_ROWS, FAQ_ITEMS, FEATURES } from "./content.ts";
-import { REPO_URL, SITE_ORIGIN } from "./site.ts";
+import { PUBLIC_SITE_URL, REPO_URL, SITE_ORIGIN, X_URL } from "./site.ts";
 
 export const PRODUCT_NAME = "PR Agent";
 
@@ -133,7 +133,7 @@ export function jsonLdGraphs(origin: string) {
       "@id": ORGANIZATION_ID,
       name: "prathamdby",
       url: AUTHOR_URL,
-      sameAs: [AUTHOR_URL],
+      sameAs: [REPO_URL, PUBLIC_SITE_URL, X_URL],
     },
     faqPageJsonLd(),
     itemListJsonLd(),

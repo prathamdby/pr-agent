@@ -665,8 +665,13 @@ describe("content revision validators", () => {
     });
     expect(graphs[2]).toMatchObject({
       "@type": "Organization",
+      name: "prathamdby",
       url: "https://github.com/prathamdby",
-      sameAs: ["https://github.com/prathamdby"],
+      sameAs: [
+        "https://github.com/prathamdby/pr-agent",
+        "https://pr-agent-site.vercel.app",
+        "https://x.com/prathamdby",
+      ],
     });
   });
 
