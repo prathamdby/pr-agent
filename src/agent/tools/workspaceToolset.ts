@@ -593,12 +593,12 @@ function buildInvestigationTools(
       continuation: v.optional(
         v.pipe(
           v.string(),
-          v.minLength(1),
           v.description("Token from the previous page. Omit it to read the first page."),
         ),
       ),
     }),
-    run: async ({ continuation }) => {
+    run: async ({ continuation: rawContinuation }) => {
+      const continuation = rawContinuation?.trim() ? rawContinuation : undefined;
       const listedHead = workspace.headSha;
       const reviewedHead = opts?.headSha;
       if (

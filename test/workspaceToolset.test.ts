@@ -2096,9 +2096,19 @@ describe("local workspace tools", () => {
     await expect(
       listed.executors.listChangedFiles?.({ continuation: "not-a-page" }),
     ).rejects.toMatchObject({ code: "tool.input_validation_failed" });
-    await expect(listed.executors.listChangedFiles?.({ continuation: "" })).rejects.toMatchObject({
-      code: "tool.input_validation_failed",
+  });
+
+  it("reads the first page for a blank continuation", async () => {
+    const files = changedPaths(101);
+    const listed = buildWorkspaceTools(pageWorkspace(files, FIRST_CHANGED_FILE_HEAD).reader, {
+      headSha: FIRST_CHANGED_FILE_HEAD,
     });
+    const first = await listed.executors.listChangedFiles?.({});
+
+    await expect(listed.executors.listChangedFiles?.({ continuation: "" })).resolves.toEqual(first);
+    await expect(listed.executors.listChangedFiles?.({ continuation: " " })).resolves.toEqual(
+      first,
+    );
   });
 });
 
