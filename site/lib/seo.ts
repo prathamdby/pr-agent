@@ -1,15 +1,17 @@
 import contentRevision from "../content-revision.json" with { type: "json" };
 import { KNOWLEDGE_QUERY_TEXT } from "./agentResources.ts";
 import { ALTERNATIVE_ROWS, FAQ_ITEMS, FEATURES } from "./content.ts";
-import { REPO_URL } from "./site.ts";
+import { REPO_URL, SITE_ORIGIN } from "./site.ts";
 
 export const PRODUCT_NAME = "PR Agent";
 
 const AUTHOR_URL = "https://github.com/prathamdby";
 
-const SAME_AS = [REPO_URL, AUTHOR_URL];
+const ORGANIZATION_ID = `${SITE_ORIGIN}/#organization`;
+const SOFTWARE_ID = `${SITE_ORIGIN}/#software`;
+const ALTERNATE_NAMES = ["pr-agent", "PR Agent by prathamdby"];
 
-export const SEO_TITLE = "PR Agent | AI PR reviews on Your Own Servers";
+export const SEO_TITLE = "PR Agent by prathamdby | Self-hosted AI review for GitHub";
 
 export const SEO_DESCRIPTION =
   "AI PR reviews for GitHub pull requests on your servers. MIT-licensed, no per-seat fee, deploy with Docker Compose, and bring your own model keys.";
@@ -41,13 +43,16 @@ function softwareApplicationJsonLd(origin: string) {
   return {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
+    "@id": SOFTWARE_ID,
     name: PRODUCT_NAME,
+    alternateName: ALTERNATE_NAMES,
     applicationCategory: "DeveloperApplication",
     applicationSubCategory: "AI Code Review",
     operatingSystem: "Linux, Docker",
     description: SEO_DESCRIPTION,
     url: origin,
     downloadUrl: REPO_URL,
+    codeRepository: REPO_URL,
     softwareVersion: "0.1.0",
     license: "https://opensource.org/licenses/MIT",
     featureList: FEATURES.map((feature) => feature.summary),
@@ -58,11 +63,9 @@ function softwareApplicationJsonLd(origin: string) {
       description: "MIT-licensed software. No per-seat fee from PR Agent.",
     },
     author: {
-      "@type": "Organization",
-      name: "prathamdby",
-      url: AUTHOR_URL,
+      "@id": ORGANIZATION_ID,
     },
-    sameAs: SAME_AS,
+    sameAs: [REPO_URL],
     screenshot: `${origin}/og-image.png`,
   };
 }
@@ -71,6 +74,7 @@ function faqPageJsonLd() {
   return {
     "@context": "https://schema.org",
     "@type": "FAQPage",
+    "@id": `${SITE_ORIGIN}/#faq`,
     mainEntity: FAQ_ITEMS.map((item) => ({
       "@type": "Question",
       name: item.question,
@@ -86,6 +90,7 @@ function itemListJsonLd() {
   return {
     "@context": "https://schema.org",
     "@type": "ItemList",
+    "@id": `${SITE_ORIGIN}/#alternatives`,
     name: "AI code review tools compared to PR Agent",
     description:
       "How PR Agent compares to CodeRabbit, Greptile, Cursor Bugbot, and Macroscope for self-hosted GitHub pull request review.",
@@ -104,12 +109,15 @@ export function jsonLdGraphs(origin: string) {
     {
       "@context": "https://schema.org",
       "@type": "WebSite",
+      "@id": `${SITE_ORIGIN}/#website`,
       name: PRODUCT_NAME,
-      alternateName: ["pr-agent", "PR Agent by prathamdby"],
+      alternateName: ALTERNATE_NAMES,
       description: SEO_DESCRIPTION,
       url: origin,
       dateModified: contentRevision.landing.revisedAt,
-      sameAs: SAME_AS,
+      about: { "@id": SOFTWARE_ID },
+      publisher: { "@id": ORGANIZATION_ID },
+      sameAs: [REPO_URL],
       potentialAction: {
         "@type": "SearchAction",
         target: {
@@ -122,9 +130,10 @@ export function jsonLdGraphs(origin: string) {
     {
       "@context": "https://schema.org",
       "@type": "Organization",
+      "@id": ORGANIZATION_ID,
       name: "prathamdby",
       url: AUTHOR_URL,
-      sameAs: SAME_AS,
+      sameAs: [AUTHOR_URL],
     },
     faqPageJsonLd(),
     itemListJsonLd(),

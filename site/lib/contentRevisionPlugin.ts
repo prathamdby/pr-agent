@@ -26,6 +26,7 @@ function stampHashes(value: unknown) {
     llms: undefined,
     agents: undefined,
     openapi: undefined,
+    sitemap: undefined,
   };
   if (!isRecord(value)) {
     return ((pinnedReturn: Record<RevisionId, string | undefined>) => pinnedReturn)(hashes);

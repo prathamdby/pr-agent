@@ -3,6 +3,7 @@ import { negotiateProgrammingLanguage } from "./acceptLanguage.ts";
 import {
   AI_CATALOG,
   API_CATALOG,
+  LANDING_PAGE,
   LANDING_PAGE_MARKDOWN,
   LLMS_TXT_PROFILE,
 } from "./agentResources.ts";
@@ -12,7 +13,6 @@ import {
   conditionalResponse,
   lastmodForSitemapPath,
   revisionFor,
-  sitemapRevision,
   type ConditionalHeaders,
 } from "./contentRevision.ts";
 import { renderSitemapXml } from "./discovery.ts";
@@ -42,6 +42,7 @@ const MARKDOWN_CONTENT_TYPE = `${MARKDOWN_TYPE}; charset=utf-8`;
 const DISCOVERY_LINK = `<${API_CATALOG.path}>; rel="api-catalog"; type="${API_CATALOG.mediaType}", <${AI_CATALOG.path}>; rel="ai-catalog"; type="${AI_CATALOG.mediaType}"`;
 const HTML_LINK = `<${LANDING_PAGE_MARKDOWN.path}>; rel="alternate"; type="${LANDING_PAGE_MARKDOWN.mediaType}", <${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const MARKDOWN_LINK = `<${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
+const LANDING_MARKDOWN_LINK = `<${LANDING_PAGE.path}>; rel="canonical", ${MARKDOWN_LINK}`;
 
 export function varyOn(headers: Headers, field: string) {
   const existing = headers.get("Vary");
@@ -60,7 +61,11 @@ export function varyOnAccept(headers: Headers) {
   varyOn(headers, "Accept");
 }
 
-function markdownResponse(body: string, init: { status: number; cacheControl: string }) {
+function markdownResponse(
+  body: string,
+  init: { status: number; cacheControl: string },
+  link = MARKDOWN_LINK,
+) {
   return ((pinnedReturn: Response) => pinnedReturn)(
     new Response(body, {
       status: init.status,
@@ -68,7 +73,7 @@ function markdownResponse(body: string, init: { status: number; cacheControl: st
         "Content-Type": MARKDOWN_CONTENT_TYPE,
         "Cache-Control": init.cacheControl,
         "X-Content-Type-Options": "nosniff",
-        Link: MARKDOWN_LINK,
+        Link: link,
       },
     }),
   );
@@ -112,16 +117,17 @@ function homeMarkdown(
     cacheControl: PAGE_CACHE_CONTROL,
     vary: varyHeader,
     extra: (headers) => {
-      headers.set("Link", MARKDOWN_LINK);
+      headers.set("Link", LANDING_MARKDOWN_LINK);
     },
   });
   if (cached !== null) {
     return ((pinnedReturn: Response) => pinnedReturn)(cached);
   }
-  const response = markdownResponse(renderHomeMarkdown(language), {
-    status: 200,
-    cacheControl: PAGE_CACHE_CONTROL,
-  });
+  const response = markdownResponse(
+    renderHomeMarkdown(language),
+    { status: 200, cacheControl: PAGE_CACHE_CONTROL },
+    LANDING_MARKDOWN_LINK,
+  );
   for (const field of vary) {
     varyOn(response.headers, field);
   }
@@ -223,7 +229,7 @@ export function sitemapResponse(
   conditional: ConditionalHeaders = NO_VALIDATORS,
   origin: string = SITE_ORIGIN,
 ) {
-  const revision = sitemapRevision();
+  const revision = revisionFor("sitemap");
   const cached = conditionalResponse(conditional, revision, { honorModifiedSince: true });
   if (cached !== null) {
     cached.headers.set("Content-Type", "application/xml; charset=utf-8");

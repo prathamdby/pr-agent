@@ -1,6 +1,6 @@
 import stampJson from "../content-revision.json" with { type: "json" };
 
-export const REVISION_IDS = ["landing", "llms", "agents", "openapi"] as const;
+export const REVISION_IDS = ["landing", "llms", "agents", "openapi", "sitemap"] as const;
 
 export type RevisionId = (typeof REVISION_IDS)[number];
 
@@ -53,6 +53,7 @@ function readStamp(value: unknown) {
     llms: readEntry(value.llms, "llms"),
     agents: readEntry(value.agents, "agents"),
     openapi: readEntry(value.openapi, "openapi"),
+    sitemap: readEntry(value.sitemap, "sitemap"),
   });
 }
 
@@ -70,29 +71,8 @@ export function lastmodForSitemapPath(path: string) {
   return ((pinnedReturn: string) => pinnedReturn)(revisionFor(id).revisedAt);
 }
 
-const CACHED_SITEMAP_REVISION: ContentRevision = (() => {
-  let latest = STAMP[REVISION_IDS[0]].revisedAt;
-  let latestMs = Date.parse(latest);
-  for (const id of REVISION_IDS) {
-    const revisedAt = STAMP[id].revisedAt;
-    const ms = Date.parse(revisedAt);
-    if (ms > latestMs) {
-      latest = revisedAt;
-      latestMs = ms;
-    }
-  }
-  return {
-    revisedAt: latest,
-    hash: REVISION_IDS.map((id) => STAMP[id].hash).join(""),
-  };
-})();
-
 const HTTP_DATE_CACHE = new Map<string, string>();
 const REVISED_MS_CACHE = new Map<string, number>();
-
-export function sitemapRevision() {
-  return ((pinnedReturn: ContentRevision) => pinnedReturn)(CACHED_SITEMAP_REVISION);
-}
 
 function revisedAtMs(iso: string) {
   const cached = REVISED_MS_CACHE.get(iso);

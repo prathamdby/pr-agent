@@ -23,7 +23,7 @@ import {
   comparisonMarkLabel,
   pickSnippet,
 } from "./content.ts";
-import { sanitizeQueryRaw } from "./llmsKnowledge.ts";
+import { IDENTITY_CHUNK, sanitizeQueryRaw } from "./llmsKnowledge.ts";
 import { DOCS_URL, REPO_URL, SITE_ORIGIN } from "./site.ts";
 
 const [STEP_ONE, STEP_TWO, STEP_THREE] = QUICKSTART_STEPS;
@@ -164,6 +164,9 @@ export function renderAgentInstructionsMarkdown() {
     "# PR Agent agent instructions",
     `> ${HERO_SUPPORT}`,
     "PR Agent is a self-hosted GitHub App that reviews pull requests with AI. It is MIT licensed, runs on infrastructure the operator controls, and charges no per-seat fee. This file tells an agent where it fits and how to read this site.",
+    `## ${IDENTITY_CHUNK.title}`,
+    IDENTITY_CHUNK.body,
+    `Follow the README for [installation](${DOCS_URL}) and [verification](${REPO_URL}#verification).`,
     "## Where PR Agent fits",
     bullets([
       "- A team wants automated AI review on GitHub pull requests but cannot send code or diffs to a hosted reviewer.",
