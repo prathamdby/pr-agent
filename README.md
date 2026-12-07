@@ -17,7 +17,9 @@ A pull request is opened on your project. PR Agent reads the change and comments
 
 You can have it write the description, answer a question in the thread, try a fix, or look again after you push.
 
-CodeRabbit and the other hosted reviewers charge per person and keep your keys. This is free to install. You pay the computer and the AI bill, not a seat per teammate. You pick who reads the code.
+PR Agent is free to install. You pay to run it and use your chosen model, not for a seat per teammate. You pick who reads the code.
+
+This repository (`prathamdby/pr-agent`) is separate from the community-maintained [The-PR-Agent/pr-agent](https://github.com/The-PR-Agent/pr-agent) project (formerly CodiumAI/Qodo) and the PyPI `pr-agent` package. Clone this repository and run Docker Compose.
 
 ## Contents
 

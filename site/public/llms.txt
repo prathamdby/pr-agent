@@ -19,6 +19,12 @@ Workers run review, describe, ask, triage, and verification, then publish on the
 You keep model keys on your infrastructure. Review context reaches the provider you configure.
 GitHub only for now. GitLab and Bitbucket are not supported.
 
+## Which PR Agent is this?
+
+PR Agent by prathamdby is the MIT-licensed GitHub App at [prathamdby/pr-agent](https://github.com/prathamdby/pr-agent).
+Clone that repository and run Docker Compose. This app has no public npm or PyPI package.
+It is separate from the community-maintained [The-PR-Agent/pr-agent](https://github.com/The-PR-Agent/pr-agent), formerly `qodo-ai/pr-agent` at CodiumAI, and the PyPI `pr-agent` package.
+
 ## When to use PR Agent
 
 Reach for PR Agent when a team wants automated AI review on GitHub pull requests and needs to own where that review runs.
@@ -183,12 +189,12 @@ A custom OpenAI-compatible provider is a models.json key with baseUrl, api, and 
 PR Agent: Self-hosted, MIT-licensed. You run the reviewer, hold the model keys, and choose the model provider.
 CodeRabbit: Cloud SaaS (self-host enterprise). Hosted reviewer with subscription pricing and a managed data path.
 Greptile: Cloud SaaS (self-host option). Managed full-repo indexing for cross-file context.
-Cursor Bugbot: Cloud (Cursor ecosystem). Bug-focused review tied to the Cursor ecosystem.
+Cursor Bugbot: Hosted by Cursor. Reviews on GitHub, with fixes in Cursor and its background agent.
 Macroscope: Cloud SaaS. Hosted GitHub PR review with a managed pipeline.
 Feature matrix. Each criterion lists every tool with Yes, Partial, or No:
 - Runs on your servers: PR Agent Yes, CodeRabbit Partial, Greptile Partial, Cursor Bugbot No, Macroscope No
 - Open source, MIT: PR Agent Yes, CodeRabbit No, Greptile No, Cursor Bugbot No, Macroscope No
-- No per-seat fee: PR Agent Yes, CodeRabbit No, Greptile No, Cursor Bugbot No, Macroscope Yes
+- No per-seat fee: PR Agent Yes, CodeRabbit No, Greptile No, Cursor Bugbot Partial, Macroscope Yes
 - Bring your own model keys: PR Agent Yes, CodeRabbit No, Greptile No, Cursor Bugbot No, Macroscope No
 - Choose the model provider: PR Agent Yes, CodeRabbit No, Greptile No, Cursor Bugbot No, Macroscope No
 - Review data stays in your account: PR Agent Yes, CodeRabbit Partial, Greptile Partial, Cursor Bugbot No, Macroscope No
@@ -200,12 +206,14 @@ Feature matrix. Each criterion lists every tool with Yes, Partial, or No:
 
 Q: What is PR Agent?
 A: PR Agent is open-source software that reviews GitHub pull requests on servers you run. You deploy it once, connect GitHub and an AI provider, and it posts reviews, summaries, and answers back on the pull request.
+Q: Is this the PR-Agent project that started at CodiumAI?
+A: No. This is PR Agent by prathamdby, the MIT-licensed GitHub App at github.com/prathamdby/pr-agent. Run it with Docker Compose and your own model keys. The community-maintained PR-Agent project that started at CodiumAI is a separate repository.
 Q: Is PR Agent a self-hosted alternative to CodeRabbit?
 A: Yes. It reviews pull requests, leaves comments on the changes, writes summaries, and responds to commands in GitHub. Unlike CodeRabbit’s hosted product, PR Agent runs on your servers with your credentials and your AI keys.
 Q: How does PR Agent compare to Greptile?
-A: Greptile is a cloud reviewer that indexes whole repositories. PR Agent is self-hosted and looks at each pull request from the branch and what changed. Pick it when you want to run the reviewer and choose the model provider, not another managed subscription.
+A: Greptile indexes whole repositories and offers a self-hosted option. PR Agent reviews each pull request from the branch and what changed. Choose PR Agent if you want MIT-licensed software you can deploy and a model provider you can choose.
 Q: Does PR Agent replace Cursor Bugbot?
-A: PR Agent fits teams that want bug and correctness reviews on GitHub without sending that work through a hosted IDE-tied review service. Bugbot stays tied to the Cursor IDE. PR Agent is a review system you operate with your own model keys.
+A: Both comment on GitHub pull requests. Bugbot also offers fixes in the Cursor editor and its background agent. Choose PR Agent if you want to run the reviewer yourself and bring your own model keys.
 Q: How does PR Agent compare to Macroscope?
 A: Macroscope is a hosted AI code review product for GitHub pull requests. PR Agent offers a similar automatic review flow as MIT-licensed software you deploy yourself. You choose the models and where review data is processed.
 Q: Is PR Agent free?
@@ -258,6 +266,7 @@ Machine-readable endpoints published by this site. Paths are relative to this fi
 - [/sitemap.xml](/sitemap.xml): Canonical URLs published by this site.
 - [/robots.txt](/robots.txt): Crawl policy, Content-Signal preferences, and pointers to the files on this list.
 Accept: text/markdown on / returns the landing page as markdown with Vary: Accept, Accept-Language. /index.md serves the markdown at a fixed URL with Vary: Accept-Language.
+Both landing Markdown responses link to / as canonical. /index.md remains discoverable but is not a sitemap entry.
 Both pick the language of the page's fetch example from Accept-Language, for example en-us, python. Served languages are typescript, javascript, python, go, java, ruby, bash. HTML / varies on Accept only.
 A PR Agent deployment exposes POST /webhooks, GET /health, and GET /ready on the operator's host. This site's GET /health only checks that the landing site is serving. It does not report a deployment.
 robots.txt sets Content-Signal: ai-train=no, search=yes, ai-input=yes. Agents may use this site as input. It is not offered for model training. Search crawlers may index it.

@@ -29,6 +29,7 @@ export const FEATURE_KEYS = [
 
 export type KnowledgeTopic =
   | "overview"
+  | "identity"
   | "when-to-use"
   | "commands"
   | "features"
@@ -90,6 +91,27 @@ function lines(items: readonly string[]) {
   return ((pinnedReturn: string) => pinnedReturn)(items.join("\n"));
 }
 
+export const IDENTITY_CHUNK = {
+  id: "identity",
+  title: "Which PR Agent is this?",
+  terms: [
+    "prathamdby",
+    "prathamdby/pr-agent",
+    "qodo",
+    "codiumai",
+    "pypi",
+    "identity",
+    "clone",
+    "compose",
+    "package",
+  ],
+  body: lines([
+    `PR Agent by prathamdby is the MIT-licensed GitHub App at [prathamdby/pr-agent](${REPO_URL}).`,
+    "Clone that repository and run Docker Compose. This app has no public npm or PyPI package.",
+    "It is separate from the community-maintained [The-PR-Agent/pr-agent](https://github.com/The-PR-Agent/pr-agent), formerly `qodo-ai/pr-agent` at CodiumAI, and the PyPI `pr-agent` package.",
+  ]),
+} satisfies KnowledgeChunk;
+
 export const KNOWLEDGE_CHUNKS: readonly KnowledgeChunk[] = [
   {
     id: "overview",
@@ -105,6 +127,7 @@ export const KNOWLEDGE_CHUNKS: readonly KnowledgeChunk[] = [
       "GitHub only for now. GitLab and Bitbucket are not supported.",
     ]),
   },
+  IDENTITY_CHUNK,
   {
     id: "when-to-use",
     title: "When to use PR Agent",
@@ -424,6 +447,7 @@ export const KNOWLEDGE_CHUNKS: readonly KnowledgeChunk[] = [
       "Machine-readable endpoints published by this site. Paths are relative to this file's origin:",
       renderResourceLinks(),
       "Accept: text/markdown on / returns the landing page as markdown with Vary: Accept, Accept-Language. /index.md serves the markdown at a fixed URL with Vary: Accept-Language.",
+      "Both landing Markdown responses link to / as canonical. /index.md remains discoverable but is not a sitemap entry.",
       `Both pick the language of the page's fetch example from Accept-Language, for example en-us, python. Served languages are ${SERVED_LANGUAGES}. HTML / varies on Accept only.`,
       "A PR Agent deployment exposes POST /webhooks, GET /health, and GET /ready on the operator's host. This site's GET /health only checks that the landing site is serving. It does not report a deployment.",
       `robots.txt sets Content-Signal: ${CONTENT_SIGNAL}. Agents may use this site as input. It is not offered for model training. Search crawlers may index it.`,

@@ -23,7 +23,7 @@ export const LANDING_PAGE_MARKDOWN: AgentResource = {
   mediaType: "text/markdown",
   description:
     "The landing page as markdown at a fixed URL, for clients that cannot set an Accept header. Accept-Language still picks the fetch example's language.",
-  inSitemap: true,
+  inSitemap: false,
 };
 
 export const LLMS_TXT_PROFILE: AgentResource = {

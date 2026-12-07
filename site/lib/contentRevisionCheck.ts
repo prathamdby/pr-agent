@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { AGENT_RESOURCES } from "./agentResources.ts";
 import { FETCH_MARKDOWN_LANGUAGES } from "./content.ts";
 import { lastmodForSitemapPath, REVISION_IDS, type RevisionId } from "./contentRevision.ts";
+import { renderSitemapXml } from "./discovery.ts";
 import { renderLlmsTxt } from "./llmsKnowledge.ts";
 import { renderOpenApiDocument } from "./openapi.ts";
 import { renderAgentInstructionsMarkdown, renderHomeMarkdown } from "./pageMarkdown.ts";
@@ -31,6 +32,7 @@ export function stableDocumentBodies() {
     llms: renderLlmsTxt(),
     agents: renderAgentInstructionsMarkdown(),
     openapi: redactOrigin(JSON.stringify(renderOpenApiDocument()), SITE_ORIGIN),
+    sitemap: renderSitemapXml(lastmodForSitemapPath, ORIGIN_TOKEN),
   });
 }
 
@@ -40,6 +42,7 @@ export function revisionHashes(bodies: Record<RevisionId, string> = stableDocume
     llms: sha256(bodies.llms),
     agents: sha256(bodies.agents),
     openapi: sha256(bodies.openapi),
+    sitemap: sha256(bodies.sitemap),
   });
 }
 

@@ -14,7 +14,6 @@ import {
   entityTag,
   lastmodForSitemapPath,
   revisionFor,
-  sitemapRevision,
 } from "../site/lib/contentRevision.ts";
 import { contentRevisionBuildPlugin } from "../site/lib/contentRevisionPlugin.ts";
 import { isRecord } from "../site/lib/contentRevision.ts";
@@ -388,10 +387,9 @@ describe("content revision stamp", () => {
       fs.readFileSync(path.join(process.cwd(), "site/content-revision.json"), "utf8"),
     );
     const hashes = revisionHashes();
-    expect(recordedHash(onDisk, "landing")).toBe(hashes.landing);
-    expect(recordedHash(onDisk, "llms")).toBe(hashes.llms);
-    expect(recordedHash(onDisk, "agents")).toBe(hashes.agents);
-    expect(recordedHash(onDisk, "openapi")).toBe(hashes.openapi);
+    for (const id of REVISION_IDS) {
+      expect(recordedHash(onDisk, id)).toBe(hashes[id]);
+    }
   });
 
   it("rejects a stamp hash that could break an ETag header", () => {
@@ -448,7 +446,7 @@ describe("content revision stamp", () => {
     expect(start).toThrow(CONTENT_REVISION_MISMATCH);
   });
 
-  it("renders each sitemap url from its revision and joins hashes in id order", () => {
+  it("renders each sitemap URL from its document revision", () => {
     const seen: string[] = [];
     const xml = renderSitemapXml((path) => {
       seen.push(path);
@@ -473,7 +471,7 @@ describe("content revision stamp", () => {
     expect(() => lastmodForSitemapPath("/not-a-page")).toThrow(
       "no content revision for /not-a-page",
     );
-    expect(sitemapRevision().hash).toBe(REVISION_IDS.map((id) => revisionFor(id).hash).join(""));
+    expect(lastmodForSitemapPath("/index.md")).toBe(revisionFor("landing").revisedAt);
   });
 
   it("fails the build when the stamp disagrees and does not rewrite it", () => {

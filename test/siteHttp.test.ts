@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
-import { jsonLdGraphs } from "../site/lib/seo.ts";
+import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
+import { jsonLdGraphs, SEO_TITLE } from "../site/lib/seo.ts";
 import { bindPageOrigin, pageOrigin, requestOrigin, SITE_ORIGIN } from "../site/lib/site.ts";
 import {
   AI_CATALOG,
@@ -36,6 +37,7 @@ import {
 const DISCOVERY_LINK = `<${API_CATALOG.path}>; rel="api-catalog"; type="${API_CATALOG.mediaType}", <${AI_CATALOG.path}>; rel="ai-catalog"; type="${AI_CATALOG.mediaType}"`;
 const HTML_LINK = `<${LANDING_PAGE_MARKDOWN.path}>; rel="alternate"; type="${LANDING_PAGE_MARKDOWN.mediaType}", <${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const MARKDOWN_LINK = `<${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
+const LANDING_MARKDOWN_LINK = `</>; rel="canonical", ${MARKDOWN_LINK}`;
 
 function rendered(status: number) {
   return ((pinnedReturn: Response) => pinnedReturn)(
@@ -111,6 +113,7 @@ describe("negotiateHomeRequest", () => {
     expect(response?.status).toBe(200);
     expect(response?.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
     expect(response?.headers.get("Vary")).toBe("Accept, Accept-Language");
+    expect(response?.headers.get("Link")).toBe(LANDING_MARKDOWN_LINK);
     expect(response?.headers.get("X-Content-Type-Options")).toBe("nosniff");
     const body = await response?.text();
     expect(body).toContain("# PR Agent");
@@ -199,6 +202,7 @@ describe("notFoundResponse", () => {
     expect(response.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
     expect(response.headers.get("Vary")).toBe("Accept");
     expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Link")).toBe(MARKDOWN_LINK);
     const body = await response.text();
     expect(body).toContain("# 404 Not Found");
     expect(body).toContain("/missing");
@@ -283,7 +287,7 @@ describe("fixed-format markdown documents", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
     expect(response.headers.get("Vary")).toBe("Accept-Language");
-    expect(response.headers.get("Link")).toBe(MARKDOWN_LINK);
+    expect(response.headers.get("Link")).toBe(LANDING_MARKDOWN_LINK);
     expect(await response.text()).toBe(await homeMarkdownResponse(null).text());
   });
 
@@ -291,6 +295,17 @@ describe("fixed-format markdown documents", () => {
     const body = await homeMarkdownDocumentResponse("go").text();
     expect(body).toContain("```go\n");
     expect(body).toBe(await homeMarkdownResponse("go").text());
+  });
+
+  it("publishes the approved permissions and comparison copy in the landing Markdown", async () => {
+    const body = await homeMarkdownDocumentResponse(null).text();
+    expect(body).toContain(
+      "Issues and pull requests: read and write. Repository contents: read. Add write only for /triage pushes. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Add write only if you turn on commit-status posting.",
+    );
+    expect(body).toContain(
+      "| Cursor Bugbot | Hosted by Cursor | Reviews on GitHub, with fixes in Cursor and its background agent. |",
+    );
+    expect(body).toContain("| No per-seat fee | Yes | No | No | Partial | Yes |");
   });
 
   it("serves /agents.md as a cacheable document without claiming to negotiate", async () => {
@@ -302,8 +317,33 @@ describe("fixed-format markdown documents", () => {
     expect(response.headers.get("Link")).toBe(MARKDOWN_LINK);
     const body = await response.text();
     expect(body).toContain("# PR Agent agent instructions");
+    expect(body).toContain("## Which PR Agent is this?");
+    expect(body).toContain("https://github.com/prathamdby/pr-agent");
+    expect(body).toContain("https://github.com/The-PR-Agent/pr-agent");
+    expect(body).toContain("https://github.com/prathamdby/pr-agent#installation");
+    expect(body).toContain("https://github.com/prathamdby/pr-agent#verification");
     expect(body).toContain("## Where PR Agent fits");
     expect(body).toContain("## Where it does not fit");
+  });
+});
+
+describe("agent identity queries", () => {
+  it.each(["prathamdby/pr-agent", "qodo"])("ranks identity first for %s", async (query) => {
+    const response = llmsQueryResponse(
+      new Request(`${SITE_ORIGIN}/llms/json?query=${query}`),
+      "json",
+    );
+    expect(response.status).toBe(200);
+    const answer = await response.json();
+    expect(answer).toMatchObject({ mode: "hits", query });
+    expect(answer.matches[0]).toMatchObject({
+      id: "identity",
+      title: "Which PR Agent is this?",
+      body: expect.stringContaining("https://github.com/prathamdby/pr-agent"),
+    });
+    expect(answer.matches[0].body).toContain("https://github.com/The-PR-Agent/pr-agent");
+    expect(answer.matches[0].body).toContain("Docker Compose");
+    expect(answer.matches[0].body).toContain("PyPI");
   });
 });
 
@@ -411,7 +451,20 @@ describe("content revision validators", () => {
       ifModifiedSince: null,
     });
     expect(matched?.status).toBe(304);
+    expect(matched?.headers.get("Link")).toBe(LANDING_MARKDOWN_LINK);
+    expect(matched?.headers.get("Vary")).toBe("Accept, Accept-Language");
+    expect(matched?.headers.get("ETag")).toBe(python?.headers.get("ETag"));
     expect(await matched?.text()).toBe("");
+
+    const twin = homeMarkdownDocumentResponse("python", {
+      ifNoneMatch: python?.headers.get("ETag") ?? null,
+      ifModifiedSince: null,
+    });
+    expect(twin.status).toBe(304);
+    expect(twin.headers.get("Link")).toBe(LANDING_MARKDOWN_LINK);
+    expect(twin.headers.get("Vary")).toBe("Accept-Language");
+    expect(twin.headers.get("ETag")).toBe(python?.headers.get("ETag"));
+    expect(await twin.text()).toBe("");
 
     const otherLanguage = negotiateHomeRequest("text/markdown", null, {
       ifNoneMatch: python?.headers.get("ETag") ?? null,
@@ -492,6 +545,7 @@ describe("content revision validators", () => {
       ifModifiedSince: first.headers.get("Last-Modified"),
     });
     expect(second.status).toBe(304);
+    expect(second.headers.get("Link")).toBe(MARKDOWN_LINK);
     expect(await second.text()).toBe("");
   });
 
@@ -500,6 +554,13 @@ describe("content revision validators", () => {
     const second = sitemapResponse();
     const xml = await first.text();
     expect(xml).toBe(await second.text());
+    expect([...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1])).toEqual([
+      `${SITE_ORIGIN}/`,
+      `${SITE_ORIGIN}/llms.txt`,
+      `${SITE_ORIGIN}/agents.md`,
+      `${SITE_ORIGIN}/openapi.json`,
+    ]);
+    expect(openApiResponse().headers.get("Link")).toBeNull();
     expect(first.headers.get("Last-Modified")).toBe(second.headers.get("Last-Modified"));
     const homepage = xml.match(/<loc>[^<]*\/<\/loc>\s*<lastmod>([^<]+)<\/lastmod>/);
     const landingModified = decorateHtmlResponse(rendered(200)).headers.get("Last-Modified");
@@ -579,17 +640,66 @@ describe("content revision validators", () => {
   it("threads the rendered origin through the JSON-LD graph", () => {
     const origin = "https://preview.example";
     const graphs = jsonLdGraphs(origin);
+    const ids = ["software", "website", "organization", "faq", "alternatives"].map(
+      (fragment) => `${SITE_ORIGIN}/#${fragment}`,
+    );
+    expect(graphs.map((node) => node["@id"])).toEqual(ids);
     expect(graphs[0]).toMatchObject({
       "@type": "SoftwareApplication",
       url: origin,
       screenshot: `${origin}/og-image.png`,
+      codeRepository: "https://github.com/prathamdby/pr-agent",
+      alternateName: ["pr-agent", "PR Agent by prathamdby"],
+      author: { "@id": ids[2] },
+      sameAs: ["https://github.com/prathamdby/pr-agent"],
     });
     expect(graphs[1]).toMatchObject({
       "@type": "WebSite",
       url: origin,
+      about: { "@id": ids[0] },
+      publisher: { "@id": ids[2] },
+      sameAs: ["https://github.com/prathamdby/pr-agent"],
       potentialAction: {
         target: { urlTemplate: `${origin}/llms?query={search_term_string}` },
       },
+    });
+    expect(graphs[2]).toMatchObject({
+      "@type": "Organization",
+      url: "https://github.com/prathamdby",
+      sameAs: ["https://github.com/prathamdby"],
+    });
+  });
+
+  it("publishes the qualified title and updated FAQ in discovery metadata", () => {
+    expect(SEO_TITLE).toBe("PR Agent by prathamdby | Self-hosted AI review for GitHub");
+    const faq = jsonLdGraphs(SITE_ORIGIN).find((node) => node["@type"] === "FAQPage");
+    expect(faq).toMatchObject({
+      mainEntity: expect.arrayContaining([
+        {
+          "@type": "Question",
+          name: "Is this the PR-Agent project that started at CodiumAI?",
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: "No. This is PR Agent by prathamdby, the MIT-licensed GitHub App at github.com/prathamdby/pr-agent. Run it with Docker Compose and your own model keys. The community-maintained PR-Agent project that started at CodiumAI is a separate repository.",
+          },
+        },
+        {
+          "@type": "Question",
+          name: "Does PR Agent replace Cursor Bugbot?",
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: "Both comment on GitHub pull requests. Bugbot also offers fixes in the Cursor editor and its background agent. Choose PR Agent if you want to run the reviewer yourself and bring your own model keys.",
+          },
+        },
+        {
+          "@type": "Question",
+          name: "How does PR Agent compare to Greptile?",
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: "Greptile indexes whole repositories and offers a self-hosted option. PR Agent reviews each pull request from the branch and what changed. Choose PR Agent if you want MIT-licensed software you can deploy and a model provider you can choose.",
+          },
+        },
+      ]),
     });
   });
 
@@ -607,6 +717,7 @@ describe("content revision validators", () => {
     const body = renderRobotsTxt(origin);
     expect(body).toContain("Sitemap: https://pr-agent-git-preview.vercel.app/sitemap.xml");
     expect(body).toContain(`Agentmap: https://pr-agent-git-preview.vercel.app${AI_CATALOG.path}`);
+    expect(body).toContain("https://pr-agent-git-preview.vercel.app/index.md");
     expect(body).not.toContain("http://");
   });
 
@@ -615,5 +726,6 @@ describe("content revision validators", () => {
     expect(response.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
     expect(response.headers.get("Last-Modified")).toMatch(/GMT$/);
     expect(response.headers.get("ETag")).toMatch(/^"[0-9a-f]+"$/);
+    expect(response.headers.get("Link")).toBeNull();
   });
 });

@@ -162,6 +162,11 @@ export const FAQ_ITEMS: FaqItem[] = [
       "PR Agent is open-source software that reviews GitHub pull requests on servers you run. You deploy it once, connect GitHub and an AI provider, and it posts reviews, summaries, and answers back on the pull request.",
   },
   {
+    question: "Is this the PR-Agent project that started at CodiumAI?",
+    answer:
+      "No. This is PR Agent by prathamdby, the MIT-licensed GitHub App at github.com/prathamdby/pr-agent. Run it with Docker Compose and your own model keys. The community-maintained PR-Agent project that started at CodiumAI is a separate repository.",
+  },
+  {
     question: "Is PR Agent a self-hosted alternative to CodeRabbit?",
     answer:
       "Yes. It reviews pull requests, leaves comments on the changes, writes summaries, and responds to commands in GitHub. Unlike CodeRabbit’s hosted product, PR Agent runs on your servers with your credentials and your AI keys.",
@@ -169,12 +174,12 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     question: "How does PR Agent compare to Greptile?",
     answer:
-      "Greptile is a cloud reviewer that indexes whole repositories. PR Agent is self-hosted and looks at each pull request from the branch and what changed. Pick it when you want to run the reviewer and choose the model provider, not another managed subscription.",
+      "Greptile indexes whole repositories and offers a self-hosted option. PR Agent reviews each pull request from the branch and what changed. Choose PR Agent if you want MIT-licensed software you can deploy and a model provider you can choose.",
   },
   {
     question: "Does PR Agent replace Cursor Bugbot?",
     answer:
-      "PR Agent fits teams that want bug and correctness reviews on GitHub without sending that work through a hosted IDE-tied review service. Bugbot stays tied to the Cursor IDE. PR Agent is a review system you operate with your own model keys.",
+      "Both comment on GitHub pull requests. Bugbot also offers fixes in the Cursor editor and its background agent. Choose PR Agent if you want to run the reviewer yourself and bring your own model keys.",
   },
   {
     question: "How does PR Agent compare to Macroscope?",
@@ -239,8 +244,8 @@ export const ALTERNATIVE_ROWS: AlternativeRow[] = [
   {
     id: "cursor",
     name: "Cursor Bugbot",
-    deployment: "Cloud (Cursor ecosystem)",
-    differentiator: "Bug-focused review tied to the Cursor ecosystem.",
+    deployment: "Hosted by Cursor",
+    differentiator: "Reviews on GitHub, with fixes in Cursor and its background agent.",
   },
   {
     id: "macroscope",
@@ -274,7 +279,13 @@ export const COMPARISON_CRITERIA: readonly ComparisonCriterion[] = [
   },
   {
     label: "No per-seat fee",
-    marks: { "pr-agent": "yes", coderabbit: "no", greptile: "no", cursor: "no", macroscope: "yes" },
+    marks: {
+      "pr-agent": "yes",
+      coderabbit: "no",
+      greptile: "no",
+      cursor: "partial",
+      macroscope: "yes",
+    },
   },
   {
     label: "Bring your own model keys",
@@ -390,7 +401,7 @@ export const APP_FIELDS = [
   {
     label: "Permissions",
     value:
-      "Issues and pull requests: read and write. Repository contents: read and write. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Write only if you turn on commit-status posting.",
+      "Issues and pull requests: read and write. Repository contents: read. Add write only for /triage pushes. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Add write only if you turn on commit-status posting.",
     mono: false,
   },
 ] as const;
