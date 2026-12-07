@@ -4,6 +4,7 @@ import { makeTestConfig } from "./helpers/config.ts";
 import type { PrSurface } from "../src/github/prSurface.ts";
 import { createFakePrSurface, createPrSurface } from "../src/github/prSurface.ts";
 import { TOKEN_FRESHNESS_BUFFER_MS } from "../src/settings/index.ts";
+import { operationIntentMarker } from "../src/agentWork/publishOnce.ts";
 import {
   installationCapabilitiesFromPermissions,
   createReviewCapabilityPolicy,
@@ -89,6 +90,32 @@ async function sharedProgressCommentScenarios(surface: PrSurface) {
 }
 
 describe("PrSurface seam", () => {
+  it("leaves ambiguous marked conversation replies to intent recovery", async () => {
+    const error = Object.assign(new Error("gateway failure after acceptance"), { status: 502 });
+    const createComment = vi.fn().mockRejectedValue(error);
+    vi.mocked(installationOctokit).mockReturnValue({
+      rest: { issues: { createComment } },
+    } as never);
+    const surface = createPrSurface({
+      mutationBoundary: unfencedSurface(),
+      cfg: makeTestConfig(),
+      installationId: 42,
+      owner: "o",
+      repo: "r",
+      prNumber: 5,
+      installation: { token: "seed", expiresAtTs: Date.now() + 3_600_000, ttlMs: 3_600_000 },
+    });
+    const target = { kind: "prConversation", prNumber: 5 } as const;
+    const body = `notice\n\n${operationIntentMarker("description:failure_reply:o/r#5", "work")}`;
+    await expect(surface.replyAt(target, body)).rejects.toBe(error);
+    expect(createComment).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ body, request: { retries: 0 } }),
+    );
+    await expect(surface.replyAt(target, "ordinary reply")).rejects.toBe(error);
+    expect(createComment.mock.calls[1]?.[0]).not.toHaveProperty("request");
+  });
+
   it.each([false, true])(
     "reads verdict statuses without Checks and refuses incomplete status evidence (%s)",
     async (incomplete) => {

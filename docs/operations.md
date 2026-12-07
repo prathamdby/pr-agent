@@ -16,7 +16,9 @@ The acknowledgement worker posts an eyes reaction and a queued progress comment.
 
 A finding is posted only when it names the defect, what triggers it, the impact, and a bounded fix. The orchestrator checks that again during judgment.
 
-The final summary replaces the progress comment. Success replaces the eyes reaction with a thumbs up. Failure replaces it with a thumbs down. A description run merges its marked block into the pull request body and leaves your text outside that block. A description run that ends without publishing posts the description failure comment, unless the work lost its lease or an automatic run finds the block already in the body. The `description_not_published` event records the last turn end and the last validation error.
+The final summary replaces the progress comment. Success replaces the eyes reaction with a thumbs up. Failure replaces it with a thumbs down. A description run merges its marked block into the pull request body and leaves your text outside that block.
+
+A description run that ends without publishing tries to leave a failure comment on the pull request. Automatic runs stay quiet if the body already has an agent description. The worker skips the notice if the work was cancelled, lost its lease, or already published. It also stays quiet if it cannot rule out a prior write by that run. A failed notice does not retry the model. If GitHub may have accepted the comment, the worker looks for that run's exact bot comment instead of sending another. The `description_not_published` log records the last turn end when available and whether a submit validation error remains, without logging rejected values.
 
 An automatic review skips the four specialists when every changed file is markdown under `docs/`, a root `README`, `LICENSE`, or `CHANGELOG`, or a markdown file under `.github/`, and the file list is complete. `/review` still runs the four specialists. A truncated list, an empty list, or any other path runs the full review. The short summary still lists findings carried from earlier reviews.
 

@@ -1,4 +1,7 @@
 const publicationWrites = vi.hoisted(() => ({
+  completed: vi
+    .fn<import("../src/agentWork/publishOnce.ts").PublishRecordStore["completed"]>()
+    .mockResolvedValue(null),
   write: vi
     .fn<import("../src/agentWork/publishOnce.ts").PublishRecordStore["write"]>()
     .mockResolvedValue(undefined),
@@ -13,12 +16,31 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
     ) =>
       actual.createPublishContext(client, identity, {
         ...actual.postgresPublishRecords,
+        completed: publicationWrites.completed,
         write: publicationWrites.write,
       }),
   };
 });
 const recordPublishStep = publicationWrites.write;
+const publishStoreState = vi.hoisted(() => ({
+  store: undefined as unknown as import("../src/agentWork/publishOnce.ts").PublishIntentStore,
+}));
+vi.mock("../src/agentWork/operationIntentRepository.ts", async (importOriginal) => {
+  const { operationIntentRepositoryMock } = await import("./helpers/operationIntentMock.ts");
+  return {
+    ...(await importOriginal<object>()),
+    ...operationIntentRepositoryMock(publishStoreState),
+  };
+});
 import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
+import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createLeaseMutationBoundary } from "../src/agentWork/leasedExecution.ts";
+import {
+  descriptionPrBodyOperationKey,
+  operationIntentMarker,
+} from "../src/agentWork/publishOnce.ts";
+import { initEvlog, runWithOperationLogger, tryUseLogger } from "../src/evlog.ts";
+import { reconcileOperationIntent } from "../src/agentWork/operationIntentRepository.ts";
 import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
@@ -113,7 +135,7 @@ function descriptionItem(source: "slash" | "auto" = "slash") {
 
 function mockDurableExecution(
   item = descriptionItem(),
-  executionEnv: { escalation?: EscalationPlan } = {},
+  executionEnv: { escalation?: EscalationPlan; prSurface?: prSurfaceModule.PrSurface } = {},
 ) {
   configureExecution(async (spec) => {
     const result = await spec.execute(
@@ -121,7 +143,7 @@ function mockDurableExecution(
       createDurableExecutionContext({
         pool,
         item: item,
-        prSurface: fakeDurablePrSurface(),
+        prSurface: executionEnv.prSurface ?? fakeDurablePrSurface(),
         headSha: "head",
         leaseEpoch: 1,
         job: makeDurableJobMetadata(),
@@ -147,6 +169,9 @@ async function runTerminalFailure(source: "slash" | "auto", prBody = "manual pr 
 describe("description work definition", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    publishStoreState.store = createFakePublishStore();
+    publicationWrites.completed.mockResolvedValue(null);
+    vi.mocked(prActorLease.isPrActorLeaseHeld).mockResolvedValue(true);
     resetDurablePrSurface();
     vi.spyOn(prSurfaceModule, "createPrSurface").mockImplementation(() => fakeDurablePrSurface());
     setupDefaultDurableRepositoryMocks();
@@ -167,7 +192,9 @@ describe("description work definition", () => {
     await runTerminalFailure("slash");
 
     expect(durablePrSurfaceControls().replies).toHaveLength(1);
-    expect(durablePrSurfaceControls().replies[0]?.body).toBe(DESCRIPTION_FAILURE_MESSAGE);
+    expect(durablePrSurfaceControls().replies[0]?.body.split("\n\n")[0]).toBe(
+      DESCRIPTION_FAILURE_MESSAGE,
+    );
   });
 
   it("posts auto failure comment when description header is absent", async () => {
@@ -205,7 +232,7 @@ describe("description work definition", () => {
 
     await runExecution();
 
-    expect(durablePrSurfaceControls().replies.map((reply) => reply.body)).toEqual([
+    expect(durablePrSurfaceControls().replies.map((reply) => reply.body.split("\n\n")[0])).toEqual([
       DESCRIPTION_FAILURE_MESSAGE,
     ]);
   });
@@ -221,6 +248,140 @@ describe("description work definition", () => {
     await runExecution();
 
     expect(durablePrSurfaceControls().replies).toHaveLength(0);
+  });
+
+  it.each(["receipt", "marker"] as const)(
+    "recovers a slash run that published before redelivery from its %s",
+    async (evidence) => {
+      const item = descriptionItem();
+      if (evidence === "receipt") {
+        publicationWrites.completed.mockResolvedValueOnce({ bodyUpdated: true });
+      } else {
+        const marker = operationIntentMarker(
+          descriptionPrBodyOperationKey(item.resourceKey),
+          item.id,
+        );
+        durablePrSurfaceControls().setPullRequestBody(`${DESCRIPTION_AGENT_HEADER}\n${marker}`);
+      }
+      mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
+      mockDurableExecution(item);
+
+      await expect(runExecution()).resolves.toMatchObject({
+        kind: "completed",
+        completion: { outcome: "published" },
+      });
+      expect(durablePrSurfaceControls().replies).toHaveLength(0);
+    },
+  );
+
+  it("still notifies a fresh slash run when a different work item wrote the description", async () => {
+    const item = descriptionItem();
+    const marker = operationIntentMarker(descriptionPrBodyOperationKey(item.resourceKey), "older");
+    durablePrSurfaceControls().setPullRequestBody(`${DESCRIPTION_AGENT_HEADER}\n${marker}`);
+    mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
+    mockDurableExecution(item);
+
+    await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+  });
+
+  it("does not claim failure while this work item's body update may have reached GitHub", async () => {
+    const item = descriptionItem();
+    const operationKey = descriptionPrBodyOperationKey(item.resourceKey);
+    await publishStoreState.store.persistOperationIntent(pool, {
+      workItemId: item.id,
+      operationKey,
+      mutationKind: "github.pr_body",
+    });
+    await publishStoreState.store.reconcileOperationIntent(pool, {
+      workItemId: item.id,
+      operationKey,
+      status: "outcome_unknown",
+    });
+    mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
+    mockDurableExecution(item);
+
+    await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
+    expect(durablePrSurfaceControls().replies).toHaveLength(0);
+  });
+
+  it("keeps rejected tool values out of the unpublished warning", async () => {
+    initEvlog("warn", { silent: true, suppressDrainWarning: true });
+    mocks.runDescriptionRun.mockResolvedValue({
+      published: false,
+      publishSuperseded: false,
+      lastEnd: "tool_budget",
+      validationFailed: true,
+      lastValidationError: 'Invalid type: received "sample private project"',
+    });
+
+    try {
+      await runWithOperationLogger({ method: "JOB", path: "/description" }, async () => {
+        await runExecution();
+        const events = tryUseLogger()?.getContext().events;
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            event: "description_not_published",
+            turnEnd: "tool_budget",
+            validationFailed: true,
+          }),
+        );
+        expect(JSON.stringify(events)).not.toContain("sample private project");
+      });
+    } finally {
+      initEvlog("error", { silent: true, suppressDrainWarning: true });
+    }
+  });
+
+  it("completes degraded without notifying if the notice preflight lookup fails", async () => {
+    vi.mocked(repo.shouldSkipWork).mockRejectedValueOnce(
+      new Error("database connection interrupted"),
+    );
+    mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
+
+    await expect(runExecution()).resolves.toMatchObject({
+      kind: "completed",
+      completion: { outcome: "degraded" },
+    });
+    expect(durablePrSurfaceControls().replies).toHaveLength(0);
+  });
+
+  it("recovers an accepted failure reply without posting a second comment", async () => {
+    const item = descriptionItem();
+    const raw = fakeDurablePrSurface();
+    const replyAt = raw.replyAt.bind(raw);
+    const post = vi.spyOn(raw, "replyAt").mockImplementationOnce(async (target, body) => {
+      await replyAt(target, body);
+      throw new Error("GitHub accepted the comment but the connection dropped");
+    });
+    const wrap = (leaseEpoch: number) =>
+      prSurfaceModule.withPrSurfaceMutationBoundary(
+        raw,
+        createLeaseMutationBoundary({
+          pool,
+          workItemId: item.id,
+          resourceKey: item.resourceKey,
+          leaseEpoch,
+          signal: new AbortController().signal,
+        }),
+      );
+    mocks.runDescriptionRun.mockResolvedValue({ published: false, publishSuperseded: false });
+
+    mockDurableExecution(item, { prSurface: wrap(1) });
+    await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
+    expect(reconcileOperationIntent).toHaveBeenCalledWith(
+      pool,
+      expect.objectContaining({
+        workItemId: item.id,
+        operationKey: expect.stringMatching(/^pr-surface:replyAt:/),
+        status: "reconciled",
+        detail: expect.objectContaining({ __result: { commentId: expect.any(Number) } }),
+      }),
+    );
+    mockDurableExecution(item, { prSurface: wrap(2) });
+    await expect(runExecution()).resolves.toMatchObject({ completion: { outcome: "degraded" } });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
   });
 
   it("does not mark publish degraded when description publishes successfully", async () => {

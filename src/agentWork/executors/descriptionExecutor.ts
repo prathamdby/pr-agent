@@ -1,7 +1,13 @@
 import type { WorkExecution, WorkExecutionDependencies } from "../workDefinition.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import type { DescriptionWorkItem } from "../types.ts";
-import { createPublishContext } from "../publishOnce.ts";
+import {
+  createPublishContext,
+  descriptionPrBodyOperationKey,
+  operationIntentMarker,
+  OPERATION_INTENT_MUTATING_KEY,
+  OPERATION_INTENT_RESULT_KEY,
+} from "../publishOnce.ts";
 import { runFullPrDescription } from "../../agent/description/descriptionRun.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { logWarn } from "../../evlog.ts";
@@ -10,23 +16,58 @@ import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../set
 
 type DescriptionDegradationReason = "publish_not_completed";
 
-async function replyDescriptionFailure(item: DescriptionWorkItem, prSurface: PrSurface) {
-  if (item.payload.source !== "slash") {
-    const { pullRequest } = await prSurface.getHead();
-    if (prBodyHasAgentDescriptionBlock(pullRequest.body)) return;
-  }
+async function reportUnpublishedDescription(
+  item: DescriptionWorkItem,
+  prSurface: PrSurface,
+  publication: ReturnType<typeof createPublishContext>,
+  shouldAbortPublish?: () => Promise<boolean>,
+) {
+  if (await shouldAbortPublish?.()) return false;
+
+  const bodyKey = descriptionPrBodyOperationKey(item.resourceKey);
+  if ((await publication.completed("pr_body")) != null) return true;
+  const intent = await publication.intent(bodyKey);
+  if (
+    intent != null &&
+    (intent.status === "reconciled" || Object.hasOwn(intent.detail, OPERATION_INTENT_RESULT_KEY))
+  )
+    return true;
+
+  const { pullRequest } = await prSurface.getHead();
+  if (pullRequest.body?.includes(operationIntentMarker(bodyKey, item.id))) return true;
+  if (
+    intent?.status === "outcome_unknown" ||
+    (intent?.status === "pending" && intent.detail[OPERATION_INTENT_MUTATING_KEY] === true) ||
+    (item.payload.source !== "slash" && prBodyHasAgentDescriptionBlock(pullRequest.body))
+  )
+    return false;
+
+  const noticeMarker = operationIntentMarker(
+    `description:failure_reply:${item.resourceKey}`,
+    item.id,
+  );
   await prSurface.replyAt(
     { kind: "prConversation", prNumber: item.prNumber },
-    DESCRIPTION_FAILURE_MESSAGE,
+    `${DESCRIPTION_FAILURE_MESSAGE}\n\n${noticeMarker}`,
   );
+  return false;
 }
 
 export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDependencies) {
+  const publicationFor = (item: DescriptionWorkItem, leaseEpoch?: number | null) =>
+    createPublishContext(pool, {
+      workItemId: item.id,
+      resourceKey: item.resourceKey,
+      reviewLens: DESCRIPTION_PUBLISH_LENS,
+      ...(leaseEpoch === undefined ? {} : { leaseEpoch }),
+    });
+
   return ((pinnedReturn: WorkExecution<"description">) => pinnedReturn)({
     execute: async (item, env) => {
       const { prSurface } = env;
       const headSha = env.headSha;
       const payload = item.payload;
+      const publication = publicationFor(item, env.leaseEpoch);
       return env.withAdmittedRepositoryView(
         {
           repositorySizeKb: payload.repositorySizeKb,
@@ -45,14 +86,7 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
             escalation: env.escalation,
             shouldAbortPublish: env.shouldAbortPublish,
             recordPublishStep: (detail) =>
-              createPublishContext(pool, {
-                workItemId: item.id,
-                resourceKey: item.resourceKey,
-                reviewLens: DESCRIPTION_PUBLISH_LENS,
-                step: "pr_body",
-                detail,
-                leaseEpoch: env.leaseEpoch,
-              }).record(),
+              publication.record({ step: "pr_body", ...(detail === undefined ? {} : { detail }) }),
             operationIntent: {
               client: pool,
               workItemId: item.id,
@@ -62,7 +96,25 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
             sessionContext: env.durability,
             signal: env.signal,
           });
-          if (!result.published && !result.publishSuperseded) {
+          let published = result.published;
+          if (!published && !result.publishSuperseded) {
+            try {
+              published = await reportUnpublishedDescription(
+                item,
+                prSurface,
+                publication,
+                env.shouldAbortPublish,
+              );
+            } catch (error) {
+              logWarn("description_failure_notice_failed", {
+                owner: item.owner,
+                repo: item.repo,
+                pr: item.prNumber,
+                ...classifiedFailureLogFields(classifyFailure(error, { phase: "publish" })),
+              });
+            }
+          }
+          if (!published && !result.publishSuperseded) {
             const failure = classifyFailure(new Error("Description was not published"), {
               phase: "publish",
             });
@@ -72,20 +124,8 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
               pr: item.prNumber,
               ...classifiedFailureLogFields(failure),
               ...(result.lastEnd === undefined ? {} : { turnEnd: result.lastEnd }),
-              ...(result.lastValidationError === undefined
-                ? {}
-                : { validationError: result.lastValidationError }),
+              ...(result.validationFailed ? { validationFailed: true } : {}),
             });
-            if (!(await env.shouldAbortPublish())) {
-              await replyDescriptionFailure(item, prSurface).catch((error: unknown) =>
-                logWarn("description_failure_notice_failed", {
-                  owner: item.owner,
-                  repo: item.repo,
-                  pr: item.prNumber,
-                  ...classifiedFailureLogFields(classifyFailure(error, { phase: "publish" })),
-                }),
-              );
-            }
             return {
               kind: "completed",
               degradation: [
@@ -99,7 +139,7 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
               },
             };
           }
-          if (result.published) {
+          if (published) {
             return {
               kind: "completed",
               completion: { kind: "description", outcome: "published", source: payload.source },
@@ -114,9 +154,9 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
         },
       );
     },
-    onTerminalFailure: async (item, prSurface) => {
+    onTerminalFailure: async (item, prSurface, _error, leaseEpoch) => {
       if (!prSurface) return;
-      await replyDescriptionFailure(item, prSurface);
+      await reportUnpublishedDescription(item, prSurface, publicationFor(item, leaseEpoch));
     },
   });
 }

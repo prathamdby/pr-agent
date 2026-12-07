@@ -26,7 +26,7 @@ export type DescriptionRunResult = {
   published: boolean;
   publishSuperseded: boolean;
   lastEnd?: TurnEnd;
-  lastValidationError?: string;
+  validationFailed?: true;
 };
 
 export async function runFullPrDescription(params: {
@@ -95,8 +95,6 @@ export async function runFullPrDescription(params: {
     published: setup.submitState.published,
     publishSuperseded: setup.submitState.publishSuperseded,
     ...(lastEnd === undefined ? {} : { lastEnd }),
-    ...(setup.submitState.lastValidationError == null
-      ? {}
-      : { lastValidationError: setup.submitState.lastValidationError }),
+    ...(setup.submitState.lastValidationError == null ? {} : { validationFailed: true }),
   });
 }
