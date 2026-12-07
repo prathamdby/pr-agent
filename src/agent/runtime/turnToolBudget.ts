@@ -12,6 +12,11 @@ export function createTurnToolBudget(
   let reservedTerminalSuccessCount = 0;
   let reservedTerminalAttemptCount = 0;
   let toolBudgetStopped = false;
+  const terminalOnly = () =>
+    reservedTerminalTool != null &&
+    opts.maxToolRounds != null &&
+    investigationTurnCount >= opts.maxToolRounds;
+
   const turnContainsReservedTool = (toolResults: readonly BudgetToolResult[]) => {
     if (reservedTerminalTool == null) return ((pinnedReturn: boolean) => pinnedReturn)(false);
     return ((pinnedReturn: boolean) => pinnedReturn)(
@@ -72,7 +77,7 @@ export function createTurnToolBudget(
         }
         return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)(undefined);
       }
-      if (investigationTurnCount >= opts.maxToolRounds) {
+      if (terminalOnly()) {
         return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)({
           block: true,
           reason: `Tool budget exhausted: only ${reservedTerminalTool} is allowed.`,
@@ -120,6 +125,9 @@ export function createTurnToolBudget(
     finishTurn,
     beforeToolCall,
     observeTurn,
+    get terminalOnly() {
+      return terminalOnly();
+    },
     get stopped() {
       return toolBudgetStopped;
     },

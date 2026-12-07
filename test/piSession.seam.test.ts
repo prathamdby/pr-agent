@@ -1,8 +1,18 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  contentText,
+  createAssistantMessageEventStream,
+  getCurrentTools,
+  type AssistantMessage,
+  type ToolCall,
+} from "@earendil-works/pi-ai";
 import { makeTestConfig } from "./helpers/config.ts";
 import type { AgentLifecycleEvent } from "../src/agent/runtime/types.ts";
 import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared/repair.ts";
+import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts";
+import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { MAX_TOOL_ROUNDS_DESCRIBE, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
+import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 
 const runAgentLoop = vi.hoisted(() => vi.fn());
 const realAgentLoop = vi.hoisted(
@@ -793,5 +803,144 @@ describe("createPiSession seam", () => {
         }
       }
     }
+  });
+});
+
+describe("description run tool budget", () => {
+  const investigation = Array.from({ length: MAX_TOOL_ROUNDS_DESCRIBE }, () => "listChangedFiles");
+  const submit = "submitDescription";
+  const rejectedSubmit = "invalidSubmit";
+  const staleRead = "staleRead";
+
+  it.each([
+    { scenario: "initial investigation", expected: [...investigation, submit] },
+    {
+      scenario: "a later nudge",
+      expected: [
+        ...investigation,
+        "text",
+        ...Array.from({ length: SUBMIT_ONLY_MAX_TOOL_ROUNDS }, () => "listChangedFiles"),
+        submit,
+      ],
+    },
+    { scenario: "a stale read in the reserve", expected: [...investigation, staleRead, submit] },
+    {
+      scenario: "a rejected submission in the reserve",
+      expected: [...investigation, rejectedSubmit, submit],
+    },
+    {
+      scenario: "a mixed final evidence round",
+      expected: [...investigation, rejectedSubmit, submit],
+    },
+  ])("publishes once after $scenario", async ({ scenario, expected }) => {
+    type LoopEventSink = Parameters<NonNullable<typeof realAgentLoop.current>>[3];
+    const actions: string[] = [];
+    const errors: Array<{ tool: string; text: string }> = [];
+    const noArguments: ToolCall["arguments"] = {};
+    let sends = 0;
+    runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) => {
+      const skipSubmit = ++sends === 1 && scenario === "a later nudge";
+      const observe: LoopEventSink = async (event) => {
+        if (event.type === "turn_end") {
+          for (const result of event.toolResults) {
+            if (result.isError)
+              errors.push({ tool: result.toolName, text: contentText(result.content) });
+          }
+        }
+        await emit(event);
+      };
+      return realAgentLoop.current!(
+        prompts,
+        context,
+        config,
+        observe,
+        signal,
+        async (_model, llmContext) => {
+          const toolNames = getCurrentTools(llmContext.messages).map((tool) => tool.name);
+          const canRead = toolNames.includes("listChangedFiles");
+          const textOnly = !canRead && skipSubmit;
+          if (!canRead) expect(toolNames).toEqual([submit]);
+          const batch = canRead ? ["listChangedFiles"] : textOnly ? ["text"] : [submit];
+          if (
+            canRead &&
+            scenario === "a mixed final evidence round" &&
+            actions.length === MAX_TOOL_ROUNDS_DESCRIBE - 1
+          ) {
+            batch.push(rejectedSubmit);
+          } else if (!canRead && actions.length === MAX_TOOL_ROUNDS_DESCRIBE) {
+            if (scenario === "a stale read in the reserve") batch.unshift(staleRead);
+            if (scenario === "a rejected submission in the reserve") batch[0] = rejectedSubmit;
+          }
+          actions.push(...batch);
+          const message: AssistantMessage = {
+            role: "assistant",
+            api: "openai-completions",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stopReason: textOnly ? "stop" : "toolUse",
+            timestamp: 1,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            content: textOnly
+              ? [{ type: "text", text: "The widget changed." }]
+              : batch.map<ToolCall>((action, index) => ({
+                  type: "toolCall",
+                  id: `call-${actions.length}-${index}`,
+                  name:
+                    action === submit || action === rejectedSubmit ? submit : "listChangedFiles",
+                  arguments:
+                    action === "listChangedFiles" || action === staleRead
+                      ? noArguments
+                      : {
+                          title: "Update widget",
+                          type: ["Enhancement"],
+                          description: "- Update the widget.",
+                          visuals:
+                            action === rejectedSubmit
+                              ? [
+                                  {
+                                    kind: "mermaid",
+                                    content: 'flowchart BAD\n  A["Start"] --> B["End"]',
+                                  },
+                                ]
+                              : [],
+                        },
+                })),
+          };
+          const stream = createAssistantMessageEventStream();
+          stream.end(message);
+          return stream;
+        },
+      );
+    });
+
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const result = await runFullPrDescription({
+      cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+      prSurface: surface,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      headSha: "a".repeat(40),
+      workspace: mockLocalPrWorkspace(),
+    });
+
+    expect(result.published).toBe(true);
+    expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(1);
+    expect(actions).toEqual(expected);
+    expect(sends).toBe(scenario === "a later nudge" ? 2 : 1);
+    expect(errors).toEqual(
+      expected.includes(rejectedSubmit)
+        ? [{ tool: submit, text: expect.stringContaining("visuals validation failed:") }]
+        : expected.includes(staleRead)
+          ? [{ tool: "listChangedFiles", text: "Tool listChangedFiles not found" }]
+          : [],
+    );
   });
 });

@@ -225,9 +225,15 @@ export async function createPiSessionImpl(params: PiSessionCreateParams) {
           ? { holdAcrossPhases: ORCHESTRATOR_SESSION_PHASES }
           : {}),
       });
+      const reservedTools =
+        opts.reservedTerminalTool == null
+          ? tools
+          : tools.filter((tool) => tool.name === opts.reservedTerminalTool);
       const context: AgentContext = {
         messages: sessionMessages,
-        tools,
+        get tools() {
+          return budget.terminalOnly ? reservedTools : tools;
+        },
       };
       const getApiKey: NonNullable<AgentLoopConfig["getApiKey"]> = async (provider) => {
         try {
@@ -270,22 +276,28 @@ export async function createPiSessionImpl(params: PiSessionCreateParams) {
         maxRetryDelayMs: params.cfg.provider.maxRetryDelayMs,
         ...(thinking === "off" ? {} : { reasoning: thinking }),
         finishTurn,
-        ...(compaction.prepareNextTurn || executeRepeat
+        ...(compaction.prepareNextTurn || executeRepeat || reservedTools !== tools
           ? {
               prepareNextTurn: async (
                 turn: Parameters<NonNullable<AgentLoopConfig["prepareNextTurn"]>>[0],
               ) => {
                 const prepared = await compaction.prepareNextTurn?.(turn);
+                const nextContext = prepared?.context ?? turn.context;
+                const nextTools = context.tools;
+                const next =
+                  nextContext.tools === nextTools
+                    ? prepared
+                    : { ...prepared, context: { ...nextContext, tools: nextTools } };
                 const nudges = executeRepeat?.takeNudges() ?? [];
-                if (nudges.length === 0) return prepared;
+                if (nudges.length === 0) return next;
                 const messages: AgentMessage[] = nudges.map((content) => ({
                   role: "user",
                   content,
                   timestamp: Date.now(),
                 }));
                 return {
-                  ...prepared,
-                  messages: [...(prepared?.messages ?? []), ...messages],
+                  ...next,
+                  messages: [...(next?.messages ?? []), ...messages],
                 };
               },
             }

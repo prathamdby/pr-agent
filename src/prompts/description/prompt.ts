@@ -241,7 +241,7 @@ export const DESCRIPTION_PAYLOAD_BASE_EXAMPLE: DescriptionPayload = {
 };
 
 export const DESCRIPTION_SUBMIT_ONLY_NUDGE =
-  "Your last reply was text only. Call submitDescription now with a complete DescriptionPayload.";
+  "The description is not published yet. Call submitDescription now with a complete DescriptionPayload built from the evidence you already read.";
 
 export function renderDescriptionRepairPrompt(validationError: string) {
   return ((pinnedReturn: string) => pinnedReturn)(
