@@ -162,7 +162,7 @@ function freshSince(header: string | null, revisedAt: string) {
   if (Number.isNaN(since)) {
     return ((pinnedReturn: boolean) => pinnedReturn)(false);
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(since >= revisedAtMs(revisedAt));
+  return ((pinnedReturn: boolean) => pinnedReturn)(since >= Date.parse(httpDate(revisedAt)));
 }
 
 export function conditionalResponse(

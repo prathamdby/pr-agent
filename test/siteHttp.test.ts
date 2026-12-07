@@ -448,6 +448,25 @@ describe("content revision validators", () => {
     await expectFresh304(sitemapResponse, "application/xml; charset=utf-8");
   });
 
+  it("matches a fractional revision at the advertised second, but not one second earlier", () => {
+    const revision = { ...revisionFor("llms"), revisedAt: "2026-12-07T11:38:38.392Z" };
+    const options = { honorModifiedSince: true };
+    expect(
+      conditionalResponse(
+        { ifNoneMatch: null, ifModifiedSince: "Mon, 07 Dec 2026 11:38:38 GMT" },
+        revision,
+        options,
+      )?.status,
+    ).toBe(304);
+    expect(
+      conditionalResponse(
+        { ifNoneMatch: null, ifModifiedSince: "Mon, 07 Dec 2026 11:38:37 GMT" },
+        revision,
+        options,
+      ),
+    ).toBeNull();
+  });
+
   it("keeps the report-only policy off document and discovery responses", () => {
     const sniffed = [
       homeMarkdownResponse(null),

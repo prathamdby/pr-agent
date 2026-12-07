@@ -2293,17 +2293,42 @@ describe("Pi 1.0 compatibility", () => {
     }
   });
 
-  it("admits Code Mode source at its decoded byte limit even when JSON escapes every byte", async () => {
+  it("admits streamed Code Mode arguments above the generic cap at the decoded source limit", async () => {
     const code = `/*${"\0".repeat(CODE_MODE_MAX_SOURCE_BYTES - 4)}*/`;
     const args = JSON.stringify({ code });
     const execute = vi.fn(async () => ({ ok: true }));
     const loop = await startLoopback((_request, response, index) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
-      response.end(
-        index === 0
-          ? openAiTools([{ id: "call_bound", name: "execute", arguments: args }])
-          : openAiText("admitted"),
-      );
+      if (index !== 0) {
+        response.end(openAiText("admitted"));
+        return;
+      }
+      const chunk = (delta: unknown, finishReason: "tool_calls" | null = null) => ({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "lab-model",
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      });
+      for (let offset = 0; offset < args.length; offset += 32_768) {
+        response.write(
+          sse([
+            chunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  ...(offset === 0 ? { id: "call_bound", type: "function" } : {}),
+                  function: {
+                    ...(offset === 0 ? { name: "execute" } : {}),
+                    arguments: args.slice(offset, offset + 32_768),
+                  },
+                },
+              ],
+            }),
+          ]),
+        );
+      }
+      response.end(`${sse([chunk({}, "tool_calls")])}data: [DONE]\n\n`);
     });
     try {
       const path = writeCatalog(tempDir(), "lab", {
