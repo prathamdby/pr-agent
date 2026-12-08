@@ -124,7 +124,12 @@ describe("settings inventory", () => {
       }),
     );
     expect(config["min-release-age"]).toBe(7);
-    expect(config["min-release-age-exclude"]).toEqual(["@tanstack/redact", "@interfere/landmines"]);
+    expect(config["min-release-age-exclude"]).toEqual([
+      "@tanstack/redact",
+      "@tanstack/oracles",
+      "@tanstack/eslint-plugin-oracles",
+      "@interfere/landmines",
+    ]);
     expect(config["legacy-peer-deps"]).toBe(true);
     expect(config["ignore-scripts"]).toBe(true);
     expect(config["engine-strict"]).toBe(true);

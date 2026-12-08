@@ -27,11 +27,13 @@ const ROOT_PATH_TOKENS = new Set([
   "docker-compose.dev.yml",
   "docker-compose.prod.yml",
   "docker-compose.yml",
+  "eslint.oracle.config.mjs",
   "package-lock.json",
   "package.json",
   "tsconfig.base.json",
   "tsconfig.build.json",
   "tsconfig.json",
+  "vitest.oracle.config.ts",
 ]);
 const MAX_REPO_POLICY_FILES = 20;
 const MAX_REPO_POLICY_FILE_BYTES = 8 * 1024;
@@ -175,16 +177,17 @@ function checkContextGlossary(raw) {
 
 const agents = read("AGENTS.md");
 const claude = read("CLAUDE.md");
+const skillFiles = ["skills", ".agents/skills", ".claude/skills"].flatMap((directory) =>
+  walkFiles(path.join(ROOT, directory), () => true),
+);
+const skillMarkdown = skillFiles.filter((rel) => rel.endsWith(".md"));
 
 checkBudget("AGENTS.md", AGENTS_BUDGET);
 checkBudget("CLAUDE.md", CLAUDE_BUDGET);
 checkBudget("CONTEXT.md", CONTEXT_BUDGET);
 for (const rel of AGENT_DOC_PAGES) checkBudget(rel, AGENT_DOC_BUDGET);
 checkBudget("site/AGENTS.md", SITE_AGENTS_BUDGET);
-for (const rel of [
-  ...walkFiles(path.join(ROOT, "skills"), (name) => name === "SKILL.md"),
-  ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name === "SKILL.md"),
-]) {
+for (const rel of skillMarkdown.filter((skillPath) => path.basename(skillPath) === "SKILL.md")) {
   checkBudget(rel, SKILL_BUDGET);
 }
 
@@ -268,8 +271,7 @@ function rootMarkdown() {
 const markdownDocs = new Set([
   ...rootMarkdown(),
   ...walkFiles(path.join(ROOT, "docs"), (name) => name.endsWith(".md")),
-  ...walkFiles(path.join(ROOT, "skills"), (name) => name.endsWith(".md")),
-  ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name.endsWith(".md")),
+  ...skillMarkdown,
   ...walkFiles(path.join(ROOT, "site"), (name) => name.endsWith(".md")),
 ]);
 for (const rel of markdownDocs) linkTargets(rel, readIfExists(rel));
@@ -477,8 +479,7 @@ function checkEmDashes() {
     "README.md",
     ...walkFiles(path.join(ROOT, "docs"), (name) => name.endsWith(".md")),
     ...["site/AGENTS.md", "site/CLAUDE.md"].filter(exists),
-    ...walkFiles(path.join(ROOT, "skills"), (name) => name.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name.endsWith(".md")),
+    ...skillMarkdown,
   ]);
   for (const rel of files) {
     const count = readIfExists(rel).matchAll(new RegExp(EM_DASH, "g")).toArray().length;
@@ -503,7 +504,7 @@ checkEmDashes();
 const adrBannedFiles = new Set([
   ...markdownDocs,
   ...walkFiles(path.join(ROOT, ".pr-agent"), () => true),
-  ...walkFiles(path.join(ROOT, "skills"), () => true),
+  ...skillFiles,
   ...walkFiles(path.join(ROOT, "scripts", "lint"), (name) => name.endsWith(".mjs")),
   "site/lib/llmsKnowledge.ts",
   "site/lib/agentResources.ts",
@@ -543,7 +544,7 @@ function patternResolvesInRepo(pattern) {
 
 function isRepoRootedToken(token) {
   if (ROOT_PATH_TOKENS.has(token)) return true;
-  return /^(?:src|test|docs|scripts|site|migrations|\.pr-agent)\//.test(token);
+  return /^(?:src|test|docs|scripts|site|migrations|oracles|\.pr-agent)\//.test(token);
 }
 
 function checkRepoPolicyRules() {

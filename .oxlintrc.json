@@ -63,12 +63,25 @@
   "env": {
     "node": true
   },
-  "ignorePatterns": ["dist/**", "test/__snapshots__/**", "coverage/**", "site/routeTree.gen.ts"],
+  "ignorePatterns": [
+    "dist/**",
+    "test/__snapshots__/**",
+    "coverage/**",
+    "site/routeTree.gen.ts",
+    ".oracle-gaps-*/**"
+  ],
   "options": {
     "typeAware": true,
     "typeCheck": false
   },
   "overrides": [
+    {
+      "files": ["oracles/**/*.oracle.ts"],
+      "rules": {
+        "pr-agent/no-comments": "off",
+        "landmines-style/no-comments": "off"
+      }
+    },
     {
       "files": ["src/agent/execution/**", "test/codeMode.test.ts"],
       "rules": {

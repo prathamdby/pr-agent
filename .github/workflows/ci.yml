@@ -42,7 +42,9 @@ jobs:
               - "docker-compose.yml"
               - "README.md"
               - "docs/**"
+              - "eslint.oracle.config.mjs"
               - "migrations/**"
+              - "oracles/**"
               - "package.json"
               - "package-lock.json"
               - "scripts/**"
@@ -60,12 +62,10 @@ jobs:
               - "scripts/baselines/site-design-baseline.json"
               - "site/**"
 
-  # `check` always runs. A skipped check fails the gate. `integration`,
-  # `docker`, and `site` may skip only when their path filter did not select
-  # them. `commit-messages` skips on a push to main. `changes` is in `needs`
-  # so a paths-filter failure cannot silently green the gate.
+  # `check` must pass. Path-selected jobs must pass when selected.
+  # `commit-messages` skips on a push to main. `changes` must pass even if no jobs are selected.
   gate:
-    needs: [changes, check, commit-messages, integration, docker, site]
+    needs: [changes, check, commit-messages, integration, oracles-mutants, docker, site]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -77,6 +77,7 @@ jobs:
           CHECK_RESULT: ${{ needs.check.result }}
           COMMIT_MESSAGES_RESULT: ${{ needs.commit-messages.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
+          ORACLES_MUTANTS_RESULT: ${{ needs.oracles-mutants.result }}
           DOCKER_RESULT: ${{ needs.docker.result }}
           SITE_RESULT: ${{ needs.site.result }}
           BACKEND_SELECTED: ${{ needs.changes.outputs.backend }}
@@ -111,6 +112,7 @@ jobs:
       - run: npm run check:effect-versions
       - run: npm run check:prod-deps
       - run: npm run check:code
+      - run: npm run lint:oracles
       - run: npm run check:guards
       - run: npm run test
       - run: npm run build
@@ -164,6 +166,23 @@ jobs:
           node-version-file: .node-version
       - run: npm ci --workspaces=false
       - run: npm run test:integration
+
+  oracles-mutants:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    # Measured locally: 129s for 14 oracles / 55 controls quiet, 440s for 15
+    # oracles / 104 controls under contention. A 4-vCPU CI runner extrapolates
+    # to 320-450s, so 20 minutes keeps at least 2.7x headroom.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          cache: npm
+          node-version-file: .node-version
+      - run: npm ci --workspaces=false
+      - run: npm run check:oracles:mutants
 
   docker:
     needs: changes

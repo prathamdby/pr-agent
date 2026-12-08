@@ -9,6 +9,7 @@ const GATE_BASE = {
   CHECK_RESULT: "success",
   COMMIT_MESSAGES_RESULT: "success",
   INTEGRATION_RESULT: "skipped",
+  ORACLES_MUTANTS_RESULT: "skipped",
   DOCKER_RESULT: "skipped",
   SITE_RESULT: "skipped",
   BACKEND_SELECTED: "false",
@@ -69,7 +70,7 @@ describe("ci gate", () => {
     expect(gateExit({})).toBe(0);
   });
 
-  it.each(["integration", "docker", "site"] as const)(
+  it.each(["integration", "oracles-mutants", "docker", "site"] as const)(
     "require_selected covers %s for selected and unselected results",
     (job) => {
       const results = ["success", "skipped", "failure", "cancelled"] as const;
@@ -79,6 +80,7 @@ describe("ci gate", () => {
             BACKEND_SELECTED: job === "site" ? "false" : selected,
             SITE_SELECTED: job === "site" ? selected : "false",
             INTEGRATION_RESULT: job === "integration" ? result : "success",
+            ORACLES_MUTANTS_RESULT: job === "oracles-mutants" ? result : "success",
             DOCKER_RESULT: job === "docker" ? result : "success",
             SITE_RESULT: job === "site" ? result : "skipped",
           };

@@ -3,6 +3,12 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "vitest*.config.ts", "scripts/dump-prompt.ts"],
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "oracles/**/*.ts",
+    "vitest*.config.ts",
+    "scripts/dump-prompt.ts"
+  ],
   "exclude": ["dist", "node_modules"]
 }
