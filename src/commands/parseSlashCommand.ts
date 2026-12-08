@@ -57,11 +57,6 @@ function parseTriageBulkCommand(first: string) {
     });
   }
   const idsPart = rest.slice("exclude".length).trim();
-  if (idsPart.length === 0)
-    return ((pinnedReturn: ParsedTriageCommand) => pinnedReturn)({
-      kind: "invalid",
-      reason: "invalid_exclude",
-    });
   const tokens = idsPart.split(/[,\s]+/).filter((token) => token.length > 0);
   const ids: number[] = [];
   for (const token of tokens) {

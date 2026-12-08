@@ -141,7 +141,6 @@ describe("createPiSession seam", () => {
     const beforeDecisions: Array<{ tool: string; blocked: boolean }> = [];
     const finishEnds: boolean[] = [];
     let executedBlockedAfterBudget = false;
-    let publishAllowedAfterBudget = false;
     let capturedConfig: {
       beforeToolCall?: (
         ctx: unknown,
@@ -215,13 +214,6 @@ describe("createPiSession seam", () => {
         context: _context,
       });
       executedBlockedAfterBudget = blockedProbe?.block === true;
-      const allowedProbe = await cfg.beforeToolCall({
-        assistantMessage: assistantForTool("publish_thread", "probe-publish"),
-        toolCall: { id: "probe-publish", name: "publish_thread", arguments: {} },
-        args: {},
-        context: _context,
-      });
-      publishAllowedAfterBudget = !(allowedProbe?.block === true);
       await simulateToolTurn("publish_thread", false, "terminal");
       await emit({
         type: "turn_end",
@@ -256,7 +248,6 @@ describe("createPiSession seam", () => {
     expect(beforeDecisions.slice(0, 4).every((entry) => !entry.blocked)).toBe(true);
     expect(beforeDecisions[4]).toEqual({ tool: "publish_thread", blocked: false });
     expect(executedBlockedAfterBudget).toBe(true);
-    expect(publishAllowedAfterBudget).toBe(true);
     expect(finishEnds.slice(0, 4).every((ended) => !ended)).toBe(true);
     expect(finishEnds[4]).toBe(true);
 
@@ -289,7 +280,6 @@ describe("createPiSession seam", () => {
   it("fits a publish_thread validation-failure retry in the reserved slot", async () => {
     const beforeDecisions: Array<{ tool: string; blocked: boolean }> = [];
     const finishEnds: boolean[] = [];
-    let publishAllowedAfterFailure = false;
     let capturedConfig: {
       beforeToolCall?: (
         ctx: unknown,
@@ -355,13 +345,6 @@ describe("createPiSession seam", () => {
         await simulateToolTurn("execute", false, `inv-${index}`);
       }
       await simulateToolTurn("publish_thread", true, "terminal-fail");
-      const retryProbe = await cfg.beforeToolCall({
-        assistantMessage: assistantForTool("publish_thread", "probe-retry"),
-        toolCall: { id: "probe-retry", name: "publish_thread", arguments: {} },
-        args: {},
-        context: _context,
-      });
-      publishAllowedAfterFailure = !(retryProbe?.block === true);
       await simulateToolTurn("publish_thread", false, "terminal-retry");
       await emit({
         type: "turn_end",
@@ -396,7 +379,6 @@ describe("createPiSession seam", () => {
     expect(beforeDecisions.slice(0, 4).every((entry) => !entry.blocked)).toBe(true);
     expect(beforeDecisions[4]).toEqual({ tool: "publish_thread", blocked: false });
     expect(beforeDecisions[5]).toEqual({ tool: "publish_thread", blocked: false });
-    expect(publishAllowedAfterFailure).toBe(true);
     expect(finishEnds.slice(0, 5).every((ended) => !ended)).toBe(true);
     expect(finishEnds[5]).toBe(true);
 

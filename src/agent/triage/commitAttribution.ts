@@ -1,4 +1,6 @@
+import { AppError } from "../../errors/appError.ts";
 import type { BotIdentity } from "../../github/appAuth.ts";
+
 export type GitPerson = {
   readonly name: string;
   readonly email: string;
@@ -10,34 +12,50 @@ export type TriageCommitAttribution = {
   readonly source: "human" | "app";
 };
 
+const invalidNameChars = /[<>\p{Cc}\p{Zl}\p{Zp}]/u;
+const mailbox = /^[^<>\s@\p{Cc},;:"()\\]+@[^<>\s@\p{Cc},;:"()\\]+$/u;
+const githubUserLogin = /^[a-z0-9_-]+$/i;
+
+function validGitPerson(person: GitPerson) {
+  return (
+    person.name.trim().length > 0 &&
+    !invalidNameChars.test(person.name) &&
+    mailbox.test(person.email)
+  );
+}
+
+function requireGitPerson(person: GitPerson) {
+  if (!validGitPerson(person)) {
+    throw new AppError({
+      domain: "pr_workspace",
+      kind: "commit_identity_invalid",
+      message: "Invalid Git commit identity",
+    });
+  }
+  return person;
+}
+
 export function githubNoreplyEmail(userId: number, login: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`${userId}+${login}@users.noreply.github.com`);
+  return `${userId}+${login}@users.noreply.github.com`;
 }
 
 export function botGitPerson(bot: BotIdentity) {
-  return ((pinnedReturn: GitPerson) => pinnedReturn)({
-    name: bot.login,
-    email: githubNoreplyEmail(bot.userId, bot.login),
-  });
+  return requireGitPerson({ name: bot.login, email: githubNoreplyEmail(bot.userId, bot.login) });
 }
 
-export function buildTriageCommitAttribution(params: {
+export function buildTriageCommitAttribution({
+  botIdentity,
+  triggerer,
+}: {
   readonly botIdentity: BotIdentity;
   readonly triggerer: GitPerson | null;
 }) {
-  const bot = botGitPerson(params.botIdentity);
-  if (params.triggerer == null) {
-    return ((pinnedReturn: TriageCommitAttribution) => pinnedReturn)({
-      person: bot,
-      coAuthoredBy: [],
-      source: "app",
-    });
-  }
-  return ((pinnedReturn: TriageCommitAttribution) => pinnedReturn)({
-    person: params.triggerer,
-    coAuthoredBy: [bot],
-    source: "human",
-  });
+  const bot = botGitPerson(botIdentity);
+  return (
+    triggerer !== null && validGitPerson(triggerer)
+      ? { person: triggerer, coAuthoredBy: [bot], source: "human" }
+      : { person: bot, coAuthoredBy: [], source: "app" }
+  ) satisfies TriageCommitAttribution;
 }
 
 export function gitPersonFromGithubUser(user: {
@@ -47,27 +65,23 @@ export function gitPersonFromGithubUser(user: {
   readonly email?: string | null;
   readonly type?: string;
 }) {
-  if (!Number.isFinite(user.id) || user.id <= 0)
-    return ((pinnedReturn: GitPerson | null) => pinnedReturn)(null);
   const login = user.login?.trim();
-  if (!login) return ((pinnedReturn: GitPerson | null) => pinnedReturn)(null);
-  if (user.type === "Bot" || login.endsWith("[bot]"))
-    return ((pinnedReturn: GitPerson | null) => pinnedReturn)(null);
-  const rawName = user.name?.trim() || login;
-  const name =
-    rawName
-      .replace(/[\r\n]+/g, " ")
-      .split("\0")
-      .join(" ")
-      .trim() || login;
-  if (!name) return ((pinnedReturn: GitPerson | null) => pinnedReturn)(null);
-  const email = (user.email?.trim() || githubNoreplyEmail(user.id, login)).trim();
-  if (!email.includes("@")) return ((pinnedReturn: GitPerson | null) => pinnedReturn)(null);
-  return ((pinnedReturn: GitPerson | null) => pinnedReturn)({ name, email });
+  if (
+    !login ||
+    !Number.isSafeInteger(user.id) ||
+    user.id <= 0 ||
+    !githubUserLogin.test(login) ||
+    user.type === "Bot"
+  ) {
+    return null;
+  }
+  const name = user.name?.replace(/[<>\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim() || login;
+  const email = user.email?.trim() || githubNoreplyEmail(user.id, login);
+  const person = { name, email };
+  return validGitPerson(person) ? person : null;
 }
 
 export function formatCoAuthoredByTrailer(person: GitPerson) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `Co-authored-by: ${person.name} <${person.email}>`,
-  );
+  const { name, email } = requireGitPerson(person);
+  return `Co-authored-by: ${name} <${email}>`;
 }

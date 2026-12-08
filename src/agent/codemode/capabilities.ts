@@ -37,7 +37,9 @@ const INNER_FAILURE_KIND = {
 
 const ACCESS_DENIED_CODES = new Set<AppErrorCode>([
   "pr_workspace.path_traversal",
+  "pr_workspace.symlink_escape",
   "ask.sensitive_path_blocked",
+  "triage.sensitive_path_blocked",
   "verification.sensitive_path_blocked",
 ]);
 
@@ -129,10 +131,7 @@ export function createCodeModeCapabilityBridge(params: {
   const atInFlightLimit = () => inFlight >= CODE_MODE_HOST_IN_FLIGHT;
 
   async function acquireInFlight(signal: AbortSignal) {
-    while (atInFlightLimit()) {
-      if (signal.aborted) {
-        throw hostCancelHalt();
-      }
+    while (!signal.aborted && atInFlightLimit()) {
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
           reject(hostCancelHalt());
@@ -174,7 +173,7 @@ export function createCodeModeCapabilityBridge(params: {
         { reason: "workspace_calls" },
       );
     }
-    admittedCalls += 1;
+    const callNumber = ++admittedCalls;
     const closeTrace = openHostCallTrace(params.traceHostCall, name, args);
     try {
       await acquireInFlight(signal);
@@ -186,9 +185,10 @@ export function createCodeModeCapabilityBridge(params: {
       throw error;
     }
     try {
+      if (signal.aborted) throw hostCancelHalt();
       const output = await executor(args, {
         signal,
-        toolCallId: `codemode:${name}:${admittedCalls}`,
+        toolCallId: `codemode:${name}:${callNumber}`,
         emit: params.emit,
         role: params.role,
         provider: params.provider,

@@ -48,33 +48,25 @@ export function remapBulkPayload(params: {
   const verdicts: TriageVerdict[] = [];
   for (const verdict of params.payload.verdicts) {
     if (!params.approvedIds.has(verdict.threadRootCommentId)) continue;
-    switch (verdict.verdict) {
-      case "fixed": {
-        const sha = params.appliedCommits.get(verdict.threadRootCommentId);
-        if (sha == null) break;
-        verdicts.push({ ...verdict, commitSha: sha });
-        break;
-      }
-      case "already-resolved":
-      case "skipped":
-      case "dismissed":
-        verdicts.push(verdict);
-        break;
-      default: {
-        const exhaustive: never = verdict;
-        return ((pinnedReturn: TriagePayload) => pinnedReturn)(exhaustive);
-      }
+    if (verdict.verdict !== "fixed") {
+      verdicts.push(verdict);
+      continue;
     }
+    const sha = params.appliedCommits.get(verdict.threadRootCommentId);
+    if (sha != null) verdicts.push({ ...verdict, commitSha: sha });
   }
-  return ((pinnedReturn: TriagePayload) => pinnedReturn)({ verdicts });
+  return { verdicts } satisfies TriagePayload;
+}
+
+function newlineTerminatedPatch(diff: string) {
+  return diff.endsWith("\n") ? diff : `${diff}\n`;
 }
 
 export async function applyGitDiff(dir: string, diff: string) {
-  const input = diff.endsWith("\n") ? diff : `${diff}\n`;
   const scratch = await mkdtemp(join(tmpdir(), "triage-preview-hunk-"));
   const patchPath = join(scratch, "hunk.diff");
   try {
-    await writeFile(patchPath, input, "utf8");
+    await writeFile(patchPath, newlineTerminatedPatch(diff), "utf8");
     await exec("git", ["apply", "--whitespace=nowarn", patchPath], {
       cwd: dir,
       timeout: 30_000,

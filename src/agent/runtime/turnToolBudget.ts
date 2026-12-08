@@ -1,135 +1,95 @@
-import type { BeforeToolCallResult, FinishTurn } from "@earendil-works/pi-agent-core";
+import type { FinishTurn } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { PiSessionSendOptions } from "./types.ts";
 
 type BudgetToolResult = Pick<ToolResultMessage, "toolName" | "isError">;
+type TerminalState = "available" | "repair" | "submitted" | "exhausted";
 
 export function createTurnToolBudget(
   opts: Pick<PiSessionSendOptions, "maxToolRounds" | "reservedTerminalTool">,
 ) {
-  const reservedTerminalTool = opts.reservedTerminalTool;
-  let investigationTurnCount = 0;
-  let reservedTerminalSuccessCount = 0;
-  let reservedTerminalAttemptCount = 0;
-  let toolBudgetStopped = false;
-  const terminalOnly = () =>
-    reservedTerminalTool != null &&
-    opts.maxToolRounds != null &&
-    investigationTurnCount >= opts.maxToolRounds;
+  const { maxToolRounds: limit, reservedTerminalTool: terminal } = opts;
+  let rounds = 0;
+  let terminalState: TerminalState = "available";
+  let reservedThisTurn = false;
 
-  const turnContainsReservedTool = (toolResults: readonly BudgetToolResult[]) => {
-    if (reservedTerminalTool == null) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-    return ((pinnedReturn: boolean) => pinnedReturn)(
-      toolResults.some((result) => result.toolName === reservedTerminalTool),
-    );
-  };
-  const isSuccessfulReservedTurn = (toolResults: readonly BudgetToolResult[]) => {
-    if (reservedTerminalTool == null) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-    return ((pinnedReturn: boolean) => pinnedReturn)(
-      toolResults.some((result) => result.toolName === reservedTerminalTool && !result.isError),
-    );
-  };
-
-  const finishTurn: FinishTurn = ({ toolResults }) => {
-    if (opts.maxToolRounds == null) return undefined;
-    if (toolResults.length === 0) return undefined;
-    if (isSuccessfulReservedTurn(toolResults)) {
-      return { action: "end" };
-    }
-    if (turnContainsReservedTool(toolResults)) {
-      if (reservedTerminalSuccessCount > 0) {
-        return { action: "end" };
-      }
-      if (reservedTerminalAttemptCount + 1 >= 2) {
-        return { action: "end" };
-      }
-      return undefined;
-    }
-    const maxToolRounds = opts.maxToolRounds;
-    const roundsAfterThisTurn = investigationTurnCount + 1;
-    if (toolBudgetStopped || roundsAfterThisTurn >= maxToolRounds) {
-      if (
-        reservedTerminalTool != null &&
-        reservedTerminalSuccessCount === 0 &&
-        investigationTurnCount < maxToolRounds
-      ) {
-        return undefined;
-      }
-      return { action: "end" };
-    }
-    return undefined;
-  };
+  const investigationAvailable = () => limit == null || rounds < limit;
+  const stopped = () =>
+    limit != null && (terminal == null ? !investigationAvailable() : terminalState === "exhausted");
 
   function beforeToolCall(toolName: string) {
-    if (opts.maxToolRounds != null && reservedTerminalTool != null) {
-      if (toolName === reservedTerminalTool) {
-        if (reservedTerminalSuccessCount > 0) {
-          return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)({
-            block: true,
-            reason: `Reserved terminal ${reservedTerminalTool} already used this turn.`,
-          });
-        }
-        if (reservedTerminalAttemptCount >= 2) {
-          return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)({
-            block: true,
-            reason: `Reserved terminal ${reservedTerminalTool} attempt budget exhausted.`,
-          });
-        }
-        return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)(undefined);
+    if (limit == null) return undefined;
+    if (terminal != null && toolName === terminal) {
+      if (terminalState === "submitted" || reservedThisTurn) {
+        return { block: true, reason: `Reserved terminal ${terminal} already used this turn.` };
       }
-      if (terminalOnly()) {
-        return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)({
-          block: true,
-          reason: `Tool budget exhausted: only ${reservedTerminalTool} is allowed.`,
-        });
+      if (terminalState === "exhausted") {
+        return { block: true, reason: `Reserved terminal ${terminal} attempt budget exhausted.` };
       }
+      reservedThisTurn = true;
+      return undefined;
     }
-    return ((pinnedReturn: BeforeToolCallResult | undefined) => pinnedReturn)(undefined);
+    if (terminalState === "submitted" || stopped()) {
+      return { block: true, reason: "Tool budget exhausted." };
+    }
+    if (!investigationAvailable()) {
+      return { block: true, reason: `Tool budget exhausted: only ${terminal} is allowed.` };
+    }
+    return undefined;
   }
+
+  function settle(toolResults: readonly BudgetToolResult[]) {
+    if (limit == null) return { rounds, terminalState };
+    if (terminal == null) {
+      return {
+        rounds: rounds + Number(toolResults.length > 0 && investigationAvailable()),
+        terminalState,
+      };
+    }
+    const terminalAttempts = toolResults.filter((result) => result.toolName === terminal);
+    let nextTerminalState = terminalState;
+    if (
+      terminalAttempts.length > 0 &&
+      (terminalState === "available" || terminalState === "repair")
+    ) {
+      nextTerminalState = terminalAttempts.some((result) => !result.isError)
+        ? "submitted"
+        : terminalState === "available"
+          ? "repair"
+          : "exhausted";
+    }
+    const investigated =
+      investigationAvailable() &&
+      terminalState !== "submitted" &&
+      terminalState !== "exhausted" &&
+      toolResults.some((result) => result.toolName !== terminal);
+    return { rounds: rounds + Number(investigated), terminalState: nextTerminalState };
+  }
+
+  const finishTurn: FinishTurn = ({ toolResults }) => {
+    if (limit == null || toolResults.length === 0) return undefined;
+    const next = settle(toolResults);
+    const end =
+      next.terminalState === "submitted" ||
+      next.terminalState === "exhausted" ||
+      (terminal == null && next.rounds >= limit);
+    return end ? { action: "end" } : undefined;
+  };
+
   function observeTurn(toolResults: readonly BudgetToolResult[]) {
-    if (toolResults.length === 0) return;
-    if (isSuccessfulReservedTurn(toolResults)) {
-      reservedTerminalAttemptCount += 1;
-      reservedTerminalSuccessCount += 1;
-      const hasNonReserved =
-        reservedTerminalTool != null &&
-        toolResults.some((result) => result.toolName !== reservedTerminalTool);
-      if (hasNonReserved) {
-        investigationTurnCount += 1;
-      }
-    } else if (turnContainsReservedTool(toolResults)) {
-      reservedTerminalAttemptCount += 1;
-      const hasNonReserved =
-        reservedTerminalTool != null &&
-        toolResults.some((result) => result.toolName !== reservedTerminalTool);
-      if (hasNonReserved) {
-        investigationTurnCount += 1;
-      }
-      if (reservedTerminalSuccessCount > 0 && opts.maxToolRounds != null) {
-        toolBudgetStopped = true;
-      } else if (reservedTerminalAttemptCount >= 2 && opts.maxToolRounds != null) {
-        toolBudgetStopped = true;
-      }
-    } else {
-      investigationTurnCount += 1;
-      if (opts.maxToolRounds != null && investigationTurnCount >= opts.maxToolRounds) {
-        if (reservedTerminalTool == null || reservedTerminalSuccessCount > 0) {
-          toolBudgetStopped = true;
-        } else if (investigationTurnCount > opts.maxToolRounds) {
-          toolBudgetStopped = true;
-        }
-      }
-    }
+    ({ rounds, terminalState } = settle(toolResults));
+    reservedThisTurn = false;
   }
+
   return {
     finishTurn,
     beforeToolCall,
     observeTurn,
     get terminalOnly() {
-      return terminalOnly();
+      return terminal != null && !investigationAvailable();
     },
     get stopped() {
-      return toolBudgetStopped;
+      return stopped();
     },
   };
 }

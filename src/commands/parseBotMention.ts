@@ -19,19 +19,44 @@ function mentionPattern(botLogin: string) {
   );
 }
 
+function* mentionLines(body: string) {
+  let fence: string | undefined;
+  for (const text of body.split("\n")) {
+    const marker = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(text);
+    if (fence !== undefined) {
+      if (marker && marker[1].startsWith(fence) && marker[2].trim() === "") fence = undefined;
+      yield { text, literal: true };
+    } else if (/^ {0,3}>/.test(text)) {
+      yield { text, literal: true };
+    } else if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      yield { text, literal: true };
+    } else {
+      yield { text, literal: false };
+    }
+  }
+}
+
 export function commentMentionsBot(body: string, botLogin: string) {
-  if (!botLogin.trim()) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(mentionPattern(botLogin).test(body));
+  if (!botLogin.trim()) return false;
+  const pattern = mentionPattern(botLogin);
+  for (const { text, literal } of mentionLines(body)) {
+    if (!literal && text.search(pattern) !== -1) return true;
+  }
+  return false;
+}
+
+function normalizeProseLine(text: string) {
+  return ((pinnedReturn: string) => pinnedReturn)(
+    text.replace(/[ \t]+$/, "").replace(/[ \t]{2,}/g, " "),
+  );
 }
 
 export function stripBotMentions(body: string, botLogin: string) {
-  if (!botLogin.trim()) return ((pinnedReturn: string) => pinnedReturn)(body);
-  return ((pinnedReturn: string) => pinnedReturn)(
-    body
-      .replace(mentionPattern(botLogin), "$1")
-      .replace(/[ \t]+\n/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .replace(/[ \t]{2,}/g, " ")
-      .trim(),
-  );
+  if (!botLogin.trim()) return body;
+  const pattern = mentionPattern(botLogin);
+  const stripped = Array.from(mentionLines(body), ({ text, literal }) =>
+    literal ? text : normalizeProseLine(text.replace(pattern, "$1")),
+  ).join("\n");
+  return ((pinnedReturn: string) => pinnedReturn)(stripped.replace(/\n{3,}/g, "\n\n").trim());
 }

@@ -1,0 +1,90 @@
+[
+  {
+    "id": "lane3-reject-blank-page-token",
+    "source": "src/agent/tools/changedFilePage.ts",
+    "find": "  if (input.continuation?.trim()) {",
+    "replace": "  if (input.continuation !== undefined) {",
+    "intent": "Regress the blank tool continuation contract by parsing the blank as a token.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "lane3-spill-on-threshold-equality",
+    "source": "src/agent/tools/toolOutputBudget.ts",
+    "find": "(bytes > threshold);",
+    "replace": "(bytes >= threshold);",
+    "intent": "Spill inline output even though its byte count only equals the threshold.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "lane3-report-path-denial-as-unknown",
+    "source": "src/agent/codemode/capabilities.ts",
+    "find": "  \"pr_workspace.symlink_escape\",\n",
+    "replace": "  \"pr_workspace.sensitive_path\",\n",
+    "intent": "Lose the structured classification of an already rejected path.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "lane3-reuse-concurrent-capability-receipt",
+    "source": "src/agent/codemode/capabilities.ts",
+    "find": "toolCallId: `codemode:${name}:${callNumber}`,",
+    "replace": "toolCallId: `codemode:${name}:${admittedCalls}`,",
+    "intent": "Read the current shared counter after waiting instead of the call's own admission number.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "lane3-exhaust-first-reserved-attempt",
+    "source": "src/agent/runtime/turnToolBudget.ts",
+    "find": "        : terminalState === \"available\"\n          ? \"repair\"\n          : \"exhausted\";",
+    "replace": "        : \"exhausted\";",
+    "intent": "End the send at the first failed reserved attempt and lose the repair turn.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "lane3-reject-exact-final-argument-budget",
+    "source": "src/agent/runtime/toolCallArgumentGuard.ts",
+    "find": "    if (args.length <= argumentLimit(name)) return false;",
+    "replace": "    if (args.length < argumentLimit(name)) return false;",
+    "intent": "Reject valid finalized JSON with exactly the allowed number of UTF-16 code units.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "s3-accept-second-verification-payload",
+    "source": "src/agent/verification/submitVerificationTool.ts",
+    "find": "    if (params.submitState.submitted) {",
+    "replace": "    if (false) {",
+    "intent": "Let a later accepted submission replace the first payload instead of reporting a duplicate.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "s3-forget-ask-sensitive-denial",
+    "source": "src/agent/codemode/capabilities.ts",
+    "find": "  \"ask.sensitive_path_blocked\",\n",
+    "replace": "  \"pr_workspace.symlink_escape\",\n",
+    "intent": "Classify an ask profile sensitive-path denial as an unknown failure.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "s3-forget-triage-sensitive-denial",
+    "source": "src/agent/codemode/capabilities.ts",
+    "find": "  \"triage.sensitive_path_blocked\",\n",
+    "replace": "  \"pr_workspace.symlink_escape\",\n",
+    "intent": "Classify a triage profile sensitive-path denial as an unknown failure.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "s3-forget-verification-sensitive-denial",
+    "source": "src/agent/codemode/capabilities.ts",
+    "find": "  \"verification.sensitive_path_blocked\",\n",
+    "replace": "  \"pr_workspace.symlink_escape\",\n",
+    "intent": "Classify a verification profile sensitive-path denial as an unknown failure.",
+    "author": "workspace & code mode lane"
+  },
+  {
+    "id": "s3-end-on-empty-final-turn",
+    "source": "src/agent/runtime/turnToolBudget.ts",
+    "find": "    if (limit == null || toolResults.length === 0) return undefined;",
+    "replace": "    if (limit == null) return undefined;",
+    "intent": "End the send on an assistant turn that produced no tool result.",
+    "author": "workspace & code mode lane"
+  }
+]

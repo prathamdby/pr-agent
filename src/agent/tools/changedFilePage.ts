@@ -37,25 +37,22 @@ function encodeContinuation(head: string, offset: number) {
 }
 
 function decodeContinuation(token: string) {
-  if (!token.startsWith("cf1.")) return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
+  const noPageToken: PageToken | null = null;
+  if (!token.startsWith("cf1.")) return noPageToken;
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(token.slice("cf1.".length), "base64url").toString("utf8"));
   } catch {
-    return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
+    return noPageToken;
   }
-  if (!isRecord(parsed)) return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
+  if (!isRecord(parsed)) return noPageToken;
   const keys = Object.keys(parsed);
-  if (keys.length !== 3 || parsed.v !== 1)
-    return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
-  if (!keys.every((key) => key === "v" || key === "head" || key === "offset"))
-    return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
-  if (typeof parsed.head !== "string" || parsed.head.length === 0)
-    return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
-  if (typeof parsed.offset !== "number" || !Number.isInteger(parsed.offset) || parsed.offset < 0) {
-    return ((pinnedReturn: PageToken | null) => pinnedReturn)(null);
-  }
-  return ((pinnedReturn: PageToken | null) => pinnedReturn)({
+  if (keys.length !== 3 || parsed.v !== 1) return noPageToken;
+  if (!keys.every((key) => key === "v" || key === "head" || key === "offset")) return noPageToken;
+  if (typeof parsed.head !== "string" || parsed.head.length === 0) return noPageToken;
+  if (typeof parsed.offset !== "number" || !Number.isInteger(parsed.offset) || parsed.offset < 0)
+    return noPageToken;
+  return ((pinnedReturn: PageToken) => pinnedReturn)({
     head: parsed.head,
     offset: parsed.offset,
   });
@@ -116,7 +113,7 @@ export function pageChangedFiles(input: {
   readonly continuation?: string;
 }) {
   let start = 0;
-  if (input.continuation !== undefined) {
+  if (input.continuation?.trim()) {
     const token = decodeContinuation(input.continuation);
     if (!token)
       return ((pinnedReturn: ChangedFilePageResult) => pinnedReturn)({
@@ -138,13 +135,6 @@ export function pageChangedFiles(input: {
       });
     }
     start = token.offset;
-  }
-
-  if (start === input.files.length) {
-    return ((pinnedReturn: ChangedFilePageResult) => pinnedReturn)({
-      ok: true,
-      page: payloadFor(input, start, 0),
-    });
   }
 
   const limit = Math.min(CODE_MODE_SERIALIZE_MAX_ARRAY_LENGTH, input.files.length - start);

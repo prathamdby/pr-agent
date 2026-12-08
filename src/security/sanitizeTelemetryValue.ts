@@ -81,6 +81,34 @@ function isSensitiveTelemetryKey(key: string) {
   return ((pinnedReturn: boolean) => pinnedReturn)(false);
 }
 
+const errorFields = new Set(["name", "message", "stack", "cause"]);
+
+function sanitizeOwnFields(
+  source: object,
+  target: Record<string, unknown>,
+  ancestors: WeakSet<object>,
+  depth: number,
+  reserved?: ReadonlySet<string>,
+) {
+  let changed = false;
+  for (const key of Object.keys(source)) {
+    if (reserved?.has(key)) continue;
+    if (sanitizeString(key) !== key) {
+      changed = true;
+      continue;
+    }
+    if (isSensitiveTelemetryKey(key)) {
+      defineEnumerable(target, key, "[redacted]");
+      changed = true;
+      continue;
+    }
+    const field = sanitizeValue(Reflect.get(source, key), ancestors, depth + 1);
+    defineEnumerable(target, key, field.value);
+    changed ||= field.changed;
+  }
+  return changed;
+}
+
 function sanitizeError(error: Error, ancestors: WeakSet<object>, depth: number) {
   if (ancestors.has(error))
     return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
@@ -119,18 +147,7 @@ function sanitizeError(error: Error, ancestors: WeakSet<object>, depth: number) 
       defineEnumerable(next, "cause", sanitizeValue(cause.value, ancestors, depth + 1).value);
     }
 
-    for (const key of Object.keys(error)) {
-      if (key === "name" || key === "message" || key === "stack" || key === "cause") continue;
-      if (isSensitiveTelemetryKey(key)) {
-        defineEnumerable(next, key, "[redacted]");
-        continue;
-      }
-      defineEnumerable(
-        next,
-        key,
-        sanitizeValue(Reflect.get(error, key), ancestors, depth + 1).value,
-      );
-    }
+    sanitizeOwnFields(error, next, ancestors, depth, errorFields);
     return ((pinnedReturn: SanitizedValue) => pinnedReturn)({ value: next, changed: true });
   } catch {
     return ((pinnedReturn: SanitizedValue) => pinnedReturn)({
@@ -206,17 +223,7 @@ const sanitizeObject: (
     }
 
     const next: Record<string, unknown> = {};
-    let changed = false;
-    for (const key of Object.keys(object)) {
-      if (isSensitiveTelemetryKey(key)) {
-        defineEnumerable(next, key, "[redacted]");
-        changed = true;
-        continue;
-      }
-      const sanitized = sanitizeValue(Reflect.get(object, key), ancestors, depth + 1);
-      defineEnumerable(next, key, sanitized.value);
-      changed ||= sanitized.changed;
-    }
+    const changed = sanitizeOwnFields(object, next, ancestors, depth);
     return ((pinnedReturn: SanitizedValue) => pinnedReturn)(
       changed ? { value: next, changed: true } : { value: object, changed: false },
     );

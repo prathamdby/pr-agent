@@ -1,0 +1,66 @@
+[
+  {
+    "id": "triage-create-skips-checkout-ancestors",
+    "source": "src/agent/triage/triageWritePolicy.ts",
+    "find": "  await assertCheckoutFile(root, normalized);",
+    "replace": "  if (mode !== \"create\") await assertCheckoutFile(root, normalized);",
+    "intent": "Skip containment and file-type validation for creations.",
+    "author": "Lane 4 oracle author"
+  },
+  {
+    "id": "triage-approval-ignores-preview-membership",
+    "source": "src/agent/triage/previewApproval.ts",
+    "find": "params.previewIds.has(thread.rootCommentId) && !params.excludeIds.has(thread.rootCommentId)",
+    "replace": "!params.excludeIds.has(thread.rootCommentId)",
+    "intent": "Approve a current thread that was absent from the preview.",
+    "author": "Lane 4 oracle author"
+  },
+  {
+    "id": "triage-fixed-falls-back-to-preview-sha",
+    "source": "src/agent/triage/previewApproval.ts",
+    "find": "const sha = params.appliedCommits.get(verdict.threadRootCommentId);",
+    "replace": "const sha = params.appliedCommits.get(verdict.threadRootCommentId) ?? verdict.commitSha;",
+    "intent": "Report a preview commit as applied when replay did not commit it.",
+    "author": "Lane 4 oracle author"
+  },
+  {
+    "id": "triage-diff-omits-rename-source",
+    "source": "src/agent/triage/diffPaths.ts",
+    "find": "return [paths.before, paths.after];",
+    "replace": "return [paths.after];",
+    "intent": "Stage only the destination of a rename.",
+    "author": "Lane 4 oracle author"
+  },
+  {
+    "id": "triage-diff-skips-source-validation",
+    "source": "src/agent/triage/diffPaths.ts",
+    "find": "!isRepoPatchPath(paths.before) || !isRepoPatchPath(paths.after)",
+    "replace": "!isRepoPatchPath(paths.after)",
+    "intent": "Accept a patch with a rejected source path and a valid destination.",
+    "author": "Lane 4 oracle author"
+  },
+  {
+    "id": "triage-directory-refused-as-traversal",
+    "source": "src/agent/triage/triageWritePolicy.ts",
+    "find": "    domain: \"triage\",\n    kind: \"path_not_file\",",
+    "replace": "    domain: \"pr_workspace\",\n    kind: \"path_traversal\",",
+    "intent": "Restore the misclassification that reports a directory or other non-file path as traversal.",
+    "author": "Integration lane author"
+  },
+  {
+    "id": "triage-diff-ignores-staged-prefix",
+    "source": "src/agent/triage/diffPaths.ts",
+    "find": "  c: \"ciw\",",
+    "replace": "  c: \"cw\",",
+    "intent": "Ignore the mnemonic prefix for staged entries in a stored triage preview.",
+    "author": "Lane 4 oracle author"
+  },
+  {
+    "id": "triage-trailer-skips-identity-validation",
+    "source": "src/agent/triage/commitAttribution.ts",
+    "find": "const { name, email } = requireGitPerson(person);",
+    "replace": "const { name, email } = person;",
+    "intent": "Allow malformed names or email addresses to reach the commit trailer.",
+    "author": "Lane 4 oracle author"
+  }
+]

@@ -11,6 +11,7 @@ import {
   SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS,
 } from "../../settings/index.ts";
 import { CODE_MODE_EXECUTE_NAME } from "../codemode/types.ts";
+import { isRecord } from "../../util/typeGuards.ts";
 
 type ToolCallArgumentRunaway = {
   readonly toolName: string;
@@ -84,26 +85,43 @@ export function guardToolCallArguments(params: {
   };
   const registeredName = (tool: ToolCall | undefined) =>
     tool && params.toolNames.has(tool.name) ? tool.name : undefined;
-  const cutOff = (toolName: string | undefined, size: ArgumentSize, usage: Usage) => {
-    const error = new AppError({
-      domain: "provider",
-      kind: "tool_call_arguments_exceeded",
-      message: `Tool call arguments exceeded ${argumentLimit(toolName)} characters`,
-    });
+  const reject = (error: AppError, usage: Usage, runaway?: ToolCallArgumentRunaway) => {
     const message = params.failure(error, { ...usage, cost: { ...usage.cost } });
     localFailures.set(message, error);
     params.stop(error);
-    params.onRunaway({
-      toolName: toolName ?? "unknown",
-      argumentChars: size.chars,
-      whitespaceChars: size.whitespace,
-      longestWhitespaceRun: size.longestRun,
-    });
+    if (runaway) params.onRunaway(runaway);
     fail(message);
   };
+  const cutOff = (toolName: string | undefined, size: ArgumentSize, usage: Usage) => {
+    reject(
+      new AppError({
+        domain: "provider",
+        kind: "tool_call_arguments_exceeded",
+        message: `Tool call arguments exceeded ${argumentLimit(toolName)} characters`,
+      }),
+      usage,
+      {
+        toolName: toolName ?? "unknown",
+        argumentChars: size.chars,
+        whitespaceChars: size.whitespace,
+        longestWhitespaceRun: size.longestRun,
+      },
+    );
+  };
   const checkFinal = (tool: ToolCall, usage: Usage) => {
+    const args = encodeFinalArguments(tool.arguments);
+    if (args === undefined) {
+      reject(
+        new AppError({
+          domain: "provider",
+          kind: "request_failed",
+          message: "Final tool call arguments must be a JSON object.",
+        }),
+        usage,
+      );
+      return true;
+    }
     const name = registeredName(tool);
-    const args = JSON.stringify(tool.arguments);
     if (args.length <= argumentLimit(name)) return false;
     cutOff(name, argumentSize(args), usage);
     return true;
@@ -113,13 +131,11 @@ export function guardToolCallArguments(params: {
       if (event.type === "toolcall_delta") {
         const size = argumentSize(event.delta, sizes.get(event.contentIndex));
         sizes.set(event.contentIndex, size);
-        if (size.chars > SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS) {
-          const block = event.partial.content[event.contentIndex];
-          const name = registeredName(block?.type === "toolCall" ? block : undefined);
-          if (size.chars > argumentLimit(name)) {
-            cutOff(name, size, event.partial.usage);
-            return;
-          }
+        const block = event.partial.content[event.contentIndex];
+        const name = registeredName(block?.type === "toolCall" ? block : undefined);
+        if (size.chars > argumentLimit(name)) {
+          cutOff(name, size, event.partial.usage);
+          return;
         }
       } else if (event.type === "toolcall_end") {
         sizes.delete(event.contentIndex);
@@ -137,4 +153,14 @@ export function guardToolCallArguments(params: {
     fail(params.failure(error));
   });
   return ((pinnedReturn: AssistantMessageEventStream) => pinnedReturn)(guarded);
+}
+
+function encodeFinalArguments(value: unknown) {
+  if (!isRecord(value)) return undefined;
+  try {
+    const encoded = JSON.stringify(value);
+    return encoded?.startsWith("{") ? encoded : undefined;
+  } catch {
+    return undefined;
+  }
 }

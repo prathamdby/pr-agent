@@ -1,0 +1,74 @@
+[
+  {
+    "id": "start-review-on-push-before-fork-approval",
+    "source": "src/agentWork/intake/delivery.ts",
+    "find": "  if (review !== \"approval\")\n    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);",
+    "replace": "  if (true)\n    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);",
+    "intent": "Check the awaiting-head history rejects regression of fork push admission.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "start-verification-when-feature-is-off",
+    "source": "src/agentWork/intake/slashIntake.ts",
+    "find": "  if (disabledByFeature[command]) {",
+    "replace": "  if (false) {",
+    "intent": "Check dispatch differs from the acknowledgement-only result when verification is off.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "replace-signature-constant-time-comparison",
+    "source": "src/webhook/verifySignature.ts",
+    "find": "    crypto.timingSafeEqual(expectedBuf, receivedBuf),",
+    "replace": "    expected === received,",
+    "intent": "Check that a correct yes/no result alone is not sufficient for the signature law.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "reject-an-ask-at-the-exact-length-limit",
+    "source": "src/commands/parseAskQuestion.ts",
+    "find": "  if (text.length > MAX_ASK_QUESTION_CHARS)",
+    "replace": "  if (text.length >= MAX_ASK_QUESTION_CHARS)",
+    "intent": "Check the exact limit is included for slash and mention questions.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "interpret-a-quoted-bot-mention-as-a-command",
+    "source": "src/commands/parseBotMention.ts",
+    "find": "    if (!literal && text.search(pattern) !== -1) return true;",
+    "replace": "    if (text.search(pattern) !== -1) return true;",
+    "intent": "Check that example mentions are not dispatched as asks.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "forget-telemetry-field-name-redaction",
+    "source": "src/security/sanitizeTelemetryValue.ts",
+    "find": "    if (sanitizeString(key) !== key) {",
+    "replace": "    if (false) {",
+    "intent": "Check outbound privacy applies to diagnostic field names as well as values.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "s3-collapse-literal-mention-lines",
+    "source": "src/commands/parseBotMention.ts",
+    "find": "    literal ? text : normalizeProseLine(text.replace(pattern, \"$1\")),",
+    "replace": "    normalizeProseLine(text.replace(pattern, \"$1\")),",
+    "intent": "Normalize fenced and quoted lines, losing the indentation of /ask code.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "s3-drop-partial-private-key-redaction",
+    "source": "src/security/sanitizeLogMessage.ts",
+    "find": "    text.slice(0, MAX_LOG_REDACTION_SCAN_LEN).replace(PARTIAL_PRIVATE_KEY_RE, \"[redacted]\"),",
+    "replace": "    text.slice(0, MAX_LOG_REDACTION_SCAN_LEN),",
+    "intent": "Truncate a long log without redacting a private key that opens inside the scan window.",
+    "author": "intake & security lane"
+  },
+  {
+    "id": "s3-reject-nonhex-digest-before-comparison",
+    "source": "src/webhook/verifySignature.ts",
+    "find": "  const received = signatureHeader.slice(\"sha256=\".length);",
+    "replace": "  const received = signatureHeader.slice(\"sha256=\".length);\n  if (!/^[0-9a-f]{64}$/.test(received)) return false;",
+    "intent": "Skip constant-time comparison for a digest-length header that is not hexadecimal.",
+    "author": "intake & security lane"
+  }
+]

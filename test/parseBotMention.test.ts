@@ -56,4 +56,16 @@ describe("stripBotMentions", () => {
   it("strips multiple mentions in the same body", () => {
     expect(stripBotMentions("@pr-agent[bot] hey @pr-agent explain", BOT_LOGIN)).toBe("hey explain");
   });
+
+  it("preserves indentation inside fenced code", () => {
+    const body = "```ts\nfunction x() {\n  return 1;\n}\n```\nexplain @pr-agent";
+    expect(stripBotMentions(body, BOT_LOGIN)).toBe(
+      "```ts\nfunction x() {\n  return 1;\n}\n```\nexplain",
+    );
+  });
+
+  it("keeps a fenced mention while stripping the direct mention", () => {
+    const body = "```\n@pr-agent example\n```\nexplain @pr-agent";
+    expect(stripBotMentions(body, BOT_LOGIN)).toBe("```\n@pr-agent example\n```\nexplain");
+  });
 });

@@ -515,13 +515,7 @@ describe("writable PR checkout", () => {
       email: "alice\n@example.com",
       type: "User",
     });
-    expect(personFromUntrustedProfile).not.toBeNull();
-    try {
-      gitIdentityEnv(personFromUntrustedProfile!);
-    } catch (error) {
-      expect(error).toBeInstanceOf(AppError);
-      expect((error as AppError).code).toBe("pr_workspace.commit_identity_invalid");
-    }
+    expect(personFromUntrustedProfile).toBeNull();
   });
 
   it("maps GitHub users to git people with noreply and bot rejection", () => {

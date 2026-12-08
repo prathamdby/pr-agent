@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { relative, sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import {
   assertPathAllowedForAsk,
   isSensitivePath,
@@ -32,24 +32,32 @@ export function createPathPolicy(
 
   const normalize = (path: string) =>
     profile.kind === "triage" ? normalizeRepoRelativePath(path) : normalizeEvidencePath(path);
-  const allows = (path: string) => {
+  const allowsProfile = (path: string) => {
     if (profile.kind === "investigation") return pathAllowedForAsk(path, profile.gate);
+    return profile.kind === "triage" ? !isTriageControlPath(path) : !isSensitivePath(path);
+  };
+  const allows = (path: string) => {
     const normalized = normalize(path);
-    return profile.kind === "triage"
-      ? !isTriageControlPath(normalized)
-      : !isSensitivePath(normalized);
+    return isRelativeWorkspacePath(normalized) && allowsProfile(normalized);
   };
   const assertDiff = (path: string) => {
     const normalized = normalize(path);
+    if (!isRelativeWorkspacePath(normalized)) {
+      throw new AppError({
+        domain: "pr_workspace",
+        kind: "path_traversal",
+        message: "Expected a non-reserved workspace-relative path",
+        context: { path: normalized },
+      });
+    }
     if (profile.kind === "investigation") assertPathAllowedForAsk(normalized, profile.gate);
-    else if (!allows(normalized))
+    else if (!allowsProfile(normalized))
       throw new AppError({
         domain: profile.kind,
         kind: "sensitive_path_blocked",
         message: `Blocked sensitive path "${normalized}"`,
         context: { path: normalized },
       });
-    assertWorkspacePath(root, normalized);
     return normalized;
   };
   const allowsSearch = (path: string) => {
@@ -64,9 +72,18 @@ export function createPathPolicy(
   });
 }
 
+function isRelativeWorkspacePath(path: string) {
+  return (
+    path.length > 0 &&
+    !isAbsolute(path) &&
+    !path.includes("\0") &&
+    !path.split("/").some((part) => part === ".." || part.toLowerCase() === ".git")
+  );
+}
+
 async function isAllowedTriageSearchPath(root: string, realRoot: string, path: string) {
   const normalized = normalizeRepoRelativePath(path);
-  if (!normalized || isTriageControlPath(normalized))
+  if (!isRelativeWorkspacePath(normalized) || isTriageControlPath(normalized))
     return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
 
   try {
@@ -75,8 +92,9 @@ async function isAllowedTriageSearchPath(root: string, realRoot: string, path: s
     if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) {
       return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
     }
+    const target = relative(realRoot, realCandidate);
     return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-      !isTriageControlPath(relative(realRoot, realCandidate)),
+      isRelativeWorkspacePath(target) && !isTriageControlPath(target),
     );
   } catch {
     return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);

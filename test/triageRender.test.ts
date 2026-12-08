@@ -340,8 +340,9 @@ describe("preview approval", () => {
     });
   });
 
-  it("reads b/ paths from a unified diff", () => {
+  it("reads both touched paths from a rename header", () => {
     expect(pathsFromUnifiedDiff("diff --git a/src/old.ts b/src/app.ts\n+ok\n")).toEqual([
+      "src/old.ts",
       "src/app.ts",
     ]);
   });
@@ -352,10 +353,10 @@ describe("preview approval", () => {
     ).toEqual(["docs/setup guide.md"]);
   });
 
-  it("reads unquoted rename b/ paths containing spaces", () => {
+  it("reads both unquoted rename paths containing spaces", () => {
     expect(
       pathsFromUnifiedDiff("diff --git a/docs/setup guide.md b/docs/setup manual.md\n+ok\n"),
-    ).toEqual(["docs/setup manual.md"]);
+    ).toEqual(["docs/setup guide.md", "docs/setup manual.md"]);
   });
 
   it("decodes quoted octal-escaped b/ paths", () => {
@@ -367,8 +368,9 @@ describe("preview approval", () => {
   it("decodes mixed quoting in both directions", () => {
     expect(
       pathsFromUnifiedDiff('diff --git a/docs/setup manual.md "b/h\\303\\251llo.md"\n+ok\n'),
-    ).toEqual(["héllo.md"]);
+    ).toEqual(["docs/setup manual.md", "héllo.md"]);
     expect(pathsFromUnifiedDiff('diff --git "a/h\\303\\251llo.md" b/plain.md\n+ok\n')).toEqual([
+      "héllo.md",
       "plain.md",
     ]);
   });
@@ -382,5 +384,13 @@ describe("preview approval", () => {
   it("yields no path for malformed headers", () => {
     expect(pathsFromUnifiedDiff("diff --git\n+ok\n")).toEqual([]);
     expect(pathsFromUnifiedDiff("diff --git src/app.ts\n+ok\n")).toEqual([]);
+  });
+
+  it("yields no path for a header whose name is not valid UTF-8", () => {
+    expect(
+      pathsFromUnifiedDiff(
+        'diff --git "a/docs/\\377.md" "b/docs/\\377.md"\n--- "a/docs/\\377.md"\n+++ "b/docs/\\377.md"\n+ok\n',
+      ),
+    ).toEqual([]);
   });
 });

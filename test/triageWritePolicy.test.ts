@@ -217,4 +217,22 @@ describe("triageWritePolicy", () => {
       }),
     ).rejects.toThrow();
   });
+
+  it("reports a path that is not a regular file as such", async () => {
+    const root = await tempRoot();
+    await mkdir(join(root, "docs"), { recursive: true });
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src/app.ts"), "export {};\n");
+
+    for (const path of ["docs", "src/app.ts/nested.ts"]) {
+      await expect(
+        assertTriageWritablePath({
+          root,
+          path,
+          mode: "edit",
+          implicatedPaths: new Set([path]),
+        }),
+      ).rejects.toMatchObject({ code: "triage.path_not_file" });
+    }
+  });
 });
