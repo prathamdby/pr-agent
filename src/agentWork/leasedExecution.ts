@@ -5,6 +5,7 @@ import { type Config, REVIEW_CANCEL_POLL_INTERVAL_MS } from "../settings/index.t
 import { AppError } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import { isKnownNoAcceptanceMutationError } from "../github/mutationErrorContract.ts";
+import { isPreTransportRefusal } from "../github/prSurfaceMutation.ts";
 import type { PrSurfaceMutation, PrSurfaceMutationBoundary } from "../github/prSurface.ts";
 import { inTransaction } from "../db/postgres.ts";
 import {
@@ -240,7 +241,9 @@ export function createLeaseMutationBoundary(params: {
         decodeResult: mutation.decodeResult,
         allowsUndefinedResult: mutation.allowsUndefinedResult,
         isKnownNoAcceptanceError: (error) =>
-          !mutationStarted || isKnownNoAcceptanceMutationError(error),
+          !mutationStarted ||
+          isPreTransportRefusal(error) ||
+          isKnownNoAcceptanceMutationError(error),
         mutate: async () => {
           await assertNotCancelled(mutation.operationKey);
           await assertPrActorLeaseHeld(params.pool, params.workItemId, params.leaseEpoch);

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { currentOperationIntentKey } from "../agentWork/publishOnce.ts";
-import { throwIfAborted } from "../errors/appError.ts";
+import { isAppError, throwIfAborted, toAppError } from "../errors/appError.ts";
 import {
   extractPrSurfaceRecoverDetail,
   isPrSurfaceMutationMethod,
@@ -21,6 +21,20 @@ type WrappedSurface = {
 };
 
 const wrappedSurfaces = new WeakMap<PrSurface, WrappedSurface>();
+
+const preTransportRefusals = new WeakSet<object>();
+
+export function isPreTransportRefusal(error: unknown) {
+  return isAppError(error) && preTransportRefusals.has(error);
+}
+
+function refuseBeforeTransport(error: unknown) {
+  const refusal = isAppError(error)
+    ? error
+    : toAppError(error, { domain: "agent_work", kind: "execution_aborted" });
+  preTransportRefusals.add(refusal);
+  return refusal;
+}
 
 const stableEncode: (
   value: unknown,
@@ -167,8 +181,13 @@ export function withPrSurfaceMutationBoundary(
     return ((pinnedReturn: Promise<unknown>) => pinnedReturn)(
       boundary
         .run(selected, async () => {
-          throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
-          await boundary.confirmLeaseHeld();
+          try {
+            throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
+            await boundary.confirmLeaseHeld();
+            throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
+          } catch (error) {
+            throw refuseBeforeTransport(error);
+          }
           return mutate();
         })
         .then(selected.decodeResult),

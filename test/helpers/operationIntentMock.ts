@@ -22,9 +22,13 @@ export function operationIntentRepositoryMock(state: { readonly store: PublishIn
       (...args: Parameters<PublishIntentStore["listPendingOperationIntents"]>) =>
         state.store.listPendingOperationIntents(...args),
     ),
-    findInFlightMutatingIntent: vi.fn(
-      (...args: Parameters<PublishIntentStore["findInFlightMutatingIntent"]>) =>
-        state.store.findInFlightMutatingIntent(...args),
+    findBlockingMutationIntent: vi.fn(
+      (...args: Parameters<PublishIntentStore["findBlockingMutationIntent"]>) =>
+        state.store.findBlockingMutationIntent(...args),
+    ),
+    refuseInFlightOperationIntent: vi.fn(
+      (...args: Parameters<PublishIntentStore["refuseInFlightOperationIntent"]>) =>
+        state.store.refuseInFlightOperationIntent(...args),
     ),
   };
 }

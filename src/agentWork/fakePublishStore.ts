@@ -142,30 +142,35 @@ export function createFakePublishStore() {
       existing.updatedAtMs = nextClock();
     },
 
-    async findInFlightMutatingIntent(_client, params) {
-      const caller = rows.get(rowKey(params.workItemId, params.operationKey));
-      const callerHoldsLease = caller?.leaseEpoch != null;
-      const liveEpoch = callerHoldsLease ? (caller?.leaseEpoch ?? null) : null;
-      const match = [...rows.values()]
-        .filter((row) => {
-          if (row.status !== "pending" || row.detail.__mutating !== true) return false;
-          if (Object.hasOwn(row.detail, "__result")) return false;
-          const armedEpoch = row.detail[OPERATION_INTENT_MUTATING_EPOCH_KEY];
-          if (
-            row.detail[OPERATION_INTENT_SEND_STARTED_KEY] === false &&
-            typeof armedEpoch === "number" &&
-            liveEpoch != null &&
-            armedEpoch !== liveEpoch
-          ) {
-            return false;
-          }
-          if (row.workItemId === params.workItemId) {
-            return row.operationKey === params.operationKey;
-          }
-          return callerHoldsLease;
-        })
-        .toSorted((a, b) => a.createdAtMs - b.createdAtMs)[0];
-      return match ? toRow(match) : null;
+    async refuseInFlightOperationIntent(_client, params) {
+      const existing = rows.get(rowKey(params.workItemId, params.operationKey));
+      if (
+        existing == null ||
+        existing.status !== "pending" ||
+        existing.detail.__mutating !== true ||
+        existing.detail[OPERATION_INTENT_MUTATING_EPOCH_KEY] !== params.leaseEpoch
+      ) {
+        return;
+      }
+      existing.status = "failed";
+      existing.detail = {
+        ...existing.detail,
+        __mutating: false,
+        [OPERATION_INTENT_SEND_STARTED_KEY]: false,
+        errorCode: params.errorCode,
+        errorMessage: params.errorMessage,
+      };
+      existing.updatedAtMs = nextClock();
+    },
+
+    async findBlockingMutationIntent(_client, params) {
+      const stored = rows.get(rowKey(params.workItemId, params.operationKey));
+      if (stored == null || Object.hasOwn(stored.detail, "__result")) return null;
+      if (stored.status === "outcome_unknown") {
+        return stored.detail.unknownResolution === "terminal" ? toRow(stored) : null;
+      }
+      if (stored.status !== "pending" || stored.detail.__mutating !== true) return null;
+      return toRow(stored);
     },
 
     async reconcileOperationIntent(client, params) {

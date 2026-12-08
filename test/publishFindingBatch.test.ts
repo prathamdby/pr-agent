@@ -1163,6 +1163,7 @@ describe("publishFindingBatch", () => {
       calls += 1;
       if (calls === 1) {
         throw Object.assign(new Error("Line could not be resolved"), {
+          status: 422,
           response: { data: { errors: [{ path: "src/a.ts", line: 20 }] } },
         });
       }

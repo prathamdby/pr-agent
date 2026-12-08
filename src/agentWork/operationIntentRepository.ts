@@ -1,11 +1,11 @@
 import { fencedWrite } from "./fencedWrite.ts";
 import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
+import type { AppErrorCode } from "../errors/appErrorCodes.ts";
 import { AppError } from "../errors/appError.ts";
 import { queryOne } from "../db/postgres.ts";
 
 export type OperationIntentStatus = "pending" | "reconciled" | "failed" | "outcome_unknown";
-
 export type OperationIntentRow = {
   readonly id: string;
   readonly workItemId: string;
@@ -248,7 +248,45 @@ export async function releaseUnsentInFlightIntent(
   );
 }
 
-export async function findInFlightMutatingIntent(
+export async function refuseInFlightOperationIntent(
+  client: Pool | PoolClient,
+  params: {
+    readonly workItemId: string;
+    readonly operationKey: string;
+    readonly leaseEpoch: number;
+    readonly errorCode: AppErrorCode;
+    readonly errorMessage: string;
+  },
+) {
+  await queryOne(
+    client,
+    `UPDATE operation_intents
+        SET status = 'failed',
+            detail = detail || jsonb_build_object(
+              '__mutating', false,
+              '__sendStarted', false,
+              'errorCode', $4::text,
+              'errorMessage', $5::text
+            ),
+            reconciled_at = now(),
+            updated_at = now()
+      WHERE work_item_id = $1
+        AND operation_key = $2
+        AND status = 'pending'
+        AND detail->'__mutating' = 'true'::jsonb
+        AND jsonb_typeof(detail->'__mutatingEpoch') = 'number'
+        AND detail->'__mutatingEpoch' = to_jsonb($3::bigint)`,
+    [
+      params.workItemId,
+      params.operationKey,
+      params.leaseEpoch,
+      params.errorCode,
+      params.errorMessage,
+    ],
+  );
+}
+
+export async function findBlockingMutationIntent(
   client: Pool | PoolClient,
   params: { readonly workItemId: string; readonly operationKey: string },
 ) {
@@ -270,24 +308,31 @@ export async function findInFlightMutatingIntent(
        JOIN agent_work_items caller ON caller.id = $1
       WHERE owner_item.resource_key = caller.resource_key
         AND owner_item.type = caller.type
-        AND i.status = 'pending'
-        AND i.detail->'__mutating' = 'true'::jsonb
         AND NOT (i.detail ? '__result')
-        AND NOT (
-          i.detail->'__sendStarted' = 'false'::jsonb
-          AND i.detail ? '__mutatingEpoch'
-          AND jsonb_typeof(i.detail->'__mutatingEpoch') = 'number'
-          AND NOT EXISTS (
-            SELECT 1
-              FROM pr_actor_leases armed
-             WHERE armed.resource_key = caller.resource_key
-               AND armed.work_type = caller.type
-               AND armed.lease_epoch = CASE
-                     WHEN jsonb_typeof(i.detail->'__mutatingEpoch') = 'number'
-                     THEN (i.detail->>'__mutatingEpoch')::bigint
-                     ELSE NULL
-                   END
-               AND armed.expires_at > now()
+        AND (
+          (i.status = 'outcome_unknown'
+           AND i.detail->>'unknownResolution' = 'terminal'
+           AND i.operation_key = $2)
+          OR (
+            i.status = 'pending'
+            AND i.detail->'__mutating' = 'true'::jsonb
+            AND NOT (
+              i.detail->'__sendStarted' = 'false'::jsonb
+              AND i.detail ? '__mutatingEpoch'
+              AND jsonb_typeof(i.detail->'__mutatingEpoch') = 'number'
+              AND NOT EXISTS (
+                SELECT 1
+                  FROM pr_actor_leases armed
+                 WHERE armed.resource_key = caller.resource_key
+                   AND armed.work_type = caller.type
+                   AND armed.lease_epoch = CASE
+                         WHEN jsonb_typeof(i.detail->'__mutatingEpoch') = 'number'
+                         THEN (i.detail->>'__mutatingEpoch')::bigint
+                         ELSE NULL
+                       END
+                   AND armed.expires_at > now()
+              )
+            )
           )
         )
         AND (
@@ -304,7 +349,7 @@ export async function findInFlightMutatingIntent(
             )
           )
         )
-      ORDER BY i.created_at ASC
+      ORDER BY (i.status = 'outcome_unknown') DESC, i.created_at ASC
       LIMIT 1`,
     [params.workItemId, params.operationKey],
   );

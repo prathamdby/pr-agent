@@ -44,9 +44,10 @@ export type PublishIntentStore = Pick<
   | "reconcileOperationIntent"
   | "getOperationIntent"
   | "listPendingOperationIntents"
-  | "findInFlightMutatingIntent"
+  | "findBlockingMutationIntent"
   | "findRetainedDescriptionSurfaceIdentity"
   | "releaseUnsentInFlightIntent"
+  | "refuseInFlightOperationIntent"
 >;
 
 export type PublishOnceParams<T> = {
@@ -661,13 +662,17 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
     );
   }
 
-  const inFlight = await (params.store ?? postgresPublishStore).findInFlightMutatingIntent(
+  const blockingIntent = await (params.store ?? postgresPublishStore).findBlockingMutationIntent(
     params.client,
     { workItemId: params.workItemId, operationKey: params.operationKey },
   );
-  if (inFlight != null) {
+  if (blockingIntent != null) {
+    if (blockingIntent.status === "outcome_unknown") {
+      await assertMutationReady(params);
+      throw unknownOutcomeError(params, UNKNOWN_MUTATION_MESSAGE, true);
+    }
     return ((pinnedReturn: unknown) => pinnedReturn)(
-      recoverAfterMutatingWithoutResult(params, inFlight),
+      recoverAfterMutatingWithoutResult(params, blockingIntent),
     );
   }
 
@@ -688,6 +693,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
   });
 
   let mutateSucceeded = false;
+  let mutateStarted = false;
   let sendStarted = false;
   try {
     await assertMutationReady(params);
@@ -712,6 +718,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
       }
       sendStarted = true;
     }
+    mutateStarted = true;
     const result = await params.mutate();
     mutateSucceeded = true;
     decodePublishResult(params, result);
@@ -759,7 +766,8 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
       throw error;
     }
     const knownNoAcceptance =
-      params.isKnownNoAcceptanceError?.(error) ?? isKnownNoAcceptanceMutationError(error);
+      !mutateStarted ||
+      (params.isKnownNoAcceptanceError?.(error) ?? isKnownNoAcceptanceMutationError(error));
     if (!mutateSucceeded) {
       if (!knownNoAcceptance && (params.recover != null || isRemoteMutationError(error))) {
         const intentForRecovery = await (
@@ -774,20 +782,30 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
         const recovered = await recoverByExactEvidence(params, intentForRecovery, null);
         if (recovered.found) return ((pinnedReturn: unknown) => pinnedReturn)(recovered.value);
       }
-      await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-        workItemId: params.workItemId,
-        operationKey: params.operationKey,
-        status: knownNoAcceptance ? "failed" : "outcome_unknown",
-        ...leaseEpochDetail(params),
-        detail: {
-          ...resolveReconcileDetail(params),
-          [OPERATION_INTENT_MUTATING_KEY]: false,
-          errorCode: knownNoAcceptance
-            ? ("operation_intent.mutation_failed" satisfies AppErrorCode)
-            : ("operation_intent.mutation_outcome_unknown" satisfies AppErrorCode),
+      if (knownNoAcceptance && sendStarted && params.leaseEpoch != null) {
+        await (params.store ?? postgresPublishStore).refuseInFlightOperationIntent(params.client, {
+          workItemId: params.workItemId,
+          operationKey: params.operationKey,
+          leaseEpoch: params.leaseEpoch,
+          errorCode: "operation_intent.mutation_failed",
           errorMessage: sanitizeLogMessage(errorMessage(error)),
-        },
-      });
+        });
+      } else {
+        await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
+          workItemId: params.workItemId,
+          operationKey: params.operationKey,
+          status: knownNoAcceptance ? "failed" : "outcome_unknown",
+          ...leaseEpochDetail(params),
+          detail: {
+            ...resolveReconcileDetail(params),
+            [OPERATION_INTENT_MUTATING_KEY]: false,
+            errorCode: knownNoAcceptance
+              ? ("operation_intent.mutation_failed" satisfies AppErrorCode)
+              : ("operation_intent.mutation_outcome_unknown" satisfies AppErrorCode),
+            errorMessage: sanitizeLogMessage(errorMessage(error)),
+          },
+        });
+      }
     }
     if (isAppError(error)) throw error;
     throw toAppError(error, {

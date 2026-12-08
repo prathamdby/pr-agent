@@ -1,0 +1,82 @@
+[
+  {
+    "id": "restore-cancel-confirmation-gap",
+    "source": "src/github/prSurfaceMutation.ts",
+    "find": "            await boundary.confirmLeaseHeld();\n            throwIfAborted(boundary.signal, { message: \"PR-surface mutation aborted\" });\n          } catch (error) {",
+    "replace": "            await boundary.confirmLeaseHeld();\n          } catch (error) {",
+    "intent": "Send despite a cancellation that became visible during the final lease confirmation.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "disable-completion-insert-expiry-fence",
+    "source": "src/agentWork/publishOnce.ts",
+    "find": "             WHERE work_item_id = $2 AND lease_epoch = $7\n               AND expires_at > now()\n          )",
+    "replace": "             WHERE work_item_id = $2 AND lease_epoch = $7\n          )",
+    "intent": "Let a stale worker insert a completion after passing preflight.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "forget-terminal-unknown-on-handoff",
+    "source": "src/agentWork/operationIntentRepository.ts",
+    "find": "(i.status = 'outcome_unknown'\n           AND i.detail->>'unknownResolution' = 'terminal'\n           AND i.operation_key = $2)",
+    "replace": "FALSE",
+    "intent": "Let a later lease owner resend an exact key after an earlier recovery recorded terminal unknown.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "renewal-does-not-extend-the-lease",
+    "source": "src/agentWork/prActorLease.ts",
+    "find": "        SET renewed_at = now(),\n            expires_at = now() + ($4 * interval '1 second')",
+    "replace": "        SET renewed_at = now(),\n            expires_at = now() + ($4 * interval '0 second')",
+    "intent": "Report a successful renewal without extending the lease under a live worker.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "renewal-ignores-the-holder",
+    "source": "src/agentWork/prActorLease.ts",
+    "find": "        AND lease_epoch = $3\n        AND work_item_id = $5",
+    "replace": "        AND lease_epoch = $3\n        AND ($5::uuid IS NOT NULL)",
+    "intent": "Let a stale actor that knows the current epoch renew another work item's lease.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "blocking-ignores-work-type",
+    "source": "src/agentWork/operationIntentRepository.ts",
+    "find": "        AND owner_item.type = caller.type",
+    "replace": "        AND TRUE",
+    "intent": "Let a stuck mutation on another work type block every publish on the resource.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "blocking-ignores-retained-result",
+    "source": "src/agentWork/operationIntentRepository.ts",
+    "find": "        AND NOT (i.detail ? '__result')",
+    "replace": "        AND TRUE",
+    "intent": "Block a retry whose sibling intent already holds its result.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "blocking-any-unknown-resolution",
+    "source": "src/agentWork/operationIntentRepository.ts",
+    "find": "           AND i.detail->>'unknownResolution' = 'terminal'",
+    "replace": "           AND (i.detail->>'unknownResolution') IS NOT NULL",
+    "intent": "Treat a non-terminal unknown resolution as a durable exact-key barrier.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "refusal-is-not-marked-before-transport",
+    "source": "src/github/prSurfaceMutation.ts",
+    "find": "          try {\n            throwIfAborted(boundary.signal, { message: \"PR-surface mutation aborted\" });\n            await boundary.confirmLeaseHeld();\n            throwIfAborted(boundary.signal, { message: \"PR-surface mutation aborted\" });\n          } catch (error) {\n            throw refuseBeforeTransport(error);\n          }\n          return mutate();",
+    "replace": "          throwIfAborted(boundary.signal, { message: \"PR-surface mutation aborted\" });\n          await boundary.confirmLeaseHeld();\n          throwIfAborted(boundary.signal, { message: \"PR-surface mutation aborted\" });\n          return mutate();",
+    "intent": "Record a refused pre-transport call as an unknown outcome and bar the exact key after recovery.",
+    "author": "lease & publish lane"
+  },
+  {
+    "id": "armed-refusal-is-an-unknown-outcome",
+    "source": "src/agentWork/publishOnce.ts",
+    "find": "    const knownNoAcceptance =\n      !mutateStarted ||",
+    "replace": "    const knownNoAcceptance =\n      false ||",
+    "intent": "Record an abort after the intent is armed but before transport as an unknown outcome, barring the exact key.",
+    "author": "lease & publish lane"
+  }
+]
