@@ -1,0 +1,106 @@
+[
+  {
+    "id": "review-artifact-drop-epoch-fence",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "  if (Number(item.execution_epoch) !== leaseEpoch) {",
+    "replace": "  if (false) {",
+    "intent": "Let a stale execution epoch write an artifact under the live lease.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-drop-lease-lost-context",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "      context: { workItemId: binding.workItemId, leaseEpoch },",
+    "replace": "      context: { workItemId: binding.workItemId },",
+    "intent": "Stop naming the expected execution epoch when a write's epoch no longer matches.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-drop-settlement-reserve",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "        if (envelope.artifact.kind === \"publication_prepared\")\n          reserve = REVIEW_SETTLEMENT_RESERVE_BYTES;",
+    "replace": "        if (envelope.artifact.kind === \"publication_prepared\")\n          reserve = 0;",
+    "intent": "Store a prepared decision without reserving room for its settlement.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-keep-released-reserve",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "          releasedReserve = REVIEW_SETTLEMENT_RESERVE_BYTES;",
+    "replace": "          releasedReserve = 0;",
+    "intent": "Charge settlement twice for the prepared decision's reserved bytes.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-allow-duplicate-dependency",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "      if (seen.has(dependency.logicalKey)) return \"artifact_dependency\";",
+    "replace": "        if (false) return \"artifact_dependency\";",
+    "intent": "Accept the same dependency twice in one dependency walk.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-read-ignores-envelope-binding",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "    encodeReviewArtifact(envelope.binding) !== encodeReviewArtifact(binding) ||\n",
+    "replace": "    false ||\n",
+    "intent": "Read an artifact whose stored envelope was written under another binding.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-read-ignores-dependency-order",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "      if (prior.order >= current.order || reviewArtifactHash(prior) !== dependency.payloadHash)",
+    "replace": "      if (reviewArtifactHash(prior) !== dependency.payloadHash)",
+    "intent": "Accept a dependency stored after the artifact that depends on it.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-overwrite-conflicting-content",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "          if (existing.envelope !== encoded) reviewArtifactInvalid(\"artifact_conflict\");\n",
+    "replace": "          if (false) reviewArtifactInvalid(\"artifact_conflict\");\n",
+    "intent": "Treat conflicting content for one logical key as an existing artifact.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-ignore-budget-capacity",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "        if (\n          (await artifactBytesInUse(client, identity.workItemId)) +\n            encodedBytes +\n            reserve -\n            releasedReserve >\n          REVIEW_ARTIFACT_BUDGET_BYTES\n        )\n          return \"capacity\";",
+    "replace": "        if (false) return \"capacity\";",
+    "intent": "Insert a new artifact past the 1 MiB work-item budget.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-ignore-walk-budget",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "    if (bytes > REVIEW_ARTIFACT_BUDGET_BYTES) {\n      overBudget = true;\n      return null;\n    }",
+    "replace": "    if (false) {\n      overBudget = true;\n      return null;\n    }",
+    "intent": "Walk an unbounded dependency chain past the store budget.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-settlement-ignores-reserve",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "              REVIEW_SETTLEMENT_RESERVE_BYTES,\n            ],\n          );\n          if (prepared === null) reviewArtifactInvalid(\"prepared_decision_mismatch\");",
+    "replace": "              REVIEW_SETTLEMENT_RESERVE_BYTES,\n            ],\n          );\n          if (false) reviewArtifactInvalid(\"prepared_decision_mismatch\");",
+    "intent": "Settle against a prepared decision that never reserved settlement room.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-settlement-ignores-link",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "    if (\n      prepared.decisionId !== settled.decisionId ||\n      reviewArtifactHash(prior) !== settled.preparedHash\n    )\n      return \"prepared_decision_mismatch\" as const;",
+    "replace": "    if (false)\n      return \"prepared_decision_mismatch\" as const;",
+    "intent": "Settle against a prepared decision with another id or hash.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifact-skip-identity-installation",
+    "source": "src/agentWork/reviewArtifactRepository.ts",
+    "find": "    Number(item.installation_id) !== binding.installationId ||\n",
+    "replace": "    false ||\n",
+    "intent": "Write an artifact whose run identity comes from another installation.",
+    "author": "Lane E1 verification author"
+  }
+]

@@ -17,6 +17,15 @@ export const REVIEW_SETTLEMENT_RESERVE_BYTES = 8_192;
 
 export type ReviewArtifactWriteResult = "stored" | "existing" | "capacity" | "incompatible";
 
+export type ReviewArtifactRefusal =
+  | "artifact_dependency"
+  | "decision_order"
+  | "prepared_decision_missing"
+  | "prepared_decision_mismatch"
+  | "artifact_budget";
+
+type SettledArtifact = Extract<ReviewArtifactEnvelope["artifact"], { kind: "publication_settled" }>;
+
 type ArtifactRow = {
   logical_key: string;
   artifact_order: number;
@@ -24,19 +33,14 @@ type ArtifactRow = {
   input_fingerprint: string;
   payload_hash: string;
   envelope: string;
+  encoded_bytes: number;
   reserved_bytes: number;
 };
 
 function decodeArtifact(row: ArtifactRow, binding: ReviewArtifactBinding) {
-  let value: unknown;
-  try {
-    value = JSON.parse(row.envelope);
-  } catch {
-    return null;
-  }
-  const envelope = parseReviewArtifactEnvelope(value);
+  const envelope = parseReviewArtifactEnvelope(JSON.parse(row.envelope));
   if (
-    !envelope ||
+    envelope === null ||
     row.logical_key !== envelope.logicalKey ||
     row.artifact_order !== envelope.order ||
     row.kind !== envelope.artifact.kind ||
@@ -51,12 +55,20 @@ function decodeArtifact(row: ArtifactRow, binding: ReviewArtifactBinding) {
 async function artifactRow(db: Pool | PoolClient, workItemId: string, logicalKey: string) {
   return queryOne<ArtifactRow>(
     db,
-    `SELECT logical_key, artifact_order, kind, input_fingerprint, payload_hash,
-            CASE WHEN octet_length(envelope) <= $3 THEN envelope ELSE '' END AS envelope,
-            reserved_bytes
+    `SELECT logical_key, artifact_order, kind, input_fingerprint, payload_hash, envelope,
+            encoded_bytes, reserved_bytes
        FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = $2`,
-    [workItemId, logicalKey, REVIEW_ARTIFACT_BUDGET_BYTES],
+    [workItemId, logicalKey],
   );
+}
+
+async function artifactBytesInUse(db: Pool | PoolClient, workItemId: string) {
+  const result = await db.query<{ bytes: number }>(
+    `SELECT COALESCE(SUM(encoded_bytes + reserved_bytes), 0)::int AS bytes
+       FROM review_run_artifacts WHERE work_item_id = $1`,
+    [workItemId],
+  );
+  return result.rows[0].bytes;
 }
 
 async function lockRunningReview(
@@ -121,67 +133,80 @@ async function lockRunningReview(
     reviewArtifactInvalid("artifact_identity");
 }
 
+function asPrepared(envelope: ReviewArtifactEnvelope) {
+  return envelope.artifact as Extract<
+    ReviewArtifactEnvelope["artifact"],
+    { kind: "publication_prepared" }
+  >;
+}
+
 async function dependencyMismatch(db: Pool | PoolClient, envelope: ReviewArtifactEnvelope) {
-  const pending = [envelope];
-  const loaded = new Map([[envelope.logicalKey, envelope]]);
+  const binding = envelope.binding;
+  const loaded = new Map<string, ReviewArtifactEnvelope>([[envelope.logicalKey, envelope]]);
+  const pending: ReviewArtifactEnvelope[] = [envelope];
   let bytes = Buffer.byteLength(encodeReviewArtifact(envelope), "utf8");
   let overBudget = false;
-  async function readPrior(logicalKey: string) {
+
+  async function read(logicalKey: string) {
     const cached = loaded.get(logicalKey);
-    if (cached) return cached;
-    const row = await artifactRow(db, envelope.binding.workItemId, logicalKey);
-    if (!row) return null;
-    bytes += Buffer.byteLength(row.envelope, "utf8");
+    if (cached !== undefined) return cached;
+    const row = await artifactRow(db, binding.workItemId, logicalKey);
+    if (row === null) return null;
+    bytes += row.encoded_bytes;
     if (bytes > REVIEW_ARTIFACT_BUDGET_BYTES) {
       overBudget = true;
       return null;
     }
-    const prior = decodeArtifact(row, envelope.binding);
-    if (!prior) return null;
-    loaded.set(logicalKey, prior);
-    pending.push(prior);
-    return prior;
-  }
-  async function firstMismatch() {
-    while (pending.length > 0) {
-      const current = pending.pop();
-      if (!current) break;
-      const seen = new Set<string>();
-      for (const dependency of reviewArtifactDependencies(current)) {
-        if (seen.has(dependency.logicalKey)) return "artifact_dependency";
-        seen.add(dependency.logicalKey);
-        const prior = await readPrior(dependency.logicalKey);
-        if (
-          !prior ||
-          prior.order >= current.order ||
-          reviewArtifactHash(prior) !== dependency.payloadHash
-        )
-          return "artifact_dependency";
-      }
-      const artifact = current.artifact;
-      if (artifact.kind === "publication_prepared" && artifact.sequence > 0) {
-        const prior = await readPrior(`decision/${artifact.sequence - 1}/settled`);
-        if (!prior || prior.order >= current.order || prior.artifact.kind !== "publication_settled")
-          return "decision_order";
-      } else if (artifact.kind === "publication_settled") {
-        const prior = await readPrior(`decision/${artifact.sequence}/prepared`);
-        if (
-          !prior ||
-          prior.order >= current.order ||
-          prior.artifact.kind !== "publication_prepared"
-        )
-          return "prepared_decision_missing";
-        if (
-          prior.artifact.decisionId !== artifact.decisionId ||
-          reviewArtifactHash(prior) !== artifact.preparedHash
-        )
-          return "prepared_decision_mismatch";
-      }
+    const prior = decodeArtifact(row, binding);
+    if (prior !== null) {
+      loaded.set(logicalKey, prior);
+      pending.push(prior);
+      return prior;
     }
     return null;
   }
-  const reason = await firstMismatch();
-  return overBudget ? "artifact_budget" : reason;
+
+  async function settledLink(settled: SettledArtifact) {
+    const prior = await read(`decision/${settled.sequence}/prepared`);
+    if (prior === null) {
+      if (overBudget) return "artifact_budget" as const;
+      return "prepared_decision_missing" as const;
+    }
+    const prepared = asPrepared(prior);
+    if (
+      prepared.decisionId !== settled.decisionId ||
+      reviewArtifactHash(prior) !== settled.preparedHash
+    )
+      return "prepared_decision_mismatch" as const;
+    return null;
+  }
+
+  for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+    const seen = new Set<string>();
+    for (const dependency of reviewArtifactDependencies(current)) {
+      if (seen.has(dependency.logicalKey)) return "artifact_dependency";
+      seen.add(dependency.logicalKey);
+      const prior = await read(dependency.logicalKey);
+      if (prior === null) {
+        if (overBudget) return "artifact_budget";
+        return "artifact_dependency";
+      }
+      if (prior.order >= current.order || reviewArtifactHash(prior) !== dependency.payloadHash)
+        return "artifact_dependency";
+    }
+    const artifact = current.artifact;
+    if (artifact.kind === "publication_settled") {
+      const refusal = await settledLink(artifact);
+      if (refusal !== null) return refusal;
+    } else if (artifact.kind === "publication_prepared" && artifact.sequence > 0) {
+      const prior = await read(`decision/${artifact.sequence - 1}/settled`);
+      if (prior === null) {
+        if (overBudget) return "artifact_budget";
+        return "decision_order";
+      }
+    }
+  }
+  return null;
 }
 
 export type ReviewArtifactStore = {
@@ -195,15 +220,17 @@ export function openReviewArtifactStore(
   leaseEpoch: number | null,
 ) {
   const identity: ReviewArtifactBinding = { ...binding };
-  return ((pinnedReturn: ReviewArtifactStore) => pinnedReturn)({
+  const store: ReviewArtifactStore = {
     async load(logicalKey) {
       const row = await artifactRow(pool, identity.workItemId, logicalKey);
-      const envelope = row ? decodeArtifact(row, identity) : null;
-      return envelope && !(await dependencyMismatch(pool, envelope)) ? envelope : null;
+      if (row === null) return null;
+      const envelope = decodeArtifact(row, identity);
+      if (envelope === null) return null;
+      return (await dependencyMismatch(pool, envelope)) === null ? envelope : null;
     },
     async save(value) {
       const envelope = parseReviewArtifactEnvelope(value);
-      if (!envelope) reviewArtifactInvalid("artifact_schema");
+      if (envelope === null) reviewArtifactInvalid("artifact_schema");
       if (encodeReviewArtifact(envelope.binding) !== encodeReviewArtifact(identity)) {
         reviewArtifactInvalid("artifact_identity");
       }
@@ -213,57 +240,43 @@ export function openReviewArtifactStore(
       return inTransaction(pool, async (client) => {
         await lockRunningReview(client, identity, leaseEpoch);
         const existing = await artifactRow(client, identity.workItemId, envelope.logicalKey);
-        if (existing) {
-          if (!decodeArtifact(existing, identity)) return "incompatible";
-          if (existing.payload_hash !== hash || existing.envelope !== encoded)
-            reviewArtifactInvalid("artifact_conflict");
-          if (await dependencyMismatch(client, envelope)) return "incompatible";
+        if (existing !== null) {
+          if (decodeArtifact(existing, identity) === null) return "incompatible";
+          if (existing.envelope !== encoded) reviewArtifactInvalid("artifact_conflict");
+          if ((await dependencyMismatch(client, envelope)) !== null) return "incompatible";
           return "existing";
         }
-        const mismatch = await dependencyMismatch(client, envelope);
-        if (mismatch === "artifact_budget") return "capacity";
-        if (mismatch) reviewArtifactInvalid(mismatch);
-        let preparedKey: string | null = null;
+        const refusal = await dependencyMismatch(client, envelope);
+        if (refusal === "artifact_budget") return "capacity";
+        if (refusal !== null) reviewArtifactInvalid(refusal);
+        const settlement =
+          envelope.artifact.kind === "publication_settled" ? envelope.artifact : null;
         let reserve = 0;
         let releasedReserve = 0;
-        if (envelope.artifact.kind === "publication_prepared") {
+        if (envelope.artifact.kind === "publication_prepared")
           reserve = REVIEW_SETTLEMENT_RESERVE_BYTES;
-        } else if (envelope.artifact.kind === "publication_settled") {
-          const settled = envelope.artifact;
-          preparedKey = `decision/${settled.sequence}/prepared`;
-          const row = await artifactRow(client, identity.workItemId, preparedKey);
-          const prepared = row ? decodeArtifact(row, identity) : null;
-          if (!prepared || prepared.artifact.kind !== "publication_prepared") {
-            reviewArtifactInvalid("prepared_decision_missing");
-          }
-          if (
-            prepared.artifact.decisionId !== settled.decisionId ||
-            row?.payload_hash !== settled.preparedHash ||
-            row.reserved_bytes !== REVIEW_SETTLEMENT_RESERVE_BYTES ||
-            encodedBytes > REVIEW_SETTLEMENT_RESERVE_BYTES
-          ) {
-            reviewArtifactInvalid("prepared_decision_mismatch");
-          }
+        if (settlement !== null) {
+          const prepared = await queryOne<{ reserved_bytes: number }>(
+            client,
+            `SELECT reserved_bytes FROM review_run_artifacts
+              WHERE work_item_id = $1 AND logical_key = $2 AND reserved_bytes = $3`,
+            [
+              identity.workItemId,
+              `decision/${settlement.sequence}/prepared`,
+              REVIEW_SETTLEMENT_RESERVE_BYTES,
+            ],
+          );
+          if (prepared === null) reviewArtifactInvalid("prepared_decision_mismatch");
           releasedReserve = REVIEW_SETTLEMENT_RESERVE_BYTES;
         }
-        const usage = await queryOne<{ bytes: string }>(
-          client,
-          `SELECT COALESCE(SUM(encoded_bytes + reserved_bytes), 0)::text AS bytes
-             FROM review_run_artifacts WHERE work_item_id = $1`,
-          [identity.workItemId],
-        );
         if (
-          Number(usage?.bytes ?? 0) + encodedBytes + reserve - releasedReserve >
+          (await artifactBytesInUse(client, identity.workItemId)) +
+            encodedBytes +
+            reserve -
+            releasedReserve >
           REVIEW_ARTIFACT_BUDGET_BYTES
         )
           return "capacity";
-        if (preparedKey !== null) {
-          await client.query(
-            `UPDATE review_run_artifacts SET reserved_bytes = 0
-              WHERE work_item_id = $1 AND logical_key = $2`,
-            [identity.workItemId, preparedKey],
-          );
-        }
         await client.query(
           `INSERT INTO review_run_artifacts
              (work_item_id, logical_key, artifact_order, kind, input_fingerprint, payload_hash,
@@ -278,11 +291,18 @@ export function openReviewArtifactStore(
             hash,
             encoded,
             reserve,
-            preparedKey,
+            settlement === null ? null : `decision/${settlement.sequence}/prepared`,
           ],
         );
+        if (settlement !== null)
+          await client.query(
+            `UPDATE review_run_artifacts SET reserved_bytes = 0
+              WHERE work_item_id = $1 AND logical_key = $2`,
+            [identity.workItemId, `decision/${settlement.sequence}/prepared`],
+          );
         return "stored";
       });
     },
-  });
+  };
+  return store;
 }

@@ -52,7 +52,6 @@ import {
   publishOnce,
   reviewCommitStatusOperationKey,
 } from "./publishOnce.ts";
-import type { WorkStatus } from "./types.ts";
 import { errorMessage } from "../errors/errorMessage.ts";
 import { getOperationIntent, reconcileOperationIntent } from "./operationIntentRepository.ts";
 import { isRecord } from "../util/typeGuards.ts";
@@ -467,7 +466,7 @@ async function applyReviewCheckRunCompletion(
 
 async function completeSelectedCheck(client: Pool | PoolClient, params: ReviewVerdictParams) {
   const record = await getOwnVerdictCloseRecord(client, params);
-  if (record?.legacyClosed || record?.checkApplied)
+  if (record?.legacyClosed)
     return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
   if (record?.selected == null)
     return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
@@ -628,23 +627,6 @@ export function ownVerdictSurfaces(outcome: OwnVerdictOutcome) {
   }
 }
 
-function isTerminalWorkStatus(status: WorkStatus) {
-  switch (status) {
-    case "queued":
-    case "running":
-      return ((pinnedReturn: boolean) => pinnedReturn)(false);
-    case "superseded":
-    case "cancelled":
-    case "completed":
-    case "failed":
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
-    default: {
-      const _exhaustive: never = status;
-      return ((pinnedReturn: boolean) => pinnedReturn)(_exhaustive);
-    }
-  }
-}
-
 export type ReviewVerdictParams = {
   readonly pool: Pool;
   readonly prSurface: PrSurface;
@@ -762,10 +744,6 @@ async function writeOwnCommitStatus(params: OwnCommitStatusParams) {
 
 async function closeReviewVerdict(params: CloseReviewVerdictParams) {
   const leaseEpoch = params.leaseEpoch ?? null;
-  if (leaseEpoch === null) {
-    const core = await getWorkItemCore(params.pool, params.workItemId);
-    if (core == null || !isTerminalWorkStatus(core.status)) return;
-  }
 
   const surfaces = ownVerdictSurfaces(params.outcome);
   await withOwnVerdictClose(params.pool, { ...params, leaseEpoch }, async (client) => {
@@ -978,23 +956,7 @@ export function summaryCommentVerdictMeta(params: {
       ? { ownBlockingCount: params.blockingCount }
       : {}),
   };
-  const recorded = { ...check, ownCheckFailSeverity: params.checkFailSeverity };
-  if (params.kind === "partial") {
-    return ((pinnedReturn: {
-      readonly ownVerdictKind: "published" | "partial";
-      readonly ownVerdictNote?: string;
-      readonly ownPartialReason?: "unjudged" | "specialists" | "unread";
-      readonly ownCheckFailing: boolean;
-      readonly ownCheckIncomplete?: true;
-      readonly ownBlockingCount?: number;
-      readonly ownCheckFailSeverity: "P0" | "P1" | "P2" | "P3";
-    }) => pinnedReturn)({
-      ownVerdictKind: "partial",
-      ...(params.note != null && params.note.length > 0 ? { ownVerdictNote: params.note } : {}),
-      ...(params.partialReason != null ? { ownPartialReason: params.partialReason } : {}),
-      ...recorded,
-    });
-  }
+  const partial = params.kind === "partial" && params.conclusion !== "failure";
   return ((pinnedReturn: {
     readonly ownVerdictKind: "published" | "partial";
     readonly ownVerdictNote?: string;
@@ -1004,9 +966,13 @@ export function summaryCommentVerdictMeta(params: {
     readonly ownBlockingCount?: number;
     readonly ownCheckFailSeverity: "P0" | "P1" | "P2" | "P3";
   }) => pinnedReturn)({
-    ownVerdictKind: "published",
+    ownVerdictKind: partial ? "partial" : "published",
+    ...(partial && params.note != null && params.note.length > 0
+      ? { ownVerdictNote: params.note }
+      : {}),
     ...(params.partialReason != null ? { ownPartialReason: params.partialReason } : {}),
-    ...recorded,
+    ...check,
+    ownCheckFailSeverity: params.checkFailSeverity,
   });
 }
 

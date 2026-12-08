@@ -1,0 +1,146 @@
+[
+  {
+    "id": "skip-pending-review-status-transport",
+    "source": "src/agentWork/reviewVerdict.ts",
+    "find": "mutate: () => params.prSurface.setReviewCommitStatus(params.headSha, status),",
+    "replace": "mutate: async () => {},",
+    "intent": "Record the commit status intent as accepted without sending a status to GitHub.",
+    "author": "durability lane"
+  },
+  {
+    "id": "skip-push-follow-up-allocation-marker",
+    "source": "src/agentWork/reviewReschedule.ts",
+    "find": "if (followUp.replacementWorkItemId === undefined) {",
+    "replace": "if (false) {",
+    "intent": "Create a child without persisting the identity needed for replay.",
+    "author": "durability lane"
+  },
+  {
+    "id": "skip-ask-token-debit",
+    "source": "src/agentWork/askQuota.ts",
+    "find": "SET token_balance = $3,\n              outstanding_count = outstanding_count + 1,",
+    "replace": "SET token_balance = token_balance,\n              outstanding_count = outstanding_count + 1,",
+    "intent": "Commit the outstanding slot and reservation without spending the admission-rate token.",
+    "author": "durability lane"
+  },
+  {
+    "id": "charge-losing-ask-admission",
+    "source": "src/agentWork/askQuota.ts",
+    "find": "if (inserted.created) await commitAskQuota(client, scopes, admission);",
+    "replace": "await commitAskQuota(client, scopes, admission);",
+    "intent": "Commit a charge for an admission whose work insert lost to a competing delivery.",
+    "author": "durability lane"
+  },
+  {
+    "id": "shrink-retry-tool-rounds",
+    "source": "src/agentWork/retryPolicy.ts",
+    "find": "return Math.max(\n    base,\n    Math.min(Math.ceil(base * ESCALATED_TOOL_ROUNDS_MULTIPLIER), ESCALATED_TOOL_ROUNDS_CAP),\n  );",
+    "replace": "return Math.min(Math.ceil(base * ESCALATED_TOOL_ROUNDS_MULTIPLIER), ESCALATED_TOOL_ROUNDS_CAP);",
+    "intent": "Let the escalation cap remove tool rounds from the original budget.",
+    "author": "durability lane"
+  },
+  {
+    "id": "locked-transition-updates-every-matching-row",
+    "source": "src/agentWork/workItemTransitions.ts",
+    "find": "    predicates.push(\"w.id = prior.id\");",
+    "replace": "    // The locked prior row does not pin the updated row.",
+    "intent": "Let an unleased locked transition update every row that matches the selector and source states.",
+    "author": "Integration lane author"
+  },
+  {
+    "id": "allow-stamp-without-lease",
+    "source": "src/agentWork/workItemTransitions.ts",
+    "find": "leaseParam === undefined ? undefined : leaseFenceSql(\"w.id\", leaseParam),",
+    "replace": "leaseParam === undefined || spec.stampExecutionEpoch ? undefined : leaseFenceSql(\"w.id\", leaseParam),",
+    "intent": "Restore the execution stamp's bypass of the SQL lease predicate.",
+    "author": "durability lane"
+  },
+  {
+    "id": "retain-malformed-thread-keys",
+    "source": "src/agentWork/verificationThreadLedger.ts",
+    "find": "      const rootCommentId = Number(key);\n      if (\n        !Number.isSafeInteger(rootCommentId) ||\n        rootCommentId <= 0 ||\n        String(rootCommentId) !== key\n      )\n        continue;\n",
+    "replace": "      if (false) continue;\n",
+    "intent": "Accept a malformed thread key as an own entry or inherited state.",
+    "author": "durability lane"
+  },
+  {
+    "id": "ignore-resource-selector",
+    "source": "src/agentWork/workItemTransitions.ts",
+    "find": "    case \"resourceKey\":\n      return ((pinnedReturn: string | undefined) => pinnedReturn)(selector.resourceKey);",
+    "replace": "    case \"resourceKey\":\n      return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);",
+    "intent": "Drop the resource key from a transition so every resource matches the selector.",
+    "author": "durability lane"
+  },
+  {
+    "id": "ignore-type-selector",
+    "source": "src/agentWork/workItemTransitions.ts",
+    "find": "    case \"type\":\n      return ((pinnedReturn: string | undefined) => pinnedReturn)(\n        \"type\" in selector ? selector.type : undefined,\n      );",
+    "replace": "    case \"type\":\n      return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);",
+    "intent": "Drop the work type from a transition so another type matches the selector.",
+    "author": "durability lane"
+  },
+  {
+    "id": "retry-cancelled-run-as-transient",
+    "source": "src/agentWork/retryPolicy.ts",
+    "find": "  if (isCancelAbortError(error))\n    return ((pinnedReturn: RetryDisposition) => pinnedReturn)(\"terminal\");",
+    "replace": "  if (false)\n    return ((pinnedReturn: RetryDisposition) => pinnedReturn)(\"terminal\");",
+    "intent": "Retry a cancelled run instead of ending it.",
+    "author": "durability lane"
+  },
+  {
+    "id": "retry-git-auth-as-transient",
+    "source": "src/agentWork/retryPolicy.ts",
+    "find": "  if (gitFailureKind === \"auth\" || gitFailureKind === \"missing_ref\")\n    return ((pinnedReturn: RetryDisposition) => pinnedReturn)(\"terminal\");",
+    "replace": "  if (gitFailureKind === \"missing_ref\")\n    return ((pinnedReturn: RetryDisposition) => pinnedReturn)(\"terminal\");",
+    "intent": "Retry a workspace whose Git authentication cannot succeed.",
+    "author": "durability lane"
+  },
+  {
+    "id": "replay-new-blocking-partial-summary-as-comment",
+    "source": "src/agentWork/reviewVerdict.ts",
+    "find": "const partial = params.kind === \"partial\" && params.conclusion !== \"failure\";",
+    "replace": "const partial = params.kind === \"partial\";",
+    "intent": "Restore dependence on an optional partial reason for replaying a blocker.",
+    "author": "durability lane"
+  },
+  {
+    "id": "list-exhausted-ci-source-once-more",
+    "source": "src/agentWork/prHeadCiState.ts",
+    "find": "(state.unknownReadCount ?? 0) >= UNKNOWN_CI_READ_LIMIT",
+    "replace": "(state.unknownReadCount ?? 0) > UNKNOWN_CI_READ_LIMIT",
+    "intent": "Allow an unknown CI source to retry after all three reads.",
+    "author": "durability lane"
+  },
+  {
+    "id": "replace-selected-verdict-on-reclose",
+    "source": "src/agentWork/publishRecordRepository.ts",
+    "find": "         AND NOT (publish_records.detail ? 'selectedOwnVerdict')",
+    "replace": "         AND TRUE",
+    "intent": "Let a later close replace the verdict an earlier close already selected.",
+    "author": "durability lane"
+  },
+  {
+    "id": "accept-conflicting-ask-usage",
+    "source": "src/agentWork/askQuota.ts",
+    "find": "if (numberValue(prior.provider_tokens_used) !== actualTokens) {",
+    "replace": "if (false) {",
+    "intent": "Treat a different total for the same execution as an identical replay.",
+    "author": "durability lane"
+  },
+  {
+    "id": "lock-ci-state-of-every-head",
+    "source": "src/agentWork/prHeadCiState.ts",
+    "find": "    `SELECT checks, truncated, version, rollup\n       FROM pr_head_ci_state\n      WHERE owner = $1 AND repo = $2 AND head_sha = $3\n      FOR UPDATE`,",
+    "replace": "    `SELECT checks, truncated, version, rollup\n       FROM pr_head_ci_state\n      WHERE owner = $1 AND repo = $2 AND ($3::text IS NOT NULL)\n      FOR UPDATE`,",
+    "intent": "Merge a head's CI fact into another head's row by locking without the head identity.",
+    "author": "durability lane"
+  },
+  {
+    "id": "update-ci-state-of-every-head",
+    "source": "src/agentWork/prHeadCiState.ts",
+    "find": "            version = $6,\n            truncated = $7,\n            updated_at = now()\n      WHERE owner = $1 AND repo = $2 AND head_sha = $3`,",
+    "replace": "            version = $6,\n            truncated = $7,\n            updated_at = now()\n      WHERE owner = $1 AND repo = $2 AND ($3::text IS NOT NULL)`,",
+    "intent": "Write one head's merged CI facts and revision over every head of the repository.",
+    "author": "durability lane"
+  }
+]

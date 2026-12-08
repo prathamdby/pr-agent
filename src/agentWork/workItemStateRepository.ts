@@ -259,7 +259,7 @@ export async function claimWorkForExecution(
     to: "running",
     unlessCancelRequested: true,
     fence: typeof leaseEpoch === "number" ? { kind: "lease", epoch: leaseEpoch } : unleasedFence(),
-    executionEpoch: leaseEpoch ?? null,
+    stampExecutionEpoch: true,
     returning: ["created_at", "started_at", "attempt_count", "prior_status"],
   });
   const row = claimed.rows[0];

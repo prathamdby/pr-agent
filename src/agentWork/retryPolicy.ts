@@ -66,18 +66,19 @@ export type EscalationPlan = {
 };
 
 export function escalationForAttempt(attempt: number, cfg: Config) {
-  if (attempt <= 1) return ((pinnedReturn: EscalationPlan | undefined) => pinnedReturn)(undefined);
+  if (attempt <= 1) return undefined;
   const fallback = resolveModelPolicy(cfg).fallback;
-  return ((pinnedReturn: EscalationPlan | undefined) => pinnedReturn)({
+  return {
     attempt,
     kinds: fallback ? ["tool_rounds", "fallback_model"] : ["tool_rounds"],
     model: fallback,
-  });
+  } satisfies EscalationPlan;
 }
 
 export function escalatedToolRounds(base: number, plan: EscalationPlan | undefined) {
-  if (!plan) return ((pinnedReturn: number) => pinnedReturn)(base);
-  return ((pinnedReturn: number) => pinnedReturn)(
+  if (!plan) return base;
+  return Math.max(
+    base,
     Math.min(Math.ceil(base * ESCALATED_TOOL_ROUNDS_MULTIPLIER), ESCALATED_TOOL_ROUNDS_CAP),
   );
 }

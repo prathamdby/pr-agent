@@ -775,12 +775,14 @@ describe("schedulePushFollowUp", () => {
         rowCount: 1,
         rows: [{ payload: { mode: "review", source: "slash", pushFollowUp: followUp } }],
       })
-      .mockResolvedValueOnce({ rowCount: 1, rows: [{ replacement_id: "child-1" }] })
       .mockResolvedValue({ rowCount: 1, rows: [] });
     const pool = fakePool(query);
     const { result, calls, send, boss } = await schedule(parent(), pool);
 
-    expect(result).toMatchObject({ kind: "rescheduled", replacementWorkItemId: "child-1" });
+    expect(result).toMatchObject({
+      kind: "rescheduled",
+      replacementWorkItemId: expect.any(String),
+    });
     expect(send).toHaveBeenCalled();
     const sendCount = send.mock.calls.length;
     if (result == null) throw new Error("expected a follow-up");
@@ -791,7 +793,17 @@ describe("schedulePushFollowUp", () => {
       String(call[0]).includes("INSERT INTO agent_work_items"),
     );
     const params = insert?.[1];
-    expect(params?.[0]).toEqual(expect.any(String));
+    const marker = query.mock.calls.find((call) =>
+      String(call[0]).includes("SET payload = payload ||"),
+    );
+    expect(JSON.parse(String(marker?.[1]?.[1]))).toEqual({
+      pushFollowUp: {
+        webhookEventId: "evt-1",
+        replacementWorkItemId: result.replacementWorkItemId,
+        state: "pending-enqueue",
+      },
+    });
+    expect(params?.[0]).toBe(result.replacementWorkItemId);
     expect(params?.[1]).toBe("evt-1");
     expect(params?.[6]).toBe(DEFERRED_HEAD_SHA);
     const stored = JSON.parse(String(params?.[9]));

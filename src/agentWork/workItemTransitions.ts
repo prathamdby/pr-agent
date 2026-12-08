@@ -91,7 +91,7 @@ export type TransitionSelector =
 
 export type TransitionSpec<K extends TransitionColumn> = {
   readonly selector: TransitionSelector;
-  readonly from: readonly WorkStatus[];
+  readonly from: readonly [WorkStatus, ...WorkStatus[]];
   readonly to: WorkStatus;
   readonly unlessCancelRequested?: boolean;
   readonly fence: WriteFence;
@@ -99,7 +99,7 @@ export type TransitionSpec<K extends TransitionColumn> = {
   readonly lastError?: string;
   readonly requestCancel?: boolean;
   readonly payloadPatch?: string;
-  readonly executionEpoch?: number | null;
+  readonly stampExecutionEpoch?: boolean;
   readonly keepCompletedAt?: boolean;
   readonly lockPrior?: { readonly id: string };
   readonly returning?: readonly K[];
@@ -156,9 +156,9 @@ function statusLiteral(status: WorkStatus) {
   return ((pinnedReturn: string) => pinnedReturn)(`'${status}'`);
 }
 
-function statusPredicate(from: readonly WorkStatus[]) {
+function statusPredicate(from: readonly [WorkStatus, ...WorkStatus[]]) {
   const [only, ...rest] = from;
-  if (only != null && rest.length === 0)
+  if (rest.length === 0)
     return ((pinnedReturn: string) => pinnedReturn)(`w.status = ${statusLiteral(only)}`);
   return ((pinnedReturn: string) => pinnedReturn)(
     `w.status IN (${from.map(statusLiteral).join(", ")})`,
@@ -178,11 +178,9 @@ export async function transition<K extends TransitionColumn = never>(
   const assignments = [`status = ${statusLiteral(spec.to)}`];
   const stamp = TARGET_STAMP[spec.to];
   if (stamp === "started") assignments.push("started_at = COALESCE(w.started_at, now())");
-  if (spec.executionEpoch !== undefined) {
-    assignments.push(
-      `execution_epoch = COALESCE(${bind(spec.executionEpoch)}::bigint, w.execution_epoch)`,
-    );
-  }
+  const leaseParam = spec.fence.kind === "lease" ? bind(spec.fence.epoch) : undefined;
+  if (spec.stampExecutionEpoch && leaseParam !== undefined)
+    assignments.push(`execution_epoch = ${leaseParam}::bigint`);
   if (spec.requestCancel) {
     assignments.push("cancel_requested_at = COALESCE(w.cancel_requested_at, now())");
   }
@@ -225,9 +223,7 @@ export async function transition<K extends TransitionColumn = never>(
   if (spec.unlessCancelRequested) predicates.push("w.cancel_requested_at IS NULL");
   const extra = [
     spec.where?.(bind),
-    spec.fence.kind === "lease" && spec.executionEpoch === undefined
-      ? leaseFenceSql("w.id", bind(spec.fence.epoch))
-      : undefined,
+    leaseParam === undefined ? undefined : leaseFenceSql("w.id", leaseParam),
   ].filter((fragment) => fragment !== undefined);
 
   const returning = (spec.returning ?? []).map((column) =>

@@ -482,8 +482,13 @@ export async function schedulePushFollowUp(args: {
         | (StaleReviewRescheduleResult | null)
         | Promise<StaleReviewRescheduleResult | null>,
     ) => pinnedReturn)(null);
-  const created = await createPushFollowUpWorkItem(args.pool, args.item, leaseEpoch, args.boss);
-  if (created == null)
+  const replacementWorkItemId = await createPushFollowUpWorkItem(
+    args.pool,
+    args.item,
+    leaseEpoch,
+    args.boss,
+  );
+  if (replacementWorkItemId == null)
     return ((
       pinnedReturn:
         | (StaleReviewRescheduleResult | null)
@@ -495,7 +500,7 @@ export async function schedulePushFollowUp(args: {
     pr: args.item.prNumber,
     reviewLens: args.item.reviewLens,
     previousWorkItemId: args.item.id,
-    replacementWorkItemId: created.replacementWorkItemId,
+    replacementWorkItemId,
     previousHeadSha: args.item.headSha,
     replacementHeadSha: DEFERRED_HEAD_SHA,
   });
@@ -505,7 +510,7 @@ export async function schedulePushFollowUp(args: {
       | Promise<StaleReviewRescheduleResult | null>,
   ) => pinnedReturn)({
     kind: "rescheduled",
-    replacementWorkItemId: created.replacementWorkItemId,
+    replacementWorkItemId,
     afterComplete: async () => {},
   });
 }
@@ -516,108 +521,81 @@ async function createPushFollowUpWorkItem(
   leaseEpoch: number,
   boss: PgBoss,
 ) {
-  return ((
-    pinnedReturn:
-      | ({ replacementWorkItemId: string; webhookEventId: string } | null)
-      | Promise<{ replacementWorkItemId: string; webhookEventId: string } | null>,
-  ) => pinnedReturn)(
-    inTransaction(pool, async (client) => {
-      await acquireAutoWorkIntakeLock(client, { kind: "review", resourceKey: item.resourceKey });
-      const lifecycle = await loadReviewLifecycle(client, item.resourceKey);
-      if (lifecycle?.state === "closed" || lifecycle?.state === "merged") return null;
-      try {
-        await lockPrActorLeaseForUpdate(client, item.id, leaseEpoch);
-      } catch (error) {
-        if (isAppError(error) && error.code === "agent_work.pr_actor_lease_lost") return null;
-        throw error;
-      }
-      const parent = await client.query<{ payload: unknown }>(
-        `SELECT payload FROM agent_work_items
+  return inTransaction(pool, async (client) => {
+    await acquireAutoWorkIntakeLock(client, { kind: "review", resourceKey: item.resourceKey });
+    const lifecycle = await loadReviewLifecycle(client, item.resourceKey);
+    if (lifecycle?.state === "closed" || lifecycle?.state === "merged") return undefined;
+    try {
+      await lockPrActorLeaseForUpdate(client, item.id, leaseEpoch);
+    } catch (error) {
+      if (isAppError(error) && error.code === "agent_work.pr_actor_lease_lost") return undefined;
+      throw error;
+    }
+    const parent = await client.query<{ payload: unknown }>(
+      `SELECT payload FROM agent_work_items
         WHERE id = $1
           AND status = 'running'
           AND cancel_requested_at IS NULL
         FOR UPDATE`,
-        [item.id],
-      );
-      if ((parent.rowCount ?? 0) === 0) return null;
-      const payload = parseWorkItemPayload("review", parent.rows[0].payload);
-      if (payload.source !== "slash" || payload.staleHeadReplacement != null) return null;
-      const followUp = payload.pushFollowUp;
-      if (followUp == null) return null;
-      if (followUp.state === "enqueued" && followUp.replacementWorkItemId != null) {
-        return {
-          replacementWorkItemId: followUp.replacementWorkItemId,
+      [item.id],
+    );
+    if (parent.rows[0] === undefined) return undefined;
+    const payload = parseWorkItemPayload("review", parent.rows[0].payload);
+    if (payload.source !== "slash" || payload.staleHeadReplacement != null) return undefined;
+    const followUp = payload.pushFollowUp;
+    if (followUp === undefined) return undefined;
+    if (followUp.state === "enqueued" && followUp.replacementWorkItemId != null)
+      return followUp.replacementWorkItemId;
+
+    const replacementWorkItemId = followUp.replacementWorkItemId ?? crypto.randomUUID();
+    if (followUp.replacementWorkItemId === undefined) {
+      const marker = JSON.stringify({
+        pushFollowUp: {
           webhookEventId: followUp.webhookEventId,
-        };
-      }
-
-      let replacementWorkItemId = followUp.replacementWorkItemId;
-      if (!replacementWorkItemId) {
-        replacementWorkItemId = crypto.randomUUID();
-        const marker = JSON.stringify({
-          pushFollowUp: {
-            webhookEventId: followUp.webhookEventId,
-            replacementWorkItemId,
-            state: "pending-enqueue",
-          } satisfies PushFollowUp,
-        });
-        const updateResult = await client.query<{ replacement_id: string }>(
-          `UPDATE agent_work_items
+          replacementWorkItemId,
+          state: "pending-enqueue",
+        } satisfies PushFollowUp,
+      });
+      await client.query(
+        `UPDATE agent_work_items
             SET payload = payload || $2::jsonb, updated_at = now()
-          WHERE id = $1
-            AND ${PUSH_FOLLOW_UP_ID_SQL} IS NULL
-        RETURNING ${PUSH_FOLLOW_UP_ID_SQL} AS replacement_id`,
-          [item.id, marker],
-        );
-        if ((updateResult.rowCount ?? 0) === 0) {
-          const refreshed = await readReviewPayload(client, item.id);
-          const persistedId = refreshed?.pushFollowUp?.replacementWorkItemId;
-          if (!persistedId) return null;
-          replacementWorkItemId = persistedId;
-        } else {
-          replacementWorkItemId = updateResult.rows[0].replacement_id;
-        }
-      }
+          WHERE id = $1`,
+        [item.id, marker],
+      );
+    }
 
-      const childPayload = pushFollowUpChildPayload(payload);
-      const inserted = await client.query<{ id: string }>(
-        `INSERT INTO agent_work_items (
+    const childPayload = pushFollowUpChildPayload(payload);
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO agent_work_items (
          id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id,
          head_sha, review_lens, resource_key, priority, payload
        )
        VALUES ($1, $2, 'review', 'auto', 'queued', $3, $4, $5, $6, $7, $8, $9, 0, $10::jsonb)
        ON CONFLICT (id) DO NOTHING
        RETURNING id`,
-        [
-          replacementWorkItemId,
-          followUp.webhookEventId,
-          item.owner,
-          item.repo,
-          item.prNumber,
-          item.installationId,
-          DEFERRED_HEAD_SHA,
-          item.reviewLens,
-          item.resourceKey,
-          JSON.stringify(childPayload),
-        ],
-      );
-      if ((inserted.rowCount ?? 0) > 0) {
-        await transferProgressCommentOwnership(client, {
-          workItemId: replacementWorkItemId,
-          resourceKey: item.resourceKey,
-          reviewLens: item.reviewLens,
-        });
-      }
-      await writePushFollowUpJobs(
-        client,
-        boss,
-        item,
+      [
         replacementWorkItemId,
         followUp.webhookEventId,
-      );
-      return { replacementWorkItemId, webhookEventId: followUp.webhookEventId };
-    }),
-  );
+        item.owner,
+        item.repo,
+        item.prNumber,
+        item.installationId,
+        DEFERRED_HEAD_SHA,
+        item.reviewLens,
+        item.resourceKey,
+        JSON.stringify(childPayload),
+      ],
+    );
+    if ((inserted.rowCount ?? 0) > 0) {
+      await transferProgressCommentOwnership(client, {
+        workItemId: replacementWorkItemId,
+        resourceKey: item.resourceKey,
+        reviewLens: item.reviewLens,
+      });
+    }
+    await writePushFollowUpJobs(client, boss, item, replacementWorkItemId, followUp.webhookEventId);
+    return replacementWorkItemId;
+  });
 }
 
 async function markPushFollowUpEnqueued(

@@ -242,6 +242,13 @@ export function parseVerificationThreadLedger(detail: unknown) {
   if (isRecord(record.threads)) {
     const threads: Record<string, VerificationThreadState> = {};
     for (const [key, value] of Object.entries(record.threads)) {
+      const rootCommentId = Number(key);
+      if (
+        !Number.isSafeInteger(rootCommentId) ||
+        rootCommentId <= 0 ||
+        String(rootCommentId) !== key
+      )
+        continue;
       const parsed = parseThreadState(value);
       if (parsed) threads[key] = parsed;
     }
