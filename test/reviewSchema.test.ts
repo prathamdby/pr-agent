@@ -6,7 +6,6 @@ import {
   formatReviewValidationError,
   cappedFindingSeverity,
   isCheckFailingSeverity,
-  isInlineSeverity,
   reviewPayloadFromFindings,
   reviewPayloadSchema,
   REVIEW_SUMMARY_SENTINEL,
@@ -32,11 +31,7 @@ function makeFinding(severity: ReviewFinding["severity"], title: string) {
 }
 
 describe("severity helpers", () => {
-  it("treats P0–P3 as inline-eligible and only P0–P2 as check-failing", () => {
-    expect(isInlineSeverity("P0")).toBe(true);
-    expect(isInlineSeverity("P1")).toBe(true);
-    expect(isInlineSeverity("P2")).toBe(true);
-    expect(isInlineSeverity("P3")).toBe(true);
+  it("treats only P0–P2 as check-failing", () => {
     expect(isCheckFailingSeverity("P0", "P2")).toBe(true);
     expect(isCheckFailingSeverity("P1", "P2")).toBe(true);
     expect(isCheckFailingSeverity("P2", "P2")).toBe(true);

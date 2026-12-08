@@ -1,0 +1,114 @@
+[
+  {
+    "id": "review-diff-restore-right-hunk-overrun",
+    "source": "src/prWorkspace/reviewDiffIndex.ts",
+    "find": "    if (hunk.remaining === 0) break;\n    const last = ranges.at(-1);",
+    "replace": "    const last = ranges.at(-1);",
+    "intent": "Give a malformed hunk permission to anchor suffix lines beyond its declared right extent.",
+    "author": "Lane 6 verification author"
+  },
+  {
+    "id": "review-diff-restore-added-header-lookalike-loss",
+    "source": "src/prWorkspace/reviewDiffIndex.ts",
+    "find": "    if (row !== \"\" && row[0] !== \"+\" && row[0] !== \" \") break;",
+    "replace": "    if (row.startsWith(\"+++ \")) break;\n    if (row !== \"\" && row[0] !== \"+\" && row[0] !== \" \") break;",
+    "intent": "Misread added source text beginning with two pluses as file metadata.",
+    "author": "Lane 6 verification author"
+  },
+  {
+    "id": "review-cap-treat-unbounded-budget-as-slots",
+    "source": "src/review/placement/reviewDiffPlacement.ts",
+    "find": "  const budget = Number.isSafeInteger(maxInlineComments) ? maxInlineComments : 0;",
+    "replace": "  const budget = maxInlineComments > 0 ? maxInlineComments : 0;",
+    "intent": "Treat a fractional or infinite budget as a real inline slot count.",
+    "author": "Integration lane author"
+  },
+  {
+    "id": "review-cap-double-spend-inline-slot",
+    "source": "src/review/placement/reviewDiffPlacement.ts",
+    "find": "    if (keys.has(key)) continue;",
+    "replace": "    // Duplicate keys spend additional slots.",
+    "intent": "Spend two slots on the same placement identity even though both report rows remain visible.",
+    "author": "Lane 6 verification author"
+  },
+  {
+    "id": "review-admit-old-head-evidence",
+    "source": "src/review/findings/evidenceValidator.ts",
+    "find": "  const reviewedLedger = ledger.headSha === headSha ? ledger : undefined;",
+    "replace": "  const reviewedLedger = ledger;",
+    "intent": "Use an old read ledger as evidence for the current head.",
+    "author": "Lane 6 verification author"
+  },
+  {
+    "id": "review-sort-lose-final-title-order",
+    "source": "src/review/findings/reviewFindingSort.ts",
+    "find": "    compareExactText(a.title, b.title)",
+    "replace": "    0",
+    "intent": "Make distinct findings at the same severity, file and span tie in input order.",
+    "author": "Lane 6 verification author"
+  },
+  {
+    "id": "review-marker-leak-objection-answer",
+    "source": "src/review/findingIdentity/findingMarker.ts",
+    "find": "body.replace(OBJECTION_ANSWER_MARKER, \"\")",
+    "replace": "body",
+    "intent": "Preserve objection-answer markers when preparing visible comment prose.",
+    "author": "Lane 6 verification author"
+  },
+  {
+    "id": "review-diff-truncated-trailing-newline",
+    "source": "src/prWorkspace/reviewDiffIndex.ts",
+    "find": "  if (rows.at(-1) === \"\") rows.pop();\n",
+    "replace": "  if (rows.at(-1) === \"\") void 0;\n",
+    "intent": "Count a truncated hunk's trailing newline as a proven context line.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-marker-accept-unsafe-row-line",
+    "source": "src/review/findingIdentity/findingMarker.ts",
+    "find": "    Number.isSafeInteger(line) ? line : undefined,",
+    "replace": "    line,",
+    "intent": "Keep a persisted row marker whose line is not a safe positive integer.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-reconcile-drop-renamed-path",
+    "source": "src/review/findingIdentity/findingReconcile.ts",
+    "find": "  if (finding.path !== observation.file && finding.previousPath !== observation.file)\n    return ((pinnedReturn: boolean) => pinnedReturn)(false);",
+    "replace": "  if (finding.path !== observation.file)\n    return ((pinnedReturn: boolean) => pinnedReturn)(false);",
+    "intent": "Forget the previous path when matching a renamed finding.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-reconcile-leak-marker-echo",
+    "source": "src/review/findingIdentity/findingReconcile.ts",
+    "find": "    title: neutralizeMarkerEcho(finding.title),",
+    "replace": "    title: finding.title,",
+    "intent": "Offer a stored marker echo back to the model as a finding title.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-validate-truncated-off-diff-anchor",
+    "source": "src/review/findings/reviewFindingValidator.ts",
+    "find": "    if (diffIndex.truncated) return null;",
+    "replace": "    if (false) return null;",
+    "intent": "Accept an unknown off-diff anchor because the file list was truncated.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-artifacts-drop-input-digest",
+    "source": "src/review/recovery/reviewArtifacts.ts",
+    "find": "          inputDigest,\n",
+    "replace": "          inputDigest: \"\",\n",
+    "intent": "Bind a stored artifact to its work-item identity but not its review inputs.",
+    "author": "Lane E1 verification author"
+  },
+  {
+    "id": "review-recovery-drop-invocation-source",
+    "source": "src/review/recovery/reviewRecoveryBinding.ts",
+    "find": "        source: input.source,\n",
+    "replace": "        source: \"auto\",\n",
+    "intent": "Allow slash-triggered runs to replay artifacts saved by automatic runs with otherwise identical inputs.",
+    "author": "Lane 6 verification author"
+  }
+]

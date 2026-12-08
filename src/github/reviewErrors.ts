@@ -1,20 +1,21 @@
 import { isCancelAbortError } from "../agent/providers/providerErrors.ts";
 import { isAppError } from "../errors/appError.ts";
 import { githubErrorMessage, isProvenInlineAnchorRejection } from "./githubErrors.ts";
-import { isKnownNoAcceptanceMutationError } from "./mutationErrorContract.ts";
+import { httpStatus } from "./httpStatus.ts";
+import { hasAcceptedMutation, isKnownNoAcceptanceMutationError } from "./mutationErrorContract.ts";
+
+const HINT_CAUSE_DEPTH = 5;
 
 function objectValue(value: unknown, key: string) {
-  if (typeof value !== "object" || value == null)
-    return ((pinnedReturn: unknown) => pinnedReturn)(undefined);
-  return ((pinnedReturn: unknown) => pinnedReturn)(Reflect.get(value, key));
+  if (typeof value !== "object" || value == null) return undefined;
+  return Reflect.get(value, key) as unknown;
 }
 
 function numericValue(value: unknown) {
-  if (typeof value === "number" && Number.isFinite(value))
-    return ((pinnedReturn: number | null) => pinnedReturn)(value);
-  if (typeof value !== "string") return ((pinnedReturn: number | null) => pinnedReturn)(null);
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return null;
   const parsed = Number(value);
-  return ((pinnedReturn: number | null) => pinnedReturn)(Number.isFinite(parsed) ? parsed : null);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 export type LineResolutionPublishErrorHint = {
@@ -24,8 +25,7 @@ export type LineResolutionPublishErrorHint = {
 
 function hintAtErrorLevel(error: unknown) {
   const errors = objectValue(objectValue(objectValue(error, "response"), "data"), "errors");
-  if (!Array.isArray(errors))
-    return ((pinnedReturn: LineResolutionPublishErrorHint | null) => pinnedReturn)(null);
+  if (!Array.isArray(errors)) return null;
 
   for (const detail of errors) {
     const path = objectValue(detail, "path");
@@ -34,60 +34,65 @@ function hintAtErrorLevel(error: unknown) {
     if (typeof path === "string" && path.length > 0) hint.path = path;
     const parsedLine = numericValue(line);
     if (parsedLine != null) hint.line = parsedLine;
-    if (hint.path != null || hint.line != null)
-      return ((pinnedReturn: LineResolutionPublishErrorHint | null) => pinnedReturn)(hint);
+    if (hint.path != null || hint.line != null) return hint;
   }
-  return ((pinnedReturn: LineResolutionPublishErrorHint | null) => pinnedReturn)(null);
+  return null;
 }
 
 export function lineResolutionPublishErrorHint(error: unknown) {
   const seen = new Set<object>();
   let current: unknown = error;
-  for (let depth = 0; depth < 5 && current != null; depth += 1) {
+  for (let depth = 0; depth < HINT_CAUSE_DEPTH && current != null; depth += 1) {
     if (typeof current === "object") {
       if (seen.has(current)) break;
       seen.add(current);
     }
     const hint = hintAtErrorLevel(current);
-    if (hint != null)
-      return ((pinnedReturn: LineResolutionPublishErrorHint | null) => pinnedReturn)(hint);
+    if (hint != null) return hint;
     current = objectValue(current, "cause");
   }
-  return ((pinnedReturn: LineResolutionPublishErrorHint | null) => pinnedReturn)(null);
+  return null;
 }
 
 export function isLineResolutionPublishError(error: unknown) {
   const message = githubErrorMessage(error);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
+  return (
     /line could not be resolved/i.test(message) ||
-      /pull request review thread line.*invalid/i.test(message) ||
-      /must be part of the diff/i.test(message),
+    /pull request review thread line.*invalid/i.test(message) ||
+    /must be part of the diff/i.test(message)
+  );
+}
+
+function isReviewLineRejection(error: unknown) {
+  const responseStatus = httpStatus(objectValue(error, "response"));
+  return (
+    httpStatus(error) === 422 &&
+    (responseStatus === undefined || responseStatus === 422) &&
+    isLineResolutionPublishError(error)
   );
 }
 
 export function isInlineAnchorPublishError(error: unknown) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    isLineResolutionPublishError(error) || isProvenInlineAnchorRejection(error),
+  return (
+    !hasAcceptedMutation(error) &&
+    (isReviewLineRejection(error) || isProvenInlineAnchorRejection(error))
   );
 }
 
 export function isDefinitelyNoAcceptanceReviewError(error: unknown) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    isKnownNoAcceptanceMutationError(error) || isLineResolutionPublishError(error),
-  );
+  return isKnownNoAcceptanceMutationError(error) || isInlineAnchorPublishError(error);
 }
 
 export function publicationAttemptRejected(error: unknown) {
-  if (isCancelAbortError(error)) return ((pinnedReturn: boolean) => pinnedReturn)(false);
+  if (isCancelAbortError(error)) return false;
   if (isAppError(error)) {
     if (
       error.code === "agent_work.pr_actor_lease_lost" ||
       error.code === "operation_intent.mutation_outcome_unknown"
     ) {
-      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+      return false;
     }
-    if (error.code === "operation_intent.mutation_failed")
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
+    if (error.code === "operation_intent.mutation_failed") return true;
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(isDefinitelyNoAcceptanceReviewError(error));
+  return isDefinitelyNoAcceptanceReviewError(error);
 }

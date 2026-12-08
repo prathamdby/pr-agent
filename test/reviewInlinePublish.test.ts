@@ -41,7 +41,9 @@ describe("publishInlineReviewComments", () => {
     let callCount = 0;
     const prSurface = surfaceWithPublish(async () => {
       callCount += 1;
-      if (callCount === 1) throw new Error("Line could not be resolved");
+      if (callCount === 1) {
+        throw Object.assign(new Error("Line could not be resolved"), { status: 422 });
+      }
       return { reviewId: 9, reviewUrl: "https://example.com/review/9" };
     });
 
@@ -72,6 +74,7 @@ describe("publishInlineReviewComments", () => {
       callCount += 1;
       if (callCount === 1) {
         throw {
+          status: 422,
           message: "Line could not be resolved",
           response: { data: { errors: [{ path: "src/a.ts", line: 1 }] } },
         };
@@ -354,5 +357,32 @@ describe("publishInlineReviewComments", () => {
         renderCommentBody: (placement) => placement.finding.title,
       }),
     ).rejects.toThrow("rate limited");
+  });
+
+  it.each([
+    { status: 503, accepted: true },
+    { status: 502 },
+    { status: 422, accepted: true },
+    { status: 422, response: { status: 503 } },
+    { code: "ETIMEDOUT" },
+  ])("does not resend an inline batch on ambiguous line text (%j)", async (fields) => {
+    const error = Object.assign(new Error("Line could not be resolved"), fields);
+    const prSurface = surfaceWithPublish(async () => {
+      throw error;
+    });
+
+    await expect(
+      publishInlineReviewComments({
+        prSurface,
+        renderReviewBody: () => "pointer",
+        event: "COMMENT",
+        inlinePlacements: [
+          placement(finding("P1", "src/a.ts", 1)),
+          placement(finding("P2", "src/b.ts", 2)),
+        ],
+        renderCommentBody: (placement) => placement.finding.title,
+      }),
+    ).rejects.toBe(error);
+    expect(prSurface.publishThreadBatch).toHaveBeenCalledTimes(1);
   });
 });

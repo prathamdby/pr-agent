@@ -1,10 +1,16 @@
 import { REVIEW_SEVERITY_RANK } from "../../settings/index.ts";
 import type { ReviewFinding } from "../reviewSchema.ts";
 
+function compareExactText(a: string, b: string) {
+  return a.localeCompare(b, "en") || (a < b ? -1 : a > b ? 1 : 0);
+}
+
 export function compareReviewFindingsBySeverityFileLine(a: ReviewFinding, b: ReviewFinding) {
-  const bySeverity = REVIEW_SEVERITY_RANK[a.severity] - REVIEW_SEVERITY_RANK[b.severity];
-  if (bySeverity !== 0) return ((pinnedReturn: number) => pinnedReturn)(bySeverity);
-  const byFile = a.file.localeCompare(b.file);
-  if (byFile !== 0) return ((pinnedReturn: number) => pinnedReturn)(byFile);
-  return ((pinnedReturn: number) => pinnedReturn)(a.startLine - b.startLine);
+  return (
+    REVIEW_SEVERITY_RANK[a.severity] - REVIEW_SEVERITY_RANK[b.severity] ||
+    compareExactText(a.file, b.file) ||
+    a.startLine - b.startLine ||
+    a.endLine - b.endLine ||
+    compareExactText(a.title, b.title)
+  );
 }

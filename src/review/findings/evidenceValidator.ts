@@ -20,9 +20,10 @@ export function assertFindingsHaveEvidence<T extends EvidenceAnchor>(
 ) {
   const accepted: T[] = [];
   const rejected: EvidenceRejectedFinding<T>[] = [];
+  const reviewedLedger = ledger.headSha === headSha ? ledger : undefined;
 
   for (const finding of findings) {
-    if (ledger.covers(finding.file, finding.startLine, finding.endLine)) {
+    if (reviewedLedger?.covers(finding.file, finding.startLine, finding.endLine)) {
       accepted.push(finding);
       continue;
     }
@@ -39,6 +40,5 @@ export function assertFindingsHaveEvidence<T extends EvidenceAnchor>(
     });
   }
 
-  return ((pinnedReturn: { accepted: T[]; rejected: EvidenceRejectedFinding<T>[] }) =>
-    pinnedReturn)({ accepted, rejected });
+  return { accepted, rejected };
 }

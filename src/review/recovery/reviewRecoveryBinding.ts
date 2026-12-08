@@ -16,9 +16,7 @@ export function reviewRecoveryBaseSha(pullRequest: unknown) {
     }),
     pullRequest,
   );
-  return ((pinnedReturn: string | null) => pinnedReturn)(
-    parsed.success ? parsed.output.base.sha : null,
-  );
+  return parsed.success ? parsed.output.base.sha : null;
 }
 
 export async function reviewRecoveryModelApis(cfg: Config, escalation?: EscalationPlan) {
@@ -34,12 +32,7 @@ export async function reviewRecoveryModelApis(cfg: Config, escalation?: Escalati
   return Object.fromEntries(
     await Promise.all(
       Object.entries(assignments).map(async ([role, assignment]) => {
-        if (!assignment)
-          return ((
-            pinnedReturn:
-              | readonly [string, string | null]
-              | Promise<readonly [string, string | null]>,
-          ) => pinnedReturn)([role, null]);
+        if (!assignment) return [role, null] as const;
         const key = `${assignment.provider}/${assignment.model}`;
         let api = selected.get(key);
         if (!api) {
@@ -50,11 +43,7 @@ export async function reviewRecoveryModelApis(cfg: Config, escalation?: Escalati
           });
           selected.set(key, api);
         }
-        return ((
-          pinnedReturn:
-            | readonly [string, string | null]
-            | Promise<readonly [string, string | null]>,
-        ) => pinnedReturn)([role, await api]);
+        return [role, await api] as const;
       }),
     ),
   );

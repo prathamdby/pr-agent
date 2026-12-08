@@ -24,37 +24,51 @@ export type InlinePublishResult<TPlacement extends InlinePlacement = InlinePlace
   lineResolutionFallback: boolean;
 };
 
-function inlineCommentsFromPlacements<TPlacement extends InlinePlacement>(
+type AttemptedPlacement<TPlacement extends InlinePlacement> = TPlacement & {
+  readonly inlineLine: number;
+};
+
+function attemptablePlacements<TPlacement extends InlinePlacement>(
   placements: readonly TPlacement[],
+) {
+  return placements.filter(
+    (placement): placement is AttemptedPlacement<TPlacement> =>
+      placement.inlinePosted && placement.inlineLine != null,
+  );
+}
+
+function inlineCommentsFromPlacements<TPlacement extends InlinePlacement>(
+  placements: readonly AttemptedPlacement<TPlacement>[],
   renderCommentBody: (placement: TPlacement) => string,
   commentByPlacement: Map<InlinePlacement, InlineReviewComment>,
 ) {
-  return ((pinnedReturn: InlineReviewComment[]) => pinnedReturn)(
-    placements.flatMap((placement) => {
-      if (!placement.inlinePosted || placement.inlineLine == null) return [];
-      const cached = commentByPlacement.get(placement);
-      if (cached) return [cached];
-      const comment = {
-        path: placement.finding.file,
-        line: placement.inlineLine,
-        side: "RIGHT" as const,
-        body: renderCommentBody(placement),
-      };
-      commentByPlacement.set(placement, comment);
-      return [comment];
-    }),
-  );
+  const comments: InlineReviewComment[] = [];
+  for (const placement of placements) {
+    const cached = commentByPlacement.get(placement);
+    if (cached) {
+      comments.push(cached);
+      continue;
+    }
+    const comment = {
+      path: placement.finding.file,
+      line: placement.inlineLine,
+      side: "RIGHT" as const,
+      body: renderCommentBody(placement),
+    };
+    commentByPlacement.set(placement, comment);
+    comments.push(comment);
+  }
+  return comments;
 }
 
 function matchesLineResolutionHint(
   placement: InlinePlacement,
   hint: LineResolutionPublishErrorHint,
 ) {
-  if (hint.path != null && placement.finding.file !== hint.path)
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (hint.line != null && placement.inlineLine !== hint.line)
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(hint.path != null || hint.line != null);
+  const namesSomething = hint.path != null || hint.line != null;
+  const pathMatches = hint.path == null || placement.finding.file === hint.path;
+  const lineMatches = hint.line == null || placement.inlineLine === hint.line;
+  return namesSomething && pathMatches && lineMatches;
 }
 
 function hintedLineResolutionDrop<TPlacement extends InlinePlacement>(
@@ -62,37 +76,24 @@ function hintedLineResolutionDrop<TPlacement extends InlinePlacement>(
   error: unknown,
 ) {
   const hint = lineResolutionPublishErrorHint(error);
-  if (hint != null) {
-    const matches = placements.filter((placement) => matchesLineResolutionHint(placement, hint));
-    if (matches.length === 1)
-      return ((pinnedReturn: TPlacement[] | undefined) => pinnedReturn)(matches);
-  }
-  return ((pinnedReturn: TPlacement[] | undefined) => pinnedReturn)(undefined);
+  if (hint == null) return undefined;
+  const matches = placements.filter((placement) => matchesLineResolutionHint(placement, hint));
+  return matches.length === 1 ? matches : undefined;
 }
 
-function fallbackLineResolutionDrop<TPlacement extends InlinePlacement>(
-  placements: readonly TPlacement[],
-  dropOrder: readonly TPlacement[],
-) {
-  const active = new Set(placements);
-  for (const placement of dropOrder) {
-    if (!active.has(placement)) continue;
-    return ((pinnedReturn: TPlacement[]) => pinnedReturn)([placement]);
-  }
-  return ((pinnedReturn: TPlacement[]) => pinnedReturn)([]);
+function leastImportantLine<TPlacement extends InlinePlacement>(placements: readonly TPlacement[]) {
+  const [least] = placements.toSorted((a, b) =>
+    compareReviewFindingsBySeverityFileLine(b.finding, a.finding),
+  );
+  return least == null ? [] : [least];
 }
 
 export async function publishInlineReviewComments<TPlacement extends InlinePlacement>(
   params: InlinePublishParams<TPlacement>,
 ) {
-  let attemptPlacements = params.inlinePlacements.filter(
-    (placement) => placement.inlinePosted && placement.inlineLine != null,
-  );
+  let attemptPlacements = attemptablePlacements(params.inlinePlacements);
   const anchorDroppedPlacements: TPlacement[] = [];
   const commentByPlacement = new Map<InlinePlacement, InlineReviewComment>();
-  const dropOrder = [...attemptPlacements].toSorted((a, b) =>
-    compareReviewFindingsBySeverityFileLine(b.finding, a.finding),
-  );
 
   while (attemptPlacements.length > 0) {
     const comments = inlineCommentsFromPlacements(
@@ -120,17 +121,10 @@ export async function publishInlineReviewComments<TPlacement extends InlinePlace
         throw error;
       }
       const hintedDrop = hintedLineResolutionDrop(attemptPlacements, error);
-      const dropped = hintedDrop ?? fallbackLineResolutionDrop(attemptPlacements, dropOrder);
-      if (dropped.length === 0) {
-        break;
-      }
+      const dropped = hintedDrop ?? leastImportantLine(attemptPlacements);
       const droppedSet = new Set(dropped);
       for (const placement of dropped) {
-        anchorDroppedPlacements.push({
-          ...placement,
-          inlinePosted: false,
-          inlineLine: placement.inlineLine,
-        });
+        anchorDroppedPlacements.push({ ...placement, inlinePosted: false });
       }
       attemptPlacements = attemptPlacements.filter((placement) => !droppedSet.has(placement));
     }

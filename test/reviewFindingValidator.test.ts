@@ -182,7 +182,7 @@ describe("validateReviewPayload", () => {
       files: [
         {
           filename: "src/x.ts",
-          patch: ["@@ -10,2 +10,0 @@", " context", "-deleted line"].join("\n"),
+          patch: ["@@ -10,2 +9,0 @@", "-first deleted line", "-second deleted line"].join("\n"),
         },
       ],
     });

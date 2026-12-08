@@ -12,7 +12,7 @@ import {
   type InlinePlacement,
 } from "../placement/reviewDiffPlacement.ts";
 import { derivedFindingId, mintFindingId } from "../findingIdentity/findingMarker.ts";
-import { isInlineSeverity, type ReviewFinding, type ReviewPayload } from "../reviewSchema.ts";
+import type { ReviewFinding, ReviewPayload } from "../reviewSchema.ts";
 import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
 import type { EvidenceLedger } from "./evidenceLedger.ts";
 import { assertFindingsHaveEvidence } from "./evidenceValidator.ts";
@@ -174,9 +174,7 @@ export function prepareFindingsForPublish(params: {
     summaryOnly: placements.filter((placement) => !placement.inlinePosted),
     dropped: {
       inlineCommentCapExcluded: inlineCap.inlineCommentCapExcluded,
-      anchorUnresolved: placements.filter(
-        (placement) => isInlineSeverity(placement.finding.severity) && placement.inlineLine == null,
-      ).length,
+      anchorUnresolved: placements.filter((placement) => placement.inlineLine == null).length,
     },
   });
 }

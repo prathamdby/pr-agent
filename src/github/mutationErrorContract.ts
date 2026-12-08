@@ -1,42 +1,41 @@
-import { httpStatus } from "./httpStatus.ts";
 import { isAppError } from "../errors/appError.ts";
+import { isRecord } from "../util/typeGuards.ts";
 import { isProvenInlineAnchorRejection } from "./githubErrors.ts";
+import { httpStatus } from "./httpStatus.ts";
+
+const rejectedClientStatuses = new Set<number | undefined>([400, 401, 403, 404]);
+
+function hasAcceptanceMarker(value: unknown, accepted: boolean) {
+  return isRecord(value) && (value.accepted === accepted || value.mutationAccepted === accepted);
+}
+
+export function hasAcceptedMutation(error: unknown) {
+  const seen = new Set<object>();
+  for (let current = error; isRecord(current) && !seen.has(current); current = current.cause) {
+    seen.add(current);
+    const response = isRecord(current.response) ? current.response : undefined;
+    if (
+      [current, current.data, response, response?.data].some((value) =>
+        hasAcceptanceMarker(value, true),
+      ) ||
+      (isAppError(current) && hasAcceptanceMarker(current.context, true))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function isKnownNoAcceptanceMutationError(error: unknown) {
-  if (isProvenInlineAnchorRejection(error)) return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  if (
-    isAppError(error) &&
-    error.code === "github.review_thread_resolution_denied" &&
-    error.context.mutationAccepted === false
-  ) {
-    return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  }
-  if (typeof error !== "object" || error == null)
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (
-    ("accepted" in error && error.accepted === false) ||
-    ("mutationAccepted" in error && error.mutationAccepted === false)
-  )
-    return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  const response: unknown = "response" in error ? error.response : undefined;
-  if (typeof response === "object" && response != null) {
-    if (
-      ("accepted" in response && response.accepted === false) ||
-      ("mutationAccepted" in response && response.mutationAccepted === false)
-    ) {
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
-    }
-    const data: unknown = "data" in response ? response.data : undefined;
-    if (typeof data === "object" && data != null) {
-      if (
-        ("accepted" in data && data.accepted === false) ||
-        ("mutationAccepted" in data && data.mutationAccepted === false)
-      )
-        return ((pinnedReturn: boolean) => pinnedReturn)(true);
-    }
-  }
-  const status = httpStatus(error);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    status === 400 || status === 401 || status === 403 || status === 404,
+  if (!isRecord(error) || hasAcceptedMutation(error)) return false;
+
+  const response = isRecord(error.response) ? error.response : undefined;
+  return (
+    [error, response, response?.data].some((value) => hasAcceptanceMarker(value, false)) ||
+    (isAppError(error) &&
+      error.code === "github.review_thread_resolution_denied" &&
+      error.context.mutationAccepted === false) ||
+    rejectedClientStatuses.has(httpStatus(error)) ||
+    isProvenInlineAnchorRejection(error)
   );
 }

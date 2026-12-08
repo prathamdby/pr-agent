@@ -14,89 +14,46 @@ export type CachedPrDiffIndex = {
 };
 
 export function createCachedPrDiffIndex() {
-  return ((pinnedReturn: CachedPrDiffIndex) => pinnedReturn)({
+  const index: CachedPrDiffIndex = {
     truncated: false,
     files: new Map(),
     listPullRequestFilesIngested: false,
-  });
+  };
+  return index;
 }
 
 const DIFF_HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 
 export function parseCommentableRightLineRanges(patch: string) {
   const ranges: CommentableRightLineRanges = [];
-  let rightLine = 0;
-  let range: [number, number] | undefined;
-
-  const addCommentableLine = (line: number) => {
-    if (!range) {
-      range = [line, line];
-      return;
-    }
-    if (line === range[1] + 1) {
-      range[1] = line;
-      return;
-    }
-    ranges.push(range);
-    range = [line, line];
-  };
-
-  const finishRanges = () => {
-    if (range) {
-      ranges.push(range);
-    }
-    return ranges;
-  };
-
-  if (patch === "") return ((pinnedReturn: CommentableRightLineRanges) => pinnedReturn)(ranges);
-
-  const lines = patch.endsWith("\n") ? patch.slice(0, -1).split("\n") : patch.split("\n");
-  let seenHunk = false;
-  let rightLinesRemaining = 0;
-
-  for (const rawLine of lines) {
-    if (rawLine.startsWith("@@")) {
-      const hunkMatch = rawLine.match(DIFF_HUNK_RE);
-      if (!hunkMatch)
-        return ((pinnedReturn: CommentableRightLineRanges) => pinnedReturn)(finishRanges());
-      rightLine = Number(hunkMatch[1]);
-      rightLinesRemaining = Number(hunkMatch[2] ?? "1");
-      seenHunk = true;
+  const rows = patch.split("\n");
+  if (rows.at(-1) === "") rows.pop();
+  let hunk: { next: number; remaining: number } | undefined;
+  for (const row of rows) {
+    if (row.startsWith("@@")) {
+      const header = DIFF_HUNK_RE.exec(row);
+      if (header == null) break;
+      const next = Number(header[1]);
+      const remaining = Number(header[2] ?? "1");
+      if (
+        !Number.isSafeInteger(remaining) ||
+        (remaining > 0 && (next < 1 || !Number.isSafeInteger(next + (remaining - 1))))
+      )
+        break;
+      hunk = { next, remaining };
       continue;
     }
-    if (!seenHunk) {
-      continue;
-    }
-    if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
-      addCommentableLine(rightLine);
-      rightLine++;
-      rightLinesRemaining--;
-      continue;
-    }
-    if (rawLine.startsWith(" ")) {
-      addCommentableLine(rightLine);
-      rightLine++;
-      rightLinesRemaining--;
-      continue;
-    }
-    if (rawLine.length === 0) {
-      if (rightLinesRemaining > 0) {
-        addCommentableLine(rightLine);
-        rightLine++;
-        rightLinesRemaining--;
-      }
-      continue;
-    }
-    if (rawLine.startsWith("-") && !rawLine.startsWith("---")) {
-      continue;
-    }
-    if (rawLine.startsWith("\\")) {
-      continue;
-    }
-    return ((pinnedReturn: CommentableRightLineRanges) => pinnedReturn)(finishRanges());
+    if (!hunk || row.startsWith("-") || row.startsWith("\\")) continue;
+    if (row === "" && hunk.remaining === 0) continue;
+    if (row !== "" && row[0] !== "+" && row[0] !== " ") break;
+    if (hunk.remaining === 0) break;
+    const last = ranges.at(-1);
+    if (last && last[1] + 1 === hunk.next) last[1] = hunk.next;
+    else ranges.push([hunk.next, hunk.next]);
+    hunk.next++;
+    hunk.remaining--;
   }
-
-  return ((pinnedReturn: CommentableRightLineRanges) => pinnedReturn)(finishRanges());
+  return ranges;
 }
 
 export type ListPullRequestFilesToolResult = {
@@ -138,10 +95,10 @@ export function resolveInlineAnchorLine(
   startLine: number,
   endLine: number,
 ) {
-  if (!index) return ((pinnedReturn: number | null) => pinnedReturn)(null);
-  const entry = index.files.get(file);
-  if (!entry || entry.patchOmitted || entry.commentableRightLineRanges.length === 0)
-    return ((pinnedReturn: number | null) => pinnedReturn)(null);
+  const entry = index?.files.get(file);
+  if (!entry || entry.patchOmitted || !validAnchorLine(startLine) || !validAnchorLine(endLine)) {
+    return null;
+  }
   const lo = Math.min(startLine, endLine);
   const hi = Math.max(startLine, endLine);
   let anchor: number | null = null;
@@ -152,5 +109,9 @@ export function resolveInlineAnchorLine(
       anchor = candidate;
     }
   }
-  return ((pinnedReturn: number | null) => pinnedReturn)(anchor);
+  return anchor;
+}
+
+function validAnchorLine(line: number) {
+  return Number.isSafeInteger(line) && line > 0;
 }

@@ -2,8 +2,10 @@ import { escapeCodeFence } from "../../github/markdownFormat.ts";
 import type { DescriptionPayload, DescriptionVisual } from "./descriptionSchema.ts";
 import {
   extractMermaidDiagramBody,
+  MAX_MERMAID_NODES,
   sanitizeMermaidDiagram,
   validateSanitizedMermaidFence,
+  type MermaidValidationCode,
 } from "./mermaidDiagram.ts";
 
 export function fenceLanguageForVisual(visual: DescriptionVisual) {
@@ -47,69 +49,89 @@ export function stripOuterMarkdownFence(content: string) {
   return ((pinnedReturn: string) => pinnedReturn)(body.trim());
 }
 
+export function mermaidFenceFor(content: string) {
+  const trimmed = content.trim();
+  return /^(?:`{3,}|~{3,})/.test(trimmed) ? trimmed : ["```mermaid", trimmed, "```"].join("\n");
+}
+
 export function sanitizeDescriptionVisual(visual: DescriptionVisual) {
-  const stripped = stripOuterMarkdownFence(visual.content);
   if (isMermaidVisual(visual)) {
-    const fence = ["```mermaid", stripped, "```"].join("\n");
-    const sanitizedFence = sanitizeMermaidDiagram(fence);
-    const body = extractMermaidDiagramBody(sanitizedFence || fence);
-    return ((pinnedReturn: DescriptionVisual) => pinnedReturn)({
+    const sanitized = sanitizeMermaidDiagram(mermaidFenceFor(visual.content));
+    const sanitizedVisual: DescriptionVisual = {
       ...visual,
-      content: body,
       language: "mermaid",
-    });
+      content: extractMermaidDiagramBody(sanitized) ?? sanitized,
+    };
+    return sanitizedVisual;
   }
-  return ((pinnedReturn: DescriptionVisual) => pinnedReturn)({
+  const sanitizedVisual: DescriptionVisual = {
     ...visual,
-    content: escapeCodeFence(stripped),
-  });
+    content: escapeCodeFence(stripOuterMarkdownFence(visual.content)),
+  };
+  return sanitizedVisual;
 }
 
 export function renderDescriptionVisual(visual: DescriptionVisual) {
   const language = fenceLanguageForVisual(visual);
   const body = escapeCodeFence(stripOuterMarkdownFence(visual.content));
-  return ((pinnedReturn: string) => pinnedReturn)(["```" + language, body, "```"].join("\n"));
+  const rendered: string = ["```" + language, body, "```"].join("\n");
+  return rendered;
 }
 
-export type DescriptionVisualValidationError = {
+export type DescriptionVisualValidationIssue = {
   readonly index: number;
-  readonly message: string;
+  readonly code: MermaidValidationCode;
+  readonly line: number;
+  readonly nodes?: number;
 };
 
 export function validateDescriptionVisuals(visuals: readonly DescriptionVisual[]) {
-  const issues: DescriptionVisualValidationError[] = [];
+  const issues: DescriptionVisualValidationIssue[] = [];
   visuals.forEach((visual, index) => {
-    if (!visual.content.trim()) {
-      issues.push({ index, message: `visuals[${index}] content is empty.` });
-    }
-    if (isMermaidVisual(visual)) {
-      const fence = visual.content.trim().startsWith("```mermaid")
-        ? visual.content.trim()
-        : ["```mermaid", stripOuterMarkdownFence(visual.content), "```"].join("\n");
-      const mermaidIssues = validateSanitizedMermaidFence(fence);
-      for (const issue of mermaidIssues) {
-        issues.push({
-          index,
-          message: `visuals[${index}] mermaid line ${issue.line}: ${issue.message}`,
-        });
-      }
+    if (!isMermaidVisual(visual)) return;
+    for (const issue of validateSanitizedMermaidFence(mermaidFenceFor(visual.content))) {
+      issues.push({
+        index,
+        code: issue.code,
+        line: issue.line,
+        ...(issue.nodes === undefined ? {} : { nodes: issue.nodes }),
+      });
     }
   });
-  return ((pinnedReturn: DescriptionVisualValidationError[]) => pinnedReturn)(issues);
+  return issues;
 }
 
+const MERMAID_ISSUE_REMEDY: Record<
+  MermaidValidationCode,
+  (issue: DescriptionVisualValidationIssue) => string
+> = {
+  "incomplete-fence": () => "must be one complete ```mermaid fenced block",
+  empty: () => "is empty",
+  header: () => 'first line must be "flowchart LR" (or flowchart TB / graph LR)',
+  backtick: () => "remove backticks from labels",
+  html: () => "use plain text instead of HTML",
+  directive: () => "remove Mermaid configuration and click directives",
+  "label-leading-slash": () => "quote a label that starts with /",
+  "label-slash": () => "quote a label that contains /",
+  "label-parens": () => "quote a label that contains parentheses",
+  "node-limit": (issue) =>
+    `has ${issue.nodes} nodes; keep at most ${MAX_MERMAID_NODES} and group steps`,
+  "missing-edge": () => "has nodes but no --> edges",
+};
+
 export function formatDescriptionVisualValidationError(
-  issues: readonly DescriptionVisualValidationError[],
+  issues: readonly DescriptionVisualValidationIssue[],
 ) {
-  const lines = issues.map((issue) => `- ${issue.message}`);
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [
-      "visuals validation failed:",
-      ...lines,
-      "",
-      "Repair the reported visuals. Omit visuals only when the inspected diff has no sketchable shape.",
-    ].join("\n"),
+  const lines = issues.map(
+    (issue) =>
+      `- visuals[${issue.index}] mermaid line ${issue.line} ${MERMAID_ISSUE_REMEDY[issue.code](issue)}.`,
   );
+  return [
+    "visuals validation failed:",
+    ...lines,
+    "",
+    "Repair the reported visuals. Omit visuals only when the inspected diff has no sketchable shape.",
+  ].join("\n");
 }
 
 export function enforceDescriptionVisualPayload(payload: DescriptionPayload) {

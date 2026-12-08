@@ -1,0 +1,130 @@
+[
+  {
+    "id": "lane7-review-trust-unqualified-line-text",
+    "source": "src/github/reviewErrors.ts",
+    "find": "httpStatus(error) === 422 &&",
+    "replace": "true &&",
+    "intent": "Authorize anchor repair from a text fragment in a transport error or non-422 response.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-review-ignore-accepted-anchor",
+    "source": "src/github/reviewErrors.ts",
+    "find": "    !hasAcceptedMutation(error) &&",
+    "replace": "    true &&",
+    "intent": "Repeat the inline write on a 422 even after explicit positive acceptance.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-review-ignore-contradictory-response",
+    "source": "src/github/reviewErrors.ts",
+    "find": "(responseStatus === undefined || responseStatus === 422) &&",
+    "replace": "true &&",
+    "intent": "Trust an outer 422 and line text even when the actual response status is 503.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-retry-despite-acceptance",
+    "source": "src/github/mutationErrorContract.ts",
+    "find": "  if (!isRecord(error) || hasAcceptedMutation(error)) return false;",
+    "replace": "  if (!isRecord(error)) return false;",
+    "intent": "Restore the defect where accepted writes can be repeated based on a rejection status or marker.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-forget-accepted-cause",
+    "source": "src/github/mutationErrorContract.ts",
+    "find": "current = current.cause",
+    "replace": "current = undefined",
+    "intent": "Ignore accepted mutations described by the cause of an outer rejection.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-failure-streak-survives-success",
+    "source": "src/github/rateLimitCircuit.ts",
+    "find": "    recordSuccess: () => {\n      consecutive = 0;",
+    "replace": "    recordSuccess: () => {",
+    "intent": "Count exhausted failures on both sides of a successful request as one consecutive streak.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-deny-essential-github-tools",
+    "source": "src/github/rateLimitCircuit.ts",
+    "find": "  if (ESSENTIAL_GITHUB_TOOL_NAMES.has(toolName))\n    return ((pinnedReturn: boolean) => pinnedReturn)(false);",
+    "replace": "  if (ESSENTIAL_GITHUB_TOOL_NAMES.has(toolName))\n    return ((pinnedReturn: boolean) => pinnedReturn)(true);",
+    "intent": "Block the tools that finalize or publish a run after its circuit opens.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-drop-local-trip-notification",
+    "source": "src/agent/runtime/rateLimitCircuit.ts",
+    "find": "      params.onOpened?.(kind);",
+    "replace": "      // Do not notify the run.",
+    "intent": "Leave the run's abort callback unnotified even when its circuit opens and the shared write is attempted.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-disable-triage-default",
+    "source": "src/settings/featureModes.ts",
+    "find": "export const DEFAULT_FEATURE_TRIAGE: CommandFeatureMode = \"manual\";",
+    "replace": "export const DEFAULT_FEATURE_TRIAGE: CommandFeatureMode = \"off\";",
+    "intent": "Silently disable triage commands on installations relying on their documented default.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-retry-after-lost-lease",
+    "source": "src/github/reviewErrors.ts",
+    "find": "      error.code === \"agent_work.pr_actor_lease_lost\" ||\n      error.code === \"operation_intent.mutation_outcome_unknown\"",
+    "replace": "      error.code === \"operation_intent.mutation_outcome_unknown\"",
+    "intent": "Settle a delivery as rejected after its lease was lost, even though another actor may own the write.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-retry-after-unknown-outcome",
+    "source": "src/github/reviewErrors.ts",
+    "find": "error.code === \"operation_intent.mutation_outcome_unknown\"",
+    "replace": "error.code === \"operation_intent.recovery_failed\"",
+    "intent": "Treat an unknown mutation outcome as a proven rejection and abandon exact-key recovery.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-hint-ignores-line",
+    "source": "src/github/reviewErrors.ts",
+    "find": "    if (parsedLine != null) hint.line = parsedLine;",
+    "replace": "    if (false) hint.line = parsedLine;",
+    "intent": "Drop the line from a structured 422 hint so the wrong anchor is retried.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-hint-accepts-blank-path",
+    "source": "src/github/reviewErrors.ts",
+    "find": "    if (typeof path === \"string\" && path.length > 0) hint.path = path;",
+    "replace": "    if (typeof path === \"string\") hint.path = path;",
+    "intent": "Accept an empty path as an anchor hint, hiding the real failing line.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-inline-ignores-hint-path",
+    "source": "src/review/placement/reviewInlinePublish.ts",
+    "find": "  const pathMatches = hint.path == null || placement.finding.file === hint.path;",
+    "replace": "  const pathMatches = hint.path == null;",
+    "intent": "Drop an anchor from a different file than the one the response names.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-inline-drops-important-anchor",
+    "source": "src/review/placement/reviewInlinePublish.ts",
+    "find": "compareReviewFindingsBySeverityFileLine(b.finding, a.finding)",
+    "replace": "compareReviewFindingsBySeverityFileLine(a.finding, b.finding)",
+    "intent": "Retry by dropping the most important finding instead of the least important one.",
+    "author": "resilience lane"
+  },
+  {
+    "id": "lane7-inline-retries-server-failure",
+    "source": "src/review/placement/reviewInlinePublish.ts",
+    "find": "      if (!isInlineAnchorPublishError(error)) {\n        throw error;\n      }",
+    "replace": "      if (false) {\n        throw error;\n      }",
+    "intent": "Retry an inline batch after a server failure and silently drop a real finding.",
+    "author": "resilience lane"
+  }
+]

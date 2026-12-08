@@ -107,6 +107,14 @@ export type EnforceDescriptionMapOptions = {
   readonly knownPaths?: ReadonlySet<string>;
 };
 
+export type EnforcedDescriptionMap = {
+  readonly payload: DescriptionPayload;
+  readonly strippedCount: number;
+  readonly cappedFrom?: number;
+};
+
+const enforceMapResult = (result: EnforcedDescriptionMap) => result;
+
 export function enforceDescriptionMapPayload(
   payload: DescriptionPayload,
   mode: DescriptionMapMode,
@@ -115,20 +123,8 @@ export function enforceDescriptionMapPayload(
   const maxEntries = opts.maxEntries ?? DESCRIPTION_MAP_MAX_ENTRIES;
 
   if (mode === "omit") {
-    const strippedCount = payload.prFiles?.length ?? 0;
-    if (strippedCount === 0) {
-      return ((pinnedReturn: {
-        payload: DescriptionPayload;
-        strippedCount: number;
-        cappedFrom?: number;
-      }) => pinnedReturn)({ payload, strippedCount: 0 });
-    }
-    const { prFiles: _removed, ...rest } = payload;
-    return ((pinnedReturn: {
-      payload: DescriptionPayload;
-      strippedCount: number;
-      cappedFrom?: number;
-    }) => pinnedReturn)({ payload: rest, strippedCount });
+    const { prFiles, ...rest } = payload;
+    return enforceMapResult({ payload: rest, strippedCount: prFiles?.length ?? 0 });
   }
 
   const raw = payload.prFiles ?? [];
@@ -144,18 +140,10 @@ export function enforceDescriptionMapPayload(
 
   if (files.length === 0) {
     const { prFiles: _removed, ...rest } = payload;
-    return ((pinnedReturn: {
-      payload: DescriptionPayload;
-      strippedCount: number;
-      cappedFrom?: number;
-    }) => pinnedReturn)({ payload: rest, strippedCount: 0, cappedFrom });
+    return enforceMapResult({ payload: rest, strippedCount: 0, cappedFrom });
   }
 
-  return ((pinnedReturn: {
-    payload: DescriptionPayload;
-    strippedCount: number;
-    cappedFrom?: number;
-  }) => pinnedReturn)({
+  return enforceMapResult({
     payload: { ...payload, prFiles: files },
     strippedCount: 0,
     cappedFrom,

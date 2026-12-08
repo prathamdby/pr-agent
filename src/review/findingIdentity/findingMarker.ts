@@ -181,7 +181,10 @@ function parseRowLine(value: string) {
   if (value === "-") return ((pinnedReturn: number | null | undefined) => pinnedReturn)(null);
   if (!/^[1-9]\d*$/.test(value))
     return ((pinnedReturn: number | null | undefined) => pinnedReturn)(undefined);
-  return ((pinnedReturn: number | null | undefined) => pinnedReturn)(Number(value));
+  const line = Number(value);
+  return ((pinnedReturn: number | null | undefined) => pinnedReturn)(
+    Number.isSafeInteger(line) ? line : undefined,
+  );
 }
 
 export function parseOwnedFindingRows(comment: OwnedComment, botLogin: string) {

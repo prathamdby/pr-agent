@@ -1,0 +1,106 @@
+[
+  {
+    "id": "drop-description-human-suffix",
+    "source": "src/agent/description/descriptionBodyMerge.ts",
+    "find": "  output.push(body.slice(cursor));",
+    "replace": "  if (spans.length === 0) output.push(body.slice(cursor));",
+    "intent": "Allow managed-region removal to consume author text after the last region.",
+    "author": "description lane"
+  },
+  {
+    "id": "trust-description-markers-in-fenced-content",
+    "source": "src/agent/description/descriptionBodyMerge.ts",
+    "find": "      rewindTo(boundaries, fence.boundariesBeforeOpen);",
+    "replace": "      rewindTo(boundaries, boundaries.length);",
+    "intent": "Allow a Markdown code example to claim description ownership.",
+    "author": "description lane"
+  },
+  {
+    "id": "claim-nested-description-markers",
+    "source": "src/agent/description/descriptionBodyMerge.ts",
+    "find": "      rewindTo(spans, start.spansBeforeOpen);",
+    "replace": "      rewindTo(spans, spans.length);",
+    "intent": "Treat an ambiguous nested marker as existing published output.",
+    "author": "description lane"
+  },
+  {
+    "id": "discard-description-operation-marker",
+    "source": "src/agent/description/descriptionPublishPlan.ts",
+    "find": "agentBlock: operationMarker == null ? agentBlock : `${agentBlock}\\n${operationMarker}`,",
+    "replace": "agentBlock,",
+    "intent": "Produce a body that cannot be attributed to the exact publishing operation.",
+    "author": "description lane"
+  },
+  {
+    "id": "admit-unknown-description-map-paths",
+    "source": "src/agent/description/descriptionWritingPolicy.ts",
+    "find": "files = files.filter((file) => knownPaths.has(file.filename));",
+    "replace": "files = [...files];",
+    "intent": "Apply the map cap without removing paths absent from the inspected workspace.",
+    "author": "description lane"
+  },
+  {
+    "id": "allow-html-in-mermaid-labels",
+    "source": "src/agent/description/mermaidDiagram.ts",
+    "find": "if (/<(?:[!?]|\\/?[A-Za-z])/.test(body)) {",
+    "replace": "if (false) {",
+    "intent": "Restore acceptance of HTML in a Mermaid diagram.",
+    "author": "description lane"
+  },
+  {
+    "id": "ignore-trailing-mermaid-fence-content",
+    "source": "src/agent/description/mermaidDiagram.ts",
+    "find": "  if (lines.some((line) => CODE_FENCE_LINE.test(line))) return null;",
+    "replace": "  const earlyClose = lines.findIndex((line) => line.trim() === \"```\");\n  if (earlyClose >= 0) lines.length = earlyClose;\n  if (lines.some((line) => CODE_FENCE_LINE.test(line))) return null;",
+    "intent": "Treat the diagram as valid by quietly ignoring content after an early closing fence.",
+    "author": "description lane"
+  },
+  {
+    "id": "mermaid-node-limit-off-by-one",
+    "source": "src/agent/description/mermaidDiagram.ts",
+    "find": "if (nodeCount > MAX_MERMAID_NODES) {",
+    "replace": "if (nodeCount >= MAX_MERMAID_NODES) {",
+    "intent": "Reject a diagram at the documented limit of twelve nodes.",
+    "author": "description lane"
+  },
+  {
+    "id": "quote-every-unquoted-mermaid-label",
+    "source": "src/agent/description/mermaidDiagram.ts",
+    "find": "if (UNQUOTED_LABEL_NEEDS_QUOTES.test(inner)) {",
+    "replace": "if (true) {",
+    "intent": "Rewrite safe unquoted labels, changing a diagram the author can read.",
+    "author": "description lane"
+  },
+  {
+    "id": "accept-mermaid-without-flowchart-header",
+    "source": "src/agent/description/mermaidDiagram.ts",
+    "find": "if (!FLOWCHART_HEADER.test(header)) {",
+    "replace": "if (false) {",
+    "intent": "Admit a diagram whose first line GitHub cannot render as a flowchart.",
+    "author": "description lane"
+  },
+  {
+    "id": "drop-mermaid-backtick-diagnostic",
+    "source": "src/agent/description/mermaidDiagram.ts",
+    "find": "if (body.includes(\"`\")) {",
+    "replace": "if (false) {",
+    "intent": "Pass a diagram with backticks in its labels to the renderer.",
+    "author": "description lane"
+  },
+  {
+    "id": "omit-keeps-empty-description-map",
+    "source": "src/agent/description/descriptionWritingPolicy.ts",
+    "find": "    const { prFiles, ...rest } = payload;\n    return enforceMapResult({ payload: rest, strippedCount: prFiles?.length ?? 0 });",
+    "replace": "    if ((payload.prFiles?.length ?? 0) === 0) return enforceMapResult({ payload, strippedCount: 0 });\n    const { prFiles, ...rest } = payload;\n    return enforceMapResult({ payload: rest, strippedCount: prFiles?.length ?? 0 });",
+    "intent": "Keep an empty map array attached to a description that should carry no map.",
+    "author": "description lane"
+  },
+  {
+    "id": "treat-custom-mermaid-visual-as-plain",
+    "source": "src/agent/description/descriptionVisualSanitize.ts",
+    "find": "    visual.kind === \"mermaid\" || fenceLanguageForVisual(visual) === \"mermaid\",",
+    "replace": "    visual.kind === \"mermaid\",",
+    "intent": "Skip Mermaid validation for a full-block visual whose language is mermaid.",
+    "author": "description lane"
+  }
+]

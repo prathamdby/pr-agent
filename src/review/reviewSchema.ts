@@ -203,12 +203,6 @@ export function formatReviewValidationError(issues: readonly v.GenericIssue[]) {
   }) => pinnedReturn)({ message: lines.join("\n"), failureKind, paths });
 }
 
-export function isInlineSeverity(severity: ReviewFinding["severity"]) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    severity === "P0" || severity === "P1" || severity === "P2" || severity === "P3",
-  );
-}
-
 const REVIEW_SEVERITIES = ["P0", "P1", "P2", "P3"] as const;
 
 type SeverityRank = (typeof REVIEW_SEVERITY_RANK)[ReviewFinding["severity"]];

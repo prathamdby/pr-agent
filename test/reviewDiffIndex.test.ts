@@ -9,6 +9,14 @@ import {
 import { cachedDiffForFiles } from "./helpers/reviewPublishTestHelpers.ts";
 
 describe("reviewDiffIndex", () => {
+  it("starts with no ingestion and an empty inventory", () => {
+    const index = createCachedPrDiffIndex();
+
+    expect(index.listPullRequestFilesIngested).toBe(false);
+    expect(index.truncated).toBe(false);
+    expect(index.files.size).toBe(0);
+  });
+
   it("parses added and context RIGHT lines from unified diff", () => {
     const patch = ["@@ -10,3 +10,4 @@", " context line", "+added line", " unchanged context"].join(
       "\n",
@@ -136,6 +144,11 @@ describe("reviewDiffIndex", () => {
 
   it("does not treat a trailing patch newline as an extra context line", () => {
     const patch = ["@@ -10,1 +10,1 @@", "+added", ""].join("\n");
+    expect(parseCommentableRightLineRanges(patch)).toEqual([[10, 10]]);
+  });
+
+  it("keeps a truncated hunk's trailing newline out of the proven prefix", () => {
+    const patch = "@@ -10,1 +10,3 @@\n+added\n";
     expect(parseCommentableRightLineRanges(patch)).toEqual([[10, 10]]);
   });
 

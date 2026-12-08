@@ -1,5 +1,4 @@
 import type { ReviewFinding } from "../reviewSchema.ts";
-import { isInlineSeverity } from "../reviewSchema.ts";
 import type { FindingId } from "../findingIdentity/findingMarker.ts";
 import { compareReviewFindingsBySeverityFileLine } from "../findings/reviewFindingSort.ts";
 import {
@@ -21,66 +20,49 @@ export type IdentifiedInlinePlacement = InlinePlacement & {
 };
 
 export function planInlinePlacements(
-  findings: ReviewFinding[],
+  findings: readonly ReviewFinding[],
   diffIndex: CachedPrDiffIndex | undefined,
 ) {
-  return ((pinnedReturn: InlinePlacement[]) => pinnedReturn)(
-    findings.map((finding) => {
-      if (!isInlineSeverity(finding.severity)) {
-        return { finding, inlineLine: null, inlinePosted: false };
-      }
-      const inlineLine = resolveInlineAnchorLine(
-        diffIndex,
-        finding.file,
-        finding.startLine,
-        finding.endLine,
-      );
-      return {
-        finding,
-        inlineLine,
-        inlinePosted: inlineLine != null,
-      };
-    }),
-  );
+  return findings.map((finding) => {
+    const inlineLine = resolveInlineAnchorLine(
+      diffIndex,
+      finding.file,
+      finding.startLine,
+      finding.endLine,
+    );
+    return { finding, inlineLine, inlinePosted: inlineLine != null };
+  });
 }
 
 export function applyInlineCommentCap<TPlacement extends InlinePlacement>(
   placements: readonly TPlacement[],
   maxInlineComments: number,
 ) {
-  const posted = placements
-    .map((placement, index) => ({ placement, index }))
-    .filter(({ placement }) => placement.inlinePosted);
-
-  if (posted.length <= maxInlineComments) {
-    return ((pinnedReturn: { placements: TPlacement[]; inlineCommentCapExcluded: number }) =>
-      pinnedReturn)({ placements: [...placements], inlineCommentCapExcluded: 0 });
-  }
-
-  const keepIndices = new Set(
-    posted
-      .toSorted((a, b) =>
-        compareReviewFindingsBySeverityFileLine(a.placement.finding, b.placement.finding),
-      )
-      .slice(0, maxInlineComments)
-      .map(({ index }) => index),
+  const budget = Number.isSafeInteger(maxInlineComments) ? maxInlineComments : 0;
+  const candidates = placements.flatMap(({ finding, inlinePosted }, index) =>
+    inlinePosted ? [{ finding, index }] : [],
   );
+  candidates.sort((a, b) => compareReviewFindingsBySeverityFileLine(a.finding, b.finding));
 
-  let inlineCommentCapExcluded = 0;
-  const capped = placements.map((placement, index) => {
-    if (!placement.inlinePosted || keepIndices.has(index)) {
-      return placement;
-    }
-    inlineCommentCapExcluded++;
-    return { ...placement, inlinePosted: false };
-  });
-
-  return ((pinnedReturn: { placements: TPlacement[]; inlineCommentCapExcluded: number }) =>
-    pinnedReturn)({ placements: capped, inlineCommentCapExcluded });
+  const kept = new Set<number>();
+  const keys = new Set<string>();
+  for (const { finding, index } of candidates) {
+    if (kept.size >= budget) break;
+    const key = reviewFindingPlacementKey(finding);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    kept.add(index);
+  }
+  return {
+    placements: placements.map((placement, index) =>
+      placement.inlinePosted && !kept.has(index)
+        ? { ...placement, inlinePosted: false }
+        : placement,
+    ),
+    inlineCommentCapExcluded: candidates.length - kept.size,
+  };
 }
 
 export function reviewFindingPlacementKey(finding: ReviewFinding) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `${finding.file}:${finding.startLine}:${finding.endLine}:${finding.severity}:${finding.title}`,
-  );
+  return `${finding.file}:${finding.startLine}:${finding.endLine}:${finding.severity}:${finding.title}`;
 }

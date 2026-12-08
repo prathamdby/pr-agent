@@ -265,17 +265,15 @@ export function reconcileObservation(params: {
   const complete = inventory.completeness === "complete";
   const candidates = retrievalCandidates(observation, inventory, acceptedThisRun);
   if (relation.kind === "continues") {
-    return ((pinnedReturn: ReconcileStep) => pinnedReturn)(
-      continueFinding({
-        target: relation.findingId,
-        observation,
-        inventory,
-        acceptedThisRun,
-        retrieved: new Set(candidates.map((candidate) => candidate.findingId)),
-        complete,
-        mint: params.mint,
-      }),
-    );
+    return continueFinding({
+      target: relation.findingId,
+      observation,
+      inventory,
+      acceptedThisRun,
+      retrieved: new Set(candidates.map((candidate) => candidate.findingId)),
+      complete,
+      mint: params.mint,
+    }) satisfies ReconcileStep;
   }
   const known = new Set([
     ...inventory.findings.keys(),
@@ -284,31 +282,27 @@ export function reconcileObservation(params: {
   const answered = answeredIds(relation);
   const unknown = [...answered].filter((findingId) => !known.has(findingId));
   if (unknown.length > 0)
-    return ((pinnedReturn: ReconcileStep) => pinnedReturn)({
-      rejected: `Unknown finding ids ${unknown.join(", ")}.`,
-    });
+    return { rejected: `Unknown finding ids ${unknown.join(", ")}.` } satisfies ReconcileStep;
   const id = params.mint();
-  if (!complete)
-    return ((pinnedReturn: ReconcileStep) => pinnedReturn)({
+  if (!complete) {
+    return {
       outcome: { kind: "summary_only", id, reason: "inventory_incomplete" },
-    });
-  const unanswered = candidates.filter((candidate) => !answered.has(candidate.findingId));
-  if (unanswered.length > 0) {
-    if (params.overlapRoundsLeft > 0)
-      return ((pinnedReturn: ReconcileStep) => pinnedReturn)({
-        question: { candidates: unanswered },
-      });
-    return ((pinnedReturn: ReconcileStep) => pinnedReturn)({
-      outcome: { kind: "summary_only", id, reason: "unanswered_overlap" },
-    });
+    } satisfies ReconcileStep;
   }
+  const unanswered = candidates.filter((candidate) => !answered.has(candidate.findingId));
+  if (unanswered.length > 0)
+    return params.overlapRoundsLeft > 0
+      ? ({ question: { candidates: unanswered } } satisfies ReconcileStep)
+      : ({
+          outcome: { kind: "summary_only", id, reason: "unanswered_overlap" },
+        } satisfies ReconcileStep);
   const relatedLinks =
     relation.kind === "uncertain"
       ? candidates
           .filter((candidate) => answered.has(candidate.findingId) && candidate.url.length > 0)
           .map((candidate) => candidate.url)
       : [];
-  return ((pinnedReturn: ReconcileStep) => pinnedReturn)({
+  return {
     outcome: { kind: "post_thread", id, relatedLinks },
-  });
+  } satisfies ReconcileStep;
 }
