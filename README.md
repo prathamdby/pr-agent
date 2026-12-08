@@ -59,7 +59,7 @@ With no open findings, verification skips the agent. It checks the live head fir
 
 A review posts one `## PR Agent Review` summary. Four specialists read the change: correctness, security, quality, and tests. They stay separate. A finding is posted only when it names the defect, what triggers it, the impact, and a bounded fix.
 
-Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, not the word `@bot`.
+Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, not the word `@bot`. A mention inside a quote or a fenced code block is an example and starts nothing.
 
 `/review force` cancels the active review and starts a fresh one on the latest commit. `/cancel` stops new review output once the worker sees the cancellation. A request already in flight still finishes. After a close or a merge, `/review` asks you to reopen a closed pull request and refuses a merged one.
 
@@ -379,7 +379,11 @@ Vitest does not load `.env` for you. Export `DATABASE_URL` in the shell for inte
 
 For host development, use Node `^22.22.0 || >=24.11.0` with npm 11.19.1 or a newer npm 11 release, then run `npm ci`. CI checks Node 22.22.0 and the pinned Node 24.22.1 LTS release. Docker uses Node 24.22.1 LTS. `npm run dev` watches imported TypeScript and loads `.env` when present. Restart after environment or configuration changes. Give web and worker distinct `PORT` values.
 
-One root `package-lock.json` covers the backend and landing workspace. Use `npm ci --workspaces=false` for backend build dependencies, `npm ci --omit=dev --workspaces=false` for backend production, or `npm ci --workspace=pr-agent-landing --include-workspace-root=false` for the site. `.npmrc` owns the seven-day release-age policy, disabled dependency lifecycle scripts, legacy peer resolution, and strict engines. The release-age exclusions are `@tanstack/redact` and `@interfere/landmines`.
+One root `package-lock.json` covers the backend and landing workspace. Use `npm ci --workspaces=false` for backend build dependencies, `npm ci --omit=dev --workspaces=false` for backend production, or `npm ci --workspace=pr-agent-landing --include-workspace-root=false` for the site. `.npmrc` owns the seven-day release-age policy, disabled dependency lifecycle scripts, legacy peer resolution, and strict engines. The release-age exclusions are `@tanstack/redact`, `@tanstack/oracles`, `@tanstack/eslint-plugin-oracles`, and `@interfere/landmines`.
+
+[Executable oracles](docs/oracles.md) check fifteen boundaries against generated histories: lease and publish, work-item lifecycle, verification threads, review verdicts, CI state, ask quotas, webhook intake and approvals, redaction, workspace and Code Mode safety, triage writes, description merge, diff placement, finding recovery, rate limits and configuration, and the review artifact store. They do not need a GitHub account or a running Postgres server. `npm run check` runs the fast baseline; CI's `oracles-mutants` job runs the authored controls.
+
+After a lease handoff, an unresolved GitHub outcome can still block a replay of the same operation key. Unrelated operation keys can proceed after the original intent reaches terminal unknown. See [the work queue runbook](docs/agent-work-ops.md).
 
 More scripts and edge cases: [docs/operations.md](docs/operations.md#development).
 
@@ -418,7 +422,7 @@ Coalesced CI deliveries keep their identities on your retained projection job. W
 
 If a replacement review owns the progress comment, late specialist ticks from the earlier run are skipped or rejected with an ownership warning.
 
-Structured logs use [evlog](https://www.evlog.dev) on your hosts. `LOG_REDACT` defaults to true and strips secret-shaped substrings. AppError messages, contexts, raw values, causes, arrays, objects, and circular references are recursively sanitized at log and analytics boundaries; safe codes and identifiers remain available. See [the telemetry redaction policy](docs/operations.md#security).
+Structured logs use [evlog](https://www.evlog.dev) on your hosts. `LOG_REDACT` defaults to true and strips secret-shaped substrings. AppError messages, contexts, raw values, causes, arrays, objects, and circular references are recursively sanitized at log and analytics boundaries; safe codes and identifiers remain available. A field name that embeds a recognized credential is dropped, while a sensitive but credential-free name such as `api_key` is replaced. Log redaction scans the first 8000 characters of a message and keeps at most 2000, so a credential that opens after the scan window is truncated rather than redacted. See [the telemetry redaction policy](docs/operations.md#security).
 
 </details>
 

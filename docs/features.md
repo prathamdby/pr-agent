@@ -36,7 +36,7 @@ An untrusted fork gets one awaiting notice and no eyes reaction. With Actions: R
 
 ## Commands
 
-Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, `{slug}[bot]`, not the literal string `@bot`.
+Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, `{slug}[bot]`, not the literal string `@bot`. A mention inside a `>` quote line or a fenced code block, including its delimiter, is an example and starts nothing. Decision: Pratham, 2026-12-08.
 
 `/review` starts a review on an open pull request. A second `/review`, `/describe`, `/triage`, or `/verify` while that command's work is still active is acknowledged and does not start a duplicate. If a cancellation or a completion wins that race, a fresh command can start. `/ask` and `/help` do not use that gate.
 
@@ -92,4 +92,4 @@ A replacement review owns the progress comment. A late tick from the earlier run
 
 If a stale review fails before it hands off its replacement, that pending replacement is cancelled even when it has just started or a delivery races the abort. A replacement that was handed off stays. An unconfirmed cancellation is logged as an error. Retrying a stale review keeps changes already saved on its replacement.
 
-Describe, verification, and triage share a bounded repair when a submit fails validation. If a repair hits its tool budget without submitting, the last validation error is kept for the next repair and for the final diagnostic. Ask is a direct session. Session computation stays in memory. Durable work and publication recovery stay on work items, operation intents, and publish records. A validated review artifact is a separate store for structured output. It is not a saved session.
+Describe, verification, and triage share a bounded repair when a submit fails validation. Each turn allows one terminal submit attempt and one repair, and finalized tool arguments that are not a JSON object are rejected before execution. If a repair hits its tool budget without submitting, the last validation error is kept for the next repair and for the final diagnostic. On a short description the review map is omitted entirely, including an empty file list; a larger one drops files the workspace does not contain and caps the rest. Ask is a direct session. Session computation stays in memory. Durable work and publication recovery stay on work items, operation intents, and publish records. A validated review artifact is a separate store for structured output. It is not a saved session.

@@ -54,4 +54,6 @@ When a change alters runtime topology, update the Mermaid diagram in [docs/topol
 
 ## Checks
 
-Run `npm run check` before finishing. The lease-model check needs a Java runtime. Counts may shrink; they do not grow without the guard-loosening approval.
+Run `npm run check` before finishing. Through `check:guards`, that runs `npm run check:oracles`, the fast baseline over every oracle file. The authored controls in `oracles/mutants/` run only in `npm run check:oracles:mutants`, which is CI's `oracles-mutants` job. Do not read the local check as covering them. Counts may shrink; they do not grow without the guard-loosening approval.
+
+For a durable boundary, read [Oracles](oracles.md). Run the unchanged production code against the new law before fixing a defect. Source comments stay banned. Oracle law blocks belong in `oracles/*.oracle.ts`.

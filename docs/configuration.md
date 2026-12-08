@@ -550,7 +550,9 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 
 #### Tool call argument limits
 
-The worker checks streamed argument deltas and the JSON encoding of final tool arguments. If either exceeds the per-call limit, the worker stops the provider request before tools run, logs `tool_call_arguments_exceeded`, and retries the turn only if its shared retry budget remains. Provider usage reported before the cutoff still counts.
+The worker checks streamed argument deltas and the JSON encoding of final tool arguments. If either exceeds the per-call limit, the worker stops the provider request before tools run, logs `tool_call_arguments_exceeded`, and retries the turn only if its shared retry budget remains. Provider usage reported before the cutoff still counts. Finalized arguments that are not a JSON object are rejected before the tool runs.
+
+A turn reserves exactly one terminal submit attempt, blocked at admission rather than only at turn end, and a failed submit earns one repair. A second terminal submit in the same turn is refused.
 
 Code Mode's `execute` gets room for the worst-case JSON encoding of a 64 KiB script. The sandbox still enforces its separate 64 KiB limit on decoded UTF-8 source.
 
@@ -578,6 +580,10 @@ Writing policy is computed once per description run from workspace size stats (`
 | `DESCRIPTION_REVIEW_MAP_HEADING`          | `### Review map`                                                                                   |
 
 When a description turn uses all its evidence rounds, the next model request offers only `submitDescription`. The worker also blocks workspace calls at that point. Each nudge or validation repair starts a new turn with `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same handoff. A rejected submission can be retried once within the turn.
+
+Map mode is fixed by body scale: `omit` for S and `read_first` for M and L. `omit` always removes `prFiles`, including an empty array, and `strippedCount` reports how many entries it removed. `read_first` drops paths that the inspected workspace does not contain before applying the cap, and `cappedFrom` is the count before the cap, absent when nothing was capped. The S bound is 5 files and 299 line changes. 6 files or 300 changes is M, 20 files or 1499 changes is still M, 21 files or 1500 changes is L, and any truncated inventory is L.
+
+A managed visual must be one complete Mermaid code fence. An unclosed final fence is repaired; a premature closer with trailing text is rejected rather than truncated. Raw HTML, `%%{...}%%` configuration directives, and `click` directives are rejected, a backtick anywhere in the diagram is rejected, and the header must be `flowchart` or `graph` with `LR`, `RL`, `TB`, `BT`, or `TD`. Unquoted labels containing `/`, `(`, `)`, or a backtick are repaired by quoting, and safe labels stay byte-identical. The limit is 12 bracket labels: 12 passes and 13 fails with the count. A diagram with nodes but no `-->` edge fails. A whitespace-only visual is dropped before validation, and the `visuals` key survives only when another visual remains. Diagnostics keep their order and carry a stable code and the diagram line.
 
 ### Triage
 
@@ -616,15 +622,15 @@ When a description turn uses all its evidence rounds, the next model request off
 
 `MAX_ASK_THREAD_TRANSCRIPT_CHARS` is the character ceiling for the shared ask and verification discussion block.
 
-| Symbol                            | Default                                                                                                                                                                                                                          |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                             |
-| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                            |
-| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                                 |
-| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                        |
-| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                               |
-| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification search, and triage reads, search, writes, staging, and commits                                                                                                          |
-| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every `.jsonc` file at any depth and case, blocked by triage workspace reads, search, writes, staging, and commits, and by verification search. Lives in `src/agent/triage/triageWritePolicy.ts`. |
+| Symbol                            | Default                                                                                                                                                                                                                                                                                                                                          |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                                                                                                                                             |
+| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                                                                                                                                            |
+| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                                                                                                                                                 |
+| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                                                                                                                                        |
+| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                                                                                                                                               |
+| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification search, and triage reads, search, writes, staging, and commits                                                                                                                                                                                                                          |
+| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every path with a dot-prefixed segment (`.github/`, `.editorconfig`, `.gitignore`, `.well-known/`, `.env`, and every `.jsonc` file at any depth and case), blocked by triage workspace reads, search, writes, staging, and commits, and by verification search. Lives in `src/agent/triage/triageWritePolicy.ts`. |
 
 ### GitHub API
 

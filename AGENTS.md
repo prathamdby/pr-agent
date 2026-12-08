@@ -5,6 +5,7 @@ Install and run the app from [README.md](README.md). Open the page that matches 
 - [CONTEXT.md](CONTEXT.md) names a product concept.
 - [docs/topology.md](docs/topology.md) is the web process, the worker, and Postgres.
 - [docs/development.md](docs/development.md) is how to change the code, or a new external service.
+- [docs/oracles.md](docs/oracles.md) is how to change an executable durability law.
 - [docs/runtime-surfaces.md](docs/runtime-surfaces.md) is every place a behaviour change can show up.
 - [docs/local-stack.md](docs/local-stack.md) is local Compose, `DATABASE_URL`, a webhook tunnel, or test data.
 - [docs/ship.md](docs/ship.md) is proof before push, or a pull request.
@@ -22,6 +23,12 @@ Do not edit the site's human-facing wording without explicit approval. That word
 When behaviour, an environment variable, a feature mode, a host, or privacy changes, update README, `docs/`, and `site/lib/llmsKnowledge.ts` plus generated `site/public/llms.txt` in the same change.
 
 Run `npm run check` before you finish. A check you could not run is not a pass.
+
+## Oracle tests
+
+Work oracle first, production second. Probe the real entry point, cite the authority for each law, and keep model judgment independent of production. A change to the promise or its limits needs approval. Use constructed histories for required states and calibrate each law with a wrong answer.
+
+Read the installed `oracles-explore`, `oracles-design`, `oracles-review`, or `oracles-evaluate-review` skill for that work. The repository pointers locate the installed version. Lint with `npm run lint:oracles` and typecheck with `npm run typecheck`. `npm run check:oracles` is the fast baseline; CI's `oracles-mutants` job runs `npm run check:oracles:mutants` over `oracles/mutants/`, so add at least one authored control for each new oracle file. Use the [gap check](docs/oracles.md) to run `oracles/**/*.oracle.ts`. A completed report can still contain failures or gaps.
 
 ## Safety
 
