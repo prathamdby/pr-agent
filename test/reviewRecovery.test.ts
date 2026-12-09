@@ -282,6 +282,39 @@ describe("review coverage persistence", () => {
     });
     expect(encodeReviewArtifact(parsedDecision)).toBe(encodeReviewArtifact(skippedDecision));
 
+    const skippedSecurityDecision = createReviewArtifactEnvelope(binding, {
+      kind: "publication_prepared",
+      sequence: 1,
+      decisionId: "decision-1",
+      operationKey: "review-summary",
+      target: "summary",
+      payload: makeReviewPayload(),
+      dependencies: [],
+      canonical: {
+        ...summaryInputs,
+        coverage: {
+          kind: "partial",
+          note: "Coverage partial: security specialist skipped.",
+          skipped: ["security"],
+        },
+      },
+    });
+    const parsedSecurityDecision = parseReviewArtifactEnvelope(skippedSecurityDecision);
+    expect(parsedSecurityDecision?.artifact).toMatchObject({
+      kind: "publication_prepared",
+      canonical: {
+        kind: "summary",
+        coverage: {
+          kind: "partial",
+          note: "Coverage partial: security specialist skipped.",
+          skipped: ["security"],
+        },
+      },
+    });
+    expect(encodeReviewArtifact(parsedSecurityDecision)).toBe(
+      encodeReviewArtifact(skippedSecurityDecision),
+    );
+
     const oldBrief = createReviewArtifactEnvelope(binding, {
       kind: "brief",
       brief: {

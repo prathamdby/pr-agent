@@ -1163,6 +1163,17 @@ describe("review action line helpers", () => {
     expect(partialBody).toContain(
       "Specialists ran except security; tests skipped as not applicable.",
     );
+    const skippedSecurityBody = renderReviewSummaryComment(basePayload(), {
+      ...ctx,
+      placements: [],
+      coverage: { kind: "partial", failed: [], skipped: ["security"] },
+    });
+    expect(skippedSecurityBody).not.toContain("ready to merge");
+    expect(skippedSecurityBody).not.toContain("with full coverage");
+    expect(skippedSecurityBody).toContain("> No findings.");
+    expect(skippedSecurityBody).toContain(
+      "Specialists ran with partial coverage; security skipped as not applicable.",
+    );
   });
 });
 

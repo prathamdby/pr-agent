@@ -254,7 +254,9 @@ const DEFAULT_LOCAL_WORKSPACE_TOOL_LIMITS: LocalWorkspaceToolLimits = {
 export type GovernedReadWindow = Pick<
   EvidenceDescriptor,
   "path" | "startLine" | "endLine" | "headSha"
->;
+> & {
+  readonly allowLineWindowTruncation?: boolean;
+};
 
 export function createGovernedReviewEvidenceReader(
   workspace: PinnedRepositoryReader,
@@ -286,7 +288,16 @@ export function createGovernedReviewEvidenceReader(
           maxLines: readWindow.endLine - readWindow.startLine + 1,
         },
       });
-      if (result.refused || result.truncated)
+      if (result.refused || "spilled" in result)
+        return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
+          pinnedReturn)(null);
+      const truncatedBeyondWindow =
+        result.truncated &&
+        !(
+          readWindow.allowLineWindowTruncation === true &&
+          result.truncationReason === "line window limit exceeded"
+        );
+      if (truncatedBeyondWindow)
         return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
           pinnedReturn)(null);
       remainingBytes -= Buffer.byteLength(result.content, "utf8");

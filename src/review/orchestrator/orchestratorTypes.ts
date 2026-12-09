@@ -1,5 +1,10 @@
+import { isSensitivePath } from "../../agent/ask/askSafety.ts";
 import type { AppError } from "../../errors/appError.ts";
-import type { ReviewCancelAttribution } from "../../settings/index.ts";
+import {
+  isAllowlistedPolicyPath,
+  REVIEW_RISK_PATH_PATTERNS,
+  type ReviewCancelAttribution,
+} from "../../settings/index.ts";
 import type { SpecialistReport } from "./specialistReport.ts";
 import type { InlinePlacement } from "../placement/reviewDiffPlacement.ts";
 import type { FindingId } from "../findingIdentity/findingMarker.ts";
@@ -171,6 +176,38 @@ export type ReviewCoverage =
     }
   | { readonly kind: "none"; readonly failed: readonly SpecialistId[] };
 
+const SECURITY_SKIP_SAFE_EXT_RE = /\.(?:md|mdx|txt|rst|adoc|png|jpe?g|gif|webp|ico|woff2?)$/i;
+const SECURITY_BLOCKING_RISK_CATEGORIES = ["auth", "migration", "config", "security"] as const;
+
+export type SkipSpecialistChangeSet = {
+  readonly paths: readonly string[];
+  readonly truncated: boolean;
+};
+
+export function canSkipSecurityForChangedPaths(changeSet?: SkipSpecialistChangeSet | null) {
+  if (changeSet == null || changeSet.truncated || changeSet.paths.length === 0) {
+    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+  }
+  for (const rawPath of changeSet.paths) {
+    const normalized = rawPath.replace(/^\.\//, "");
+    if (normalized.length === 0) return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    if (isSensitivePath(normalized) || isAllowlistedPolicyPath(normalized)) {
+      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    }
+    if (
+      SECURITY_BLOCKING_RISK_CATEGORIES.some((category) =>
+        REVIEW_RISK_PATH_PATTERNS[category].some((pattern) => pattern.test(normalized)),
+      )
+    ) {
+      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    }
+    if (!SECURITY_SKIP_SAFE_EXT_RE.test(normalized)) {
+      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    }
+  }
+  return ((pinnedReturn: boolean) => pinnedReturn)(true);
+}
+
 export function resolveSkippedSpecialists(
   brief:
     | {
@@ -184,16 +221,20 @@ export function resolveSkippedSpecialists(
   keep: {
     readonly cachedReports: ReadonlyMap<SpecialistId, SpecialistOutcome>;
     readonly recoveredSources: ReadonlySet<SpecialistId>;
+    readonly changeSet?: SkipSpecialistChangeSet | null;
   },
 ) {
   const requested = new Set<SpecialistId>(
     brief?.skipSpecialists?.map((entry) => entry.specialist) ?? [],
   );
+  const securitySkipAllowed =
+    requested.has("security") && canSkipSecurityForChangedPaths(keep.changeSet);
   return ((pinnedReturn: SpecialistId[]) => pinnedReturn)(
     SPECIALIST_IDS.filter(
       (specialist) =>
         specialist !== "correctness" &&
         requested.has(specialist) &&
+        (specialist !== "security" || securitySkipAllowed) &&
         !keep.cachedReports.has(specialist) &&
         !keep.recoveredSources.has(specialist),
     ),
@@ -205,7 +246,7 @@ export function decidingCoverageReason(
 ) {
   if ((coverage.unjudged?.length ?? 0) > 0)
     return ((pinnedReturn: "unjudged" | "specialists" | "unread") => pinnedReturn)("unjudged");
-  if ((coverage.failed?.length ?? 0) > 0)
+  if ((coverage.failed?.length ?? 0) > 0 || coverage.skipped?.includes("security") === true)
     return ((pinnedReturn: "unjudged" | "specialists" | "unread") => pinnedReturn)("specialists");
   return ((pinnedReturn: "unjudged" | "specialists" | "unread") => pinnedReturn)("unread");
 }

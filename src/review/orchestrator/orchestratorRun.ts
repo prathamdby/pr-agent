@@ -273,8 +273,9 @@ export function reviewRunCoverage(
     if (paths.length === UNREAD_COVERAGE_PATH_LIMIT) break;
   }
   const unjudged = [...unjudgedSpecialists];
+  const securitySkipped = skipped.includes("security");
   const skippedField = skipped.length > 0 ? { skipped } : {};
-  if (failed.length === 0 && paths.length === 0 && unjudged.length === 0)
+  if (failed.length === 0 && paths.length === 0 && unjudged.length === 0 && !securitySkipped)
     return ((pinnedReturn: ReviewCoverage) => pinnedReturn)({ kind: "full", ...skippedField });
   const sentences: string[] = [];
   if (failed.length > 0) {
@@ -282,6 +283,9 @@ export function reviewRunCoverage(
     sentences.push(
       `Coverage partial: ${names} specialist${failed.length === 1 ? "" : "s"} failed.`,
     );
+  }
+  if (securitySkipped) {
+    sentences.push("Coverage partial: security specialist skipped.");
   }
   if (paths.length > 0) sentences.push(unreadChangedFilesNote(unreadPaths));
   if (unjudged.length > 0) sentences.push(`Not judged: ${unjudged.join(", ")}.`);
@@ -1536,7 +1540,14 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     const skipped =
       submittedBrief == null
         ? []
-        : resolveSkippedSpecialists(submittedBrief, { cachedReports, recoveredSources });
+        : resolveSkippedSpecialists(submittedBrief, {
+            cachedReports,
+            recoveredSources,
+            changeSet: {
+              paths: params.workspace.reader.changedFiles.map((file) => file.path),
+              truncated: params.workspace.reader.stats.truncated,
+            },
+          });
     state.skippedSpecialists.splice(0, state.skippedSpecialists.length, ...skipped);
     recovery?.setCoverage(coverageNow());
     if (submittedBrief == null) {

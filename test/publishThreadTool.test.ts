@@ -1233,6 +1233,84 @@ describe("loadCitedExcerpts", () => {
     expect(excerpts.map((excerpt) => excerpt.content)).toEqual(["hello"]);
     expect(read).toHaveBeenCalledTimes(2);
   });
+
+  it("anchors citations longer than maxLinesPerExcerpt to include the cited end line", async () => {
+    const ledger = createEvidenceLedger("abc1234");
+    recordDeliveredFileRead(ledger, {
+      path: "src/a.ts",
+      headSha: "abc1234",
+      tool: "readWorkspaceFile",
+      startLine: 1,
+      endLine: 120,
+      content: "const covered = true;",
+    });
+    const windows: Array<{
+      path: string;
+      startLine: number;
+      endLine: number;
+      allowLineWindowTruncation?: boolean;
+    }> = [];
+    const read = vi.fn(
+      async (window: {
+        path: string;
+        startLine: number;
+        endLine: number;
+        headSha: string;
+        allowLineWindowTruncation?: boolean;
+      }) => {
+        windows.push({
+          path: window.path,
+          startLine: window.startLine,
+          endLine: window.endLine,
+          allowLineWindowTruncation: window.allowLineWindowTruncation,
+        });
+        return {
+          path: window.path,
+          headSha: window.headSha,
+          tool: "readWorkspaceFile",
+          startLine: window.startLine,
+          endLine: window.endLine,
+          content: "tail lines",
+        };
+      },
+    );
+    const longFinding = { ...finding(1), startLine: 1, endLine: 100 };
+    const excerpts = await loadCitedExcerpts({
+      specialist: "correctness",
+      report: {
+        status: "findings",
+        findings: [
+          {
+            suggestedSeverity: "P2",
+            file: longFinding.file,
+            startLine: longFinding.startLine,
+            endLine: longFinding.endLine,
+            title: longFinding.title,
+            detail: longFinding.detail,
+            fixPrompt: longFinding.fixPrompt,
+          },
+        ],
+      },
+      findingLedger: createFindingLedger(),
+      evidenceLedger: ledger,
+      read,
+      headSha: "abc1234",
+      contextLines: 3,
+      maxLinesPerExcerpt: 60,
+      maxTotalBytes: 32_000,
+    });
+    expect(windows).toEqual([
+      {
+        path: "src/a.ts",
+        startLine: 41,
+        endLine: 100,
+        allowLineWindowTruncation: true,
+      },
+    ]);
+    expect(excerpts).toHaveLength(1);
+    expect(excerpts[0]?.startLine).toBe(41);
+    expect(excerpts[0]?.endLine).toBe(100);
+  });
 });
 
 describe("publish_thread session bindings", () => {

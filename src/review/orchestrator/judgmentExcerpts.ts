@@ -26,8 +26,8 @@ function excerptWindow(
   if (span > maxLinesPerExcerpt) {
     return ((pinnedReturn: { readonly startLine: number; readonly endLine: number }) =>
       pinnedReturn)({
-      startLine: candidate.startLine,
-      endLine: candidate.startLine + maxLinesPerExcerpt - 1,
+      startLine: Math.max(1, candidate.endLine - maxLinesPerExcerpt + 1),
+      endLine: candidate.endLine,
     });
   }
   let startLine = Math.max(1, candidate.startLine - contextLines);
@@ -74,6 +74,7 @@ export async function loadCitedExcerpts(params: {
         startLine: window.startLine,
         endLine: window.endLine,
         headSha: params.headSha,
+        allowLineWindowTruncation: true,
       });
     } catch {
       continue;

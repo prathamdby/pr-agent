@@ -14,7 +14,12 @@ import type {
   SpecialistOutcome,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 import type { EscalationPlan } from "../src/agentWork/retryPolicy.ts";
-import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
+import {
+  canSkipSecurityForChangedPaths,
+  createFindingLedger,
+  decidingCoverageReason,
+  resolveSkippedSpecialists,
+} from "../src/review/orchestrator/orchestratorTypes.ts";
 import type { Pool } from "pg";
 import { reviewPayloadFromFindings, type ReviewFinding } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
@@ -655,6 +660,66 @@ describe("reviewRunCoverage", () => {
       kind: "full",
       skipped: ["tests"],
     });
+    const skippedSecurity = reviewRunCoverage([], [], [], ["security"]);
+    expect(skippedSecurity).toEqual({
+      kind: "partial",
+      note: "Coverage partial: security specialist skipped.",
+      skipped: ["security"],
+    });
+    if (skippedSecurity.kind === "partial") {
+      expect(decidingCoverageReason(skippedSecurity)).toBe("specialists");
+    }
+  });
+
+  it("rejects security skips unless changed paths are complete and non-security docs", () => {
+    const keep = {
+      cachedReports: new Map<SpecialistId, SpecialistOutcome>(),
+      recoveredSources: new Set<SpecialistId>(),
+    };
+    const brief = {
+      skipSpecialists: [
+        { specialist: "security" as const, reason: "Docs only." },
+        { specialist: "tests" as const, reason: "No test surface." },
+      ],
+    };
+    expect(
+      canSkipSecurityForChangedPaths({ paths: ["README.md", "docs/guide.mdx"], truncated: false }),
+    ).toBe(true);
+    expect(canSkipSecurityForChangedPaths({ paths: ["src/auth/login.ts"], truncated: false })).toBe(
+      false,
+    );
+    expect(
+      canSkipSecurityForChangedPaths({ paths: ["migrations/001.sql"], truncated: false }),
+    ).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["config/app.md"], truncated: false })).toBe(
+      false,
+    );
+    expect(
+      canSkipSecurityForChangedPaths({ paths: ["src/security/check.md"], truncated: false }),
+    ).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["src/index.ts"], truncated: false })).toBe(
+      false,
+    );
+    expect(
+      canSkipSecurityForChangedPaths({ paths: [".pr-agent/rules.mdc"], truncated: false }),
+    ).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["AGENTS.md"], truncated: false })).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["README.md"], truncated: true })).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: [], truncated: false })).toBe(false);
+    expect(canSkipSecurityForChangedPaths(undefined)).toBe(false);
+
+    expect(
+      resolveSkippedSpecialists(brief, {
+        ...keep,
+        changeSet: { paths: ["src/auth/session.ts"], truncated: false },
+      }),
+    ).toEqual(["tests"]);
+    expect(
+      resolveSkippedSpecialists(brief, {
+        ...keep,
+        changeSet: { paths: ["README.md"], truncated: false },
+      }),
+    ).toEqual(["security", "tests"]);
   });
 });
 
@@ -2993,7 +3058,18 @@ describe("runOrchestratedPrReview", () => {
     for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
       testState.outcomes.set(specialist, deferred());
     }
-    const onlyCorrectness = runOrchestratedPrReview(params());
+    const docsReader = {
+      ...workspace.reader,
+      changedFiles: [{ path: "README.md", status: "modified" as const }],
+      changedFileByPath: new Map([
+        ["README.md", { path: "README.md", status: "modified" as const }],
+      ]),
+      stats: { ...workspace.reader.stats, truncated: false, fileCount: 1 },
+    };
+    const onlyCorrectness = runOrchestratedPrReview({
+      ...params(),
+      workspace: { ...workspace, reader: docsReader },
+    });
     testState.outcomes.get("correctness")?.resolve(failed("correctness"));
     await expect(onlyCorrectness).resolves.toMatchObject({ published: false });
     expect(testState.failureNotices).toBe(1);

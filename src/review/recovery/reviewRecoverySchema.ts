@@ -76,8 +76,12 @@ export const reviewCoverageSchema = v.union([
       note: v.string(),
     }),
     v.check(
-      (coverage) => coverage.failed != null || coverage.paths != null || coverage.unjudged != null,
-      "A partial coverage names a failed specialist, an unread path, or an unjudged lens",
+      (coverage) =>
+        coverage.failed != null ||
+        coverage.paths != null ||
+        coverage.unjudged != null ||
+        coverage.skipped?.includes("security") === true,
+      "A partial coverage names a failed specialist, an unread path, an unjudged lens, or a skipped security lens",
     ),
   ),
   v.strictObject({

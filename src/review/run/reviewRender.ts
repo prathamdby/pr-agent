@@ -476,6 +476,8 @@ export function formatReviewCoverageStatus(coverage: ReviewActionLineCoverage) {
     base = `with no coverage (${names} failed)`;
   } else if (coverage.kind !== "full" && failed) {
     base = `except ${names}`;
+  } else if (coverage.kind === "partial" || coverage.skipped?.includes("security") === true) {
+    base = "with partial coverage";
   }
   return ((pinnedReturn: string) => pinnedReturn)(
     unjudgedText.length > 0 ? `${base}, ${unjudgedText}` : base,
@@ -592,7 +594,8 @@ function buildReviewSummaryBody(
     ciStatusText: renderReviewActionLineCiStatus(ctx.ciSummary),
     coverageStatusText: formatReviewCoverageStatus(coverage),
     followUpCount: payload.followUps.length,
-    suppressReadyToMerge: coverage.unread === true,
+    suppressReadyToMerge:
+      coverage.unread === true || coverage.skipped?.includes("security") === true,
     unjudged: unjudgedLenses.length > 0,
     skipped: coverage.skipped,
   });
