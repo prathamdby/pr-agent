@@ -3,6 +3,7 @@ import * as v from "valibot";
 import { toToolParameters } from "../../agent/tools/toolParams.ts";
 import type { AgentRunnerToolExecutor } from "../../agent/providers/interface.ts";
 import { parseToolInput } from "../../agent/tools/parseToolInput.ts";
+import { SKIPPABLE_SPECIALIST_IDS } from "./orchestratorTypes.ts";
 import { assertPhaseToolAllowed, type OrchestratorPhaseRef } from "./phaseToolPolicy.ts";
 
 export const specialistBriefSchema = v.object({
@@ -25,6 +26,21 @@ export const specialistBriefSchema = v.object({
     quality: v.pipe(v.string(), v.maxLength(1500)),
     tests: v.pipe(v.string(), v.maxLength(1500)),
   }),
+  skipSpecialists: v.optional(
+    v.pipe(
+      v.array(
+        v.strictObject({
+          specialist: v.picklist(SKIPPABLE_SPECIALIST_IDS),
+          reason: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(300)),
+        }),
+      ),
+      v.maxLength(3),
+      v.check(
+        (entries) => new Set(entries.map((entry) => entry.specialist)).size === entries.length,
+        "Each skipSpecialists entry names a different specialist.",
+      ),
+    ),
+  ),
 });
 
 export type SpecialistBrief = v.InferOutput<typeof specialistBriefSchema>;
@@ -48,7 +64,7 @@ export function buildSpecialistBriefTool(
   const piTool: PiTool = {
     name: "submit_specialist_brief",
     description:
-      "Submit the reconnaissance brief that every specialist receives. Call it once your investigation is done. Risk areas and focus notes are hypotheses for the specialists to verify, so name files and reasons rather than conclusions. A rejected call returns the validation error; fix the named fields and call again.",
+      "Submit the reconnaissance brief that every specialist receives. Call it once your investigation is done. Risk areas and focus notes are hypotheses for the specialists to verify, so name files and reasons rather than conclusions. A rejected call returns the validation error; fix the named fields and call again. Optional skipSpecialists names a security, quality, or tests lens the change gives nothing to check, each with a reason; correctness always runs.",
     parameters: toToolParameters(specialistBriefSchema),
   };
   const executor: AgentRunnerToolExecutor = async (args) => {

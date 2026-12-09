@@ -57,7 +57,7 @@ With no open findings, verification skips the agent. It checks the live head fir
 <details>
 <summary>Review rules and slash matching</summary>
 
-A review posts one `## PR Agent Review` summary. Four specialists read the change: correctness, security, quality, and tests. They stay separate. A finding is posted only when it names the defect, what triggers it, the impact, and a bounded fix.
+A review posts one `## PR Agent Review` summary. Up to four specialists read the change: correctness, security, quality, and tests. Correctness always runs; the brief can skip another lens when the change gives it nothing to check, and the summary names it. They stay separate. A finding is posted only when it names the defect, what triggers it, the impact, and a bounded fix.
 
 Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, not the word `@bot`.
 

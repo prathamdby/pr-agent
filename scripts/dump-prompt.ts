@@ -17,6 +17,7 @@ import {
   renderOrchestratorReconTurn,
   renderOrchestratorBriefRepair,
   renderOrchestratorSummaryRepair,
+  appendChangedFileSeed,
 } from "../src/prompts/orchestrator/prompt.ts";
 import { automatedQualitySystemPrompt } from "../src/prompts/quality/prompt.ts";
 import { automatedReviewTestsSystemPrompt } from "../src/prompts/tests/prompt.ts";
@@ -75,6 +76,9 @@ import { createReviewPublishSession } from "../src/review/publish/reviewPublishS
 import { buildPublishThreadTool } from "../src/review/orchestrator/publishThreadTool.ts";
 import { buildDeclareDuplicateTool } from "../src/review/orchestrator/declareDuplicateTool.ts";
 import { judgmentInventory } from "../src/review/orchestrator/judgmentInventory.ts";
+import { candidateFindingId } from "../src/review/orchestrator/judgmentDisposition.ts";
+import type { ChangedFileSeed } from "../src/review/run/changedFileSeed.ts";
+import type { CitedExcerpt } from "../src/review/orchestrator/judgmentExcerpts.ts";
 import { buildFindingInventory } from "../src/review/findingIdentity/findingInventory.ts";
 import {
   buildPublishSummaryTool,
@@ -426,6 +430,56 @@ const minimalThreads: readonly BotFindingThread[] = [
   },
 ];
 
+const sampleChangedFileSeed: ChangedFileSeed = {
+  files: [
+    { path: "src/auth/session.ts", status: "modified" },
+    { path: "src/auth/session-next.ts", status: "renamed", oldPath: "src/auth/previous.ts" },
+  ],
+  listOmitted: 4,
+  excerpts: [
+    {
+      path: "src/auth/session.ts",
+      headSha: "abc123",
+      tool: "changed_file_seed",
+      startLine: 10,
+      endLine: 12,
+      content: "export function openSession() {\n  return token;\n}",
+    },
+  ],
+};
+
+const sampleJudgmentFinding = {
+  suggestedSeverity: "P1" as const,
+  file: "src/auth/session.ts",
+  startLine: 10,
+  endLine: 12,
+  title: "Sample finding title",
+  detail: "Sample finding detail.",
+  fixPrompt: "Sample fix prompt.",
+};
+
+const sampleJudgmentOutcome = {
+  specialist: "correctness" as const,
+  report: {
+    status: "findings" as const,
+    findings: [sampleJudgmentFinding],
+  },
+} satisfies Parameters<typeof slimAcceptedFindings>[0];
+
+const sampleCitedExcerpt = {
+  candidateId: candidateFindingId({
+    specialist: sampleJudgmentOutcome.specialist,
+    file: sampleJudgmentFinding.file,
+    startLine: sampleJudgmentFinding.startLine,
+    endLine: sampleJudgmentFinding.endLine,
+    title: sampleJudgmentFinding.title,
+  }),
+  path: sampleJudgmentFinding.file,
+  startLine: 10,
+  endLine: 12,
+  content: "export function openSession() {\n  return token;\n}",
+} satisfies CitedExcerpt;
+
 const sampleBrief: SpecialistBrief = {
   prIntent: "Sample intent.",
   architectureNotes: "Sample architecture notes.",
@@ -666,6 +720,19 @@ function dumpUsers() {
       { ...sampleBrief, riskAreas: [], architectureNotes: "", fileMap: "" },
       "tests",
     ),
+    briefWithSkips: renderBriefMessage(
+      {
+        ...sampleBrief,
+        skipSpecialists: [{ specialist: "tests", reason: "No test surface." }],
+      },
+      "correctness",
+    ),
+    briefSeeded: appendChangedFileSeed(
+      renderBriefMessage(sampleBrief, "correctness", {
+        pullRequestMetadata: { title: "Sample PR title", body: "Sample PR body." },
+      }),
+      sampleChangedFileSeed,
+    ),
   };
 }
 
@@ -838,6 +905,16 @@ function dumpExtraTurns() {
     }),
     reconUser: renderOrchestratorReconTurn(sampleUntrusted),
     reconUserMinimal: renderOrchestratorReconTurn(""),
+    reconUserSeeded: appendChangedFileSeed(
+      renderOrchestratorReconTurn(sampleUntrusted),
+      sampleChangedFileSeed,
+    ),
+    judgmentWithExcerpts: renderJudgmentTurn(
+      sampleJudgmentOutcome,
+      slimAcceptedFindings(sampleJudgmentOutcome, createFindingLedger()),
+      judgmentInventory(emptyFindingInventory, sampleJudgmentOutcome.report.findings),
+      [sampleCitedExcerpt],
+    ),
     compactionUser: renderCompactionUserPrompt(sampleRepairError),
     compactionUserMinimal: renderCompactionUserPrompt(""),
   };

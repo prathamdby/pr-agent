@@ -20,6 +20,7 @@ import { runCodeModeScript } from "../src/agent/codemode/runScript.ts";
 import type { CodeModeCapabilityExecutors } from "../src/agent/codemode/types.ts";
 import {
   buildWorkspaceTools,
+  createGovernedReviewEvidenceReader,
   type LocalWorkspaceToolLimits,
 } from "../src/agent/tools/workspaceToolset.ts";
 import {
@@ -50,7 +51,12 @@ import {
   LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
 } from "../src/settings/index.ts";
 import { createTestEvidenceLedger } from "./helpers/evidenceTestHelpers.ts";
-import { hashNormalizedLineText } from "../src/review/findings/evidenceLedger.ts";
+import {
+  hashNormalizedLineText,
+  recordDeliveredFileRead,
+} from "../src/review/findings/evidenceLedger.ts";
+import { loadCitedExcerpts } from "../src/review/orchestrator/judgmentExcerpts.ts";
+import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
 import { recordMarshalledEvidence } from "../src/agent/execution/marshal.ts";
 import { rankPathsByQuery } from "../src/prWorkspace/fff/workspaceSearch.ts";
 import {
@@ -3507,3 +3513,159 @@ describe("local workspace tools", () => {
     });
   });
 }
+
+describe("createGovernedReviewEvidenceReader", () => {
+  it("accepts a window without a content hash and clamps endLine to the delivered lines", async () => {
+    const root = await mkdtemp(join(tmpdir(), "governed-read-window-"));
+    try {
+      const shortLines = Array.from({ length: 20 }, (_, index) => `short ${index + 1}`);
+      const longLines = Array.from({ length: 30 }, (_, index) => `long ${index + 1}`);
+      await writeWorkspaceFiles(root, {
+        "src/short.ts": `${shortLines.join("\n")}\n`,
+        "src/long.ts": `${longLines.join("\n")}\n`,
+      });
+      const headSha = "a".repeat(40);
+      const workspace = mockWorkspace(root, ["src/short.ts", "src/long.ts"], {
+        changedFiles: [
+          { path: "src/short.ts", status: "modified" },
+          { path: "src/long.ts", status: "modified" },
+        ],
+        headSha,
+      });
+      const read = createGovernedReviewEvidenceReader(workspace.reader, headSha);
+      const short = await read({
+        path: "src/short.ts",
+        startLine: 1,
+        endLine: 400,
+        headSha,
+      });
+      expect(short).toMatchObject({
+        path: "src/short.ts",
+        startLine: 1,
+        endLine: 20,
+        content: shortLines.join("\n"),
+        headSha,
+        tool: "readWorkspaceFile",
+      });
+      const exact = await read({
+        path: "src/long.ts",
+        startLine: 1,
+        endLine: 30,
+        headSha,
+      });
+      expect(exact?.endLine).toBe(30);
+      expect(
+        await read({
+          path: "src/long.ts",
+          startLine: 1,
+          endLine: 10,
+          headSha,
+        }),
+      ).toBeNull();
+      const windowed = await read({
+        path: "src/long.ts",
+        startLine: 7,
+        endLine: 13,
+        headSha,
+        allowLineWindowTruncation: true,
+      });
+      expect(windowed).toMatchObject({
+        path: "src/long.ts",
+        startLine: 7,
+        endLine: 13,
+        content: longLines.slice(6, 13).join("\n"),
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("delivers mid-file and over-cap cited excerpts through loadCitedExcerpts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "governed-cited-excerpts-"));
+    try {
+      const thirtyLines = Array.from({ length: 30 }, (_, index) => `line ${index + 1} value`);
+      const hundredLines = Array.from({ length: 100 }, (_, index) => `big ${index + 1} value`);
+      await writeWorkspaceFiles(root, {
+        "src/thirty.ts": `${thirtyLines.join("\n")}\n`,
+        "src/hundred.ts": `${hundredLines.join("\n")}\n`,
+      });
+      const headSha = "b".repeat(40);
+      const workspace = mockWorkspace(root, ["src/thirty.ts", "src/hundred.ts"], {
+        changedFiles: [
+          { path: "src/thirty.ts", status: "modified" },
+          { path: "src/hundred.ts", status: "modified" },
+        ],
+        headSha,
+      });
+      const ledger = createTestEvidenceLedger(headSha);
+      recordDeliveredFileRead(ledger, {
+        path: "src/thirty.ts",
+        headSha,
+        tool: "readWorkspaceFile",
+        startLine: 1,
+        endLine: 30,
+        content: thirtyLines.join("\n"),
+      });
+      recordDeliveredFileRead(ledger, {
+        path: "src/hundred.ts",
+        headSha,
+        tool: "readWorkspaceFile",
+        startLine: 1,
+        endLine: 100,
+        content: hundredLines.join("\n"),
+      });
+      const read = createGovernedReviewEvidenceReader(workspace.reader, headSha);
+      const excerpts = await loadCitedExcerpts({
+        specialist: "correctness",
+        report: {
+          status: "findings",
+          findings: [
+            {
+              suggestedSeverity: "P2",
+              file: "src/thirty.ts",
+              startLine: 10,
+              endLine: 10,
+              title: "Mid-file bug",
+              detail: "Trigger on line 10",
+              fixPrompt: "Fix line 10",
+            },
+            {
+              suggestedSeverity: "P2",
+              file: "src/hundred.ts",
+              startLine: 5,
+              endLine: 74,
+              title: "Long span bug",
+              detail: "Trigger across 70 lines",
+              fixPrompt: "Fix long span",
+            },
+          ],
+        },
+        findingLedger: createFindingLedger(),
+        evidenceLedger: ledger,
+        read,
+        headSha,
+      });
+      expect(excerpts).toHaveLength(2);
+      expect(excerpts[0]).toMatchObject({
+        path: "src/thirty.ts",
+        startLine: 7,
+        endLine: 13,
+      });
+      expect(excerpts[0]?.content).toContain("line 10 value");
+      expect((excerpts[0]?.endLine ?? 0) - (excerpts[0]?.startLine ?? 0) + 1).toBeLessThanOrEqual(
+        60,
+      );
+      expect(excerpts[1]).toMatchObject({
+        path: "src/hundred.ts",
+        startLine: 15,
+        endLine: 74,
+      });
+      expect(excerpts[1]?.content).toContain("big 74 value");
+      expect((excerpts[1]?.endLine ?? 0) - (excerpts[1]?.startLine ?? 0) + 1).toBeLessThanOrEqual(
+        60,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

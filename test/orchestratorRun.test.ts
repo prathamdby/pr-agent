@@ -14,7 +14,12 @@ import type {
   SpecialistOutcome,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 import type { EscalationPlan } from "../src/agentWork/retryPolicy.ts";
-import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
+import {
+  canSkipSecurityForChangedPaths,
+  createFindingLedger,
+  decidingCoverageReason,
+  resolveSkippedSpecialists,
+} from "../src/review/orchestrator/orchestratorTypes.ts";
 import type { Pool } from "pg";
 import { reviewPayloadFromFindings, type ReviewFinding } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
@@ -116,6 +121,18 @@ const testState = vi.hoisted(() => ({
       readonly contentHash: string;
     };
   }>,
+  holdJudgments: false,
+  judgmentStarted: [] as string[],
+  onJudgmentStarted: [] as Array<() => void>,
+  onSessionAbort: [] as Array<() => void>,
+  judgmentRelease: new Map<string, () => void>(),
+  judgmentSkipSources: new Set<string>(),
+  judgmentSpans: [] as Array<{ specialist: string; start: number; end: number }>,
+  judgmentInFlight: 0,
+  judgmentMaxInFlight: 0,
+  publishDelayMs: 0,
+  publishActive: 0,
+  publishMaxActive: 0,
   progressUrlResolvers: [] as Array<() => Promise<string | undefined>>,
   onProgressResolver: [] as Array<() => void>,
   sentSendOptions: [] as PiSessionSendOptions[],
@@ -138,7 +155,10 @@ vi.mock("../src/agentWork/publishRecordRepository.ts", () => publishRecordMocks)
 vi.mock("../src/review/run/reviewRunSetup.ts", () => {
   const trackLedger = (key: "review" | "correctness" | "security" | "quality" | "tests") => ({
     headSha: "a".repeat(40),
-    record: () => undefined,
+    record: (read: { path?: string }) => {
+      if (typeof read.path === "string")
+        testState.ledgerOpens[key].add(read.path.replace(/^\.\//, ""));
+    },
     noteOpened: (path: string) => {
       testState.ledgerOpens[key].add(path);
     },
@@ -221,58 +241,88 @@ vi.mock("../src/review/orchestrator/publishThreadTool.ts", () => ({
     (params: {
       session: { resolveProgressCommentUrl: () => Promise<string | undefined> };
       initialLedger?: FindingLedger;
+      serialize?: { run: <T>(fn: () => Promise<T>) => Promise<T> };
     }) => {
       testState.progressUrlResolvers.push(params.session.resolveProgressCommentUrl);
       for (const notify of testState.onProgressResolver.slice()) notify();
       testState.ledger = params.initialLedger ?? createFindingLedger();
-      const executor = vi.fn(async (args: { findings?: readonly ReviewFinding[] }) => {
-        if (testState.pendingPublicationFailure) {
-          const failure = testState.pendingPublicationFailure;
-          testState.pendingPublicationFailure = null;
-          await failure.prepare();
-          throw failure.error;
-        }
-        if (!testState.activeSource) throw new Error("missing active source");
-        testState.publishOrder.push(testState.activeSource);
-        testState.publishedBatchCount += 1;
-        const ledger = testState.ledger ?? createFindingLedger();
-        const accepted = (args.findings ?? []).map((item, index) => ({
-          kind: "posted" as const,
-          source: testState.activeSource ?? "correctness",
-          placement: { finding: item, inlineLine: item.startLine, inlinePosted: true },
-          findingId: legacyFindingId(`${testState.activeSource}-${index}-${item.file}`),
-          reviewId: testState.publishOrder.length,
-        }));
-        testState.ledger = {
-          ...ledger,
-          accepted: [...ledger.accepted, ...accepted],
-          postedInlineCount: ledger.postedInlineCount + accepted.length,
-          threadCallCount: ledger.threadCallCount + 1,
+      const createBinding = () => {
+        let source: SpecialistId | null = null;
+        let callCount = 0;
+        const run = async (args: { findings?: readonly ReviewFinding[] }) => {
+          testState.publishActive += 1;
+          testState.publishMaxActive = Math.max(
+            testState.publishMaxActive,
+            testState.publishActive,
+          );
+          try {
+            if (testState.publishDelayMs > 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, testState.publishDelayMs));
+            }
+            if (testState.pendingPublicationFailure) {
+              const failure = testState.pendingPublicationFailure;
+              testState.pendingPublicationFailure = null;
+              await failure.prepare();
+              throw failure.error;
+            }
+            const active = source ?? testState.activeSource;
+            if (!active) throw new Error("missing active source");
+            testState.publishOrder.push(active);
+            testState.publishedBatchCount += 1;
+            const ledger = testState.ledger ?? createFindingLedger();
+            const accepted = (args.findings ?? []).map((item, index) => ({
+              kind: "posted" as const,
+              source: active,
+              placement: { finding: item, inlineLine: item.startLine, inlinePosted: true },
+              findingId: legacyFindingId(`${active}-${index}-${item.file}`),
+              reviewId: testState.publishOrder.length,
+            }));
+            testState.ledger = {
+              ...ledger,
+              accepted: [...ledger.accepted, ...accepted],
+              postedInlineCount: ledger.postedInlineCount + accepted.length,
+              threadCallCount: ledger.threadCallCount + 1,
+            };
+            callCount += 1;
+            return {
+              kind: "empty" as const,
+              delta: {
+                accepted: [] as const,
+                reaffirmed: [] as const,
+                suppressedDismissedCount: 0,
+                inlineReviewIds: [] as const,
+                postedInlineCount: 0,
+                threadCallCount: 1,
+                threadBudgetExhausted: false,
+              },
+            };
+          } finally {
+            testState.publishActive -= 1;
+          }
         };
+        const executor = vi.fn(async (args: { findings?: readonly ReviewFinding[] }) => {
+          if (params.serialize) return params.serialize.run(() => run(args));
+          return run(args);
+        });
         return {
-          kind: "empty",
-          delta: {
-            accepted: [],
-            reaffirmed: [],
-            suppressedDismissedCount: 0,
-            inlineReviewIds: [],
-            postedInlineCount: 0,
-            threadCallCount: 1,
-            threadBudgetExhausted: false,
+          piTool: { name: "publish_thread", description: "publish", parameters: {} },
+          executor,
+          setSource: (next: SpecialistId) => {
+            source = next;
+            testState.activeSource = next;
           },
+          setReport: () => undefined,
+          getCallCount: () => callCount,
         };
-      });
+      };
+      const primary = createBinding();
       return {
-        piTool: { name: "publish_thread", description: "publish", parameters: {} },
-        executor,
-        setSource: (source: SpecialistId) => {
-          testState.activeSource = source;
-        },
-        setReport: () => undefined,
+        ...primary,
         getLedger: () => testState.ledger ?? createFindingLedger(),
         getPublishedBatchCount: () => testState.publishedBatchCount,
         getStopReason: () => null,
         replay: vi.fn(async () => undefined),
+        bindSession: () => createBinding(),
       };
     },
   ),
@@ -602,6 +652,74 @@ describe("reviewRunCoverage", () => {
     expect(capped.paths).toHaveLength(500);
     expect(capped.paths[0]).toBe("src/f0.ts");
     expect(capped.failed).toBeUndefined();
+    expect(reviewRunCoverage(["correctness"], [], [], ["security", "quality", "tests"])).toEqual({
+      kind: "none",
+      failed: ["correctness"],
+    });
+    expect(reviewRunCoverage([], [], [], ["tests"])).toEqual({
+      kind: "full",
+      skipped: ["tests"],
+    });
+    const skippedSecurity = reviewRunCoverage([], [], [], ["security"]);
+    expect(skippedSecurity).toEqual({
+      kind: "partial",
+      note: "Coverage partial: security specialist skipped.",
+      skipped: ["security"],
+    });
+    if (skippedSecurity.kind === "partial") {
+      expect(decidingCoverageReason(skippedSecurity)).toBe("specialists");
+    }
+  });
+
+  it("rejects security skips unless changed paths are complete and non-security docs", () => {
+    const keep = {
+      cachedReports: new Map<SpecialistId, SpecialistOutcome>(),
+      recoveredSources: new Set<SpecialistId>(),
+    };
+    const brief = {
+      skipSpecialists: [
+        { specialist: "security" as const, reason: "Docs only." },
+        { specialist: "tests" as const, reason: "No test surface." },
+      ],
+    };
+    expect(
+      canSkipSecurityForChangedPaths({ paths: ["README.md", "docs/guide.mdx"], truncated: false }),
+    ).toBe(true);
+    expect(canSkipSecurityForChangedPaths({ paths: ["src/auth/login.ts"], truncated: false })).toBe(
+      false,
+    );
+    expect(
+      canSkipSecurityForChangedPaths({ paths: ["migrations/001.sql"], truncated: false }),
+    ).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["config/app.md"], truncated: false })).toBe(
+      false,
+    );
+    expect(
+      canSkipSecurityForChangedPaths({ paths: ["src/security/check.md"], truncated: false }),
+    ).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["src/index.ts"], truncated: false })).toBe(
+      false,
+    );
+    expect(
+      canSkipSecurityForChangedPaths({ paths: [".pr-agent/rules.mdc"], truncated: false }),
+    ).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["AGENTS.md"], truncated: false })).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: ["README.md"], truncated: true })).toBe(false);
+    expect(canSkipSecurityForChangedPaths({ paths: [], truncated: false })).toBe(false);
+    expect(canSkipSecurityForChangedPaths(undefined)).toBe(false);
+
+    expect(
+      resolveSkippedSpecialists(brief, {
+        ...keep,
+        changeSet: { paths: ["src/auth/session.ts"], truncated: false },
+      }),
+    ).toEqual(["tests"]);
+    expect(
+      resolveSkippedSpecialists(brief, {
+        ...keep,
+        changeSet: { paths: ["README.md"], truncated: false },
+      }),
+    ).toEqual(["security", "tests"]);
   });
 });
 
@@ -659,6 +777,18 @@ describe("runOrchestratedPrReview", () => {
     testState.synthesisPublishesSummary = true;
     testState.pendingPublicationFailure = null;
     testState.findingEvidence = [];
+    testState.holdJudgments = false;
+    testState.judgmentStarted.length = 0;
+    testState.onJudgmentStarted.length = 0;
+    testState.onSessionAbort.length = 0;
+    testState.judgmentRelease.clear();
+    testState.judgmentSkipSources.clear();
+    testState.judgmentSpans.length = 0;
+    testState.judgmentInFlight = 0;
+    testState.judgmentMaxInFlight = 0;
+    testState.publishDelayMs = 0;
+    testState.publishActive = 0;
+    testState.publishMaxActive = 0;
     for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
       testState.outcomes.set(specialist, deferred());
     }
@@ -697,8 +827,34 @@ describe("runOrchestratedPrReview", () => {
                 testState.submittedBrief ?? defaultSubmittedBrief(),
               );
           } else if (prompt.includes("Judge the ")) {
+            const judged = /Judge the ([a-z]+) specialist/.exec(prompt)?.[1];
+            const judgedSpecialist =
+              judged === "correctness" ||
+              judged === "security" ||
+              judged === "quality" ||
+              judged === "tests"
+                ? judged
+                : undefined;
             testState.judgmentPrompts.push(prompt);
+            const span = judgedSpecialist
+              ? { specialist: judgedSpecialist, start: Date.now(), end: 0 }
+              : null;
+            if (span) testState.judgmentSpans.push(span);
             for (const notify of testState.onJudgmentPrompt.slice()) notify();
+            if (testState.holdJudgments && judgedSpecialist) {
+              testState.judgmentStarted.push(judgedSpecialist);
+              testState.judgmentInFlight += 1;
+              testState.judgmentMaxInFlight = Math.max(
+                testState.judgmentMaxInFlight,
+                testState.judgmentInFlight,
+              );
+              for (const notify of testState.onJudgmentStarted.slice()) notify();
+              await new Promise<void>((resolve) => {
+                testState.judgmentRelease.set(judgedSpecialist, resolve);
+              });
+              testState.judgmentInFlight -= 1;
+            }
+            if (span) span.end = Date.now();
             if (testState.judgmentFailuresRemaining > 0) {
               testState.judgmentFailuresRemaining -= 1;
               throw new Error("judgment provider failure");
@@ -707,13 +863,17 @@ describe("runOrchestratedPrReview", () => {
               testState.judgmentExecutorFailuresRemaining -= 1;
               throw new Error("publish_thread failed");
             }
+            if (judgedSpecialist != null && testState.judgmentSkipSources.has(judgedSpecialist)) {
+              return { text: "", end: "tool_budget" as const };
+            }
             if (testState.judgmentSkipsPublishRemaining > 0) {
               testState.judgmentSkipsPublishRemaining -= 1;
               return { text: "", end: "tool_budget" as const };
             }
             await sessionParams.refreshBeforeTool?.("publish_thread");
-            const source = testState.activeSource;
-            const findings = source ? (testState.judgmentBySource.get(source) ?? []) : [];
+            const findings = judgedSpecialist
+              ? (testState.judgmentBySource.get(judgedSpecialist) ?? [])
+              : [];
             await executors.publish_thread?.({ findings });
           } else if (
             prompt.includes("Synthesize the final") ||
@@ -729,6 +889,7 @@ describe("runOrchestratedPrReview", () => {
         }),
         abort: vi.fn(async () => {
           testState.sessionAborts += 1;
+          for (const notify of testState.onSessionAbort.slice()) notify();
         }),
         dispose: vi.fn(async () => {
           testState.sessionDisposals += 1;
@@ -1036,6 +1197,7 @@ describe("runOrchestratedPrReview", () => {
     });
     testState.outcomes.get("correctness")?.resolve(report("correctness"));
     await whenCount(testState.judgmentPrompts, 2, testState.onJudgmentPrompt);
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(testState.publishOrder).toEqual([]);
     testState.outcomes.get("security")?.resolve(report("security"));
     await vi.waitFor(() => expect(testState.publishOrder).toEqual(["security"]));
@@ -2016,6 +2178,7 @@ describe("runOrchestratedPrReview", () => {
     const run = runOrchestratedPrReview(params());
     testState.outcomes.get("correctness")?.resolve(report("correctness"));
     await whenCount(testState.judgmentPrompts, 2, testState.onJudgmentPrompt);
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(testState.publishOrder).toEqual([]);
     testState.outcomes.get("security")?.resolve(report("security"));
     await vi.waitFor(() => expect(testState.publishOrder).toEqual(["security"]));
@@ -2056,6 +2219,7 @@ describe("runOrchestratedPrReview", () => {
     });
     testState.outcomes.get("correctness")?.resolve(report("correctness"));
     await whenCount(testState.judgmentPrompts, 1, testState.onJudgmentPrompt);
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(testState.publishOrder).toEqual([]);
     testState.outcomes.get("security")?.resolve(report("security"));
     await vi.waitFor(() => expect(testState.publishOrder).toEqual(["security"]));
@@ -2704,6 +2868,7 @@ describe("runOrchestratedPrReview", () => {
     });
     testState.outcomes.get("correctness")?.resolve(report("correctness"));
     await whenCount(testState.judgmentPrompts, 2, testState.onJudgmentPrompt);
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(testState.publishOrder).toEqual([]);
     testState.outcomes.get("security")?.resolve(report("security"));
     await vi.waitFor(() => expect(testState.publishOrder).toEqual(["security"]));
@@ -2729,6 +2894,454 @@ describe("runOrchestratedPrReview", () => {
       }),
     ]);
     expect(testState.judgmentPrompts).toHaveLength(3);
+  });
+
+  it("skips a briefed lens, keeps fallback and cached and recovered lenses, and fails when only correctness fails", async () => {
+    testState.submittedBrief = {
+      ...defaultSubmittedBrief(),
+      skipSpecialists: [{ specialist: "tests", reason: "No test surface." }],
+    };
+    const skipped = runOrchestratedPrReview({
+      ...params(),
+      recordPublishStep: coordinatedRecordPublishStep(),
+    });
+    for (const specialist of ["correctness", "security", "quality"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    const skippedResult = await skipped;
+    expect(testState.briefMessages).toHaveLength(3);
+    expect(testState.briefMessages.some((message) => message.includes("## tests focus"))).toBe(
+      false,
+    );
+    expect(skippedResult.coverage).toEqual({ kind: "full", skipped: ["tests"] });
+    expect(testState.ticks.map((tick) => tick.progressRevision)).toEqual([1, 2, 3, 4, 5]);
+    expect(
+      testState.ticks.slice(1).every((tick) => tick.specialists?.tests?.phase === "skipped"),
+    ).toBe(true);
+
+    testState.reconSubmitsBrief = false;
+    testState.outcomes.clear();
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.set(specialist, deferred());
+    }
+    testState.briefMessages.length = 0;
+    const fallback = runOrchestratedPrReview(params());
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    await fallback;
+    expect(testState.briefMessages).toHaveLength(4);
+
+    const binding = createReviewArtifactBinding(
+      {
+        workItemId: "00000000-0000-4000-8000-000000000001",
+        resourceKey: "o/r#1",
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        installationId: 1,
+        baseSha: "base",
+        headSha: "a".repeat(40),
+        mode: "review",
+      },
+      "a".repeat(64),
+    );
+    const cachedRows = new Map([
+      [
+        "report/tests",
+        createReviewArtifactEnvelope(binding, {
+          kind: "report",
+          specialist: "tests",
+          report: reported([finding("tests")]),
+          evidence: [],
+        }),
+      ],
+    ]);
+    testState.submittedBrief = {
+      ...defaultSubmittedBrief(),
+      skipSpecialists: [{ specialist: "tests", reason: "No test surface." }],
+    };
+    testState.reconSubmitsBrief = true;
+    testState.outcomes.clear();
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.set(specialist, deferred());
+    }
+    testState.briefMessages.length = 0;
+    testState.judgmentPrompts.length = 0;
+    const cached = runOrchestratedPrReview({
+      ...params(),
+      recovery: openReviewRecovery(binding, {
+        load: async (key) => cachedRows.get(key) ?? null,
+        save: async () => "stored",
+      }),
+    });
+    for (const specialist of ["correctness", "security", "quality"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    const cachedResult = await cached;
+    expect(testState.briefMessages.some((message) => message.includes("## tests focus"))).toBe(
+      false,
+    );
+    expect(testState.judgmentPrompts.some((prompt) => prompt.includes("Judge the tests"))).toBe(
+      true,
+    );
+    expect(cachedResult.coverage).toEqual({ kind: "full" });
+
+    const ledger = snapshotFindingLedger(createFindingLedger());
+    const prepared = createReviewArtifactEnvelope(binding, {
+      kind: "publication_prepared",
+      decisionId: "settled-tests",
+      sequence: 0,
+      operationKey: "local:tests:0",
+      payload: reviewPayloadFromFindings([]),
+      dependencies: [],
+      canonical: {
+        kind: "threads",
+        source: "tests",
+        ledgerBefore: ledger,
+        localDelta: ledger,
+        inline: [],
+        footers: [],
+        counts: { suppressed: 0, capDowngraded: 0 },
+        resultKind: "empty",
+        evidence: [],
+        judgmentDegraded: false,
+      },
+    });
+    const settled = createReviewArtifactEnvelope(binding, {
+      kind: "publication_settled",
+      decisionId: "settled-tests",
+      sequence: 0,
+      preparedHash: reviewArtifactHash(prepared),
+      outcome: "accepted",
+    });
+    const recoveredRows = new Map([
+      [prepared.logicalKey, prepared],
+      [settled.logicalKey, settled],
+    ]);
+    testState.outcomes.clear();
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.set(specialist, deferred());
+    }
+    testState.briefMessages.length = 0;
+    testState.judgmentPrompts.length = 0;
+    const recovered = runOrchestratedPrReview({
+      ...params(),
+      recovery: openReviewRecovery(binding, {
+        load: async (key) => recoveredRows.get(key) ?? null,
+        save: async () => "stored",
+      }),
+    });
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    const recoveredResult = await recovered;
+    expect(testState.briefMessages.some((message) => message.includes("## tests focus"))).toBe(
+      true,
+    );
+    expect(testState.judgmentPrompts.some((prompt) => prompt.includes("Judge the tests"))).toBe(
+      false,
+    );
+    expect(recoveredResult.coverage).toEqual({ kind: "full" });
+
+    testState.publishOrder.length = 0;
+    testState.failureNotices = 0;
+    testState.submittedBrief = {
+      ...defaultSubmittedBrief(),
+      skipSpecialists: [
+        { specialist: "security", reason: "No security surface." },
+        { specialist: "quality", reason: "No quality surface." },
+        { specialist: "tests", reason: "No test surface." },
+      ],
+    };
+    testState.outcomes.clear();
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.set(specialist, deferred());
+    }
+    const docsReader = {
+      ...workspace.reader,
+      changedFiles: [{ path: "README.md", status: "modified" as const }],
+      changedFileByPath: new Map([
+        ["README.md", { path: "README.md", status: "modified" as const }],
+      ]),
+      stats: { ...workspace.reader.stats, truncated: false, fileCount: 1 },
+    };
+    const onlyCorrectness = runOrchestratedPrReview({
+      ...params(),
+      workspace: { ...workspace, reader: docsReader },
+    });
+    testState.outcomes.get("correctness")?.resolve(failed("correctness"));
+    await expect(onlyCorrectness).resolves.toMatchObject({ published: false });
+    expect(testState.failureNotices).toBe(1);
+    expect(testState.publishOrder).toEqual([]);
+  });
+
+  it("seeds one changed file into recon and dispatched briefs, not a cached lens", async () => {
+    const path = "src/seeded.ts";
+    const content = "seeded-line-alpha";
+    const reader = {
+      ...workspace.reader,
+      changedFiles: [{ path, status: "modified" as const }],
+      changedFileByPath: new Map([[path, { path, status: "modified" as const }]]),
+      checkoutPaths: new Set([path]),
+      sortedCheckoutPaths: [path],
+      isPathInCheckout: (candidate: string) => candidate === path,
+      readFile: async () => ({
+        content,
+        size: content.length,
+        startLine: 1,
+        endLine: 1,
+        truncated: false,
+        returnedBytes: content.length,
+        clampedLines: [] as number[],
+      }),
+      getCoverage: () =>
+        buildCheckoutCoverage({
+          checkoutMode: "full",
+          checkoutPaths: new Set([path]),
+          changedFiles: [{ path }],
+          stats: { truncated: false },
+        }),
+    };
+    const binding = createReviewArtifactBinding(
+      {
+        workItemId: "00000000-0000-4000-8000-000000000001",
+        resourceKey: "o/r#1",
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        installationId: 1,
+        baseSha: "base",
+        headSha: "a".repeat(40),
+        mode: "review",
+      },
+      "a".repeat(64),
+    );
+    const rows = new Map([
+      [
+        "report/quality",
+        createReviewArtifactEnvelope(binding, {
+          kind: "report",
+          specialist: "quality",
+          report: { status: "no_findings", findings: [] },
+          evidence: [],
+          openedPaths: [path],
+        }),
+      ],
+    ]);
+    const result = runOrchestratedPrReview({
+      ...params(),
+      workspace: { ...workspace, reader },
+      recovery: openReviewRecovery(binding, {
+        load: async (key) => rows.get(key) ?? null,
+        save: async () => "stored",
+      }),
+    });
+    for (const specialist of ["correctness", "security", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    const finished = await result;
+    const recon = testState.sentPrompts.find((prompt) =>
+      prompt.includes(ORCHESTRATOR_RECON_INSTRUCTION),
+    );
+    expect(recon).toContain("changed_file src/seeded.ts");
+    expect(recon).toContain(content);
+    expect(testState.briefMessages).toHaveLength(3);
+    for (const message of testState.briefMessages) {
+      expect(message).toContain("changed_file src/seeded.ts");
+      expect(message).toContain(content);
+      expect(message).not.toContain("## quality focus");
+    }
+    expect(finished.coverage).toEqual({ kind: "full" });
+    expect(JSON.stringify(finished.coverage)).not.toContain("Unread");
+  });
+
+  it("includes a cited excerpt in the judgment prompt", async () => {
+    const path = "src/cited.ts";
+    const content = "cited-guard-line";
+    const reader = {
+      ...workspace.reader,
+      changedFiles: [{ path, status: "modified" as const }],
+      changedFileByPath: new Map([[path, { path, status: "modified" as const }]]),
+      checkoutPaths: new Set([path]),
+      sortedCheckoutPaths: [path],
+      isPathInCheckout: (candidate: string) => candidate === path,
+      readFile: async () => ({
+        content,
+        size: content.length,
+        startLine: 1,
+        endLine: 1,
+        truncated: false,
+        returnedBytes: content.length,
+        clampedLines: [] as number[],
+      }),
+      getCoverage: () =>
+        buildCheckoutCoverage({
+          checkoutMode: "full",
+          checkoutPaths: new Set([path]),
+          changedFiles: [{ path }],
+          stats: { truncated: false },
+        }),
+    };
+    const item = finding("correctness", {
+      file: path,
+      startLine: 1,
+      endLine: 1,
+      title: "Cited guard missing",
+    });
+    const run = runOrchestratedPrReview({
+      ...params(),
+      workspace: { ...workspace, reader },
+    });
+    testState.outcomes.get("correctness")?.resolve({
+      kind: "report",
+      specialist: "correctness",
+      durationMs: 1,
+      report: reported([item]),
+    });
+    for (const specialist of ["security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    await run;
+    const judgment = testState.judgmentPrompts.find((prompt) =>
+      prompt.includes("Judge the correctness"),
+    );
+    expect(judgment).toContain("cited_lines");
+    expect(judgment).toContain(content);
+    expect(judgment).toContain(path);
+  });
+
+  it("judges overlapping reports on a second session and keeps ticks monotonic", async () => {
+    runner.createSession.mockClear();
+    testState.holdJudgments = true;
+    testState.publishDelayMs = 30;
+    const run = runOrchestratedPrReview({
+      ...params(),
+      recordPublishStep: coordinatedRecordPublishStep(),
+    });
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(report("security"));
+    await whenCount(testState.judgmentStarted, 2, testState.onJudgmentStarted);
+    expect(runner.createSession).toHaveBeenCalledTimes(2);
+    const dedicated = runner.createSession.mock.calls[1]?.[0];
+    expect(await dedicated?.executors.submit_specialist_brief?.({})).toMatchObject({
+      code: "review.tool_wrong_phase",
+    });
+    expect(await dedicated?.executors.publish_summary?.({})).toMatchObject({
+      code: "review.tool_wrong_phase",
+    });
+    expect(
+      testState.sentPrompts.some(
+        (prompt) => prompt.includes("Judge the ") && prompt.includes("Add orchestrated reviews."),
+      ),
+    ).toBe(true);
+    for (const release of testState.judgmentRelease.values()) release();
+    for (const specialist of ["quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    await run;
+    expect(testState.judgmentMaxInFlight).toBe(2);
+    expect(testState.judgmentSpans).toHaveLength(2);
+    expect(testState.publishMaxActive).toBe(1);
+    const revisions = testState.ticks.map((tick) => tick.progressRevision);
+    const ordered = [...revisions].toSorted((left, right) => left - right);
+    expect(revisions).toEqual(ordered);
+    for (let index = 1; index < revisions.length; index += 1) {
+      const previous = revisions[index - 1];
+      const current = revisions[index];
+      if (previous == null || current == null) throw new Error("missing tick revision");
+      expect(current).toBeGreaterThan(previous);
+    }
+  });
+
+  it("records the lane that never publishes as unjudged while the other lane publishes", async () => {
+    testState.holdJudgments = true;
+    testState.judgmentSkipSources.add("security");
+    const run = runOrchestratedPrReview(params());
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(report("security"));
+    await whenCount(testState.judgmentStarted, 2, testState.onJudgmentStarted);
+    for (const release of testState.judgmentRelease.values()) release();
+    for (const specialist of ["quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    const result = await run;
+    expect(testState.publishOrder).toContain("correctness");
+    expect(testState.publishOrder).not.toContain("security");
+    expect(result.coverage).toMatchObject({ kind: "partial", unjudged: ["security"] });
+  });
+
+  it("aborts and disposes both judgment sessions on deadline and on supersede", async () => {
+    runner.createSession.mockClear();
+    testState.holdJudgments = true;
+    const started = Date.now();
+    const deadline = runOrchestratedPrReview({
+      ...params(),
+      timing: {
+        modelStopAtMs: started + 400,
+        returnByMs: started + 900,
+        remainingModelMs: () => Math.max(0, started + 400 - Date.now()),
+        remainingTotalMs: () => Math.max(0, started + 900 - Date.now()),
+      },
+    });
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(report("security"));
+    await whenCount(testState.judgmentStarted, 2, testState.onJudgmentStarted);
+    await whenCount(
+      {
+        get length() {
+          return testState.sessionAborts;
+        },
+      },
+      2,
+      testState.onSessionAbort,
+    );
+    for (const release of testState.judgmentRelease.values()) release();
+    for (const specialist of ["quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+    await deadline;
+    expect(runner.createSession).toHaveBeenCalledTimes(2);
+    expect(testState.sessionDisposals).toBeGreaterThanOrEqual(2);
+
+    testState.holdJudgments = true;
+    testState.judgmentStarted.length = 0;
+    testState.onJudgmentStarted.length = 0;
+    testState.onSessionAbort.length = 0;
+    testState.judgmentRelease.clear();
+    testState.sessionAborts = 0;
+    testState.sessionDisposals = 0;
+    runner.createSession.mockClear();
+    testState.outcomes.clear();
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.set(specialist, deferred());
+    }
+    let stop = false;
+    const superseded = runOrchestratedPrReview(
+      paramsWithGate(async () =>
+        stop ? { kind: "stop", reason: "superseded" } : { kind: "continue" },
+      ),
+    );
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(report("security"));
+    await whenCount(testState.judgmentStarted, 2, testState.onJudgmentStarted);
+    expect(runner.createSession).toHaveBeenCalledTimes(2);
+    stop = true;
+    testState.judgmentRelease.get("correctness")?.();
+    testState.outcomes.get("quality")?.resolve(empty("quality"));
+    await whenCount(
+      {
+        get length() {
+          return testState.sessionAborts;
+        },
+      },
+      2,
+      testState.onSessionAbort,
+    );
+    testState.judgmentRelease.get("security")?.();
+    testState.outcomes.get("tests")?.resolve(empty("tests"));
+    await superseded;
+    expect(testState.sessionDisposals).toBeGreaterThanOrEqual(2);
   });
 });
 

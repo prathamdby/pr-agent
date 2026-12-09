@@ -2,6 +2,7 @@ import { derivedFindingId, type FindingId } from "../findingIdentity/findingMark
 import { redactReviewText } from "../findings/reviewPublicOutput.ts";
 import type { ReviewFinding } from "../reviewSchema.ts";
 import { REVIEW_DISPOSITION_NOTE_MAX_CHARS } from "../../settings/index.ts";
+import type { ObservationRelation } from "../findingIdentity/findingReconcile.ts";
 import type { FindingLedger, SpecialistId } from "./orchestratorTypes.ts";
 import type { SpecialistReport } from "./specialistReport.ts";
 
@@ -80,6 +81,107 @@ export function awaitingCandidates(
     });
   }
   return ((pinnedReturn: readonly AwaitingCandidate[]) => pinnedReturn)(awaiting);
+}
+
+type SubmittedFinding = {
+  readonly finding: ReviewFinding;
+  readonly relation: ObservationRelation | string;
+};
+
+type HydratedDisposition = JudgmentDisposition & {
+  readonly severity?: ReviewFinding["severity"];
+  readonly severityRationale?: string;
+  readonly relation?: ObservationRelation | string;
+};
+
+export function hydrateAcceptedCandidates(params: {
+  readonly specialist: SpecialistId;
+  readonly report: SpecialistReport | null;
+  readonly explicitFindings: readonly SubmittedFinding[];
+  readonly dispositions: readonly HydratedDisposition[];
+}) {
+  const explicitIds = new Set<string>(
+    params.explicitFindings.map((entry) =>
+      candidateFindingId({ specialist: params.specialist, ...entry.finding }),
+    ),
+  );
+  const hydrated: SubmittedFinding[] = [];
+  for (const disposition of params.dispositions) {
+    if (disposition.verdict !== "accepted") continue;
+    const carriesHydration =
+      disposition.severity != null ||
+      disposition.severityRationale != null ||
+      disposition.relation != null;
+    if (explicitIds.has(disposition.candidateId)) {
+      if (carriesHydration) {
+        return {
+          ok: false as const,
+          error: `accepted disposition ${disposition.candidateId} cannot set severity, severityRationale, or relation when the finding is also in findings`,
+        };
+      }
+      continue;
+    }
+    const rows = (params.report?.findings ?? []).filter(
+      (row) =>
+        candidateFindingId({ specialist: params.specialist, ...row }) === disposition.candidateId,
+    );
+    if (rows.length === 0) {
+      return {
+        ok: false as const,
+        error: `accepted disposition ${disposition.candidateId} does not match any specialist report finding`,
+      };
+    }
+    if (rows.length > 1) {
+      return {
+        ok: false as const,
+        error: `accepted disposition ${disposition.candidateId} matches multiple specialist report findings; pass the finding explicitly in findings`,
+      };
+    }
+    const row = rows[0];
+    if (row == null) {
+      return {
+        ok: false as const,
+        error: `accepted disposition ${disposition.candidateId} does not match any specialist report finding`,
+      };
+    }
+    if (
+      disposition.severity != null &&
+      (disposition.severityRationale == null || disposition.severityRationale.trim().length === 0)
+    ) {
+      return {
+        ok: false as const,
+        error: `accepted disposition ${disposition.candidateId} sets severity without severityRationale`,
+      };
+    }
+    if (disposition.severityRationale != null && disposition.severity == null) {
+      return {
+        ok: false as const,
+        error: `accepted disposition ${disposition.candidateId} sets severityRationale without severity`,
+      };
+    }
+    hydrated.push({
+      finding: {
+        severity: disposition.severity ?? row.suggestedSeverity,
+        file: row.file,
+        startLine: row.startLine,
+        endLine: row.endLine,
+        title: row.title,
+        detail: row.detail,
+        fixPrompt: row.fixPrompt,
+        ...(row.suggestedCode != null ? { suggestedCode: row.suggestedCode } : {}),
+        ...(row.confidence != null ? { confidence: row.confidence } : {}),
+        ...(row.category != null ? { category: row.category } : {}),
+        ...(disposition.severityRationale != null
+          ? { severityRationale: disposition.severityRationale }
+          : {}),
+      },
+      relation: disposition.relation ?? { kind: "new" },
+    });
+  }
+  return {
+    ok: true as const,
+    submitted: [...params.explicitFindings, ...hydrated],
+  };
 }
 
 export function dispositionMismatch(params: {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assertPhaseToolAllowed,
   createOrchestratorPhaseRef,
+  wrongPhaseExecutor,
   WRONG_PHASE_TOOL_CODE,
 } from "../src/review/orchestrator/phaseToolPolicy.ts";
 import { buildSpecialistBriefTool } from "../src/review/orchestrator/briefTool.ts";
@@ -62,5 +63,37 @@ describe("phaseToolPolicy", () => {
     expect(accepted).toEqual({ accepted: true });
     expect(brief.getBrief()?.prIntent).toBe("Add cache policy");
     expect(assertPhaseToolAllowed(phaseRef.current, "submit_specialist_brief").ok).toBe(true);
+  });
+
+  it("keeps two phase refs independent and blocks publish_summary during judgment", async () => {
+    const primary = createOrchestratorPhaseRef("synthesis");
+    const dedicated = createOrchestratorPhaseRef("judgment");
+    const summary = wrongPhaseExecutor(dedicated, "publish_summary");
+    const brief = wrongPhaseExecutor(dedicated, "submit_specialist_brief");
+
+    expect(assertPhaseToolAllowed(primary.current, "publish_summary").ok).toBe(true);
+    await expect(summary({})).resolves.toMatchObject({
+      ok: false,
+      code: WRONG_PHASE_TOOL_CODE,
+      phase: "judgment",
+      allowed: ["publish_thread", "declare_duplicate"],
+    });
+    await expect(brief({})).resolves.toMatchObject({
+      accepted: false,
+      code: WRONG_PHASE_TOOL_CODE,
+      phase: "judgment",
+    });
+
+    primary.current = "recon";
+    await expect(summary({})).resolves.toMatchObject({ phase: "judgment" });
+    expect(assertPhaseToolAllowed(primary.current, "submit_specialist_brief").ok).toBe(true);
+
+    dedicated.current = "synthesis";
+    await expect(summary({})).resolves.toMatchObject({
+      ok: false,
+      phase: "synthesis",
+      error: "Tool publish_summary is not executed on this session.",
+    });
+    expect(assertPhaseToolAllowed(primary.current, "submit_specialist_brief").ok).toBe(true);
   });
 });

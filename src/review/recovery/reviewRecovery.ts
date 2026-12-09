@@ -151,8 +151,12 @@ export function openReviewRecovery(binding: ReviewArtifactBinding, store: Review
     },
     getBriefFallback: () => briefFallback,
     setCoverage: (value: ReviewCoverage) => {
+      const skipped =
+        value.kind !== "none" && value.skipped != null && value.skipped.length > 0
+          ? { skipped: [...value.skipped] }
+          : {};
       if (value.kind === "full") {
-        currentCoverage = value;
+        currentCoverage = { kind: "full", ...skipped };
         return;
       }
       if (value.kind === "none") {
@@ -165,6 +169,7 @@ export function openReviewRecovery(binding: ReviewArtifactBinding, store: Review
         ...(value.failed != null ? { failed: [...value.failed] } : {}),
         ...(value.paths != null ? { paths: [...value.paths] } : {}),
         ...(value.unjudged != null ? { unjudged: [...value.unjudged] } : {}),
+        ...skipped,
       };
     },
     getCoverage: () => currentCoverage,

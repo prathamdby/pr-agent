@@ -71,7 +71,11 @@ export type PublishSummaryOnlyResult =
   | { readonly kind: "stopped"; readonly reason: PublishStopReason };
 
 function persistedCoverage(coverage: ReviewCoverage) {
-  if (coverage.kind === "full") return { kind: "full" as const };
+  const skipped =
+    coverage.kind !== "none" && coverage.skipped != null && coverage.skipped.length > 0
+      ? { skipped: [...coverage.skipped] }
+      : {};
+  if (coverage.kind === "full") return { kind: "full" as const, ...skipped };
   if (coverage.kind === "none") return { kind: "none" as const, failed: [...coverage.failed] };
   return {
     kind: "partial" as const,
@@ -79,12 +83,21 @@ function persistedCoverage(coverage: ReviewCoverage) {
     ...(coverage.failed != null ? { failed: [...coverage.failed] } : {}),
     ...(coverage.paths != null ? { paths: [...coverage.paths] } : {}),
     ...(coverage.unjudged != null ? { unjudged: [...coverage.unjudged] } : {}),
+    ...skipped,
   };
 }
 
 function actionLineCoverage(coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>) {
+  const skipped =
+    coverage.skipped != null && coverage.skipped.length > 0
+      ? { skipped: [...coverage.skipped] }
+      : {};
   if (coverage.kind === "full")
-    return ((pinnedReturn: ReviewActionLineCoverage) => pinnedReturn)({ kind: "full", failed: [] });
+    return ((pinnedReturn: ReviewActionLineCoverage) => pinnedReturn)({
+      kind: "full",
+      failed: [],
+      ...skipped,
+    });
   return ((pinnedReturn: ReviewActionLineCoverage) => pinnedReturn)({
     kind: "partial",
     failed: coverage.failed ?? [],
@@ -92,6 +105,7 @@ function actionLineCoverage(coverage: Exclude<ReviewCoverage, { readonly kind: "
     ...(coverage.unjudged != null && coverage.unjudged.length > 0
       ? { unjudged: [...coverage.unjudged] }
       : {}),
+    ...skipped,
   });
 }
 

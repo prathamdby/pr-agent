@@ -11,6 +11,7 @@ import {
   STATUS_NO_FINDINGS,
   STATUS_NOT_JUDGED,
   STATUS_RUNNING,
+  STATUS_SKIPPED,
   STATUS_WAITING,
   statusFindings,
 } from "../statusCopy.ts";
@@ -94,6 +95,8 @@ function renderSpecialistPhase(state: SpecialistPhase) {
       return ((pinnedReturn: string) => pinnedReturn)(STATUS_FAILED);
     case "unjudged":
       return ((pinnedReturn: string) => pinnedReturn)(STATUS_NOT_JUDGED);
+    case "skipped":
+      return ((pinnedReturn: string) => pinnedReturn)(STATUS_SKIPPED);
     default: {
       const exhaustive: never = state;
       return ((pinnedReturn: string) => pinnedReturn)(exhaustive);

@@ -5,6 +5,7 @@ import type {
   SpecialistOutcome,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 import { pumpSpecialistCompletions } from "../src/review/orchestrator/completionPump.ts";
+import { createAsyncMutex } from "../src/util/asyncMutex.ts";
 
 type Deferred<T> = {
   readonly promise: Promise<T>;
@@ -275,5 +276,138 @@ describe("pumpSpecialistCompletions", () => {
         errorMessage: "send failed",
       }),
     );
+  });
+
+  it("overlaps two handlers when maxInFlight is 2 and joins them before returning", async () => {
+    const correctness = deferred<SpecialistOutcome>();
+    const security = deferred<SpecialistOutcome>();
+    const quality = deferred<SpecialistOutcome>();
+    const releaseFirstTwo = deferred<void>();
+    const qualityStarted = deferred<void>();
+    const releaseQuality = deferred<void>();
+    const handled: SpecialistId[] = [];
+    let started = 0;
+    const bothStarted = deferred<void>();
+    let returned = false;
+    const pump = pumpSpecialistCompletions({
+      pending: new Map([
+        ["correctness", correctness.promise],
+        ["security", security.promise],
+        ["quality", quality.promise],
+      ]),
+      maxInFlight: 2,
+      onOutcome: async (outcome) => {
+        handled.push(outcome.specialist);
+        if (outcome.specialist === "quality") {
+          qualityStarted.resolve(undefined);
+          await releaseQuality.promise;
+          return;
+        }
+        started += 1;
+        if (started === 2) bothStarted.resolve(undefined);
+        await releaseFirstTwo.promise;
+      },
+      shouldContinue: () => true,
+    }).then((outcomes) => {
+      returned = true;
+      return outcomes;
+    });
+
+    correctness.resolve(emptyOutcome("correctness"));
+    security.resolve(emptyOutcome("security"));
+    quality.resolve(emptyOutcome("quality"));
+    await bothStarted.promise;
+    expect(handled).toEqual(["correctness", "security"]);
+    expect(returned).toBe(false);
+
+    releaseFirstTwo.resolve(undefined);
+    await qualityStarted.promise;
+    expect(returned).toBe(false);
+    expect(handled).toEqual(["correctness", "security", "quality"]);
+
+    releaseQuality.resolve(undefined);
+    const outcomes = await pump;
+    expect(returned).toBe(true);
+    expect(outcomes.map((outcome) => outcome.specialist)).toEqual([
+      "correctness",
+      "security",
+      "quality",
+    ]);
+  });
+
+  it("starts no new handler when shouldContinue turns false while handlers are in flight", async () => {
+    const correctness = deferred<SpecialistOutcome>();
+    const security = deferred<SpecialistOutcome>();
+    const quality = deferred<SpecialistOutcome>();
+    const hold = deferred<void>();
+    const bothStarted = deferred<void>();
+    const handled: SpecialistId[] = [];
+    let started = 0;
+    let allow = true;
+    let returned = false;
+    const pump = pumpSpecialistCompletions({
+      pending: new Map([
+        ["correctness", correctness.promise],
+        ["security", security.promise],
+        ["quality", quality.promise],
+      ]),
+      maxInFlight: 2,
+      onOutcome: async (outcome) => {
+        handled.push(outcome.specialist);
+        started += 1;
+        if (started === 2) {
+          allow = false;
+          bothStarted.resolve(undefined);
+        }
+        await hold.promise;
+      },
+      shouldContinue: () => allow,
+    }).then((outcomes) => {
+      returned = true;
+      return outcomes;
+    });
+
+    correctness.resolve(emptyOutcome("correctness"));
+    security.resolve(emptyOutcome("security"));
+    quality.resolve(emptyOutcome("quality"));
+    await bothStarted.promise;
+    expect(handled).toEqual(["correctness", "security"]);
+    expect(returned).toBe(false);
+
+    hold.resolve(undefined);
+    const outcomes = await pump;
+    expect(returned).toBe(true);
+    expect(handled).toEqual(["correctness", "security"]);
+    expect(outcomes.map((outcome) => outcome.specialist)).toEqual([
+      "correctness",
+      "security",
+      "quality",
+    ]);
+  });
+});
+
+describe("createAsyncMutex", () => {
+  it("runs waiters in call order and releases the lock after rejection", async () => {
+    const mutex = createAsyncMutex();
+    const order: string[] = [];
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const first = mutex.run(async () => {
+      order.push("first");
+      started.resolve(undefined);
+      await release.promise;
+      throw new Error("boom");
+    });
+    const second = mutex.run(async () => {
+      order.push("second");
+      return "next";
+    });
+
+    await started.promise;
+    expect(order).toEqual(["first"]);
+    release.resolve(undefined);
+    await expect(first).rejects.toThrow("boom");
+    await expect(second).resolves.toBe("next");
+    expect(order).toEqual(["first", "second"]);
   });
 });

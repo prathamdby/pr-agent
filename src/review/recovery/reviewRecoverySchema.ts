@@ -60,7 +60,10 @@ const openedPath = v.pipe(v.string(), v.minLength(1), v.maxLength(OPENED_PATH_MA
 export const UNREAD_COVERAGE_PATH_LIMIT = 500;
 const coverageLensList = v.pipe(v.array(coverageSpecialistId), v.minLength(1));
 export const reviewCoverageSchema = v.union([
-  v.strictObject({ kind: v.literal("full") }),
+  v.strictObject({
+    kind: v.literal("full"),
+    skipped: v.optional(coverageLensList),
+  }),
   v.pipe(
     v.strictObject({
       kind: v.literal("partial"),
@@ -69,11 +72,16 @@ export const reviewCoverageSchema = v.union([
         v.pipe(v.array(openedPath), v.minLength(1), v.maxLength(UNREAD_COVERAGE_PATH_LIMIT)),
       ),
       unjudged: v.optional(coverageLensList),
+      skipped: v.optional(coverageLensList),
       note: v.string(),
     }),
     v.check(
-      (coverage) => coverage.failed != null || coverage.paths != null || coverage.unjudged != null,
-      "A partial coverage names a failed specialist, an unread path, or an unjudged lens",
+      (coverage) =>
+        coverage.failed != null ||
+        coverage.paths != null ||
+        coverage.unjudged != null ||
+        coverage.skipped?.includes("security") === true,
+      "A partial coverage names a failed specialist, an unread path, an unjudged lens, or a skipped security lens",
     ),
   ),
   v.strictObject({

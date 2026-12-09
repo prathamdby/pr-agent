@@ -35,6 +35,13 @@ export type ReviewRunSetup = {
     readonly piTools: PiTool[];
     readonly executors: Record<string, AgentRunnerToolExecutor>;
   };
+  readonly createJudgmentWorkspaceTools?: (
+    label: string,
+    reviewThreads: ReviewThreadSource,
+  ) => {
+    readonly piTools: PiTool[];
+    readonly executors: Record<string, AgentRunnerToolExecutor>;
+  };
   readonly disposeSpillFiles: () => Promise<readonly string[]>;
   readonly cachedDiffIndex: CachedPrDiffIndex;
   readonly evidenceLedger: EvidenceLedger;
@@ -181,6 +188,18 @@ export function buildReviewRunSetup(params: {
       return codeModeWorkspaceView(tools, {
         executorKind: cfg.codeMode.executorKind,
         evidenceLedger: specialistLedger,
+        headSha,
+      });
+    },
+    createJudgmentWorkspaceTools(label, reviewThreads) {
+      const tools = buildWorkspaceTools(
+        params.workspace.reader,
+        investigationOptions("readWorkspaceFile:judgment:" + label, reviewThreads),
+      );
+      specialistDisposals.push(tools.disposeSpillFiles);
+      return codeModeWorkspaceView(tools, {
+        executorKind: cfg.codeMode.executorKind,
+        evidenceLedger,
         headSha,
       });
     },
