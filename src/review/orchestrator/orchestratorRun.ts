@@ -22,6 +22,7 @@ import { classifyFailure, classifiedFailureLogFields } from "../../errors/classi
 import { logInfo, logWarn } from "../../evlog.ts";
 import {
   MAX_TOOL_ROUNDS,
+  ORCHESTRATOR_JUDGMENT_MAX_SESSIONS,
   ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS,
   PUBLISH_RECOVERY_ROUNDS,
   REVIEW_SUMMARY_SENTINEL,
@@ -43,10 +44,13 @@ import {
   setReviewRunMetricFields,
   snapshotReviewRunMetrics,
 } from "../run/reviewRunMetrics.ts";
+import { buildChangedFileSeed, recordChangedFileSeed } from "../run/changedFileSeed.ts";
 import { buildReviewRunSetup, ledgerForFindingSource } from "../run/reviewRunSetup.ts";
+import { createAsyncMutex } from "../../util/asyncMutex.ts";
 import type { ReviewRunParams, ReviewRunResult } from "../run/reviewRunTypes.ts";
 import { buildSpecialistBriefTool, type SpecialistBrief } from "./briefTool.ts";
 import {
+  appendChangedFileSeed,
   appendTrustedSpecialistContext,
   renderBriefMessage,
   orchestratorSystemPrompt,
@@ -61,10 +65,13 @@ import {
   renderOrchestratorSummaryRepair,
 } from "../../prompts/orchestrator/prompt.ts";
 import { pumpSpecialistCompletions } from "./completionPump.ts";
+import { createJudgmentLanePool, type JudgmentLane } from "./judgmentLanes.ts";
+import { loadCitedExcerpts } from "./judgmentExcerpts.ts";
 import {
   countAcceptedForSource,
   createFindingLedger,
   ledgerFindings,
+  resolveSkippedSpecialists,
   SPECIALIST_IDS,
   specialistDonePhase,
   type FindingLedger,
@@ -77,7 +84,7 @@ import {
   type SpecialistId,
   type SpecialistOutcome,
 } from "./orchestratorTypes.ts";
-import { createOrchestratorPhaseRef } from "./phaseToolPolicy.ts";
+import { createOrchestratorPhaseRef, wrongPhaseExecutor } from "./phaseToolPolicy.ts";
 import { buildPublishSummaryTool, createPublishSummaryState } from "./publishSummaryTool.ts";
 import { buildPublishThreadTool } from "./publishThreadTool.ts";
 import { buildDeclareDuplicateTool } from "./declareDuplicateTool.ts";
@@ -189,6 +196,7 @@ function initialState() {
     outcomes: {},
     completionOrder: [],
     failedSpecialists: [],
+    skippedSpecialists: [],
     briefFallback: false,
     judgment: "model",
     lifecycle: { kind: "running" },
@@ -250,9 +258,12 @@ export function reviewRunCoverage(
   failedSpecialists: readonly SpecialistId[],
   unreadPaths: readonly string[],
   unjudgedSpecialists: readonly SpecialistId[] = [],
+  skippedSpecialists: readonly SpecialistId[] = [],
 ) {
   const failed = [...failedSpecialists];
-  if (failed.length === SPECIALIST_IDS.length)
+  const skipped = [...skippedSpecialists];
+  const dispatchedCount = SPECIALIST_IDS.length - skipped.length;
+  if (dispatchedCount > 0 && failed.length === dispatchedCount)
     return ((pinnedReturn: ReviewCoverage) => pinnedReturn)({ kind: "none", failed });
   const paths: string[] = [];
   for (const path of unreadPaths) {
@@ -262,8 +273,9 @@ export function reviewRunCoverage(
     if (paths.length === UNREAD_COVERAGE_PATH_LIMIT) break;
   }
   const unjudged = [...unjudgedSpecialists];
+  const skippedField = skipped.length > 0 ? { skipped } : {};
   if (failed.length === 0 && paths.length === 0 && unjudged.length === 0)
-    return ((pinnedReturn: ReviewCoverage) => pinnedReturn)({ kind: "full" });
+    return ((pinnedReturn: ReviewCoverage) => pinnedReturn)({ kind: "full", ...skippedField });
   const sentences: string[] = [];
   if (failed.length > 0) {
     const names = failed.join(", ");
@@ -279,6 +291,7 @@ export function reviewRunCoverage(
     ...(failed.length > 0 ? { failed } : {}),
     ...(paths.length > 0 ? { paths } : {}),
     ...(unjudged.length > 0 ? { unjudged } : {}),
+    ...skippedField,
   });
 }
 
@@ -377,6 +390,16 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     recovery?.throwIfPublicationUnresolved();
   };
   const readEvidence = createGovernedReviewEvidenceReader(params.workspace.reader, params.headSha);
+  const changedFileSeed = await buildChangedFileSeed({
+    reader: params.workspace.reader,
+    headSha: params.headSha,
+    read: readEvidence,
+  });
+  recordChangedFileSeed(setup.evidenceLedger, changedFileSeed);
+  const seededOrchestratorUserContent = appendChangedFileSeed(
+    setup.orchestratorUserContent,
+    changedFileSeed,
+  );
   const mustRestoreOpens = params.workspace.reader.changedFiles.some(
     (file) => file.status !== "deleted" && params.workspace.reader.isPathInCheckout(file.path),
   );
@@ -475,9 +498,20 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     );
   const coverageNow = () =>
     ((pinnedReturn: ReviewCoverage) => pinnedReturn)(
-      reviewRunCoverage(state.failedSpecialists, unreadPathsNow(), unjudgedFromPhases()),
+      reviewRunCoverage(
+        state.failedSpecialists,
+        unreadPathsNow(),
+        unjudgedFromPhases(),
+        state.skippedSpecialists,
+      ),
     );
   const restoreCoverageLists = (coverage: ReviewCoverage) => {
+    if (coverage.kind === "full" || coverage.kind === "partial") {
+      const skipped = coverage.skipped;
+      if (skipped != null) {
+        state.skippedSpecialists.splice(0, state.skippedSpecialists.length, ...skipped);
+      }
+    }
     if (coverage.kind !== "partial") return;
     for (const specialist of coverage.failed ?? []) {
       if (!state.failedSpecialists.includes(specialist)) state.failedSpecialists.push(specialist);
@@ -556,9 +590,11 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       params.workspace.reader.changedFiles,
     ),
   });
+  const publishMutex = createAsyncMutex();
   const publishThread = buildPublishThreadTool({
     phaseRef,
     session: publishSession,
+    serialize: publishMutex,
     policy: {
       repoPolicy: params.repoPolicy,
       policyBaseSha: recordedPolicyBaseSha(params.workspace.policySnapshot),
@@ -654,7 +690,11 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     getLedger: publishThread.getLedger,
     getCoverage: () => coverageNow(),
   });
-  const declareDuplicate = buildDeclareDuplicateTool({ phaseRef, session: publishSession });
+  const declareDuplicate = buildDeclareDuplicateTool({
+    phaseRef,
+    session: publishSession,
+    serialize: publishMutex,
+  });
   const allTools = [
     ...setup.workspaceTools.piTools,
     briefTool.piTool,
@@ -671,7 +711,7 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   };
   let session: PiSession | null = null;
   let sessionCreation: Promise<PiSession> | null = null;
-  let recoveryBootstrapPending = cachedBrief !== undefined || recoveredDecisions.length > 0;
+  const recoveryBootstrapPending = cachedBrief !== undefined || recoveredDecisions.length > 0;
   try {
     sessionCreation = recoveredSummary
       ? null
@@ -765,7 +805,105 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   let lastText = "";
   let publishAttempts = 0;
   let publishStepCount = 0;
+  let dedicatedOrdinal = 0;
+  const primaryLane: JudgmentLane | null =
+    session == null
+      ? null
+      : {
+          kind: "primary",
+          session,
+          phaseRef,
+          publishThread,
+          declareDuplicate: declareDuplicate.executor,
+          bootstrapPending: recoveryBootstrapPending,
+        };
+  let primaryBootstrapDelivered = primaryLane == null || !primaryLane.bootstrapPending;
+  let markPrimaryBootstrapDelivered = () => {
+    primaryBootstrapDelivered = true;
+  };
+  const primaryBootstrapped = new Promise<void>((resolve) => {
+    const deliver = () => {
+      primaryBootstrapDelivered = true;
+      resolve();
+    };
+    markPrimaryBootstrapDelivered = deliver;
+    if (primaryBootstrapDelivered) deliver();
+  });
+  const judgmentPool = createJudgmentLanePool({
+    primary: primaryLane,
+    maxLanes: ORCHESTRATOR_JUDGMENT_MAX_SESSIONS,
+    createDedicated: async () => {
+      const index = dedicatedOrdinal;
+      dedicatedOrdinal += 1;
+      logInfo("review_judgment_session_created", {
+        owner: params.owner,
+        repo: params.repo,
+        pr: params.prNumber,
+      });
+      const dedicatedPhaseRef = createOrchestratorPhaseRef("judgment");
+      const dedicatedPublish = publishThread.bindSession(dedicatedPhaseRef);
+      const dedicatedDeclareDuplicate = buildDeclareDuplicateTool({
+        phaseRef: dedicatedPhaseRef,
+        session: publishSession,
+        serialize: publishMutex,
+      });
+      const judgmentTools = setup.createJudgmentWorkspaceTools
+        ? setup.createJudgmentWorkspaceTools("lane-" + String(index), () =>
+            openReviewThreads(findingInventory, acceptedOpenThreads(publishThread.getLedger())),
+          )
+        : setup.workspaceTools;
+      const dedicatedTools = [
+        ...judgmentTools.piTools,
+        briefTool.piTool,
+        dedicatedPublish.piTool,
+        dedicatedDeclareDuplicate.piTool,
+        publishSummary.piTool,
+      ];
+      const dedicatedExecutors = {
+        ...judgmentTools.executors,
+        submit_specialist_brief: wrongPhaseExecutor(dedicatedPhaseRef, "submit_specialist_brief"),
+        publish_thread: dedicatedPublish.executor,
+        declare_duplicate: dedicatedDeclareDuplicate.executor,
+        publish_summary: wrongPhaseExecutor(dedicatedPhaseRef, "publish_summary"),
+      };
+      const sessionPromise = params.createSession({
+        role: "orchestrator",
+        cfg: params.cfg,
+        cwd: sessionCwd,
+        systemPrompt: orchestratorSystemPrompt,
+        tools: dedicatedTools,
+        executors: dedicatedExecutors,
+        attemptModel: params.escalation?.model,
+        sessionContext: params.sessionContext,
+        hostSignal: params.signal,
+      });
+      const created = await settleBefore(
+        sessionPromise,
+        Math.min(params.timing.modelStopAtMs, params.timing.returnByMs),
+        params.signal,
+      );
+      if (created.kind !== "settled") {
+        void sessionPromise
+          .then(async (lateSession) => {
+            await lateSession.abort().catch(() => undefined);
+            await lateSession.dispose().catch(() => undefined);
+          })
+          .catch(() => undefined);
+        return null;
+      }
+      return {
+        kind: "dedicated" as const,
+        session: created.value,
+        phaseRef: dedicatedPhaseRef,
+        publishThread: dedicatedPublish,
+        declareDuplicate: dedicatedDeclareDuplicate.executor,
+        bootstrapPending: true,
+      };
+    },
+  });
   const retireSession = async () => {
+    markPrimaryBootstrapDelivered();
+    await judgmentPool.abortAll(params.timing.returnByMs);
     if (sessionRetired) return;
     sessionRetired = true;
     if (!session) return;
@@ -776,6 +914,7 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
 
   const abortSpecialists = () => {
     for (const controller of specialistControllers.values()) controller.abort();
+    void judgmentPool.abortAll(params.timing.returnByMs);
   };
 
   const markCompleteUnlessStopped = () => {
@@ -817,36 +956,49 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     await retireSession();
   };
 
+  const bootstrapTurn = (target: JudgmentLane, prompt: string) => {
+    if (target.kind === "dedicated") {
+      return renderOrchestratorRecoveryBootstrap({
+        userContent: seededOrchestratorUserContent,
+        briefSerialized: JSON.stringify(briefTool.getBrief() ?? fallbackBrief(params)),
+        reportsSerialized: [],
+        ledgerSerialized: JSON.stringify(publishThread.getLedger().accepted),
+        prompt,
+      });
+    }
+    return renderOrchestratorRecoveryBootstrap({
+      userContent: seededOrchestratorUserContent,
+      briefSerialized: JSON.stringify(cachedBrief ?? {}),
+      reportsSerialized: [...cachedReports]
+        .filter(
+          ([specialist]) =>
+            !recoveredSources.has(specialist) && state.specialists[specialist].phase !== "done",
+        )
+        .flatMap(([specialist, outcome]) =>
+          outcome.kind === "report" || (outcome.kind === "empty" && outcome.report)
+            ? [{ specialist, reportSerialized: JSON.stringify(outcome.report) }]
+            : [],
+        ),
+      ledgerSerialized: JSON.stringify(publishThread.getLedger().accepted),
+      prompt,
+    });
+  };
+
   const sendWithRetry = async (
     phase: "recon" | "judgment" | "synthesis",
     prompt: string,
     options?: Pick<PiSessionSendOptions, "maxToolRounds" | "deadlineMs" | "reservedTerminalTool">,
+    target: JudgmentLane | null = primaryLane,
   ) => {
-    phaseRef.current = phase;
-    const turnPrompt = recoveryBootstrapPending
-      ? renderOrchestratorRecoveryBootstrap({
-          userContent: setup.orchestratorUserContent,
-          briefSerialized: JSON.stringify(cachedBrief ?? {}),
-          reportsSerialized: [...cachedReports]
-            .filter(
-              ([specialist]) =>
-                !recoveredSources.has(specialist) && state.specialists[specialist].phase !== "done",
-            )
-            .flatMap(([specialist, outcome]) =>
-              outcome.kind === "report" || (outcome.kind === "empty" && outcome.report)
-                ? [{ specialist, reportSerialized: JSON.stringify(outcome.report) }]
-                : [],
-            ),
-          ledgerSerialized: JSON.stringify(publishThread.getLedger().accepted),
-          prompt,
-        })
-      : prompt;
-    if (recoveryBootstrapPending) {
-      recoveryBootstrapPending = false;
+    if (target?.kind === "dedicated" && !primaryBootstrapDelivered) {
+      await primaryBootstrapped;
     }
+    if (target) target.phaseRef.current = phase;
+    const turnPrompt = target?.bootstrapPending ? bootstrapTurn(target, prompt) : prompt;
+    if (target?.bootstrapPending) target.bootstrapPending = false;
     let firstError: AppError | null = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
-      if (sessionRetired || !session) {
+      if (sessionRetired || !target) {
         return ((pinnedReturn: SendResult | Promise<SendResult>) => pinnedReturn)({
           kind: "failed",
           error:
@@ -891,10 +1043,11 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
         });
       }
       try {
-        const sendPromise = session.send(turnPrompt, {
+        if (target.kind === "primary") markPrimaryBootstrapDelivered();
+        const sendPromise = target.session.send(turnPrompt, {
           ...options,
           phase,
-          checkpointId: `${session.role}:${phase}`,
+          checkpointId: `${target.session.role}:${phase}`,
         });
         const send = await settleBefore(
           sendPromise,
@@ -918,7 +1071,7 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
         }
         if (send.kind === "aborted") {
           void sendPromise.catch(() => undefined);
-          await session.abort().catch(() => undefined);
+          await target.session.abort().catch(() => undefined);
           await stopForHostAbort();
           return ((pinnedReturn: SendResult | Promise<SendResult>) => pinnedReturn)({
             kind: "failed",
@@ -958,7 +1111,8 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
           });
         }
         if (isProviderRefusalError(appError)) {
-          await retireSession();
+          if (target.kind === "primary") await retireSession();
+          else await target.session.abort().catch(() => undefined);
           break;
         }
         const failure = classifyFailure(appError, { phase });
@@ -1032,7 +1186,9 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   const markReconDoneAndTick = async () => {
     state.recon = "done";
     for (const specialist of SPECIALIST_IDS) {
-      state.specialists[specialist] = { phase: "running" };
+      state.specialists[specialist] = state.skippedSpecialists.includes(specialist)
+        ? { phase: "skipped" }
+        : { phase: "running" };
     }
     if (state.progressRevision === 0) {
       state.progressRevision = 1;
@@ -1092,36 +1248,39 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
   };
 
   const recordOutcome = async (outcome: SpecialistOutcome) => {
-    if (state.outcomes[outcome.specialist] != null) return;
-    state.outcomes[outcome.specialist] = outcome;
-    state.completionOrder.push(outcome.specialist);
-    state.progressRevision = nextProgressRevision(state.progressRevision);
-    if (outcome.kind === "report" || outcome.kind === "empty") {
-      const seeded = state.failedSpecialists.indexOf(outcome.specialist);
-      if (seeded >= 0) state.failedSpecialists.splice(seeded, 1);
-    }
-    if (outcome.kind === "empty") {
-      state.specialists[outcome.specialist] = { phase: "no_findings" };
-      await writeTick();
-    } else if (outcome.kind === "error") {
-      state.specialists[outcome.specialist] = { phase: "failed" };
-      if (!state.failedSpecialists.includes(outcome.specialist)) {
-        state.failedSpecialists.push(outcome.specialist);
+    await publishMutex.run(async () => {
+      if (state.outcomes[outcome.specialist] != null) return;
+      state.outcomes[outcome.specialist] = outcome;
+      state.completionOrder.push(outcome.specialist);
+      if (outcome.kind === "report" || outcome.kind === "empty") {
+        const seeded = state.failedSpecialists.indexOf(outcome.specialist);
+        if (seeded >= 0) state.failedSpecialists.splice(seeded, 1);
       }
-      const failure = classifyFailure(outcome.error, {
-        phase: "specialist",
-        toolName: outcome.specialist,
-      });
-      recordClassifiedFailure(failure);
-      logWarn("review_specialist_failed", {
-        specialist: outcome.specialist,
-        durationMs: outcome.durationMs,
-        ...errorLogFields(outcome.error),
-        ...classifiedFailureLogFields(failure),
-      });
-      await writeTick();
-    }
-    recovery?.setCoverage(coverageNow());
+      if (outcome.kind === "empty") {
+        state.progressRevision = nextProgressRevision(state.progressRevision);
+        state.specialists[outcome.specialist] = { phase: "no_findings" };
+        await writeTick();
+      } else if (outcome.kind === "error") {
+        state.progressRevision = nextProgressRevision(state.progressRevision);
+        state.specialists[outcome.specialist] = { phase: "failed" };
+        if (!state.failedSpecialists.includes(outcome.specialist)) {
+          state.failedSpecialists.push(outcome.specialist);
+        }
+        const failure = classifyFailure(outcome.error, {
+          phase: "specialist",
+          toolName: outcome.specialist,
+        });
+        recordClassifiedFailure(failure);
+        logWarn("review_specialist_failed", {
+          specialist: outcome.specialist,
+          durationMs: outcome.durationMs,
+          ...errorLogFields(outcome.error),
+          ...classifiedFailureLogFields(failure),
+        });
+        await writeTick();
+      }
+      recovery?.setCoverage(coverageNow());
+    });
   };
 
   const recordUnjudgedReport = async (
@@ -1136,40 +1295,52 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       await retireSession();
       return;
     }
-    state.judgment = "degraded";
-    recovery?.setJudgmentDegraded(true);
-    state.specialists[outcome.specialist] = { phase: "unjudged" };
-    setReviewRunMetricFields({ judgmentDegraded: true });
-    recovery?.setCoverage(coverageNow());
-    if (agentEvents) {
-      const submittedCount = outcome.report.findings.length;
-      const alreadyAccepted = countAcceptedForSource(publishThread.getLedger(), outcome.specialist);
-      safeEmitDecisionEvent(agentEvents, params.cfg, {
-        specialist: outcome.specialist,
-        phase: "judgment",
-        submittedCount,
-        acceptedCount: 0,
-        rejectedCount: 0,
-        unjudgedCount: Math.max(0, submittedCount - alreadyAccepted),
-        degradedReason: cause.reason,
-        severityRaised: 0,
-        severityLowered: 0,
-        ...(cause.reason === "judgment_unpublished" ? { turnEnd: cause.turnEnd } : {}),
-      });
-    }
-    if (cause.reason === "judgment_failed") {
-      const appError = toAppError(cause.error, {
-        domain: "review",
-        kind: "orchestrator_report_handler_failed",
-        context: { specialist: outcome.specialist },
-      });
-      logWarn("review_orchestrator_report_handler_failed", {
-        specialist: outcome.specialist,
-        ...errorLogFields(appError),
-      });
-    }
+    let recorded = false;
+    await publishMutex.run(async () => {
+      if (state.lifecycle.kind === "stopped") return;
+      recorded = true;
+      state.judgment = "degraded";
+      recovery?.setJudgmentDegraded(true);
+      state.specialists[outcome.specialist] = { phase: "unjudged" };
+      setReviewRunMetricFields({ judgmentDegraded: true });
+      recovery?.setCoverage(coverageNow());
+      if (agentEvents) {
+        const submittedCount = outcome.report.findings.length;
+        const alreadyAccepted = countAcceptedForSource(
+          publishThread.getLedger(),
+          outcome.specialist,
+        );
+        safeEmitDecisionEvent(agentEvents, params.cfg, {
+          specialist: outcome.specialist,
+          phase: "judgment",
+          submittedCount,
+          acceptedCount: 0,
+          rejectedCount: 0,
+          unjudgedCount: Math.max(0, submittedCount - alreadyAccepted),
+          degradedReason: cause.reason,
+          severityRaised: 0,
+          severityLowered: 0,
+          ...(cause.reason === "judgment_unpublished" ? { turnEnd: cause.turnEnd } : {}),
+        });
+      }
+      if (cause.reason === "judgment_failed") {
+        const appError = toAppError(cause.error, {
+          domain: "review",
+          kind: "orchestrator_report_handler_failed",
+          context: { specialist: outcome.specialist },
+        });
+        logWarn("review_orchestrator_report_handler_failed", {
+          specialist: outcome.specialist,
+          ...errorLogFields(appError),
+        });
+      }
+    });
+    if (!recorded) return;
     if (cause.reason === "judgment_unavailable") await retireSession();
-    await writeTick();
+    await publishMutex.run(async () => {
+      state.progressRevision = nextProgressRevision(state.progressRevision);
+      await writeTick();
+    });
   };
 
   const publishDeterministicSummary = async () => {
@@ -1229,7 +1400,7 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       hostAborted: params.signal?.aborted === true,
       lifecycle: state.lifecycle.kind,
       failedSpecialists: state.failedSpecialists.length,
-      specialistCount: SPECIALIST_IDS.length,
+      specialistCount: SPECIALIST_IDS.length - state.skippedSpecialists.length,
       summaryPublished: summaryState.published,
       recoveryRoundsRun,
       recoveryRoundLimit: PUBLISH_RECOVERY_ROUNDS,
@@ -1259,73 +1430,93 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       await recordOutcome(outcome);
       if (outcome.kind !== "report") return;
       if (recoveredSources.has(outcome.specialist)) {
-        state.specialists[outcome.specialist] = {
-          phase: "done",
-          findingsAccepted: publishThread
-            .getLedger()
-            .accepted.filter((entry) => entry.source === outcome.specialist).length,
-        };
-        await writeTick();
+        await publishMutex.run(async () => {
+          state.progressRevision = nextProgressRevision(state.progressRevision);
+          state.specialists[outcome.specialist] = {
+            phase: "done",
+            findingsAccepted: publishThread
+              .getLedger()
+              .accepted.filter((entry) => entry.source === outcome.specialist).length,
+          };
+          await writeTick();
+        });
         return;
       }
-      const judgmentSession = session;
-      if (sessionRetired || !judgmentSession) {
+      const lane = await judgmentPool.acquire();
+      if (!lane) {
         await recordUnjudgedReport(outcome, { reason: "judgment_unavailable" });
         return;
       }
-
-      publishThread.setSource(outcome.specialist);
-      publishThread.setReport(outcome.report);
-      const ledgerBefore = publishThread.getLedger();
-      publishStepCount += 1;
-      const judgment = await sendWithRetry(
-        "judgment",
-        renderJudgmentTurn(
-          outcome,
-          slimAcceptedFindings(outcome, ledgerBefore),
-          judgmentInventory(findingInventory, outcome.report.findings, ledgerBefore.accepted),
-        ),
-        {
-          maxToolRounds: escalatedToolRounds(
-            ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS,
-            params.escalation,
-          ),
-          reservedTerminalTool: "publish_thread",
-        },
-      );
-      if (judgment.kind === "failed") {
-        await recordUnjudgedReport(outcome, {
-          reason: "judgment_failed",
-          error: judgment.error,
-        });
-        return;
-      }
-      lastText = judgment.text;
-      if (await applyPublishStop()) return;
-      if (
-        outcome.report.findings.length > 0 &&
-        publishThread.getLedger().threadCallCount === ledgerBefore.threadCallCount
-      ) {
-        logWarn("review_judgment_unpublished", {
-          owner: params.owner,
-          repo: params.repo,
-          pr: params.prNumber,
+      try {
+        lane.publishThread.setSource(outcome.specialist);
+        lane.publishThread.setReport(outcome.report);
+        const callsBefore = lane.publishThread.getCallCount();
+        const ledgerBefore = publishThread.getLedger();
+        publishStepCount += 1;
+        const citedExcerpts = await loadCitedExcerpts({
           specialist: outcome.specialist,
-          findings: outcome.report.findings.length,
-          turnEnd: judgment.end,
+          report: outcome.report,
+          findingLedger: ledgerBefore,
+          evidenceLedger: setup.specialistLedgers[outcome.specialist],
+          read: readEvidence,
+          headSha: params.headSha,
         });
-        await recordUnjudgedReport(outcome, {
-          reason: "judgment_unpublished",
-          turnEnd: judgment.end,
+        const judgment = await sendWithRetry(
+          "judgment",
+          renderJudgmentTurn(
+            outcome,
+            slimAcceptedFindings(outcome, ledgerBefore),
+            judgmentInventory(findingInventory, outcome.report.findings, ledgerBefore.accepted),
+            citedExcerpts,
+          ),
+          {
+            maxToolRounds: escalatedToolRounds(
+              ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS,
+              params.escalation,
+            ),
+            reservedTerminalTool: "publish_thread",
+          },
+          lane,
+        );
+        if (judgment.kind === "failed") {
+          await recordUnjudgedReport(outcome, {
+            reason: "judgment_failed",
+            error: judgment.error,
+          });
+          return;
+        }
+        lastText = judgment.text;
+        if (await applyPublishStop()) return;
+        if (
+          outcome.report.findings.length > 0 &&
+          lane.publishThread.getCallCount() === callsBefore
+        ) {
+          logWarn("review_judgment_unpublished", {
+            owner: params.owner,
+            repo: params.repo,
+            pr: params.prNumber,
+            specialist: outcome.specialist,
+            findings: outcome.report.findings.length,
+            turnEnd: judgment.end,
+          });
+          await recordUnjudgedReport(outcome, {
+            reason: "judgment_unpublished",
+            turnEnd: judgment.end,
+          });
+          return;
+        }
+        await publishMutex.run(async () => {
+          state.progressRevision = nextProgressRevision(state.progressRevision);
+          state.specialists[outcome.specialist] = specialistDonePhase(
+            ledgerBefore,
+            publishThread.getLedger(),
+            outcome.specialist,
+          );
+          await writeTick();
         });
-        return;
+      } finally {
+        judgmentPool.release(lane);
       }
-      state.specialists[outcome.specialist] = specialistDonePhase(
-        ledgerBefore,
-        publishThread.getLedger(),
-        outcome.specialist,
-      );
-      await writeTick();
     } catch (error) {
       recovery?.rememberUnresolvedPublication(error);
       throwIfRecoveryBlocked();
@@ -1342,6 +1533,12 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     }
     const submittedBrief = briefTool.getBrief();
     const brief = submittedBrief ?? fallbackBrief(params);
+    const skipped =
+      submittedBrief == null
+        ? []
+        : resolveSkippedSpecialists(submittedBrief, { cachedReports, recoveredSources });
+    state.skippedSpecialists.splice(0, state.skippedSpecialists.length, ...skipped);
+    recovery?.setCoverage(coverageNow());
     if (submittedBrief == null) {
       state.briefFallback = true;
       recovery?.setBriefFallback(true);
@@ -1360,11 +1557,13 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
 
     const pending = new Map<SpecialistId, Promise<SpecialistOutcome>>();
     for (const specialist of SPECIALIST_IDS) {
+      if (state.skippedSpecialists.includes(specialist)) continue;
       const cached = cachedReports.get(specialist);
       if (cached) {
         pending.set(specialist, Promise.resolve(cached));
         continue;
       }
+      recordChangedFileSeed(setup.specialistLedgers[specialist], changedFileSeed);
       const controller = new AbortController();
       specialistControllers.set(specialist, controller);
       pending.set(
@@ -1374,14 +1573,17 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
           cwd: sessionCwd,
           specialist,
           briefMessage: appendTrustedSpecialistContext(
-            renderBriefMessage(
-              brief,
-              specialist,
-              submittedBrief == null
-                ? {
-                    pullRequestMetadata: { title: params.prTitle, body: params.prBody },
-                  }
-                : undefined,
+            appendChangedFileSeed(
+              renderBriefMessage(
+                brief,
+                specialist,
+                submittedBrief == null
+                  ? {
+                      pullRequestMetadata: { title: params.prTitle, body: params.prBody },
+                    }
+                  : undefined,
+              ),
+              changedFileSeed,
             ),
             setup.trustedContext,
           ),
@@ -1410,7 +1612,9 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       pending,
       shouldContinue: () => state.lifecycle.kind === "running",
       onOutcome: handleSpecialistOutcome,
+      maxInFlight: ORCHESTRATOR_JUDGMENT_MAX_SESSIONS,
     });
+    await judgmentPool.disposeAll();
 
     if (state.lifecycle.kind !== "running") return;
     for (const outcome of outcomes) {
@@ -1439,7 +1643,7 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
         if (cachedBrief || recoveredSummary) break;
         const recon = await sendWithRetry(
           "recon",
-          renderOrchestratorReconTurn(setup.orchestratorUserContent),
+          renderOrchestratorReconTurn(seededOrchestratorUserContent),
           { maxToolRounds: escalatedToolRounds(MAX_TOOL_ROUNDS, params.escalation) },
         );
         if (recon.kind === "sent") lastText = recon.text;
@@ -1488,7 +1692,10 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
           await recordUnjudgedReport(outcome, { reason: "judgment_unavailable" });
         }
         state.judgment = "degraded";
-        if (state.failedSpecialists.length === SPECIALIST_IDS.length) {
+        if (
+          state.failedSpecialists.length ===
+          SPECIALIST_IDS.length - state.skippedSpecialists.length
+        ) {
           await publishFailureNotice();
         } else {
           await publishDeterministicSummary();
@@ -1613,6 +1820,8 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
       context: { owner: params.owner, repo: params.repo, pr: params.prNumber },
     });
   } finally {
+    await judgmentPool.abortAll(params.timing.returnByMs);
+    await judgmentPool.disposeAll();
     if (session) {
       const disposePromise = session.dispose();
       await settleBefore(disposePromise, params.timing.returnByMs);
@@ -1634,6 +1843,7 @@ export async function runOrchestratedPrReview(params: OrchestratedReviewRunParam
     if (!outcome) continue;
     specialistOutcomes[outcome.kind] = (specialistOutcomes[outcome.kind] ?? 0) + 1;
   }
+  specialistOutcomes.skipped = state.skippedSpecialists.length;
   const ledger = publishThread.getLedger();
   const postedSeverities = ledger.accepted.flatMap((placement) =>
     placement.kind === "summary_only" ? [] : [placement.placement.finding.severity],

@@ -84,6 +84,7 @@ export type ReviewProfileFields = {
   readonly specialistReport?: number;
   readonly specialistEmpty?: number;
   readonly specialistError?: number;
+  readonly specialistSkipped?: number;
 };
 
 export type WorkCompletion =
@@ -279,6 +280,9 @@ function completionProperties(completion: WorkCompletion) {
           : {}),
         ...(completion.specialistError != null
           ? { specialist_error: completion.specialistError }
+          : {}),
+        ...(completion.specialistSkipped != null
+          ? { specialist_skipped: completion.specialistSkipped }
           : {}),
       });
     default: {

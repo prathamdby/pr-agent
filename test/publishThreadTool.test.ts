@@ -20,7 +20,22 @@ vi.mock("../src/agentWork/agentEventsRepository.ts", async (importOriginal) => {
     },
   };
 });
+import { createAsyncMutex } from "../src/util/asyncMutex.ts";
 import { candidateFindingId } from "../src/review/orchestrator/judgmentDisposition.ts";
+import { loadCitedExcerpts } from "../src/review/orchestrator/judgmentExcerpts.ts";
+import {
+  createEvidenceLedger,
+  recordDeliveredFileRead,
+} from "../src/review/findings/evidenceLedger.ts";
+import {
+  createReviewArtifactBinding,
+  parseReviewArtifactEnvelope,
+} from "../src/review/recovery/reviewArtifacts.ts";
+import { openReviewRecovery } from "../src/review/recovery/reviewRecovery.ts";
+import * as publishOnceModule from "../src/agentWork/publishOnce.ts";
+import * as operationIntentRepository from "../src/agentWork/operationIntentRepository.ts";
+import type { ReviewRecovery } from "../src/review/recovery/reviewRecovery.ts";
+import type { OperationIntentContext } from "../src/agentWork/publishOnce.ts";
 import type { SpecialistReport } from "../src/review/orchestrator/specialistReport.ts";
 import { NO_CANDIDATE_TEST_GAP } from "../src/review/orchestrator/testsEvidence.ts";
 import {
@@ -36,9 +51,11 @@ import { createReviewPublishSession } from "../src/review/publish/reviewPublishS
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import {
+  cachedDiffForFiles,
   cachedDiffForLines,
   completeFindingInventory,
 } from "./helpers/reviewPublishTestHelpers.ts";
+import type { CachedPrDiffIndex } from "../src/prWorkspace/reviewDiffIndex.ts";
 import { createFakePrSurface } from "../src/github/prSurface.ts";
 import type { PrSurface } from "../src/github/prSurface.ts";
 const emptyInventory = completeFindingInventory();
@@ -103,8 +120,15 @@ function threadSession(
   surface: PrSurface,
   shouldAbortPublish?: () => Promise<boolean>,
   cfg = makeTestConfig(),
+  extras?: {
+    readonly recovery?: ReviewRecovery;
+    readonly operationIntent?: OperationIntentContext;
+    readonly cachedDiffIndex?: CachedPrDiffIndex;
+  },
 ) {
   return createReviewPublishSession({
+    recovery: extras?.recovery,
+    operationIntent: extras?.operationIntent,
     cfg,
     ctx: {
       owner: "o",
@@ -117,7 +141,7 @@ function threadSession(
     resolveProgressCommentUrl: async () => "https://github.com/o/r/pull/1#issuecomment-99",
     prSurface: surface,
     findingInventory: emptyInventory,
-    cachedDiffIndex: cachedDiffForLines("src/a.ts", [10, 20]),
+    cachedDiffIndex: extras?.cachedDiffIndex ?? cachedDiffForLines("src/a.ts", [10, 20]),
     recordPublishStep: vi.fn(async () => undefined),
     shouldAbortPublish,
     agentEvents: {
@@ -584,5 +608,790 @@ describe("buildPublishThreadTool", () => {
     const raised = await tool.executor(judged("tests", [{ ...finding(10), severity: "P0" }]));
     expect(raised.kind).toBe("published");
     expect(tool.getLedger().accepted[0]?.placement.finding.severity).toBe("P0");
+  });
+});
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((settle) => {
+    resolve = () => {
+      settle();
+    };
+  });
+  return { promise, resolve };
+}
+
+function memoryRecovery() {
+  const binding = createReviewArtifactBinding(
+    {
+      workItemId: "00000000-0000-4000-8000-000000000099",
+      resourceKey: "o/r#1",
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      installationId: 1,
+      baseSha: "base",
+      headSha: "abc1234",
+      mode: "review",
+    },
+    "a".repeat(64),
+  );
+  const rows = new Map<string, unknown>();
+  const store = {
+    load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
+    save: async (value: unknown) => {
+      const envelope = parseReviewArtifactEnvelope(value);
+      if (!envelope) throw new Error("invalid envelope");
+      rows.set(envelope.logicalKey, envelope);
+      return "stored" as const;
+    },
+  };
+  return openReviewRecovery(binding, store);
+}
+
+function acceptOnly(
+  source: SpecialistId,
+  row: {
+    readonly file: string;
+    readonly startLine: number;
+    readonly endLine: number;
+    readonly title: string;
+  },
+  extra?: {
+    readonly severity?: ReviewFinding["severity"];
+    readonly severityRationale?: string;
+    readonly relation?:
+      | { readonly kind: "continues"; readonly findingId: string }
+      | {
+          readonly kind: "distinct_from";
+          readonly findingIds: readonly string[];
+          readonly reason: string;
+        };
+  },
+) {
+  const candidateId = candidateFindingId({ specialist: source, ...row });
+  return {
+    candidateId,
+    payload: {
+      findings: [],
+      dispositions: [
+        {
+          candidateId,
+          verdict: "accepted" as const,
+          reason: "confirmed" as const,
+          ...extra,
+        },
+      ],
+    },
+  };
+}
+
+describe("dispositions-only publish_thread", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextReviewId = 100;
+    decisionRows.rows.length = 0;
+  });
+
+  it("publishes an accepted disposition at the suggested severity with no findings entry", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("correctness");
+    const row = finding(10);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P2",
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: "Specialist wrote this detail.",
+          fixPrompt: row.fixPrompt,
+          suggestedCode: "return fixed;",
+          confidence: 4,
+          category: "bug",
+        },
+      ],
+    });
+    const accepted = acceptOnly("correctness", row);
+
+    const result = await tool.executor(accepted.payload);
+
+    expect(tool.piTool.description).toBe(
+      "Publish the judged findings for the active specialist as one batch. Give a dispositions array covering every candidate still awaiting judgment. An accepted disposition with no matching findings entry publishes the specialist's finding as written, at its suggested severity unless the disposition sets severity with severityRationale, and with the disposition's relation. Use the findings array only for an accepted candidate whose text you change, each with its relation to existing findings. An empty findings array is valid. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
+    );
+    expect(result.kind).toBe("published");
+    expect(tool.getCallCount()).toBe(1);
+    const stored = tool.getLedger().accepted[0]?.placement.finding;
+    expect(stored).toMatchObject({
+      severity: "P2",
+      detail: "Specialist wrote this detail.",
+      suggestedCode: "return fixed;",
+      confidence: 4,
+      category: "bug",
+    });
+    expect(stored).not.toHaveProperty("severityRationale");
+    const minted = tool.getLedger().accepted[0]?.findingId;
+    expect(minted).toBeTruthy();
+    expect(minted).not.toBe(accepted.candidateId);
+    expect(decisionRows.rows.at(-1)?.detail).toMatchObject({
+      dispositions: [{ id: minted, verdict: "accepted", reason: "confirmed" }],
+    });
+    expect(publishThreadBatch.mock.calls[0]?.[0].comments?.[0]?.body).toContain("**P2**");
+  });
+
+  it("overrides suggested severity when the disposition sets severity and severityRationale", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    const row = finding(10);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P2",
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: row.detail,
+          fixPrompt: row.fixPrompt,
+        },
+      ],
+    });
+
+    const result = await tool.executor(
+      acceptOnly("correctness", row, {
+        severity: "P1",
+        severityRationale: "The trigger is reachable on the changed branch.",
+      }).payload,
+    );
+
+    expect(result.kind).toBe("published");
+    expect(tool.getLedger().accepted[0]?.placement.finding).toMatchObject({
+      severity: "P1",
+      severityRationale: "The trigger is reachable on the changed branch.",
+    });
+    expect(decisionRows.rows.at(-1)?.detail).toMatchObject({
+      severityRaised: 1,
+      severityLowered: 0,
+    });
+  });
+
+  it("rejects severity without severityRationale and severityRationale without severity", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    const row = finding(10);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P2",
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: row.detail,
+          fixPrompt: row.fixPrompt,
+        },
+      ],
+    });
+
+    await expect(
+      tool.executor(acceptOnly("correctness", row, { severity: "P0" }).payload),
+    ).rejects.toThrow(/sets severity without severityRationale/);
+    await expect(
+      tool.executor(
+        acceptOnly("correctness", row, { severityRationale: "Raised without a level." }).payload,
+      ),
+    ).rejects.toThrow(/sets severityRationale without severity/);
+    expect(tool.getLedger().accepted).toEqual([]);
+    expect(tool.getCallCount()).toBe(0);
+  });
+
+  it("rejects an accepted disposition that matches more than one report row", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    const row = finding(10);
+    const shared = {
+      suggestedSeverity: "P1" as const,
+      file: row.file,
+      startLine: row.startLine,
+      endLine: row.endLine,
+      title: row.title,
+      fixPrompt: row.fixPrompt,
+    };
+    tool.setReport({
+      status: "findings",
+      findings: [
+        { ...shared, detail: "First wording of the same anchor." },
+        { ...shared, detail: "Second wording of the same anchor." },
+      ],
+    });
+    const accepted = acceptOnly("correctness", row);
+
+    await expect(tool.executor(accepted.payload)).rejects.toThrow(
+      `accepted disposition ${accepted.candidateId} matches multiple specialist report findings`,
+    );
+    expect(tool.getLedger().accepted).toEqual([]);
+  });
+
+  it("rejects hydration fields when the same candidate is also in findings", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    const row = finding(10);
+    remember(tool, [row]);
+    const candidateId = candidateFindingId({ specialist: "correctness", ...row });
+
+    await expect(
+      tool.executor({
+        findings: [row],
+        dispositions: [
+          {
+            candidateId,
+            verdict: "accepted",
+            reason: "confirmed",
+            severity: "P0",
+            severityRationale: "Judgment raised it.",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/cannot set severity, severityRationale, or relation/);
+    expect(tool.getLedger().accepted).toEqual([]);
+    expect(tool.getCallCount()).toBe(0);
+  });
+
+  it("publishes a mix of an explicit finding and a hydrated finding", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    const explicit = { ...finding(10), detail: "Rewritten by judgment." };
+    const hydrated = finding(20);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: explicit.file,
+          startLine: explicit.startLine,
+          endLine: explicit.endLine,
+          title: explicit.title,
+          detail: "Specialist original.",
+          fixPrompt: explicit.fixPrompt,
+        },
+        {
+          suggestedSeverity: "P2",
+          file: hydrated.file,
+          startLine: hydrated.startLine,
+          endLine: hydrated.endLine,
+          title: hydrated.title,
+          detail: "Specialist wrote this detail.",
+          fixPrompt: hydrated.fixPrompt,
+          suggestedCode: "return 1;",
+          confidence: 4,
+          category: "bug",
+        },
+      ],
+    });
+
+    const result = await tool.executor({
+      findings: [explicit],
+      dispositions: acceptedDispositions("correctness", [explicit, hydrated]),
+    });
+
+    expect(result.kind).toBe("published");
+    expect(tool.getLedger().accepted.map((entry) => entry.placement.finding)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          title: explicit.title,
+          detail: "Rewritten by judgment.",
+          severity: "P1",
+        }),
+        expect.objectContaining({
+          title: hydrated.title,
+          detail: "Specialist wrote this detail.",
+          severity: "P2",
+          suggestedCode: "return 1;",
+          confidence: 4,
+          category: "bug",
+        }),
+      ]),
+    );
+  });
+
+  it("rejects a tests coverage gap above its ceiling and accepts a disposition at that ceiling", async () => {
+    const { tool } = buildTool();
+    tool.setSource("tests");
+    const row = finding(10);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P0",
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: row.detail,
+          fixPrompt: row.fixPrompt,
+          testsClaim: "coverage_gap",
+          testEvidence: {
+            searched: ["payment total"],
+            read: [],
+            gap: NO_CANDIDATE_TEST_GAP,
+          },
+        },
+      ],
+    });
+
+    await expect(tool.executor(acceptOnly("tests", row).payload)).rejects.toThrow(
+      /coverage gap severity P0 is above the P1 ceiling/,
+    );
+    expect(tool.getCallCount()).toBe(0);
+
+    const accepted = await tool.executor(
+      acceptOnly("tests", row, {
+        severity: "P1",
+        severityRationale: "The missing test is real, and the path is not critical.",
+      }).payload,
+    );
+
+    expect(accepted.kind).toBe("published");
+    expect(tool.getLedger().accepted[0]?.placement.finding.severity).toBe("P1");
+    expect(tool.getCallCount()).toBe(1);
+  });
+
+  it("redacts a secret in a hydrated report detail", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("correctness");
+    const row = finding(10);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: "The handler logs sk_live_abcdefghij before returning.",
+          fixPrompt: row.fixPrompt,
+        },
+      ],
+    });
+
+    const result = await tool.executor(acceptOnly("correctness", row).payload);
+
+    expect(result.kind).toBe("published");
+    const body = publishThreadBatch.mock.calls[0]?.[0].comments?.[0]?.body ?? "";
+    expect(body).toContain("[redacted]");
+    expect(body).not.toContain("sk_live_");
+    expect(tool.getLedger().accepted[0]?.placement.finding.detail).not.toContain("sk_live_");
+  });
+
+  it("answers an overlap question with the disposition relation", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    remember(tool, [finding(10)]);
+    await tool.executor(judged("correctness", [finding(10)]));
+    const posted = tool.getLedger().accepted[0];
+    if (posted == null) throw new Error("expected an accepted finding");
+    tool.setSource("security");
+    const row = finding(20);
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: row.detail,
+          fixPrompt: row.fixPrompt,
+        },
+      ],
+    });
+
+    await expect(tool.executor(acceptOnly("security", row).payload)).rejects.toMatchObject({
+      code: "review.publish_thread_overlap_unanswered",
+    });
+    expect(tool.getCallCount()).toBe(1);
+
+    const answered = await tool.executor(
+      acceptOnly("security", row, {
+        relation: { kind: "continues", findingId: posted.findingId },
+      }).payload,
+    );
+
+    expect(answered.kind).toBe("empty");
+    expect(tool.getCallCount()).toBe(2);
+    expect(tool.getLedger().reaffirmed).toEqual([
+      expect.objectContaining({ id: posted.findingId, source: "security", heldBy: "run" }),
+    ]);
+  });
+
+  it("replays the hydrated payload stored for recovery", async () => {
+    const publishOnce = vi
+      .spyOn(publishOnceModule, "publishOnce")
+      .mockImplementation(async (params) => params.mutate());
+    const intent = vi.spyOn(operationIntentRepository, "getOperationIntent").mockResolvedValue({
+      id: "intent-1",
+      workItemId: "00000000-0000-4000-8000-000000000099",
+      operationKey: "op",
+      mutationKind: "github.inline_review",
+      status: "reconciled",
+      publishRecordId: null,
+      leaseEpoch: 1,
+      detail: {},
+    });
+    try {
+      const recovery = memoryRecovery();
+      const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+      const publishThreadBatch = vi
+        .spyOn(surface, "publishThreadBatch")
+        .mockImplementation(async () => {
+          nextReviewId += 1;
+          return {
+            reviewId: nextReviewId,
+            reviewUrl: `https://example.com/reviews/${nextReviewId}`,
+          };
+        });
+      const evidence = createEvidenceLedger("abc1234");
+      recordDeliveredFileRead(evidence, {
+        path: "src/a.ts",
+        headSha: "abc1234",
+        tool: "readWorkspaceFile",
+        startLine: 10,
+        endLine: 10,
+        content: "const value = 1;",
+      });
+      const tool = buildPublishThreadTool({
+        phaseRef: createOrchestratorPhaseRef("judgment"),
+        session: threadSession(surface, undefined, makeTestConfig(), {
+          recovery,
+          operationIntent: {
+            client: {} as Pool,
+            workItemId: "00000000-0000-4000-8000-000000000099",
+            resourceKey: "o/r#1",
+            leaseEpoch: 1,
+          },
+        }),
+        inventory: emptyInventory,
+        initialLedger: createFindingLedger(),
+        evidenceLedgerFor: () => evidence,
+      });
+      tool.setSource("correctness");
+      const row = finding(10);
+      const detail = "Hydrated from the specialist report.";
+      tool.setReport({
+        status: "findings",
+        findings: [
+          {
+            suggestedSeverity: "P2",
+            file: row.file,
+            startLine: row.startLine,
+            endLine: row.endLine,
+            title: row.title,
+            detail,
+            fixPrompt: row.fixPrompt,
+          },
+        ],
+      });
+
+      const published = await tool.executor(acceptOnly("correctness", row).payload);
+      expect(published.kind).toBe("published");
+      const [decision] = await recovery.decisions();
+      if (decision == null) throw new Error("missing recovery decision");
+      expect(decision.prepared.artifact.payload.findings[0]).toMatchObject({
+        detail,
+        severity: "P2",
+        title: row.title,
+      });
+      publishThreadBatch.mockClear();
+
+      await tool.replay(decision);
+
+      const body = publishThreadBatch.mock.calls[0]?.[0].comments?.[0]?.body ?? "";
+      expect(body).toContain(detail);
+      expect(body).toContain("**P2**");
+    } finally {
+      publishOnce.mockRestore();
+      intent.mockRestore();
+    }
+  });
+});
+
+describe("loadCitedExcerpts", () => {
+  it("returns a covered excerpt with context lines and omits an uncovered range", async () => {
+    const ledger = createEvidenceLedger("abc1234");
+    recordDeliveredFileRead(ledger, {
+      path: "src/a.ts",
+      headSha: "abc1234",
+      tool: "readWorkspaceFile",
+      startLine: 1,
+      endLine: 30,
+      content: "const covered = true;",
+    });
+    const before = ledger.snapshot().length;
+    const read = vi.fn(
+      async (window: { path: string; startLine: number; endLine: number; headSha: string }) => ({
+        path: window.path,
+        headSha: window.headSha,
+        tool: "readWorkspaceFile",
+        startLine: window.startLine,
+        endLine: window.endLine,
+        content: "const value = 1;",
+      }),
+    );
+    const covered = finding(10);
+    const hidden = { ...finding(12), file: "src/hidden.ts", title: "Hidden bug" };
+
+    const excerpts = await loadCitedExcerpts({
+      specialist: "correctness",
+      report: {
+        status: "findings",
+        findings: [covered, hidden].map((row) => ({
+          suggestedSeverity: "P1" as const,
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: row.detail,
+          fixPrompt: row.fixPrompt,
+        })),
+      },
+      findingLedger: createFindingLedger(),
+      evidenceLedger: ledger,
+      read,
+      headSha: "abc1234",
+      contextLines: 3,
+      maxLinesPerExcerpt: 60,
+      maxTotalBytes: 32_000,
+    });
+
+    expect(excerpts).toEqual([
+      {
+        candidateId: candidateFindingId({ specialist: "correctness", ...covered }),
+        path: "src/a.ts",
+        startLine: 7,
+        endLine: 13,
+        content: "const value = 1;",
+      },
+    ]);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(ledger.snapshot()).toHaveLength(before);
+  });
+
+  it("stops at the byte cap without slicing an excerpt", async () => {
+    const ledger = createEvidenceLedger("abc1234");
+    recordDeliveredFileRead(ledger, {
+      path: "src/a.ts",
+      headSha: "abc1234",
+      tool: "readWorkspaceFile",
+      startLine: 1,
+      endLine: 30,
+      content: "const covered = true;",
+    });
+    const contents = ["hello", "world!"];
+    let call = 0;
+    const read = vi.fn(async (window: { path: string; startLine: number; endLine: number }) => {
+      const content = contents[call] ?? "";
+      call += 1;
+      return {
+        path: window.path,
+        headSha: "abc1234",
+        tool: "readWorkspaceFile",
+        startLine: window.startLine,
+        endLine: window.endLine,
+        content,
+      };
+    });
+
+    const excerpts = await loadCitedExcerpts({
+      specialist: "correctness",
+      report: {
+        status: "findings",
+        findings: [finding(10), finding(20)].map((row) => ({
+          suggestedSeverity: "P1" as const,
+          file: row.file,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          title: row.title,
+          detail: row.detail,
+          fixPrompt: row.fixPrompt,
+        })),
+      },
+      findingLedger: createFindingLedger(),
+      evidenceLedger: ledger,
+      read,
+      headSha: "abc1234",
+      contextLines: 0,
+      maxLinesPerExcerpt: 60,
+      maxTotalBytes: 5,
+    });
+
+    expect(excerpts.map((excerpt) => excerpt.content)).toEqual(["hello"]);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("publish_thread session bindings", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextReviewId = 100;
+    decisionRows.rows.length = 0;
+  });
+
+  it("serializes two bindings onto one ledger and keeps overlap rounds per binding", async () => {
+    const recovery = memoryRecovery();
+    const releasePublish = gate();
+    const publishEntered = gate();
+    let active = 0;
+    let maxActive = 0;
+    const evidence = createEvidenceLedger("abc1234");
+    for (const path of ["src/a.ts", "src/b.ts"]) {
+      recordDeliveredFileRead(evidence, {
+        path,
+        headSha: "abc1234",
+        tool: "readWorkspaceFile",
+        startLine: 10,
+        endLine: 10,
+        content: "const value = 1;",
+      });
+    }
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    vi.spyOn(surface, "publishThreadBatch").mockImplementation(async () => {
+      active += 1;
+      if (active > maxActive) maxActive = active;
+      publishEntered.resolve();
+      await releasePublish.promise;
+      active -= 1;
+      nextReviewId += 1;
+      return { reviewId: nextReviewId, reviewUrl: `https://example.com/reviews/${nextReviewId}` };
+    });
+    const tool = buildPublishThreadTool({
+      phaseRef: createOrchestratorPhaseRef("judgment"),
+      session: threadSession(surface, undefined, makeTestConfig(), {
+        recovery,
+        cachedDiffIndex: cachedDiffForFiles([
+          { file: "src/a.ts", lines: [10, 11, 12] },
+          { file: "src/b.ts", lines: [10] },
+        ]),
+      }),
+      inventory: emptyInventory,
+      initialLedger: createFindingLedger(),
+      serialize: createAsyncMutex(),
+      evidenceLedgerFor: () => evidence,
+    });
+    const correctness = tool.bindSession(createOrchestratorPhaseRef("judgment"));
+    const quality = tool.bindSession(createOrchestratorPhaseRef("judgment"));
+    const correctnessFinding = { ...finding(10), title: "Correctness bug" };
+    const qualityFinding = { ...finding(10), file: "src/b.ts", title: "Quality bug" };
+    correctness.setSource("correctness");
+    quality.setSource("quality");
+    correctness.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: correctnessFinding.file,
+          startLine: correctnessFinding.startLine,
+          endLine: correctnessFinding.endLine,
+          title: correctnessFinding.title,
+          detail: correctnessFinding.detail,
+          fixPrompt: correctnessFinding.fixPrompt,
+        },
+      ],
+    });
+    quality.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: qualityFinding.file,
+          startLine: qualityFinding.startLine,
+          endLine: qualityFinding.endLine,
+          title: qualityFinding.title,
+          detail: qualityFinding.detail,
+          fixPrompt: qualityFinding.fixPrompt,
+        },
+      ],
+    });
+
+    const pending = Promise.all([
+      correctness.executor(acceptOnly("correctness", correctnessFinding).payload),
+      quality.executor(acceptOnly("quality", qualityFinding).payload),
+    ]);
+    await publishEntered.promise;
+    expect(maxActive).toBe(1);
+    releasePublish.resolve();
+    await pending;
+
+    expect(maxActive).toBe(1);
+    expect(
+      tool
+        .getLedger()
+        .accepted.map((entry) => entry.source)
+        .toSorted(),
+    ).toEqual(["correctness", "quality"]);
+    expect(
+      tool.getLedger().accepted.find((entry) => entry.source === "correctness")?.placement.finding
+        .title,
+    ).toBe("Correctness bug");
+    expect(
+      tool.getLedger().accepted.find((entry) => entry.source === "quality")?.placement.finding
+        .title,
+    ).toBe("Quality bug");
+    expect(correctness.getCallCount()).toBe(1);
+    expect(quality.getCallCount()).toBe(1);
+    const decisions = await recovery.decisions();
+    expect(decisions.map((decision) => decision.prepared.artifact.sequence)).toEqual([0, 1]);
+
+    const posted = tool.getLedger().accepted.find((entry) => entry.source === "correctness");
+    if (posted == null) throw new Error("expected a correctness finding");
+    const security = tool.bindSession(createOrchestratorPhaseRef("judgment"));
+    security.setSource("security");
+    const securityFinding = { ...finding(12), title: "Security bug" };
+    security.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: securityFinding.file,
+          startLine: securityFinding.startLine,
+          endLine: securityFinding.endLine,
+          title: securityFinding.title,
+          detail: securityFinding.detail,
+          fixPrompt: securityFinding.fixPrompt,
+        },
+      ],
+    });
+    const overlap = await security.executor(acceptOnly("security", securityFinding).payload).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(overlap).toMatchObject({ code: "review.publish_thread_overlap_unanswered" });
+    expect(overlap instanceof Error ? overlap.message : "").toContain(posted.findingId);
+    expect(security.getCallCount()).toBe(0);
+
+    const followUp = { ...finding(11), title: "Correctness follow-up" };
+    correctness.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: followUp.file,
+          startLine: followUp.startLine,
+          endLine: followUp.endLine,
+          title: followUp.title,
+          detail: followUp.detail,
+          fixPrompt: followUp.fixPrompt,
+        },
+      ],
+    });
+    await expect(
+      correctness.executor(acceptOnly("correctness", followUp).payload),
+    ).rejects.toMatchObject({ code: "review.publish_thread_overlap_unanswered" });
+    expect(correctness.getCallCount()).toBe(1);
   });
 });

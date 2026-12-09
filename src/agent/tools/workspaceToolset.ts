@@ -251,6 +251,11 @@ const DEFAULT_LOCAL_WORKSPACE_TOOL_LIMITS: LocalWorkspaceToolLimits = {
   searchMaxTotalBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
 };
 
+export type GovernedReadWindow = Pick<
+  EvidenceDescriptor,
+  "path" | "startLine" | "endLine" | "headSha"
+>;
+
 export function createGovernedReviewEvidenceReader(
   workspace: PinnedRepositoryReader,
   headSha: string,
@@ -260,39 +265,43 @@ export function createGovernedReviewEvidenceReader(
   const policy = createPathPolicy(workspace.agentCwd, { kind: "investigation", gate });
   let remainingReads = MAX_TOOL_ROUNDS;
   let remainingBytes = LOCAL_WORKSPACE_READ_RESPONSE_BYTES * MAX_TOOL_ROUNDS;
-  return async (descriptor: EvidenceDescriptor) => {
+  return async (readWindow: GovernedReadWindow) => {
     if (
       remainingReads <= 0 ||
       remainingBytes <= 0 ||
-      descriptor.headSha !== headSha ||
-      !policy.allows(descriptor.path) ||
-      !workspace.isPathInCheckout(descriptor.path)
+      readWindow.headSha !== headSha ||
+      !policy.allows(readWindow.path) ||
+      !workspace.isPathInCheckout(readWindow.path)
     )
       return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
         pinnedReturn)(null);
     remainingReads -= 1;
     try {
-      await assertContainedWorkspacePath(workspace.agentCwd, descriptor.path);
-      const result = await workspace.readFile(descriptor.path, policy, {
+      await assertContainedWorkspacePath(workspace.agentCwd, readWindow.path);
+      const result = await workspace.readFile(readWindow.path, policy, {
         maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
         maxResponseBytes: Math.min(LOCAL_WORKSPACE_READ_RESPONSE_BYTES, remainingBytes),
         window: {
-          startLine: descriptor.startLine,
-          maxLines: descriptor.endLine - descriptor.startLine + 1,
+          startLine: readWindow.startLine,
+          maxLines: readWindow.endLine - readWindow.startLine + 1,
         },
       });
       if (result.refused || result.truncated)
         return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
           pinnedReturn)(null);
       remainingBytes -= Buffer.byteLength(result.content, "utf8");
+      const deliveredLineCount =
+        result.content.length === 0 ? 0 : result.content.replace(/\r\n/g, "\n").split("\n").length;
+      const endLine =
+        deliveredLineCount === 0 ? result.endLine : result.startLine + deliveredLineCount - 1;
       return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
         pinnedReturn)({
-        path: descriptor.path,
+        path: readWindow.path,
         headSha,
         tool: "readWorkspaceFile",
         content: result.content,
         startLine: result.startLine,
-        endLine: result.endLine,
+        endLine,
         clampedLines: result.clampedLines,
       });
     } catch (error) {

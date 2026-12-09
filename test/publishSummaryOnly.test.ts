@@ -234,6 +234,56 @@ describe("publishReviewSummaryOnly", () => {
     expect(summaryBody).toContain("All specialists ran except tests, not judged: quality.");
   });
 
+  it("names skipped tests in the summary and persists them on coverage", async () => {
+    const binding = createReviewArtifactBinding(
+      {
+        workItemId: "00000000-0000-4000-8000-000000000842",
+        resourceKey: "o/r#1",
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        installationId: 1,
+        baseSha: "base",
+        headSha: "head",
+        mode: "review",
+      },
+      "c".repeat(64),
+    );
+    const rows = new Map<string, unknown>();
+    const recovery = openReviewRecovery(binding, {
+      load: async (key) => parseReviewArtifactEnvelope(rows.get(key)),
+      save: async (envelope) => {
+        const parsed = parseReviewArtifactEnvelope(envelope);
+        if (!parsed) throw new Error("invalid");
+        rows.set(parsed.logicalKey, parsed);
+        return "stored";
+      },
+    });
+    const { surface, upsertProgressComment } = configuredSummarySurface();
+    const session = createReviewPublishSession({
+      cfg: makeTestConfig(),
+      ctx: { owner: "o", repo: "r", prNumber: 1, headSha: "head", hasDescriptionReviewMap: false },
+      prSurface: surface,
+      findingInventory: completeFindingInventory(),
+      recovery,
+    });
+    await expect(
+      publishReviewSummaryOnly(session, {
+        payload: makeReviewPayload({ findings: [] }),
+        ledger: createFindingLedger(),
+        coverage: { kind: "full", skipped: ["tests"] },
+      }),
+    ).resolves.toMatchObject({ kind: "published" });
+    const summaryBody = upsertProgressComment.mock.calls[0]?.[0];
+    expect(summaryBody).toContain(
+      "Specialists ran with full coverage; tests skipped as not applicable.",
+    );
+    expect(parseReviewArtifactEnvelope(rows.get("final-summary"))?.artifact).toMatchObject({
+      kind: "final_summary",
+      inputs: { kind: "summary", coverage: { kind: "full", skipped: ["tests"] } },
+    });
+  });
+
   it("does not send a summary again after rejection settles stopped", async () => {
     const binding = createReviewArtifactBinding(
       {

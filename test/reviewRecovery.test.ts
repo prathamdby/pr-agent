@@ -12,6 +12,7 @@ import {
 import {
   createReviewArtifactBinding,
   createReviewArtifactEnvelope,
+  encodeReviewArtifact,
   parseReviewArtifactEnvelope,
   REVIEW_ARTIFACT_SCHEMA_VERSION,
   REVIEW_CONTRACT_VERSION,
@@ -258,6 +259,66 @@ describe("review coverage persistence", () => {
       "OPENAI_[redacted]",
       "y".repeat(4096),
     ]);
+  });
+
+  it("round-trips skipped coverage and leaves old briefs and summaries unchanged", () => {
+    const skippedDecision = createReviewArtifactEnvelope(binding, {
+      kind: "publication_prepared",
+      sequence: 0,
+      decisionId: "decision-0",
+      operationKey: "review-summary",
+      target: "summary",
+      payload: makeReviewPayload(),
+      dependencies: [],
+      canonical: {
+        ...summaryInputs,
+        coverage: { kind: "full", skipped: ["tests"] },
+      },
+    });
+    const parsedDecision = parseReviewArtifactEnvelope(skippedDecision);
+    expect(parsedDecision?.artifact).toMatchObject({
+      kind: "publication_prepared",
+      canonical: { kind: "summary", coverage: { kind: "full", skipped: ["tests"] } },
+    });
+    expect(encodeReviewArtifact(parsedDecision)).toBe(encodeReviewArtifact(skippedDecision));
+
+    const oldBrief = createReviewArtifactEnvelope(binding, {
+      kind: "brief",
+      brief: {
+        prIntent: "Change coverage",
+        architectureNotes: "",
+        riskAreas: [],
+        fileMap: "src/a.ts",
+        specialistFocus: {
+          correctness: "check close",
+          security: "paths",
+          quality: "note",
+          tests: "schema",
+        },
+      },
+    });
+    const parsedBrief = parseReviewArtifactEnvelope(oldBrief);
+    expect(parsedBrief?.artifact.kind).toBe("brief");
+    if (parsedBrief?.artifact.kind === "brief") {
+      expect(parsedBrief.artifact.brief).not.toHaveProperty("skipSpecialists");
+    }
+    expect(encodeReviewArtifact(parsedBrief)).toBe(encodeReviewArtifact(oldBrief));
+
+    const oldSummary = createReviewArtifactEnvelope(binding, {
+      kind: "final_summary",
+      payload: makeReviewPayload(),
+      dependencies: [],
+      inputs: summaryInputs,
+    });
+    const parsedSummary = parseReviewArtifactEnvelope(oldSummary);
+    expect(parsedSummary?.artifact).toMatchObject({
+      kind: "final_summary",
+      inputs: { kind: "summary", coverage: { kind: "full" } },
+    });
+    if (parsedSummary?.artifact.kind === "final_summary" && parsedSummary.artifact.inputs) {
+      expect(parsedSummary.artifact.inputs.coverage).not.toHaveProperty("skipped");
+    }
+    expect(encodeReviewArtifact(parsedSummary)).toBe(encodeReviewArtifact(oldSummary));
   });
 });
 

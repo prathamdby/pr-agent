@@ -7,6 +7,7 @@ import type { DuplicateCleanupRefusal } from "../findingIdentity/duplicateCleanu
 import { isFindingId } from "../findingIdentity/findingMarker.ts";
 import type { DeclaredDuplicate } from "../publish/reviewDuplicateCleanup.ts";
 import type { ReviewPublishSession } from "../publish/reviewPublishSession.ts";
+import type { AsyncMutex } from "../../util/asyncMutex.ts";
 import { assertPhaseToolAllowed, type OrchestratorPhaseRef } from "./phaseToolPolicy.ts";
 
 const declareDuplicateSchema = v.object({
@@ -56,6 +57,7 @@ export type DeclareDuplicateToolResult =
 export function buildDeclareDuplicateTool(params: {
   readonly phaseRef: OrchestratorPhaseRef;
   readonly session: ReviewPublishSession;
+  readonly serialize?: AsyncMutex;
 }) {
   const piTool: PiTool = {
     name: "declare_duplicate",
@@ -86,18 +88,19 @@ export function buildDeclareDuplicateTool(params: {
         message: parsed.error,
       });
     }
-    const ids = parsed.value.findingIds;
-    const findingIds = ids.filter(isFindingId);
-    const declared: DeclaredDuplicate =
-      findingIds.length === ids.length
-        ? params.session.duplicateCleanup.declare(findingIds)
-        : { kind: "refused", reason: "unknown_finding" };
-    return ((pinnedReturn: DeclareDuplicateToolResult | Promise<DeclareDuplicateToolResult>) =>
-      pinnedReturn)(
-      declared.kind === "accepted"
+    const run = async () => {
+      const ids = parsed.value.findingIds;
+      const findingIds = ids.filter(isFindingId);
+      const declared: DeclaredDuplicate =
+        findingIds.length === ids.length
+          ? params.session.duplicateCleanup.declare(findingIds)
+          : { kind: "refused", reason: "unknown_finding" };
+      return declared.kind === "accepted"
         ? declared
-        : { ...declared, error: REFUSAL_GUIDANCE[declared.reason] },
-    );
+        : { ...declared, error: REFUSAL_GUIDANCE[declared.reason] };
+    };
+    return ((pinnedReturn: DeclareDuplicateToolResult | Promise<DeclareDuplicateToolResult>) =>
+      pinnedReturn)(params.serialize ? params.serialize.run(run) : run());
   };
   return ((pinnedReturn: {
     readonly piTool: PiTool;

@@ -1,13 +1,24 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { recordMarshalledEvidence } from "../src/agent/execution/marshal.ts";
+import { createGovernedReviewEvidenceReader } from "../src/agent/tools/workspaceToolset.ts";
+import {
+  buildCheckoutCoverage,
+  createWritableRepositoryReader,
+} from "../src/prWorkspace/repositoryReader.ts";
 import {
   createEvidenceLedger,
   hashNormalizedLineText,
   normalizeEvidencePath,
   recordDeliveredFileRead,
+  revalidateEvidenceDescriptors,
   unreadChangedFilesNote,
   unreadChangedPaths,
 } from "../src/review/findings/evidenceLedger.ts";
+import { evidenceForCachedFindings } from "../src/review/recovery/reviewCachedOutputs.ts";
+import { buildChangedFileSeed, recordChangedFileSeed } from "../src/review/run/changedFileSeed.ts";
 
 describe("evidenceLedger", () => {
   const headSha = "a".repeat(40);
@@ -214,5 +225,75 @@ describe("evidenceLedger", () => {
     ).toEqual([]);
     expect(tests.covers("src/a.ts", 1, 2)).toBe(false);
     expect(security.covers("src/a.ts", 1, 2)).toBe(true);
+  });
+
+  it("records a seed excerpt that revalidates until the file changes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "seed-evidence-"));
+    const path = "src/seeded.ts";
+    const original = "alpha line\nbeta line\n";
+    try {
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), original);
+      const changedFiles = [{ path, status: "modified" as const }];
+      const checkoutPaths = new Set([path]);
+      const reader = {
+        ...createWritableRepositoryReader(root),
+        headSha,
+        changedFiles,
+        changedFileByPath: new Map(changedFiles.map((file) => [file.path, file])),
+        checkoutPaths,
+        sortedCheckoutPaths: [path],
+        checkoutMode: "full" as const,
+        diffIndex: { files: new Map(), truncated: false, listPullRequestFilesIngested: false },
+        stats: { truncated: false, totalChanges: 1, fileCount: 1 },
+        getBlameForPath: async () => "",
+        isPathInCheckout: (candidate: string) => checkoutPaths.has(candidate),
+        getCoverage: () =>
+          buildCheckoutCoverage({
+            checkoutMode: "full",
+            checkoutPaths,
+            changedFiles,
+            stats: { truncated: false },
+          }),
+        findFiles: async () => ({ paths: [], truncated: false }),
+        lookupSymbol: () => [],
+        getSymbolIndexStatus: () => ({ available: false as const }),
+      };
+      const read = createGovernedReviewEvidenceReader(reader, headSha);
+      const seed = await buildChangedFileSeed({ reader, headSha, read });
+      const ledger = createEvidenceLedger(headSha);
+      recordChangedFileSeed(ledger, seed);
+      const descriptor = ledger.snapshot()[0]?.descriptor;
+      expect(ledger.snapshot()).toMatchObject([
+        {
+          path,
+          tool: "changed_file_seed",
+          startLine: 1,
+          endLine: 2,
+          headSha,
+        },
+      ]);
+      expect(descriptor).toMatchObject({
+        version: 1,
+        kind: "file_range",
+        path,
+        startLine: 1,
+        endLine: 2,
+        headSha,
+        contentHash: hashNormalizedLineText("alpha line\nbeta line"),
+      });
+      expect(evidenceForCachedFindings(ledger, [{ file: path, startLine: 1, endLine: 2 }])).toEqual(
+        [descriptor],
+      );
+      expect(
+        await revalidateEvidenceDescriptors(createEvidenceLedger(headSha), [descriptor], read),
+      ).toBe(true);
+      await writeFile(join(root, path), "alpha line\nbeta changed\n");
+      expect(
+        await revalidateEvidenceDescriptors(createEvidenceLedger(headSha), [descriptor], read),
+      ).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

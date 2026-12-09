@@ -30,7 +30,7 @@ import { compareReviewFindingsBySeverityFileLine } from "../findings/reviewFindi
 import { reviewFindingPlacementKey } from "../placement/reviewDiffPlacement.ts";
 import type { ReviewFinding, ReviewPayload, ReviewPublishContext } from "../reviewSchema.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../reviewSchema.ts";
-import type { FindingSource } from "../orchestrator/orchestratorTypes.ts";
+import type { FindingSource, SpecialistId } from "../orchestrator/orchestratorTypes.ts";
 import type { InlinePlacement } from "../placement/reviewDiffPlacement.ts";
 import {
   renderFindingMarker,
@@ -425,6 +425,7 @@ export type ReviewActionLineCoverage = {
   readonly failed: readonly string[];
   readonly unread?: boolean;
   readonly unjudged?: readonly string[];
+  readonly skipped?: readonly SpecialistId[];
 };
 
 type ReviewSummaryRenderCtx = RenderContext & {
@@ -491,6 +492,7 @@ export function renderReviewActionLine(input: {
   coverageStatusText: string;
   suppressReadyToMerge?: boolean;
   unjudged?: boolean;
+  skipped?: readonly SpecialistId[];
 }) {
   const followUpSegment =
     input.openCount > 0 && input.followUpCount > 0
@@ -502,8 +504,16 @@ export function renderReviewActionLine(input: {
       : input.suppressReadyToMerge && input.openCount === 0
         ? "No findings"
         : formatFindingCountClause(input.openCount, input.blockingCount);
+  const skippedNames =
+    input.skipped != null && input.skipped.length > 0
+      ? formatFailedSpecialistNames(input.skipped)
+      : "";
+  const specialistsSentence =
+    skippedNames.length > 0
+      ? `Specialists ran ${input.coverageStatusText}; ${skippedNames} skipped as not applicable.`
+      : `All specialists ran ${input.coverageStatusText}.`;
   return ((pinnedReturn: string) => pinnedReturn)(
-    `${findingClause}.${followUpSegment} ${input.ciStatusText}. All specialists ran ${input.coverageStatusText}.`,
+    `${findingClause}.${followUpSegment} ${input.ciStatusText}. ${specialistsSentence}`,
   );
 }
 
@@ -584,6 +594,7 @@ function buildReviewSummaryBody(
     followUpCount: payload.followUps.length,
     suppressReadyToMerge: coverage.unread === true,
     unjudged: unjudgedLenses.length > 0,
+    skipped: coverage.skipped,
   });
 
   const rows: string[] = [];

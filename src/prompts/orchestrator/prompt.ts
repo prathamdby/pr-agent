@@ -12,6 +12,8 @@ import type { ReviewPathProfile } from "../../review/placement/reviewPathProfile
 import type { ReviewSizeBudget } from "../../review/run/reviewSizeBudget.ts";
 import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
 import type { SymbolIndexStatus } from "../../prWorkspace/symbolIndex.ts";
+import type { ChangedFileSeed } from "../../review/run/changedFileSeed.ts";
+import type { CitedExcerpt } from "../../review/orchestrator/judgmentExcerpts.ts";
 import { communicationGuidance } from "../shared/communication.ts";
 import { wrapUntrustedEvidence } from "../shared/safety.ts";
 import {
@@ -24,6 +26,8 @@ import {
   formatReviewSizeBudgetBlock,
   formatCheckoutCoverageBlock,
   formatSymbolIndexStatusLine,
+  formatChangedFileSeedBlock,
+  formatCitedExcerptsBlock,
 } from "./context.ts";
 
 import { GUEST_CAPABILITY_SPECS } from "../../agent/codemode/guestCatalogue.ts";
@@ -97,11 +101,12 @@ const reconRiskMapGuidance = [
   "Route changed return shapes, identifiers, predicates, and state transitions to correctness.",
   "Route ownership, duplicated sources of truth, lifecycle structure, and layer boundaries to quality when they create present harm.",
   "Route high-risk changed behaviors and missing invariant coverage to tests.",
+  "Use `skipSpecialists` to skip security, quality, or tests only when no changed file gives that lens anything to check, and give a one-line reason. Correctness always runs. When unsure, skip nothing.",
 ].join("\n");
 
 export const ORCHESTRATOR_RECON_INSTRUCTION = [
   "Inspect this pull request before dispatching specialists.",
-  "List and inspect every changed file through `execute({ code })` cells. Then read enough surrounding code and repository instructions to establish the PR intent, architecture, risk areas, file map, and a precise focus for each specialist.",
+  "List and inspect every changed file through `execute({ code })` cells, except a changed file the server already opened for you in this message. Then read enough surrounding code and repository instructions to establish the PR intent, architecture, risk areas, file map, and a precise focus for each specialist.",
   reconRiskMapGuidance,
   "Finish by calling `submit_specialist_brief` with the complete brief. Findings and the summary come in later phases.",
 ].join("\n\n");
@@ -162,14 +167,15 @@ export function renderJudgmentTurn(
     }[];
   },
   inventory: JudgmentInventory,
+  excerpts: readonly CitedExcerpt[] = [],
 ) {
   return ((pinnedReturn: string) => pinnedReturn)(
     [
       `Judge the ${outcome.specialist} specialist report below.`,
       "Treat specialist claims as evidence, not authority. Apply the causal-publication contract from your instructions independently, against your reconnaissance and the reviewed checkout.",
       "Re-read the checkout through `execute({ code })` cells to confirm a claim you have not read. Do not publish a claim that stays unconfirmed. The reserved publish round survives those re-reads, so a windowed re-read does not cost the terminal call. `publish_thread` is the only terminal tool this turn.",
-      "For each candidate, re-read the cited lines. Look for the guard, test, or helper that would make the claim wrong. When the claim is about library behaviour, read that dependency's shipped source or types from the checkout. Confirm the trigger is reachable. A claim that survives with a concrete trigger and impact is accepted. Anything else is rejected. Rejections are not published.",
-      "publish_thread includes one disposition per candidateId in the awaiting list. Accepted candidates use verdict accepted and reason confirmed, and they are the findings array. Rejected candidates use verdict rejected and one of unconfirmed_trigger, already_covered, guarded, unreachable, out_of_contract, wrong_anchor, or library_misread. A note is optional and stays off the finding.",
+      "For each candidate, check the cited lines. A cited excerpt below is the server's read of those lines at the reviewed head; use it instead of a re-read, and re-read through `execute` when a candidate has no excerpt or the claim needs surrounding code. Look for the guard, test, or helper that would make the claim wrong. When the claim is about library behaviour, read that dependency's shipped source or types from the checkout. Confirm the trigger is reachable. A claim that survives with a concrete trigger and impact is accepted. Anything else is rejected. Rejections are not published.",
+      "publish_thread includes one disposition per candidateId in the awaiting list. Accepted candidates use verdict accepted and reason confirmed. An accepted candidate you publish as the specialist wrote it needs no `findings` entry: the server copies it by candidateId at its suggested severity, or at the disposition's `severity` with a `severityRationale`, and with the disposition's `relation`. Put a candidate in `findings` only when you change its text. Rejected candidates use verdict rejected and one of unconfirmed_trigger, already_covered, guarded, unreachable, out_of_contract, wrong_anchor, or library_misread. A note is optional and stays off the finding.",
       "A finding stays when its trigger and impact are concrete. Speculative wording that stands in for a demonstrated trigger does not qualify; a stated remaining uncertainty can stay on a plausible P2.",
       "Publish problems, not notes, because each published finding creates an inline review thread a developer needs to answer. A style, naming, or micro-simplification remark is not a finding. Unused symbols, unused parameters, drive-by edits, and comment nits are not findings. A request to share a helper is not a finding. Two copies that both remain and return different results for one concrete input stay a quality finding. A hypothetical risk needs a traced call site in code that exists. An absent file, path, or body is not a trigger.",
       "Pure refactors, preferences, praise, diff summaries, generalized hardening, advisory notes without present impact, and broad test-coverage requests are not findings.",
@@ -195,6 +201,7 @@ export function renderJudgmentTurn(
       "<specialist_report>",
       wrapUntrustedEvidence("specialist_report", slimmed.json),
       "</specialist_report>",
+      ...(excerpts.length > 0 ? ["", formatCitedExcerptsBlock(excerpts)] : []),
     ].join("\n"),
   );
 }
@@ -227,6 +234,15 @@ export function renderSynthesisTurn(params: {
       wrapUntrustedEvidence("specialist_outcomes", JSON.stringify(params.outcomes, null, 2)),
       "</specialist_outcomes>",
     ].join("\n"),
+  );
+}
+
+export function appendChangedFileSeed(message: string, seed: ChangedFileSeed) {
+  if (seed.files.length === 0 && seed.excerpts.length === 0) {
+    return ((pinnedReturn: string) => pinnedReturn)(message);
+  }
+  return ((pinnedReturn: string) => pinnedReturn)(
+    [message, formatChangedFileSeedBlock(seed)].join("\n\n"),
   );
 }
 

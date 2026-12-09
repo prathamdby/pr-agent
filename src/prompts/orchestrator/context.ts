@@ -3,7 +3,10 @@ import type { ReviewSizeBudget } from "../../review/run/reviewSizeBudget.ts";
 import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
 import type { SymbolIndexStatus } from "../../prWorkspace/symbolIndex.ts";
 import type { PriorInlineFeedbackThread } from "../../review/run/reviewPriorFeedback.ts";
+import type { ChangedFileSeed } from "../../review/run/changedFileSeed.ts";
+import type { CitedExcerpt } from "../../review/orchestrator/judgmentExcerpts.ts";
 import { escapeTablePlainCell } from "../../github/markdownFormat.ts";
+import { neutralizeForgedTrustHeaders, wrapUntrustedEvidence } from "../shared/safety.ts";
 
 export function formatReviewPathProfileBlock(profile: ReviewPathProfile) {
   if (profile.riskCategories.length === 0) {
@@ -104,4 +107,60 @@ export function formatPriorInlineFeedbackBlock(threads: readonly PriorInlineFeed
   }
 
   return ((pinnedReturn: string) => pinnedReturn)(lines.join("\n"));
+}
+
+const CHANGED_FILE_SEED_HEADER =
+  "The server opened these changed files at the reviewed head for this session. Each excerpt below counts as a read in this session, so cite its lines without reading them again. Read other files, and the rest of a long file, through `execute`.";
+
+function numberedExcerptLines(startLine: number, content: string) {
+  return ((pinnedReturn: string) => pinnedReturn)(
+    neutralizeForgedTrustHeaders(content)
+      .split("\n")
+      .map((text, index) => `${startLine + index}: ${text}`)
+      .join("\n"),
+  );
+}
+
+function changedFileListLine(file: ChangedFileSeed["files"][number]) {
+  if (file.oldPath === undefined) return `${file.status} ${file.path}`;
+  return `${file.status} ${file.oldPath} -> ${file.path}`;
+}
+
+export function formatChangedFileSeedBlock(seed: ChangedFileSeed) {
+  if (seed.files.length === 0 && seed.excerpts.length === 0) {
+    return ((pinnedReturn: string) => pinnedReturn)("");
+  }
+  const listLines = seed.files.map(changedFileListLine);
+  if (seed.listOmitted > 0) {
+    listLines.push(`... and ${seed.listOmitted} more changed files`);
+  }
+  const parts: string[] = [];
+  if (listLines.length > 0) {
+    parts.push(wrapUntrustedEvidence("changed_files", listLines.join("\n")));
+  }
+  if (seed.excerpts.length > 0) {
+    parts.push(CHANGED_FILE_SEED_HEADER);
+    for (const excerpt of seed.excerpts) {
+      parts.push(
+        wrapUntrustedEvidence(
+          `changed_file ${excerpt.path} L${excerpt.startLine}-L${excerpt.endLine}`,
+          numberedExcerptLines(excerpt.startLine, excerpt.content),
+        ),
+      );
+    }
+  }
+  return ((pinnedReturn: string) => pinnedReturn)(parts.join("\n\n"));
+}
+
+export function formatCitedExcerptsBlock(excerpts: readonly CitedExcerpt[]) {
+  if (excerpts.length === 0) return ((pinnedReturn: string) => pinnedReturn)("");
+  const blocks = excerpts.map((excerpt) =>
+    wrapUntrustedEvidence(
+      `cited_lines ${excerpt.candidateId} ${excerpt.path} L${excerpt.startLine}-L${excerpt.endLine}`,
+      numberedExcerptLines(excerpt.startLine, excerpt.content),
+    ),
+  );
+  return ((pinnedReturn: string) => pinnedReturn)(
+    ["<cited_lines>", ...blocks, "</cited_lines>"].join("\n"),
+  );
 }

@@ -20,6 +20,7 @@ import { runCodeModeScript } from "../src/agent/codemode/runScript.ts";
 import type { CodeModeCapabilityExecutors } from "../src/agent/codemode/types.ts";
 import {
   buildWorkspaceTools,
+  createGovernedReviewEvidenceReader,
   type LocalWorkspaceToolLimits,
 } from "../src/agent/tools/workspaceToolset.ts";
 import {
@@ -3507,3 +3508,57 @@ describe("local workspace tools", () => {
     });
   });
 }
+
+describe("createGovernedReviewEvidenceReader", () => {
+  it("accepts a window without a content hash and clamps endLine to the delivered lines", async () => {
+    const root = await mkdtemp(join(tmpdir(), "governed-read-window-"));
+    try {
+      const shortLines = Array.from({ length: 20 }, (_, index) => `short ${index + 1}`);
+      const longLines = Array.from({ length: 30 }, (_, index) => `long ${index + 1}`);
+      await writeWorkspaceFiles(root, {
+        "src/short.ts": `${shortLines.join("\n")}\n`,
+        "src/long.ts": `${longLines.join("\n")}\n`,
+      });
+      const headSha = "a".repeat(40);
+      const workspace = mockWorkspace(root, ["src/short.ts", "src/long.ts"], {
+        changedFiles: [
+          { path: "src/short.ts", status: "modified" },
+          { path: "src/long.ts", status: "modified" },
+        ],
+        headSha,
+      });
+      const read = createGovernedReviewEvidenceReader(workspace.reader, headSha);
+      const short = await read({
+        path: "src/short.ts",
+        startLine: 1,
+        endLine: 400,
+        headSha,
+      });
+      expect(short).toMatchObject({
+        path: "src/short.ts",
+        startLine: 1,
+        endLine: 20,
+        content: shortLines.join("\n"),
+        headSha,
+        tool: "readWorkspaceFile",
+      });
+      const exact = await read({
+        path: "src/long.ts",
+        startLine: 1,
+        endLine: 30,
+        headSha,
+      });
+      expect(exact?.endLine).toBe(30);
+      expect(
+        await read({
+          path: "src/long.ts",
+          startLine: 1,
+          endLine: 10,
+          headSha,
+        }),
+      ).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

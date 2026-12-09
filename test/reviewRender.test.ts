@@ -1121,6 +1121,49 @@ describe("review action line helpers", () => {
       "No findings, ready to merge. CI has not started. All specialists ran with full coverage.",
     );
   });
+
+  it("names skipped tests on full and partial coverage", () => {
+    expect(
+      renderReviewActionLine({
+        openCount: 0,
+        blockingCount: 0,
+        followUpCount: 0,
+        ciStatusText: "CI is passing",
+        coverageStatusText: "with full coverage",
+        skipped: ["tests"],
+      }),
+    ).toBe(
+      "No findings, ready to merge. CI is passing. Specialists ran with full coverage; tests skipped as not applicable.",
+    );
+    expect(
+      renderReviewActionLine({
+        openCount: 0,
+        blockingCount: 0,
+        followUpCount: 0,
+        ciStatusText: "CI is failing",
+        coverageStatusText: "except security",
+        skipped: ["tests"],
+      }),
+    ).toBe(
+      "No findings, ready to merge. CI is failing. Specialists ran except security; tests skipped as not applicable.",
+    );
+    const fullBody = renderReviewSummaryComment(basePayload(), {
+      ...ctx,
+      placements: [],
+      coverage: { kind: "full", failed: [], skipped: ["tests"] },
+    });
+    expect(fullBody).toContain(
+      "Specialists ran with full coverage; tests skipped as not applicable.",
+    );
+    const partialBody = renderReviewSummaryComment(basePayload(), {
+      ...ctx,
+      placements: [],
+      coverage: { kind: "partial", failed: ["security"], skipped: ["tests"] },
+    });
+    expect(partialBody).toContain(
+      "Specialists ran except security; tests skipped as not applicable.",
+    );
+  });
 });
 
 const inlineCtx = {

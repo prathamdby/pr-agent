@@ -4,6 +4,7 @@ export const STATUS_DONE = "✅ Done";
 export const STATUS_NO_FINDINGS = "✅ No findings";
 export const STATUS_FAILED = "⚠️ Failed";
 export const STATUS_NOT_JUDGED = "Not judged";
+export const STATUS_SKIPPED = "⏭ Skipped";
 
 export function statusFindings(count: number) {
   if (count <= 0) return ((pinnedReturn: string) => pinnedReturn)(STATUS_NO_FINDINGS);

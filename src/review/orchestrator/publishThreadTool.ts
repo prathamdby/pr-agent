@@ -32,9 +32,11 @@ import { derivedFindingId, isFindingId, mintFindingId } from "../findingIdentity
 import {
   awaitingCandidates,
   dispositionMismatch,
+  hydrateAcceptedCandidates,
   storedDispositions,
   type JudgmentDisposition,
 } from "./judgmentDisposition.ts";
+import type { AsyncMutex } from "../../util/asyncMutex.ts";
 import { coverageGapCeilingForFinding, coverageGapPublishError } from "./testsEvidence.ts";
 import {
   MAX_OVERLAP_ROUNDS,
@@ -86,6 +88,16 @@ const dispositionSchema = v.variant("verdict", [
     verdict: v.literal("accepted"),
     reason: v.literal("confirmed"),
     note: v.optional(v.pipe(v.string(), v.minLength(1))),
+    severity: v.optional(reviewFindingEntries.severity),
+    severityRationale: v.optional(
+      v.pipe(
+        v.string(),
+        v.trim(),
+        v.minLength(1),
+        v.maxLength(REVIEW_FINDING_SEVERITY_RATIONALE_MAX_CHARS),
+      ),
+    ),
+    relation: v.optional(relationSchema),
   }),
   v.strictObject({
     candidateId: v.pipe(v.string(), v.minLength(1)),
@@ -104,25 +116,30 @@ const dispositionSchema = v.variant("verdict", [
 ]);
 
 const publishThreadSchema = v.object({
-  findings: v.array(
-    v.object({
-      ...reviewFindingEntries,
-      severityRationale: v.pipe(
-        v.string(),
-        v.trim(),
-        v.minLength(1),
-        v.maxLength(REVIEW_FINDING_SEVERITY_RATIONALE_MAX_CHARS),
-        v.description(
-          "Required private sentence for the final severity. Stored with the finding and never rendered.",
+  findings: v.optional(
+    v.array(
+      v.object({
+        ...reviewFindingEntries,
+        severityRationale: v.pipe(
+          v.string(),
+          v.trim(),
+          v.minLength(1),
+          v.maxLength(REVIEW_FINDING_SEVERITY_RATIONALE_MAX_CHARS),
+          v.description(
+            "Required private sentence for the final severity. Stored with the finding and never rendered.",
+          ),
         ),
-      ),
-      relation: v.optional(relationSchema),
-    }),
+        relation: v.optional(relationSchema),
+      }),
+    ),
+    [],
   ),
   dispositions: v.array(dispositionSchema),
 });
 
-const checkedFindingsSchema = v.object({ findings: v.array(reviewFindingSchema) });
+const checkedFindingsSchema = v.object({
+  findings: v.optional(v.array(reviewFindingSchema), []),
+});
 
 type SubmittedRelation = v.InferOutput<typeof relationSchema>;
 
@@ -163,6 +180,7 @@ type PublishThreadToolParams = {
   readonly policy?: Omit<FindingBatchInput, "source" | "ledger" | "reconciled">;
   readonly evidenceLedgerFor?: (source: FindingSource) => EvidenceLedger;
   readonly initialLedger?: FindingLedger;
+  readonly serialize?: AsyncMutex;
 };
 
 function observationRelation(relation: SubmittedRelation | undefined) {
@@ -300,260 +318,311 @@ function overlapUnanswered(
   );
 }
 
+function acceptedDispositionInput(disposition: v.InferOutput<typeof dispositionSchema>) {
+  if (disposition.verdict !== "accepted") return disposition;
+  const { relation, ...rest } = disposition;
+  return {
+    ...rest,
+    ...(relation != null ? { relation: observationRelation(relation) } : {}),
+  };
+}
+
 export function buildPublishThreadTool(params: PublishThreadToolParams) {
-  let source: SpecialistId | null = null;
-  let specialistReport: SpecialistReport | null = null;
   let stopReason: PublishStopReason | null = null;
   let publishedBatchCount = 0;
-  let overlapRoundsUsed = 0;
   const { session, inventory } = params;
   let ledger = params.initialLedger ?? createFindingLedger();
   const piTool: PiTool = {
     name: "publish_thread",
     description:
-      "Publish the judged findings for the active specialist as one batch. Pass only the candidates that survive judgment, each with its relation to existing findings, and a dispositions array covering every candidate still awaiting judgment. An empty findings array is valid when every awaiting candidate is rejected. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
+      "Publish the judged findings for the active specialist as one batch. Give a dispositions array covering every candidate still awaiting judgment. An accepted disposition with no matching findings entry publishes the specialist's finding as written, at its suggested severity unless the disposition sets severity with severityRationale, and with the disposition's relation. Use the findings array only for an accepted candidate whose text you change, each with its relation to existing findings. An empty findings array is valid. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
     parameters: toToolParameters(publishThreadSchema),
   };
 
-  const reconcileBatch = (
-    submitted: readonly SubmittedFinding[],
-    redacted: readonly ReviewFinding[],
-    repeated: ReadonlySet<number>,
-    overlapRoundsLeft: number,
-    batchSource: SpecialistId,
-  ) => {
-    const accepted = acceptedThisRun(ledger);
-    const scope = findingIdScope(session, batchSource);
-    const occurrences = new Map<string, number>();
-    const threadBudgetSpent =
-      ledger.threadBudgetExhausted ||
-      ledger.threadCallCount >= session.cfg.review.maxThreadPublishCalls;
-    const outcomes = new Map<string, ReconcileOutcome>();
-    const questions: OverlapQuestionReport[] = [];
-    const rejected: RejectedRelationReport[] = [];
-    for (const [findingIndex, { finding, relation }] of submitted.entries()) {
-      if (repeated.has(findingIndex)) continue;
-      const key = reconciledFindingKey(redacted[findingIndex] ?? finding);
-      const occurrence = occurrences.get(key) ?? 0;
-      occurrences.set(key, occurrence + 1);
-      const mint = () =>
-        scope == null ? mintFindingId() : derivedFindingId([...scope, key, String(occurrence)]);
-      const step =
-        typeof relation === "string"
-          ? { rejected: relation }
-          : reconcileObservation({
-              observation: finding,
-              relation,
-              inventory,
-              acceptedThisRun: accepted,
-              overlapRoundsLeft,
-              mint,
-            });
-      const unanswered =
-        !("outcome" in step) ||
-        (step.outcome.kind === "summary_only" && step.outcome.reason === "unanswered_overlap");
-      if (threadBudgetSpent && unanswered) continue;
-      if ("outcome" in step) {
-        outcomes.set(key, step.outcome);
-      } else if (overlapRoundsLeft <= 0) {
-        outcomes.set(key, {
-          kind: "summary_only",
-          id: mint(),
-          reason: "unanswered_overlap",
-        });
-      } else if ("question" in step) {
-        questions.push({
-          findingIndex,
-          file: finding.file,
-          startLine: finding.startLine,
-          endLine: finding.endLine,
-          title: finding.title,
-          candidates: step.question.candidates,
-        });
-      } else {
-        rejected.push({ findingIndex, title: finding.title, reason: step.rejected });
+  const createBinding = (bindingPhaseRef: OrchestratorPhaseRef) => {
+    let source: SpecialistId | null = null;
+    let specialistReport: SpecialistReport | null = null;
+    let overlapRoundsUsed = 0;
+    let callCount = 0;
+
+    const reconcileBatch = (
+      submitted: readonly SubmittedFinding[],
+      redacted: readonly ReviewFinding[],
+      repeated: ReadonlySet<number>,
+      overlapRoundsLeft: number,
+      batchSource: SpecialistId,
+    ) => {
+      const accepted = acceptedThisRun(ledger);
+      const scope = findingIdScope(session, batchSource);
+      const occurrences = new Map<string, number>();
+      const threadBudgetSpent =
+        ledger.threadBudgetExhausted ||
+        ledger.threadCallCount >= session.cfg.review.maxThreadPublishCalls;
+      const outcomes = new Map<string, ReconcileOutcome>();
+      const questions: OverlapQuestionReport[] = [];
+      const rejected: RejectedRelationReport[] = [];
+      for (const [findingIndex, { finding, relation }] of submitted.entries()) {
+        if (repeated.has(findingIndex)) continue;
+        const key = reconciledFindingKey(redacted[findingIndex] ?? finding);
+        const occurrence = occurrences.get(key) ?? 0;
+        occurrences.set(key, occurrence + 1);
+        const mint = () =>
+          scope == null ? mintFindingId() : derivedFindingId([...scope, key, String(occurrence)]);
+        const step =
+          typeof relation === "string"
+            ? { rejected: relation }
+            : reconcileObservation({
+                observation: finding,
+                relation,
+                inventory,
+                acceptedThisRun: accepted,
+                overlapRoundsLeft,
+                mint,
+              });
+        const unanswered =
+          !("outcome" in step) ||
+          (step.outcome.kind === "summary_only" && step.outcome.reason === "unanswered_overlap");
+        if (threadBudgetSpent && unanswered) continue;
+        if ("outcome" in step) {
+          outcomes.set(key, step.outcome);
+        } else if (overlapRoundsLeft <= 0) {
+          outcomes.set(key, {
+            kind: "summary_only",
+            id: mint(),
+            reason: "unanswered_overlap",
+          });
+        } else if ("question" in step) {
+          questions.push({
+            findingIndex,
+            file: finding.file,
+            startLine: finding.startLine,
+            endLine: finding.endLine,
+            title: finding.title,
+            candidates: step.question.candidates,
+          });
+        } else {
+          rejected.push({ findingIndex, title: finding.title, reason: step.rejected });
+        }
       }
-    }
-    if (questions.length > 0 || rejected.length > 0) {
-      overlapRoundsUsed += 1;
-      throw overlapUnanswered(questions, rejected);
-    }
-    return ((pinnedReturn: Map<string, ReconcileOutcome>) => pinnedReturn)(outcomes);
-  };
+      if (questions.length > 0 || rejected.length > 0) {
+        overlapRoundsUsed += 1;
+        throw overlapUnanswered(questions, rejected);
+      }
+      return ((pinnedReturn: Map<string, ReconcileOutcome>) => pinnedReturn)(outcomes);
+    };
 
-  const publish = async (
-    submitted: readonly SubmittedFinding[],
-    overlapRoundsLeft: number,
-    judged: boolean,
-    dispositions: readonly JudgmentDisposition[],
-  ) => {
-    if (source == null) {
-      throw new AppError({
-        domain: "review",
-        kind: "publish_thread_source_required",
-        message: "Select the active specialist before calling publish_thread",
-      });
-    }
-    for (const entry of submitted) {
-      const ceilingError = coverageGapPublishError({
-        specialist: source,
-        reportFindings: specialistReport?.findings ?? [],
-        finding: entry.finding,
-      });
-      if (ceilingError != null) throw validationFailed(ceilingError);
-    }
-    const specialist = source;
-    const awaiting = awaitingCandidates(source, specialistReport, ledger);
-    const redacted = redactReviewPayloadSecrets(
-      reviewPayloadFromFindings(submitted.map((entry) => entry.finding)),
-    ).findings.map((finding) => ({
-      ...finding,
-      severity: cappedFindingSeverity({
-        severity: finding.severity,
-        testsLens: source === "tests",
-        anchorPath: finding.file,
-        judged,
-        coverageGapCeiling: coverageGapCeilingForFinding({
-          specialist,
+    const publish = async (
+      submitted: readonly SubmittedFinding[],
+      overlapRoundsLeft: number,
+      judged: boolean,
+      dispositions: readonly JudgmentDisposition[],
+    ) => {
+      if (source == null) {
+        throw new AppError({
+          domain: "review",
+          kind: "publish_thread_source_required",
+          message: "Select the active specialist before calling publish_thread",
+        });
+      }
+      for (const entry of submitted) {
+        const ceilingError = coverageGapPublishError({
+          specialist: source,
           reportFindings: specialistReport?.findings ?? [],
-          finding,
-        }),
-      }),
-    }));
-    const prepared = submitted.map((entry, index) => ({
-      finding: redacted[index],
-      relation: entry.relation,
-    }));
-    const repeated = repeatedInBatch(redacted);
-    const outcomes = reconcileBatch(prepared, redacted, repeated, overlapRoundsLeft, source);
-    const findings = redacted.filter((_, index) => !repeated.has(index));
-
-    let result: FindingBatchResult;
-    try {
-      result = await publishFindingBatch(findings, session, {
-        ...params.policy,
-        ...(params.evidenceLedgerFor ? { evidenceLedger: params.evidenceLedgerFor(source) } : {}),
-        source,
-        ledger,
-        reconciled: { inventory, outcomes },
-        judged,
-        coverageGapCeiling: (finding) =>
-          coverageGapCeilingForFinding({
+          finding: entry.finding,
+        });
+        if (ceilingError != null) throw validationFailed(ceilingError);
+      }
+      const specialist = source;
+      const awaiting = awaitingCandidates(source, specialistReport, ledger);
+      const redacted = redactReviewPayloadSecrets(
+        reviewPayloadFromFindings(submitted.map((entry) => entry.finding)),
+      ).findings.map((finding) => ({
+        ...finding,
+        severity: cappedFindingSeverity({
+          severity: finding.severity,
+          testsLens: source === "tests",
+          anchorPath: finding.file,
+          judged,
+          coverageGapCeiling: coverageGapCeilingForFinding({
             specialist,
             reportFindings: specialistReport?.findings ?? [],
             finding,
           }),
-      });
-    } catch (error) {
-      throw toAppError(error, {
-        domain: "review",
-        kind: "publish_thread_failed",
-        context: {
-          owner: session.ctx.owner,
-          repo: session.ctx.repo,
-          pr: session.ctx.prNumber,
+        }),
+      }));
+      const prepared = submitted.map((entry, index) => ({
+        finding: redacted[index],
+        relation: entry.relation,
+      }));
+      const repeated = repeatedInBatch(redacted);
+      const outcomes = reconcileBatch(prepared, redacted, repeated, overlapRoundsLeft, source);
+      const findings = redacted.filter((_, index) => !repeated.has(index));
+
+      let result: FindingBatchResult;
+      try {
+        result = await publishFindingBatch(findings, session, {
+          ...params.policy,
+          ...(params.evidenceLedgerFor ? { evidenceLedger: params.evidenceLedgerFor(source) } : {}),
           source,
-        },
-      });
-    }
-    if (result.kind !== "stopped") {
-      ledger = applyFindingLedgerDelta(ledger, result.delta);
-      if (result.kind === "published") publishedBatchCount += 1;
-      if (session.agentEvents) {
-        const submittedCount = submitted.length;
-        const acceptedCount = result.delta.accepted.length + result.delta.reaffirmed.length;
-        safeEmitDecisionEvent(session.agentEvents, session.cfg, {
-          specialist: source,
-          phase: "judgment",
-          submittedCount,
-          acceptedCount,
-          rejectedCount: Math.max(0, submittedCount - acceptedCount),
-          ...severityMovement(specialistReport, findings),
-          dispositions: storedDispositions({
-            specialist: source,
-            dispositions,
-            awaiting,
-            ledger,
-          }),
+          ledger,
+          reconciled: { inventory, outcomes },
+          judged,
+          coverageGapCeiling: (finding) =>
+            coverageGapCeilingForFinding({
+              specialist,
+              reportFindings: specialistReport?.findings ?? [],
+              finding,
+            }),
+        });
+      } catch (error) {
+        throw toAppError(error, {
+          domain: "review",
+          kind: "publish_thread_failed",
+          context: {
+            owner: session.ctx.owner,
+            repo: session.ctx.repo,
+            pr: session.ctx.prNumber,
+            source,
+          },
         });
       }
-    } else {
-      stopReason = result.reason;
-    }
-    return ((pinnedReturn: PublishThreadToolResult | Promise<PublishThreadToolResult>) =>
-      pinnedReturn)(result);
-  };
-
-  const executor = async (args: Record<string, unknown>) => {
-    const gate = assertPhaseToolAllowed(params.phaseRef.current, "publish_thread");
-    if (!gate.ok) {
+      if (result.kind !== "stopped") {
+        ledger = applyFindingLedgerDelta(ledger, result.delta);
+        if (result.kind === "published") publishedBatchCount += 1;
+        if (session.agentEvents) {
+          const submittedCount = submitted.length;
+          const acceptedCount = result.delta.accepted.length + result.delta.reaffirmed.length;
+          safeEmitDecisionEvent(session.agentEvents, session.cfg, {
+            specialist: source,
+            phase: "judgment",
+            submittedCount,
+            acceptedCount,
+            rejectedCount: Math.max(0, submittedCount - acceptedCount),
+            ...severityMovement(specialistReport, findings),
+            dispositions: storedDispositions({
+              specialist: source,
+              dispositions,
+              awaiting,
+              ledger,
+            }),
+          });
+        }
+      } else {
+        stopReason = result.reason;
+      }
       return ((pinnedReturn: PublishThreadToolResult | Promise<PublishThreadToolResult>) =>
-        pinnedReturn)({
-        kind: "wrong_phase",
-        code: gate.code,
-        phase: gate.phase,
-        allowed: gate.allowed,
-        error: gate.error,
-      });
-    }
-    const options = { toolName: "publish_thread", errorTitle: "publish_thread validation failed:" };
-    const parsed = parseToolInput(publishThreadSchema, args, options);
-    if (!parsed.ok) throw validationFailed(parsed.error);
-    const checked = parseToolInput(checkedFindingsSchema, args, options);
-    if (!checked.ok) throw validationFailed(checked.error);
-    if (source == null) {
-      throw new AppError({
-        domain: "review",
-        kind: "publish_thread_source_required",
-        message: "Select the active specialist before calling publish_thread",
-      });
-    }
-    const submitted = checked.value.findings.map((finding, index) => ({
-      finding,
-      relation: observationRelation(parsed.value.findings[index]?.relation),
-    }));
-    const mismatch = dispositionMismatch({
-      specialist: source,
-      report: specialistReport,
-      ledger,
-      findings: submitted.map((entry) => entry.finding),
-      dispositions: parsed.value.dispositions,
+        pinnedReturn)(result);
+    };
+
+    const executor = async (args: Record<string, unknown>) => {
+      const gate = assertPhaseToolAllowed(bindingPhaseRef.current, "publish_thread");
+      if (!gate.ok) {
+        return ((pinnedReturn: PublishThreadToolResult | Promise<PublishThreadToolResult>) =>
+          pinnedReturn)({
+          kind: "wrong_phase",
+          code: gate.code,
+          phase: gate.phase,
+          allowed: gate.allowed,
+          error: gate.error,
+        });
+      }
+      const options = {
+        toolName: "publish_thread",
+        errorTitle: "publish_thread validation failed:",
+      };
+      const parsed = parseToolInput(publishThreadSchema, args, options);
+      if (!parsed.ok) throw validationFailed(parsed.error);
+      const checked = parseToolInput(checkedFindingsSchema, args, options);
+      if (!checked.ok) throw validationFailed(checked.error);
+      const run = async () => {
+        if (source == null) {
+          throw new AppError({
+            domain: "review",
+            kind: "publish_thread_source_required",
+            message: "Select the active specialist before calling publish_thread",
+          });
+        }
+        const explicit = checked.value.findings.map((finding, index) => ({
+          finding,
+          relation: observationRelation(parsed.value.findings[index]?.relation),
+        }));
+        const hydrated = hydrateAcceptedCandidates({
+          specialist: source,
+          report: specialistReport,
+          explicitFindings: explicit,
+          dispositions: parsed.value.dispositions.map(acceptedDispositionInput),
+        });
+        if (!hydrated.ok) throw validationFailed(hydrated.error);
+        const mismatch = dispositionMismatch({
+          specialist: source,
+          report: specialistReport,
+          ledger,
+          findings: hydrated.submitted.map((entry) => entry.finding),
+          dispositions: parsed.value.dispositions,
+        });
+        if (mismatch != null) throw validationFailed(mismatch);
+        const result = await publish(
+          hydrated.submitted,
+          Math.max(0, MAX_OVERLAP_ROUNDS - overlapRoundsUsed),
+          true,
+          parsed.value.dispositions,
+        );
+        if (result.kind !== "stopped" && result.kind !== "wrong_phase") callCount += 1;
+        return result;
+      };
+      return ((pinnedReturn: PublishThreadToolResult | Promise<PublishThreadToolResult>) =>
+        pinnedReturn)(params.serialize ? params.serialize.run(run) : run());
+    };
+
+    return ((pinnedReturn: {
+      readonly piTool: PiTool;
+      readonly executor: (args: Record<string, unknown>) => Promise<PublishThreadToolResult>;
+      readonly setSource: (source: SpecialistId) => void;
+      readonly setReport: (report: SpecialistReport) => void;
+      readonly getCallCount: () => number;
+    }) => pinnedReturn)({
+      piTool,
+      executor,
+      setSource: (nextSource) => {
+        source = nextSource;
+        overlapRoundsUsed = 0;
+        specialistReport = null;
+      },
+      setReport: (report) => {
+        specialistReport = report;
+      },
+      getCallCount: () => callCount,
     });
-    if (mismatch != null) throw validationFailed(mismatch);
-    return ((pinnedReturn: PublishThreadToolResult | Promise<PublishThreadToolResult>) =>
-      pinnedReturn)(
-      publish(
-        submitted,
-        Math.max(0, MAX_OVERLAP_ROUNDS - overlapRoundsUsed),
-        true,
-        parsed.value.dispositions,
-      ),
-    );
   };
 
+  const primary = createBinding(params.phaseRef);
   return ((pinnedReturn: {
     readonly piTool: PiTool;
     readonly executor: (args: Record<string, unknown>) => Promise<PublishThreadToolResult>;
     readonly setSource: (source: SpecialistId) => void;
     readonly setReport: (report: SpecialistReport) => void;
+    readonly getCallCount: () => number;
     readonly getLedger: () => FindingLedger;
     readonly getPublishedBatchCount: () => number;
     readonly getStopReason: () => PublishStopReason | null;
     readonly replay: (decision: RecoveryDecision, withoutEvidence?: boolean) => Promise<void>;
+    readonly bindSession: (bindingPhaseRef: OrchestratorPhaseRef) => {
+      readonly piTool: PiTool;
+      readonly executor: (args: Record<string, unknown>) => Promise<PublishThreadToolResult>;
+      readonly setSource: (source: SpecialistId) => void;
+      readonly setReport: (report: SpecialistReport) => void;
+      readonly getCallCount: () => number;
+    };
   }) => pinnedReturn)({
-    piTool,
-    executor,
-    setSource: (nextSource) => {
-      source = nextSource;
-      overlapRoundsUsed = 0;
-      specialistReport = null;
-    },
-    setReport: (report) => {
-      specialistReport = report;
-    },
+    piTool: primary.piTool,
+    executor: primary.executor,
+    setSource: primary.setSource,
+    setReport: primary.setReport,
+    getCallCount: primary.getCallCount,
     getLedger: () => ledger,
     getPublishedBatchCount: () => publishedBatchCount,
     getStopReason: () => stopReason,
+    bindSession: createBinding,
     replay: async (decision, withoutEvidence) => {
       const canonical = decision.prepared.artifact.canonical;
       if (canonical.kind !== "threads") return;

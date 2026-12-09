@@ -6,6 +6,7 @@ export async function pumpSpecialistCompletions(args: {
   readonly pending: ReadonlyMap<SpecialistId, Promise<SpecialistOutcome>>;
   readonly onOutcome: (outcome: SpecialistOutcome) => Promise<void>;
   readonly shouldContinue: () => boolean;
+  readonly maxInFlight?: number;
 }) {
   const completed: SpecialistOutcome[] = [];
   let notifyCompletion: (() => void) | undefined;
@@ -53,13 +54,9 @@ export async function pumpSpecialistCompletions(args: {
   }
 
   const outcomes: SpecialistOutcome[] = [];
-  let consumeOutcomes = true;
+  const maxInFlight = args.maxInFlight ?? 1;
 
-  while (outcomes.length < args.pending.size) {
-    const outcome = await takeCompleted();
-    outcomes.push(outcome);
-    if (consumeOutcomes && !args.shouldContinue()) consumeOutcomes = false;
-    if (!consumeOutcomes) continue;
+  async function handleOutcome(outcome: SpecialistOutcome) {
     try {
       await args.onOutcome(outcome);
     } catch (error) {
@@ -75,6 +72,45 @@ export async function pumpSpecialistCompletions(args: {
         ...errorLogFields(appError),
       });
     }
+  }
+
+  if (maxInFlight <= 1) {
+    let consumeOutcomes = true;
+    while (outcomes.length < args.pending.size) {
+      const outcome = await takeCompleted();
+      outcomes.push(outcome);
+      if (consumeOutcomes && !args.shouldContinue()) consumeOutcomes = false;
+      if (!consumeOutcomes) continue;
+      await handleOutcome(outcome);
+    }
+  } else {
+    let launching = true;
+    const slots: Promise<void>[] = [];
+    const launch = (outcome: SpecialistOutcome) => {
+      const job = handleOutcome(outcome).finally(() => {
+        const index = slots.indexOf(job);
+        if (index >= 0) void slots.splice(index, 1);
+      });
+      slots.push(job);
+    };
+    while (outcomes.length < args.pending.size) {
+      const outcome = await takeCompleted();
+      outcomes.push(outcome);
+      if (!launching) continue;
+      if (!args.shouldContinue()) {
+        launching = false;
+        continue;
+      }
+      if (slots.length >= maxInFlight) {
+        await Promise.race(slots);
+        if (!args.shouldContinue()) {
+          launching = false;
+          continue;
+        }
+      }
+      launch(outcome);
+    }
+    await Promise.all(slots);
   }
 
   return ((pinnedReturn: SpecialistOutcome[] | Promise<SpecialistOutcome[]>) => pinnedReturn)(

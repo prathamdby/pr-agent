@@ -27,6 +27,7 @@ import {
   STATUS_NO_FINDINGS,
   STATUS_NOT_JUDGED,
   STATUS_RUNNING,
+  STATUS_SKIPPED,
   STATUS_WAITING,
 } from "../src/review/statusCopy.ts";
 
@@ -216,6 +217,27 @@ describe("progressComment fallback wording", () => {
 
     expect(body).toContain(STATUS_NOT_JUDGED);
     expect(body).not.toContain(STATUS_NO_FINDINGS);
+  });
+
+  it("renders a skipped specialist as skipped", () => {
+    const body = renderReviewProgressComment({
+      mode: "review",
+      headSha: "abc123",
+      source: "auto",
+      tickState: {
+        kind: "specialists",
+        recon: "done",
+        specialists: {
+          correctness: { phase: "running" },
+          security: { phase: "running" },
+          quality: { phase: "running" },
+          tests: { phase: "skipped" },
+        },
+      },
+    });
+
+    expect(body).toContain(STATUS_SKIPPED);
+    expect(body).toContain("<strong>Tests</strong>");
   });
 
   it("renders failed specialist coverage explicitly", () => {
