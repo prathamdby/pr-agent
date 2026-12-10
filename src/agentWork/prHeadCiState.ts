@@ -11,7 +11,7 @@ import {
   canonicalizeCiCheckFacts,
   ciCheckFactSchema,
   ciSummaryFromFacts,
-  classifySnapshot,
+  deriveRollupAfterFactWrite,
   headCiFactsAreComplete,
   isCheckFactFailing,
   isCheckFactPending,
@@ -245,7 +245,7 @@ export async function applyPrHeadCiFact(
   if (!merged.accepted) {
     return { accepted: false, version: currentVersion, previousRollup, rollup: previousRollup };
   }
-  const rollup = classifySnapshot(Object.values(merged.checks));
+  const rollup = deriveRollupAfterFactWrite(Object.values(merged.checks), previousRollup);
   const nextVersion = currentVersion + 1;
   await client.query(
     `UPDATE pr_head_ci_state

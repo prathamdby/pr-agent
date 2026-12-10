@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { toolExecutionMode } from "../src/agent/runtime/types.ts";
 import {
   buildTriageWorkspaceTools,
   createTriageWorkspaceToolState,
@@ -434,5 +435,15 @@ describe("buildTriageWorkspaceTools", () => {
     ).rejects.toThrow("disk full");
     expect(state.commitErrors).toEqual([{ threadRootCommentId: 101, error: "disk full" }]);
     expect(state.commitByThreadRootCommentId.size).toBe(0);
+  });
+
+  it("keeps triage edit, create, and commit tools sequential and leaves reads unset", async () => {
+    await setup();
+    expect(toolExecutionMode("editWorkspaceFile")).toBe("sequential");
+    expect(toolExecutionMode("createWorkspaceFile")).toBe("sequential");
+    expect(toolExecutionMode("commitFix")).toBe("sequential");
+    expect(toolExecutionMode("readWorkspaceFile")).toBeUndefined();
+    expect(toolExecutionMode("searchWorkspace")).toBeUndefined();
+    expect(toolExecutionMode("getWorkspaceDiff")).toBeUndefined();
   });
 });

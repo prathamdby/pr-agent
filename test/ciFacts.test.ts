@@ -5,6 +5,7 @@ import {
   summarizeCiSnapshot,
   applyCiCheckFact,
   classifySnapshot,
+  deriveRollupAfterFactWrite,
   mergeGithubSnapshotIntoChecks,
   hashCiFacts,
   parseCiAuthoredCache,
@@ -586,5 +587,18 @@ describe("head state rendering and authored cache", () => {
     });
     expect(incompletePassing.summary.status).toBe("unavailable");
     expect(incompletePassing.summary.headline).toBe(REVIEW_CI_SUMMARY_INCOMPLETE);
+  });
+
+  it("keeps unknown rollup on fact writes until a complete listing replaces it", () => {
+    const passing = [factWith({ name: "lint", conclusion: "success" })];
+    const failing = [factWith({ name: "lint", conclusion: "failure" })];
+    const pending = [factWith({ name: "lint", status: "in_progress", conclusion: null })];
+
+    expect(deriveRollupAfterFactWrite(passing, "unknown")).toBe("unknown");
+    expect(deriveRollupAfterFactWrite([], "unknown")).toBe("unknown");
+    expect(deriveRollupAfterFactWrite(failing, "unknown")).toBe("failing");
+    expect(deriveRollupAfterFactWrite(pending, "unknown")).toBe("pending");
+    expect(deriveRollupAfterFactWrite(passing, "none")).toBe("passing");
+    expect(deriveRollupAfterFactWrite(passing, "pending")).toBe("passing");
   });
 });

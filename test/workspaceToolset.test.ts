@@ -2482,6 +2482,13 @@ describe("local workspace tools", () => {
           truncated: false,
           filtered: true,
         });
+
+        await expect(executors.readWorkspaceFile({ path: "package.json" })).rejects.toMatchObject({
+          code: "verification.sensitive_path_blocked",
+        });
+        await expect(
+          executors.getWorkspaceDiff({ path: ".github/workflows/ci.yml" }),
+        ).rejects.toMatchObject({ code: "verification.sensitive_path_blocked" });
       });
 
       it("matches literal punctuation and unusual filenames", async () => {

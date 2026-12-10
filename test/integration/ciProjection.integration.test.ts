@@ -3696,6 +3696,94 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect(afterSecond?.version).toBe(afterFirst?.version);
   });
 
+  it("keeps an incomplete head unknown when a passing check_run fact arrives", async () => {
+    const headSha = "f6".repeat(20);
+    const workItemId = await insertReviewWorkItem(headSha);
+    await insertSeededHead(
+      headSha,
+      {
+        lint: ciStateFact({
+          name: "lint",
+          status: "completed",
+          conclusion: "success",
+          check_run_id: 51,
+          observed_at: "2026-09-13T00:00:01.000Z",
+        }),
+      },
+      "unknown",
+      1,
+    );
+
+    await applyCiStateIntake(
+      boss,
+      pool,
+      headers("check_run", `ci-incomplete-fact-${randomUUID().slice(0, 8)}`),
+      {
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+        fact: ciStateFact({
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          check_run_id: 52,
+          observed_at: "2026-09-13T00:00:05.000Z",
+        }),
+      },
+      intakeLog(),
+    );
+
+    const afterFact = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(afterFact?.rollup).toBe("unknown");
+    expect(afterFact?.version).toBe(2);
+
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 0, workItemId),
+      90,
+    );
+    fake.controls.setCiStatus(headSha, {
+      checkRuns: [
+        checkRunSnapshot({ id: 51, name: "lint", completedAt: "2026-09-13T00:00:01.000Z" }),
+        checkRunSnapshot({ id: 52, name: "build", completedAt: "2026-09-13T00:00:05.000Z" }),
+      ],
+      checkRunsComplete: false,
+      legacyStatuses: [],
+    });
+    const job = {
+      kind: "ci_projection" as const,
+      installationId: 9001,
+      owner: OWNER,
+      repo: REPO,
+      headSha,
+    };
+    const options = { createSurface: async () => fake.surface, author: stubCiAuthor([]) };
+
+    await executeCiProjectionJob(cfg, pool, boss, job, options);
+    expect(getCiStatusCount(fake.controls.events)).toBe(1);
+    const afterIncompleteList = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(afterIncompleteList?.rollup).toBe("unknown");
+    expect(fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body).toContain(
+      REVIEW_CI_SUMMARY_INCOMPLETE,
+    );
+
+    fake.controls.setCiStatus(headSha, {
+      checkRuns: [
+        checkRunSnapshot({ id: 51, name: "lint", completedAt: "2026-09-13T00:00:01.000Z" }),
+        checkRunSnapshot({ id: 52, name: "build", completedAt: "2026-09-13T00:00:05.000Z" }),
+      ],
+      checkRunsComplete: true,
+      legacyStatuses: [],
+    });
+    await executeCiProjectionJob(cfg, pool, boss, job, options);
+    expect(getCiStatusCount(fake.controls.events)).toBe(2);
+    const afterCompleteList = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(afterCompleteList?.rollup).toBe("passing");
+  });
+
   it("persists a complete listing that only lifts unknown rollup to none", async () => {
     const headSha = "fa".repeat(20);
     const workItemId = await insertReviewWorkItem(headSha);

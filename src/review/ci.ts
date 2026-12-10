@@ -295,6 +295,13 @@ export function coerceRollupForIncompleteListing(
   return rollup;
 }
 
+export function deriveRollupAfterFactWrite(
+  facts: readonly CiCheckFact[],
+  previousRollup: CiRollup,
+): CiRollup {
+  return coerceRollupForIncompleteListing(classifySnapshot(facts), previousRollup !== "unknown");
+}
+
 export function isMaterialCiFactChange(
   previous: CiCheckFact | undefined,
   next: CiCheckFact,

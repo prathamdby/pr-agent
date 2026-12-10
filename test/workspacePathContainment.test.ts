@@ -64,6 +64,9 @@ describe("workspace path containment", () => {
 
     for (const kind of ["verification", "triage"] as const) {
       const policy = createPathPolicy(root, { kind });
+      expect(policy.allows("src/safe.ts")).toBe(true);
+      expect(policy.allows("package.json")).toBe(false);
+      expect(policy.allows(".github/workflows/ci.yml")).toBe(false);
       await expect(policy.allowsSearch("src/safe.ts")).resolves.toBe(true);
       await expect(policy.allowsSearch("docs/escape.ts")).resolves.toBe(false);
       await expect(policy.allowsSearch("docs/control.ts")).resolves.toBe(false);

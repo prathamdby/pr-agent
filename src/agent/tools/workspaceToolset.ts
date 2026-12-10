@@ -45,7 +45,6 @@ import { isRecord } from "../../util/typeGuards.ts";
 import {
   assertPathAllowedForAsk,
   createAskPathGate,
-  isSensitivePath,
   pathAllowedForAsk,
   redactPorcelainBlame,
   sanitizeToolResultForAsk,
@@ -237,10 +236,7 @@ export function createPathPolicy(
     profile.kind === "triage" ? normalizeRepoRelativePath(path) : normalizeEvidencePath(path);
   const allows = (path: string) => {
     if (profile.kind === "investigation") return pathAllowedForAsk(path, profile.gate);
-    const normalized = normalize(path);
-    return profile.kind === "triage"
-      ? !isTriageControlPath(normalized)
-      : !isSensitivePath(normalized);
+    return !isTriageControlPath(normalize(path));
   };
   const assertDiff = (path: string) => {
     const normalized = normalize(path);
