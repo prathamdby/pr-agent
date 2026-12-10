@@ -2378,11 +2378,9 @@ describe("runOrchestratedPrReview", () => {
     const synthesisPrompt = testState.sentPrompts.find((prompt) =>
       prompt.includes("Synthesize the final"),
     );
-    expect(synthesisPrompt).toContain("empty placement list is a valid review");
+    expect(synthesisPrompt).toContain("an empty list is a valid zero-findings review");
     expect(synthesisPrompt).toContain("The accepted placements below are the review's findings");
-    expect(synthesisPrompt).toContain(
-      "required on every summary, including a zero-findings review",
-    );
+    expect(synthesisPrompt).toContain("even with zero findings");
     expect(testState.deterministicSummaries).toHaveLength(0);
   });
 

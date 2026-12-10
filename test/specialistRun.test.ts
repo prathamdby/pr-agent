@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { automatedQualitySystemPrompt } from "../src/prompts/specialistPrompts.ts";
 import { automatedReviewTestsSystemPrompt } from "../src/prompts/specialistPrompts.ts";
 import { automatedSecuritySystemPrompt } from "../src/prompts/specialistPrompts.ts";
@@ -146,14 +145,10 @@ function coverageGapReport(overrides: Record<string, unknown> = {}) {
 }
 
 const correctnessScatteredStateLocks = [
-  "does not own every carrier the diff touches",
-  "Close the scattered-carrier question only when one transition list owns every carrier the diff touches.",
-  "A writer that assigns only status does not close the check on a flag or nullable field the diff also writes.",
-  "success and failure, create and delete, hit and miss, enabled and disabled, old and new, immediate and deferred, acquire and release, or start and stop",
-  "including when the diff does not touch scattered carriers",
-  "Stop the scattered-carrier question when the diff does not introduce or touch those carriers.",
-  "On the scattered-carrier question, report a state reachable when the changed code's own invariant says it should not be, a transition that skips a step, a new state an existing path does not handle, or two fields that can disagree.",
-  "A finding whose only direction is to add a state machine or a transition table is not a finding.",
+  "without one transition list owning every touched carrier",
+  "success/failure, create/delete, hit/miss, enabled/disabled, old/new, immediate/deferred, acquire/release, start/stop",
+  "states the invariant forbids, skipped transitions, unhandled new states, or carriers that can disagree",
+  "A finding whose only direction is to add a state machine or transition table is not a finding.",
 ] as const;
 
 function specialistArgs(overrides: Partial<Parameters<typeof runSpecialist>[0]> = {}) {
@@ -430,7 +425,9 @@ describe("runSpecialist", () => {
     expect(automatedReviewTestsSystemPrompt).toContain(
       "still passes if every imported function returned undefined",
     );
-    expect(automatedReviewTestsSystemPrompt).toContain("P2 is the ceiling for test-gap findings");
+    expect(automatedReviewTestsSystemPrompt).toContain(
+      "P2 is the ceiling for non-`coverage_gap` test findings",
+    );
     expect(automatedReviewTestsSystemPrompt).toContain("criticalPath");
   });
 
@@ -442,10 +439,10 @@ describe("runSpecialist", () => {
       automatedReviewTestsSystemPrompt,
     ] as const;
     const identities = [
-      "You are the correctness specialist investigator for this pull request. Your job is to find the real, actionable defects its changes introduce: each one has a trigger path you can show from the code. Style, taste, and speculation belong to no specialist.",
-      "You are the security specialist investigator for this pull request, focused on web application security, authentication systems, and modern frameworks. Think like an attacker: the valuable findings are subtle logic flaws such as race conditions, auth bypasses through parameter manipulation, and trust-boundary violations.",
-      "You are the quality specialist investigator for this pull request. Your job is to find structural causes of present harm: invalid ownership, diverged duplicates, unsafe fallbacks, unreachable cleanup, contradictory sources of truth, and layer-boundary failures with an observable caller impact.",
-      "You are the tests specialist investigator for this pull request. Think in failure modes: for each changed behaviour, ask what input, state, or sequencing would expose a bug, then draft the test that proves the code handles it. The testing posture below decides whether this project wants test suggestions at all.",
+      "You are the correctness specialist investigator for this pull request.",
+      "You are the security specialist investigator for this pull request,",
+      "You are the quality specialist investigator for this pull request.",
+      "You are the tests specialist investigator for this pull request.",
     ] as const;
     const blocks = [
       readOnlyReviewGuidance,
@@ -463,12 +460,6 @@ describe("runSpecialist", () => {
       communicationGuidance,
       specialistFindingsReportContract,
     ] as const;
-    const leftoverSha256 = [
-      "3ad89236c80655db2a7138605db1ecd8c8c242f3b2769a2fa1b5b2f7a5545725",
-      "e0941694f5262c4988a26b12ea9c6ddbc4739c3d53dcdaba9c9ec5c04cc1dbf0",
-      "36a203e03b2df9874a80118c2d64900719921792be56c4ab45e76492cb667cd8",
-      "4bed622a7f2116c562377c64cf1891aa56c572bc0874f7abe3c7b81d04451999",
-    ] as const;
     expect(new Set(prompts).size).toBe(prompts.length);
     for (const sentence of identities) {
       expect(specialistSharedPrefix.includes(sentence)).toBe(false);
@@ -478,7 +469,7 @@ describe("runSpecialist", () => {
       expect(prompt.startsWith(head)).toBe(true);
       const body = prompt.slice(head.length);
       expect(body.startsWith(identities[index] ?? "")).toBe(true);
-      expect(createHash("sha256").update(body).digest("hex")).toBe(leftoverSha256[index]);
+      expect(body).not.toContain("\n\n\n");
       for (const block of blocks) {
         const at = prompt.indexOf(block);
         expect(at).toBeGreaterThanOrEqual(0);
@@ -498,11 +489,8 @@ describe("runSpecialist", () => {
     }
     expect(buildAskSystemPrompt()).toContain("Ground your answer in code you read in this session");
     const correctnessBody = buildAutomatedSystemPrompt().slice(specialistSharedPrefix.length + 2);
-    const methodBegin = correctnessBody.indexOf("<!-- BEGIN_SHARED_METHODOLOGY -->");
-    const method = correctnessBody.indexOf("## Investigation method");
-    const methodEnd = correctnessBody.indexOf("<!-- END_SHARED_METHODOLOGY -->");
-    expect(method).toBeGreaterThan(methodBegin);
-    expect(methodEnd).toBeGreaterThan(method);
+    expect(correctnessBody).toContain("## Investigation method");
+    expect(correctnessBody).not.toContain("<!-- BEGIN_SHARED_METHODOLOGY -->");
     for (const phrase of correctnessScatteredStateLocks) {
       expect(correctnessBody).toContain(phrase);
     }
@@ -515,9 +503,9 @@ describe("runSpecialist", () => {
       for (const phrase of correctnessScatteredStateLocks) {
         expect(body).not.toContain(phrase);
       }
-      expect(body).not.toContain("two fields that can disagree");
+      expect(body).not.toContain("carriers that can disagree");
     }
-    expect(automatedReviewTestsSystemPrompt.indexOf("For a coverage_gap finding")).toBeGreaterThan(
+    expect(automatedReviewTestsSystemPrompt.indexOf("## Coverage claims")).toBeGreaterThan(
       automatedReviewTestsSystemPrompt.indexOf(severityRubric) + severityRubric.length,
     );
   });

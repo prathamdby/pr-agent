@@ -287,7 +287,7 @@ describe("bound policy judge prompt contract", () => {
   it("tells the judge most always-apply pairs are no", () => {
     expect(BOUND_POLICY_JUDGE_SYSTEM_PROMPT).toContain("Most findings do not violate a given rule");
     expect(BOUND_POLICY_JUDGE_SYSTEM_PROMPT).toContain(
-      "When the evidence leaves the violation unclear, the id stays out",
+      "when unclear, leave it out and the finding still publishes without a policy path",
     );
     expect(BOUND_POLICY_JUDGE_SYSTEM_PROMPT).not.toContain("violatedRule");
   });
