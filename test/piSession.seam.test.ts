@@ -8,9 +8,9 @@ import {
 } from "@earendil-works/pi-ai";
 import { makeTestConfig } from "./helpers/config.ts";
 import type { AgentLifecycleEvent } from "../src/agent/runtime/types.ts";
-import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared/repair.ts";
+import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared.ts";
 import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { MAX_TOOL_ROUNDS_DESCRIBE, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 
@@ -772,7 +772,7 @@ describe("createPiSession seam", () => {
   it("does not import createAgentSession or coding-agent from feature harness paths", async () => {
     const fs = await import("node:fs/promises");
     const path = await import("node:path");
-    async function walk(dir: string) {
+    async function walk(dir: string): Promise<string[]> {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       const files: string[] = [];
       for (const entry of entries) {
@@ -784,7 +784,7 @@ describe("createPiSession seam", () => {
           files.push(full);
         }
       }
-      return ((pinnedReturn: string[] | Promise<string[]>) => pinnedReturn)(files);
+      return files;
     }
     const featureFiles = [
       ...(await walk("src/review")),
@@ -792,7 +792,7 @@ describe("createPiSession seam", () => {
       ...(await walk("src/agent/description")),
       ...(await walk("src/agent/triage")),
       ...(await walk("src/agent/verification")),
-      ...(await walk("src/agent/providers")),
+      "src/agent/providers.ts",
     ];
     const forbidden = ["createAgentSession", "pi-coding-agent", "pi-ai/compat", "runAgentLoop"];
     for (const file of featureFiles) {

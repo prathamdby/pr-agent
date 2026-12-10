@@ -1,23 +1,21 @@
-import {
-  readRepositorySource,
-  createPinnedRepositoryReader,
-  runWorkspaceGit,
-  workspaceGitFailureKind,
-  type ChangedFileStatus,
-  type LocalPrChangedFile,
-  type LocalPrWorkspaceCheckoutMode,
-  type PinnedRepositoryReader,
-} from "./repositoryReader.ts";
 import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  ListPullRequestFilesResult,
-  PullRequestFileEntry,
-} from "../github/listPullRequestFiles.ts";
-import { createCachedPrDiffIndex, ingestListPullRequestFilesResult } from "./reviewDiffIndex.ts";
+import type { PrResource } from "../agentWork/types.ts";
+import { AppError, errorMessage, isAppError } from "../errors/appError.ts";
+import { logWarn } from "../evlog.ts";
 import {
-  LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY,
+  assertPullRequestFilesHeadSha,
+  fetchPullRequestFiles,
+  type ListPullRequestFilesResult,
+  type PullRequestFileEntry,
+  type PullRequestForFileList,
+} from "../github/listPullRequestFiles.ts";
+import {
+  buildReviewPreflightMetadataFromWorkspace,
+  type ReviewPreflightMetadata,
+} from "../review/placement.ts";
+import {
   LOCAL_WORKSPACE_CLONE_TIMEOUT_MS,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_LIMIT_BYTES,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS,
@@ -29,127 +27,72 @@ import {
   LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS,
   LOCAL_WORKSPACE_SYMBOL_INDEX_BUILD_TIMEOUT_MS,
   LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_SYMBOLS,
+  LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY,
+  MAX_PR_FILES_LISTED,
+  MAX_PR_FILES_PATCH_BYTES,
+  PR_REPOSITORY_VIEW_RELEASE_GRACE_MS,
   READ_SPILL_FILENAME_PREFIX,
 } from "../settings/index.ts";
-import { AppError, isAppError } from "../errors/appError.ts";
-import { logWarn } from "../evlog.ts";
+import { unrefTimer } from "../util/unrefTimer.ts";
 import { readBasePolicySnapshot, type PolicySnapshot } from "./policySnapshot.ts";
 import {
-  failedFetchAttempt,
-  succeededFetchAttempt,
-  type WorkspaceCheckoutMode,
-  type WorkspaceCheckoutTelemetry,
-  type WorkspaceFallbackReason,
-  type WorkspaceFetchAttempt,
-} from "./checkoutTelemetry.ts";
-import { enforceObjectStoreByteCap } from "./objectStoreBytes.ts";
+  createPinnedRepositoryReader,
+  readRepositorySource,
+  runWorkspaceGit,
+  workspaceGitFailureKind,
+  type ChangedFileStatus,
+  type LocalPrChangedFile,
+  type LocalPrWorkspaceCheckoutMode,
+  type PinnedRepositoryReader,
+  type WorkspaceGitDiagnostics,
+  type WorkspaceGitFailureKind,
+  type WorkspaceGitTimeoutSource,
+} from "./repositoryReader.ts";
+import { createCachedPrDiffIndex, ingestListPullRequestFilesResult } from "./reviewDiffIndex.ts";
 import {
   allocateWorkspaceResource,
-  READONLY_WORKSPACE_ROOT_PREFIX,
-  sweepStaleOwnedWorkspaces,
-  assertGitSha,
   assertGitRepoPart,
+  createGitCredentialFiles,
+  assertGitSha,
+  enforceObjectStoreByteCap,
   ensureWorkspaceFreeSpaceAfterSweep,
+  READONLY_WORKSPACE_ROOT_PREFIX,
   statIfPresent,
+  sweepStaleOwnedWorkspaces,
   type WorkspaceResource,
 } from "./workspaceResource.ts";
-import { buildSymbolIndex, isIndexableSourcePath, type SymbolIndex } from "./symbolIndex.ts";
+import { buildSymbolIndex, isIndexableSourcePath, type SymbolIndex } from "./workspaceSearch.ts";
 
-const PRIVATE_CHECKOUT_DIR = "private";
-const AGENT_TREE_DIR = "agent";
-const PR_HEAD_REF = "pr-head";
-
-type CheckoutRecorder = {
-  readonly plannedMode: LocalPrWorkspaceCheckoutMode;
-  mode: WorkspaceCheckoutMode;
-  fallbackReason: WorkspaceFallbackReason | null;
-  readonly fetchAttempts: WorkspaceFetchAttempt[];
+export type WorkspaceCheckoutMode =
+  | LocalPrWorkspaceCheckoutMode
+  | "sparse_fallback"
+  | "full_fallback";
+export type WorkspaceFallbackReason =
+  | "fetch_timeout"
+  | "fetch_too_large"
+  | "git_failed"
+  | "git_low_speed"
+  | "unrepresentable_path";
+export type WorkspaceFetchAttempt = {
+  readonly checkoutMode: LocalPrWorkspaceCheckoutMode;
+  readonly outcome: "succeeded" | "failed";
+  readonly errorCode: string | null;
+  readonly failureKind: WorkspaceGitFailureKind | null;
+  readonly timeoutSource: WorkspaceGitTimeoutSource | null;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly killed: boolean;
+  readonly elapsedMs: number | null;
+  readonly stderr: string | null;
 };
-
-const checkoutTelemetryByError = new WeakMap<object, WorkspaceCheckoutTelemetry>();
-
-function checkoutTelemetrySnapshot(recorder: CheckoutRecorder) {
-  return ((pinnedReturn: WorkspaceCheckoutTelemetry) => pinnedReturn)({
-    mode: recorder.mode,
-    fallbackReason: recorder.fallbackReason,
-    fetchAttempts: [...recorder.fetchAttempts],
-  });
-}
-
-export function workspaceCheckoutTelemetryFromError(error: unknown) {
-  return ((pinnedReturn: WorkspaceCheckoutTelemetry | undefined) => pinnedReturn)(
-    typeof error === "object" && error !== null ? checkoutTelemetryByError.get(error) : undefined,
-  );
-}
-
-function sparseFallbackReason(error: unknown) {
-  if (!isAppError(error))
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)(null);
-  if (error.context.spawnErrorCode != null || error.context.cleanup === "failed")
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)(null);
-  if (error.code === "pr_workspace.fetch_too_large")
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)("fetch_too_large");
-  if (error.context.operation !== "fetch")
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)(null);
-  if (error.code === "pr_workspace.fetch_timeout")
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)("fetch_timeout");
-  if (error.code !== "pr_workspace.git_failed")
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)(null);
-  const failureKind = workspaceGitFailureKind(error);
-  if (failureKind === "git")
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)("git_failed");
-  if (failureKind === "timeout" && error.context.timeoutSource === "git_low_speed") {
-    return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)("git_low_speed");
-  }
-  return ((pinnedReturn: WorkspaceFallbackReason | null) => pinnedReturn)(null);
-}
-
-function fetchAttemptContext(attempt: WorkspaceFetchAttempt) {
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
-    checkoutMode: attempt.checkoutMode,
-    errorCode: attempt.errorCode,
-    failureKind: attempt.failureKind,
-    timeoutSource: attempt.timeoutSource,
-    exitCode: attempt.exitCode,
-    signal: attempt.signal,
-    killed: attempt.killed,
-    elapsedMs: attempt.elapsedMs,
-    stderr: attempt.stderr,
-  });
-}
-
-function withFallbackContext(error: unknown, fullAttempt: WorkspaceFetchAttempt) {
-  if (!isAppError(error)) return ((pinnedReturn: unknown) => pinnedReturn)(error);
-  const kind =
-    error.code === "pr_workspace.fetch_timeout"
-      ? "fetch_timeout"
-      : error.code === "pr_workspace.git_failed"
-        ? "git_failed"
-        : error.code === "pr_workspace.fetch_too_large"
-          ? "fetch_too_large"
-          : null;
-  if (kind == null) return ((pinnedReturn: unknown) => pinnedReturn)(error);
-  return ((pinnedReturn: unknown) => pinnedReturn)(
-    new AppError({
-      domain: "pr_workspace",
-      kind,
-      message: error.message,
-      context: { ...error.context, fallback: fetchAttemptContext(fullAttempt) },
-    }),
-  );
-}
-
-function replaceSuccessfulFetchAttempt(
-  recorder: CheckoutRecorder,
-  mode: LocalPrWorkspaceCheckoutMode,
-  error: unknown,
-) {
-  if (!isAppError(error) || error.code !== "pr_workspace.fetch_too_large") return;
-  const index = recorder.fetchAttempts.findLastIndex(
-    (attempt) => attempt.checkoutMode === mode && attempt.outcome === "succeeded",
-  );
-  if (index >= 0) recorder.fetchAttempts[index] = failedFetchAttempt(mode, error);
-}
+export type WorkspaceCheckoutTelemetry = {
+  readonly mode: WorkspaceCheckoutMode;
+  readonly fallbackReason: WorkspaceFallbackReason | null;
+  readonly fetchAttempts: readonly WorkspaceFetchAttempt[];
+};
+export type WorkspaceCheckoutProperties = Readonly<
+  Record<string, string | number | boolean | null>
+>;
 
 export type LocalPrWorkspace = {
   readonly rootDir: string;
@@ -160,6 +103,7 @@ export type LocalPrWorkspace = {
   readonly checkoutTelemetry: WorkspaceCheckoutTelemetry;
   readonly cleanup: () => Promise<void>;
 };
+
 export type PrepareLocalPrWorkspaceParams = {
   readonly owner: string;
   readonly repo: string;
@@ -174,6 +118,120 @@ export type PrepareLocalPrWorkspaceParams = {
   readonly baseSha?: string;
 };
 
+export type PrRepositoryView = {
+  readonly workspace: LocalPrWorkspace;
+  readonly preflight: ReviewPreflightMetadata;
+  readonly agentCwd: string;
+  readonly reused: boolean;
+};
+
+export type PreparePrRepositoryViewParams = PrResource & {
+  readonly headSha: string;
+  readonly gitCredentialAuth: () => Promise<{
+    readonly token: string;
+    readonly expiresAtTs: number;
+  }>;
+  readonly prFiles?: ListPullRequestFilesResult;
+  readonly pullRequest?: PullRequestForFileList;
+  readonly repositorySizeKb?: number;
+  readonly baseSha?: string;
+  readonly prepareWorkspace?: typeof prepareLocalPrWorkspace;
+};
+
+const checkoutTelemetryByError = new WeakMap<object, WorkspaceCheckoutTelemetry>();
+const PR_HEAD_REF = "pr-head";
+
+export function succeededFetchAttempt(
+  checkoutMode: LocalPrWorkspaceCheckoutMode,
+  diagnostics: WorkspaceGitDiagnostics,
+): WorkspaceFetchAttempt {
+  return {
+    checkoutMode,
+    outcome: "succeeded",
+    errorCode: null,
+    failureKind: null,
+    timeoutSource: null,
+    exitCode: diagnostics.exitCode,
+    signal: diagnostics.signal,
+    killed: diagnostics.killed,
+    elapsedMs: diagnostics.elapsedMs,
+    stderr: null,
+  };
+}
+
+export function failedFetchAttempt(
+  checkoutMode: LocalPrWorkspaceCheckoutMode,
+  error: unknown,
+): WorkspaceFetchAttempt {
+  const ctx = isAppError(error) ? error.context : {};
+  const str = (k: string) => (typeof ctx[k] === "string" ? ctx[k] : null);
+  const num = (k: string) =>
+    typeof ctx[k] === "number" && Number.isFinite(ctx[k]) ? ctx[k] : null;
+  const fk = str("failureKind");
+  const ts = str("timeoutSource");
+  return {
+    checkoutMode,
+    outcome: "failed",
+    errorCode: isAppError(error) ? error.code : null,
+    failureKind:
+      fk === "timeout" || fk === "auth" || fk === "missing_ref" || fk === "git" ? fk : null,
+    timeoutSource: ts === "process_timer" || ts === "git_low_speed" ? ts : null,
+    exitCode: num("exitCode"),
+    signal: str("signal"),
+    killed: ctx.killed === true,
+    elapsedMs: num("elapsedMs"),
+    stderr: str("stderr"),
+  };
+}
+
+function fetchAttemptProperties(prefix: string, a: WorkspaceFetchAttempt) {
+  return {
+    [`${prefix}git_operation`]: "fetch",
+    [`${prefix}git_checkout_mode`]: a.checkoutMode,
+    [`${prefix}git_outcome`]: a.outcome,
+    [`${prefix}git_error_code`]: a.errorCode,
+    [`${prefix}git_error_kind`]: a.failureKind,
+    [`${prefix}git_exit_code`]: a.exitCode,
+    [`${prefix}git_signal`]: a.signal,
+    [`${prefix}git_killed`]: a.killed,
+    [`${prefix}git_timeout_source`]: a.timeoutSource,
+    [`${prefix}git_elapsed_ms`]: a.elapsedMs,
+  };
+}
+
+export function workspaceCheckoutProperties(input: {
+  readonly telemetry: WorkspaceCheckoutTelemetry;
+  readonly reused: boolean;
+}): WorkspaceCheckoutProperties {
+  const { telemetry, reused } = input;
+  const last = telemetry.fetchAttempts.at(-1);
+  const fallback = telemetry.fetchAttempts.length > 1 ? telemetry.fetchAttempts[0] : undefined;
+  return {
+    workspace_checkout_mode: telemetry.mode,
+    workspace_fallback_reason: telemetry.fallbackReason,
+    workspace_checkout_reused: reused,
+    workspace_fetch_attempts: telemetry.fetchAttempts.length,
+    ...(last ? fetchAttemptProperties("", last) : {}),
+    ...(fallback ? fetchAttemptProperties("fallback_", fallback) : {}),
+  };
+}
+
+export function workspaceCheckoutTelemetryFromError(
+  error: unknown,
+): WorkspaceCheckoutTelemetry | undefined {
+  return typeof error === "object" && error !== null
+    ? checkoutTelemetryByError.get(error)
+    : undefined;
+}
+
+export function selectLocalPrWorkspaceCheckoutMode(
+  repositorySizeKb?: number,
+): LocalPrWorkspaceCheckoutMode {
+  return repositorySizeKb != null && repositorySizeKb > LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB
+    ? "sparse"
+    : "full";
+}
+
 export async function stripWorkspaceSymlinks(dir: string) {
   const entries = await readdir(dir, { withFileTypes: true });
   for (let i = 0; i < entries.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
@@ -181,53 +239,16 @@ export async function stripWorkspaceSymlinks(dir: string) {
       entries.slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY).map(async (entry) => {
         if (entry.name === ".git") return;
         const full = join(dir, entry.name);
-        if (entry.isSymbolicLink()) {
-          await rm(full, { force: true });
-          return;
-        }
-        if (entry.isDirectory()) {
-          await stripWorkspaceSymlinks(full);
-        }
+        if (entry.isSymbolicLink()) await rm(full, { force: true });
+        else if (entry.isDirectory()) await stripWorkspaceSymlinks(full);
       }),
     );
   }
 }
 
-function mapGithubStatus(file: PullRequestFileEntry) {
-  const status = file.status;
-  if (status === "renamed" || status === "copied") {
-    return ((pinnedReturn: LocalPrChangedFile) => pinnedReturn)({
-      path: file.filename,
-      status,
-      ...(file.previousFilename ? { oldPath: file.previousFilename } : {}),
-    });
-  }
-  const mapped: ChangedFileStatus =
-    status === "added"
-      ? "added"
-      : status === "removed"
-        ? "deleted"
-        : status === "modified" || status === "changed"
-          ? "modified"
-          : "other";
-  return ((pinnedReturn: LocalPrChangedFile) => pinnedReturn)({
-    path: file.filename,
-    status: mapped,
-  });
-}
-
-export function selectLocalPrWorkspaceCheckoutMode(repositorySizeKb?: number) {
-  return ((pinnedReturn: LocalPrWorkspaceCheckoutMode) => pinnedReturn)(
-    repositorySizeKb != null && repositorySizeKb > LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB
-      ? "sparse"
-      : "full",
-  );
-}
-
-async function prepareCheckedOutTree(dir: string, prefix = "") {
+async function prepareCheckedOutTree(dir: string, prefix = ""): Promise<Set<string>> {
   const paths = new Set<string>();
   const entries = await readdir(dir, { withFileTypes: true });
-
   for (let i = 0; i < entries.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
     await Promise.all(
       entries.slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY).map(async (entry) => {
@@ -238,82 +259,92 @@ async function prepareCheckedOutTree(dir: string, prefix = "") {
           return;
         }
         if (entry.isDirectory()) {
-          const childPaths = await prepareCheckedOutTree(full, rel);
-          for (const path of childPaths) paths.add(path);
+          for (const p of await prepareCheckedOutTree(full, rel)) paths.add(p);
           return;
         }
-        if (entry.isFile()) {
-          paths.add(rel);
-        }
+        if (entry.isFile()) paths.add(rel);
         await chmod(full, 0o444);
       }),
     );
   }
   await chmod(dir, 0o555);
-  return ((pinnedReturn: Set<string> | Promise<Set<string>>) => pinnedReturn)(paths);
+  return paths;
 }
 
-function sparseCheckoutPattern(path: string) {
-  if (path.includes("\n") || path.endsWith("\r"))
-    return ((pinnedReturn: string | null) => pinnedReturn)(null);
-  return ((pinnedReturn: string | null) => pinnedReturn)(`/${path.replace(/[\\*?[ ]/g, "\\$&")}`);
+function mapGithubStatus(file: PullRequestFileEntry): LocalPrChangedFile {
+  if (file.status === "renamed" || file.status === "copied") {
+    return {
+      path: file.filename,
+      status: file.status,
+      ...(file.previousFilename ? { oldPath: file.previousFilename } : {}),
+    };
+  }
+  const status: ChangedFileStatus =
+    file.status === "added"
+      ? "added"
+      : file.status === "removed"
+        ? "deleted"
+        : file.status === "modified" || file.status === "changed"
+          ? "modified"
+          : "other";
+  return { path: file.filename, status };
 }
 
-function sparseCheckoutPatterns(changedFiles: readonly LocalPrChangedFile[]) {
+function encodeSparsePatterns(changedFiles: readonly LocalPrChangedFile[]): string | null {
   const patterns: string[] = [];
   for (const file of changedFiles) {
     if (file.status === "deleted") continue;
-    const pattern = sparseCheckoutPattern(file.path);
-    if (pattern == null) return ((pinnedReturn: string | null) => pinnedReturn)(null);
-    patterns.push(pattern);
+    if (file.path.includes("\n") || file.path.endsWith("\r")) return null;
+    patterns.push(`/${file.path.replace(/[\\*?[ ]/g, "\\$&")}`);
   }
-  return ((pinnedReturn: string | null) => pinnedReturn)(
-    patterns.length > 0 ? `${patterns.join("\n")}\n` : "",
-  );
+  return patterns.length > 0 ? `${patterns.join("\n")}\n` : "";
 }
 
-function checkoutModeFor(sparsePatterns: string | null) {
-  return ((pinnedReturn: LocalPrWorkspaceCheckoutMode) => pinnedReturn)(
-    sparsePatterns == null ? "full" : "sparse",
-  );
-}
-
-const PI_AGENT_DIR_PREFIX = "pr-agent-pi-";
-
-async function cleanupStaleTemporaryEntries(kind: "session" | "spill", staleAgeSeconds: number) {
-  const now = Date.now();
-  for (const entry of await readdir(tmpdir(), { withFileTypes: true })) {
-    const matches =
-      kind === "session"
-        ? entry.isDirectory() && entry.name.startsWith(PI_AGENT_DIR_PREFIX)
-        : entry.isFile() && entry.name.startsWith(READ_SPILL_FILENAME_PREFIX);
-    if (!matches) continue;
-
-    const full = join(tmpdir(), entry.name);
-    const entryStat = await statIfPresent(full);
-    if (!entryStat || (kind === "spill" && !entryStat.isFile())) continue;
-    const stale = now - entryStat.mtimeMs > staleAgeSeconds * 1000;
-    if (!stale) continue;
-
-    const removal = kind === "session" ? rm(full, { recursive: true, force: true }) : rm(full);
-    await removal.catch(() => undefined);
+function sparseFallbackReason(error: unknown): WorkspaceFallbackReason | null {
+  if (
+    !isAppError(error) ||
+    error.context.spawnErrorCode != null ||
+    error.context.cleanup === "failed"
+  ) {
+    return null;
   }
+  if (error.code === "pr_workspace.fetch_too_large") return "fetch_too_large";
+  if (error.context.operation !== "fetch") return null;
+  if (error.code === "pr_workspace.fetch_timeout") return "fetch_timeout";
+  if (error.code !== "pr_workspace.git_failed") return null;
+  const fk = workspaceGitFailureKind(error);
+  if (fk === "git") return "git_failed";
+  return fk === "timeout" && error.context.timeoutSource === "git_low_speed"
+    ? "git_low_speed"
+    : null;
 }
 
 export async function cleanupStaleLocalPrWorkspaces(
   options: { readonly staleAgeSeconds?: number } = {},
 ) {
   const staleAgeSeconds = options.staleAgeSeconds ?? LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS;
-  await cleanupStaleTemporaryEntries("session", staleAgeSeconds);
-  await cleanupStaleTemporaryEntries("spill", staleAgeSeconds);
+  const now = Date.now();
+  for (const entry of await readdir(tmpdir(), { withFileTypes: true })) {
+    const isSession = entry.isDirectory() && entry.name.startsWith("pr-agent-pi-");
+    const isSpill = entry.isFile() && entry.name.startsWith(READ_SPILL_FILENAME_PREFIX);
+    if (!isSession && !isSpill) continue;
+    const full = join(tmpdir(), entry.name);
+    const info = await statIfPresent(full);
+    if (!info || (isSpill && !info.isFile()) || now - info.mtimeMs <= staleAgeSeconds * 1000)
+      continue;
+    await (isSession ? rm(full, { recursive: true, force: true }) : rm(full)).catch(
+      () => undefined,
+    );
+  }
   await sweepStaleOwnedWorkspaces({ staleAgeSeconds });
 }
 
-export async function prepareLocalPrWorkspace(params: PrepareLocalPrWorkspaceParams) {
-  const { owner, repo, headSha, installationToken } = params;
-  assertGitRepoPart(owner, "owner");
-  assertGitRepoPart(repo, "repo");
-  assertGitSha(headSha, "headSha");
+export async function prepareLocalPrWorkspace(
+  params: PrepareLocalPrWorkspaceParams,
+): Promise<LocalPrWorkspace> {
+  assertGitRepoPart(params.owner, "owner");
+  assertGitRepoPart(params.repo, "repo");
+  assertGitSha(params.headSha, "headSha");
   await ensureWorkspaceFreeSpaceAfterSweep(
     tmpdir(),
     LOCAL_WORKSPACE_MIN_FREE_SPACE_BYTES,
@@ -323,44 +354,51 @@ export async function prepareLocalPrWorkspace(params: PrepareLocalPrWorkspacePar
 
   const resource = await allocateWorkspaceResource({
     prefix: READONLY_WORKSPACE_ROOT_PREFIX,
-    installationToken,
+    installationToken: params.installationToken,
+    createCredentials: createGitCredentialFiles,
   });
   const plannedMode = selectLocalPrWorkspaceCheckoutMode(params.repositorySizeKb);
-  const recorder: CheckoutRecorder = {
-    plannedMode,
-    mode: plannedMode,
-    fallbackReason: null,
-    fetchAttempts: [],
+  const recorder = {
+    mode: plannedMode as WorkspaceCheckoutMode,
+    fallbackReason: null as WorkspaceFallbackReason | null,
+    fetchAttempts: [] as WorkspaceFetchAttempt[],
   };
   try {
-    return ((pinnedReturn: LocalPrWorkspace | Promise<LocalPrWorkspace>) => pinnedReturn)(
-      await finishLocalPrWorkspace(params, resource, recorder),
-    );
+    return await buildLocalWorkspace(params, resource, plannedMode, recorder);
   } catch (error) {
     if (typeof error === "object" && error !== null) {
-      checkoutTelemetryByError.set(error, checkoutTelemetrySnapshot(recorder));
+      checkoutTelemetryByError.set(error, {
+        mode: recorder.mode,
+        fallbackReason: recorder.fallbackReason,
+        fetchAttempts: [...recorder.fetchAttempts],
+      });
     }
     await resource.release();
     throw error;
   }
 }
 
-async function finishLocalPrWorkspace(
+async function buildLocalWorkspace(
   params: PrepareLocalPrWorkspaceParams,
   resource: WorkspaceResource,
-  recorder: CheckoutRecorder,
-) {
+  plannedMode: LocalPrWorkspaceCheckoutMode,
+  recorder: {
+    mode: WorkspaceCheckoutMode;
+    fallbackReason: WorkspaceFallbackReason | null;
+    fetchAttempts: WorkspaceFetchAttempt[];
+  },
+): Promise<LocalPrWorkspace> {
   const { owner, repo, prNumber, headSha, prFiles } = params;
-  const rootDir = resource.rootDir;
-  const credentials = resource.credentials;
-  const privateGitDir = join(rootDir, PRIVATE_CHECKOUT_DIR);
-  const agentCwd = join(rootDir, AGENT_TREE_DIR);
+  const privateGitDir = join(resource.rootDir, "private");
+  const agentCwd = join(resource.rootDir, "agent");
   const remoteUrl = params.remoteUrlOverride ?? `https://github.com/${owner}/${repo}.git`;
+  const fetchTimeoutMs = params.fetchTimeoutMs ?? LOCAL_WORKSPACE_FETCH_TIMEOUT_MS;
+  const maxFetchBytes = params.maxFetchBytes ?? LOCAL_WORKSPACE_MAX_FETCH_BYTES;
   const changedFiles = prFiles.files.map(mapGithubStatus);
-  const changedFileByPath = new Map(changedFiles.map((file) => [file.path, file]));
-  const encodedSparsePatterns = sparseCheckoutPatterns(changedFiles);
-  let sparsePatterns = recorder.plannedMode === "sparse" ? encodedSparsePatterns : null;
-  if (recorder.plannedMode === "sparse" && encodedSparsePatterns == null) {
+  const changedFileByPath = new Map(changedFiles.map((f) => [f.path, f]));
+  const encodedSparse = encodeSparsePatterns(changedFiles);
+  let sparsePatterns = plannedMode === "sparse" ? encodedSparse : null;
+  if (plannedMode === "sparse" && encodedSparse == null) {
     recorder.mode = "full_fallback";
     recorder.fallbackReason = "unrepresentable_path";
     logWarn("local_pr_workspace_full_fallback", {
@@ -371,31 +409,27 @@ async function finishLocalPrWorkspace(
       fallbackReason: "unrepresentable_path",
     });
   }
-  const fetchTimeoutMs = params.fetchTimeoutMs ?? LOCAL_WORKSPACE_FETCH_TIMEOUT_MS;
-  const maxFetchBytes = params.maxFetchBytes ?? LOCAL_WORKSPACE_MAX_FETCH_BYTES;
+
   const diffIndex = createCachedPrDiffIndex();
   const patchByPath = new Map<string, string>();
   const patchOmittedByCapPaths = new Set<string>();
-  const filesForIndex = [];
-  for (const file of prFiles.files) {
-    if (file.patchOmitted) {
-      patchOmittedByCapPaths.add(file.filename);
-    } else if (file.patch != null) {
-      patchByPath.set(file.filename, file.patch);
-    }
-    filesForIndex.push({
-      filename: file.filename,
-      patch: file.patchOmitted || !file.patch ? undefined : file.patch,
-      patchOmitted: file.patchOmitted === true || file.patch == null || file.patch === "",
-      additions: file.additions,
-      deletions: file.deletions,
-    });
-  }
   ingestListPullRequestFilesResult(diffIndex, {
     truncated: prFiles.truncated,
-    files: filesForIndex,
+    files: prFiles.files.map((file) => {
+      if (file.patchOmitted) patchOmittedByCapPaths.add(file.filename);
+      else if (file.patch != null) patchByPath.set(file.filename, file.patch);
+      return {
+        filename: file.filename,
+        patch: file.patchOmitted || !file.patch ? undefined : file.patch,
+        patchOmitted: file.patchOmitted === true || !file.patch,
+        additions: file.additions,
+        deletions: file.deletions,
+      };
+    }),
   });
 
+  const currentMode = (): LocalPrWorkspaceCheckoutMode =>
+    sparsePatterns == null ? "full" : "sparse";
   const git = (
     args: readonly string[],
     timeoutMs = LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
@@ -405,55 +439,45 @@ async function finishLocalPrWorkspace(
       gitDir: privateGitDir,
       cwd: privateGitDir,
       timeoutMs,
-      tokenFile: credentials.tokenFile,
-      askpass: credentials.askpass,
+      tokenFile: resource.credentials.tokenFile,
+      askpass: resource.credentials.askpass,
       workTree: agentCwd,
-      checkoutMode: checkoutModeFor(sparsePatterns),
-      objectStoreByteLimit: {
-        objectsDir: join(privateGitDir, "objects"),
-        maxBytes: maxFetchBytes,
-      },
+      checkoutMode: currentMode(),
+      objectStoreByteLimit: { objectsDir: join(privateGitDir, "objects"), maxBytes: maxFetchBytes },
       redactSecrets: [params.installationToken],
       stdin: io?.stdin,
       extraEnv: io?.extraEnv,
     });
 
-  let checkoutPaths = new Set<string>();
-  let sortedCheckoutPaths: string[] = [];
-  const isPathInCheckout = (path: string) => checkoutPaths.has(path);
-  const initPrivateRepository = async () => {
+  const initAndMaterialize = async () => {
     await mkdir(privateGitDir, { recursive: true });
     await mkdir(agentCwd, { recursive: true });
     await git(["init"], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
     await git(["remote", "add", "origin", remoteUrl], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
-  };
-  const prRef = `+refs/pull/${prNumber}/head:refs/heads/${PR_HEAD_REF}`;
-  const fetchPrHead = async (mode: LocalPrWorkspaceCheckoutMode) => {
-    const fetchArgs = [
-      "-c",
-      `http.lowSpeedLimit=${LOCAL_WORKSPACE_FETCH_LOW_SPEED_LIMIT_BYTES}`,
-      "-c",
-      `http.lowSpeedTime=${LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS}`,
-      "fetch",
-      "--no-tags",
-      "--depth=1",
-      ...(mode === "sparse" ? ["--filter=blob:none"] : []),
-      "--no-recurse-submodules",
-      "origin",
-      prRef,
-    ];
+    const mode = currentMode();
     try {
-      const { diagnostics } = await git(fetchArgs, fetchTimeoutMs);
-      recorder.fetchAttempts.push(succeededFetchAttempt(mode, diagnostics));
-    } catch (error) {
-      recorder.fetchAttempts.push(failedFetchAttempt(mode, error));
-      throw error;
-    }
-  };
-  const materializePrHead = async () => {
-    const mode = checkoutModeFor(sparsePatterns);
-    try {
-      await fetchPrHead(mode);
+      try {
+        const { diagnostics } = await git(
+          [
+            "-c",
+            `http.lowSpeedLimit=${LOCAL_WORKSPACE_FETCH_LOW_SPEED_LIMIT_BYTES}`,
+            "-c",
+            `http.lowSpeedTime=${LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS}`,
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            ...(mode === "sparse" ? ["--filter=blob:none"] : []),
+            "--no-recurse-submodules",
+            "origin",
+            `+refs/pull/${prNumber}/head:refs/heads/${PR_HEAD_REF}`,
+          ],
+          fetchTimeoutMs,
+        );
+        recorder.fetchAttempts.push(succeededFetchAttempt(mode, diagnostics));
+      } catch (error) {
+        recorder.fetchAttempts.push(failedFetchAttempt(mode, error));
+        throw error;
+      }
       if (sparsePatterns != null) {
         await git(["config", "core.sparseCheckout", "true"], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
         await git(["config", "core.sparseCheckoutCone", "false"], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
@@ -461,19 +485,24 @@ async function finishLocalPrWorkspace(
       }
       await git(["checkout", "-f", PR_HEAD_REF], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
     } catch (error) {
-      replaceSuccessfulFetchAttempt(recorder, mode, error);
+      if (isAppError(error) && error.code === "pr_workspace.fetch_too_large") {
+        const idx = recorder.fetchAttempts.findLastIndex(
+          (a) => a.checkoutMode === mode && a.outcome === "succeeded",
+        );
+        if (idx >= 0) recorder.fetchAttempts[idx] = failedFetchAttempt(mode, error);
+      }
       throw error;
     }
   };
 
-  await initPrivateRepository();
   try {
-    await materializePrHead();
+    await initAndMaterialize();
   } catch (error) {
     const fallbackReason = sparsePatterns == null ? sparseFallbackReason(error) : null;
     const fullAttempt = recorder.fetchAttempts[0];
-    if (fallbackReason == null || fullAttempt == null) throw error;
-    if (encodedSparsePatterns == null) {
+    if (!fallbackReason || !fullAttempt) throw error;
+    const { outcome: _, ...attemptCtx } = fullAttempt;
+    if (encodedSparse == null) {
       logWarn("local_pr_workspace_sparse_fallback_refused", {
         owner,
         repo,
@@ -481,7 +510,7 @@ async function finishLocalPrWorkspace(
         headSha,
         fallbackReason,
         refusalReason: "unrepresentable_path",
-        ...fetchAttemptContext(fullAttempt),
+        ...attemptCtx,
       });
       throw error;
     }
@@ -491,20 +520,38 @@ async function finishLocalPrWorkspace(
       pr: prNumber,
       headSha,
       fallbackReason,
-      ...fetchAttemptContext(fullAttempt),
+      ...attemptCtx,
     });
     recorder.mode = "sparse_fallback";
     recorder.fallbackReason = fallbackReason;
-    sparsePatterns = encodedSparsePatterns;
+    sparsePatterns = encodedSparse;
     await rm(agentCwd, { recursive: true, force: true });
     await rm(privateGitDir, { recursive: true, force: true });
-    await initPrivateRepository();
     try {
-      await materializePrHead();
+      await initAndMaterialize();
     } catch (sparseError) {
-      throw withFallbackContext(sparseError, fullAttempt);
+      if (isAppError(sparseError)) {
+        const kind =
+          sparseError.code === "pr_workspace.fetch_timeout"
+            ? "fetch_timeout"
+            : sparseError.code === "pr_workspace.git_failed"
+              ? "git_failed"
+              : sparseError.code === "pr_workspace.fetch_too_large"
+                ? "fetch_too_large"
+                : null;
+        if (kind) {
+          throw new AppError({
+            domain: "pr_workspace",
+            kind,
+            message: sparseError.message,
+            context: { ...sparseError.context, fallback: attemptCtx },
+          });
+        }
+      }
+      throw sparseError;
     }
   }
+
   const { stdout: fetchedHead } = await git(["rev-parse", "HEAD"]);
   if (fetchedHead.trim().toLowerCase() !== headSha.toLowerCase()) {
     throw new AppError({
@@ -521,44 +568,32 @@ async function finishLocalPrWorkspace(
     timeoutMs: fetchTimeoutMs,
   });
   await enforceObjectStoreByteCap(join(privateGitDir, "objects"), maxFetchBytes);
-
-  await credentials.cleanup();
-  checkoutPaths = await prepareCheckedOutTree(agentCwd);
-  sortedCheckoutPaths = [...checkoutPaths].toSorted();
+  await resource.credentials.cleanup();
+  const checkoutPaths = await prepareCheckedOutTree(agentCwd);
+  const sortedCheckoutPaths = [...checkoutPaths].toSorted();
 
   let symbolIndex: SymbolIndex | null = null;
-
-  async function readIndexableFile(path: string) {
-    if (!isPathInCheckout(path) || !isIndexableSourcePath(path))
-      return ((pinnedReturn: (string | null) | Promise<string | null>) => pinnedReturn)(null);
-    return ((pinnedReturn: (string | null) | Promise<string | null>) => pinnedReturn)(
-      readRepositorySource(agentCwd, path, LOCAL_WORKSPACE_MAX_FILE_BYTES),
-    );
-  }
-
+  const controller = new AbortController();
+  const symTimeout = setTimeout(() => {
+    controller.abort();
+  }, LOCAL_WORKSPACE_SYMBOL_INDEX_BUILD_TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      LOCAL_WORKSPACE_SYMBOL_INDEX_BUILD_TIMEOUT_MS,
+    symbolIndex = await buildSymbolIndex(
+      sortedCheckoutPaths.filter(isIndexableSourcePath),
+      (p) =>
+        checkoutPaths.has(p)
+          ? readRepositorySource(agentCwd, p, LOCAL_WORKSPACE_MAX_FILE_BYTES)
+          : Promise.resolve(null),
+      {
+        maxSymbols: LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_SYMBOLS,
+        maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
+        signal: controller.signal,
+      },
     );
-    try {
-      symbolIndex = await buildSymbolIndex(
-        sortedCheckoutPaths.filter(isIndexableSourcePath),
-        readIndexableFile,
-        {
-          maxSymbols: LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_SYMBOLS,
-          maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
-          signal: controller.signal,
-        },
-      );
-    } catch {
-      symbolIndex = null;
-    } finally {
-      clearTimeout(timeout);
-    }
   } catch {
     symbolIndex = null;
+  } finally {
+    clearTimeout(symTimeout);
   }
 
   const readerResource = createPinnedRepositoryReader({
@@ -567,16 +602,13 @@ async function finishLocalPrWorkspace(
     headSha,
     checkoutPaths,
     sortedCheckoutPaths,
-    checkoutMode: checkoutModeFor(sparsePatterns),
+    checkoutMode: currentMode(),
     changedFiles,
     changedFileByPath,
     diffIndex,
     patchByPath,
     patchOmittedByCapPaths,
-    objectStoreByteLimit: {
-      objectsDir: join(privateGitDir, "objects"),
-      maxBytes: maxFetchBytes,
-    },
+    objectStoreByteLimit: { objectsDir: join(privateGitDir, "objects"), maxBytes: maxFetchBytes },
     symbolIndex,
     stats: {
       truncated: prFiles.truncated,
@@ -585,16 +617,147 @@ async function finishLocalPrWorkspace(
       warning: prFiles.warning,
     },
   });
-  return ((pinnedReturn: LocalPrWorkspace | Promise<LocalPrWorkspace>) => pinnedReturn)({
-    rootDir,
+
+  return {
+    rootDir: resource.rootDir,
     privateGitDir,
     agentCwd,
     reader: readerResource.reader,
     policySnapshot,
-    checkoutTelemetry: checkoutTelemetrySnapshot(recorder),
+    checkoutTelemetry: {
+      mode: recorder.mode,
+      fallbackReason: recorder.fallbackReason,
+      fetchAttempts: [...recorder.fetchAttempts],
+    },
     cleanup: async () => {
       readerResource.dispose();
       await resource.release();
     },
-  });
+  };
+}
+
+type CachedView = Omit<PrRepositoryView, "reused"> & { readonly cleanup: () => Promise<void> };
+type ViewCacheEntry = {
+  refcount: number;
+  view: CachedView | null;
+  prepare: Promise<CachedView> | null;
+  releaseTimer: ReturnType<typeof setTimeout> | null;
+};
+
+const viewCache = new Map<string, ViewCacheEntry>();
+
+function viewCacheKey(
+  p: Pick<
+    PreparePrRepositoryViewParams,
+    "owner" | "repo" | "prNumber" | "headSha" | "repositorySizeKb" | "baseSha"
+  >,
+): string {
+  return `${p.owner}/${p.repo}#${p.prNumber}:${p.headSha}:${selectLocalPrWorkspaceCheckoutMode(p.repositorySizeKb)}:${p.baseSha ?? "base:missing"}`;
+}
+
+export async function withPrRepositoryView<T>(
+  params: PreparePrRepositoryViewParams,
+  fn: (view: PrRepositoryView) => Promise<T>,
+): Promise<T> {
+  const key = viewCacheKey(params);
+  let entry = viewCache.get(key);
+  if (!entry) {
+    entry = { refcount: 0, view: null, prepare: null, releaseTimer: null };
+    viewCache.set(key, entry);
+  }
+  if (entry.releaseTimer) {
+    clearTimeout(entry.releaseTimer);
+    entry.releaseTimer = null;
+  }
+  entry.refcount += 1;
+  const reused = entry.view != null || entry.prepare != null;
+
+  const release = () => {
+    const current = viewCache.get(key);
+    if (!current) return;
+    current.refcount -= 1;
+    if (current.refcount > 0) return;
+    if (!current.view) {
+      viewCache.delete(key);
+      current.prepare = null;
+      return;
+    }
+    const view = current.view;
+    current.releaseTimer = setTimeout(() => {
+      if (current.refcount > 0) return;
+      viewCache.delete(key);
+      current.view = null;
+      current.prepare = null;
+      void view.cleanup().catch((error: unknown) => {
+        logWarn("pr_repository_view_cleanup_failed", {
+          owner: params.owner,
+          repo: params.repo,
+          pr: params.prNumber,
+          headSha: params.headSha,
+          message: errorMessage(error),
+        });
+      });
+    }, PR_REPOSITORY_VIEW_RELEASE_GRACE_MS);
+    unrefTimer(current.releaseTimer);
+  };
+
+  try {
+    let cached = entry.view;
+    if (!cached) {
+      let prepare = entry.prepare;
+      if (!prepare) {
+        prepare = (async (): Promise<CachedView> => {
+          const { token, expiresAtTs } = await params.gitCredentialAuth();
+          if (params.prFiles) assertPullRequestFilesHeadSha(params.prFiles, params.headSha);
+          const prFiles = await fetchPullRequestFiles(
+            token,
+            params.owner,
+            params.repo,
+            params.prNumber,
+            {
+              maxPrFilesListed: MAX_PR_FILES_LISTED,
+              maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
+            },
+            params.pullRequest,
+            expiresAtTs,
+          );
+          assertPullRequestFilesHeadSha(prFiles, params.headSha);
+          const workspace = await (params.prepareWorkspace ?? prepareLocalPrWorkspace)({
+            owner: params.owner,
+            repo: params.repo,
+            prNumber: params.prNumber,
+            headSha: params.headSha,
+            installationToken: token,
+            prFiles,
+            repositorySizeKb: params.repositorySizeKb,
+            baseSha: params.baseSha,
+          });
+          return {
+            workspace,
+            preflight: buildReviewPreflightMetadataFromWorkspace(workspace),
+            agentCwd: workspace.agentCwd,
+            cleanup: () => workspace.cleanup(),
+          };
+        })()
+          .then((view) => {
+            entry.view = view;
+            return view;
+          })
+          .catch((error) => {
+            entry.prepare = null;
+            throw error;
+          });
+        entry.prepare = prepare;
+      }
+      cached = await prepare;
+    }
+    return await fn({
+      workspace: cached.workspace,
+      preflight: cached.preflight,
+      agentCwd: cached.agentCwd,
+      reused,
+    });
+  } finally {
+    release();
+  }
 }

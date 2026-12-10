@@ -1,13 +1,13 @@
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
-import { slimAcceptedFindings } from "../src/review/orchestrator/slimAcceptedFindings.ts";
-import { judgmentInventory } from "../src/review/orchestrator/judgmentInventory.ts";
-import { buildFindingInventory } from "../src/review/findingIdentity/findingInventory.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
+import { slimAcceptedFindings } from "../src/review/orchestrator/orchestratorTools.ts";
+import { judgmentInventory } from "../src/review/orchestrator/orchestratorTools.ts";
+import { buildFindingInventory } from "../src/review/findingMarker.ts";
 import * as v from "valibot";
 import { describe, expect, it } from "vitest";
 import {
   buildSpecialistBriefTool,
   specialistBriefSchema,
-} from "../src/review/orchestrator/briefTool.ts";
+} from "../src/review/orchestrator/orchestratorTools.ts";
 import {
   renderBriefMessage,
   ORCHESTRATOR_RECON_INSTRUCTION,
@@ -15,12 +15,12 @@ import {
   renderJudgmentTurn,
   renderSynthesisTurn,
   appendChangedFileSeed,
-} from "../src/prompts/orchestrator/prompt.ts";
-import { createOrchestratorPhaseRef } from "../src/review/orchestrator/phaseToolPolicy.ts";
-import { causalPublicationContract } from "../src/prompts/shared/behavior.ts";
-import { verificationSystemPrompt } from "../src/prompts/verification/prompt.ts";
+} from "../src/prompts/orchestratorPrompt.ts";
+import { createOrchestratorPhaseRef } from "../src/review/orchestrator/orchestratorTypes.ts";
+import { causalPublicationContract } from "../src/prompts/shared.ts";
+import { verificationSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { MAX_TOOL_ROUNDS_VERIFICATION } from "../src/settings/index.ts";
-import { candidateFindingId } from "../src/review/orchestrator/judgmentDisposition.ts";
+import { candidateFindingId } from "../src/review/orchestrator/orchestratorTools.ts";
 import {
   createFindingLedger,
   SPECIALIST_IDS,
@@ -632,7 +632,7 @@ describe("orchestrator prompts", () => {
     expect(orchestratorSystemPrompt).not.toContain("Silence is a successful result");
     expect(prompt).not.toContain("<cited_lines>");
     expect(prompt).toContain(
-      "Publish no P0 whose reachable trigger this turn has not confirmed by reading the checkout through execute.",
+      "Publish no P0 whose reachable trigger this turn has not confirmed by reading the checkout with `readWorkspaceFile`.",
     );
     const citedCandidateId = candidateFindingId({
       specialist: "correctness",
@@ -661,7 +661,7 @@ describe("orchestrator prompts", () => {
     expect(withExcerpts).toContain("1: one");
     expect(withExcerpts).toContain("7: seven");
     expect(withExcerpts).toContain(
-      "Publish no P0 whose reachable trigger this turn has not confirmed by reading the checkout through execute.",
+      "Publish no P0 whose reachable trigger this turn has not confirmed by reading the checkout with `readWorkspaceFile`.",
     );
   });
 
@@ -670,7 +670,7 @@ describe("orchestrator prompts", () => {
       "Inspect this pull request before dispatching specialists.",
     );
     expect(ORCHESTRATOR_RECON_INSTRUCTION).toContain(
-      "List and inspect every changed file through `execute({ code })` cells, except a changed file the server already opened for you in this message. Then read enough surrounding code and repository instructions to establish the PR intent, architecture, risk areas, file map, and a precise focus for each specialist.",
+      "List and inspect every changed file with the workspace tools, except a changed file the server already opened for you in this message. Then read enough surrounding code and repository instructions to establish the PR intent, architecture, risk areas, file map, and a precise focus for each specialist.",
     );
     expect(ORCHESTRATOR_RECON_INSTRUCTION).toContain(
       "Use `skipSpecialists` to skip security, quality, or tests only when no changed file gives that lens anything to check, and give a one-line reason. Correctness always runs. When unsure, skip nothing.",

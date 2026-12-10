@@ -1,25 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PoolClient } from "pg";
-import {
-  replaceActiveAutoWorkItem,
-  replaceAutoWorkItem,
-} from "../src/agentWork/autoWorkEnqueue.ts";
+import { replaceAutoWorkItem } from "../src/agentWork/intake/workItemRepository.ts";
 
 function mockClient(options?: {
   readonly queuedIds?: readonly string[];
   readonly runningIds?: readonly string[];
   readonly activeIds?: readonly string[];
-}) {
+}): PoolClient & {
+  lockKeys: unknown[];
+  linkedIds: readonly string[];
+} {
   const lockKeys: unknown[] = [];
   const queuedIds = options?.queuedIds ?? options?.activeIds ?? [];
   const runningIds = options?.runningIds ?? [];
   let linkedIds: readonly string[] = [];
-  return ((
-    pinnedReturn: PoolClient & {
-      lockKeys: unknown[];
-      linkedIds: readonly string[];
-    },
-  ) => pinnedReturn)({
+  return {
     lockKeys,
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       if (sql.includes("pg_advisory_xact_lock")) {
@@ -57,7 +52,7 @@ function mockClient(options?: {
     get linkedIds() {
       return linkedIds;
     },
-  } as unknown as PoolClient & { lockKeys: unknown[]; linkedIds: readonly string[] });
+  } as unknown as PoolClient & { lockKeys: unknown[]; linkedIds: readonly string[] };
 }
 
 describe("replaceAutoWorkItem", () => {
@@ -100,7 +95,7 @@ describe("replaceAutoWorkItem", () => {
     const client = mockClient({ activeIds: ["queued-1"] });
     const createWorkItem = vi.fn(async () => "replacement-id");
 
-    const result = await replaceActiveAutoWorkItem({
+    const result = await replaceAutoWorkItem({
       client,
       target: { kind: "review", resourceKey: "owner/repo#42" },
       createWorkItem,
@@ -115,7 +110,7 @@ describe("replaceAutoWorkItem", () => {
     const client = mockClient({ queuedIds: ["queued-1", "queued-2"], runningIds: ["running-1"] });
     const createWorkItem = vi.fn(async () => "replacement-id");
 
-    const result = await replaceActiveAutoWorkItem({
+    const result = await replaceAutoWorkItem({
       client,
       target: { kind: "review", resourceKey: "owner/repo#42" },
       createWorkItem,
@@ -134,10 +129,11 @@ describe("replaceAutoWorkItem", () => {
     const client = mockClient();
     const createWorkItem = vi.fn(async () => "replacement-id");
 
-    const result = await replaceActiveAutoWorkItem({
+    const result = await replaceAutoWorkItem({
       client,
       target: { kind: "review", resourceKey: "owner/repo#42" },
       createWorkItem,
+      onlyIfActive: true,
     });
 
     expect(result).toEqual({ workItemId: null, supersededIds: [], lifecycleChanges: [] });

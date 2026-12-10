@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modelAssignmentForRole, resolveModelPolicy } from "../src/agent/runtime/modelPolicy.ts";
+import { modelAssignmentForRole, resolveModelPolicy } from "../src/agent/runtime/types.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
 describe("resolveModelPolicy", () => {

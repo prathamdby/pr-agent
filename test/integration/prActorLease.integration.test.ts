@@ -3,23 +3,23 @@ import {
   operationIntentMarker,
   runInOperationIntentFrame,
 } from "../../src/agentWork/publishOnce.ts";
-import { createFakePrSurface, withPrSurfaceMutationBoundary } from "../../src/github/prSurface.ts";
+import { withPrSurfaceMutationBoundary } from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import type { PrSurfaceMutation, PrSurfaceMutationBoundary } from "../../src/github/prSurface.ts";
-import { recoverPrSurfaceMutation } from "../../src/github/recoverPrSurfaceMutation.ts";
+import { recoverPrSurfaceMutation } from "../../src/github/prSurfaceMutation.ts";
 
 import { createDurableRuntime } from "../../src/agentWork/durableJob.ts";
-import { createWorkDefinitions } from "../../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../../src/agentWork/installationSurface.ts";
 import * as localPrWorkspaceModule from "../../src/prWorkspace/localPrWorkspace.ts";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { Effect, Fiber, Layer } from "effect";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { PgBoss, type WorkOptions } from "pg-boss";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
 import * as postgres from "../../src/db/postgres.ts";
-import * as bossModule from "../../src/agentWork/boss.ts";
-import * as executionTrackerModule from "../../src/agentWork/executionTracker.ts";
+import * as bossModule from "../../src/agentWork/runtime.ts";
+import * as executionTrackerModule from "../../src/agentWork/runtime.ts";
 import * as reviewExecutorModule from "../../src/agentWork/executors/reviewExecutor.ts";
 import * as descriptionExecutorModule from "../../src/agentWork/executors/descriptionExecutor.ts";
 import * as triageExecutorModule from "../../src/agentWork/executors/triageExecutor.ts";
@@ -27,16 +27,16 @@ import * as verificationExecutorModule from "../../src/agentWork/executors/verif
 import * as askExecutorModule from "../../src/agentWork/executors/askExecutor.ts";
 import * as descriptionRun from "../../src/agent/description/descriptionRun.ts";
 import { AppError } from "../../src/errors/appError.ts";
-import { legacyFindingId } from "../../src/review/findingIdentity/findingMarker.ts";
-import { assistantFromText } from "../../src/agent/runtime/featureAgent.ts";
+import { legacyFindingId } from "../../src/review/findingMarker.ts";
+import { assistantFromText } from "../../src/agent/runtime/featureSession.ts";
 import { mockLocalPrWorkspace } from "../helpers/mockWorkspace.ts";
 import { makeDurableJobMetadata } from "../helpers/executorDurableHarness.ts";
-import * as retentionModule from "../../src/agentWork/retention.ts";
-import * as lostRunningModule from "../../src/agentWork/lostRunningWork.ts";
-import * as projectionRepairModule from "../../src/agentWork/projectionRepair.ts";
+import * as retentionModule from "../../src/agentWork/workerHealth.ts";
+import * as lostRunningModule from "../../src/agentWork/workerHealth.ts";
+import * as projectionRepairModule from "../../src/agentWork/prHeadCiState.ts";
 import * as workerHealthModule from "../../src/agentWork/workerHealth.ts";
-import * as prWorkspaceModule from "../../src/prWorkspace/prRepositoryView.ts";
-import { agentWorkWorkerLive } from "../../src/agentWork/worker.ts";
+import * as prWorkspaceModule from "../../src/prWorkspace/localPrWorkspace.ts";
+import { startAgentWorkWorker } from "../../src/agentWork/worker.ts";
 import {
   DEFERRED_HEAD_SHA,
   REVIEW_DEAD_LETTER_QUEUE,
@@ -94,10 +94,9 @@ import {
   cancelActiveTriage,
 } from "../../src/agentWork/intake/workItemRepository.ts";
 import {
-  replaceActiveAutoWorkItem,
   replaceAutoWorkItem,
   supersedeActiveAutoWork,
-} from "../../src/agentWork/autoWorkEnqueue.ts";
+} from "../../src/agentWork/intake/workItemRepository.ts";
 import {
   claimWorkForExecution,
   getWorkItem,
@@ -113,9 +112,9 @@ import { publishVerification } from "../../src/agent/verification/publishVerific
 import {
   publishReviewVerdictEvent,
   tryPublishCloseOutcomeReview,
-} from "../../src/review/publish/publishCloseOutcomeReview.ts";
-import { refreshReviewVerdictAfterVerification } from "../../src/agentWork/verificationReviewVerdict.ts";
-import { findCompletedPublishRecordId } from "../../src/agentWork/reconcilePendingIntents.ts";
+} from "../../src/review/publish/reviewPublish.ts";
+import { refreshReviewVerdictAfterVerification } from "../../src/agentWork/reviewVerdict.ts";
+import { findCompletedPublishRecordId } from "../../src/agentWork/publishOnce.ts";
 import { fenceForEpoch, isUnfencedSurface } from "../../src/agentWork/writeFence.ts";
 import {
   loadVerificationThreadLedger,
@@ -175,7 +174,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     await pool.query("DELETE FROM agent_work_items WHERE owner = $1", [OWNER]);
   });
 
-  async function insertRunningWorkItem(resourceKey: string) {
+  async function insertRunningWorkItem(resourceKey: string): Promise<string> {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -189,10 +188,10 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       [id, OWNER, resourceKey],
     );
     await claimWorkForExecution(pool, id);
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
-  async function insertRunningAsk(resourceKey: string, commentId: number) {
+  async function insertRunningAsk(resourceKey: string, commentId: number): Promise<string> {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -213,10 +212,10 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     if ((await claimWorkForExecution(pool, id)) == null) {
       throw new Error("expected the ask claim");
     }
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
-  async function getLeaseRow(resourceKey: string) {
+  async function getLeaseRow(resourceKey: string): Promise<LeaseRow> {
     const { rows } = await pool.query<LeaseRow>(
       `SELECT lease_epoch, work_item_id, holder_id, expires_at
          FROM pr_actor_leases
@@ -225,7 +224,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     );
     const row = rows[0];
     if (!row) throw new Error(`missing lease row for ${resourceKey}`);
-    return ((pinnedReturn: LeaseRow | Promise<LeaseRow>) => pinnedReturn)(row);
+    return row;
   }
 
   function acquire(resourceKey: string, workItemId: string) {
@@ -375,6 +374,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           queue,
           { includeMetadata: true, pollingIntervalSeconds: 0.5, localConcurrency: 3 },
           async ([job]) => {
+            if (!job) return;
             await definitions[type].dispatch(job);
             handled.push(job.id);
           },
@@ -529,6 +529,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           WORK_QUEUES.description,
           { includeMetadata: true, pollingIntervalSeconds: 0.5 },
           async ([job]) => {
+            if (!job) return;
             await definitions.description.dispatch(job);
             handled++;
           },
@@ -567,6 +568,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
             WORK_QUEUES.description,
             { includeMetadata: true, pollingIntervalSeconds: 0.5 },
             async ([job]) => {
+              if (!job) return;
               await definitions.description.dispatch(job);
               handled++;
             },
@@ -585,7 +587,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           "SELECT execution_epoch::int FROM agent_work_items WHERE id = $1",
           [workItemId],
         );
-        expect(epoch.rows[0].execution_epoch).toBeGreaterThan(previousEpoch);
+        expect(epoch.rows[0]!.execution_epoch).toBeGreaterThan(previousEpoch);
         expect(run).toHaveBeenCalledTimes(1);
         expect(seedProof).toEqual(mode === "blocked" ? ["queued", "queued"] : [mode]);
         console.info(
@@ -643,6 +645,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         WORK_QUEUES.description,
         { includeMetadata: true, pollingIntervalSeconds: 0.5, localConcurrency: 2 },
         async ([job]) => {
+          if (!job) return;
           await definitions.description.dispatch(job);
           handled++;
         },
@@ -673,6 +676,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         WORK_QUEUES.description,
         { includeMetadata: true, pollingIntervalSeconds: 0.5, localConcurrency: 2 },
         async ([job]) => {
+          if (!job) return;
           await definitions.description.dispatch(job);
           handled++;
         },
@@ -1054,10 +1058,10 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const run: PrSurfaceMutationBoundary["run"] = async <T>(
         mutation: PrSurfaceMutation,
         mutate: () => Promise<T>,
-      ) => {
+      ): Promise<T> => {
         runCalls.push(mutation);
         await assertPrActorLeaseHeld(pool, workItemId, epoch);
-        return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(mutate());
+        return mutate();
       };
       const { surface, controls } = createFakePrSurface(surfaceParams, {
         mutationBoundary: {
@@ -1139,9 +1143,9 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const run: PrSurfaceMutationBoundary["run"] = async <T>(
         _mutation: PrSurfaceMutation,
         _mutate: () => Promise<T>,
-      ) => {
+      ): Promise<T> => {
         runCalled = true;
-        return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(undefined as T);
+        return undefined as T;
       };
       const { surface, controls } = createFakePrSurface(surfaceParams, {
         mutationBoundary: {
@@ -1518,10 +1522,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         permissions: {},
         repositorySelection: "all",
       });
-      const fake = prSurfaceModule.createFakePrSurface(
-        { owner: OWNER, repo: "r", prNumber: 1 },
-        { headSha: "h" },
-      );
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 }, { headSha: "h" });
       fake.controls.setChangedFilesResult({
         files: [
           {
@@ -1717,10 +1718,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         permissions: {},
         repositorySelection: "all",
       });
-      const fake = prSurfaceModule.createFakePrSurface(
-        { owner: OWNER, repo: "r", prNumber: 1 },
-        { headSha: "h" },
-      );
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 }, { headSha: "h" });
       vi.spyOn(prSurfaceModule, "createPrSurface").mockImplementation((params) =>
         isUnfencedSurface(params.mutationBoundary)
           ? fake.surface
@@ -1762,7 +1760,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           boss: boss,
           installationSurface: openInstallationSurface(),
         }).verification.dispatch({
-          ...jobs[0],
+          ...jobs[0]!,
           data: { kind: "verification", workItemId: verificationId },
         });
         expect(await getWorkItem(pool, verificationId)).toMatchObject({
@@ -1801,7 +1799,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         try {
           await holder.query("BEGIN");
           const pid = (await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"))
-            .rows[0].pid;
+            .rows[0]!.pid;
           await leaseRepository.lockPrActorLeaseForUpdate(holder, workItemId, claim.leaseEpoch);
           contenders.push(
             workRepository.beginWorkAttempt(pool, workItemId, claim.leaseEpoch, 3),
@@ -1817,7 +1815,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
                ) SELECT count(*)::int AS count FROM waits`,
                 [pid],
               );
-              return blocked.rows[0].count;
+              return blocked.rows[0]!.count;
             })
             .toBe(2);
           await holder.query("COMMIT");
@@ -1852,7 +1850,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           pool: pool,
           boss: boss,
           installationSurface: openInstallationSurface(),
-        }).description.dispatch(jobs[1]);
+        }).description.dispatch(jobs[1]!);
         expect(run).toHaveBeenCalledOnce();
         expect((await getWorkItem(pool, workItemId))?.status).toBe("failed");
         expect(fake.controls.replies).toHaveLength(1);
@@ -1887,7 +1885,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
               pool: pool,
               boss: boss,
               installationSurface: openInstallationSurface(),
-            }).description.dispatch(jobs[0]),
+            }).description.dispatch(jobs[0]!),
           ).rejects.toBe(failure);
           expect(prWorkspaceModule.withPrRepositoryView).not.toHaveBeenCalled();
           expect(run).not.toHaveBeenCalled();
@@ -1914,7 +1912,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
             pool: pool,
             boss: boss,
             installationSurface: openInstallationSurface(),
-          }).description.dispatch(jobs[0]),
+          }).description.dispatch(jobs[0]!),
         ).rejects.toBe(failure);
         expect(prWorkspaceModule.withPrRepositoryView).not.toHaveBeenCalled();
         expect(run).not.toHaveBeenCalled();
@@ -1936,7 +1934,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           cfg,
           pool,
           boss,
-          job: jobs[0],
+          job: jobs[0]!,
           type: "description",
           prActorLease: { queue: "agent-work-description" },
           resolveHeadSha: async () => ({ headSha: "h" }),
@@ -2046,7 +2044,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
                 pool: pool,
                 boss: boss,
                 installationSurface: openInstallationSurface(),
-              }).description.dispatch(jobs[attempt]),
+              }).description.dispatch(jobs[attempt]!),
             );
             if (releases.length < attempt + 1) await blockedCall.promise;
             await pool.query(
@@ -2071,7 +2069,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
                 pool: pool,
                 boss: boss,
                 installationSurface: openInstallationSurface(),
-              }).description.dispatch(jobs[1]),
+              }).description.dispatch(jobs[1]!),
             ).rejects.toBe(failure);
           }
           const terminal = createWorkDefinitions({
@@ -2079,7 +2077,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
             pool: pool,
             boss: boss,
             installationSurface: openInstallationSurface(),
-          }).description.dispatch(jobs[3]);
+          }).description.dispatch(jobs[3]!);
           pending.push(terminal);
           await expect
             .poll(async () => (await getWorkItem(pool, workItemId))?.status)
@@ -2096,7 +2094,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           pool: pool,
           boss: boss,
           installationSurface: openInstallationSurface(),
-        }).description.dispatch(jobs[4]);
+        }).description.dispatch(jobs[4]!);
         expect(run).toHaveBeenCalledTimes(outcome === "running_resume" ? 3 : 2);
         expect(fake.controls.replies).toHaveLength(1);
         expect((await getWorkItem(pool, workItemId))?.attemptCount).toBe(3);
@@ -2137,7 +2135,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           pool: pool,
           boss: boss,
           installationSurface: openInstallationSurface(),
-        }).description.dispatch(jobs[attempt]);
+        }).description.dispatch(jobs[attempt]!);
         const result = await dispatch.then(
           () => undefined,
           (error: unknown) => error,
@@ -2193,7 +2191,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         pool: pool,
         boss: boss,
         installationSurface: openInstallationSurface(),
-      }).description.dispatch(jobs[4]);
+      }).description.dispatch(jobs[4]!);
       expect(run).toHaveBeenCalledTimes(invocations);
       expect(fake.controls.replies).toHaveLength(outcome === "published" ? 0 : 1);
     },
@@ -2206,7 +2204,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const resourceKey = `${OWNER}/own-verdict-${randomUUID()}#1`;
       const workItemId = await insertAutoQueued(resourceKey, "review");
       const boss = new PgBoss(makeTestConfig().runtime.databaseUrl);
-      const fake = prSurfaceModule.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       const finish = vi.spyOn(fake.surface, "finishReviewCheck");
       if (mode === "unknown") finish.mockRejectedValueOnce(new Error("synthetic unknown response"));
       vi.spyOn(boss, "send").mockResolvedValue(randomUUID());
@@ -2414,7 +2412,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         )
       : new PgBoss(cfg.runtime.databaseUrl);
     if (realQueue) await ensureAgentQueues(boss, cfg);
-    const surfaces: ReturnType<typeof prSurfaceModule.createFakePrSurface>[] = [];
+    const surfaces: ReturnType<typeof createFakePrSurface>[] = [];
     let executing = false;
     let checkpointArmed = false;
     let checkpointUsed = false;
@@ -2504,7 +2502,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     });
     vi.spyOn(prSurfaceModule, "createPrSurface").mockImplementation((params) => {
       if (mode === "remote_failure") {
-        const fake = prSurfaceModule.createFakePrSurface(params, { headSha: "h" });
+        const fake = createFakePrSurface(params, { headSha: "h" });
         vi.spyOn(fake.surface, "publishThreadBatch").mockRejectedValueOnce(
           new Error("Synthetic ambiguous remote failure"),
         );
@@ -2513,7 +2511,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           ? fake.surface
           : prSurfaceModule.withPrSurfaceMutationBoundary(fake.surface, params.mutationBoundary);
       }
-      const fake = prSurfaceModule.createFakePrSurface(params, {
+      const fake = createFakePrSurface(params, {
         headSha: "h",
         mutationBoundary: isUnfencedSurface(params.mutationBoundary)
           ? undefined
@@ -2539,7 +2537,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         );
       } else if (mode === "request_cancel") {
         await inTransaction(pool, (client) =>
-          replaceActiveAutoWorkItem({
+          replaceAutoWorkItem({
             client,
             target: { kind: "review", resourceKey },
             createWorkItem: async () => {
@@ -2975,7 +2973,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
 
     async function runShutdownMarkScenario(options: {
       readonly releaseMarkOn: "durableReserve" | "poolEnd";
-    }) {
+    }): Promise<ShutdownScenario> {
       const resourceKey = `${OWNER}/shutdown-${randomUUID()}#1`;
       const workItemId = await insertAutoQueued(resourceKey, "review");
       const cfg = makeTestConfig({ runtime: { role: "worker", databaseUrl } });
@@ -3086,7 +3084,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       });
       vi.spyOn(prSurfaceModule, "createPrSurface").mockImplementation(
         (params) =>
-          prSurfaceModule.createFakePrSurface(params, {
+          createFakePrSurface(params, {
             headSha: "h",
             mutationBoundary: isUnfencedSurface(params.mutationBoundary)
               ? undefined
@@ -3127,14 +3125,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       });
 
       const controller = new AbortController();
-      const fiber = Effect.runFork(
-        Effect.scoped(
-          Effect.gen(function* () {
-            yield* Layer.launch(agentWorkWorkerLive(cfg));
-            yield* Effect.never;
-          }),
-        ),
-      );
+      const worker = await startAgentWorkWorker(cfg);
       type DispatchOutcome = { ok: true } | { ok: false; error: unknown };
       let dispatchOutcome: Promise<DispatchOutcome> | undefined;
       let disposed: Promise<void> | undefined;
@@ -3187,13 +3178,12 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         const handler = handlers.get(REVIEW_QUEUE);
         if (!handler) throw new Error("review queue handler was not registered");
         dispatchOutcome = handler([job]).then(
-          () => ((pinnedReturn: DispatchOutcome) => pinnedReturn)({ ok: true }),
-          (error: unknown) =>
-            ((pinnedReturn: DispatchOutcome) => pinnedReturn)({ ok: false, error }),
+          (): DispatchOutcome => ({ ok: true }),
+          (error: unknown): DispatchOutcome => ({ ok: false, error }),
         );
 
         await markEntered;
-        disposed = Effect.runPromise(Fiber.interrupt(fiber)).then(() => undefined);
+        disposed = worker.close().then(() => undefined);
 
         if (options.releaseMarkOn === "poolEnd") {
           await poolEnded;
@@ -3215,7 +3205,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         await dispatchOutcome;
         await disposed;
       }
-      return ((pinnedReturn: ShutdownScenario | Promise<ShutdownScenario>) => pinnedReturn)({
+      return {
         workItemId,
         resourceKey,
         cfg,
@@ -3224,7 +3214,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         warnings,
         markError,
         dispatchError,
-      });
+      };
     }
 
     it("marks a past-settle review completed inside the durable shutdown reserve (#643)", async () => {
@@ -3796,7 +3786,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       readonly updated_at: string;
     };
 
-    async function snapshotIntent(workItemId: string) {
+    async function snapshotIntent(workItemId: string): Promise<IntentSnapshot> {
       const { rows } = await pool.query<IntentSnapshot>(
         `SELECT status, detail, lease_epoch, updated_at::text AS updated_at
            FROM operation_intents
@@ -3805,13 +3795,11 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       );
       const row = rows[0];
       if (!row) throw new Error("missing operation_intents row");
-      return ((pinnedReturn: IntentSnapshot | Promise<IntentSnapshot>) => pinnedReturn)(row);
+      return row;
     }
 
-    function gatewayError() {
-      return ((pinnedReturn: Error) => pinnedReturn)(
-        Object.assign(new Error("bad gateway"), { status: 503 }),
-      );
+    function gatewayError(): Error {
+      return Object.assign(new Error("bad gateway"), { status: 503 });
     }
 
     async function acquireLive(resourceKey: string) {
@@ -4556,19 +4544,17 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     expect(Number(row.lease_epoch)).toBe(1);
   });
 
-  async function getLeaseRowFor(resourceKey: string, workType: string) {
+  async function getLeaseRowFor(resourceKey: string, workType: string): Promise<LeaseRow | null> {
     const { rows } = await pool.query<LeaseRow>(
       `SELECT lease_epoch, work_item_id, holder_id, expires_at
          FROM pr_actor_leases
         WHERE resource_key = $1 AND work_type = $2`,
       [resourceKey, workType],
     );
-    return ((pinnedReturn: (LeaseRow | null) | Promise<LeaseRow | null>) => pinnedReturn)(
-      rows[0] ?? null,
-    );
+    return rows[0] ?? null;
   }
 
-  async function insertTriageQueued(resourceKey: string, prNumber = 1) {
+  async function insertTriageQueued(resourceKey: string, prNumber = 1): Promise<string> {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -4581,13 +4567,13 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
        )`,
       [id, OWNER, prNumber, resourceKey],
     );
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
   async function insertAutoQueued(
     resourceKey: string,
     type: "review" | "description" | "verification",
-  ) {
+  ): Promise<string> {
     const id = randomUUID();
     if (type === "review") {
       await pool.query(
@@ -4601,7 +4587,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
          )`,
         [id, OWNER, resourceKey],
       );
-      return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+      return id;
     }
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -4611,16 +4597,16 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
        VALUES ($1, $2, 'auto', 'queued', $3, 'r', 1, 1, 'h', NULL, $4, '{"source":"auto"}'::jsonb)`,
       [id, type, OWNER, resourceKey],
     );
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
   async function insertAutoRunning(
     resourceKey: string,
     type: "review" | "description" | "verification",
-  ) {
+  ): Promise<string> {
     const id = await insertAutoQueued(resourceKey, type);
     await claimWorkForExecution(pool, id);
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
   function acquireFor(
@@ -4726,7 +4712,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     let replacementId: string | null;
     let supersededIds: readonly string[];
     try {
-      const result = await replaceActiveAutoWorkItem({
+      const result = await replaceAutoWorkItem({
         client,
         target: { kind: "review", resourceKey },
         createWorkItem: async () => insertAutoQueued(resourceKey, "review"),
@@ -4796,7 +4782,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           target: { kind: type, resourceKey },
           createWorkItem: async () => insertAutoQueued(resourceKey, type),
         });
-        replacementId = result.workItemId;
+        replacementId = result.workItemId!;
         expect(result.supersededIds).toContain(runningId);
       } finally {
         client.release();
@@ -4819,7 +4805,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     await insertAutoQueued(queuedOnlyKey, "review");
     const queuedClient = await pool.connect();
     try {
-      const result = await replaceActiveAutoWorkItem({
+      const result = await replaceAutoWorkItem({
         client: queuedClient,
         target: { kind: "review", resourceKey: queuedOnlyKey },
         createWorkItem: async () => insertAutoQueued(queuedOnlyKey, "review"),
@@ -4839,7 +4825,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     });
     const legacyClient = await pool.connect();
     try {
-      const result = await replaceActiveAutoWorkItem({
+      const result = await replaceAutoWorkItem({
         client: legacyClient,
         target: { kind: "review", resourceKey: legacyKey },
         createWorkItem: async () => insertAutoQueued(legacyKey, "review"),
@@ -4855,7 +4841,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     const triageKey = `${OWNER}/supersede-triage-zero-${randomUUID().slice(0, 8)}#1`;
     const triageClient = await pool.connect();
     try {
-      const result = await replaceActiveAutoWorkItem({
+      const result = await replaceAutoWorkItem({
         client: triageClient,
         target: { kind: "triage", resourceKey: triageKey },
         createWorkItem: async () => insertAutoQueued(triageKey, "review"),
@@ -4889,7 +4875,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
 
     const reviewClient = await pool.connect();
     try {
-      const result = await replaceActiveAutoWorkItem({
+      const result = await replaceAutoWorkItem({
         client: reviewClient,
         target: { kind: "review", resourceKey: reviewKey },
         createWorkItem: async () => insertAutoQueued(reviewKey, "review"),

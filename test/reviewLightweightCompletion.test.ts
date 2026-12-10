@@ -1,4 +1,5 @@
-vi.mock("../src/review/findingIdentity/threadMutationLock.ts", () => ({
+vi.mock("../src/review/findingMarker.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/findingMarker.ts")>()),
   threadMutationLock: () => (apply: () => Promise<unknown>) => apply(),
 }));
 const publicationWrites = vi.hoisted(() => ({
@@ -18,10 +19,12 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         ...actual.postgresPublishRecords,
         write: publicationWrites.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
 const recordPublishStep = publicationWrites.write;
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -40,36 +43,37 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/prActorLease.ts")>()),
   assertPrActorLeaseHeld: vi.fn(async () => undefined),
 }));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
-import { tryLightweightAutoReviewCompletion } from "../src/agentWork/reviewLightweightCompletion.ts";
+import { tryLightweightAutoReviewCompletion } from "../src/agentWork/reviewReschedule.ts";
 import type { AgentWorkItem } from "../src/agentWork/types.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { LIGHTWEIGHT_REVIEW_COMPLETION_LEAD } from "../src/settings/index.ts";
-import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../src/review/statusCopy.ts";
+import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../src/review/reviewSchema.ts";
 
-vi.mock("../src/agentWork/publishRecordRepository.ts", () => ({
+vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
   getSummaryCommentGithubId: vi.fn(async () => null),
 }));
 
-vi.mock("../src/agentWork/workItemStateRepository.ts", () => ({
+vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   shouldSkipWork: vi.fn(),
 }));
 
-vi.mock("../src/review/run/reviewRunMetrics.ts", () => ({
+vi.mock("../src/review/run/reviewRunMetrics.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/run/reviewRunMetrics.ts")>()),
   snapshotReviewRunMetrics: vi.fn(() => null),
 }));
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>()),
   loadRenderableHeadCi: vi.fn(async () => ({
     summary: { status: "pending", headline: "CI is pending", failures: [] },
     version: 1,
@@ -95,7 +99,8 @@ const summaryWrite = vi.hoisted(() =>
   ),
 );
 
-vi.mock("../src/review/publish/reviewSummaryComment.ts", () => ({
+vi.mock("../src/review/publish/reviewPublish.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/publish/reviewPublish.ts")>()),
   createReviewSummaryComment: (deps: {
     readonly prSurface: import("../src/github/prSurface.ts").PrSurface;
     readonly reviewLens: string;
@@ -115,12 +120,12 @@ vi.mock("../src/review/publish/reviewSummaryComment.ts", () => ({
 import { getSummaryCommentGithubId } from "../src/agentWork/publishRecordRepository.ts";
 import { shouldSkipWork } from "../src/agentWork/workItemStateRepository.ts";
 import { snapshotReviewRunMetrics } from "../src/review/run/reviewRunMetrics.ts";
-import { requestHeadCiProjection, loadRenderableHeadCi } from "../src/agentWork/ciProjection.ts";
+import { requestHeadCiProjection, loadRenderableHeadCi } from "../src/agentWork/prHeadCiState.ts";
 
 const pool = {} as Pool;
 
-function autoReviewItem(overrides: { headSha?: string } = {}) {
-  return ((pinnedReturn: AgentWorkItem) => pinnedReturn)({
+function autoReviewItem(overrides: { headSha?: string } = {}): AgentWorkItem {
+  return {
     id: "wi-1",
     webhookEventId: "ev-1",
     type: "review",
@@ -136,7 +141,7 @@ function autoReviewItem(overrides: { headSha?: string } = {}) {
     attemptCount: 1,
     payload: { mode: "review", source: "auto" },
     cancelRequestedAt: new Date(),
-  });
+  };
 }
 
 function fakeSurface() {

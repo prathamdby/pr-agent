@@ -2,9 +2,14 @@ import path from "node:path";
 
 export const PROMPTS_ROOT = "src/prompts/";
 
-export const SHARED_DIR = "shared";
+export const SHARED_FILE = "shared.ts";
 
-export const ROLE_ENTRY = "prompt";
+export const PROMPT_FILES = [
+  SHARED_FILE,
+  "orchestratorPrompt.ts",
+  "specialistPrompts.ts",
+  "featurePrompts.ts",
+];
 
 export const PROMPT_ROLES = [
   "correctness",
@@ -34,16 +39,11 @@ export const PROMPT_SECTIONS = [
   "prefix",
 ];
 
-export const OUTSIDE_IMPORTABLE_SHARED = [
-  `${PROMPTS_ROOT}${SHARED_DIR}/safety.ts`,
-  `${PROMPTS_ROOT}${SHARED_DIR}/repair.ts`,
-  `${PROMPTS_ROOT}${SHARED_DIR}/prefix.ts`,
-];
+export const ALLOWED_PROMPT_PATHS = PROMPT_FILES.map((file) => `${PROMPTS_ROOT}${file}`);
 
 export const INSIDE_IMPORTABLE_MODULES = [
   "src/settings/*Constants.ts",
   "src/settings/index.ts",
-  "src/agent/codemode/guestCatalogue.ts",
   "src/util/escape.ts",
   "src/github/markdownFormat.ts",
 ];
@@ -99,16 +99,6 @@ function resolveSpecifier(context, specifier) {
   return repoPath(context, absolute);
 }
 
-function isRoleEntry(target) {
-  const parts = promptParts(target);
-  return (
-    parts != null &&
-    parts.length === 2 &&
-    PROMPT_ROLES.includes(parts[0]) &&
-    parts[1] === `${ROLE_ENTRY}.ts`
-  );
-}
-
 function transitionAllows(importer, target) {
   return TRANSITION_IMPORTS.some(
     (entry) => entry.importer === importer && entry.modules.includes(target),
@@ -120,10 +110,8 @@ export const promptLayout = {
     type: "problem",
     messages: {
       depth:
-        "Prompt modules live at src/prompts/<dir>/<file>.ts so prompt review and origin checks stay in one flat tree.",
-      dir: "'{{dir}}' is not a prompt directory. Use shared or a role ({{allowed}}) so prompt ownership stays explicit.",
-      file: "'{{file}}' is not a prompt file name. Use a section or prompt.ts ({{allowed}}) so prompt layout stays predictable.",
-      sharedEntry: "shared/ holds section files only; prompt.ts belongs to a role entry.",
+        "Prompt modules live directly at src/prompts/<file>.ts so prompt review and origin checks stay in one flat directory.",
+      file: "'{{file}}' is not an allowed prompt module ({{allowed}}) so prompt layout stays predictable.",
     },
   },
   create(context) {
@@ -132,27 +120,17 @@ export const promptLayout = {
         const rel = repoPath(context, context.filename);
         const parts = rel == null ? null : promptParts(rel);
         if (parts == null) return;
-        if (parts.length !== 2) {
+        if (parts.length !== 1) {
           context.report({ node, messageId: "depth" });
           return;
         }
-        const [dir, file] = parts;
-        if (dir !== SHARED_DIR && !PROMPT_ROLES.includes(dir)) {
-          context.report({
-            node,
-            messageId: "dir",
-            data: { dir, allowed: [SHARED_DIR, ...PROMPT_ROLES].join(", ") },
-          });
-        }
-        const stem = file.endsWith(".ts") ? file.slice(0, -3) : null;
-        if (stem == null || (stem !== ROLE_ENTRY && !PROMPT_SECTIONS.includes(stem))) {
+        const [file] = parts;
+        if (!PROMPT_FILES.includes(file)) {
           context.report({
             node,
             messageId: "file",
-            data: { file, allowed: [...PROMPT_SECTIONS, ROLE_ENTRY].join(", ") },
+            data: { file, allowed: PROMPT_FILES.join(", ") },
           });
-        } else if (dir === SHARED_DIR && stem === ROLE_ENTRY) {
-          context.report({ node, messageId: "sharedEntry" });
         }
       },
     };
@@ -164,11 +142,11 @@ export const promptImports = {
     type: "problem",
     messages: {
       outside:
-        "Outside src/prompts/, import only <role>/prompt.ts, shared/safety.ts, shared/repair.ts, or shared/prefix.ts, not '{{specifier}}', so internal prompt sections stay encapsulated.",
+        "Outside src/prompts/, import only the flat src/prompts modules ({{allowed}}), not '{{specifier}}'.",
       inside:
         "Prompt modules import other prompt modules, types, or the allow-listed modules only, not '{{specifier}}', so prompt text stays pure and deterministic.",
       sharedRole:
-        "shared/ never imports a role directory ('{{specifier}}') so shared sections stay reusable and prefix-stable.",
+        "shared.ts never imports another prompt module ('{{specifier}}') so shared sections stay reusable and prefix-stable.",
     },
   },
   create(context) {
@@ -179,16 +157,25 @@ export const promptImports = {
     function checkOutside(node, specifier) {
       const target = resolveSpecifier(context, specifier);
       if (target == null || promptParts(target) == null) return;
-      if (isRoleEntry(target) || OUTSIDE_IMPORTABLE_SHARED.includes(target)) return;
+      if (ALLOWED_PROMPT_PATHS.includes(target)) return;
       if (transitionAllows(importer, target)) return;
-      context.report({ node, messageId: "outside", data: { specifier } });
+      context.report({
+        node,
+        messageId: "outside",
+        data: { specifier, allowed: PROMPT_FILES.join(", ") },
+      });
     }
 
     function checkInside(node, specifier, typeOnly) {
       const target = specifier == null ? null : resolveSpecifier(context, specifier);
       const targetParts = target == null ? null : promptParts(target);
       const shown = specifier ?? "<dynamic>";
-      if (importerParts[0] === SHARED_DIR && targetParts != null && targetParts[0] !== SHARED_DIR) {
+      if (
+        importerParts.length === 1 &&
+        importerParts[0] === SHARED_FILE &&
+        targetParts != null &&
+        targetParts[0] !== SHARED_FILE
+      ) {
         context.report({ node, messageId: "sharedRole", data: { specifier: shown } });
         return;
       }

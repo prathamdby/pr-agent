@@ -1,15 +1,15 @@
-import { buildReviewSizeBudget } from "../src/review/run/reviewSizeBudget.ts";
-import { buildReviewPathProfile } from "../src/review/placement/reviewPathProfile.ts";
+import { buildReviewSizeBudget } from "../src/review/run/reviewRunSetup.ts";
+import { buildReviewPathProfile } from "../src/review/placement.ts";
 import { describe, expect, it } from "vitest";
-import { buildAskSystemPrompt } from "../src/prompts/ask/prompt.ts";
-import { descriptionSystemPrompt } from "../src/prompts/description/prompt.ts";
-import { triageSystemPrompt } from "../src/prompts/triage/prompt.ts";
-import { buildTrustedReviewContextForReview } from "../src/prompts/orchestrator/prompt.ts";
-import { fetchPriorInlineFeedbackBlockForReview } from "../src/review/run/reviewTrustedContext.ts";
+import { buildAskSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { descriptionSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { triageSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { buildTrustedReviewContextForReview } from "../src/prompts/orchestratorPrompt.ts";
+import { fetchPriorInlineFeedbackBlockForReview } from "../src/review/run/reviewPriorFeedback.ts";
 import { renderRepoPolicyBlock } from "../src/review/repoPolicy.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { REVIEW_POINTER_BODY } from "../src/settings/index.ts";
-import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/legacyReviewLenses.ts";
+import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/index.ts";
 import type { CheckoutCoverage } from "../src/prWorkspace/repositoryReader.ts";
 
 const sparseCoverage: CheckoutCoverage = {

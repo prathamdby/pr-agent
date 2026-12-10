@@ -1,26 +1,965 @@
-import type { PiSession, PiSessionCreateParams } from "./types.ts";
+import { randomUUID } from "node:crypto";
+import {
+  runAgentLoop,
+  runAgentLoopContinue,
+  type AgentContext,
+  type AgentEvent,
+  type AgentLoopConfig,
+  type AgentMessage,
+  type AgentTool,
+  type AgentToolResult,
+  type BeforeToolCallResult,
+  type FinishTurn,
+  type StreamFn,
+} from "@earendil-works/pi-agent-core";
+import {
+  contentText,
+  getSupportedThinkingLevels,
+  isContextOverflow,
+  isRetryableAssistantError,
+  type AssistantMessage,
+  type Message,
+  type Tool as PiTool,
+  type ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import { AppError, errorMessage, toAppError, type AppErrorCode } from "../../errors/appError.ts";
+import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../../prompts/shared.ts";
+import {
+  assertPhaseToolAllowed,
+  ORCHESTRATOR_PHASE_TOOLS,
+  type OrchestratorPhaseTool,
+} from "../../review/orchestrator/orchestratorTypes.ts";
+import { recordPromptCacheBreak, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
+import { isRecord } from "../../util/typeGuards.ts";
+import {
+  combineAbortSignals,
+  exactUsageFromProviderUsage,
+  mergeExactUsage,
+  promptMetadataFromText,
+  type AgentRunnerToolExecutor,
+  type TurnEnd,
+} from "../providers.ts";
+import { createSanitizedEventSink } from "./agentEvents.ts";
+import { createSessionCompaction, dropTrailingErrorAssistant } from "./compaction.ts";
+import { createSessionModels } from "./modelsCatalog.ts";
+import {
+  cacheIdentityFromAssignment,
+  sessionCacheIdFromIdentity,
+  sessionRecordsPromptCacheBreak,
+  specialistSharedCacheId,
+  systemPromptStartsWithSpecialistPrefix,
+} from "./promptCachePolicy.ts";
+import { createSessionStreamFn, toolCallArgumentFailure } from "./sessionStream.ts";
+import { createSessionTrace } from "./sessionTrace.ts";
+import {
+  ORCHESTRATOR_SESSION_PHASES,
+  resolveThinkingLevel,
+  toolExecutionMode,
+  type PiSession,
+  type PiSessionCreateParams,
+  type PiSessionSendOptions,
+} from "./types.ts";
 
-export type { PiSession, PiSessionCreateParams } from "./types.ts";
-export { DEFAULT_THINKING_POLICY, DEFAULT_TOOL_POLICY } from "./types.ts";
-export { createFakePiSession } from "./fakePiSession.ts";
-export type { FakePiSessionControls, FakePiSessionScript } from "./fakePiSession.ts";
-export { compactionPolicyForRole } from "./compactionPolicy.ts";
+export {
+  DEFAULT_THINKING_POLICY,
+  DEFAULT_TOOL_POLICY,
+  compactionPolicyForRole,
+  type PiSession,
+  type PiSessionCreateParams,
+} from "./types.ts";
 export {
   DEFAULT_PROMPT_CACHE_POLICY,
   SESSION_CACHE_ID_MAX_LENGTH,
   cacheIdentityFromAssignment,
   sessionCacheIdFromIdentity,
   specialistSharedCacheId,
-} from "./promptCachePolicy.ts";
-export type {
-  AgentSessionCacheIdentity,
-  PromptCachePolicy,
-  PromptCacheRetention,
+  type AgentSessionCacheIdentity,
+  type PromptCachePolicy,
+  type PromptCacheRetention,
 } from "./promptCachePolicy.ts";
 
-export async function createPiSession(params: PiSessionCreateParams) {
-  const { createPiSessionImpl } = await import("./piSessionImpl.ts");
-  return ((pinnedReturn: PiSession | Promise<PiSession>) => pinnedReturn)(
-    createPiSessionImpl(params),
+const TERMINAL_SUBMIT_TOOLS: ReadonlySet<string> = new Set([
+  "submit_findings_report",
+  "submit_specialist_brief",
+  "publish_summary",
+  "submitDescription",
+  "submitTriage",
+  "submitVerification",
+]);
+
+const SPECIALIST_REPEAT_NUDGE_AT = 3;
+const SPECIALIST_REPEAT_STOP_AT = 6;
+
+function createSpecialistRepeatGuard() {
+  const streaks = new Map<string, { result: string; count: number; nudged: boolean }>();
+  let pendingKeys: string[] = [];
+
+  return {
+    observe(
+      refused: boolean,
+      calls: readonly { readonly id: string; readonly name: string; readonly arguments: unknown }[],
+      results: readonly { readonly toolCallId: string; readonly text: string }[],
+    ): "stop" | "continue" {
+      if (refused) {
+        pendingKeys = [];
+        return "continue";
+      }
+      const textById = new Map(results.map((r) => [r.toolCallId, r.text]));
+      const nudgeKeys: string[] = [];
+      let stop = false;
+      for (const call of calls) {
+        const result = textById.get(call.id);
+        if (result === undefined) continue;
+        const key = `${call.name}\0${JSON.stringify(call.arguments)}`;
+        const prior = streaks.get(key);
+        const count = prior != null && prior.result === result ? prior.count + 1 : 1;
+        const nudged = prior?.nudged === true;
+        streaks.set(key, { result, count, nudged });
+        if (!nudged && count >= SPECIALIST_REPEAT_NUDGE_AT && count < SPECIALIST_REPEAT_STOP_AT) {
+          nudgeKeys.push(key);
+        }
+        if (count >= SPECIALIST_REPEAT_STOP_AT) stop = true;
+      }
+      pendingKeys = stop ? [] : nudgeKeys;
+      return stop ? "stop" : "continue";
+    },
+    takeNudges(): readonly string[] {
+      const keys = pendingKeys;
+      pendingKeys = [];
+      for (const key of keys) {
+        const streak = streaks.get(key);
+        if (streak) streaks.set(key, { ...streak, nudged: true });
+      }
+      return keys.length > 0 ? [SPECIALIST_REPEATED_EXECUTE_NUDGE] : [];
+    },
+  };
+}
+
+function toolResultToText(result: unknown): string {
+  if (result === undefined) return "";
+  return typeof result === "string" ? result : JSON.stringify(result);
+}
+
+function asToolArgs(args: unknown): Record<string, unknown> {
+  return isRecord(args) ? args : {};
+}
+
+function safeRecordMetric(event: Parameters<typeof recordReviewMetric>[0]) {
+  try {
+    recordReviewMetric(event);
+  } catch {}
+}
+
+export function toCoreTools(
+  tools: readonly PiTool[],
+  executors: Record<string, AgentRunnerToolExecutor>,
+  hostSignal: AbortSignal | undefined,
+  refreshBeforeTool?: (toolName: string) => Promise<void>,
+): AgentTool[] {
+  return tools.map((tool) => {
+    const executor = executors[tool.name];
+    const executionMode = toolExecutionMode(tool.name);
+    return {
+      name: tool.name,
+      label: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      prepareArguments: asToolArgs,
+      ...(executionMode ? { executionMode } : {}),
+      execute: async (toolCallId, params, loopSignal) => {
+        const startedAt = Date.now();
+        if (!executor) {
+          safeRecordMetric({
+            kind: "tool_call",
+            name: tool.name,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            errorMessage: `No executor registered for tool ${tool.name}`,
+          });
+          throw new AppError({
+            domain: "provider",
+            kind: "missing_tool_executor",
+            message: `No executor registered for tool ${tool.name}`,
+            context: { toolName: tool.name },
+          });
+        }
+        try {
+          if (refreshBeforeTool) await refreshBeforeTool(tool.name);
+          const result = await executor(asToolArgs(params), {
+            signal: combineAbortSignals([loopSignal, hostSignal]),
+            toolCallId,
+          });
+          if (
+            TERMINAL_SUBMIT_TOOLS.has(tool.name) &&
+            isRecord(result) &&
+            (result.accepted === false || result.ok === false) &&
+            typeof result.error === "string"
+          ) {
+            throw new AppError({
+              domain: "tool",
+              kind: "submit_rejected",
+              message: toolResultToText(result),
+              context: { toolName: tool.name },
+            });
+          }
+          const text = toolResultToText(result);
+          safeRecordMetric({
+            kind: "tool_call",
+            name: tool.name,
+            ok: true,
+            durationMs: Date.now() - startedAt,
+            resultBytes: Buffer.byteLength(text, "utf8"),
+            resultCharacters: text.length,
+          });
+          const accepted =
+            TERMINAL_SUBMIT_TOOLS.has(tool.name) &&
+            isRecord(result) &&
+            (result.accepted === true || result.ok === true);
+          const payload: AgentToolResult<unknown> = {
+            content: [{ type: "text", text }],
+            details: result && typeof result === "object" ? result : {},
+            ...(accepted ? { terminate: true } : {}),
+          };
+          return payload;
+        } catch (error) {
+          safeRecordMetric({
+            kind: "tool_call",
+            name: tool.name,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            errorMessage: errorMessage(error),
+          });
+          throw error;
+        }
+      },
+    };
+  });
+}
+
+function createSendActivity(timeoutMs: number, sendAbort: AbortController) {
+  const enabled = typeof timeoutMs === "number" && timeoutMs > 0;
+  const timers: Array<ReturnType<typeof setInterval>> = [];
+  let rejectOnIdle: ((error: Error) => void) | undefined;
+  let lastActivityAt = Date.now();
+  let rejected = false;
+  const markActivity = () => {
+    lastActivityAt = Date.now();
+  };
+  const timeoutError = () =>
+    new AppError({
+      domain: "pi",
+      kind: "prompt_idle_timeout",
+      message: `Provider prompt timeout: no activity for ${timeoutMs}ms`,
+    });
+  return {
+    markActivity,
+    get rejected() {
+      return rejected;
+    },
+    assertNotTimedOut() {
+      if (rejected) throw timeoutError();
+    },
+    async run(work: Promise<void>) {
+      void work.catch(() => undefined);
+      if (!enabled) {
+        await work;
+        return;
+      }
+      let interval: ReturnType<typeof setInterval> | undefined;
+      const idle = new Promise<never>((_, reject) => {
+        rejectOnIdle = reject;
+        markActivity();
+        interval = setInterval(
+          () => {
+            if (Date.now() - lastActivityAt >= timeoutMs && !rejected) {
+              rejected = true;
+              sendAbort.abort();
+              rejectOnIdle?.(timeoutError());
+            }
+          },
+          Math.max(1, Math.min(timeoutMs, 1000)),
+        );
+        timers.push(interval);
+      });
+      try {
+        await Promise.race([work, idle]);
+      } finally {
+        if (interval !== undefined) {
+          clearInterval(interval);
+          const index = timers.indexOf(interval);
+          if (index >= 0) timers.splice(index, 1);
+        }
+      }
+    },
+    dispose() {
+      for (const timer of timers) clearInterval(timer);
+      timers.length = 0;
+    },
+  };
+}
+
+function sleepForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+type BudgetToolResult = Pick<ToolResultMessage, "toolName" | "isError">;
+
+export function createTurnToolBudget(
+  opts: Pick<PiSessionSendOptions, "maxToolRounds" | "reservedTerminalTool">,
+) {
+  const reserved = opts.reservedTerminalTool;
+  let investigationTurns = 0;
+  let reservedSuccesses = 0;
+  let reservedAttempts = 0;
+  let stopped = false;
+  const terminalOnly = () =>
+    reserved != null && opts.maxToolRounds != null && investigationTurns >= opts.maxToolRounds;
+  const hasReserved = (results: readonly BudgetToolResult[]) =>
+    reserved != null && results.some((r) => r.toolName === reserved);
+  const succeededReserved = (results: readonly BudgetToolResult[]) =>
+    reserved != null && results.some((r) => r.toolName === reserved && !r.isError);
+
+  const finishTurn: FinishTurn = ({ toolResults }) => {
+    if (opts.maxToolRounds == null || toolResults.length === 0) return undefined;
+    if (succeededReserved(toolResults)) return { action: "end" };
+    if (hasReserved(toolResults)) {
+      return reservedSuccesses > 0 || reservedAttempts + 1 >= 2 ? { action: "end" } : undefined;
+    }
+    if (stopped || investigationTurns + 1 >= opts.maxToolRounds) {
+      if (reserved != null && reservedSuccesses === 0 && investigationTurns < opts.maxToolRounds) {
+        return undefined;
+      }
+      return { action: "end" };
+    }
+    return undefined;
+  };
+
+  function beforeToolCall(toolName: string): BeforeToolCallResult | undefined {
+    if (opts.maxToolRounds == null || reserved == null) return undefined;
+    if (toolName === reserved) {
+      if (reservedSuccesses > 0) {
+        return { block: true, reason: `Reserved terminal ${reserved} already used this turn.` };
+      }
+      if (reservedAttempts >= 2) {
+        return { block: true, reason: `Reserved terminal ${reserved} attempt budget exhausted.` };
+      }
+      return undefined;
+    }
+    if (terminalOnly()) {
+      return { block: true, reason: `Tool budget exhausted: only ${reserved} is allowed.` };
+    }
+    return undefined;
+  }
+
+  function observeTurn(toolResults: readonly BudgetToolResult[]) {
+    if (toolResults.length === 0) return;
+    if (succeededReserved(toolResults)) {
+      reservedAttempts += 1;
+      reservedSuccesses += 1;
+      if (toolResults.some((r) => r.toolName !== reserved)) investigationTurns += 1;
+    } else if (hasReserved(toolResults)) {
+      reservedAttempts += 1;
+      if (toolResults.some((r) => r.toolName !== reserved)) investigationTurns += 1;
+      if (opts.maxToolRounds != null && (reservedSuccesses > 0 || reservedAttempts >= 2)) {
+        stopped = true;
+      }
+    } else {
+      investigationTurns += 1;
+      if (opts.maxToolRounds != null && investigationTurns >= opts.maxToolRounds) {
+        if (reserved == null || reservedSuccesses > 0 || investigationTurns > opts.maxToolRounds) {
+          stopped = true;
+        }
+      }
+    }
+  }
+
+  return {
+    finishTurn,
+    beforeToolCall,
+    observeTurn,
+    get terminalOnly() {
+      return terminalOnly();
+    },
+    get stopped() {
+      return stopped;
+    },
+  };
+}
+
+function isProviderRefusal(message: AssistantMessage | undefined): boolean {
+  return message?.rawStopReason === "refusal";
+}
+
+function lastAssistant(messages: readonly AgentMessage[]): AssistantMessage | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message?.role === "assistant") return message;
+  }
+  return undefined;
+}
+
+function absorbProducedMessages(
+  target: AgentMessage[],
+  produced: readonly AgentMessage[],
+  userMessage: AgentMessage,
+  newContentStart: number,
+) {
+  const insertAt = Math.min(Math.max(newContentStart, 0), target.length);
+  if (produced.length > 0) target.splice(insertAt, target.length - insertAt, ...produced);
+  const userIndex = target.indexOf(userMessage);
+  if (userIndex === -1) {
+    target.splice(insertAt, 0, userMessage);
+  } else if (userIndex > insertAt) {
+    target.splice(userIndex, 1);
+    target.splice(Math.min(insertAt, target.length), 0, userMessage);
+  }
+}
+
+async function runSessionTurn(
+  prompt: string,
+  rt: {
+    readonly context: AgentContext;
+    readonly config: AgentLoopConfig;
+    readonly streamFn: StreamFn;
+    readonly signal: AbortSignal;
+    readonly handleEvent: (event: AgentEvent) => void;
+    readonly activity: ReturnType<typeof createSendActivity>;
+    readonly compaction: ReturnType<typeof createSessionCompaction>;
+    readonly shouldContinue: () => boolean;
+    readonly onRetry: (attempt: number) => void;
+  },
+): Promise<{ loopError: unknown }> {
+  const messages = rt.context.messages;
+  const transcriptStart = messages.length;
+  const userMessage: AgentMessage = { role: "user", content: prompt, timestamp: Date.now() };
+  const continueLoop = async () => {
+    const start = messages.length;
+    const produced = await runAgentLoopContinue(
+      rt.context,
+      rt.config,
+      rt.handleEvent,
+      rt.signal,
+      rt.streamFn,
+    );
+    absorbProducedMessages(messages, produced, userMessage, start);
+  };
+  let loopError: unknown;
+  let turnRetries = 0;
+  try {
+    await rt.activity.run(
+      (async () => {
+        const produced = await runAgentLoop(
+          [userMessage],
+          rt.context,
+          rt.config,
+          rt.handleEvent,
+          rt.signal,
+          rt.streamFn,
+        );
+        absorbProducedMessages(messages, produced, userMessage, transcriptStart);
+      })(),
+    );
+  } catch (error) {
+    loopError = error;
+  }
+  while (rt.shouldContinue()) {
+    const assistant = lastAssistant(messages);
+    if (!assistant || assistant.stopReason !== "error" || isProviderRefusal(assistant)) break;
+    const argumentFailure = toolCallArgumentFailure(assistant);
+    if (!argumentFailure && isContextOverflow(assistant, rt.config.model.contextWindow)) {
+      if (!(await rt.compaction.recoverOverflow(messages))) break;
+      try {
+        await rt.activity.run(continueLoop());
+        loopError = undefined;
+      } catch (error) {
+        loopError = error;
+        break;
+      }
+      continue;
+    }
+    if (
+      (argumentFailure === undefined && !isRetryableAssistantError(assistant)) ||
+      turnRetries >= SESSION_TURN_RETRY_MAX
+    ) {
+      break;
+    }
+    dropTrailingErrorAssistant(messages);
+    turnRetries += 1;
+    rt.onRetry(turnRetries);
+    try {
+      await sleepForRetry(SESSION_TURN_RETRY_BASE_DELAY_MS * 2 ** (turnRetries - 1), rt.signal);
+      await rt.activity.run(continueLoop());
+      loopError = undefined;
+    } catch (error) {
+      loopError = error;
+      break;
+    }
+  }
+  return { loopError };
+}
+
+function isOrchestratorPhaseTool(name: string): name is OrchestratorPhaseTool {
+  return (ORCHESTRATOR_PHASE_TOOLS as readonly string[]).includes(name);
+}
+
+const LLM_MESSAGE_ROLES: ReadonlySet<string> = new Set([
+  "system",
+  "user",
+  "assistant",
+  "toolResult",
+]);
+
+function convertToLlm(messages: AgentMessage[]): Message[] {
+  return messages.filter((m): m is Message => LLM_MESSAGE_ROLES.has(m.role));
+}
+
+function usagePayload(u: ReturnType<typeof exactUsageFromProviderUsage>) {
+  return u != null
+    ? {
+        ...(u.inputTokens != null ? { inputTokens: u.inputTokens } : {}),
+        ...(u.outputTokens != null ? { outputTokens: u.outputTokens } : {}),
+        ...(u.cacheReadTokens != null ? { cacheReadTokens: u.cacheReadTokens } : {}),
+        ...(u.cacheWriteTokens != null ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
+        ...(u.cacheWrite1hTokens != null ? { cacheWrite1hTokens: u.cacheWrite1hTokens } : {}),
+        ...(u.totalTokens != null ? { totalTokens: u.totalTokens } : {}),
+      }
+    : {};
+}
+
+export async function createPiSession(params: PiSessionCreateParams): Promise<PiSession> {
+  const sessionId = randomUUID();
+  let traceSpanId: string | undefined;
+  const emitForGeneration = (generationId?: string) =>
+    createSanitizedEventSink((event) => {
+      try {
+        params.eventSink({
+          ...event,
+          sessionId,
+          ...(traceSpanId ? { traceSpanId } : {}),
+          ...(generationId != null ? { generationId } : {}),
+          ...(params.specialistId != null ? { specialistId: params.specialistId } : {}),
+        });
+      } catch {}
+    });
+  const emitSession = emitForGeneration();
+  const sessionAbort = new AbortController();
+  const sessionMessages: AgentMessage[] = [
+    { role: "system", content: params.systemPrompt, timestamp: Date.now() },
+  ];
+  const repeatGuard = params.role === "specialist" ? createSpecialistRepeatGuard() : undefined;
+  const cacheIdentity = cacheIdentityFromAssignment(
+    params.role,
+    params.primary,
+    params.specialistId,
   );
+  const sessionCacheId = systemPromptStartsWithSpecialistPrefix(params.systemPrompt)
+    ? specialistSharedCacheId(cacheIdentity)
+    : sessionCacheIdFromIdentity(cacheIdentity);
+
+  const { models } = await createSessionModels(params.cfg);
+  const model = models.getModel(params.primary.provider, params.primary.model);
+  if (!model) {
+    throw new AppError({
+      domain: "provider",
+      kind: "model_not_found",
+      message: params.cfg.models.jsonPath
+        ? `Model not found: ${params.primary.provider}/${params.primary.model} (models.json: ${params.cfg.models.jsonPath})`
+        : `Model not found: ${params.primary.provider}/${params.primary.model}`,
+      context: {
+        piProvider: params.primary.provider,
+        piModel: params.primary.model,
+        ...(params.cfg.models.jsonPath ? { modelsJsonPath: params.cfg.models.jsonPath } : {}),
+      },
+    });
+  }
+
+  const { streamFn, getAttempts } = createSessionStreamFn(models, {
+    cacheRetention: params.promptCachePolicy.retention,
+    sessionId: sessionCacheId,
+    timeoutMs: params.cfg.provider.promptTimeoutMs,
+    maxRetries: params.cfg.provider.retryMax,
+    maxRetryDelayMs: params.cfg.provider.maxRetryDelayMs,
+    ...(sessionRecordsPromptCacheBreak(params.role)
+      ? {
+          recordCacheBreak: (observed) => {
+            recordPromptCacheBreak({
+              section: observed.section,
+              byte: observed.byte,
+              session: params.role,
+            });
+          },
+        }
+      : {}),
+  });
+  const trace = createSessionTrace(params, model, sessionId, getAttempts);
+  const tools = toCoreTools(
+    params.tools,
+    params.executors,
+    params.hostSignal,
+    params.refreshBeforeTool,
+  );
+
+  let abortPromise: Promise<void> | undefined;
+  const abort = (): Promise<void> => {
+    abortPromise ??= (async () => {
+      sessionAbort.abort();
+      emitSession({
+        kind: "cancellation",
+        role: params.role,
+        provider: model.provider,
+        model: model.id,
+        reason: "abort",
+      });
+    })();
+    return abortPromise;
+  };
+
+  return {
+    role: params.role,
+    primary: params.primary,
+    async send(prompt, opts) {
+      traceSpanId = undefined;
+      trace.beginSend(opts);
+      if (abortPromise) {
+        throw new AppError({
+          domain: "agent",
+          kind: "session_aborted",
+          message: "Agent runner session aborted",
+        });
+      }
+      const emit = emitForGeneration(randomUUID());
+      const sendAbort = new AbortController();
+      const loopSignal = combineAbortSignals([
+        sessionAbort.signal,
+        sendAbort.signal,
+        params.hostSignal,
+      ]);
+      const phaseRef = { current: opts.phase };
+      const turnFlags = { protocolInvalid: false, refused: false };
+      const isSessionAborted = () => abortPromise != null;
+      const budget = createTurnToolBudget(opts);
+      let finalText = "";
+      let terminalProviderError: AppError | undefined;
+      let aggregatedUsage: ReturnType<typeof exactUsageFromProviderUsage> | undefined;
+      const activity = createSendActivity(
+        opts.deadlineMs ?? params.cfg.provider.promptTimeoutMs,
+        sendAbort,
+      );
+      const compaction = createSessionCompaction(params.compactionPolicy, {
+        model,
+        streamFn,
+        signal: loopSignal,
+        thinkingCeiling: params.thinkingPolicy.ceiling,
+        onCompactionProgress: () => {
+          activity.markActivity();
+        },
+        onCompaction: (reason) => {
+          emit({
+            kind: "compaction",
+            role: params.role,
+            provider: model.provider,
+            model: model.id,
+            reason,
+          });
+        },
+        trace,
+      });
+
+      const thinking = resolveThinkingLevel({
+        policy: params.thinkingPolicy,
+        phase: opts.phase,
+        modelSupportedLevels: getSupportedThinkingLevels(model),
+        ...(params.role === "orchestrator" && model.api === "anthropic-messages"
+          ? { holdAcrossPhases: ORCHESTRATOR_SESSION_PHASES }
+          : {}),
+      });
+      const reservedTools =
+        opts.reservedTerminalTool == null
+          ? tools
+          : tools.filter((tool) => tool.name === opts.reservedTerminalTool);
+      const context: AgentContext = {
+        messages: sessionMessages,
+        get tools() {
+          return budget.terminalOnly ? reservedTools : tools;
+        },
+      };
+      const config: AgentLoopConfig = {
+        model,
+        convertToLlm,
+        getApiKey: async (provider) => {
+          try {
+            const auth = await models.getAuth(provider);
+            trace.addSecret(auth?.auth.apiKey);
+            return auth?.auth.apiKey;
+          } catch {
+            return undefined;
+          }
+        },
+        cacheRetention: params.promptCachePolicy.retention,
+        sessionId: sessionCacheId,
+        timeoutMs: params.cfg.provider.promptTimeoutMs,
+        maxRetries: params.cfg.provider.retryMax,
+        maxRetryDelayMs: params.cfg.provider.maxRetryDelayMs,
+        ...(thinking === "off" ? {} : { reasoning: thinking }),
+        finishTurn: async (turn) => {
+          const budgetDecision = await budget.finishTurn(turn);
+          if (!repeatGuard) return budgetDecision ?? undefined;
+          const calls = turn.message.content.flatMap((part) =>
+            part.type === "toolCall"
+              ? [{ id: part.id, name: part.name, arguments: part.arguments }]
+              : [],
+          );
+          const results = turn.toolResults.map((result) => ({
+            toolCallId: result.toolCallId,
+            text: contentText(result.content),
+          }));
+          const action = repeatGuard.observe(
+            turn.message.rawStopReason === "refusal",
+            calls,
+            results,
+          );
+          return action === "stop" ? { action: "end" } : (budgetDecision ?? undefined);
+        },
+        ...(compaction.prepareNextTurn || repeatGuard || reservedTools !== tools
+          ? {
+              prepareNextTurn: async (
+                turn: Parameters<NonNullable<AgentLoopConfig["prepareNextTurn"]>>[0],
+              ) => {
+                const prepared = await compaction.prepareNextTurn?.(turn);
+                const nextContext = prepared?.context ?? turn.context;
+                const nextTools = context.tools;
+                const next =
+                  nextContext.tools === nextTools
+                    ? prepared
+                    : { ...prepared, context: { ...nextContext, tools: nextTools } };
+                const nudges = repeatGuard?.takeNudges() ?? [];
+                if (nudges.length === 0) return next;
+                const messages: AgentMessage[] = nudges.map((content) => ({
+                  role: "user",
+                  content,
+                  timestamp: Date.now(),
+                }));
+                return {
+                  ...next,
+                  messages: [...(next?.messages ?? []), ...messages],
+                };
+              },
+            }
+          : {}),
+        beforeToolCall: async ({ assistantMessage, toolCall }) => {
+          const calls = assistantMessage.content.filter((part) => part.type === "toolCall");
+          const ids = calls.map((call) => call.id);
+          if (new Set(ids).size !== ids.length) {
+            turnFlags.protocolInvalid = true;
+            return {
+              block: true,
+              reason: "Duplicate tool call id in one assistant message.",
+              terminate: true,
+            };
+          }
+          if (isOrchestratorPhaseTool(toolCall.name)) {
+            const gate = assertPhaseToolAllowed(phaseRef.current, toolCall.name);
+            if (!gate.ok) return { block: true, reason: gate.error };
+          }
+          return budget.beforeToolCall(toolCall.name);
+        },
+      };
+
+      const handleEvent = (event: AgentEvent) => {
+        trace.event(event);
+        if (
+          event.type === "message_start" ||
+          event.type === "message_update" ||
+          event.type === "message_end" ||
+          event.type === "tool_execution_start" ||
+          event.type === "tool_execution_update" ||
+          event.type === "tool_execution_end" ||
+          event.type === "turn_end"
+        ) {
+          activity.markActivity();
+        }
+        if (event.type === "tool_execution_start") {
+          emit({
+            kind: "tool",
+            role: params.role,
+            phase: opts.phase,
+            toolName: event.toolName,
+            checkpointId: opts.checkpointId,
+            provider: model.provider,
+            model: model.id,
+          });
+        }
+        if (event.type !== "turn_end") return;
+        if (event.message.role === "assistant") {
+          const assistant = event.message;
+          if (!sessionMessages.includes(assistant)) sessionMessages.push(assistant);
+          if (isProviderRefusal(assistant)) turnFlags.refused = true;
+          if (assistant.stopReason === "error" && assistant.errorMessage?.trim()) {
+            terminalProviderError =
+              toolCallArgumentFailure(assistant) ??
+              new AppError({
+                domain: "provider",
+                kind: "request_failed",
+                message: assistant.errorMessage,
+              });
+          } else if (assistant.stopReason !== "error") {
+            terminalProviderError = undefined;
+          }
+          const turnUsage = exactUsageFromProviderUsage(assistant.usage);
+          aggregatedUsage = mergeExactUsage(aggregatedUsage, turnUsage);
+          emit({
+            kind: "usage",
+            role: params.role,
+            phase: opts.phase,
+            provider: model.provider,
+            model: model.id,
+            ...usagePayload(turnUsage),
+          });
+        }
+        if (event.toolResults.length === 0 && event.message.role === "assistant") {
+          finalText = contentText(event.message.content).trim();
+        }
+        budget.observeTurn(event.toolResults);
+      };
+
+      emit({
+        kind: "turn",
+        role: params.role,
+        phase: opts.phase,
+        checkpointId: opts.checkpointId,
+        provider: model.provider,
+        model: model.id,
+      });
+
+      const sendStartedAt = Date.now();
+      try {
+        const { loopError } = await runSessionTurn(prompt, {
+          context,
+          config,
+          streamFn,
+          signal: loopSignal,
+          handleEvent,
+          activity,
+          compaction,
+          shouldContinue: () =>
+            !isSessionAborted() &&
+            !activity.rejected &&
+            !turnFlags.protocolInvalid &&
+            !budget.stopped,
+          onRetry: (attempt) => {
+            emit({
+              kind: "retry",
+              role: params.role,
+              checkpointId: opts.checkpointId,
+              provider: model.provider,
+              model: model.id,
+              attempt,
+              reason: "provider",
+            });
+          },
+        });
+
+        if (isSessionAborted()) {
+          throw new AppError({
+            domain: "agent",
+            kind: "session_aborted",
+            message: "Agent runner session aborted",
+          });
+        }
+        activity.assertNotTimedOut();
+        if (turnFlags.protocolInvalid) {
+          throw new AppError({
+            domain: "provider",
+            kind: "protocol_invalid",
+            message: "Duplicate tool call id in one assistant message",
+          });
+        }
+        if (loopSignal.aborted && !budget.stopped) {
+          throw new AppError({
+            domain: "agent",
+            kind: "session_aborted",
+            message: "Agent runner session aborted",
+          });
+        }
+        if (turnFlags.refused) {
+          throw new AppError({
+            domain: "provider",
+            kind: "refusal",
+            message: "Provider declined the request (stop_reason: refusal)",
+          });
+        }
+        if (terminalProviderError !== undefined && !budget.stopped) throw terminalProviderError;
+        if (loopError !== undefined && !budget.stopped) {
+          throw toAppError(loopError, { domain: "provider", kind: "request_failed" });
+        }
+        const promptMeta = promptMetadataFromText(prompt);
+        const durationMs = Date.now() - sendStartedAt;
+        let end: TurnEnd = "completed";
+        if (budget.stopped) end = "tool_budget";
+        else if (lastAssistant(sessionMessages)?.stopReason === "length") end = "output_limit";
+        traceSpanId = trace.endSend(end);
+        emit({
+          kind: "completion",
+          role: params.role,
+          phase: opts.phase,
+          checkpointId: opts.checkpointId,
+          provider: model.provider,
+          model: model.id,
+          ok: true,
+          end,
+          durationMs,
+          ...usagePayload(aggregatedUsage),
+        });
+        return aggregatedUsage
+          ? { text: finalText, end, prompt: promptMeta, usage: aggregatedUsage }
+          : { text: finalText, end, prompt: promptMeta };
+      } catch (error) {
+        traceSpanId = trace.endSend(
+          "failed",
+          error instanceof AppError ? error.code : "runtime.session_send_failed",
+          error instanceof Error ? error.message : undefined,
+        );
+        const durationMs = Date.now() - sendStartedAt;
+        emit({
+          kind: "failure",
+          role: params.role,
+          phase: opts.phase,
+          checkpointId: opts.checkpointId,
+          provider: model.provider,
+          model: model.id,
+          ok: false,
+          failureCode:
+            error instanceof AppError
+              ? error.code
+              : ("runtime.session_send_failed" satisfies AppErrorCode),
+          durationMs,
+          ...usagePayload(aggregatedUsage),
+        });
+        throw error;
+      } finally {
+        safeRecordMetric({ kind: "session_send_span", sendMs: Date.now() - sendStartedAt });
+        activity.dispose();
+      }
+    },
+    abort,
+    async dispose() {
+      sessionAbort.abort();
+      trace.dispose();
+    },
+  };
 }

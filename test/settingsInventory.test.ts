@@ -10,7 +10,7 @@ const LOCK_PATH = path.join(process.cwd(), "package-lock.json");
 const PACKAGE_JSON_PATH = path.join(process.cwd(), "package.json");
 const CI_PATH = path.join(process.cwd(), ".github", "workflows", "ci.yml");
 
-function parseEnvExampleKeys(content: string) {
+function parseEnvExampleKeys(content: string): string[] {
   const keys: string[] = [];
   for (const line of content.split("\n")) {
     const trimmed = line.trim();
@@ -19,7 +19,7 @@ function parseEnvExampleKeys(content: string) {
     if (eq <= 0) continue;
     keys.push(trimmed.slice(0, eq).trim());
   }
-  return ((pinnedReturn: string[]) => pinnedReturn)(keys);
+  return keys;
 }
 
 describe("settings inventory", () => {

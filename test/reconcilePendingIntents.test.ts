@@ -1,4 +1,4 @@
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -24,11 +24,11 @@ vi.mock("../src/db/postgres.ts", () => ({
   queryOne: vi.fn(),
 }));
 
-vi.unmock("../src/agentWork/reconcilePendingIntents.ts");
+vi.unmock("../src/agentWork/publishOnce.ts");
 
 const { queryOne } = await import("../src/db/postgres.ts");
 const { reconcilePendingIntents, findCompletedPublishRecordId } =
-  await import("../src/agentWork/reconcilePendingIntents.ts");
+  await import("../src/agentWork/publishOnce.ts");
 
 const pool = {} as Pool;
 

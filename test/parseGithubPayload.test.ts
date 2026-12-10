@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import * as v from "valibot";
 import { AppError } from "../src/errors/appError.ts";
 import { WebhookParseError, parseGithubPayload } from "../src/webhook/parseGithubPayload.ts";
-import { prNumbersForCiHead, toCiHeadSource } from "../src/webhook/payloads/ciHeadSource.ts";
-import { codeAnchorFromReviewComment } from "../src/webhook/payloads/pullRequestReviewCommentEvent.ts";
+import { prNumbersForCiHead } from "../src/webhook/payloads.ts";
+import { codeAnchorFromReviewComment } from "../src/webhook/payloads.ts";
 
 describe("WebhookParseError", () => {
   it("preserves eventName and valibotError through AppError", () => {
@@ -1177,41 +1177,6 @@ describe("parseGithubPayload", () => {
   it("ignores non-submitted review actions without parsing", () => {
     const p = parseGithubPayload("pull_request_review", { action: "edited" });
     expect(p.name).toBe("ignored");
-  });
-});
-
-describe("toCiHeadSource", () => {
-  it("maps installation, repository, head SHA, and pull requests", () => {
-    expect(
-      toCiHeadSource({
-        installation: { id: 9 },
-        repository: { owner: { login: "acme" }, name: "pr-agent" },
-        headSha: "sha-a",
-        pullRequests: [{ number: 11, head: { sha: "sha-a" } }],
-      }),
-    ).toEqual({
-      installationId: 9,
-      owner: "acme",
-      repo: "pr-agent",
-      headSha: "sha-a",
-      pullRequests: [{ number: 11, head: { sha: "sha-a" } }],
-    });
-  });
-
-  it("defaults missing pull requests to an empty list", () => {
-    expect(
-      toCiHeadSource({
-        installation: { id: 1 },
-        repository: { owner: { login: "o" }, name: "r" },
-        headSha: "sha",
-      }),
-    ).toEqual({
-      installationId: 1,
-      owner: "o",
-      repo: "r",
-      headSha: "sha",
-      pullRequests: [],
-    });
   });
 });
 

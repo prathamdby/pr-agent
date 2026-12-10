@@ -12,14 +12,14 @@ import {
   WAITING_FOR_CI_SUMMARY,
   type CiCheckFact,
   type CiCheckRunSnapshot,
-} from "../src/review/ci/ciFacts.ts";
+} from "../src/review/ci.ts";
 import {
   REVIEW_CI_SUMMARY_GRANT_CHECKS,
   REVIEW_CI_SUMMARY_INCOMPLETE,
 } from "../src/settings/index.ts";
 
-function completedCheck(id: number, name: string, conclusion: string) {
-  return ((pinnedReturn: CiCheckRunSnapshot) => pinnedReturn)({
+function completedCheck(id: number, name: string, conclusion: string): CiCheckRunSnapshot {
+  return {
     id,
     name,
     status: "completed",
@@ -28,7 +28,7 @@ function completedCheck(id: number, name: string, conclusion: string) {
     outputTitle: null,
     outputSummary: null,
     outputText: null,
-  });
+  };
 }
 
 describe("summarizeCiSnapshot", () => {
@@ -264,8 +264,8 @@ describe("classifySnapshot and applyCiCheckFact", () => {
     status: string,
     conclusion: string | null,
     observedAt = "2026-01-01T00:00:00.000Z",
-  ) {
-    return ((pinnedReturn: CiCheckFact) => pinnedReturn)({
+  ): CiCheckFact {
+    return {
       name,
       source: "check_run",
       status,
@@ -275,11 +275,15 @@ describe("classifySnapshot and applyCiCheckFact", () => {
       app_id: null,
       check_run_id: 1,
       observed_at: observedAt,
-    });
+    };
   }
 
-  function statusFact(name: string, state: string, observedAt = "2026-01-01T00:00:00.000Z") {
-    return ((pinnedReturn: CiCheckFact) => pinnedReturn)({
+  function statusFact(
+    name: string,
+    state: string,
+    observedAt = "2026-01-01T00:00:00.000Z",
+  ): CiCheckFact {
+    return {
       name,
       source: "status",
       status: state,
@@ -289,7 +293,7 @@ describe("classifySnapshot and applyCiCheckFact", () => {
       app_id: null,
       check_run_id: null,
       observed_at: observedAt,
-    });
+    };
   }
 
   it("classifies empty facts as none", () => {
@@ -472,8 +476,8 @@ describe("classifySnapshot and applyCiCheckFact", () => {
   });
 });
 
-function factWith(overrides: Partial<CiCheckFact> = {}) {
-  return ((pinnedReturn: CiCheckFact) => pinnedReturn)({
+function factWith(overrides: Partial<CiCheckFact> = {}): CiCheckFact {
+  return {
     name: "lint",
     source: "check_run",
     status: "completed",
@@ -484,7 +488,7 @@ function factWith(overrides: Partial<CiCheckFact> = {}) {
     check_run_id: 77,
     observed_at: "2026-09-13T00:00:02.000Z",
     ...overrides,
-  });
+  };
 }
 
 describe("head state rendering and authored cache", () => {

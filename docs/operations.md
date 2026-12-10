@@ -129,7 +129,7 @@ Rate-limit waits log `octokit_on_rate_limit` or `octokit_on_secondary_rate_limit
 ### Docker and Docker Compose
 
 - **Stack:** [docker-compose.yml](../docker-compose.yml) runs **`postgres`**, **`pr-agent-web`** (`ROLE=web`), and **`pr-agent-worker`** (`ROLE=worker`). `docker compose up` is required for end-to-end reviews and asks; web-only is not sufficient.
-- **Image:** multi-stage `Dockerfile` (Node 24.22.1 LTS); runtime listens on **`PORT`** (pinned to **7224** in Compose and [`.env.example`](../.env.example)). The runtime stage installs Debian `git` from `node:24.22.1-bookworm-slim` (2.39.x). That image supplies npm 11.19.1. Pinned workspace search runs on fff in a child process the worker forks on first use, with `git grep -nF -I -z` for files fff does not index and as the fallback. Triage search uses `git grep` alone. Both apply `maxResults` plus `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result. `git grep` does not pass `--max-count` (Git 2.40+). The image ships the `@ff-labs/fff-bin-*` platform package for its architecture; a host that cannot load it logs `workspace_search_fff_fallback` and searches with `git grep`.
+- **Image:** multi-stage `Dockerfile` (Node 24.22.1 LTS); runtime listens on **`PORT`** (pinned to **7224** in Compose and [`.env.example`](../.env.example)). The runtime stage installs Debian `git` from `node:24.22.1-bookworm-slim` (2.39.x). That image supplies npm 11.19.1. Workspace content search runs `git grep -nF -I -z` and path discovery uses an in-process fuzzy path scorer over tracked files. Both apply `maxResults` plus `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result. `git grep` does not pass `--max-count` (Git 2.40+).
 - **Local image tag:** `pr-agent:local` is built from the local source tree and is never pulled from a registry.
 - **Health (web):** `GET /health` returns `200` and plain `ok`. `GET /ready` runs a Postgres `SELECT 1` and returns `503` when the database is unreachable. The image `HEALTHCHECK` owns web liveness with the configured `PORT` and `/health`; Compose inherits that probe instead of defining a duplicate. `depends_on` is start-only. Postgres dying later does not fail the web service.
 - **Health (worker):** the worker listens on its own `PORT` for the same paths. That port is not published. `curl http://127.0.0.1:7224/ready` from the host hits web `/ready` (Postgres ping only). Worker `/ready` requires the eight registered consumers (`WORKER_CONSUMER_QUEUES`, including retention) plus Postgres/pg-boss. Compose checks that in-container. The image `HEALTHCHECK` hits `/health`, so a PaaS that honors only the Dockerfile can mark a worker healthy before consumers exist. Continuous queue/DLQ diagnostics emit every 60s; see [agent-work-ops.md](agent-work-ops.md).
@@ -138,7 +138,7 @@ Rate-limit waits log `octokit_on_rate_limit` or `octokit_on_secondary_rate_limit
 - **Boot connect:** web and worker retry `ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`, and `ETIMEDOUT` while opening the pool and while starting pg-boss. The bound is 8 attempts. Waits grow from 250 ms to 2 seconds. Any other database error fails on the first attempt. A transient error that outlasts the bound exits the process, and `restart: unless-stopped` starts it again.
 - **Daemon restart:** `postgres`, `pr-agent-web`, and `pr-agent-worker` set `restart: unless-stopped`. A daemon restart starts a container that was running. It does not start a container you stopped with `docker compose stop`. `depends_on` with `condition: service_healthy` runs on `docker compose up` only. It does not order containers when the daemon starts them. Web and worker still use the boot retry above if Postgres is not listening yet. If that bound expires, their restart policy starts the process again. A `postgres` container created before this policy keeps the old policy until `docker compose up -d` recreates it. That recreate keeps the `postgres-data` volume. `docker compose down -v` deletes the volume.
 - **Postgres 18.7:** both Compose files use `postgres:18.7-alpine`. The named volume mounts at `/var/lib/postgresql`, which is where that image keeps the data directory. A volume created by `postgres:16-alpine` has a 16 data directory at the old mount `/var/lib/postgresql/data`. Recreating the container does not upgrade it. Dump with the 16 image, then restore into a new volume. CI, `scripts/verify.mjs`, and the integration hint use the same image and do not mount a volume.
-- **Provider API keys** (for example **`OPENAI_API_KEY`**, **`ANTHROPIC_API_KEY`**, **`GOOGLE_GENERATIVE_AI_API_KEY`**) are loaded by [`src/settings/slices/models.ts`](../src/settings/slices/models.ts) into `models.providerKeys`. They are optional at boot. Set them in `.env` beside the GitHub fields or reviews fail at runtime in the worker. `GET /health` and `GET /ready` stay green without a key.
+- **Provider API keys** (for example **`OPENAI_API_KEY`**, **`ANTHROPIC_API_KEY`**, **`GOOGLE_GENERATIVE_AI_API_KEY`**) are loaded by [`src/settings/config.ts`](../src/settings/config.ts) into `models.providerKeys`. They are optional at boot. Set them in `.env` beside the GitHub fields or reviews fail at runtime in the worker. `GET /health` and `GET /ready` stay green without a key.
 - **Custom Pi providers (`models.json`):** three ways to get a catalog into the container at `/app/models.json` (process cwd), or elsewhere via **`MODELS_JSON_PATH`**:
   1. **Build-context copy (default image behavior):** if repo-root `models.json` is present when you `docker build`, the runtime stage copies it to `/app/models.json`. If the file is absent, the build still succeeds (built-ins only). Dokploy **Patches** can `create` File Path `models.json` after clone and before build. You do not need `MODELS_JSON_PATH` or a Dockerfile edit when the file is at the image working directory.
   2. **Runtime bind mount:** the committed [docker-compose.yml](../docker-compose.yml) does not mount `./models.json`. Copy [`models.json.example`](../models.json.example) to a host file, then add the fragment below to **both** web and worker, or rebuild with the file in context, or set `MODELS_JSON_PATH`. Create the host file **before** mounting. Docker turns a missing host path into a directory.
@@ -260,7 +260,6 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run fmt`                                                 | Format with Oxfmt                                                                                                                    |
 | `npm run fmt:check`                                           | Check formatting                                                                                                                     |
 | `npm run check:code`                                          | `typecheck` + `lint` + `fmt:check`                                                                                                   |
-| `npm run check:effect-versions`                               | Verify pinned Effect deps                                                                                                            |
 | `npm run check:prod-deps`                                     | Clean installed backend production graph guard                                                                                       |
 | `npm run check:commit-messages`                               | Lint PR commits against /commit conventional rules (`--base`, `--head`)                                                              |
 | `npm run test`                                                | Vitest unit suite (`test/**/*.test.ts` except `test/integration/**`)                                                                 |
@@ -276,22 +275,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 
 `npm run typecheck` runs `tsrs --noEmit -p tsconfig.json`. `npm run build` runs `tsrs -p tsconfig.build.json`. [`.oxlintrc.json`](../.oxlintrc.json) sets `options.typeAware` to true, so lint loads `oxlint-tsgolint`. It also loads `@interfere/landmines`. Registry install policy lives only in [`.npmrc`](../.npmrc): `min-release-age=7`, `min-release-age-exclude[]=@tanstack/redact`, `min-release-age-exclude[]=@interfere/landmines`, `legacy-peer-deps=true`, `ignore-scripts=true`, and `engine-strict=true`. Those two package names are the exclusions. npm exclusions match package names or globs, not exact versions. Every other package still waits seven days. `npm run test` runs the unit files as two Vitest projects: `unit` at the 5s default, and `slow` at 90s for the git, HTTP, and settle files named in `vitest.config.ts`. Integration keeps its budget in `vitest.integration.config.ts` (90s).
 
-Both lint scripts pass `--deny-warnings`. `npm run check:guards` locks suppression markers with `lint-suppressions(src)` (4) and `lint-suppressions(test)` (0) in the static baseline. Counts only shrink.
-
-### Effect version gate
-
-`npm run check:effect-versions` enforces direct pins and installed shell versions:
-
-- `effect@4.0.0`
-- `@effect/platform-node@4.0.0`
-
-The Node adapter's installed `effect` and transitive
-`@effect/platform-node-shared` must also be `4.0.0`. `@effect/platform`
-must not be a direct dependency.
-
-The initial Effect 4 adapter migration required five temporary release-age exceptions. Those exceptions expired on October 8, 2026. The release-age exclusions that remain are `@tanstack/redact` and `@interfere/landmines`, as listed above.
-
-`npm run test` runs this gate before Vitest. Lifecycle hooks are not used because dependency scripts stay disabled.
+Both lint scripts pass `--deny-warnings`. `npm run check:guards` locks suppression markers with `lint-suppressions(src)` (0) and `lint-suppressions(test)` (0) in the static baseline. Counts only shrink.
 
 ## Security
 

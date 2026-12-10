@@ -1,12 +1,21 @@
-import { escapeTableCellContent, renderTableCode } from "../../github/markdownFormat.ts";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import type { TriageScope } from "../../agentWork/types.ts";
+import { errorMessage } from "../../errors/appError.ts";
+import { escapeTableCellContent, renderTableCode } from "../../github/markdownFormat.ts";
+import type { WritablePrCheckout } from "../../prWorkspace/writablePrCheckout.ts";
+import type { CiRollup } from "../../review/ci.ts";
+import { renderCiRollupMarker } from "../../review/ci.ts";
+import { renderPolicySuggestionForDismissed } from "../../review/repoPolicy.ts";
 import type { BotFindingThread } from "../../review/run/reviewPriorFeedback.ts";
 import type { TriagePayload, TriageVerdict } from "../../review/triageSchema.ts";
-import { renderPolicySuggestionForDismissed } from "../../review/repoPolicy.ts";
 import { TRIAGE_PREVIEW_SENTINEL, TRIAGE_SUMMARY_SENTINEL } from "../../settings/index.ts";
-import type { CiRollup } from "../../review/ci/ciFacts.ts";
-import { renderCiRollupMarker } from "../../review/ci/ciSummaryCell.ts";
-import { pathsFromUnifiedDiff } from "./diffPaths.ts";
+import { pathsFromUnifiedDiff } from "./triagePolicy.ts";
+
+const exec = promisify(execFile);
 
 export type TriagePreviewHunk = {
   readonly threadRootCommentId: number;
@@ -16,72 +25,34 @@ export type TriagePreviewHunk = {
 
 export type TriageBulkOutcome = "applied" | "skipped" | "failed";
 
-type CommitDetail = {
-  readonly sha: string;
-  readonly subject: string;
-  readonly diff: string;
-};
+type CommitDetail = { readonly sha: string; readonly subject: string; readonly diff: string };
 
-function shortSha(sha: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(sha.slice(0, 7));
-}
-
-function diffStat(diff: string) {
+function diffStat(diff: string): string {
   const files = new Set<string>(pathsFromUnifiedDiff(diff));
   let additions = 0;
   let deletions = 0;
   for (const line of diff.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) {
-      additions++;
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
-      deletions++;
-    }
+    if (line.startsWith("+") && !line.startsWith("+++")) additions++;
+    else if (line.startsWith("-") && !line.startsWith("---")) deletions++;
   }
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `${files.size} files, +${additions} -${deletions}`,
-  );
+  return `${files.size} files, +${additions} -${deletions}`;
 }
 
-function verdictText(verdict: TriageVerdict) {
+function verdictText(verdict: TriageVerdict): string {
   switch (verdict.verdict) {
     case "fixed":
-      return ((pinnedReturn: string) => pinnedReturn)(
-        `Fixed ${renderTableCode(shortSha(verdict.commitSha))}`,
-      );
+      return `Fixed ${renderTableCode(verdict.commitSha.slice(0, 7))}`;
     case "already-resolved":
-      return ((pinnedReturn: string) => pinnedReturn)("Already resolved");
+      return "Already resolved";
     case "skipped":
-      return ((pinnedReturn: string) => pinnedReturn)(
-        `Skipped: ${escapeTableCellContent(verdict.reason)}`,
-      );
+      return `Skipped: ${escapeTableCellContent(verdict.reason)}`;
     case "dismissed":
-      return ((pinnedReturn: string) => pinnedReturn)("Dismissed");
+      return "Dismissed";
     default: {
       const exhaustive: never = verdict;
-      return ((pinnedReturn: string) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
-}
-
-function countVerdicts(payload: TriagePayload, previouslyResolvedCount: number) {
-  const counts = new Map<string, number>([
-    ["fixed", 0],
-    ["already-resolved", 0],
-    ["skipped", 0],
-    ["dismissed", 0],
-  ]);
-  for (const verdict of payload.verdicts) {
-    counts.set(verdict.verdict, (counts.get(verdict.verdict) ?? 0) + 1);
-  }
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [
-      `${counts.get("fixed")} Fixed`,
-      `${counts.get("already-resolved")} Already resolved`,
-      `${counts.get("skipped")} Skipped`,
-      `${counts.get("dismissed")} Dismissed`,
-      `${previouslyResolvedCount} Previously resolved`,
-    ].join(" · "),
-  );
 }
 
 export function classifyTriageBulkOutcome(params: {
@@ -91,24 +62,19 @@ export function classifyTriageBulkOutcome(params: {
   readonly excluded: boolean;
   readonly notInPreview: boolean;
   readonly pushed: boolean;
-}) {
-  if (params.excluded || params.notInPreview)
-    return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)("skipped");
-  if (params.commitError) return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)("failed");
-  if (params.verdict == null) return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)("failed");
+}): TriageBulkOutcome {
+  if (params.excluded || params.notInPreview) return "skipped";
+  if (params.commitError || params.verdict == null) return "failed";
   switch (params.verdict.verdict) {
     case "fixed":
-      if (!params.hasCommit) return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)("failed");
-      return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)(
-        params.pushed ? "applied" : "failed",
-      );
+      return params.hasCommit && params.pushed ? "applied" : "failed";
     case "already-resolved":
     case "skipped":
     case "dismissed":
-      return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)("skipped");
+      return "skipped";
     default: {
       const exhaustive: never = params.verdict;
-      return ((pinnedReturn: TriageBulkOutcome) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
 }
@@ -121,14 +87,11 @@ export function classifyTriageBulkOutcomes(params: {
   readonly excludedIds: ReadonlySet<number>;
   readonly notInPreviewIds: ReadonlySet<number>;
   readonly pushed: boolean;
-}) {
-  const verdictById = new Map(
-    params.payload.verdicts.map((verdict) => [verdict.threadRootCommentId, verdict]),
-  );
-  const errorIds = new Set(params.commitErrors.map((entry) => entry.threadRootCommentId));
-  const outcomes = new Map<number, TriageBulkOutcome>();
-  for (const thread of params.inventory) {
-    outcomes.set(
+}): Map<number, TriageBulkOutcome> {
+  const verdictById = new Map(params.payload.verdicts.map((v) => [v.threadRootCommentId, v]));
+  const errorIds = new Set(params.commitErrors.map((e) => e.threadRootCommentId));
+  return new Map(
+    params.inventory.map((thread) => [
       thread.rootCommentId,
       classifyTriageBulkOutcome({
         verdict: verdictById.get(thread.rootCommentId),
@@ -138,9 +101,8 @@ export function classifyTriageBulkOutcomes(params: {
         notInPreview: params.notInPreviewIds.has(thread.rootCommentId),
         pushed: params.pushed,
       }),
-    );
-  }
-  return ((pinnedReturn: Map<number, TriageBulkOutcome>) => pinnedReturn)(outcomes);
+    ]),
+  );
 }
 
 export function renderTriagePreview(params: {
@@ -149,23 +111,21 @@ export function renderTriagePreview(params: {
   readonly hunks: readonly TriagePreviewHunk[];
   readonly scope?: TriageScope;
   readonly threadRootCommentId?: number;
-}) {
-  const hunkById = new Map(params.hunks.map((hunk) => [hunk.threadRootCommentId, hunk]));
+}): string {
+  const hunkById = new Map(params.hunks.map((h) => [h.threadRootCommentId, h]));
   const lines = [
     TRIAGE_PREVIEW_SENTINEL,
     "",
     params.scope === "thread" ? "Preview scoped to 1 finding." : "Preview of eligible findings.",
-  ];
-  if (params.threadRootCommentId != null) {
-    lines.push(`Thread root: \`${params.threadRootCommentId}\``);
-  }
-  lines.push(
+    ...(params.threadRootCommentId != null
+      ? [`Thread root: \`${params.threadRootCommentId}\``]
+      : []),
     `Evaluated head: ${renderTableCode(params.headSha)}`,
     "",
     "Nothing was committed or pushed. Thread state is unchanged.",
     "Next: `/triage all` applies this set. Opt out with `/triage all exclude <thread ids>`.",
     "",
-  );
+  ];
   for (const thread of params.inventory) {
     const hunk = hunkById.get(thread.rootCommentId);
     lines.push(
@@ -174,13 +134,13 @@ export function renderTriagePreview(params: {
       `Thread root: \`${thread.rootCommentId}\` · ${renderTableCode(thread.path)} L${thread.line} · [thread](${thread.threadUrl})`,
       "",
     );
-    if (hunk == null || hunk.diff.trim() === "") {
+    if (!hunk?.diff.trim()) {
       lines.push("No would-be diff for this finding.", "");
-      continue;
+    } else {
+      lines.push(hunk.subject, "", "```diff", hunk.diff.replace(/```/g, ""), "```", "");
     }
-    lines.push(hunk.subject, "", "```diff", hunk.diff.replace(/```/g, ""), "```", "");
   }
-  return ((pinnedReturn: string) => pinnedReturn)(lines.join("\n"));
+  return lines.join("\n");
 }
 
 export function renderTriageReport(params: {
@@ -198,37 +158,38 @@ export function renderTriageReport(params: {
     readonly version: number;
     readonly rollup: CiRollup;
   };
-}) {
-  const verdictById = new Map(
-    params.payload.verdicts.map((verdict) => [verdict.threadRootCommentId, verdict]),
-  );
+}): string {
+  const verdictById = new Map(params.payload.verdicts.map((v) => [v.threadRootCommentId, v]));
+  const counts = { fixed: 0, "already-resolved": 0, skipped: 0, dismissed: 0 };
+  for (const v of params.payload.verdicts) counts[v.verdict] += 1;
   const lines = [
     TRIAGE_SUMMARY_SENTINEL,
     "",
     params.scope === "thread" ? "Scoped to 1 finding." : "Full PR triage.",
+    ...(params.threadRootCommentId != null
+      ? [`Thread root: \`${params.threadRootCommentId}\``]
+      : []),
+    `Evaluated head: ${renderTableCode(params.headSha)}`,
+    "",
+    ...(params.ciRollup != null
+      ? [
+          `CI: ${renderCiRollupMarker(params.ciRollup.headSha, params.ciRollup.version, params.ciRollup.rollup)}`,
+          "",
+        ]
+      : []),
+    ...(params.notice ? [params.notice, ""] : []),
+    `${counts.fixed} Fixed · ${counts["already-resolved"]} Already resolved · ${counts.skipped} Skipped · ${counts.dismissed} Dismissed · ${params.previouslyResolvedCount} Previously resolved`,
+    "",
   ];
-  if (params.threadRootCommentId != null) {
-    lines.push(`Thread root: \`${params.threadRootCommentId}\``);
-  }
-  lines.push(`Evaluated head: ${renderTableCode(params.headSha)}`, "");
-  if (params.ciRollup != null) {
-    lines.push(
-      `CI: ${renderCiRollupMarker(params.ciRollup.headSha, params.ciRollup.version, params.ciRollup.rollup)}`,
-      "",
-    );
-  }
-  if (params.notice) lines.push(params.notice, "");
-  lines.push(countVerdicts(params.payload, params.previouslyResolvedCount), "");
   if (params.commits.length > 0) {
     lines.push("Pushed commits:", "");
-    for (const commit of params.commits) {
+    for (const c of params.commits) {
       lines.push(
-        `- ${renderTableCode(shortSha(commit.sha))} ${escapeTableCellContent(commit.subject)} (${diffStat(commit.diff)})`,
+        `- ${renderTableCode(c.sha.slice(0, 7))} ${escapeTableCellContent(c.subject)} (${diffStat(c.diff)})`,
       );
     }
     lines.push("");
   }
-
   const showOutcomes = params.bulkOutcomes != null;
   lines.push(
     showOutcomes
@@ -238,38 +199,148 @@ export function renderTriageReport(params: {
   );
   for (const thread of params.inventory) {
     const verdict = verdictById.get(thread.rootCommentId);
-    const outcome = params.bulkOutcomes?.get(thread.rootCommentId);
     lines.push(
       `| ${[
         thread.severity ?? "unknown",
         escapeTableCellContent(thread.titleSnippet),
         `${renderTableCode(thread.path)} L${thread.line}`,
         verdict ? verdictText(verdict) : "missing",
-        ...(showOutcomes ? [outcome ?? "skipped"] : []),
+        ...(showOutcomes ? [params.bulkOutcomes.get(thread.rootCommentId) ?? "skipped"] : []),
         `[thread](${thread.threadUrl})`,
       ].join(" | ")} |`,
     );
   }
-
-  const dismissedSuggestions = params.payload.verdicts.filter(
-    (verdict): verdict is Extract<TriageVerdict, { verdict: "dismissed" }> =>
-      verdict.verdict === "dismissed",
+  const dismissed = params.payload.verdicts.filter(
+    (v): v is Extract<TriageVerdict, { verdict: "dismissed" }> => v.verdict === "dismissed",
   );
-  if (dismissedSuggestions.length > 0) {
-    const threadById = new Map(params.inventory.map((thread) => [thread.rootCommentId, thread]));
-    lines.push("", "### Policy suggestions for dismissed findings", "");
-    lines.push("Commit these to `.pr-agent/*.mdc` to steer future reviews:", "");
-    for (const verdict of dismissedSuggestions) {
-      const thread = threadById.get(verdict.threadRootCommentId);
-      if (!thread) continue;
-      lines.push(
-        renderPolicySuggestionForDismissed({
-          filePath: thread.path,
-          dismissalEvidence: verdict.evidence,
-        }),
-      );
+  if (dismissed.length > 0) {
+    const threadById = new Map(params.inventory.map((t) => [t.rootCommentId, t]));
+    lines.push(
+      "",
+      "### Policy suggestions for dismissed findings",
+      "",
+      "Commit these to `.pr-agent/*.mdc` to steer future reviews:",
+      "",
+    );
+    for (const v of dismissed) {
+      const thread = threadById.get(v.threadRootCommentId);
+      if (thread) {
+        lines.push(
+          renderPolicySuggestionForDismissed({
+            filePath: thread.path,
+            dismissalEvidence: v.evidence,
+          }),
+        );
+      }
     }
   }
+  return lines.join("\n");
+}
 
-  return ((pinnedReturn: string) => pinnedReturn)(lines.join("\n"));
+export function previewHunkHasDiff(hunk: TriagePreviewHunk): boolean {
+  return hunk.diff.trim().length > 0;
+}
+
+export function remapBulkPayload(params: {
+  readonly payload: TriagePayload;
+  readonly approvedIds: ReadonlySet<number>;
+  readonly appliedCommits: ReadonlyMap<number, string>;
+}): TriagePayload {
+  const verdicts: TriageVerdict[] = [];
+  for (const verdict of params.payload.verdicts) {
+    if (!params.approvedIds.has(verdict.threadRootCommentId)) continue;
+    if (verdict.verdict === "fixed") {
+      const sha = params.appliedCommits.get(verdict.threadRootCommentId);
+      if (sha != null) verdicts.push({ ...verdict, commitSha: sha });
+    } else {
+      verdicts.push(verdict);
+    }
+  }
+  return { verdicts };
+}
+
+export async function applyGitDiff(dir: string, diff: string) {
+  const scratch = await mkdtemp(join(tmpdir(), "triage-preview-hunk-"));
+  const patchPath = join(scratch, "hunk.diff");
+  try {
+    await writeFile(patchPath, diff.endsWith("\n") ? diff : `${diff}\n`, "utf8");
+    await exec("git", ["apply", "--whitespace=nowarn", patchPath], { cwd: dir, timeout: 30_000 });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function resetUncommittedCheckout(dir: string) {
+  await exec("git", ["reset", "--hard", "HEAD"], { cwd: dir, timeout: 30_000 });
+}
+
+export async function replayPreviewHunks(params: {
+  readonly checkout: WritablePrCheckout;
+  readonly hunks: readonly TriagePreviewHunk[];
+  readonly applyDiff?: (dir: string, diff: string) => Promise<void>;
+  readonly resetUncommitted?: (dir: string) => Promise<void>;
+}): Promise<{
+  readonly commitByThreadRootCommentId: Map<number, string>;
+  readonly commitErrors: { readonly threadRootCommentId: number; readonly error: string }[];
+}> {
+  const applyDiff = params.applyDiff ?? applyGitDiff;
+  const resetUncommitted = params.resetUncommitted ?? resetUncommittedCheckout;
+  const commitByThreadRootCommentId = new Map<number, string>();
+  const commitErrors: { readonly threadRootCommentId: number; readonly error: string }[] = [];
+  for (const hunk of params.hunks) {
+    const files = pathsFromUnifiedDiff(hunk.diff);
+    if (files.length === 0) {
+      commitErrors.push({
+        threadRootCommentId: hunk.threadRootCommentId,
+        error: "preview hunk has no applyable paths",
+      });
+      continue;
+    }
+    try {
+      await applyDiff(params.checkout.dir, hunk.diff);
+      const committed = await params.checkout.commit({ files, subject: hunk.subject });
+      commitByThreadRootCommentId.set(hunk.threadRootCommentId, committed.sha);
+    } catch (error) {
+      try {
+        await resetUncommitted(params.checkout.dir);
+      } catch {}
+      commitErrors.push({
+        threadRootCommentId: hunk.threadRootCommentId,
+        error: errorMessage(error),
+      });
+    }
+  }
+  return { commitByThreadRootCommentId, commitErrors };
+}
+
+export function previewApprovalSets(params: {
+  readonly inventory: readonly BotFindingThread[];
+  readonly preview: {
+    readonly threadRootCommentIds: readonly number[];
+    readonly hunks: readonly TriagePreviewHunk[];
+  };
+  readonly excludeIds: ReadonlySet<number>;
+}) {
+  const previewIds = new Set(params.preview.threadRootCommentIds);
+  const excludedIds = new Set(
+    params.inventory
+      .filter((t) => params.excludeIds.has(t.rootCommentId))
+      .map((t) => t.rootCommentId),
+  );
+  const notInPreviewIds = new Set(
+    params.inventory.filter((t) => !previewIds.has(t.rootCommentId)).map((t) => t.rootCommentId),
+  );
+  const approvedInventory = params.inventory.filter(
+    (t) => previewIds.has(t.rootCommentId) && !params.excludeIds.has(t.rootCommentId),
+  );
+  const approvedIds = new Set(approvedInventory.map((t) => t.rootCommentId));
+  return {
+    approvedInventory,
+    approvedIds,
+    approvedHunks: params.preview.hunks.filter(
+      (h) => approvedIds.has(h.threadRootCommentId) && previewHunkHasDiff(h),
+    ),
+    excludedIds,
+    notInPreviewIds,
+  };
 }

@@ -1,563 +1,76 @@
-import { decodeCheckRef } from "../github/prSurfaceResults.ts";
 import type { Pool, PoolClient } from "pg";
-import { logWarn } from "../evlog.ts";
-import { isMissingActionsPermissionError } from "../github/actionsLogs.ts";
-import { isDuplicateCheckRunCreationError } from "../github/githubErrors.ts";
-import { isKnownNoAcceptanceMutationError } from "../github/mutationErrorContract.ts";
-import type { PrSurface } from "../github/prSurface.ts";
+import { errorMessage, isAppError } from "../errors/appError.ts";
+import { logInfo, logWarn } from "../evlog.ts";
+import { isMissingActionsPermissionError } from "../github/ciStatus.ts";
+import {
+  isDuplicateCheckRunCreationError,
+  isKnownNoAcceptanceMutationError,
+} from "../github/githubErrors.ts";
 import type { InstallationOperation } from "../github/installationCapabilities.ts";
+import type { PrSurface } from "../github/prSurface.ts";
+import { decodeCheckRef } from "../github/prSurfaceMutation.ts";
 import type { ReviewCheckRunConclusion } from "../github/reviewPublish.ts";
+import { loadFindingInventory, type FindingInventory } from "../review/findingMarker.ts";
+import {
+  buildFindingView,
+  findingCheck,
+  type FindingCheck,
+  type FindingCheckConclusion,
+} from "../review/findingLifecycle.ts";
+import { threadMutationLock } from "../review/findingMarker.ts";
+import type { ReviewCoverage } from "../review/orchestrator/orchestratorTypes.ts";
+import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
+import { isCheckFailingSeverity } from "../review/reviewSchema.ts";
 import {
   checkRunFindingsSummary,
   FINDING_INVENTORY_UNAVAILABLE_NOTE,
-} from "../review/statusCopy.ts";
-import type {
-  FindingCheck,
-  FindingCheckConclusion,
-} from "../review/findingIdentity/findingLifecycle.ts";
-import type { ReviewCoverage } from "../review/orchestrator/orchestratorTypes.ts";
+} from "../review/reviewSchema.ts";
 import {
-  type AnyReviewLens,
   DEFERRED_HEAD_SHA,
   OWN_COMMIT_STATUS_CONTEXT,
   REVIEW_CHECK_RUN_RESERVATION_STALE_MS,
   REVIEW_CHECK_RUN_WAIT_FOR_ID_MS,
   REVIEW_CHECK_RUN_WAIT_POLL_MS,
+  type AnyReviewLens,
+  type Config,
 } from "../settings/index.ts";
+import { isRecord } from "../util/typeGuards.ts";
+import { getOperationIntent, reconcileOperationIntent } from "./operationIntentRepository.ts";
 import {
-  getReviewCheckRunGithubId,
-  recordReviewCheckRun,
-  releaseUnstartedReviewCheckRunReservation,
-  reserveReviewCheckRun,
-  getSummaryCommentGithubId,
-} from "./publishRecordRepository.ts";
-import { getWorkItemCore } from "./workItemStateRepository.ts";
+  createPublishContext,
+  publishOnce,
+  reviewCheckOperationKey,
+  reviewCommitStatusOperationKey,
+  throwIfExecutionAborted,
+} from "./publishOnce.ts";
 import {
   claimOwnVerdict,
   getDelegatedOwnVerdictFinish,
   getOwnVerdictCloseRecord,
-  ownVerdictCloseOperationKey,
-  recordOwnVerdictSurfaceApplied,
-  withOwnVerdictClose,
-  ownVerdictStatusApplicable,
+  getReviewCheckRunGithubId,
+  getSummaryCommentGithubId,
   hasOwnVerdictSurfaceAcceptance,
   hasUnresolvedDelegatedOwnStatus,
+  ownVerdictCloseOperationKey,
+  ownVerdictStatusApplicable,
+  recordOwnVerdictSurfaceApplied,
   recordOwnVerdictSurfaceState,
+  recordReviewCheckRun,
+  releaseUnstartedReviewCheckRunReservation,
+  reserveReviewCheckRun,
+  withOwnVerdictClose,
   type SelectedOwnVerdict,
 } from "./publishRecordRepository.ts";
-import {
-  createPublishContext,
-  reviewCheckOperationKey,
-  throwIfExecutionAborted,
-  publishOnce,
-  reviewCommitStatusOperationKey,
-} from "./publishOnce.ts";
 import type { WorkStatus } from "./types.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
-import { getOperationIntent, reconcileOperationIntent } from "./operationIntentRepository.ts";
-import { isRecord } from "../util/typeGuards.ts";
+import type { VerificationDegradationReason } from "./verificationThreadLedger.ts";
+import { getActiveReviewWorkItem, getWorkItemCore } from "./workItemStateRepository.ts";
 import { fenceForEpoch } from "./writeFence.ts";
-
-function hasAccess(surface: PrSurface, operation: InstallationOperation) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    surface.capabilities == null || surface.capabilities.access(operation) === "available",
-  );
-}
-
-function acceptedIntent(
-  intent: { readonly status: string; readonly detail: Record<string, unknown> } | null,
-) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    intent != null &&
-      (Object.hasOwn(intent.detail, "__result") ||
-        (intent.status === "reconciled" && intent.detail.reconciledFromPublishRecord !== true)),
-  );
-}
 
 export const REVIEW_CHECK_RUN_CANCELLED_SUMMARY = "Review was cancelled before completion.";
 
-function leaseEpochParam(epoch: number | null | undefined) {
-  return ((pinnedReturn: { readonly leaseEpoch: number } | Record<string, never>) => pinnedReturn)(
-    epoch == null ? {} : { leaseEpoch: epoch },
-  );
-}
-
-export async function waitForReviewCheckRunGithubId(
-  pool: Pool,
-  workItemId: string,
-  reviewLens: AnyReviewLens,
-  options?: { timeoutMs?: number; pollMs?: number },
-) {
-  const timeoutMs = options?.timeoutMs ?? REVIEW_CHECK_RUN_WAIT_FOR_ID_MS;
-  const pollMs = options?.pollMs ?? REVIEW_CHECK_RUN_WAIT_POLL_MS;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const id = await getReviewCheckRunGithubId(pool, workItemId, reviewLens);
-    if (id != null)
-      return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(id);
-    await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
-  }
-  return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(
-    getReviewCheckRunGithubId(pool, workItemId, reviewLens),
-  );
-}
-
-function logCheckRunWarning(
-  event: string,
-  error: unknown,
-  fields: Record<string, string | number | undefined>,
-) {
-  if (
-    isMissingActionsPermissionError(error) ||
-    (error instanceof Error && isMissingActionsPermissionError(error.cause))
-  ) {
-    return;
-  }
-  logWarn(event, {
-    ...fields,
-    message: errorMessage(error),
-  });
-}
-
-export function reviewCheckRunName() {
-  return ((pinnedReturn: string) => pinnedReturn)("PR Agent Review");
-}
-
-export function reviewCheckDetailsUrl(
-  owner: string,
-  repo: string,
-  prNumber: number,
-  summaryCommentId?: string | number | null,
-) {
-  if (summaryCommentId == null)
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(
-    `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-${summaryCommentId}`,
-  );
-}
-
-type EnsureReviewCheckRunParams = {
-  prSurface: PrSurface;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  headSha: string;
-  workItemId: string;
-  resourceKey: string;
-  reviewLens: AnyReviewLens;
-  leaseEpoch?: number | null;
-  signal?: AbortSignal;
-};
-
-type GithubCheckRunRef = { id: number; url: string | null };
-
-type CheckRunReservationOutcome =
-  | { readonly kind: "existing"; readonly githubId: number }
-  | { readonly kind: "reserved" }
-  | { readonly kind: "resolved"; readonly githubId: number | null };
-
-async function reserveReviewCheckRunSlot(
-  pool: Pool,
-  params: EnsureReviewCheckRunParams,
-  name: string,
-) {
-  const reserved = await reserveReviewCheckRun(pool, {
-    workItemId: params.workItemId,
-    resourceKey: params.resourceKey,
-    reviewLens: params.reviewLens,
-    ...leaseEpochParam(params.leaseEpoch),
-    detail: {
-      status: "starting",
-      headSha: params.headSha,
-      name,
-      externalId: params.workItemId,
-    },
-  });
-  if (reserved)
-    return ((pinnedReturn: CheckRunReservationOutcome | Promise<CheckRunReservationOutcome>) =>
-      pinnedReturn)({ kind: "reserved" });
-  return ((pinnedReturn: CheckRunReservationOutcome | Promise<CheckRunReservationOutcome>) =>
-    pinnedReturn)(recoverStaleReservationOrWaitForPeer(pool, params, name));
-}
-
-async function recoverStaleReservationOrWaitForPeer(
-  pool: Pool,
-  params: EnsureReviewCheckRunParams,
-  name: string,
-) {
-  const existingAfterReserve = await getReviewCheckRunGithubId(
-    pool,
-    params.workItemId,
-    params.reviewLens,
-  );
-  if (existingAfterReserve != null)
-    return ((pinnedReturn: CheckRunReservationOutcome | Promise<CheckRunReservationOutcome>) =>
-      pinnedReturn)({ kind: "existing", githubId: existingAfterReserve });
-
-  const released = await releaseUnstartedReviewCheckRunReservation(pool, {
-    workItemId: params.workItemId,
-    resourceKey: params.resourceKey,
-    reviewLens: params.reviewLens,
-    ...leaseEpochParam(params.leaseEpoch),
-    staleBefore: new Date(Date.now() - REVIEW_CHECK_RUN_RESERVATION_STALE_MS),
-  });
-  if (!released) {
-    const githubId = await waitForReviewCheckRunGithubId(
-      pool,
-      params.workItemId,
-      params.reviewLens,
-    );
-    return ((pinnedReturn: CheckRunReservationOutcome | Promise<CheckRunReservationOutcome>) =>
-      pinnedReturn)({ kind: "resolved", githubId });
-  }
-
-  const reservedAfterRecovery = await reserveReviewCheckRun(pool, {
-    workItemId: params.workItemId,
-    resourceKey: params.resourceKey,
-    reviewLens: params.reviewLens,
-    ...leaseEpochParam(params.leaseEpoch),
-    detail: {
-      status: "starting",
-      headSha: params.headSha,
-      name,
-      externalId: params.workItemId,
-      recoveredStaleReservation: true,
-    },
-  });
-  if (reservedAfterRecovery)
-    return ((pinnedReturn: CheckRunReservationOutcome | Promise<CheckRunReservationOutcome>) =>
-      pinnedReturn)({ kind: "reserved" });
-
-  const githubId = await getReviewCheckRunGithubId(pool, params.workItemId, params.reviewLens);
-  return ((pinnedReturn: CheckRunReservationOutcome | Promise<CheckRunReservationOutcome>) =>
-    pinnedReturn)({ kind: "resolved", githubId });
-}
-
-async function createGithubCheckRunOnSurface(pool: Pool, params: EnsureReviewCheckRunParams) {
-  const name = reviewCheckRunName();
-  const operationKey = reviewCheckOperationKey(params.workItemId);
-  try {
-    throwIfExecutionAborted(params.signal, { workItemId: params.workItemId, operationKey });
-    return ((pinnedReturn: (GithubCheckRunRef | null) | Promise<GithubCheckRunRef | null>) =>
-      pinnedReturn)(
-      await publishOnce<GithubCheckRunRef>({
-        decodeResult: decodeCheckRef,
-        fence: fenceForEpoch(params.leaseEpoch),
-        client: pool,
-        workItemId: params.workItemId,
-        operationKey,
-        mutationKind: "github.review_check_run",
-        ...leaseEpochParam(params.leaseEpoch),
-        detail: {
-          step: "check_run",
-          resourceKey: params.resourceKey,
-          reviewLens: params.reviewLens,
-          headSha: params.headSha,
-          externalId: params.workItemId,
-          name,
-        },
-        recover: async () => {
-          if (!hasAccess(params.prSurface, "checksRead"))
-            throw new Error("Check acceptance cannot be read with current installation access");
-          const found = await params.prSurface.findReviewCheck(params.headSha, params.workItemId);
-          return found == null
-            ? { kind: "absent" as const }
-            : { kind: "reconciled" as const, value: found };
-        },
-        isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
-        mutate: () =>
-          params.prSurface.startReviewCheck(
-            params.headSha,
-            params.workItemId,
-            "PR Agent review is in progress.",
-          ),
-      }),
-    );
-  } catch (createError) {
-    await releaseUnstartedReviewCheckRunReservation(pool, {
-      workItemId: params.workItemId,
-      resourceKey: params.resourceKey,
-      reviewLens: params.reviewLens,
-      ...leaseEpochParam(params.leaseEpoch),
-    });
-    if (params.signal?.aborted) throw createError;
-    const event = isDuplicateCheckRunCreationError(createError)
-      ? "review_check_run_start_duplicate_unresolved"
-      : "review_check_run_start_failed";
-    logCheckRunWarning(event, createError, {
-      owner: params.owner,
-      repo: params.repo,
-      pr: params.prNumber,
-      reviewLens: params.reviewLens,
-      ...leaseEpochParam(params.leaseEpoch),
-    });
-    return ((pinnedReturn: (GithubCheckRunRef | null) | Promise<GithubCheckRunRef | null>) =>
-      pinnedReturn)(null);
-  }
-}
-
-async function cancelOrphanedCheckRunAfterRecordFailure(
-  params: EnsureReviewCheckRunParams,
-  name: string,
-  check: GithubCheckRunRef,
-  recordError: unknown,
-) {
-  try {
-    await params.prSurface.finishReviewCheck({
-      checkRunId: check.id,
-      conclusion: "cancelled",
-      summary: "PR Agent could not persist this check run.",
-      name,
-    });
-  } catch (cancelError) {
-    logCheckRunWarning("review_check_run_orphan_cancel_failed", cancelError, {
-      owner: params.owner,
-      repo: params.repo,
-      pr: params.prNumber,
-      reviewLens: params.reviewLens,
-      checkRunId: check.id,
-    });
-  }
-  logWarn("review_check_run_record_failed", {
-    owner: params.owner,
-    repo: params.repo,
-    pr: params.prNumber,
-    reviewLens: params.reviewLens,
-    checkRunId: check.id,
-    message: errorMessage(recordError),
-  });
-}
-
-async function recordCreatedCheckRunOrCleanup(
-  pool: Pool,
-  params: EnsureReviewCheckRunParams,
-  name: string,
-  check: GithubCheckRunRef,
-) {
-  try {
-    await recordReviewCheckRun(pool, {
-      workItemId: params.workItemId,
-      resourceKey: params.resourceKey,
-      reviewLens: params.reviewLens,
-      githubId: check.id,
-      ...leaseEpochParam(params.leaseEpoch),
-      detail: {
-        status: "in_progress",
-        headSha: params.headSha,
-        name,
-        externalId: params.workItemId,
-        htmlUrl: check.url,
-      },
-    });
-  } catch (e) {
-    await cancelOrphanedCheckRunAfterRecordFailure(params, name, check, e);
-    await releaseUnstartedReviewCheckRunReservation(pool, {
-      workItemId: params.workItemId,
-      resourceKey: params.resourceKey,
-      reviewLens: params.reviewLens,
-      ...leaseEpochParam(params.leaseEpoch),
-    });
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null);
-  }
-  return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(check.id);
-}
-
-async function ensureReviewCheckRunStarted(pool: Pool, params: EnsureReviewCheckRunParams) {
-  const existing = await getReviewCheckRunGithubId(pool, params.workItemId, params.reviewLens);
-  if (existing != null)
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(existing);
-  const record = await getOwnVerdictCloseRecord(pool, params);
-  if (record?.checkState === "skipped-for-this-run")
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null);
-  if (!hasAccess(params.prSurface, "checksWrite") || !hasAccess(params.prSurface, "checksRead"))
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null);
-
-  const name = reviewCheckRunName();
-  const reservation = await reserveReviewCheckRunSlot(pool, params, name);
-  if (reservation.kind !== "reserved")
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(
-      reservation.githubId,
-    );
-
-  const check = await createGithubCheckRunOnSurface(pool, params);
-  if (check == null)
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null);
-
-  return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(
-    recordCreatedCheckRunOrCleanup(pool, params, name, check),
-  );
-}
-
-async function applyReviewCheckRunCompletion(
-  client: Pool | PoolClient,
-  params: ReviewVerdictParams,
-  checkRunId: number,
-  selected: SelectedOwnVerdict,
-) {
-  const operationKey = ownVerdictCloseOperationKey(params);
-  const output = {
-    checkRunId,
-    conclusion: selected.conclusion,
-    summary: selected.summary,
-    detailsUrl: selected.detailsUrl,
-    name: reviewCheckRunName(),
-  };
-  const childEvidence = () => getDelegatedOwnVerdictFinish(client, params);
-  let delegated = false;
-  let provenNoAcceptance = false;
-  try {
-    await publishOnce<void>({
-      fence: fenceForEpoch(params.leaseEpoch),
-      client,
-      workItemId: params.workItemId,
-      operationKey,
-      mutationKind: "github.review_check_run_close",
-      delegation: { resourceKey: params.resourceKey, reviewLens: params.reviewLens },
-      leaseEpoch: params.leaseEpoch,
-      allowsUndefinedResult: true,
-      recover: async () => {
-        const child = await childEvidence();
-        return child != null &&
-          (Object.hasOwn(child.detail, "__result") ||
-            (child.status === "reconciled" && child.detail.reconciledFromPublishRecord !== true))
-          ? { kind: "reconciled", value: undefined }
-          : { kind: "absent" };
-      },
-      isKnownNoAcceptanceError: (error) =>
-        !delegated || provenNoAcceptance || isKnownNoAcceptanceMutationError(error),
-      mutate: async () => {
-        delegated = true;
-        try {
-          await params.prSurface.finishReviewCheck(output);
-        } catch (error) {
-          const child = await childEvidence();
-          provenNoAcceptance =
-            child?.status === "failed" && !Object.hasOwn(child.detail, "__result");
-          throw error;
-        }
-      },
-    });
-  } catch (e) {
-    logCheckRunWarning("review_check_run_complete_failed", e, {
-      owner: params.owner,
-      repo: params.repo,
-      pr: params.prNumber,
-      reviewLens: params.reviewLens,
-      checkRunId,
-      conclusion: selected.conclusion,
-    });
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  }
-
-  try {
-    await recordOwnVerdictSurfaceApplied(client, { ...params, selected }, "check");
-  } catch (e) {
-    logWarn("review_check_run_complete_record_failed", {
-      owner: params.owner,
-      repo: params.repo,
-      pr: params.prNumber,
-      reviewLens: params.reviewLens,
-      checkRunId,
-      conclusion: selected.conclusion,
-      message: errorMessage(e),
-    });
-  }
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
-}
-
-async function completeSelectedCheck(client: Pool | PoolClient, params: ReviewVerdictParams) {
-  const record = await getOwnVerdictCloseRecord(client, params);
-  if (record?.legacyClosed || record?.checkApplied)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
-  if (record?.selected == null)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  if (record.checkState === "skipped-for-this-run")
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  const selected = record.selected;
-  const parent = await getOperationIntent(
-    client,
-    params.workItemId,
-    ownVerdictCloseOperationKey(params),
-  );
-  const child = await getDelegatedOwnVerdictFinish(client, params);
-  if (acceptedIntent(parent) || acceptedIntent(child)) {
-    if (parent != null)
-      await reconcileOperationIntent(client, {
-        workItemId: params.workItemId,
-        operationKey: ownVerdictCloseOperationKey(params),
-        leaseEpoch: params.leaseEpoch,
-        status: "reconciled",
-        detail: { __result: null },
-      });
-    await recordOwnVerdictSurfaceApplied(client, { ...params, selected }, "check");
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
-  }
-  if (
-    (parent?.status === "outcome_unknown" && parent.detail.unknownResolution === "terminal") ||
-    (child?.status === "outcome_unknown" && child.detail.unknownResolution === "terminal")
-  )
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  let id =
-    record.githubId ??
-    (await getReviewCheckRunGithubId(client, params.workItemId, params.reviewLens));
-  const applicable = id != null || (await hasOwnVerdictSurfaceAcceptance(client, params, "check"));
-  if (id == null && applicable) {
-    const start = await getOperationIntent(
-      client,
-      params.workItemId,
-      reviewCheckOperationKey(params.workItemId),
-    );
-    const result = start?.detail.__result;
-    let recovered: GithubCheckRunRef | null =
-      isRecord(result) &&
-      typeof result.id === "number" &&
-      Number.isSafeInteger(result.id) &&
-      result.id > 0
-        ? { id: result.id, url: typeof result.url === "string" ? result.url : null }
-        : null;
-    if (recovered == null && hasAccess(params.prSurface, "checksRead")) {
-      try {
-        recovered = await params.prSurface.findReviewCheck(params.headSha, params.workItemId);
-      } catch (error) {
-        logCheckRunWarning("review_check_run_recovery_failed", error, {
-          owner: params.owner,
-          repo: params.repo,
-          pr: params.prNumber,
-        });
-      }
-    }
-    if (recovered != null) {
-      await recordReviewCheckRun(client, {
-        ...params,
-        githubId: recovered.id,
-        detail: {
-          status: "in_progress",
-          headSha: params.headSha,
-          externalId: params.workItemId,
-          name: reviewCheckRunName(),
-          htmlUrl: recovered.url,
-        },
-      });
-      id = recovered.id;
-    }
-  }
-  const available = hasAccess(params.prSurface, "checksWrite");
-  if (!available || id == null) {
-    await recordOwnVerdictSurfaceState(
-      client,
-      { ...params, selected },
-      "check",
-      applicable ? (available ? "unresolved" : "blocked") : "skipped-for-this-run",
-    );
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  }
-  const applied = await applyReviewCheckRunCompletion(client, params, id, selected);
-  if (!applied)
-    await recordOwnVerdictSurfaceState(client, { ...params, selected }, "check", "unresolved");
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(applied);
-}
-
 export type ReviewCommitStatusState = "pending" | "success" | "failure" | "error";
+export type GithubReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+export type TerminalOwnCheckStatus = "completed" | "failed" | "cancelled" | "superseded";
 
 export type OwnVerdictOutcome =
   | (FindingCheck & { readonly kind: "published"; readonly summary?: string })
@@ -574,77 +87,6 @@ export type OwnVerdictSurfaces = {
   readonly summary: string;
 };
 
-const DEFAULT_SUMMARIES = {
-  cancelled: REVIEW_CHECK_RUN_CANCELLED_SUMMARY,
-  superseded: "Review publish was skipped because the work was superseded or cancelled.",
-  stale_head: "Review was rescheduled for a newer pull request head.",
-  crashed: "PR Agent could not complete the review after retries.",
-  not_published: "PR Agent could not publish a structured review.",
-} as const;
-
-const PUBLISHED_COMMIT_STATUS = {
-  failure: "failure",
-  neutral: "error",
-  success: "success",
-} as const satisfies Record<FindingCheckConclusion, OwnVerdictSurfaces["commitStatus"]>;
-
-export function ownVerdictSurfaces(outcome: OwnVerdictOutcome) {
-  switch (outcome.kind) {
-    case "published":
-      return ((pinnedReturn: OwnVerdictSurfaces) => pinnedReturn)({
-        checkRun: outcome.conclusion,
-        commitStatus: PUBLISHED_COMMIT_STATUS[outcome.conclusion],
-        summary:
-          outcome.summary ??
-          (outcome.conclusion === "neutral"
-            ? FINDING_INVENTORY_UNAVAILABLE_NOTE
-            : checkRunFindingsSummary(outcome.blockingCount)),
-      });
-    case "partial":
-      return ((pinnedReturn: OwnVerdictSurfaces) => pinnedReturn)({
-        checkRun: "neutral",
-        commitStatus: "error",
-        summary: outcome.note,
-      });
-    case "cancelled":
-    case "superseded":
-    case "stale_head":
-      return ((pinnedReturn: OwnVerdictSurfaces) => pinnedReturn)({
-        checkRun: "cancelled",
-        commitStatus: "error",
-        summary: outcome.summary ?? DEFAULT_SUMMARIES[outcome.kind],
-      });
-    case "crashed":
-    case "not_published":
-      return ((pinnedReturn: OwnVerdictSurfaces) => pinnedReturn)({
-        checkRun: "action_required",
-        commitStatus: "error",
-        summary: outcome.summary ?? DEFAULT_SUMMARIES[outcome.kind],
-      });
-    default: {
-      const _exhaustive: never = outcome;
-      return ((pinnedReturn: OwnVerdictSurfaces) => pinnedReturn)(_exhaustive);
-    }
-  }
-}
-
-function isTerminalWorkStatus(status: WorkStatus) {
-  switch (status) {
-    case "queued":
-    case "running":
-      return ((pinnedReturn: boolean) => pinnedReturn)(false);
-    case "superseded":
-    case "cancelled":
-    case "completed":
-    case "failed":
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
-    default: {
-      const _exhaustive: never = status;
-      return ((pinnedReturn: boolean) => pinnedReturn)(_exhaustive);
-    }
-  }
-}
-
 export type ReviewVerdictParams = {
   readonly pool: Pool;
   readonly prSurface: PrSurface;
@@ -660,12 +102,548 @@ export type ReviewVerdictParams = {
   readonly signal?: AbortSignal;
   readonly summaryCommentId?: string | number | null;
 };
-type CloseReviewVerdictParams = ReviewVerdictParams & {
-  readonly outcome: OwnVerdictOutcome;
-  readonly detailsUrl?: string;
-};
 
-type OwnCommitStatusParams = {
+type IntentRef =
+  | { readonly status: string; readonly detail: Record<string, unknown> }
+  | null
+  | undefined;
+type GithubCheckRunRef = { id: number; url: string | null };
+
+const DEFAULT_SUMMARIES = {
+  cancelled: REVIEW_CHECK_RUN_CANCELLED_SUMMARY,
+  superseded: "Review publish was skipped because the work was superseded or cancelled.",
+  stale_head: "Review was rescheduled for a newer pull request head.",
+  crashed: "PR Agent could not complete the review after retries.",
+  not_published: "PR Agent could not publish a structured review.",
+} as const;
+
+const PUBLISHED_COMMIT_STATUS: Record<FindingCheckConclusion, OwnVerdictSurfaces["commitStatus"]> =
+  {
+    failure: "failure",
+    neutral: "error",
+    success: "success",
+  };
+
+const DEGRADED_APPROVE_REASONS = new Set<VerificationDegradationReason>([
+  "compare_files_truncated",
+  "inventory_narrowed",
+  "objection_answers_capped",
+  "objection_detection_incomplete",
+]);
+
+const hasAccess = (surface: PrSurface, operation: InstallationOperation) =>
+  surface.capabilities == null || surface.capabilities.access(operation) === "available";
+
+const acceptedIntent = (intent: IntentRef) =>
+  intent != null &&
+  (Object.hasOwn(intent.detail, "__result") ||
+    (intent.status === "reconciled" && intent.detail.reconciledFromPublishRecord !== true));
+
+const leaseEpochOpt = (epoch: number | null | undefined) =>
+  epoch == null ? {} : { leaseEpoch: epoch };
+
+function logCheckRunWarning(
+  event: string,
+  error: unknown,
+  fields: Record<string, string | number | undefined>,
+) {
+  if (
+    isMissingActionsPermissionError(error) ||
+    (error instanceof Error && isMissingActionsPermissionError(error.cause))
+  ) {
+    return;
+  }
+  logWarn(event, { ...fields, message: errorMessage(error) });
+}
+
+export function reviewCheckRunName(): string {
+  return "PR Agent Review";
+}
+
+export function reviewCheckDetailsUrl(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  summaryCommentId?: string | number | null,
+): string | undefined {
+  return summaryCommentId == null
+    ? undefined
+    : `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-${summaryCommentId}`;
+}
+
+export async function waitForReviewCheckRunGithubId(
+  pool: Pool,
+  workItemId: string,
+  reviewLens: AnyReviewLens,
+  options?: { timeoutMs?: number; pollMs?: number },
+): Promise<number | null> {
+  const deadline = Date.now() + (options?.timeoutMs ?? REVIEW_CHECK_RUN_WAIT_FOR_ID_MS);
+  const pollMs = options?.pollMs ?? REVIEW_CHECK_RUN_WAIT_POLL_MS;
+  while (Date.now() < deadline) {
+    const id = await getReviewCheckRunGithubId(pool, workItemId, reviewLens);
+    if (id != null) return id;
+    await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
+  }
+  return getReviewCheckRunGithubId(pool, workItemId, reviewLens);
+}
+
+export function ownVerdictSurfaces(outcome: OwnVerdictOutcome): OwnVerdictSurfaces {
+  switch (outcome.kind) {
+    case "published":
+      return {
+        checkRun: outcome.conclusion,
+        commitStatus: PUBLISHED_COMMIT_STATUS[outcome.conclusion],
+        summary:
+          outcome.summary ??
+          (outcome.conclusion === "neutral"
+            ? FINDING_INVENTORY_UNAVAILABLE_NOTE
+            : checkRunFindingsSummary(outcome.blockingCount)),
+      };
+    case "partial":
+      return { checkRun: "neutral", commitStatus: "error", summary: outcome.note };
+    case "cancelled":
+    case "superseded":
+    case "stale_head":
+      return {
+        checkRun: "cancelled",
+        commitStatus: "error",
+        summary: outcome.summary ?? DEFAULT_SUMMARIES[outcome.kind],
+      };
+    case "crashed":
+    case "not_published":
+      return {
+        checkRun: "action_required",
+        commitStatus: "error",
+        summary: outcome.summary ?? DEFAULT_SUMMARIES[outcome.kind],
+      };
+    default: {
+      const _exhaustive: never = outcome;
+      return _exhaustive;
+    }
+  }
+}
+
+export function ownCheckCloseIsTerminal(intent: IntentRef): boolean {
+  return intent?.status === "outcome_unknown" && intent.detail.unknownResolution === "terminal";
+}
+
+export async function ownCheckCloseIntents(
+  client: Pool | PoolClient,
+  params: {
+    readonly workItemId: string;
+    readonly resourceKey: string;
+    readonly reviewLens: AnyReviewLens;
+  },
+): Promise<readonly IntentRef[]> {
+  return [
+    await getOperationIntent(client, params.workItemId, ownVerdictCloseOperationKey(params)),
+    await getDelegatedOwnVerdictFinish(client, params),
+  ];
+}
+
+export function isOwnCheckOpen(
+  detail: Record<string, unknown> | null,
+  closeIntents?: readonly IntentRef[],
+): boolean {
+  if (closeIntents?.some(ownCheckCloseIsTerminal)) return false;
+  if (!detail) return true;
+  if (isRecord(detail.selectedOwnVerdict)) {
+    const status = detail.selectedOwnVerdict.status;
+    const statusApplicable =
+      isRecord(status) &&
+      status.enabled === true &&
+      typeof status.headSha === "string" &&
+      status.headSha.length > 0 &&
+      status.headSha !== DEFERRED_HEAD_SHA;
+    const checkResolved =
+      detail.ownCheckApplied === true || detail.ownCheckState === "skipped-for-this-run";
+    const statusResolved =
+      !statusApplicable ||
+      detail.ownStatusApplied === true ||
+      detail.ownStatusState === "skipped-for-this-run";
+    return !checkResolved || !statusResolved;
+  }
+  return (
+    detail.status === "in_progress" ||
+    typeof detail.conclusion !== "string" ||
+    detail.conclusion.length === 0
+  );
+}
+
+export function asTerminalOwnCheckStatus(status: string): TerminalOwnCheckStatus | null {
+  return status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "superseded"
+    ? status
+    : null;
+}
+
+export function summaryCommentVerdictMeta(params: {
+  readonly kind: "published" | "partial";
+  readonly note?: string;
+  readonly conclusion: FindingCheckConclusion;
+  readonly partialReason?: "unjudged" | "specialists" | "unread";
+  readonly blockingCount?: number;
+  readonly checkFailSeverity: "P0" | "P1" | "P2" | "P3";
+}) {
+  return {
+    ownVerdictKind: params.kind,
+    ...(params.kind === "partial" && params.note ? { ownVerdictNote: params.note } : {}),
+    ...(params.partialReason != null ? { ownPartialReason: params.partialReason } : {}),
+    ownCheckFailing: params.conclusion === "failure",
+    ...(params.conclusion === "neutral" ? { ownCheckIncomplete: true as const } : {}),
+    ...(params.blockingCount != null &&
+    Number.isSafeInteger(params.blockingCount) &&
+    params.blockingCount >= 0
+      ? { ownBlockingCount: params.blockingCount }
+      : {}),
+    ownCheckFailSeverity: params.checkFailSeverity,
+  };
+}
+
+export function githubReviewEventFromCloseOutcome(
+  outcome: OwnVerdictOutcome,
+): GithubReviewEvent | undefined {
+  if (outcome.kind === "partial") return "COMMENT";
+  if (outcome.kind !== "published") return undefined;
+  return outcome.conclusion === "failure"
+    ? "REQUEST_CHANGES"
+    : outcome.conclusion === "success"
+      ? "APPROVE"
+      : "COMMENT";
+}
+
+export function closeOutcomeForCoverage(
+  coverage: ReviewCoverage | undefined,
+  check: FindingCheck | undefined,
+): OwnVerdictOutcome {
+  if (coverage?.kind === "partial") {
+    return check?.conclusion === "failure"
+      ? { kind: "published", conclusion: "failure", blockingCount: check.blockingCount }
+      : { kind: "partial", note: coverage.note };
+  }
+  return check ? { kind: "published", ...check } : { kind: "not_published" };
+}
+
+export function ownVerdictFromSummaryDetail(
+  detail: Record<string, unknown> | null,
+): OwnVerdictOutcome {
+  if (!detail) return { kind: "not_published" };
+  const blockingCount =
+    typeof detail.ownBlockingCount === "number" &&
+    Number.isSafeInteger(detail.ownBlockingCount) &&
+    detail.ownBlockingCount >= 0
+      ? detail.ownBlockingCount
+      : 1;
+  if (
+    detail.ownCheckFailing === true &&
+    (detail.ownPartialReason === "unjudged" ||
+      detail.ownPartialReason === "unread" ||
+      detail.ownPartialReason === "specialists")
+  ) {
+    return { kind: "published", conclusion: "failure", blockingCount };
+  }
+  if (detail.ownVerdictKind === "partial") {
+    const note =
+      typeof detail.ownVerdictNote === "string" && detail.ownVerdictNote.length > 0
+        ? detail.ownVerdictNote
+        : "Partial specialist coverage.";
+    return { kind: "partial", note };
+  }
+  if (detail.ownCheckFailing === true)
+    return { kind: "published", conclusion: "failure", blockingCount };
+  if (detail.ownCheckIncomplete === true)
+    return { kind: "published", conclusion: "neutral", blockingCount: 0 };
+  return { kind: "published", conclusion: "success", blockingCount: 0 };
+}
+
+async function ensureReviewCheckRunStarted(
+  pool: Pool,
+  params: ReviewVerdictParams,
+): Promise<number | null> {
+  const existing = await getReviewCheckRunGithubId(pool, params.workItemId, params.reviewLens);
+  if (existing != null) return existing;
+  if ((await getOwnVerdictCloseRecord(pool, params))?.checkState === "skipped-for-this-run")
+    return null;
+  if (!hasAccess(params.prSurface, "checksWrite") || !hasAccess(params.prSurface, "checksRead"))
+    return null;
+
+  const name = reviewCheckRunName();
+  const slotParams = {
+    workItemId: params.workItemId,
+    resourceKey: params.resourceKey,
+    reviewLens: params.reviewLens,
+    ...leaseEpochOpt(params.leaseEpoch),
+  };
+  let reserved = await reserveReviewCheckRun(pool, {
+    ...slotParams,
+    detail: { status: "starting", headSha: params.headSha, name, externalId: params.workItemId },
+  });
+  if (!reserved) {
+    const after = await getReviewCheckRunGithubId(pool, params.workItemId, params.reviewLens);
+    if (after != null) return after;
+    const released = await releaseUnstartedReviewCheckRunReservation(pool, {
+      ...slotParams,
+      staleBefore: new Date(Date.now() - REVIEW_CHECK_RUN_RESERVATION_STALE_MS),
+    });
+    if (!released) {
+      return waitForReviewCheckRunGithubId(pool, params.workItemId, params.reviewLens);
+    }
+    reserved = await reserveReviewCheckRun(pool, {
+      ...slotParams,
+      detail: {
+        status: "starting",
+        headSha: params.headSha,
+        name,
+        externalId: params.workItemId,
+        recoveredStaleReservation: true,
+      },
+    });
+    if (!reserved) return getReviewCheckRunGithubId(pool, params.workItemId, params.reviewLens);
+  }
+
+  let check: GithubCheckRunRef;
+  const operationKey = reviewCheckOperationKey(params.workItemId);
+  try {
+    throwIfExecutionAborted(params.signal, { workItemId: params.workItemId, operationKey });
+    check = await publishOnce<GithubCheckRunRef>({
+      decodeResult: decodeCheckRef,
+      fence: fenceForEpoch(params.leaseEpoch),
+      client: pool,
+      workItemId: params.workItemId,
+      operationKey,
+      mutationKind: "github.review_check_run",
+      ...leaseEpochOpt(params.leaseEpoch),
+      detail: {
+        step: "check_run",
+        resourceKey: params.resourceKey,
+        reviewLens: params.reviewLens,
+        headSha: params.headSha,
+        externalId: params.workItemId,
+        name,
+      },
+      recover: async () => {
+        if (!hasAccess(params.prSurface, "checksRead")) {
+          throw new Error("Check acceptance cannot be read with current installation access");
+        }
+        const found = await params.prSurface.findReviewCheck(params.headSha, params.workItemId);
+        return found ? { kind: "reconciled", value: found } : { kind: "absent" };
+      },
+      isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
+      mutate: () =>
+        params.prSurface.startReviewCheck(
+          params.headSha,
+          params.workItemId,
+          "PR Agent review is in progress.",
+        ),
+    });
+  } catch (createError) {
+    await releaseUnstartedReviewCheckRunReservation(pool, slotParams);
+    if (params.signal?.aborted) throw createError;
+    logCheckRunWarning(
+      isDuplicateCheckRunCreationError(createError)
+        ? "review_check_run_start_duplicate_unresolved"
+        : "review_check_run_start_failed",
+      createError,
+      {
+        owner: params.owner,
+        repo: params.repo,
+        pr: params.prNumber,
+        reviewLens: params.reviewLens,
+        ...leaseEpochOpt(params.leaseEpoch),
+      },
+    );
+    return null;
+  }
+
+  try {
+    await recordReviewCheckRun(pool, {
+      ...slotParams,
+      githubId: check.id,
+      detail: {
+        status: "in_progress",
+        headSha: params.headSha,
+        name,
+        externalId: params.workItemId,
+        htmlUrl: check.url,
+      },
+    });
+    return check.id;
+  } catch (recordError) {
+    try {
+      await params.prSurface.finishReviewCheck({
+        checkRunId: check.id,
+        conclusion: "cancelled",
+        summary: "PR Agent could not persist this check run.",
+        name,
+      });
+    } catch (cancelError) {
+      logCheckRunWarning("review_check_run_orphan_cancel_failed", cancelError, {
+        owner: params.owner,
+        repo: params.repo,
+        pr: params.prNumber,
+        reviewLens: params.reviewLens,
+        checkRunId: check.id,
+      });
+    }
+    logWarn("review_check_run_record_failed", {
+      owner: params.owner,
+      repo: params.repo,
+      pr: params.prNumber,
+      reviewLens: params.reviewLens,
+      checkRunId: check.id,
+      message: errorMessage(recordError),
+    });
+    await releaseUnstartedReviewCheckRunReservation(pool, slotParams);
+    return null;
+  }
+}
+
+async function completeSelectedCheck(
+  client: Pool | PoolClient,
+  params: ReviewVerdictParams,
+): Promise<boolean> {
+  const record = await getOwnVerdictCloseRecord(client, params);
+  if (record?.legacyClosed || record?.checkApplied) return true;
+  if (!record?.selected || record.checkState === "skipped-for-this-run") return false;
+  const selected = record.selected;
+  const operationKey = ownVerdictCloseOperationKey(params);
+  const [parent, child] = await ownCheckCloseIntents(client, params);
+  if (acceptedIntent(parent) || acceptedIntent(child)) {
+    if (parent) {
+      await reconcileOperationIntent(client, {
+        workItemId: params.workItemId,
+        operationKey,
+        leaseEpoch: params.leaseEpoch,
+        status: "reconciled",
+        detail: { __result: null },
+      });
+    }
+    await recordOwnVerdictSurfaceApplied(client, { ...params, selected }, "check");
+    return true;
+  }
+  if (ownCheckCloseIsTerminal(parent) || ownCheckCloseIsTerminal(child)) return false;
+
+  let id =
+    record.githubId ??
+    (await getReviewCheckRunGithubId(client, params.workItemId, params.reviewLens));
+  const applicable = id != null || (await hasOwnVerdictSurfaceAcceptance(client, params, "check"));
+  if (id == null && applicable) {
+    const start = await getOperationIntent(
+      client,
+      params.workItemId,
+      reviewCheckOperationKey(params.workItemId),
+    );
+    const res = start?.detail.__result;
+    let recovered: GithubCheckRunRef | null =
+      isRecord(res) && typeof res.id === "number" && Number.isSafeInteger(res.id) && res.id > 0
+        ? { id: res.id, url: typeof res.url === "string" ? res.url : null }
+        : null;
+    if (!recovered && hasAccess(params.prSurface, "checksRead")) {
+      try {
+        recovered = await params.prSurface.findReviewCheck(params.headSha, params.workItemId);
+      } catch (error) {
+        logCheckRunWarning("review_check_run_recovery_failed", error, {
+          owner: params.owner,
+          repo: params.repo,
+          pr: params.prNumber,
+        });
+      }
+    }
+    if (recovered) {
+      await recordReviewCheckRun(client, {
+        ...params,
+        githubId: recovered.id,
+        detail: {
+          status: "in_progress",
+          headSha: params.headSha,
+          externalId: params.workItemId,
+          name: reviewCheckRunName(),
+          htmlUrl: recovered.url,
+        },
+      });
+      id = recovered.id;
+    }
+  }
+
+  const available = hasAccess(params.prSurface, "checksWrite");
+  if (!available || id == null) {
+    await recordOwnVerdictSurfaceState(
+      client,
+      { ...params, selected },
+      "check",
+      applicable ? (available ? "unresolved" : "blocked") : "skipped-for-this-run",
+    );
+    return false;
+  }
+
+  let delegated = false;
+  let provenNoAcceptance = false;
+  try {
+    await publishOnce<void>({
+      fence: fenceForEpoch(params.leaseEpoch),
+      client,
+      workItemId: params.workItemId,
+      operationKey,
+      mutationKind: "github.review_check_run_close",
+      delegation: { resourceKey: params.resourceKey, reviewLens: params.reviewLens },
+      leaseEpoch: params.leaseEpoch,
+      allowsUndefinedResult: true,
+      recover: async () =>
+        acceptedIntent(await getDelegatedOwnVerdictFinish(client, params))
+          ? { kind: "reconciled", value: undefined }
+          : { kind: "absent" },
+      isKnownNoAcceptanceError: (error) =>
+        !delegated || provenNoAcceptance || isKnownNoAcceptanceMutationError(error),
+      mutate: async () => {
+        delegated = true;
+        try {
+          await params.prSurface.finishReviewCheck({
+            checkRunId: id,
+            conclusion: selected.conclusion,
+            summary: selected.summary,
+            detailsUrl: selected.detailsUrl,
+            name: reviewCheckRunName(),
+          });
+        } catch (error) {
+          const latestChild = await getDelegatedOwnVerdictFinish(client, params);
+          provenNoAcceptance =
+            latestChild?.status === "failed" && !Object.hasOwn(latestChild.detail, "__result");
+          throw error;
+        }
+      },
+    });
+  } catch (e) {
+    logCheckRunWarning("review_check_run_complete_failed", e, {
+      owner: params.owner,
+      repo: params.repo,
+      pr: params.prNumber,
+      reviewLens: params.reviewLens,
+      checkRunId: id,
+      conclusion: selected.conclusion,
+    });
+    await recordOwnVerdictSurfaceState(client, { ...params, selected }, "check", "unresolved");
+    return false;
+  }
+
+  await recordOwnVerdictSurfaceApplied(client, { ...params, selected }, "check").catch(
+    (e: unknown) => {
+      logWarn("review_check_run_complete_record_failed", {
+        owner: params.owner,
+        repo: params.repo,
+        pr: params.prNumber,
+        reviewLens: params.reviewLens,
+        checkRunId: id,
+        conclusion: selected.conclusion,
+        message: errorMessage(e),
+      });
+    },
+  );
+  return true;
+}
+
+async function writeOwnCommitStatus(params: {
   readonly pool: Pool | PoolClient;
   readonly prSurface: PrSurface;
   readonly workItemId: string;
@@ -678,24 +656,21 @@ type OwnCommitStatusParams = {
   readonly description: string;
   readonly targetUrl?: string;
   readonly leaseEpoch?: number | null;
-};
-
-async function writeOwnCommitStatus(params: OwnCommitStatusParams) {
-  if (params.headSha === DEFERRED_HEAD_SHA || params.headSha.length === 0)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+}): Promise<boolean> {
+  if (!params.headSha || params.headSha === DEFERRED_HEAD_SHA) return false;
   const operationKey = reviewCommitStatusOperationKey(
     params.resourceKey,
     params.headSha,
     params.state,
   );
   const retained = await getOperationIntent(params.pool, params.workItemId, operationKey);
-  if (!acceptedIntent(retained) && !hasAccess(params.prSurface, "statusesWrite"))
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
   if (
     !acceptedIntent(retained) &&
-    (await hasUnresolvedDelegatedOwnStatus(params.pool, params.workItemId, operationKey))
-  )
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+    (!hasAccess(params.prSurface, "statusesWrite") ||
+      (await hasUnresolvedDelegatedOwnStatus(params.pool, params.workItemId, operationKey)))
+  ) {
+    return false;
+  }
   const status = {
     state: params.state,
     description: params.description,
@@ -718,16 +693,18 @@ async function writeOwnCommitStatus(params: OwnCommitStatusParams) {
         ...status,
       },
       recover: async () => {
-        if (acceptedIntent(retained)) return { kind: "reconciled" as const, value: undefined };
-        if (!hasAccess(params.prSurface, "statusesRead"))
+        if (acceptedIntent(retained)) return { kind: "reconciled", value: undefined };
+        if (!hasAccess(params.prSurface, "statusesRead")) {
           throw new Error(
             "Commit status acceptance cannot be read with current installation access",
           );
+        }
         if (
           params.prSurface.getReviewCommitStatuses == null &&
           params.prSurface.capabilities != null
-        )
+        ) {
           throw new Error("Statuses-only acceptance recovery is unavailable on this surface");
+        }
         const statuses =
           params.prSurface.getReviewCommitStatuses != null
             ? await params.prSurface.getReviewCommitStatuses(params.headSha)
@@ -739,14 +716,12 @@ async function writeOwnCommitStatus(params: OwnCommitStatusParams) {
             legacy.description === status.description &&
             legacy.targetUrl === (status.targetUrl ?? null),
         );
-        return found
-          ? { kind: "reconciled" as const, value: undefined }
-          : { kind: "absent" as const };
+        return found ? { kind: "reconciled", value: undefined } : { kind: "absent" };
       },
       isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
       mutate: () => params.prSurface.setReviewCommitStatus(params.headSha, status),
     });
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+    return true;
   } catch (error) {
     logWarn("review_commit_status_failed", {
       owner: params.owner,
@@ -756,17 +731,25 @@ async function writeOwnCommitStatus(params: OwnCommitStatusParams) {
       state: params.state,
       message: errorMessage(error),
     });
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+    return false;
   }
 }
 
-async function closeReviewVerdict(params: CloseReviewVerdictParams) {
+function isTerminalWorkStatus(status: WorkStatus): boolean {
+  return status !== "queued" && status !== "running";
+}
+
+async function closeReviewVerdict(
+  params: ReviewVerdictParams & {
+    readonly outcome: OwnVerdictOutcome;
+    readonly detailsUrl?: string;
+  },
+) {
   const leaseEpoch = params.leaseEpoch ?? null;
   if (leaseEpoch === null) {
     const core = await getWorkItemCore(params.pool, params.workItemId);
-    if (core == null || !isTerminalWorkStatus(core.status)) return;
+    if (!core || !isTerminalWorkStatus(core.status)) return;
   }
-
   const surfaces = ownVerdictSurfaces(params.outcome);
   await withOwnVerdictClose(params.pool, { ...params, leaseEpoch }, async (client) => {
     const statusEnabled =
@@ -779,23 +762,20 @@ async function closeReviewVerdict(params: CloseReviewVerdictParams) {
         conclusion: surfaces.checkRun,
         summary: surfaces.summary,
         ...(params.detailsUrl == null ? {} : { detailsUrl: params.detailsUrl }),
-        status: {
-          headSha: params.headSha,
-          enabled: statusEnabled,
-          state: surfaces.commitStatus,
-        },
+        status: { headSha: params.headSha, enabled: statusEnabled, state: surfaces.commitStatus },
       },
     });
-    const selected = record?.selected;
-    if (record == null || selected == null) return;
+    const selected: SelectedOwnVerdict | null | undefined = record?.selected;
+    if (!record || !selected) return;
     if (!record.checkApplied) await completeSelectedCheck(client, { ...params, leaseEpoch });
     if (
       !ownVerdictStatusApplicable(selected) ||
       record.statusApplied ||
       record.statusState === "skipped-for-this-run" ||
-      selected.status == null
-    )
+      !selected.status
+    ) {
       return;
+    }
     const applied = await writeOwnCommitStatus({
       pool: client,
       prSurface: params.prSurface,
@@ -810,9 +790,9 @@ async function closeReviewVerdict(params: CloseReviewVerdictParams) {
       targetUrl: selected.detailsUrl,
       leaseEpoch,
     });
-    if (applied)
+    if (applied) {
       await recordOwnVerdictSurfaceApplied(client, { ...params, leaseEpoch, selected }, "status");
-    else {
+    } else {
       const available = hasAccess(params.prSurface, "statusesWrite");
       const applicable = await hasOwnVerdictSurfaceAcceptance(client, params, "status");
       await recordOwnVerdictSurfaceState(
@@ -841,7 +821,7 @@ export async function closeReviewVerdictsForWorkItems(
     params.workItemIds.map(async (workItemId) => {
       try {
         const core = await getWorkItemCore(pool, workItemId);
-        if (core == null || core.type !== "review" || core.reviewLens == null) return;
+        if (!core || core.type !== "review") return;
         await reviewVerdict({
           pool,
           prSurface: params.prSurface,
@@ -868,286 +848,6 @@ export async function closeReviewVerdictsForWorkItems(
   );
 }
 
-export type TerminalOwnCheckStatus = "completed" | "failed" | "cancelled" | "superseded";
-
-export function ownCheckCloseIsTerminal(
-  intent: { readonly status: string; readonly detail: Record<string, unknown> } | null | undefined,
-) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    intent?.status === "outcome_unknown" && intent.detail.unknownResolution === "terminal",
-  );
-}
-
-export async function ownCheckCloseIntents(
-  client: Pool | PoolClient,
-  params: {
-    readonly workItemId: string;
-    readonly resourceKey: string;
-    readonly reviewLens: AnyReviewLens;
-  },
-) {
-  const parent = await getOperationIntent(
-    client,
-    params.workItemId,
-    ownVerdictCloseOperationKey(params),
-  );
-  const child = await getDelegatedOwnVerdictFinish(client, params);
-  return ((
-    pinnedReturn:
-      | readonly (
-          | { readonly status: string; readonly detail: Record<string, unknown> }
-          | null
-          | undefined
-        )[]
-      | Promise<
-          readonly (
-            | { readonly status: string; readonly detail: Record<string, unknown> }
-            | null
-            | undefined
-          )[]
-        >,
-  ) => pinnedReturn)([parent, child]);
-}
-
-function isStoredStatusApplicable(status: unknown) {
-  if (!isRecord(status) || status.enabled !== true) return false;
-  const { headSha } = status;
-  return typeof headSha === "string" && headSha.length > 0 && headSha !== DEFERRED_HEAD_SHA;
-}
-
-export function isOwnCheckOpen(
-  detail: Record<string, unknown> | null,
-  closeIntents?: readonly (
-    | { readonly status: string; readonly detail: Record<string, unknown> }
-    | null
-    | undefined
-  )[],
-) {
-  if (closeIntents?.some((intent) => ownCheckCloseIsTerminal(intent)))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (detail == null) return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  if (isRecord(detail.selectedOwnVerdict)) {
-    const checkResolved =
-      detail.ownCheckApplied === true || detail.ownCheckState === "skipped-for-this-run";
-    const statusApplicable = isStoredStatusApplicable(detail.selectedOwnVerdict.status);
-    const statusResolved =
-      !statusApplicable ||
-      detail.ownStatusApplied === true ||
-      detail.ownStatusState === "skipped-for-this-run";
-    return ((pinnedReturn: boolean) => pinnedReturn)(!checkResolved || !statusResolved);
-  }
-  if (detail.status === "in_progress") return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    typeof detail.conclusion !== "string" || detail.conclusion.length === 0,
-  );
-}
-
-export function asTerminalOwnCheckStatus(status: string) {
-  switch (status) {
-    case "completed":
-    case "failed":
-    case "cancelled":
-    case "superseded":
-      return ((pinnedReturn: TerminalOwnCheckStatus | null) => pinnedReturn)(status);
-    default:
-      return ((pinnedReturn: TerminalOwnCheckStatus | null) => pinnedReturn)(null);
-  }
-}
-
-function storedBlockingCount(detail: Record<string, unknown>) {
-  const count = detail.ownBlockingCount;
-  return ((pinnedReturn: number) => pinnedReturn)(
-    typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : 1,
-  );
-}
-
-export function summaryCommentVerdictMeta(params: {
-  readonly kind: "published" | "partial";
-  readonly note?: string;
-  readonly conclusion: FindingCheckConclusion;
-  readonly partialReason?: "unjudged" | "specialists" | "unread";
-  readonly blockingCount?: number;
-  readonly checkFailSeverity: "P0" | "P1" | "P2" | "P3";
-}) {
-  const check = {
-    ownCheckFailing: params.conclusion === "failure",
-    ...(params.conclusion === "neutral" ? { ownCheckIncomplete: true as const } : {}),
-    ...(params.blockingCount != null &&
-    Number.isSafeInteger(params.blockingCount) &&
-    params.blockingCount >= 0
-      ? { ownBlockingCount: params.blockingCount }
-      : {}),
-  };
-  const recorded = { ...check, ownCheckFailSeverity: params.checkFailSeverity };
-  if (params.kind === "partial") {
-    return ((pinnedReturn: {
-      readonly ownVerdictKind: "published" | "partial";
-      readonly ownVerdictNote?: string;
-      readonly ownPartialReason?: "unjudged" | "specialists" | "unread";
-      readonly ownCheckFailing: boolean;
-      readonly ownCheckIncomplete?: true;
-      readonly ownBlockingCount?: number;
-      readonly ownCheckFailSeverity: "P0" | "P1" | "P2" | "P3";
-    }) => pinnedReturn)({
-      ownVerdictKind: "partial",
-      ...(params.note != null && params.note.length > 0 ? { ownVerdictNote: params.note } : {}),
-      ...(params.partialReason != null ? { ownPartialReason: params.partialReason } : {}),
-      ...recorded,
-    });
-  }
-  return ((pinnedReturn: {
-    readonly ownVerdictKind: "published" | "partial";
-    readonly ownVerdictNote?: string;
-    readonly ownPartialReason?: "unjudged" | "specialists" | "unread";
-    readonly ownCheckFailing: boolean;
-    readonly ownCheckIncomplete?: true;
-    readonly ownBlockingCount?: number;
-    readonly ownCheckFailSeverity: "P0" | "P1" | "P2" | "P3";
-  }) => pinnedReturn)({
-    ownVerdictKind: "published",
-    ...(params.partialReason != null ? { ownPartialReason: params.partialReason } : {}),
-    ...recorded,
-  });
-}
-
-export type GithubReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
-
-export function githubReviewEventFromCloseOutcome(outcome: OwnVerdictOutcome) {
-  switch (outcome.kind) {
-    case "published":
-      switch (outcome.conclusion) {
-        case "failure":
-          return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)("REQUEST_CHANGES");
-        case "success":
-          return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)("APPROVE");
-        case "neutral":
-          return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)("COMMENT");
-        default: {
-          const _exhaustive: never = outcome.conclusion;
-          return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)(_exhaustive);
-        }
-      }
-    case "partial":
-      return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)("COMMENT");
-    case "cancelled":
-    case "superseded":
-    case "stale_head":
-    case "crashed":
-    case "not_published":
-      return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)(undefined);
-    default: {
-      const _exhaustive: never = outcome;
-      return ((pinnedReturn: GithubReviewEvent | undefined) => pinnedReturn)(_exhaustive);
-    }
-  }
-}
-
-export function closeOutcomeForCoverage(
-  coverage: ReviewCoverage | undefined,
-  check: FindingCheck | undefined,
-) {
-  if (coverage?.kind === "partial") {
-    if (check?.conclusion === "failure") {
-      return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({
-        kind: "published",
-        conclusion: "failure",
-        blockingCount: check.blockingCount,
-      });
-    }
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({
-      kind: "partial",
-      note: coverage.note,
-    });
-  }
-  if (check != null)
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({ kind: "published", ...check });
-  return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({ kind: "not_published" });
-}
-
-export function ownVerdictFromSummaryDetail(detail: Record<string, unknown> | null) {
-  if (detail == null)
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({ kind: "not_published" });
-  if (
-    (detail.ownPartialReason === "unjudged" ||
-      detail.ownPartialReason === "unread" ||
-      detail.ownPartialReason === "specialists") &&
-    detail.ownCheckFailing === true
-  ) {
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({
-      kind: "published",
-      conclusion: "failure",
-      blockingCount: storedBlockingCount(detail),
-    });
-  }
-  if (detail.ownVerdictKind === "partial") {
-    const note =
-      typeof detail.ownVerdictNote === "string" && detail.ownVerdictNote.length > 0
-        ? detail.ownVerdictNote
-        : "Partial specialist coverage.";
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({ kind: "partial", note });
-  }
-  if (detail.ownCheckFailing === true)
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({
-      kind: "published",
-      conclusion: "failure",
-      blockingCount: storedBlockingCount(detail),
-    });
-  if (detail.ownCheckIncomplete === true)
-    return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({
-      kind: "published",
-      conclusion: "neutral",
-      blockingCount: 0,
-    });
-  return ((pinnedReturn: OwnVerdictOutcome) => pinnedReturn)({
-    kind: "published",
-    conclusion: "success",
-    blockingCount: 0,
-  });
-}
-
-async function resolveOwnVerdictForTerminalReview(params: {
-  readonly pool: Pool;
-  readonly workItemId: string;
-  readonly resourceKey: string;
-  readonly reviewLens: AnyReviewLens;
-  readonly status: TerminalOwnCheckStatus;
-}) {
-  switch (params.status) {
-    case "failed":
-      return ((pinnedReturn: OwnVerdictOutcome | Promise<OwnVerdictOutcome>) => pinnedReturn)({
-        kind: "crashed",
-      });
-    case "cancelled":
-      return ((pinnedReturn: OwnVerdictOutcome | Promise<OwnVerdictOutcome>) => pinnedReturn)({
-        kind: "cancelled",
-      });
-    case "superseded":
-      return ((pinnedReturn: OwnVerdictOutcome | Promise<OwnVerdictOutcome>) => pinnedReturn)({
-        kind: "superseded",
-      });
-    case "completed": {
-      const summary = await createPublishContext(params.pool, {
-        workItemId: params.workItemId,
-        resourceKey: params.resourceKey,
-        reviewLens: params.reviewLens,
-      }).completed("summary_comment");
-      if (summary == null)
-        return ((pinnedReturn: OwnVerdictOutcome | Promise<OwnVerdictOutcome>) => pinnedReturn)({
-          kind: "not_published",
-        });
-      return ((pinnedReturn: OwnVerdictOutcome | Promise<OwnVerdictOutcome>) => pinnedReturn)(
-        ownVerdictFromSummaryDetail(summary),
-      );
-    }
-    default: {
-      const _exhaustive: never = params.status;
-      return ((pinnedReturn: OwnVerdictOutcome | Promise<OwnVerdictOutcome>) => pinnedReturn)(
-        _exhaustive,
-      );
-    }
-  }
-}
-
 export function reviewVerdict(params: ReviewVerdictParams) {
   const detailsUrl = async () =>
     reviewCheckDetailsUrl(
@@ -1162,22 +862,23 @@ export function reviewVerdict(params: ReviewVerdictParams) {
     await closeReviewVerdict({ ...params, outcome, detailsUrl: await detailsUrl() });
   };
   return {
-    async pending() {
+    async pending(): Promise<number | null> {
       const checkId = await ensureReviewCheckRunStarted(params.pool, params);
-      if (params.commitStatusEnabled)
+      if (params.commitStatusEnabled) {
         await writeOwnCommitStatus({
           ...params,
           state: "pending",
           description: "PR Agent review is in progress.",
           targetUrl: await detailsUrl(),
         });
-      return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(checkId);
+      }
+      return checkId;
     },
     close,
     async repairIfOpen() {
       const record = await getOwnVerdictCloseRecord(params.pool, params);
       if (record?.legacyClosed) return;
-      if (record?.selected != null) {
+      if (record?.selected) {
         const checkResolved = record.checkApplied || record.checkState === "skipped-for-this-run";
         const statusResolved =
           !ownVerdictStatusApplicable(record.selected) ||
@@ -1190,12 +891,148 @@ export function reviewVerdict(params: ReviewVerdictParams) {
         resourceKey: params.resourceKey,
         reviewLens: params.reviewLens,
       }).completed("check_run");
-      const closeIntents = await ownCheckCloseIntents(params.pool, params);
-      if (record?.selected == null && !isOwnCheckOpen(detail, closeIntents)) return;
+      if (
+        !record?.selected &&
+        !isOwnCheckOpen(detail, await ownCheckCloseIntents(params.pool, params))
+      ) {
+        return;
+      }
       const core = await getWorkItemCore(params.pool, params.workItemId);
-      const status = core == null ? null : asTerminalOwnCheckStatus(core.status);
-      if (status == null) return;
-      await close(await resolveOwnVerdictForTerminalReview({ ...params, status }));
+      const status = core ? asTerminalOwnCheckStatus(core.status) : null;
+      if (!status) return;
+      const outcome: OwnVerdictOutcome =
+        status === "failed"
+          ? { kind: "crashed" }
+          : status === "cancelled"
+            ? { kind: "cancelled" }
+            : status === "superseded"
+              ? { kind: "superseded" }
+              : ownVerdictFromSummaryDetail(
+                  await createPublishContext(params.pool, {
+                    workItemId: params.workItemId,
+                    resourceKey: params.resourceKey,
+                    reviewLens: params.reviewLens,
+                  }).completed("summary_comment"),
+                );
+      await close(outcome);
     },
   };
+}
+
+export function verificationReviewEvent(
+  check: FindingCheck,
+  standing: "APPROVED" | "CHANGES_REQUESTED" | undefined,
+): GithubReviewEvent | undefined {
+  if (check.conclusion === "success" && standing === "CHANGES_REQUESTED") return "APPROVE";
+  if (check.conclusion === "failure" && standing === "APPROVED") return "REQUEST_CHANGES";
+  return undefined;
+}
+
+function everyOwnedReviewThreadResolved(inventory: FindingInventory): boolean {
+  for (const f of inventory.findings.values()) {
+    if (f.source === "thread" && f.state === "open") return false;
+  }
+  return inventory.sameIdCopies.every((c) => !(c.source === "thread" && c.state === "open"));
+}
+
+export async function refreshReviewVerdictAfterVerification(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly prSurface: PrSurface;
+  readonly workItemId: string;
+  readonly resourceKey: string;
+  readonly headSha: string;
+  readonly leaseEpoch: number | null;
+  readonly canPublish: () => Promise<boolean>;
+  readonly degradation: readonly VerificationDegradationReason[];
+}) {
+  const { prSurface, pool, resourceKey, workItemId } = params;
+  const skip = (reason: string) => {
+    logInfo("verification_review_verdict_skipped", { workItemId, resourceKey, reason });
+  };
+  try {
+    await threadMutationLock(
+      pool,
+      resourceKey,
+    )(async () => {
+      if (!(await params.canPublish())) return;
+      if (await getActiveReviewWorkItem(pool, resourceKey)) {
+        skip("active_review");
+        return;
+      }
+      const inventory = await loadFindingInventory(prSurface, {
+        renames: new Map(),
+        deletedPaths: new Set(),
+      });
+      const check = findingCheck(
+        buildFindingView(inventory, { kind: "not_reviewed" }, params.cfg.review.checkFailSeverity),
+      );
+      const copyBlocks = inventory.sameIdCopies.some(
+        (c) =>
+          c.state === "open" &&
+          c.source === "thread" &&
+          c.severity !== "unknown" &&
+          isCheckFailingSeverity(c.severity, params.cfg.review.checkFailSeverity),
+      );
+      const conclusion = copyBlocks ? "failure" : check.conclusion;
+      if (conclusion === "neutral") {
+        skip(`inventory_${inventory.completeness}`);
+        return;
+      }
+      const [botLogin, reviews] = await Promise.all([
+        prSurface.getBotLogin(),
+        prSurface.listPullRequestReviews(),
+      ]);
+      const standing = reviews.findLast(
+        (r) =>
+          r.authorLogin === botLogin && (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED"),
+      )?.state;
+      const event = verificationReviewEvent(
+        { conclusion, blockingCount: check.blockingCount },
+        standing === "APPROVED" || standing === "CHANGES_REQUESTED" ? standing : undefined,
+      );
+      const degradedApprove =
+        event === "APPROVE" &&
+        everyOwnedReviewThreadResolved(inventory) &&
+        params.degradation.every((r) => DEGRADED_APPROVE_REASONS.has(r));
+      const degradedRequestChanges =
+        event === "REQUEST_CHANGES" &&
+        params.degradation.every((r) => r === "thread_resolution_degraded");
+      if (params.degradation.length > 0 && !degradedApprove && !degradedRequestChanges) {
+        logInfo("verification_review_verdict_skipped", {
+          workItemId,
+          resourceKey,
+          reason: "verification_degraded",
+          degradation: params.degradation,
+        });
+        return;
+      }
+      if (!event || !(await params.canPublish())) return;
+      if (await getActiveReviewWorkItem(pool, resourceKey)) {
+        skip("active_review");
+        return;
+      }
+      await publishReviewVerdictEvent({
+        prSurface,
+        event,
+        blockingCount: check.blockingCount,
+        summaryUrl: inventory.summaryUrl,
+        headSha: params.headSha,
+        workItemId,
+        pool,
+        leaseEpoch: params.leaseEpoch,
+        operationKey: `verification:verdict_review:${workItemId}:${params.headSha}:${event}`,
+      });
+    });
+  } catch (error) {
+    if (isAppError(error) && error.code === "agent_work.thread_mutation_lock_timeout") {
+      skip(error.code);
+      return;
+    }
+    logWarn("verification_review_verdict_failed", {
+      workItemId,
+      resourceKey,
+      message: errorMessage(error),
+    });
+  }
 }

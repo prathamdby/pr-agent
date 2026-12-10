@@ -4,8 +4,8 @@ import {
   listPullRequestFilesPaginated,
   type PullRequestForFileList,
 } from "../src/github/listPullRequestFiles.ts";
-import { installationOctokit } from "../src/github/appAuth.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import type { installationOctokit } from "../src/github/appAuth.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 function makeOctokitStub(pullsListFiles: ReturnType<typeof vi.fn>) {
   return {

@@ -16,7 +16,7 @@ import {
   reserveReviewCheckRun,
 } from "../src/agentWork/publishRecordRepository.ts";
 import { getWorkItem } from "../src/agentWork/workItemStateRepository.ts";
-import { WorkItemPayloadValidationError } from "../src/agentWork/workItemPayloadSchema.ts";
+import { WorkItemPayloadValidationError } from "../src/agentWork/workItemStateRepository.ts";
 
 const pool = {} as Pool;
 

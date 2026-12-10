@@ -4,41 +4,37 @@ const adminUrlEnv = "PR_AGENT_INTEGRATION_ADMIN_URL";
 
 export const integrationWorkerCount = Math.min(availableParallelism(), 4);
 
-function assertPlainIdent(name: string) {
+function assertPlainIdent(name: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 63) {
     throw new Error(`refusing database name ${name}`);
   }
-  return ((pinnedReturn: string) => pinnedReturn)(name);
+  return name;
 }
 
-export function quoteDatabaseIdent(name: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`"${assertPlainIdent(name)}"`);
+export function quoteDatabaseIdent(name: string): string {
+  return `"${assertPlainIdent(name)}"`;
 }
 
-export function databaseNameFromUrl(connectionString: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    assertPlainIdent(decodeURIComponent(new URL(connectionString).pathname.replace(/^\//, ""))),
+export function databaseNameFromUrl(connectionString: string): string {
+  return assertPlainIdent(
+    decodeURIComponent(new URL(connectionString).pathname.replace(/^\//, "")),
   );
 }
 
-export function workerDatabaseName(baseName: string, poolId: number) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    assertPlainIdent(`${assertPlainIdent(baseName)}_w${poolId}`),
-  );
+export function workerDatabaseName(baseName: string, poolId: number): string {
+  return assertPlainIdent(`${assertPlainIdent(baseName)}_w${poolId}`);
 }
 
-export function connectionStringForDatabase(connectionString: string, database: string) {
+export function connectionStringForDatabase(connectionString: string, database: string): string {
   const url = new URL(connectionString);
   url.pathname = `/${assertPlainIdent(database)}`;
-  return ((pinnedReturn: string) => pinnedReturn)(url.toString());
+  return url.toString();
 }
 
-export function workerDatabaseNames(connectionString: string) {
+export function workerDatabaseNames(connectionString: string): string[] {
   const base = databaseNameFromUrl(connectionString);
-  return ((pinnedReturn: string[]) => pinnedReturn)(
-    Array.from({ length: integrationWorkerCount }, (_, index) =>
-      workerDatabaseName(base, index + 1),
-    ),
+  return Array.from({ length: integrationWorkerCount }, (_, index) =>
+    workerDatabaseName(base, index + 1),
   );
 }
 

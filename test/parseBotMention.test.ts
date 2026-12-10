@@ -3,7 +3,7 @@ import {
   botMentionLogins,
   commentMentionsBot,
   stripBotMentions,
-} from "../src/commands/parseBotMention.ts";
+} from "../src/commands/parseCommand.ts";
 
 const BOT_LOGIN = "pr-agent[bot]";
 

@@ -4,7 +4,7 @@ import type { JobWithMetadata, PgBoss } from "pg-boss";
 import { type Config, REVIEW_CANCEL_POLL_INTERVAL_MS } from "../settings/index.ts";
 import { AppError } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
-import { isKnownNoAcceptanceMutationError } from "../github/mutationErrorContract.ts";
+import { isKnownNoAcceptanceMutationError } from "../github/githubErrors.ts";
 import type { PrSurfaceMutation, PrSurfaceMutationBoundary } from "../github/prSurface.ts";
 import { inTransaction } from "../db/postgres.ts";
 import {
@@ -32,7 +32,7 @@ import {
   type WorkAttemptResult,
   type WorkClaim,
 } from "./workItemStateRepository.ts";
-import { errorCode, errorMessage } from "../errors/errorMessage.ts";
+import { errorCode, errorMessage } from "../errors/appError.ts";
 import type { WorkExecutionStopReason } from "../analytics/workCompleted.ts";
 import { fenceForEpoch } from "./writeFence.ts";
 
@@ -45,7 +45,7 @@ export function startLeaseRenewal(
   workItemId: string,
   leaseEpoch: number,
   onLost: () => void,
-) {
+): () => void {
   const timer = setInterval(() => {
     void renewPrActorLease(pool, {
       ...key,
@@ -77,7 +77,9 @@ export function startLeaseRenewal(
     );
   }, cfg.queue.prActorLeaseRenewalIntervalSeconds * 1000);
   timer.unref();
-  return ((pinnedReturn: () => void) => pinnedReturn)(() => clearInterval(timer));
+  return () => {
+    clearInterval(timer);
+  };
 }
 
 export function startCancelObserve(params: {
@@ -85,18 +87,19 @@ export function startCancelObserve(params: {
   readonly workItemId: string;
   readonly leaseEpoch: number;
   readonly abort: (reason: "cancellation_observed" | "lease_lost") => void;
-}) {
+}): () => void {
   let stopped = false;
+  const isStopped = (): boolean => stopped;
   let timer: ReturnType<typeof setInterval> | undefined;
 
   const tick = async () => {
-    if (stopped) return;
+    if (isStopped()) return;
     try {
       const [skip, held] = await Promise.all([
         shouldSkipWork(params.pool, { id: params.workItemId }),
         isPrActorLeaseHeld(params.pool, params.workItemId, params.leaseEpoch),
       ]);
-      if (stopped) return;
+      if (isStopped()) return;
       if (!skip && held) return;
       stopped = true;
       if (timer) clearInterval(timer);
@@ -111,18 +114,19 @@ export function startCancelObserve(params: {
   };
 
   void tick();
-  timer = setInterval(() => {
+  const interval = setInterval(() => {
     void tick();
   }, REVIEW_CANCEL_POLL_INTERVAL_MS);
-  timer.unref();
-  return ((pinnedReturn: () => void) => pinnedReturn)(() => {
+  timer = interval;
+  interval.unref();
+  return () => {
     stopped = true;
-    if (timer) clearInterval(timer);
-  });
+    clearInterval(interval);
+  };
 }
 
-export function isPostgresDeadlockError(error: unknown) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(errorCode(error) === "40P01");
+export function isPostgresDeadlockError(error: unknown): boolean {
+  return errorCode(error) === "40P01";
 }
 
 type AtomicClaimResult =
@@ -144,51 +148,44 @@ export async function acquireAndClaimWorkItem(params: {
   readonly priority?: number;
   readonly seededLiveHop: boolean;
   readonly transact?: <R>(fn: (client: PoolClient) => Promise<R>) => Promise<R>;
-}) {
+}): Promise<AtomicClaimResult> {
   const transact = params.transact ?? ((fn) => inTransaction(params.pool, fn));
-  const attempt = async () =>
-    ((pinnedReturn: AtomicClaimResult | Promise<AtomicClaimResult>) => pinnedReturn)(
-      transact(async (client) => {
-        const acquisition = await acquirePrActorLease(client, {
-          ...params.leaseKey,
-          workItemId: params.core.id,
-          holderId: leaseHolderId,
-          ttlSeconds: params.ttlSeconds,
-        });
-        if (!acquisition.acquired) {
-          if (!params.seededLiveHop) {
-            await armLeaseWatchdogHop(params.boss, {
-              queue: params.queue,
-              data: { workItemId: params.core.id },
-              singletonKey: params.core.id,
-              priority: params.priority,
-              groupId: installationGroupId(params.core.installationId),
-              workItemId: params.core.id,
-              onSendFailure: "throw",
-            });
-          }
-          return acquisition;
-        }
-        const claimed = await claimWorkForExecution(client, params.core.id, acquisition.leaseEpoch);
-        if (!claimed) {
-          await releasePrActorLease(client, {
-            ...params.leaseKey,
-            leaseEpoch: acquisition.leaseEpoch,
+  const attempt = async (): Promise<AtomicClaimResult> =>
+    transact(async (client) => {
+      const acquisition = await acquirePrActorLease(client, {
+        ...params.leaseKey,
+        workItemId: params.core.id,
+        holderId: leaseHolderId,
+        ttlSeconds: params.ttlSeconds,
+      });
+      if (!acquisition.acquired) {
+        if (!params.seededLiveHop) {
+          await armLeaseWatchdogHop(params.boss, {
+            queue: params.queue,
+            data: { workItemId: params.core.id },
+            singletonKey: params.core.id,
+            priority: params.priority,
+            groupId: installationGroupId(params.core.installationId),
+            workItemId: params.core.id,
+            onSendFailure: "throw",
           });
-          return null;
         }
-        return { ...acquisition, claimed };
-      }),
-    );
+        return acquisition;
+      }
+      const claimed = await claimWorkForExecution(client, params.core.id, acquisition.leaseEpoch);
+      if (!claimed) {
+        await releasePrActorLease(client, {
+          ...params.leaseKey,
+          leaseEpoch: acquisition.leaseEpoch,
+        });
+        return null;
+      }
+      return { ...acquisition, claimed };
+    });
   try {
-    return ((pinnedReturn: AtomicClaimResult | Promise<AtomicClaimResult>) => pinnedReturn)(
-      await attempt(),
-    );
+    return await attempt();
   } catch (error) {
-    if (isPostgresDeadlockError(error))
-      return ((pinnedReturn: AtomicClaimResult | Promise<AtomicClaimResult>) => pinnedReturn)(
-        attempt(),
-      );
+    if (isPostgresDeadlockError(error)) return attempt();
     throw error;
   }
 }
@@ -200,7 +197,7 @@ export function createLeaseMutationBoundary(params: {
   readonly leaseEpoch: number;
   readonly signal: AbortSignal;
   readonly checkCancellation?: boolean;
-}) {
+}): PrSurfaceMutationBoundary {
   async function assertNotCancelled(operationKey: string) {
     if (
       params.checkCancellation !== false &&
@@ -215,7 +212,7 @@ export function createLeaseMutationBoundary(params: {
     }
   }
 
-  return ((pinnedReturn: PrSurfaceMutationBoundary) => pinnedReturn)({
+  return {
     signal: params.signal,
     confirmLeaseHeld: () =>
       assertPrActorLeaseHeld(params.pool, params.workItemId, params.leaseEpoch),
@@ -249,7 +246,7 @@ export function createLeaseMutationBoundary(params: {
         },
       });
     },
-  });
+  };
 }
 
 export type LeasedExecutionRuntime = {
@@ -294,7 +291,9 @@ export type LeasedExecution = {
   release(): Promise<void>;
 };
 
-export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
+export async function openLeasedExecution(
+  params: OpenLeasedExecutionParams,
+): Promise<LeasedExecution | undefined> {
   const { cfg, pool, boss, job, type, core, runtime } = params;
   const jobSignal = job.signal;
   let leaseEpoch: number | null = null;
@@ -313,9 +312,7 @@ export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
         workItemId: core.id,
         status: core.status,
       });
-      return ((
-        pinnedReturn: (LeasedExecution | undefined) | Promise<LeasedExecution | undefined>,
-      ) => pinnedReturn)(undefined);
+      return undefined;
     }
     const key: PrActorLeaseKey = { resourceKey: core.resourceKey, workType: type };
     let seededLiveHop = false;
@@ -348,10 +345,7 @@ export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
       seededLiveHop,
       transact: (fn) => runtime.transaction(pool, fn),
     });
-    if (atomic == null)
-      return ((
-        pinnedReturn: (LeasedExecution | undefined) | Promise<LeasedExecution | undefined>,
-      ) => pinnedReturn)(undefined);
+    if (atomic == null) return undefined;
     if (!atomic.acquired) {
       logInfo("pr_actor_lease_unavailable", {
         type,
@@ -360,9 +354,7 @@ export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
         heldByWorkItemId: atomic.heldByWorkItemId,
         leaseEpoch: atomic.leaseEpoch,
       });
-      return ((
-        pinnedReturn: (LeasedExecution | undefined) | Promise<LeasedExecution | undefined>,
-      ) => pinnedReturn)(undefined);
+      return undefined;
     }
     const epoch = atomic.leaseEpoch;
     leaseKey = key;
@@ -384,19 +376,14 @@ export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
     });
   } else {
     const claimed = await claimWorkForExecution(pool, core.id);
-    if (!claimed)
-      return ((
-        pinnedReturn: (LeasedExecution | undefined) | Promise<LeasedExecution | undefined>,
-      ) => pinnedReturn)(undefined);
+    if (!claimed) return undefined;
     claim = claimed;
   }
 
-  const owns = async () =>
-    ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-      leaseEpoch == null || (await isPrActorLeaseHeld(pool, core.id, leaseEpoch)),
-    );
+  const owns = async (): Promise<boolean> =>
+    leaseEpoch == null || (await isPrActorLeaseHeld(pool, core.id, leaseEpoch));
 
-  const requireLeaseEpoch = (itemId: string) => {
+  const requireLeaseEpoch = (itemId: string): number => {
     if (leaseEpoch == null) {
       throw new AppError({
         domain: "agent_work",
@@ -405,11 +392,10 @@ export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
         context: { workItemId: itemId },
       });
     }
-    return ((pinnedReturn: number) => pinnedReturn)(leaseEpoch);
+    return leaseEpoch;
   };
 
-  return ((pinnedReturn: (LeasedExecution | undefined) | Promise<LeasedExecution | undefined>) =>
-    pinnedReturn)({
+  return {
     leaseEpoch,
     claim,
     signal,
@@ -493,5 +479,5 @@ export async function openLeasedExecution(params: OpenLeasedExecutionParams) {
         });
       }
     },
-  });
+  };
 }

@@ -36,7 +36,6 @@ Product terms used across code, prompts, and docs.
 - **Triage bulk apply**. Triage run committing and pushing approved preview hunks.
 - **Writable PR checkout**. Isolated full Git clone where triage commits and pushes fixes.
 - **Local PR workspace**. Temporary head checkout paired with cached diff metadata.
-- **Code Mode**. Sandboxed JavaScript cell exposing governed workspace tools.
 - **PR repository view cache**. Reference-counted checkout cache shared per head commit.
 - **Approval-gated review**. Mode holding untrusted fork pull requests until approved.
 - **Awaiting approval**. Durable record and notice for an untrusted pull request.
@@ -46,7 +45,6 @@ Product terms used across code, prompts, and docs.
 - **Specialist brief**. Recon handoff carrying intent, risks, file map, and focus.
 - **Risk map**. Recon hypotheses steering specialist focus without authority.
 - **Specialist report**. Candidate findings submitted by a specialist as untrusted evidence.
-- **Validated review artifact**. Redacted stage output saved so restarts skip finished work.
 - **Causal-publication contract**. Bar requiring an evidenced defect, trigger, impact, and fix.
 - **Thread batch**. Incremental comment review publishing judged inline findings.
 - **Specialist tick**. Progress-comment edit updating a settled specialist row.

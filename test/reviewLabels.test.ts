@@ -6,7 +6,7 @@ import {
   labelsAlreadySynced,
   reviewLabelsFromPayload,
   syncReviewLabels,
-} from "../src/review/run/reviewLabels.ts";
+} from "../src/review/run/reviewRender.ts";
 
 const basePayload = makeReviewPayload();
 

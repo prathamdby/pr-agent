@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeTestConfig } from "./helpers/config.ts";
-import { agentAuditRecordFromLifecycleEvent } from "../src/agent/runtime/agentAudit.ts";
-import { sanitizeAgentLifecycleEvent } from "../src/agent/runtime/lifecycleSanitizer.ts";
+import { sanitizeAgentLifecycleEvent } from "../src/agent/runtime/agentEvents.ts";
 
 const analyticsMocks = vi.hoisted(() => ({
   captureEvent: vi.fn(),
@@ -37,10 +36,10 @@ vi.mock("../src/agentWork/agentEventsRepository.ts", async (importOriginal) => {
 
 import {
   createDurableLifecycleEventSink,
-  lifecycleAuditToInsertRow,
+  lifecycleEventToInsertRow,
   safeEmitPublishEvent,
   type AgentEventsContext,
-} from "../src/agent/runtime/agentEventSink.ts";
+} from "../src/agent/runtime/agentEvents.ts";
 import {
   llmSpanFromSession,
   projectWorkSpanToAgentEventRow,
@@ -225,9 +224,10 @@ describe("sanitizeAgentLifecycleEvent", () => {
   });
 });
 
-describe("agentAuditRecordFromLifecycleEvent", () => {
-  it("derives metadata-only audit records without content fields", () => {
-    const record = agentAuditRecordFromLifecycleEvent(
+describe("lifecycleEventToInsertRow", () => {
+  it("derives metadata-only audit rows without content fields", () => {
+    const row = lifecycleEventToInsertRow(
+      { pool: {} as AgentEventsContext["pool"], ...spanContext },
       {
         kind: "failure",
         role: "specialist",
@@ -240,70 +240,22 @@ describe("agentAuditRecordFromLifecycleEvent", () => {
         failureDomain: "provider",
         errorKind: "rate_limit",
       },
-      () => new Date("2026-07-23T00:00:00.000Z"),
     );
-    expect(record).toEqual({
-      source: "agent_lifecycle",
-      kind: "failure",
-      role: "specialist",
+    expect(row).toMatchObject({
+      eventKind: "failure",
+      sessionRole: "specialist",
       phase: "specialist",
       checkpointId: "cp-9",
       provider: "openai",
       model: "gpt-4o-mini",
       ok: false,
       failureCode: "provider.rate_limit",
-      failureDomain: "provider",
-      errorKind: "rate_limit",
-      recordedAt: "2026-07-23T00:00:00.000Z",
+      detail: {
+        failureDomain: "provider",
+        errorKind: "rate_limit",
+      },
     });
-    expect(JSON.stringify(record)).not.toMatch(/prompt|reasoning|sk-|diff|toolCall/i);
-  });
-
-  it("allows sanitized execution outcome events without source or arguments", () => {
-    const event = sanitizeAgentLifecycleEvent({
-      kind: "execution",
-      role: "ask",
-      provider: "openai",
-      model: "gpt-4o-mini",
-      outcome: "execution_failure",
-      errorCode: "syntax_error",
-      durationMs: 12,
-      admittedHostCalls: 0,
-      completedHostCalls: 0,
-      transferredBytes: 0,
-      outputBytes: 8,
-      terminationReason: "syntax_error",
-    });
-    expect(event).toEqual({
-      kind: "execution",
-      role: "ask",
-      provider: "openai",
-      model: "gpt-4o-mini",
-      outcome: "execution_failure",
-      errorCode: "syntax_error",
-      durationMs: 12,
-      admittedHostCalls: 0,
-      completedHostCalls: 0,
-      transferredBytes: 0,
-      outputBytes: 8,
-      terminationReason: "syntax_error",
-    });
-    expect(
-      sanitizeAgentLifecycleEvent({
-        kind: "execution",
-        role: "ask",
-        provider: "openai",
-        model: "gpt-4o-mini",
-        outcome: "success",
-        durationMs: 1,
-        admittedHostCalls: 0,
-        completedHostCalls: 0,
-        transferredBytes: 0,
-        outputBytes: 0,
-        terminationReason: "success",
-        arguments: { code: "secret" },
-      }),
-    ).toBeNull();
+    expect(JSON.stringify(row.detail)).not.toMatch(/prompt|reasoning|sk-|diff|toolCall/i);
   });
 });
 
@@ -511,9 +463,13 @@ describe("cache token telemetry round-trip", () => {
         ...cacheTokens,
       }),
     );
-    expect(event?.kind === "usage" ? agentAuditRecordFromLifecycleEvent(event) : null).toEqual(
-      expect.objectContaining(cacheTokens),
-    );
+    const rowContext: AgentEventsContext = {
+      pool: {} as AgentEventsContext["pool"],
+      ...spanContext,
+    };
+    expect(
+      event?.kind === "usage" ? lifecycleEventToInsertRow(rowContext, event).detail : null,
+    ).toEqual(expect.objectContaining(cacheTokens));
     const completion = sanitizeAgentLifecycleEvent({
       kind: "completion",
       role: "orchestrator",
@@ -527,7 +483,9 @@ describe("cache token telemetry round-trip", () => {
       ...cacheTokens,
     });
     expect(
-      completion?.kind === "completion" ? agentAuditRecordFromLifecycleEvent(completion) : null,
+      completion?.kind === "completion"
+        ? lifecycleEventToInsertRow(rowContext, completion).detail
+        : null,
     ).toEqual(expect.objectContaining(cacheTokens));
   });
 
@@ -545,12 +503,11 @@ describe("cache token telemetry round-trip", () => {
       ...cacheTokens,
     });
     if (completion?.kind !== "completion") throw new Error("expected a completion event");
-    const record = agentAuditRecordFromLifecycleEvent(completion);
     const rowContext: AgentEventsContext = {
       pool: {} as AgentEventsContext["pool"],
       ...spanContext,
     };
-    const row = lifecycleAuditToInsertRow(rowContext, record, completion.role);
+    const row = lifecycleEventToInsertRow(rowContext, completion);
     expect(row.detail).toEqual(expect.objectContaining(cacheTokens));
   });
 

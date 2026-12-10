@@ -1,41 +1,61 @@
-import { type Config, MAX_TOOL_ROUNDS, VALIDATION_REPAIR_ROUNDS } from "../../settings/index.ts";
-import { AppError } from "../../errors/appError.ts";
-import type { AgentEventsContext } from "../../agent/runtime/agentEventSink.ts";
-import { emitWorkSpan, safeEmitEvidenceRejectEvent } from "../../agent/runtime/agentEventSink.ts";
-import { specialistSpanFromContext } from "../../analytics/workSpan.ts";
-import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
 import {
   classifyProviderError,
   isCancelAbortError,
   isProviderRefusalError,
+  type AgentRunnerToolExecutor,
+  type AgentRunnerTurn,
   type ProviderErrorKind,
-} from "../../agent/providers/providerErrors.ts";
-import type { AgentRunnerToolExecutor, AgentRunnerTurn } from "../../agent/providers/interface.ts";
-import { createFeaturePiSession } from "../../agent/runtime/createFeatureSession.ts";
+} from "../../agent/providers.ts";
+import {
+  emitWorkSpan,
+  safeEmitEvidenceRejectEvent,
+  type AgentEventsContext,
+} from "../../agent/runtime/agentEvents.ts";
+import {
+  createFeaturePiSession,
+  runSubmitOnlyRound,
+  runValidationRepairLoop,
+} from "../../agent/runtime/featureSession.ts";
 import type { PiSession } from "../../agent/runtime/types.ts";
-import { runSubmitOnlyRound, runValidationRepairLoop } from "../../agent/runtime/featureAgent.ts";
+import { parseToolInput } from "../../agent/tools/toolHelpers.ts";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
+import { specialistSpanFromContext } from "../../analytics/workSpan.ts";
+import { AppError } from "../../errors/appError.ts";
+import { MISSING_REPORT_ERROR, renderSpecialistReportRepair } from "../../prompts/shared.ts";
+import {
+  automatedQualitySystemPrompt,
+  automatedReviewTestsSystemPrompt,
+  automatedSecuritySystemPrompt,
+  buildAutomatedSystemPrompt,
+} from "../../prompts/specialistPrompts.ts";
+import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
+import { MAX_TOOL_ROUNDS, VALIDATION_REPAIR_ROUNDS, type Config } from "../../settings/index.ts";
+import { assertFindingsHaveEvidence, type EvidenceLedger } from "../evidenceLedger.ts";
 import { recordAgentTurnMetrics } from "../run/reviewRunMetrics.ts";
-import { specialistReportSchema, type SpecialistReport } from "./specialistReport.ts";
-import { testsFindingError } from "./testsEvidence.ts";
-import type { SpecialistId, SpecialistOutcome } from "./orchestratorTypes.ts";
-import type { EvidenceLedger } from "../findings/evidenceLedger.ts";
-import { assertFindingsHaveEvidence } from "../findings/evidenceValidator.ts";
-import { parseToolInput } from "../../agent/tools/parseToolInput.ts";
 import {
   buildSpecialistSessionTools,
   buildSubmitFindingsReportPiTool,
   type SpecialistWorkspaceTools,
-} from "./specialistTools.ts";
-import { automatedQualitySystemPrompt } from "../../prompts/quality/prompt.ts";
-import { automatedReviewTestsSystemPrompt } from "../../prompts/tests/prompt.ts";
-import { automatedSecuritySystemPrompt } from "../../prompts/security/prompt.ts";
-import { buildAutomatedSystemPrompt } from "../../prompts/correctness/prompt.ts";
-import { MISSING_REPORT_ERROR, renderSpecialistReportRepair } from "../../prompts/shared/repair.ts";
+} from "./orchestratorTools.ts";
+import {
+  settleBefore,
+  specialistReportSchema,
+  testsFindingError,
+  type SpecialistId,
+  type SpecialistOutcome,
+  type SpecialistReport,
+} from "./orchestratorTypes.ts";
 
 const MAX_SESSION_ATTEMPTS = 3;
 const INITIAL_JITTER_MAX_MS = 3_000;
 const RETRY_BACKOFF_BASE_MS = 500;
+
+export const SPECIALIST_SYSTEM_PROMPTS = {
+  correctness: buildAutomatedSystemPrompt(),
+  security: automatedSecuritySystemPrompt,
+  quality: automatedQualitySystemPrompt,
+  tests: automatedReviewTestsSystemPrompt,
+} satisfies Readonly<Record<SpecialistId, string>>;
 
 export type RunSpecialistParams = {
   readonly onValidatedReport?: (report: SpecialistReport) => Promise<void>;
@@ -77,24 +97,20 @@ function emitSpecialistStage(
   );
 }
 
-function timeoutError() {
-  return ((pinnedReturn: AppError) => pinnedReturn)(
-    new AppError({
-      domain: "review",
-      kind: "specialist_timeout",
-      message: "Specialist timeout deadline exceeded",
-    }),
-  );
+function timeoutError(): AppError {
+  return new AppError({
+    domain: "review",
+    kind: "specialist_timeout",
+    message: "Specialist timeout deadline exceeded",
+  });
 }
 
-function externalAbortError() {
-  return ((pinnedReturn: AppError) => pinnedReturn)(
-    new AppError({
-      domain: "review",
-      kind: "specialist_aborted",
-      message: "Specialist run aborted by external signal",
-    }),
-  );
+function externalAbortError(): AppError {
+  return new AppError({
+    domain: "review",
+    kind: "specialist_aborted",
+    message: "Specialist run aborted by external signal",
+  });
 }
 
 function assertCanContinue(params: RunSpecialistParams, deadlineMs: number) {
@@ -109,48 +125,57 @@ function assertCanContinue(params: RunSpecialistParams, deadlineMs: number) {
   if (Date.now() >= deadlineMs) throw timeoutError();
 }
 
-function canContinue(params: RunSpecialistParams, deadlineMs: number) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    !params.signal?.aborted && params.shouldContinue() && Date.now() < deadlineMs,
-  );
+function canContinue(params: RunSpecialistParams, deadlineMs: number): boolean {
+  return !params.signal?.aborted && params.shouldContinue() && Date.now() < deadlineMs;
 }
 
 async function waitBeforeStage(delayMs: number, params: RunSpecialistParams, deadlineMs: number) {
   assertCanContinue(params, deadlineMs);
   if (delayMs <= 0) return;
-
-  const remainingMs = deadlineMs - Date.now();
-  const waitMs = Math.min(delayMs, remainingMs);
-  let onAbort: (() => void) | undefined;
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, waitMs);
-      onAbort = () => {
-        clearTimeout(timer);
-        reject(externalAbortError());
-      };
-      params.signal?.addEventListener("abort", onAbort, { once: true });
-      if (params.signal?.aborted) onAbort();
-    });
-  } finally {
-    if (onAbort) params.signal?.removeEventListener("abort", onAbort);
-  }
+  const result = await settleBefore(
+    new Promise<void>((resolve) => setTimeout(resolve, Math.min(delayMs, deadlineMs - Date.now()))),
+    deadlineMs,
+    params.signal,
+  );
+  if (result.kind === "aborted") throw externalAbortError();
+  if (result.kind === "deadline") throw timeoutError();
   assertCanContinue(params, deadlineMs);
+}
+
+async function runWithinDeadline<T>(params: {
+  readonly run: () => Promise<T>;
+  readonly signal?: AbortSignal;
+  readonly deadlineMs: number;
+  readonly cancel?: () => Promise<void>;
+  readonly deferCleanup?: () => Promise<void>;
+  readonly onCleanupDeferred?: () => void;
+}): Promise<T> {
+  const operation = params.run();
+  const result = await settleBefore(operation, params.deadlineMs, params.signal);
+  if (result.kind === "settled") return result.value;
+  if (result.kind === "rejected") throw result.error;
+  void params.cancel?.().catch(() => undefined);
+  if (params.deferCleanup) {
+    params.onCleanupDeferred?.();
+    void operation
+      .then(
+        () => params.deferCleanup?.(),
+        () => params.deferCleanup?.(),
+      )
+      .catch(() => undefined);
+  } else {
+    void operation.catch(() => undefined);
+  }
+  throw result.kind === "aborted" ? externalAbortError() : timeoutError();
 }
 
 function buildSubmitTool(
   state: SubmissionState,
   params: RunSpecialistParams,
-  evidence?: {
-    readonly ledger: EvidenceLedger;
-    readonly headSha: string;
-    readonly checkoutCoverage?: CheckoutCoverage;
-    readonly isPathInCheckout?: (path: string) => boolean;
-    readonly specialist: SpecialistId;
-    readonly agentEvents?: AgentEventsContext;
-    readonly cfg: Config;
-  },
-) {
+): {
+  readonly piTool: ReturnType<typeof buildSubmitFindingsReportPiTool>;
+  readonly executor: AgentRunnerToolExecutor;
+} {
   const piTool = buildSubmitFindingsReportPiTool();
   let evidenceFeedbackSent = false;
   const executor: AgentRunnerToolExecutor = async (args) => {
@@ -169,12 +194,11 @@ function buildSubmitTool(
       state.validationError = parsed.error;
       return { accepted: false, error: state.validationError };
     }
-
     const testsError = testsFindingError({
       specialist: params.specialist,
       findings: parsed.value.findings,
       cwd: params.cwd,
-      ledger: evidence?.ledger,
+      ledger: params.evidenceLedger,
       requireContentRead: params.cfg.review.testsEvidence,
     });
     if (testsError != null) {
@@ -183,17 +207,18 @@ function buildSubmitTool(
     }
 
     let report = parsed.value;
-    if (evidence != null && report.findings.length > 0) {
+    if (params.evidenceLedger && params.headSha && report.findings.length > 0) {
       const validationStartedAt = Date.now();
       const filtered = assertFindingsHaveEvidence(
         report.findings,
-        evidence.ledger,
-        evidence.headSha,
+        params.evidenceLedger,
+        params.headSha,
         {
-          checkoutCoverage: evidence.checkoutCoverage,
-          isPathInCheckout: evidence.isPathInCheckout,
+          checkoutCoverage: params.checkoutCoverage,
+          isPathInCheckout: params.isPathInCheckout,
         },
       );
+      const reasonCode = filtered.rejected[0]?.reasonCode ?? "no_evidence";
       emitSpecialistStage(params, {
         stage: "validation",
         outcome: filtered.rejected.length > 0 ? "rejected" : "accepted",
@@ -201,16 +226,14 @@ function buildSubmitTool(
         submittedCount: report.findings.length,
         acceptedCount: filtered.accepted.length,
         rejectedCount: filtered.rejected.length,
-        ...(filtered.rejected.length > 0
-          ? { errorReason: filtered.rejected[0]?.reasonCode ?? "no_evidence" }
-          : {}),
+        ...(filtered.rejected.length > 0 ? { errorReason: reasonCode } : {}),
       });
-      if (filtered.rejected.length > 0 && evidence.agentEvents) {
-        safeEmitEvidenceRejectEvent(evidence.agentEvents, evidence.cfg, {
-          specialist: evidence.specialist,
+      if (filtered.rejected.length > 0 && params.agentEvents) {
+        safeEmitEvidenceRejectEvent(params.agentEvents, params.cfg, {
+          specialist: params.specialist,
           phase: "specialist",
           rejectedCount: filtered.rejected.length,
-          reasonCode: filtered.rejected[0]?.reasonCode ?? "no_evidence",
+          reasonCode,
         });
       }
       const findings = filtered.accepted;
@@ -240,65 +263,19 @@ function buildSubmitTool(
     state.validationError = null;
     return { accepted: true };
   };
-  return ((pinnedReturn: {
-    readonly piTool: ReturnType<typeof buildSubmitFindingsReportPiTool>;
-    readonly executor: AgentRunnerToolExecutor;
-  }) => pinnedReturn)({ piTool, executor });
+  return { piTool, executor };
 }
 
-async function runWithinDeadline<T>(params: {
-  readonly run: () => Promise<T>;
-  readonly signal?: AbortSignal;
-  readonly deadlineMs: number;
-  readonly cancel?: () => Promise<void>;
-  readonly deferCleanup?: () => Promise<void>;
-  readonly onCleanupDeferred?: () => void;
-}) {
-  const remainingMs = params.deadlineMs - Date.now();
-  if (remainingMs <= 0) throw timeoutError();
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onExternalAbort: (() => void) | undefined;
-  type OperationResult =
-    | { readonly kind: "settled"; readonly value: T }
-    | { readonly kind: "rejected"; readonly error: unknown }
-    | { readonly kind: "cancelled"; readonly error: Error };
-  const cancelled = new Promise<OperationResult>((resolve) => {
-    timer = setTimeout(() => resolve({ kind: "cancelled", error: timeoutError() }), remainingMs);
-    onExternalAbort = () => resolve({ kind: "cancelled", error: externalAbortError() });
-    params.signal?.addEventListener("abort", onExternalAbort, { once: true });
-    if (params.signal?.aborted) onExternalAbort();
-  });
-
-  const operation = params.run();
-  const settled: Promise<OperationResult> = operation.then(
-    (value) => ({ kind: "settled", value }),
-    (error: unknown) => ({ kind: "rejected", error }),
-  );
-  try {
-    const result = await Promise.race([settled, cancelled]);
-    if (result.kind === "settled")
-      return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(result.value);
-    if (result.kind === "rejected") throw result.error;
-    const cancel = params.cancel?.();
-    if (cancel) void cancel.catch(() => undefined);
-    if (params.deferCleanup) {
-      params.onCleanupDeferred?.();
-      void settled.then(() => params.deferCleanup?.()).catch(() => undefined);
-    }
-    throw result.error;
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (onExternalAbort) params.signal?.removeEventListener("abort", onExternalAbort);
-  }
-}
-
-async function createSessionWithinDeadline(
+async function runAttempt(
   params: RunSpecialistParams,
   deadlineMs: number,
-  submitTool: ReturnType<typeof buildSubmitTool>,
-) {
-  const sessionTools = buildSpecialistSessionTools(params.workspaceTools, submitTool);
+): Promise<SpecialistReport> {
+  assertCanContinue(params, deadlineMs);
+  const state: SubmissionState = { report: null, validationError: null };
+  const sessionTools = buildSpecialistSessionTools(
+    params.workspaceTools,
+    buildSubmitTool(state, params),
+  );
   const creation = (params.createSession ?? createFeaturePiSession)({
     role: "specialist",
     specialistId: params.specialist,
@@ -311,46 +288,23 @@ async function createSessionWithinDeadline(
     hostSignal: params.signal,
     sessionContext: params.agentEvents,
   });
-  return ((pinnedReturn: PiSession | Promise<PiSession>) => pinnedReturn)(
-    runWithinDeadline({
-      run: () => creation,
-      signal: params.signal,
-      deadlineMs,
-      deferCleanup: async () => {
-        const session = await creation;
-        await session.abort().catch(() => undefined);
-        await session.dispose().catch(() => undefined);
-      },
-    }),
-  );
-}
-
-async function runAttempt(params: RunSpecialistParams, deadlineMs: number) {
-  assertCanContinue(params, deadlineMs);
-  const state: SubmissionState = { report: null, validationError: null };
-  const submitTool = buildSubmitTool(
-    state,
-    params,
-    params.evidenceLedger && params.headSha
-      ? {
-          ledger: params.evidenceLedger,
-          headSha: params.headSha,
-          checkoutCoverage: params.checkoutCoverage,
-          isPathInCheckout: params.isPathInCheckout,
-          specialist: params.specialist,
-          agentEvents: params.agentEvents,
-          cfg: params.cfg,
-        }
-      : undefined,
-  );
-  const session = await createSessionWithinDeadline(params, deadlineMs, submitTool);
-  let cleanupDeferred = false;
+  const session = await runWithinDeadline({
+    run: () => creation,
+    signal: params.signal,
+    deadlineMs,
+    deferCleanup: async () => {
+      const late = await creation;
+      await late.abort().catch(() => undefined);
+      await late.dispose().catch(() => undefined);
+    },
+  });
+  const cleanup = { deferred: false };
 
   const send = async (
     activeSession: PiSession,
     prompt: string,
     opts?: { readonly maxToolRounds?: number; readonly traceValidationRepair?: boolean },
-  ) => {
+  ): Promise<AgentRunnerTurn> => {
     const turn = await runWithinDeadline({
       run: () =>
         activeSession.send(prompt, {
@@ -363,11 +317,11 @@ async function runAttempt(params: RunSpecialistParams, deadlineMs: number) {
       cancel: () => activeSession.abort(),
       deferCleanup: () => activeSession.dispose(),
       onCleanupDeferred: () => {
-        cleanupDeferred = true;
+        cleanup.deferred = true;
       },
     });
     recordAgentTurnMetrics(turn, { specialist: true });
-    return ((pinnedReturn: AgentRunnerTurn | Promise<AgentRunnerTurn>) => pinnedReturn)(turn);
+    return turn;
   };
 
   try {
@@ -375,7 +329,6 @@ async function runAttempt(params: RunSpecialistParams, deadlineMs: number) {
     await send(session, params.briefMessage, {
       maxToolRounds: escalatedToolRounds(MAX_TOOL_ROUNDS, params.escalation),
     });
-
     if (!state.report) {
       state.validationError ??= MISSING_REPORT_ERROR;
       assertCanContinue(params, deadlineMs);
@@ -400,7 +353,6 @@ async function runAttempt(params: RunSpecialistParams, deadlineMs: number) {
         },
       });
     }
-
     if (!state.report) {
       assertCanContinue(params, deadlineMs);
       throw new AppError({
@@ -409,63 +361,40 @@ async function runAttempt(params: RunSpecialistParams, deadlineMs: number) {
         message: state.validationError ?? "Specialist did not submit a valid report",
       });
     }
-    return ((pinnedReturn: SpecialistReport | Promise<SpecialistReport>) => pinnedReturn)(
-      state.report,
-    );
+    return state.report;
   } finally {
-    if (!cleanupDeferred) await session.dispose();
+    if (!cleanup.deferred) await session.dispose();
   }
 }
 
-function failureOutcome(params: {
-  readonly specialist: SpecialistId;
-  readonly startedAtMs: number;
-  readonly deadlineMs: number;
-  readonly attempts: number;
-  readonly classification: ProviderErrorKind;
-  readonly cause: unknown;
-}) {
-  return ((pinnedReturn: SpecialistOutcome) => pinnedReturn)({
+function failureOutcome(
+  specialist: SpecialistId,
+  startedAtMs: number,
+  deadlineMs: number,
+  attempts: number,
+  classification: ProviderErrorKind,
+  cause: unknown,
+): SpecialistOutcome {
+  return {
     kind: "error",
-    specialist: params.specialist,
-    durationMs: Date.now() - params.startedAtMs,
+    specialist,
+    durationMs: Date.now() - startedAtMs,
     error: new AppError({
       domain: "review",
       kind: "specialist_failed",
-      message: `${params.specialist} specialist failed after ${params.attempts} attempt(s)`,
+      message: `${specialist} specialist failed after ${attempts} attempt(s)`,
       context: {
-        specialist: params.specialist,
-        classification: params.classification,
-        attempts: params.attempts,
-        deadlineHit: Date.now() >= params.deadlineMs,
+        specialist,
+        classification,
+        attempts,
+        deadlineHit: Date.now() >= deadlineMs,
       },
-      cause: params.cause,
+      cause,
     }),
-  });
+  };
 }
 
-function failureFacts(outcome: SpecialistOutcome) {
-  if (outcome.kind !== "error")
-    return ((
-      pinnedReturn: Pick<
-        Parameters<typeof specialistSpanFromContext>[0],
-        "classification" | "attempts" | "deadlineHit"
-      >,
-    ) => pinnedReturn)({});
-  const { classification, attempts, deadlineHit } = outcome.error.context;
-  return ((
-    pinnedReturn: Pick<
-      Parameters<typeof specialistSpanFromContext>[0],
-      "classification" | "attempts" | "deadlineHit"
-    >,
-  ) => pinnedReturn)({
-    ...(typeof classification === "string" ? { classification } : {}),
-    ...(typeof attempts === "number" ? { attempts } : {}),
-    ...(typeof deadlineHit === "boolean" ? { deadlineHit } : {}),
-  });
-}
-
-async function runSpecialistOutcome(params: RunSpecialistParams) {
+async function runSpecialistOutcome(params: RunSpecialistParams): Promise<SpecialistOutcome> {
   const startedAtMs = Date.now();
   const deadlineMs = startedAtMs + params.timeoutMs;
   let attempts = 0;
@@ -478,20 +407,15 @@ async function runSpecialistOutcome(params: RunSpecialistParams) {
   let classification: ProviderErrorKind = "unknown";
 
   try {
-    const jitterMs = Math.floor(Math.random() * INITIAL_JITTER_MAX_MS);
-    await waitBeforeStage(jitterMs, params, deadlineMs);
+    await waitBeforeStage(Math.floor(Math.random() * INITIAL_JITTER_MAX_MS), params, deadlineMs);
   } catch (error) {
-    lastError = error;
-    classification = classifyProviderError(error);
-    return ((pinnedReturn: SpecialistOutcome | Promise<SpecialistOutcome>) => pinnedReturn)(
-      failureOutcome({
-        specialist: params.specialist,
-        startedAtMs,
-        deadlineMs,
-        attempts,
-        classification,
-        cause: lastError,
-      }),
+    return failureOutcome(
+      params.specialist,
+      startedAtMs,
+      deadlineMs,
+      attempts,
+      classifyProviderError(error),
+      error,
     );
   }
 
@@ -501,20 +425,14 @@ async function runSpecialistOutcome(params: RunSpecialistParams) {
       attempts += 1;
       const report = await runAttempt(params, deadlineMs);
       const durationMs = Date.now() - startedAtMs;
-      if (report.status === "no_findings") {
-        return ((pinnedReturn: SpecialistOutcome | Promise<SpecialistOutcome>) => pinnedReturn)({
-          kind: "empty",
-          specialist: params.specialist,
-          durationMs,
-          report,
-        });
-      }
-      return ((pinnedReturn: SpecialistOutcome | Promise<SpecialistOutcome>) => pinnedReturn)({
-        kind: "report",
-        specialist: params.specialist,
-        report: { ...report, status: "findings" },
-        durationMs,
-      });
+      return report.status === "no_findings"
+        ? { kind: "empty", specialist: params.specialist, durationMs, report }
+        : {
+            kind: "report",
+            specialist: params.specialist,
+            report: { ...report, status: "findings" },
+            durationMs,
+          };
     } catch (error) {
       lastError = error;
       classification = classifyProviderError(error);
@@ -550,19 +468,17 @@ async function runSpecialistOutcome(params: RunSpecialistParams) {
     ordinaryRetryUsed = true;
   }
 
-  return ((pinnedReturn: SpecialistOutcome | Promise<SpecialistOutcome>) => pinnedReturn)(
-    failureOutcome({
-      specialist: params.specialist,
-      startedAtMs,
-      deadlineMs,
-      attempts,
-      classification,
-      cause: lastError,
-    }),
+  return failureOutcome(
+    params.specialist,
+    startedAtMs,
+    deadlineMs,
+    attempts,
+    classification,
+    lastError,
   );
 }
 
-export async function runSpecialist(params: RunSpecialistParams) {
+export async function runSpecialist(params: RunSpecialistParams): Promise<SpecialistOutcome> {
   const outcome = await runSpecialistOutcome(params);
   if (outcome.kind !== "error") {
     await params.onValidatedReport?.(
@@ -571,19 +487,17 @@ export async function runSpecialist(params: RunSpecialistParams) {
         : (outcome.report ?? { status: "no_findings", findings: [] }),
     );
   }
+  const errorCtx = outcome.kind === "error" ? outcome.error.context : undefined;
   emitSpecialistStage(params, {
     stage: "run",
     outcome: outcome.kind,
     latencyMs: outcome.durationMs,
     ...(outcome.kind === "error" ? { errorReason: outcome.error.code } : {}),
-    ...failureFacts(outcome),
+    ...(typeof errorCtx?.classification === "string"
+      ? { classification: errorCtx.classification }
+      : {}),
+    ...(typeof errorCtx?.attempts === "number" ? { attempts: errorCtx.attempts } : {}),
+    ...(typeof errorCtx?.deadlineHit === "boolean" ? { deadlineHit: errorCtx.deadlineHit } : {}),
   });
-  return ((pinnedReturn: SpecialistOutcome | Promise<SpecialistOutcome>) => pinnedReturn)(outcome);
+  return outcome;
 }
-
-export const SPECIALIST_SYSTEM_PROMPTS = {
-  correctness: buildAutomatedSystemPrompt(),
-  security: automatedSecuritySystemPrompt,
-  quality: automatedQualitySystemPrompt,
-  tests: automatedReviewTestsSystemPrompt,
-} satisfies Readonly<Record<SpecialistId, string>>;

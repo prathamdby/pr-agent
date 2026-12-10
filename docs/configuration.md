@@ -139,7 +139,7 @@ Inspection and rollout:
 
 ### Project `models.json` (optional Pi catalog)
 
-`loadConfig()` resolves an optional Pi `models.json` catalog path (strict subset parsed in [`src/agent/runtime/modelsJsonCatalog.ts`](../src/agent/runtime/modelsJsonCatalog.ts)). **`ROLE=worker`** validates that `PI_PROVIDER` / `PI_MODEL` (and orchestrator/fallback pairs when set) resolve against built-ins ∪ that file before any agent session starts. **`ROLE=web`** only resolves the path and keeps the env selection strings for boot logs. It does not construct Core sessions or overlay the catalog into a live `Models` collection. Selection stays in env; the file is only the catalog.
+`loadConfig()` resolves an optional Pi `models.json` catalog path (strict subset parsed in [`src/agent/runtime/modelsCatalog.ts`](../src/agent/runtime/modelsCatalog.ts)). **`ROLE=worker`** validates that `PI_PROVIDER` / `PI_MODEL` (and orchestrator/fallback pairs when set) resolve against built-ins ∪ that file before any agent session starts. **`ROLE=web`** only resolves the path and keeps the env selection strings for boot logs. It does not construct Core sessions or overlay the catalog into a live `Models` collection. Selection stays in env; the file is only the catalog.
 
 **Resolution order**
 
@@ -174,7 +174,7 @@ Pi reference (upstream `earendil-works/pi`):
 - Built-in provider catalog code: [packages/ai](https://github.com/earendil-works/pi/tree/main/packages/ai).
 - Provider extensions (`registerProvider`, OAuth flows): [packages/coding-agent/docs/custom-provider.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/custom-provider.md). Those are code extensions, not catalog entries, so they do not apply to the `models.json` below.
 
-Base provider fields (parsed in [`src/agent/runtime/modelsJsonCatalog.ts`](../src/agent/runtime/modelsJsonCatalog.ts)):
+Base provider fields (parsed in [`src/agent/runtime/modelsCatalog.ts`](../src/agent/runtime/modelsCatalog.ts)):
 
 | Field        | Required | Notes                                                                                                                              |
 | ------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -544,11 +544,10 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `SESSION_CACHE_ID_MAX_LENGTH`                | 64. OpenAI-style `prompt_cache_key` clamp for Pi session ids                                                                                                    |
 | `SESSION_TURN_RETRY_MAX`                     | 1. Core `runAgentLoopContinue` after a retryable assistant error with no admitted tool from that turn                                                           |
 | `SESSION_TURN_RETRY_BASE_DELAY_MS`           | 250. base delay before the first turn retry; doubles on each later retry                                                                                        |
-| `SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS`       | 65536 UTF-16 code units of encoded arguments per tool call, except Code Mode `execute`                                                                          |
-| `SESSION_CODE_MODE_ARGUMENT_MAX_CHARS`       | 393227 UTF-16 code units for encoded `execute` arguments, allowing for JSON escaping at the decoded source limit                                                |
+| `SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS`       | 65536 UTF-16 code units of encoded arguments per tool call                                                                                                      |
 | `SESSION_OVERFLOW_COMPACT_MAX`               | 1. compact-and-continue after a context-overflow assistant error; a second overflow is terminal                                                                 |
-| `SPECIALIST_EXECUTE_NUDGE_AT`                | 3 identical `execute` results for one code. The next specialist request carries one nudge                                                                       |
-| `SPECIALIST_EXECUTE_STOP_AT`                 | 6 identical `execute` results for one code. That specialist's turn ends and a submitted report is kept. Other specialists continue                              |
+| `SPECIALIST_REPEAT_NUDGE_AT`                 | 3 identical tool-call results in a specialist session. The next specialist request carries one nudge                                                            |
+| `SPECIALIST_REPEAT_STOP_AT`                  | 6 identical tool-call results in a specialist session. That specialist's turn ends and a submitted report is kept. Other specialists continue                   |
 | `VALIDATION_REPAIR_ROUNDS`                   | 3                                                                                                                                                               |
 | `SUBMIT_ONLY_MAX_TOOL_ROUNDS`                | 2 per submit-only turn (repair, synthesis, summary recovery); not scaled by escalation                                                                          |
 | `PUBLISH_RECOVERY_ROUNDS`                    | 2 summary recovery sends                                                                                                                                        |
@@ -559,7 +558,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 
 The worker checks streamed argument deltas and the JSON encoding of final tool arguments. If either exceeds the per-call limit, the worker stops the provider request before tools run, logs `tool_call_arguments_exceeded`, and retries the turn only if its shared retry budget remains. Provider usage reported before the cutoff still counts.
 
-Code Mode's `execute` gets room for the worst-case JSON encoding of a 64 KiB script. The sandbox still enforces its separate 64 KiB limit on decoded UTF-8 source.
+Workspace read-only tools are exposed directly to the model (parallel by default); mutation and terminal submit tools run sequentially.
 
 ### Description
 
@@ -707,35 +706,7 @@ When a description turn uses all its evidence rounds, the next model request off
 
 `LOCAL_WORKSPACE_MAX_FETCH_BYTES` is enforced while workspace Git commands write objects, including temporary object-transfer files and lazy blob backfill, not only after checkout. The object-store scanner polls at `LOCAL_WORKSPACE_OBJECT_STORE_CAP_POLL_MS`; when allocated object-store bytes cross the cap, the worker terminates the Git process group and reports `pr_workspace.fetch_too_large`. The same total ceiling applies to read-only full and sparse checkouts, base-policy object fetches, writable triage checkouts, and later pinned Git object reads. A full-checkout cap hit may use the existing sparse fallback once, unless a changed path cannot be encoded as a sparse pattern; a sparse cap hit is terminal.
 
-Pinned searches run on the fff host with `git grep` for the remainder; writable triage searches use `git grep` alone. The `LOCAL_WORKSPACE_FFF_*` constants bound the host: scan and request deadlines, the paging budget, the indexed-file cap above which a checkout skips fff, live indexes per host, the file size fff reads, and the respawn backoff after a host dies. Both paths apply `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result and the tool `maxResults` after parse. A buffer cut returns partial results with `truncated: true`, not proof of absence. Those limits do not use Git 2.40 `--max-count`. Debian bookworm Git 2.39.x in the application image is enough.
-
-### Code Mode
-
-| Symbol                                 | Default                                                                                             |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `CODE_MODE_INTERRUPT_CHECKS`           | 50000                                                                                               |
-| `CODE_MODE_CPU_BUDGET_MS`              | 80                                                                                                  |
-| `CODE_MODE_MAX_TOOL_CALLS`             | 25                                                                                                  |
-| `CODE_MODE_HOST_IN_FLIGHT`             | 4                                                                                                   |
-| `CODE_MODE_TIMEOUT_MS`                 | 15000                                                                                               |
-| `CODE_MODE_SERIALIZE_MAX_DEPTH`        | 8                                                                                                   |
-| `CODE_MODE_SERIALIZE_MAX_ARRAY_LENGTH` | 100                                                                                                 |
-| `CODE_MODE_SERIALIZE_MAX_STRING_BYTES` | 32768                                                                                               |
-| `CODE_MODE_MAX_STRING_REPEAT`          | 65536                                                                                               |
-| `CODE_MODE_MAX_ARRAY_ALLOCATION`       | 65536                                                                                               |
-| `CODE_MODE_MAX_SOURCE_BYTES`           | 65536                                                                                               |
-| `CODE_MODE_STATE_MAX_BYTES`            | 65536                                                                                               |
-| `CODE_MODE_HOST_TO_GUEST_MAX_BYTES`    | 262144                                                                                              |
-| `CODE_MODE_MAX_OUTPUT_BYTES`           | 262144                                                                                              |
-| `CODE_MODE_GUEST_HEAP_BYTES`           | 8388608                                                                                             |
-| `CODE_MODE_GUEST_STACK_BYTES`          | 524288                                                                                              |
-| `CODE_MODE_PENDING_JOBS_PER_PUMP`      | 64                                                                                                  |
-| `CODE_MODE_EXECUTOR_POOL_SIZE`         | 4                                                                                                   |
-| `CODE_MODE_EXECUTOR_QUEUE_LENGTH`      | 8                                                                                                   |
-| `CODE_MODE_EXECUTOR_QUEUE_WAIT_MS`     | 10000                                                                                               |
-| `CODE_MODE_EXECUTOR_KINDS`             | `worker_threads` \| `in_process`. `Config.codeMode.executorKind` (`src/settings/slices/service.ts`) |
-
-Review, ask, and verification expose one model-visible `execute` tool. Scripts call canonical workspace capabilities as `tools.*`. Terminal submit and publish tools stay native siblings. Each cell runs in QuickJS WASM with an interrupt and an 80ms guest CPU budget. `Config.codeMode.executorKind` is `worker_threads` for compiled production and `in_process` for TypeScript sources (Vitest, dev); callers pass it down as a parameter. The interpreter does not use `eval`, V8 isolates, or native add-ons. `CODE_MODE_MAX_STRING_REPEAT` also caps `+` concatenation. `CODE_MODE_MAX_ARRAY_ALLOCATION` also caps `Array.from`.
+Workspace content searches run `git grep` and path discovery uses an in-process fuzzy path scorer over tracked files. Both apply `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result and the tool `maxResults` after parse. A buffer cut returns partial results with `truncated: true`, not proof of absence. Those limits do not use Git 2.40 `--max-count`. Debian bookworm Git 2.39.x in the application image is enough.
 
 ### Removed settings
 
@@ -790,7 +761,7 @@ The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
 | `LOG_MAX_WIDE_EVENTS`                               | 128                                                           |
 | `HEALTH_DB_PING_TIMEOUT_MS`                         | 2000 (`/ready` Postgres ping budget)                          |
 
-Prompt prose lives in `src/prompts/shared/` and `src/prompts/<role>/prompt.ts`, including review personas and description prose.
+Prompt prose lives in `src/prompts/` (`shared.ts`, `orchestratorPrompt.ts`, `specialistPrompts.ts`, `featurePrompts.ts`).
 
 Private specialist orchestration constants (not exported from `src/settings/`): `INITIAL_JITTER_MAX_MS` (`3000`) and `RETRY_BACKOFF_BASE_MS` (`500`) live in `src/review/orchestrator/specialistRun.ts`.
 

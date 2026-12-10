@@ -1,16 +1,7 @@
-import { createWorkDefinitions } from "./workDefinition.ts";
-import { Effect, Layer } from "effect";
 import type { Pool } from "pg";
-import type { JobWithMetadata, Job, PgBoss, WorkOptions } from "pg-boss";
-import type { ExecutionTracker } from "./executionTracker.ts";
-import {
-  AgentWorkBoss,
-  AgentWorkBossLive,
-  AgentWorkExecutions,
-  AgentWorkExecutionsLive,
-  AgentWorkPool,
-  AgentWorkPoolLive,
-} from "./runtime.ts";
+import type { Job, JobWithMetadata, PgBoss, WorkOptions } from "pg-boss";
+import type { PrSurface } from "../github/prSurface.ts";
+import { openAgentWorkWorkerResources, type ExecutionTracker } from "./runtime.ts";
 import {
   type Config,
   ACK_QUEUE,
@@ -19,26 +10,161 @@ import {
   RETENTION_QUEUE_POLLING_INTERVAL_SECONDS,
   STALE_QUEUED_WORK_GRACE_SECONDS,
 } from "../settings/index.ts";
-import { errorLogFields } from "../errors/appError.ts";
+import { errorLogFields, errorMessage } from "../errors/appError.ts";
 import { logDebug, logError, logInfo, logWarn, runWithOperationLogger } from "../evlog.ts";
 import { cleanupStaleLocalPrWorkspaces } from "../prWorkspace/localPrWorkspace.ts";
 import { executeAckJob } from "./executors/ackExecutor.ts";
 import { executeCiProjectionJob } from "./executors/ciProjectionExecutor.ts";
-import { type AckJobData, type CiProjectionJobData } from "./types.ts";
-import { ensureRetentionSchedule, runRetention } from "./retention.ts";
+import { createAskWorkExecution } from "./executors/askExecutor.ts";
+import { createDescriptionWorkExecution } from "./executors/descriptionExecutor.ts";
+import { createReviewWorkExecution } from "./executors/reviewExecutor.ts";
+import { createTriageWorkExecution } from "./executors/triageExecutor.ts";
+import { createVerificationWorkExecution } from "./executors/verificationExecutor.ts";
+import { productionInstallationSurface } from "./installationSurface.ts";
+import { leaseBinding } from "./writeFence.ts";
+import {
+  createDurableRuntime,
+  resolveWorkItemHead,
+  runDurableWorkItem,
+  type DurableJobSpec,
+  type DurableRuntime,
+  type WorkExecution,
+  type WorkExecutionDependencies,
+} from "./durableJob.ts";
+import {
+  WORK_QUEUES,
+  type AckJobData,
+  type CiProjectionJobData,
+  type ReviewWorkItem,
+  type WorkType,
+} from "./types.ts";
 import {
   collectQueueDiagnostics,
+  ensureRetentionSchedule,
   evaluateWorkerReadiness,
   logQueueDiagnosticsReport,
   probeWorkerDependencies,
   QUEUE_DIAGNOSTICS_INTERVAL_MS,
+  reconcileLostRunningWork,
+  reconcileStaleQueuedWork,
+  runRetention,
   startPeriodicQueueDiagnostics,
   startWorkerHealthServer,
   WORKER_CONSUMER_QUEUES,
 } from "./workerHealth.ts";
-import { reconcileLostRunningWork, reconcileStaleQueuedWork } from "./lostRunningWork.ts";
-import { scanProjectionRepairPending } from "./projectionRepair.ts";
-import { errorMessage, toError } from "../errors/errorMessage.ts";
+import { scanProjectionRepairPending } from "./prHeadCiState.ts";
+
+export type DurableWorkDefinition<T extends WorkType> = WorkExecution<T> &
+  Pick<DurableJobSpec<T>, "type" | "acceptItem" | "resolveHeadSha" | "prActorLease"> & {
+    readonly queue: string;
+    readonly concurrency: number;
+    readonly contextPolicy: NonNullable<DurableJobSpec<T>["contextPolicy"]>;
+    readonly dispatch: (
+      job: JobWithMetadata<{ workItemId: string; kind?: WorkType }>,
+    ) => Promise<void>;
+  };
+
+async function resolveReviewHead(prSurface: PrSurface, item: ReviewWorkItem) {
+  const resolved = await resolveWorkItemHead(prSurface, item);
+  if (resolved.pullRequest != null) return resolved;
+  try {
+    const current = await prSurface.getHead();
+    return { headSha: resolved.headSha, pullRequest: current.pullRequest };
+  } catch (error) {
+    logWarn("review_pr_identity_fetch_failed", {
+      owner: item.owner,
+      repo: item.repo,
+      pr: item.prNumber,
+      message: errorMessage(error),
+    });
+    return resolved;
+  }
+}
+
+export function createWorkDefinitions(
+  dependencies: WorkExecutionDependencies & { readonly runtime?: DurableRuntime },
+) {
+  const installationSurface =
+    dependencies.installationSurface ??
+    dependencies.runtime?.installationSurface ??
+    productionInstallationSurface;
+  const executionDependencies = { ...dependencies, installationSurface };
+  function define<T extends WorkType>(
+    policy: Omit<
+      DurableWorkDefinition<T>,
+      keyof WorkExecution<T> | "dispatch" | "queue" | "prActorLease"
+    >,
+    execution: WorkExecution<T>,
+  ): DurableWorkDefinition<T> {
+    const queue = WORK_QUEUES[policy.type];
+    const definition = {
+      ...policy,
+      ...execution,
+      queue,
+      ...leaseBinding(policy.type, queue),
+    };
+    return {
+      ...definition,
+      dispatch: (job) =>
+        runDurableWorkItem({
+          ...definition,
+          cfg: dependencies.cfg,
+          pool: dependencies.pool,
+          boss: dependencies.boss,
+          job,
+          runtime: createDurableRuntime({ ...dependencies.runtime, installationSurface }),
+        }),
+    };
+  }
+  return {
+    review: define(
+      {
+        type: "review",
+        concurrency: dependencies.cfg.concurrency.review,
+        contextPolicy: { commenterId: (item) => item.payload.commenterId },
+        acceptItem: (item) => item.reviewLens.length > 0,
+        resolveHeadSha: resolveReviewHead,
+      },
+      createReviewWorkExecution(executionDependencies),
+    ),
+    ask: define(
+      {
+        type: "ask",
+        concurrency: dependencies.cfg.concurrency.ask,
+        contextPolicy: { commenterId: (item) => item.payload.commenterId },
+        resolveHeadSha: resolveWorkItemHead,
+      },
+      createAskWorkExecution(executionDependencies),
+    ),
+    description: define(
+      {
+        type: "description",
+        concurrency: dependencies.cfg.concurrency.description,
+        contextPolicy: { commenterId: (item) => item.payload.commenterId },
+        resolveHeadSha: resolveWorkItemHead,
+      },
+      createDescriptionWorkExecution(executionDependencies),
+    ),
+    triage: define(
+      {
+        type: "triage",
+        concurrency: dependencies.cfg.concurrency.triage,
+        contextPolicy: { commenterId: (item) => item.payload.commenterId },
+        resolveHeadSha: resolveWorkItemHead,
+      },
+      createTriageWorkExecution(executionDependencies),
+    ),
+    verification: define(
+      {
+        type: "verification",
+        concurrency: dependencies.cfg.concurrency.verification,
+        contextPolicy: { commenterId: () => undefined },
+        resolveHeadSha: resolveWorkItemHead,
+      },
+      createVerificationWorkExecution(executionDependencies),
+    ),
+  } satisfies { [T in WorkType]: DurableWorkDefinition<T> };
+}
 
 type JobCorrelation = { workItemId?: string; webhookEventId?: string; delivery?: string };
 
@@ -65,16 +191,15 @@ function registerPlainQueue<T>(
   options: Parameters<PgBoss["work"]>[1],
   dispatch: (job: Job<T>) => Promise<void>,
   correlation: (data: T) => JobCorrelation = () => ({}),
-) {
-  return ((pinnedReturn: Promise<unknown>) => pinnedReturn)(
-    boss.work<T>(queue, options, async ([job]) => {
-      await executions.track(() =>
-        runWithOperationLogger(workerJobMeta(queue, correlation(job.data), job.id), () =>
-          dispatch(job),
-        ),
-      );
-    }),
-  );
+): Promise<unknown> {
+  return boss.work<T>(queue, options, async ([job]) => {
+    if (!job) return;
+    await executions.track(() =>
+      runWithOperationLogger(workerJobMeta(queue, correlation(job.data), job.id), () =>
+        dispatch(job),
+      ),
+    );
+  });
 }
 
 type MetadataWorkOptions = WorkOptions & { includeMetadata: true };
@@ -85,31 +210,30 @@ function registerMetadataQueue<T extends JobCorrelation>(
   queue: string,
   options: Omit<WorkOptions, "includeMetadata">,
   dispatch: (job: JobWithMetadata<T>) => Promise<void>,
-) {
+): Promise<unknown> {
   const workOptions = { ...options, includeMetadata: true } satisfies MetadataWorkOptions;
-  return ((pinnedReturn: Promise<unknown>) => pinnedReturn)(
-    boss.work<T, void, MetadataWorkOptions>(queue, workOptions, async ([job]) => {
-      await executions.track(() =>
-        runWithOperationLogger(workerJobMeta(queue, job.data, job.id), () =>
-          executions.track(() => dispatch(job), { durable: true }),
-        ),
-      );
-    }),
-  );
-}
-
-export function retentionQueueWorkOptions() {
-  return ((pinnedReturn: Parameters<PgBoss["work"]>[1]) => pinnedReturn)({
-    localConcurrency: 1,
-    pollingIntervalSeconds: RETENTION_QUEUE_POLLING_INTERVAL_SECONDS,
+  return boss.work<T, void, MetadataWorkOptions>(queue, workOptions, async ([job]) => {
+    if (!job) return;
+    await executions.track(() =>
+      runWithOperationLogger(workerJobMeta(queue, job.data, job.id), () =>
+        executions.track(() => dispatch(job), { durable: true }),
+      ),
+    );
   });
 }
 
-export async function stopWorkerConsumers(boss: PgBoss) {
+export function retentionQueueWorkOptions(): Parameters<PgBoss["work"]>[1] {
+  return {
+    localConcurrency: 1,
+    pollingIntervalSeconds: RETENTION_QUEUE_POLLING_INTERVAL_SECONDS,
+  };
+}
+
+export async function stopWorkerConsumers(boss: PgBoss): Promise<void> {
   await Promise.all([...WORKER_CONSUMER_QUEUES].map((q) => boss.offWork(q, { wait: false })));
 }
 
-async function runDiagnosticSweep(event: string, sweep: () => Promise<unknown>) {
+async function runDiagnosticSweep(event: string, sweep: () => Promise<unknown>): Promise<void> {
   try {
     await sweep();
   } catch (error) {
@@ -117,7 +241,12 @@ async function runDiagnosticSweep(event: string, sweep: () => Promise<unknown>) 
   }
 }
 
-async function runWorkerDiagnostics(cfg: Config, pool: Pool, boss: PgBoss, now: Date) {
+async function runWorkerDiagnostics(
+  cfg: Config,
+  pool: Pool,
+  boss: PgBoss,
+  now: Date,
+): Promise<void> {
   const report = await collectQueueDiagnostics({
     boss,
     pool,
@@ -160,140 +289,135 @@ async function runWorkerDiagnostics(cfg: Config, pool: Pool, boss: PgBoss, now: 
   }
 }
 
-export const AgentWorkerLive = (
+export type WorkerHandle = {
+  readonly close: () => Promise<void>;
+};
+
+export async function startWorkerConsumers(
   cfg: Config,
   pool: Pool,
   boss: PgBoss,
   executions: ExecutionTracker,
-) =>
-  Layer.effectDiscard(
-    Effect.acquireRelease(
-      Effect.tryPromise({
-        try: async () => {
-          const heartbeatRefresh = Math.max(1, Math.floor(cfg.queue.heartbeatSeconds / 2));
-          const durableQueueOptions = {
-            groupConcurrency: cfg.concurrency.installationGroup,
-            heartbeatRefreshSeconds: heartbeatRefresh,
-            pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
-            notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
-          };
-          const fastQueueOptions = {
-            pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
-            notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
-          };
-          const registeredQueues = new Set<string>();
-          await ensureRetentionSchedule(boss, cfg);
-          await Promise.all([
-            registerPlainQueue<AckJobData>(
-              boss,
-              executions,
-              ACK_QUEUE,
-              { localConcurrency: cfg.concurrency.ack, ...fastQueueOptions },
-              (job) => executeAckJob(cfg, pool, job.data, boss),
-              (data) => data,
-            ).then(() => {
-              registeredQueues.add(ACK_QUEUE);
-            }),
-            registerPlainQueue<CiProjectionJobData>(
-              boss,
-              executions,
-              CI_PROJECTION_QUEUE,
-              { localConcurrency: cfg.concurrency.ack, ...fastQueueOptions },
-              (job) => executeCiProjectionJob(cfg, pool, boss, job.data),
-              (data) => data,
-            ).then(() => {
-              registeredQueues.add(CI_PROJECTION_QUEUE);
-            }),
-            ...Object.values(createWorkDefinitions({ cfg, pool, boss })).map((definition) =>
-              registerMetadataQueue(
-                boss,
-                executions,
-                definition.queue,
-                { localConcurrency: definition.concurrency, ...durableQueueOptions },
-                definition.dispatch,
-              ).then(() => {
-                registeredQueues.add(definition.queue);
-              }),
-            ),
-            registerPlainQueue(
-              boss,
-              executions,
-              RETENTION_QUEUE,
-              retentionQueueWorkOptions(),
-              async () => {
-                try {
-                  const result = await runRetention(pool, cfg);
-                  logInfo("retention_cleanup", result);
-                } catch (e) {
-                  logError("retention_cleanup_failed", {
-                    message: errorMessage(e),
-                    ...errorLogFields(e),
-                  });
-                  throw e;
-                }
-              },
-            ).then(() => {
-              registeredQueues.add(RETENTION_QUEUE);
-            }),
-          ]);
-          logInfo("agent_worker_started", {
-            queues: [...WORKER_CONSUMER_QUEUES],
-            reviewConcurrency: cfg.concurrency.review,
-            askConcurrency: cfg.concurrency.ask,
-            ackConcurrency: cfg.concurrency.ack,
-            descriptionConcurrency: cfg.concurrency.description,
-            triageConcurrency: cfg.concurrency.triage,
-            verificationConcurrency: cfg.concurrency.verification,
-          });
-
-          const runDiagnostics = (now: Date) => runWorkerDiagnostics(cfg, pool, boss, now);
-          await runDiagnostics(new Date());
-
-          const diagnostics = startPeriodicQueueDiagnostics({
-            intervalMs: QUEUE_DIAGNOSTICS_INTERVAL_MS,
-            now: () => new Date(),
-            tick: runDiagnostics,
-          });
-
-          const health = startWorkerHealthServer({
-            port: cfg.runtime.port,
-            getReadiness: async () => {
-              const deps = await probeWorkerDependencies(pool, boss);
-              return evaluateWorkerReadiness({
-                registeredQueues,
-                requiredQueues: WORKER_CONSUMER_QUEUES,
-                postgresOk: deps.postgresOk,
-                pgBossInstalled: deps.pgBossInstalled,
-              });
-            },
-          });
-
-          return { diagnostics, health };
-        },
-        catch: (e) => toError(e),
-      }),
-      (handles) =>
-        Effect.tryPromise({
-          try: async () => {
-            handles.diagnostics.stop();
-            await handles.health.close().catch(() => undefined);
-            await stopWorkerConsumers(boss);
-          },
-          catch: (e) => toError(e),
-        }).pipe(Effect.orDie),
-    ).pipe(Effect.andThen(Effect.never)),
-  );
-
-export const agentWorkWorkerLive = (cfg: Config) =>
-  Layer.effectDiscard(
-    Effect.gen(function* () {
-      const pool = yield* AgentWorkPool;
-      const boss = yield* AgentWorkBoss;
-      const executions = yield* AgentWorkExecutions;
-      yield* Layer.launch(AgentWorkerLive(cfg, pool, boss, executions));
+): Promise<WorkerHandle> {
+  const heartbeatRefresh = Math.max(1, Math.floor(cfg.queue.heartbeatSeconds / 2));
+  const durableQueueOptions = {
+    groupConcurrency: cfg.concurrency.installationGroup,
+    heartbeatRefreshSeconds: heartbeatRefresh,
+    pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+    notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+  };
+  const fastQueueOptions = {
+    pollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+    notifyPollingIntervalSeconds: cfg.queue.pollingIntervalSeconds,
+  };
+  const registeredQueues = new Set<string>();
+  await ensureRetentionSchedule(boss, cfg);
+  await Promise.all([
+    registerPlainQueue<AckJobData>(
+      boss,
+      executions,
+      ACK_QUEUE,
+      { localConcurrency: cfg.concurrency.ack, ...fastQueueOptions },
+      (job) => executeAckJob(cfg, pool, job.data, boss),
+      (data) => data,
+    ).then(() => {
+      registeredQueues.add(ACK_QUEUE);
     }),
-  ).pipe(
-    Layer.provide(AgentWorkBossLive(cfg, { shutdownAnalytics: false })),
-    Layer.provide(AgentWorkExecutionsLive(cfg)),
-    Layer.provide(AgentWorkPoolLive(cfg)),
-  );
+    registerPlainQueue<CiProjectionJobData>(
+      boss,
+      executions,
+      CI_PROJECTION_QUEUE,
+      { localConcurrency: cfg.concurrency.ack, ...fastQueueOptions },
+      (job) => executeCiProjectionJob(cfg, pool, boss, job.data),
+      (data) => data,
+    ).then(() => {
+      registeredQueues.add(CI_PROJECTION_QUEUE);
+    }),
+    ...Object.values(createWorkDefinitions({ cfg, pool, boss })).map((definition) =>
+      registerMetadataQueue(
+        boss,
+        executions,
+        definition.queue,
+        { localConcurrency: definition.concurrency, ...durableQueueOptions },
+        definition.dispatch,
+      ).then(() => {
+        registeredQueues.add(definition.queue);
+      }),
+    ),
+    registerPlainQueue(boss, executions, RETENTION_QUEUE, retentionQueueWorkOptions(), async () => {
+      try {
+        const result = await runRetention(pool, cfg);
+        logInfo("retention_cleanup", result);
+      } catch (e) {
+        logError("retention_cleanup_failed", {
+          message: errorMessage(e),
+          ...errorLogFields(e),
+        });
+        throw e;
+      }
+    }).then(() => {
+      registeredQueues.add(RETENTION_QUEUE);
+    }),
+  ]);
+  logInfo("agent_worker_started", {
+    queues: [...WORKER_CONSUMER_QUEUES],
+    reviewConcurrency: cfg.concurrency.review,
+    askConcurrency: cfg.concurrency.ask,
+    ackConcurrency: cfg.concurrency.ack,
+    descriptionConcurrency: cfg.concurrency.description,
+    triageConcurrency: cfg.concurrency.triage,
+    verificationConcurrency: cfg.concurrency.verification,
+  });
+
+  const runDiagnostics = (now: Date) => runWorkerDiagnostics(cfg, pool, boss, now);
+  await runDiagnostics(new Date());
+
+  const diagnostics = startPeriodicQueueDiagnostics({
+    intervalMs: QUEUE_DIAGNOSTICS_INTERVAL_MS,
+    now: () => new Date(),
+    tick: runDiagnostics,
+  });
+
+  const health = startWorkerHealthServer({
+    port: cfg.runtime.port,
+    getReadiness: async () => {
+      const deps = await probeWorkerDependencies(pool, boss);
+      return evaluateWorkerReadiness({
+        registeredQueues,
+        requiredQueues: WORKER_CONSUMER_QUEUES,
+        postgresOk: deps.postgresOk,
+        pgBossInstalled: deps.pgBossInstalled,
+      });
+    },
+  });
+
+  return {
+    close: async () => {
+      diagnostics.stop();
+      await health.close().catch(() => undefined);
+      await stopWorkerConsumers(boss);
+    },
+  };
+}
+
+export async function startAgentWorkWorker(cfg: Config): Promise<WorkerHandle> {
+  const resources = await openAgentWorkWorkerResources(cfg);
+  let consumers: WorkerHandle;
+  try {
+    consumers = await startWorkerConsumers(
+      cfg,
+      resources.pool,
+      resources.boss,
+      resources.executions,
+    );
+  } catch (error) {
+    await resources.close().catch(() => undefined);
+    throw error;
+  }
+  return {
+    close: async () => {
+      await consumers.close().catch(() => undefined);
+      await resources.close();
+    },
+  };
+}

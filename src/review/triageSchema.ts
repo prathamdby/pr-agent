@@ -144,17 +144,15 @@ export type VerificationValidationInput = {
   readonly pushedShas: readonly string[];
 };
 
-function formatPayloadValidationError(title: string, issues: readonly string[]) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [title, ...issues.map((issue) => `- ${issue}`)].join("\n"),
-  );
+function formatPayloadValidationError(title: string, issues: readonly string[]): string {
+  return [title, ...issues.map((issue) => `- ${issue}`)].join("\n");
 }
 
 export function formatVerificationValidationError(issues: readonly string[]) {
   return formatPayloadValidationError("VerificationPayload validation failed:", issues);
 }
 
-export function validateVerificationVerdicts(params: VerificationValidationInput) {
+export function validateVerificationVerdicts(params: VerificationValidationInput): string[] {
   const issues: string[] = [];
   const inventoryById = new Map(params.inventory.map((item) => [item.threadRootCommentId, item]));
   const verdictById = new Map<number, VerificationVerdict>();
@@ -256,7 +254,7 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
     }
   }
 
-  return ((pinnedReturn: string[]) => pinnedReturn)(issues);
+  return issues;
 }
 
 type TriageInventoryItem = {
@@ -275,7 +273,7 @@ export function formatTriageValidationError(issues: readonly string[]) {
   return formatPayloadValidationError("TriagePayload validation failed:", issues);
 }
 
-export function validateTriageVerdicts(params: TriageValidationInput) {
+export function validateTriageVerdicts(params: TriageValidationInput): string[] {
   const issues: string[] = [];
   const inventoryById = new Map(params.inventory.map((item) => [item.threadRootCommentId, item]));
   const verdictById = new Map<number, TriageVerdict>();
@@ -318,5 +316,5 @@ export function validateTriageVerdicts(params: TriageValidationInput) {
     }
   }
 
-  return ((pinnedReturn: string[]) => pinnedReturn)(issues);
+  return issues;
 }

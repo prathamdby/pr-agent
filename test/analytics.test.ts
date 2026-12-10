@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import * as v from "valibot";
-import type { AiCapture } from "../src/analytics/posthogSink.ts";
+import type { AiCapture } from "../src/analytics/index.ts";
 import { createSessionTrace } from "../src/agent/runtime/sessionTrace.ts";
-import { toToolParameters } from "../src/agent/tools/toolParams.ts";
+import { toToolParameters } from "../src/agent/tools/toolHelpers.ts";
 import {
   DEFAULT_THINKING_POLICY,
   DEFAULT_TOOL_POLICY,
@@ -96,9 +96,8 @@ describe("analytics facade", () => {
     "keeps send identity on the lifecycle trail and off ordinary PostHog (PostHog=$posthog, audit=$audit)",
     async ({ posthog, audit }) => {
       const analytics = await import("../src/analytics/index.ts");
-      const { createFeaturePiSession } =
-        await import("../src/agent/runtime/createFeatureSession.ts");
-      const { createFakePiSession } = await import("../src/agent/runtime/fakePiSession.ts");
+      const { createFeaturePiSession } = await import("../src/agent/runtime/featureSession.ts");
+      const { createFakePiSession } = await import("./helpers/fakePiSession.ts");
       const { makeTestConfig } = await import("./helpers/config.ts");
       const { Pool } = await import("pg");
       const pool = new Pool();
@@ -533,8 +532,8 @@ describe("analytics facade", () => {
   });
 
   it("sends AI traces through a client that does not sanitize tool bodies", async () => {
-    const { createPostHogAiCapture } = await import("../src/analytics/posthogSink.ts");
-    const capture = createPostHogAiCapture({ projectToken: "phc_ai", host: "" });
+    const { createPostHogAiCapture } = await import("../src/analytics/index.ts");
+    const capture = await createPostHogAiCapture({ projectToken: "phc_ai", host: "" });
     expect(mockPostHog.PostHog).toHaveBeenCalledWith("phc_ai", {
       flushInterval: 0,
       maxQueueSize: 1000,
@@ -845,223 +844,6 @@ describe("posthog ai traces", () => {
       status: "error",
       $ai_error: { code: "tool_error", message },
     });
-  });
-
-  it("attaches redacted, bounded host calls to the execute span", async () => {
-    const seen: Array<Record<string, unknown>> = [];
-    install({
-      capture(input) {
-        seen.push(input.properties);
-      },
-      flush: async () => undefined,
-      shutdown: async () => undefined,
-    });
-    const cfg = tracedConfig();
-    const model = traceModel({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-    const pem = `-----BEGIN PRIVATE KEY-----\n${"k".repeat(1_500)}\n-----END PRIVATE KEY-----`;
-    const straddling = `${"x".repeat(3_900)}${pem}${"y".repeat(20_000)}`;
-    const shortPem = `-----BEGIN PRIVATE KEY-----\n${"k".repeat(64)}\n-----END PRIVATE KEY-----`;
-    await startWorkTrace(work(), async () => {
-      const trace = createSessionTrace(
-        sessionParams(cfg, [
-          { name: "execute", description: "Run code", parameters: toToolParameters(v.object({})) },
-        ]),
-        model,
-        "session-host",
-        () => 1,
-      );
-      trace.event({
-        type: "tool_execution_start",
-        toolCallId: "exec-call",
-        toolName: "execute",
-        args: { code: "await tools.readWorkspaceFile({ path: 'a.ts' })" },
-      });
-      trace.hostCall("exec-call", "readWorkspaceFile", { path: "a.ts" })?.({
-        status: "completed",
-        output: { content: `body-a\n${shortPem}` },
-        outputBytes: 21,
-      });
-      trace.hostCall("exec-call", "readWorkspaceFile", { path: "../outside.env" })?.({
-        status: "error",
-        errorKind: "ACCESS_DENIED",
-      });
-      trace.hostCall("exec-call", "searchWorkspace", { query: "key" })?.({
-        status: "completed",
-        output: straddling,
-        outputBytes: straddling.length,
-      });
-      trace.hostCall("exec-call", "readWorkspaceFile", { path: "slow.ts" });
-      trace.event({
-        type: "tool_execution_end",
-        toolCallId: "exec-call",
-        toolName: "execute",
-        isError: false,
-        result: { content: [{ type: "text", text: '{"ok":true}' }] },
-      });
-      trace.dispose();
-    });
-    await drain();
-    const span = seen.find((event) => event.$ai_span_name === "tool:execute");
-    const calls = span?.codemode_host_calls;
-    expect(Array.isArray(calls)).toBe(true);
-    if (!Array.isArray(calls)) return;
-    expect(calls).toHaveLength(4);
-    expect(calls[0]).toMatchObject({
-      tool: "readWorkspaceFile",
-      status: "completed",
-      input: { path: "a.ts" },
-      output_bytes: 21,
-    });
-    expect(typeof calls[0]?.duration_ms).toBe("number");
-    expect(calls[0]?.output_preview).toContain("body-a");
-    expect(calls[0]?.output_preview).toContain("[redacted]");
-    expect(calls[0]?.output_preview).not.toContain("kkkkkkkkkk");
-    expect(calls[0]).not.toHaveProperty("preview_truncated");
-    expect(calls[1]).toMatchObject({
-      tool: "readWorkspaceFile",
-      status: "error",
-      error_kind: "ACCESS_DENIED",
-      input: { path: "../outside.env" },
-    });
-    const preview = String(calls[2]?.output_preview);
-    expect(preview).not.toContain("PRIVATE KEY");
-    expect(preview).not.toContain("kkkkkkkkkk");
-    expect(preview).toContain("[redacted]");
-    expect(preview).toContain(MARKER);
-    expect(preview.length).toBeLessThanOrEqual(4_096 + MARKER.length + 1);
-    expect(calls[2]).toMatchObject({ output_bytes: straddling.length, preview_truncated: true });
-    expect(calls[3]).toMatchObject({
-      tool: "readWorkspaceFile",
-      status: "in_flight",
-      input: { path: "slow.ts" },
-    });
-    expect(typeof calls[3]?.elapsed_ms).toBe("number");
-  });
-
-  it("keeps an execute span with host calls under the event budget", async () => {
-    const seen: Array<Record<string, unknown>> = [];
-    install({
-      capture(input) {
-        seen.push(input.properties);
-      },
-      flush: async () => undefined,
-      shutdown: async () => undefined,
-    });
-    const cfg = tracedConfig();
-    const model = traceModel({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-    await startWorkTrace(work(), async () => {
-      const trace = createSessionTrace(
-        sessionParams(cfg, [
-          { name: "execute", description: "Run code", parameters: toToolParameters(v.object({})) },
-        ]),
-        model,
-        "session-host-big",
-        () => 1,
-      );
-      trace.event({
-        type: "tool_execution_start",
-        toolCallId: "exec-big",
-        toolName: "execute",
-        args: { code: "big" },
-      });
-      for (let index = 0; index < 25; index += 1) {
-        trace.hostCall("exec-big", "readWorkspaceFile", { path: `f${index}.ts` })?.({
-          status: "completed",
-          output: "z".repeat(50_000),
-          outputBytes: 50_000,
-        });
-      }
-      trace.event({
-        type: "tool_execution_end",
-        toolCallId: "exec-big",
-        toolName: "execute",
-        isError: false,
-        result: { content: [{ type: "text", text: "o".repeat(1_100_000) }] },
-      });
-      trace.dispose();
-    });
-    await drain();
-    const span = seen.find((event) => event.$ai_span_name === "tool:execute");
-    expect(span).toBeDefined();
-    expect(Buffer.byteLength(JSON.stringify(span))).toBeLessThanOrEqual(TRACE_EVENT_BYTES);
-    expect(JSON.stringify(span)).toContain(MARKER);
-  });
-
-  it("reports repeated host calls across execute calls on the session span", async () => {
-    const seen: Array<Record<string, unknown>> = [];
-    install({
-      capture(input) {
-        seen.push(input.properties);
-      },
-      flush: async () => undefined,
-      shutdown: async () => undefined,
-    });
-    const cfg = tracedConfig();
-    const model = traceModel({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-    await startWorkTrace(work(), async () => {
-      const trace = createSessionTrace(
-        sessionParams(cfg, [
-          { name: "execute", description: "Run code", parameters: toToolParameters(v.object({})) },
-        ]),
-        model,
-        "session-loop",
-        () => 1,
-      );
-      trace.beginSend({ phase: "specialist", checkpointId: "loop" });
-      for (let index = 0; index < 5; index += 1) {
-        trace.event({ type: "turn_start" });
-        trace.event({ type: "message_end", message: assistant(`turn-${index}`) });
-        trace.event({
-          type: "tool_execution_start",
-          toolCallId: `loop-${index}`,
-          toolName: "execute",
-          args: { code: "await tools.readWorkspaceFile({ path: 'src/a.ts' })" },
-        });
-        trace.hostCall(`loop-${index}`, "readWorkspaceFile", { path: "src/a.ts" })?.({
-          status: "completed",
-          output: "same-body",
-          outputBytes: 9,
-        });
-        trace.hostCall(`loop-${index}`, "searchWorkspace", { query: `q${index}` })?.({
-          status: "completed",
-          output: "hit",
-          outputBytes: 3,
-        });
-        trace.event({
-          type: "tool_execution_end",
-          toolCallId: `loop-${index}`,
-          toolName: "execute",
-          isError: false,
-          result: { content: [{ type: "text", text: '{"ok":true}' }] },
-        });
-      }
-      trace.endSend("timeout", "agent.prompt_timeout");
-      trace.dispose();
-    });
-    await drain();
-    const session = seen.find((event) => event.$ai_span_name === "session");
-    expect(session).toMatchObject({
-      turns: 5,
-      tool_calls: 5,
-      host_calls: 10,
-      repeat_host_calls: 4,
-      repeat_tool_calls: 4,
-      last_tool: "execute",
-      last_end: "timeout",
-      error_code: "agent.prompt_timeout",
-    });
-    expect(String(session?.repeat_top)).toMatch(/readWorkspaceFile:[0-9a-f]{12}:5/);
-    expect(String(session?.repeat_top)).not.toContain("searchWorkspace");
-    expect(String(session?.repeat_top)).not.toContain("src/a.ts");
-    expect(String(session?.repeat_code_top)).toMatch(/^[0-9a-f]{12}:5$/);
-    expect(typeof session?.tool_ms_total).toBe("number");
-    expect(typeof session?.model_ms_total).toBe("number");
-    expect(typeof session?.ms_since_last_activity).toBe("number");
-    expect(JSON.stringify(session?.$ai_output_state)).toContain("src/a.ts");
-    const indexes = seen
-      .filter((event) => event.$ai_span_name === "generation")
-      .map((event) => event.turn_index);
-    expect(indexes).toEqual([0, 1, 2, 3, 4]);
   });
 
   it("keeps streamed text from a generation cut off before it ends", async () => {
@@ -1556,7 +1338,6 @@ describe("posthog ai traces", () => {
         toolName: "execute",
         args: { code: `${script}\n${secret}` },
       });
-      trace.hostCall("exec-1", "readWorkspaceFile", { path: "src/auth.ts" });
       trace.event({ type: "turn_start" });
       trace.event({
         type: "tool_execution_start",
@@ -1616,16 +1397,10 @@ describe("posthog ai traces", () => {
     expect(JSON.stringify(execute?.$ai_input_state)).toContain(script);
     expect(JSON.stringify(execute?.$ai_input_state)).not.toContain(secret);
     expect(execute?.$ai_output_state).toMatchObject({ status: "cancelled" });
-    expect(execute?.code_sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(execute?.input_sha256).toMatch(/^[0-9a-f]{64}$/);
-    const hostCalls = execute?.codemode_host_calls;
-    expect(Array.isArray(hostCalls)).toBe(true);
-    if (Array.isArray(hostCalls)) expect(hostCalls[0]?.input_sha256).toMatch(/^[0-9a-f]{64}$/);
     const session = seen.find((event) => event.$ai_span_name === "session");
     expect(session).toMatchObject({
       turns: 2,
       tool_calls: 2,
-      host_calls: 1,
       last_tool: "submit_findings_report",
       error_code: "review.specialist_timeout",
       error_message: "Specialist timeout deadline exceeded [redacted]",
@@ -1750,7 +1525,6 @@ describe("posthog ai traces", () => {
     expect(session).toMatchObject({
       turns: 1,
       tool_calls: 1,
-      host_calls: 0,
       model_ms_total: 3_000,
       tool_ms_total: 5_000,
       ms_since_last_activity: 500,

@@ -2,7 +2,6 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { recordMarshalledEvidence } from "../src/agent/execution/marshal.ts";
 import { createGovernedReviewEvidenceReader } from "../src/agent/tools/workspaceToolset.ts";
 import {
   buildCheckoutCoverage,
@@ -13,12 +12,12 @@ import {
   hashNormalizedLineText,
   normalizeEvidencePath,
   recordDeliveredFileRead,
+  recordDeliveredWorkspaceEvidence,
   revalidateEvidenceDescriptors,
   unreadChangedFilesNote,
   unreadChangedPaths,
-} from "../src/review/findings/evidenceLedger.ts";
-import { evidenceForCachedFindings } from "../src/review/recovery/reviewCachedOutputs.ts";
-import { buildChangedFileSeed, recordChangedFileSeed } from "../src/review/run/changedFileSeed.ts";
+} from "../src/review/evidenceLedger.ts";
+import { buildChangedFileSeed, recordChangedFileSeed } from "../src/review/run/reviewRunSetup.ts";
 
 describe("evidenceLedger", () => {
   const headSha = "a".repeat(40);
@@ -125,11 +124,11 @@ describe("evidenceLedger", () => {
 
   it("counts a deletion-only diff and an emptied file as opened", () => {
     const ledger = createEvidenceLedger(headSha);
-    recordMarshalledEvidence(
+    recordDeliveredWorkspaceEvidence(
       { path: "src/a.ts", diff: "@@ -1,1 +1,0 @@\n-old\n" },
       { tool: "getWorkspaceDiff", ledger, headSha },
     );
-    recordMarshalledEvidence(
+    recordDeliveredWorkspaceEvidence(
       { path: "src/empty.ts", content: "" },
       { tool: "readWorkspaceFile", ledger, headSha },
     );
@@ -282,9 +281,6 @@ describe("evidenceLedger", () => {
         headSha,
         contentHash: hashNormalizedLineText("alpha line\nbeta line"),
       });
-      expect(evidenceForCachedFindings(ledger, [{ file: path, startLine: 1, endLine: 2 }])).toEqual(
-        [descriptor],
-      );
       expect(
         await revalidateEvidenceDescriptors(createEvidenceLedger(headSha), [descriptor], read),
       ).toBe(true);

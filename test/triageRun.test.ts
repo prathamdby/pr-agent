@@ -2,21 +2,22 @@ import { createWritableRepositoryReader } from "../src/prWorkspace/repositoryRea
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
 import { runFullPrTriage } from "../src/agent/triage/triageRun.ts";
-import { TriageCancelledError } from "../src/agent/triage/triageErrors.ts";
+import { TriageCancelledError } from "../src/agent/triage/triagePolicy.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
 const providerState = vi.hoisted(() => ({
   createSession: vi.fn(),
 }));
 
-vi.mock("../src/agent/runtime/createFeatureSession.ts", () => ({
+vi.mock("../src/agent/runtime/featureSession.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/runtime/featureSession.ts")>()),
   createFeaturePiSession: providerState.createSession,
 }));
 
 const cfg = makeTestConfig();
 
-function checkout() {
-  return ((pinnedReturn: WritablePrCheckout) => pinnedReturn)({
+function checkout(): WritablePrCheckout {
+  return {
     dir: "/tmp/checkout",
     reader: createWritableRepositoryReader("/tmp/checkout"),
     headRef: "main",
@@ -25,7 +26,7 @@ function checkout() {
     push: vi.fn(),
     listCommittedShas: () => [],
     listCommittedDetails: () => [],
-  });
+  };
 }
 
 const inventory = [

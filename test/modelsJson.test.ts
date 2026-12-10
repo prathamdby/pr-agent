@@ -1,9 +1,12 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { loadModelsJsonCatalog } from "../src/agent/runtime/modelsJsonCatalog.ts";
+import { loadModelsJsonCatalog } from "../src/agent/runtime/modelsCatalog.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assertPiModelSelection, resolveModelsJsonPath } from "../src/agent/runtime/modelsJson.ts";
+import {
+  assertPiModelSelection,
+  resolveModelsJsonPath,
+} from "../src/agent/runtime/modelsCatalog.ts";
 import { TEST_PRIVATE_KEY_PEM } from "./helpers/testKey.ts";
 
 const BASE_ENV = {
@@ -21,10 +24,10 @@ describe("modelsJson helpers", () => {
     }
   });
 
-  function tempDir() {
+  function tempDir(): string {
     const dir = mkdtempSync(join(tmpdir(), "pr-agent-models-json-test-"));
     dirs.push(dir);
-    return ((pinnedReturn: string) => pinnedReturn)(dir);
+    return dir;
   }
 
   it("resolveModelsJsonPath returns null when the file is absent", () => {
@@ -250,10 +253,10 @@ describe("loadConfig models.json", () => {
     }
   });
 
-  function tempDir() {
+  function tempDir(): string {
     const dir = mkdtempSync(join(tmpdir(), "pr-agent-models-json-cwd-"));
     dirs.push(dir);
-    return ((pinnedReturn: string) => pinnedReturn)(dir);
+    return dir;
   }
 
   async function loadWithCwd(cwd: string, extra: Record<string, string> = {}) {

@@ -99,7 +99,7 @@ vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => {
 });
 
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
-import type { AgentRunnerToolExecutor } from "../src/agent/providers/interface.ts";
+import type { AgentRunnerToolExecutor } from "../src/agent/providers.ts";
 import {
   compactionPolicyForRole,
   createPiSession,
@@ -109,8 +109,7 @@ import {
   sessionCacheIdFromIdentity,
   specialistSharedCacheId,
 } from "../src/agent/runtime/piSession.ts";
-import { toCoreTool } from "../src/agent/runtime/coreTools.ts";
-import * as coreToolsModule from "../src/agent/runtime/coreTools.ts";
+import * as coreToolsModule from "../src/agent/runtime/piSession.ts";
 import { createSessionStreamFn } from "../src/agent/runtime/sessionStream.ts";
 import * as evlog from "../src/evlog.ts";
 import type { ThinkingPolicy } from "../src/agent/runtime/types.ts";
@@ -121,9 +120,8 @@ import {
   type AssistantMessageEvent,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { specialistSharedPrefix } from "../src/prompts/shared/prefix.ts";
+import { specialistSharedPrefix } from "../src/prompts/shared.ts";
 import { isAppError } from "../src/errors/appError.ts";
-import { CODE_MODE_MAX_SOURCE_BYTES } from "../src/settings/index.ts";
 import type { Config } from "../src/settings/index.ts";
 
 const cfg = makeTestConfig({
@@ -230,10 +228,10 @@ describe("createPiSession models.json", () => {
     }
   });
 
-  function tempDir() {
+  function tempDir(): string {
     const dir = mkdtempSync(join(tmpdir(), "pr-agent-session-models-"));
     dirs.push(dir);
-    return ((pinnedReturn: string) => pinnedReturn)(dir);
+    return dir;
   }
 
   beforeEach(() => {
@@ -472,12 +470,12 @@ describe("createPiSession.send", () => {
   });
 
   it("serializes object tool results as compact JSON", async () => {
-    const tool = toCoreTool(
-      { name: "object", description: "object", parameters: { type: "object" } },
-      async () => ({ answer: 42, nested: { ok: true } }),
+    const [tool] = coreToolsModule.toCoreTools(
+      [{ name: "object", description: "object", parameters: { type: "object" } }],
+      { object: async () => ({ answer: 42, nested: { ok: true } }) },
       undefined,
     );
-    await expect(tool.execute("tool-call-id", {}, undefined)).resolves.toMatchObject({
+    await expect(tool!.execute("tool-call-id", {}, undefined)).resolves.toMatchObject({
       content: [{ type: "text", text: '{"answer":42,"nested":{"ok":true}}' }],
     });
   });
@@ -1232,24 +1230,26 @@ describe("createPiSession tool contract", () => {
     mockSuccessfulLoop();
   });
 
-  it("marks execute and native mutation tools sequential and leaves reads unset", async () => {
+  it("marks native mutation tools sequential and leaves reads unset", async () => {
     const session = await createPiRunnerSession({
       cfg,
       systemPrompt: "test",
       tools: [
-        { name: "execute", description: "run", parameters: { type: "object" } },
+        { name: "publish_thread", description: "publish", parameters: { type: "object" } },
         { name: "listChangedFiles", description: "list", parameters: { type: "object" } },
         { name: "publish_summary", description: "publish", parameters: { type: "object" } },
       ],
       executors: {
-        execute: async () => ({ ok: true }),
+        publish_thread: async () => ({ ok: true }),
         listChangedFiles: async () => ({ files: [] }),
         publish_summary: async () => ({ accepted: true }),
       },
     });
     await session.send("question", ASK_SEND_OPTS);
     const defined = lastLoopContext().tools;
-    expect(defined.find((tool) => tool.name === "execute")?.executionMode).toBe("sequential");
+    expect(defined.find((tool) => tool.name === "publish_thread")?.executionMode).toBe(
+      "sequential",
+    );
     expect(defined.find((tool) => tool.name === "publish_summary")?.executionMode).toBe(
       "sequential",
     );
@@ -1312,27 +1312,25 @@ type Loopback = {
 const includesMarker: (value: unknown, marker: string) => boolean = (
   value: unknown,
   marker: string,
-) => {
-  if (typeof value === "string")
-    return ((pinnedReturn: boolean) => pinnedReturn)(value.includes(marker));
-  if (Array.isArray(value))
-    return ((pinnedReturn: boolean) => pinnedReturn)(
-      value.some((entry) => includesMarker(entry, marker)),
-    );
-  if (!isRecord(value)) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    Object.values(value).some((entry) => includesMarker(entry, marker)),
-  );
+): boolean => {
+  if (typeof value === "string") return value.includes(marker);
+  if (Array.isArray(value)) return value.some((entry) => includesMarker(entry, marker));
+  if (!isRecord(value)) return false;
+  return Object.values(value).some((entry) => includesMarker(entry, marker));
 };
 
-function headerValue(headers: IncomingMessage["headers"], name: string) {
+function headerValue(headers: IncomingMessage["headers"], name: string): string | undefined {
   const value = headers[name];
-  if (typeof value === "string") return ((pinnedReturn: string | undefined) => pinnedReturn)(value);
-  if (Array.isArray(value)) return ((pinnedReturn: string | undefined) => pinnedReturn)(value[0]);
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value[0];
+  return undefined;
 }
 
-function inspectRequest(path: string, headers: IncomingMessage["headers"], body: unknown) {
+function inspectRequest(
+  path: string,
+  headers: IncomingMessage["headers"],
+  body: unknown,
+): InspectedRequest {
   const authorization = headerValue(headers, "authorization");
   const apiKey = headerValue(headers, "x-api-key");
   const effort =
@@ -1344,7 +1342,7 @@ function inspectRequest(path: string, headers: IncomingMessage["headers"], body:
       ? body.thinking.type
       : undefined;
   const model = isRecord(body) && typeof body.model === "string" ? body.model : undefined;
-  return ((pinnedReturn: InspectedRequest) => pinnedReturn)({
+  return {
     path,
     authorization,
     apiKey,
@@ -1361,38 +1359,34 @@ function inspectRequest(path: string, headers: IncomingMessage["headers"], body:
       includesMarker(body, FEDERATION_TOKEN) ||
       authorization?.includes(FEDERATION_TOKEN) === true ||
       apiKey === FEDERATION_TOKEN,
+  };
+}
+
+function readRequestBody(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    request.on("error", reject);
   });
 }
 
-function readRequestBody(request: IncomingMessage) {
-  return ((pinnedReturn: Promise<string>) => pinnedReturn)(
-    new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      request.on("data", (chunk: Buffer) => {
-        chunks.push(chunk);
-      });
-      request.on("end", () => {
-        resolve(Buffer.concat(chunks).toString("utf8"));
-      });
-      request.on("error", reject);
-    }),
-  );
+function sse(events: readonly unknown[]): string {
+  return events
+    .map((event) => {
+      if (isRecord(event) && typeof event.type === "string") {
+        return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+      }
+      return `data: ${JSON.stringify(event)}\n\n`;
+    })
+    .join("");
 }
 
-function sse(events: readonly unknown[]) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    events
-      .map((event) => {
-        if (isRecord(event) && typeof event.type === "string") {
-          return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
-        }
-        return `data: ${JSON.stringify(event)}\n\n`;
-      })
-      .join(""),
-  );
-}
-
-function openAiText(text: string, finish = "stop", usage?: Record<string, unknown>) {
+function openAiText(text: string, finish = "stop", usage?: Record<string, unknown>): string {
   const chunks: unknown[] = [
     {
       id: "chatcmpl-test",
@@ -1410,10 +1404,10 @@ function openAiText(text: string, finish = "stop", usage?: Record<string, unknow
       ...(usage ? { usage } : {}),
     },
   ];
-  return ((pinnedReturn: string) => pinnedReturn)(`${sse(chunks)}data: [DONE]\n\n`);
+  return `${sse(chunks)}data: [DONE]\n\n`;
 }
 
-function openAiDuplicateToolIds() {
+function openAiDuplicateToolIds(): string {
   const chunk = (delta: unknown) => ({
     id: "chatcmpl-test",
     object: "chat.completion.chunk",
@@ -1421,67 +1415,63 @@ function openAiDuplicateToolIds() {
     model: "lab-model",
     choices: [{ index: 0, delta, finish_reason: null }],
   });
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `${sse([
-      chunk({
-        tool_calls: [
-          {
-            index: 0,
-            id: "call_dup",
-            type: "function",
-            function: { name: "execute", arguments: "{}" },
-          },
-        ],
-      }),
-      chunk({
-        tool_calls: [{ index: 1, type: "function", function: { name: "execute", arguments: "" } }],
-      }),
-      chunk({
-        tool_calls: [{ index: 1, id: "call_dup", type: "function", function: { arguments: "{}" } }],
-      }),
-      {
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "lab-model",
-        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-      },
-    ])}data: [DONE]\n\n`,
-  );
+  return `${sse([
+    chunk({
+      tool_calls: [
+        {
+          index: 0,
+          id: "call_dup",
+          type: "function",
+          function: { name: "execute", arguments: "{}" },
+        },
+      ],
+    }),
+    chunk({
+      tool_calls: [{ index: 1, type: "function", function: { name: "execute", arguments: "" } }],
+    }),
+    chunk({
+      tool_calls: [{ index: 1, id: "call_dup", type: "function", function: { arguments: "{}" } }],
+    }),
+    {
+      id: "chatcmpl-test",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "lab-model",
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    },
+  ])}data: [DONE]\n\n`;
 }
 
-function openAiTools(calls: readonly { id: string; name: string; arguments: string }[]) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `${sse([
-      {
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "lab-model",
-        choices: [
-          {
-            index: 0,
-            delta: {
-              tool_calls: calls.map((call, index) => ({
-                index,
-                id: call.id,
-                type: "function",
-                function: { name: call.name, arguments: call.arguments },
-              })),
-            },
-            finish_reason: null,
+function openAiTools(calls: readonly { id: string; name: string; arguments: string }[]): string {
+  return `${sse([
+    {
+      id: "chatcmpl-test",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "lab-model",
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: calls.map((call, index) => ({
+              index,
+              id: call.id,
+              type: "function",
+              function: { name: call.name, arguments: call.arguments },
+            })),
           },
-        ],
-      },
-      {
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "lab-model",
-        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-      },
-    ])}data: [DONE]\n\n`,
-  );
+          finish_reason: null,
+        },
+      ],
+    },
+    {
+      id: "chatcmpl-test",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "lab-model",
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    },
+  ])}data: [DONE]\n\n`;
 }
 
 function anthropicMessage(params: {
@@ -1489,7 +1479,7 @@ function anthropicMessage(params: {
   readonly blocks: readonly Record<string, unknown>[];
   readonly stop: string;
   readonly inputTokens?: number;
-}) {
+}): string {
   const events: Record<string, unknown>[] = [
     {
       type: "message_start",
@@ -1542,7 +1532,7 @@ function anthropicMessage(params: {
     usage: { output_tokens: 0 },
   });
   events.push({ type: "message_stop" });
-  return ((pinnedReturn: string) => pinnedReturn)(sse(events));
+  return sse(events);
 }
 
 async function startLoopback(
@@ -1551,7 +1541,7 @@ async function startLoopback(
     response: ServerResponse,
     index: number,
   ) => Promise<void> | void,
-) {
+): Promise<Loopback> {
   const requests: InspectedRequest[] = [];
   const sockets = new Set<Socket>();
   const server = createServer((request, response) => {
@@ -1584,7 +1574,7 @@ async function startLoopback(
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("loopback did not bind");
-  return ((pinnedReturn: Loopback | Promise<Loopback>) => pinnedReturn)({
+  return {
     origin: `http://127.0.0.1:${address.port}`,
     requests,
     close: () =>
@@ -1592,21 +1582,21 @@ async function startLoopback(
         for (const socket of sockets) socket.destroy();
         server.close((error) => (error ? reject(error) : resolve()));
       }),
-  });
+  };
 }
 
-function writeCatalog(dir: string, providerId: string, provider: Record<string, unknown>) {
+function writeCatalog(dir: string, providerId: string, provider: Record<string, unknown>): string {
   const path = join(dir, "models.json");
   writeFileSync(path, JSON.stringify({ providers: { [providerId]: provider } }));
-  return ((pinnedReturn: string) => pinnedReturn)(path);
+  return path;
 }
 
-function objectTool(name: string, description: string) {
-  return ((pinnedReturn: PiTool) => pinnedReturn)({
+function objectTool(name: string, description: string): PiTool {
+  return {
     name,
     description,
     parameters: { type: "object", properties: {}, additionalProperties: false },
-  });
+  };
 }
 
 async function expectAppCode(work: Promise<unknown>, code: string) {
@@ -1643,25 +1633,23 @@ describe("Pi 1.0 compatibility", () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  function tempDir() {
+  function tempDir(): string {
     const dir = mkdtempSync(join(tmpdir(), "pr-agent-pi-compat-"));
     dirs.push(dir);
-    return ((pinnedReturn: string) => pinnedReturn)(dir);
+    return dir;
   }
 
-  function labConfig(path: string, providerKeys?: Config["models"]["providerKeys"]) {
-    return ((pinnedReturn: Config) => pinnedReturn)(
-      makeTestConfig({
-        models: {
-          jsonPath: path,
-          provider: "lab",
-          model: "lab-model",
-          api: "openai-completions",
-          providerKeys: providerKeys ?? { openai: "unused-openai-key" },
-        },
-        provider: { promptTimeoutMs: 30_000, retryMax: 0, maxRetryDelayMs: 1 },
-      }),
-    );
+  function labConfig(path: string, providerKeys?: Config["models"]["providerKeys"]): Config {
+    return makeTestConfig({
+      models: {
+        jsonPath: path,
+        provider: "lab",
+        model: "lab-model",
+        api: "openai-completions",
+        providerKeys: providerKeys ?? { openai: "unused-openai-key" },
+      },
+      provider: { promptTimeoutMs: 30_000, retryMax: 0, maxRetryDelayMs: 1 },
+    });
   }
 
   it("resolves built-in and custom chat models without a type field", async () => {
@@ -1846,8 +1834,8 @@ describe("Pi 1.0 compatibility", () => {
       response.end(
         index === 0
           ? openAiTools([
-              { id: "call_exec_1", name: "execute", arguments: "{}" },
-              { id: "call_exec_2", name: "execute", arguments: "{}" },
+              { id: "call_exec_1", name: "publish_thread", arguments: "{}" },
+              { id: "call_exec_2", name: "publish_thread", arguments: "{}" },
             ])
           : openAiText("mutations-done"),
       );
@@ -1862,19 +1850,19 @@ describe("Pi 1.0 compatibility", () => {
       const session = await createPiRunnerSession({
         cfg: labConfig(path),
         systemPrompt: SYS_MARKER,
-        tools: [objectTool("execute", "run")],
+        tools: [objectTool("publish_thread", "publish")],
         executors: {
-          execute: async () => {
+          publish_thread: async () => {
             const start = Date.now();
             await new Promise((resolve) => setTimeout(resolve, 40));
-            order.push({ name: "execute", start, end: Date.now() });
+            order.push({ name: "publish_thread", start, end: Date.now() });
             return { ok: true };
           },
         },
       });
-      const result = await session.send("mutate", ASK_SEND_OPTS);
+      const result = await session.send("mutate", { phase: "judgment", checkpointId: "cp-seq" });
       expect(result.text).toBe("mutations-done");
-      expect(order.map((entry) => entry.name)).toEqual(["execute", "execute"]);
+      expect(order.map((entry) => entry.name)).toEqual(["publish_thread", "publish_thread"]);
       const first = order[0];
       const second = order[1];
       expect(first && second && second.start >= first.end).toBe(true);
@@ -1921,23 +1909,14 @@ describe("Pi 1.0 compatibility", () => {
   });
 
   it("surfaces a rejected terminal submit and still accepts a correction", async () => {
-    const codes: string[] = [];
-    const original = coreToolsModule.toCoreTools;
-    const spy = vi
-      .spyOn(coreToolsModule, "toCoreTools")
-      .mockImplementation((tools, executors, hostSignal, refresh, observe) =>
-        original(tools, executors, hostSignal, refresh, observe).map((tool) => ({
-          ...tool,
-          execute: async (toolCallId, params, signal, onUpdate) => {
-            try {
-              return await tool.execute(toolCallId, params, signal, onUpdate);
-            } catch (error) {
-              if (isAppError(error)) codes.push(error.code);
-              throw error;
-            }
-          },
-        })),
-      );
+    const [coreSubmit] = coreToolsModule.toCoreTools(
+      [objectTool("submitVerification", "submit")],
+      { submitVerification: async () => ({ accepted: false, error: "range" }) },
+      undefined,
+    );
+    await expect(coreSubmit!.execute("call_direct", {}, undefined)).rejects.toMatchObject({
+      code: "tool.submit_rejected",
+    });
     let attempts = 0;
     const loop = await startLoopback((_request, response, index) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
@@ -1966,13 +1945,11 @@ describe("Pi 1.0 compatibility", () => {
         },
       });
       const result = await session.send("submit", ASK_SEND_OPTS);
-      expect(codes).toEqual(["tool.submit_rejected"]);
       expect(attempts).toBe(2);
       expect(loop.requests).toHaveLength(2);
       expect(result.end).toBe("completed");
       await session.dispose();
     } finally {
-      spy.mockRestore();
       await loop.close();
     }
   });
@@ -2019,8 +1996,8 @@ describe("Pi 1.0 compatibility", () => {
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(
         openAiTools([
-          { id: "call_first", name: "execute", arguments: "{}" },
-          { id: "call_second", name: "execute", arguments: "{}" },
+          { id: "call_first", name: "publish_thread", arguments: "{}" },
+          { id: "call_second", name: "publish_thread", arguments: "{}" },
         ]),
       );
     });
@@ -2034,9 +2011,9 @@ describe("Pi 1.0 compatibility", () => {
       const session = await createPiRunnerSession({
         cfg: labConfig(path),
         systemPrompt: SYS_MARKER,
-        tools: [objectTool("execute", "run")],
+        tools: [objectTool("publish_thread", "publish")],
         executors: {
-          execute: async (_args, ctx) => {
+          publish_thread: async (_args, ctx) => {
             if (started) {
               const release = started;
               started = undefined;
@@ -2058,7 +2035,7 @@ describe("Pi 1.0 compatibility", () => {
         },
         hostSignal: host.signal,
       });
-      const sendPromise = session.send("abort-me", ASK_SEND_OPTS);
+      const sendPromise = session.send("abort-me", { phase: "judgment", checkpointId: "cp-abort" });
       await startedGate;
       host.abort();
       await expectAppCode(sendPromise, "agent.session_aborted");
@@ -2293,78 +2270,6 @@ describe("Pi 1.0 compatibility", () => {
     }
   });
 
-  it("admits streamed Code Mode arguments above the generic cap at the decoded source limit", async () => {
-    const code = `/*${"\0".repeat(CODE_MODE_MAX_SOURCE_BYTES - 4)}*/`;
-    const args = JSON.stringify({ code });
-    const execute = vi.fn(async () => ({ ok: true }));
-    const loop = await startLoopback((_request, response, index) => {
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      if (index !== 0) {
-        response.end(openAiText("admitted"));
-        return;
-      }
-      const chunk = (delta: unknown, finishReason: "tool_calls" | null = null) => ({
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "lab-model",
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
-      });
-      for (let offset = 0; offset < args.length; offset += 32_768) {
-        response.write(
-          sse([
-            chunk({
-              tool_calls: [
-                {
-                  index: 0,
-                  ...(offset === 0 ? { id: "call_bound", type: "function" } : {}),
-                  function: {
-                    ...(offset === 0 ? { name: "execute" } : {}),
-                    arguments: args.slice(offset, offset + 32_768),
-                  },
-                },
-              ],
-            }),
-          ]),
-        );
-      }
-      response.end(`${sse([chunk({}, "tool_calls")])}data: [DONE]\n\n`);
-    });
-    try {
-      const path = writeCatalog(tempDir(), "lab", {
-        baseUrl: `${loop.origin}/v1`,
-        api: "openai-completions",
-        apiKey: EXPLICIT_LAB_KEY,
-        models: [{ id: "lab-model" }],
-      });
-      const session = await createPiRunnerSession({
-        cfg: labConfig(path),
-        systemPrompt: SYS_MARKER,
-        tools: [
-          {
-            name: "execute",
-            description: "Run Code Mode",
-            parameters: {
-              type: "object",
-              properties: { code: { type: "string" } },
-              required: ["code"],
-            },
-          },
-        ],
-        executors: { execute },
-      });
-      try {
-        expect((await session.send("run", ASK_SEND_OPTS)).text).toBe("admitted");
-        expect(execute).toHaveBeenCalledExactlyOnceWith({ code }, expect.any(Object));
-        expect(loop.requests).toHaveLength(2);
-      } finally {
-        await session.dispose();
-      }
-    } finally {
-      await loop.close();
-    }
-  });
-
   it("retries one transient failure and stops when the budget is exhausted", async () => {
     let transientFailures = 0;
     const transient = await startLoopback((_request, response) => {
@@ -2563,7 +2468,10 @@ describe("Pi 1.0 compatibility", () => {
   });
 
   it("holds orchestrator effort at the ceiling and strips retained adaptive thinking", async () => {
-    async function effortFor(ceiling: ThinkingPolicy["ceiling"], phase: "synthesis" | "recon") {
+    async function effortFor(
+      ceiling: ThinkingPolicy["ceiling"],
+      phase: "synthesis" | "recon",
+    ): Promise<string | undefined> {
       const loop = await startLoopback((_request, response) => {
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.end(
@@ -2608,9 +2516,7 @@ describe("Pi 1.0 compatibility", () => {
         });
         await session.send("think", { phase, checkpointId: "test" });
         await session.dispose();
-        return ((pinnedReturn: (string | undefined) | Promise<string | undefined>) => pinnedReturn)(
-          loop.requests[0]?.effort,
-        );
+        return loop.requests[0]?.effort;
       } finally {
         await loop.close();
       }

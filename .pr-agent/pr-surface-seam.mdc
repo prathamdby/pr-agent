@@ -4,7 +4,7 @@ globs:
   - "src/review/**"
   - "src/agent/**"
   - "src/prWorkspace/**"
-  - "src/effect/**"
+  - "src/server.ts"
   - "src/github/**"
   - "test/architectureRules.test.ts"
   - "test/prSurface.seam.test.ts"

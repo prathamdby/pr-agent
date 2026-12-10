@@ -1,16 +1,164 @@
-import { mkdtemp, readFile, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  statfs,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppError } from "../errors/appError.ts";
-import { LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS } from "../settings/index.ts";
-import { isPlainObject } from "../util/typeGuards.ts";
 import {
-  createGitCredentialFiles,
-  GIT_ASKPASS_NAME,
-  GIT_TOKEN_FILE_NAME,
-  makeDirectoriesWritable,
-  type GitCredentialFiles,
-} from "./gitCredentials.ts";
+  LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS,
+  LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY,
+} from "../settings/index.ts";
+import { isPlainObject } from "../util/typeGuards.ts";
+
+export const GIT_ASKPASS_NAME = "git-askpass.sh";
+export const GIT_TOKEN_FILE_NAME = "git-token";
+export const READONLY_WORKSPACE_ROOT_PREFIX = "pr-agent-workspace-";
+export const WRITABLE_WORKSPACE_ROOT_PREFIX = "pr-agent-triage-";
+
+const WORKSPACE_ROOT_PREFIXES = [
+  READONLY_WORKSPACE_ROOT_PREFIX,
+  WRITABLE_WORKSPACE_ROOT_PREFIX,
+] as const;
+type WorkspaceRootPrefix = (typeof WORKSPACE_ROOT_PREFIXES)[number];
+const WORKSPACE_OWNER_MARKER_NAME = ".pr-agent-workspace-owner.json";
+
+export type GitCredentialFiles = {
+  readonly askpass: string;
+  readonly tokenFile: string;
+  readonly cleanup: () => Promise<void>;
+};
+
+export type WorkspaceResource = {
+  readonly rootDir: string;
+  readonly credentials: GitCredentialFiles;
+  readonly release: () => Promise<void>;
+};
+
+type WorkspaceOwnerMarker = { readonly pid: number; readonly heartbeatAtMs: number };
+
+const liveWorkspaceRoots = new Set<string>();
+
+function errnoCode(error: unknown): string {
+  return error instanceof Error && "code" in error && typeof error.code === "string"
+    ? error.code
+    : "UNKNOWN";
+}
+
+function isMissingFsError(error: unknown): boolean {
+  const code = errnoCode(error);
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+export async function createGitCredentialFiles(
+  rootDir: string,
+  token: string,
+): Promise<GitCredentialFiles> {
+  const askpass = join(rootDir, GIT_ASKPASS_NAME);
+  const tokenFile = join(rootDir, GIT_TOKEN_FILE_NAME);
+  const script = [
+    "#!/bin/sh",
+    'token=""',
+    'if [ -n "$GIT_TOKEN_FILE" ] && [ -f "$GIT_TOKEN_FILE" ]; then',
+    '  token=$(cat "$GIT_TOKEN_FILE")',
+    "fi",
+    'case "$1" in',
+    "  *Username*) printf '%s\\n' x-access-token ;;",
+    "  *) printf '%s\\n' \"$token\" ;;",
+    "esac",
+    "",
+  ].join("\n");
+  await writeFile(askpass, script, { mode: 0o700 });
+  await writeFile(tokenFile, token, { mode: 0o600 });
+  return {
+    askpass,
+    tokenFile,
+    cleanup: async () => {
+      await rm(askpass, { force: true });
+      await rm(tokenFile, { force: true });
+    },
+  };
+}
+
+export async function makeDirectoriesWritable(dir: string) {
+  await chmod(dir, 0o755).catch(() => undefined);
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (entry.isDirectory()) await makeDirectoriesWritable(join(dir, entry.name));
+  }
+}
+
+export async function objectStoreAllocatedBytes(objectsDir: string): Promise<number> {
+  let total = 0;
+  const pending = [objectsDir];
+  while (pending.length > 0) {
+    const dirs = pending.splice(0, LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY);
+    const scanned = await Promise.all(
+      dirs.map(async (dir) => {
+        const entries = await readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+          if (isMissingFsError(error)) return null;
+          throw error;
+        });
+        const files: string[] = [];
+        const childDirs: string[] = [];
+        for (const entry of entries ?? []) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) childDirs.push(full);
+          else if (entry.isFile()) files.push(full);
+        }
+        return { files, dirs: childDirs };
+      }),
+    );
+    const files: string[] = [];
+    for (const scan of scanned) {
+      files.push(...scan.files);
+      pending.push(...scan.dirs);
+    }
+    for (let i = 0; i < files.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
+      const sizes = await Promise.all(
+        files.slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY).map(async (file) => {
+          const info = await lstat(file).catch((error: unknown) => {
+            if (isMissingFsError(error)) return null;
+            throw error;
+          });
+          if (!info?.isFile()) return 0;
+          return info.blocks > 0 ? info.blocks * 512 : info.size;
+        }),
+      );
+      for (const size of sizes) total += size;
+    }
+  }
+  return total;
+}
+
+export function assertObjectStoreWithinCap(objectStoreBytes: number, maxFetchBytes: number) {
+  if (objectStoreBytes <= maxFetchBytes) return;
+  throw new AppError({
+    domain: "pr_workspace",
+    kind: "fetch_too_large",
+    message: `PR fetch object store (${objectStoreBytes} bytes) exceeds LOCAL_WORKSPACE_MAX_FETCH_BYTES (${maxFetchBytes})`,
+    context: { objectStoreBytes, maxFetchBytes },
+  });
+}
+
+export async function enforceObjectStoreByteCap(objectsDir: string, maxFetchBytes: number) {
+  const objectStoreBytes = await objectStoreAllocatedBytes(objectsDir).catch((error: unknown) => {
+    throw new AppError({
+      domain: "pr_workspace",
+      kind: "git_failed",
+      message: "PR fetch object store measurement failed",
+      context: { objectStoreMonitorErrorCode: errnoCode(error), maxFetchBytes },
+    });
+  });
+  assertObjectStoreWithinCap(objectStoreBytes, maxFetchBytes);
+}
 
 export function assertGitSha(value: string, field: string) {
   if (!/^[0-9a-f]{40}$/i.test(value)) {
@@ -36,8 +184,7 @@ export function assertGitRepoPart(value: string, field: string) {
 
 export async function ensureWorkspaceFreeSpace(dir: string, minBytes: number, message: string) {
   const fs = await statfs(dir);
-  const freeBytes = BigInt(fs.bavail) * BigInt(fs.bsize);
-  if (freeBytes < BigInt(minBytes)) {
+  if (BigInt(fs.bavail) * BigInt(fs.bsize) < BigInt(minBytes)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "insufficient_free_space",
@@ -64,123 +211,59 @@ export async function ensureWorkspaceFreeSpaceAfterSweep(
   }
 }
 
-export const READONLY_WORKSPACE_ROOT_PREFIX = "pr-agent-workspace-";
-export const WRITABLE_WORKSPACE_ROOT_PREFIX = "pr-agent-triage-";
-
-const WORKSPACE_ROOT_PREFIXES = [
-  READONLY_WORKSPACE_ROOT_PREFIX,
-  WRITABLE_WORKSPACE_ROOT_PREFIX,
-] as const;
-
-type WorkspaceRootPrefix = (typeof WORKSPACE_ROOT_PREFIXES)[number];
-
-const WORKSPACE_OWNER_MARKER_NAME = ".pr-agent-workspace-owner.json";
-
-type WorkspaceOwnerMarker = {
-  readonly pid: number;
-  readonly heartbeatAtMs: number;
-};
-
-export type WorkspaceResource = {
-  readonly rootDir: string;
-  readonly credentials: GitCredentialFiles;
-  readonly release: () => Promise<void>;
-};
-
-type AllocateWorkspaceResourceParams = {
-  readonly prefix: WorkspaceRootPrefix;
-  readonly installationToken: string;
-  readonly createCredentials?: (rootDir: string, token: string) => Promise<GitCredentialFiles>;
-  readonly removeRoot?: (rootDir: string) => Promise<void>;
-  readonly nowMs?: () => number;
-  readonly heartbeatIntervalMs?: number;
-};
-
-type SweepStaleOwnedWorkspacesOptions = {
-  readonly nowMs?: number;
-  readonly isPidAlive?: (pid: number) => boolean;
-  readonly staleAgeSeconds?: number;
-};
-
-const liveWorkspaceRoots = new Set<string>();
-
-function ownerHeartbeatIntervalMs(staleAgeSeconds: number) {
-  const staleMs = staleAgeSeconds * 1000;
-  return ((pinnedReturn: number) => pinnedReturn)(
-    Math.min(30_000, Math.max(1_000, Math.floor(staleMs / 12))),
-  );
-}
-
-function isWorkspaceOwnerPidAlive(pid: number) {
-  if (!Number.isInteger(pid) || pid <= 0) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  try {
-    process.kill(pid, 0);
-    return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  } catch {
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  }
-}
-
-function isWorkspaceRootPrefix(value: string): value is WorkspaceRootPrefix {
-  return WORKSPACE_ROOT_PREFIXES.some((prefix) => prefix === value);
-}
-
-function ownerMarkerPath(rootDir: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(join(rootDir, WORKSPACE_OWNER_MARKER_NAME));
-}
-
-async function writeWorkspaceOwnerMarker(rootDir: string, marker: WorkspaceOwnerMarker) {
-  const target = ownerMarkerPath(rootDir);
-  const temp = `${target}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
-  await rename(temp, target);
-}
-
-async function readWorkspaceOwnerMarker(rootDir: string) {
-  const raw = await readFile(ownerMarkerPath(rootDir), "utf8").catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+export async function statIfPresent(path: string) {
+  return stat(path).catch((error: unknown) => {
+    if (errnoCode(error) === "ENOENT") return null;
     throw error;
   });
-  if (raw == null)
-    return ((pinnedReturn: (WorkspaceOwnerMarker | null) | Promise<WorkspaceOwnerMarker | null>) =>
-      pinnedReturn)(null);
+}
+
+function isPidAliveDefault(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    const value: unknown = JSON.parse(raw);
-    if (!isPlainObject(value))
-      return ((
-        pinnedReturn: (WorkspaceOwnerMarker | null) | Promise<WorkspaceOwnerMarker | null>,
-      ) => pinnedReturn)(null);
-    const pid = value.pid;
-    const heartbeatAtMs = value.heartbeatAtMs;
-    if (
-      typeof pid !== "number" ||
-      !Number.isInteger(pid) ||
-      pid <= 0 ||
-      typeof heartbeatAtMs !== "number" ||
-      !Number.isFinite(heartbeatAtMs)
-    ) {
-      return ((
-        pinnedReturn: (WorkspaceOwnerMarker | null) | Promise<WorkspaceOwnerMarker | null>,
-      ) => pinnedReturn)(null);
-    }
-    return ((pinnedReturn: (WorkspaceOwnerMarker | null) | Promise<WorkspaceOwnerMarker | null>) =>
-      pinnedReturn)({ pid, heartbeatAtMs });
+    process.kill(pid, 0);
+    return true;
   } catch {
-    return ((pinnedReturn: (WorkspaceOwnerMarker | null) | Promise<WorkspaceOwnerMarker | null>) =>
-      pinnedReturn)(null);
+    return false;
   }
 }
 
-function isLiveWorkspaceOwnerMarker(
+function ownerMarkerPath(rootDir: string): string {
+  return join(rootDir, WORKSPACE_OWNER_MARKER_NAME);
+}
+
+async function readOwnerMarker(rootDir: string): Promise<WorkspaceOwnerMarker | null> {
+  const raw = await readFile(ownerMarkerPath(rootDir), "utf8").catch((error: unknown) => {
+    if (errnoCode(error) === "ENOENT") return null;
+    throw error;
+  });
+  if (raw == null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return null;
+    const { pid, heartbeatAtMs } = parsed;
+    if (
+      typeof pid === "number" &&
+      Number.isInteger(pid) &&
+      pid > 0 &&
+      typeof heartbeatAtMs === "number" &&
+      Number.isFinite(heartbeatAtMs)
+    ) {
+      return { pid, heartbeatAtMs };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isLiveOwner(
   marker: WorkspaceOwnerMarker | null,
   nowMs: number,
   staleAgeMs: number,
   isPidAlive: (pid: number) => boolean,
-) {
-  if (marker == null) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (nowMs - marker.heartbeatAtMs <= staleAgeMs)
-    return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  return ((pinnedReturn: boolean) => pinnedReturn)(isPidAlive(marker.pid));
+): boolean {
+  return marker != null && (nowMs - marker.heartbeatAtMs <= staleAgeMs || isPidAlive(marker.pid));
 }
 
 async function removeWorkspaceRoot(rootDir: string) {
@@ -188,20 +271,15 @@ async function removeWorkspaceRoot(rootDir: string) {
   await rm(rootDir, { recursive: true, force: true });
 }
 
-async function removeCredentialFiles(rootDir: string) {
-  await rm(join(rootDir, GIT_ASKPASS_NAME), { force: true }).catch(() => undefined);
-  await rm(join(rootDir, GIT_TOKEN_FILE_NAME), { force: true }).catch(() => undefined);
-}
-
-export async function statIfPresent(path: string) {
-  return stat(path).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
-    throw error;
-  });
-}
-
-export async function allocateWorkspaceResource(params: AllocateWorkspaceResourceParams) {
-  if (!isWorkspaceRootPrefix(params.prefix)) {
+export async function allocateWorkspaceResource(params: {
+  readonly prefix: WorkspaceRootPrefix;
+  readonly installationToken: string;
+  readonly createCredentials?: (rootDir: string, token: string) => Promise<GitCredentialFiles>;
+  readonly removeRoot?: (rootDir: string) => Promise<void>;
+  readonly nowMs?: () => number;
+  readonly heartbeatIntervalMs?: number;
+}): Promise<WorkspaceResource> {
+  if (!WORKSPACE_ROOT_PREFIXES.some((prefix) => prefix === params.prefix)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "unsafe_root_prefix",
@@ -209,48 +287,47 @@ export async function allocateWorkspaceResource(params: AllocateWorkspaceResourc
       context: { prefix: params.prefix },
     });
   }
-
   const nowMs = params.nowMs ?? Date.now;
   const createCredentials = params.createCredentials ?? createGitCredentialFiles;
   const removeRoot = params.removeRoot ?? removeWorkspaceRoot;
   const heartbeatIntervalMs =
     params.heartbeatIntervalMs ??
-    ownerHeartbeatIntervalMs(LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS);
+    Math.min(
+      30_000,
+      Math.max(1_000, Math.floor((LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS * 1000) / 12)),
+    );
 
   const rootDir = await mkdtemp(join(tmpdir(), params.prefix));
   let released = false;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   let credentials: GitCredentialFiles | undefined;
 
-  const stopHeartbeat = () => {
-    if (heartbeat == null) return;
-    clearInterval(heartbeat);
-    heartbeat = null;
+  const isReleased = () => released;
+  const writeHeartbeat = async () => {
+    if (isReleased()) return;
+    const target = ownerMarkerPath(rootDir);
+    const temp = `${target}.${process.pid}.tmp`;
+    await writeFile(temp, `${JSON.stringify({ pid: process.pid, heartbeatAtMs: nowMs() })}\n`, {
+      mode: 0o600,
+    });
+    await rename(temp, target);
+    if (isReleased()) await rm(target, { force: true }).catch(() => undefined);
   };
 
   const release = async () => {
     if (released) return;
     released = true;
-    stopHeartbeat();
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
     liveWorkspaceRoots.delete(rootDir);
     await rm(ownerMarkerPath(rootDir), { force: true }).catch(() => undefined);
     if (credentials) {
       await credentials.cleanup().catch(() => undefined);
     } else {
-      await removeCredentialFiles(rootDir);
+      await rm(join(rootDir, GIT_ASKPASS_NAME), { force: true }).catch(() => undefined);
+      await rm(join(rootDir, GIT_TOKEN_FILE_NAME), { force: true }).catch(() => undefined);
     }
     await removeRoot(rootDir).catch(() => undefined);
-  };
-
-  const writeHeartbeat = async () => {
-    if (released) return;
-    await writeWorkspaceOwnerMarker(rootDir, {
-      pid: process.pid,
-      heartbeatAtMs: nowMs(),
-    });
-    if (released) {
-      await rm(ownerMarkerPath(rootDir), { force: true }).catch(() => undefined);
-    }
   };
 
   try {
@@ -261,20 +338,22 @@ export async function allocateWorkspaceResource(params: AllocateWorkspaceResourc
     }, heartbeatIntervalMs);
     heartbeat.unref();
     credentials = await createCredentials(rootDir, params.installationToken);
-    return ((pinnedReturn: WorkspaceResource | Promise<WorkspaceResource>) => pinnedReturn)({
-      rootDir,
-      credentials,
-      release,
-    });
+    return { rootDir, credentials, release };
   } catch (error) {
     await release();
     throw error;
   }
 }
 
-export async function sweepStaleOwnedWorkspaces(options: SweepStaleOwnedWorkspacesOptions = {}) {
+export async function sweepStaleOwnedWorkspaces(
+  options: {
+    readonly nowMs?: number;
+    readonly isPidAlive?: (pid: number) => boolean;
+    readonly staleAgeSeconds?: number;
+  } = {},
+) {
   const nowMs = options.nowMs ?? Date.now();
-  const isPidAlive = options.isPidAlive ?? isWorkspaceOwnerPidAlive;
+  const isPidAlive = options.isPidAlive ?? isPidAliveDefault;
   const staleAgeMs = (options.staleAgeSeconds ?? LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS) * 1000;
   const tmp = tmpdir();
 
@@ -287,19 +366,13 @@ export async function sweepStaleOwnedWorkspaces(options: SweepStaleOwnedWorkspac
     }
     const full = join(tmp, entry.name);
     if (liveWorkspaceRoots.has(full)) continue;
-
     const entryStat = await statIfPresent(full);
-    if (!entryStat) continue;
-
-    const marker = await readWorkspaceOwnerMarker(full).catch(() => null);
-    if (isLiveWorkspaceOwnerMarker(marker, nowMs, staleAgeMs, isPidAlive)) continue;
-
-    const ageMs = nowMs - entryStat.mtimeMs;
-    if (ageMs <= staleAgeMs) continue;
-
-    const latest = await readWorkspaceOwnerMarker(full).catch(() => null);
-    if (liveWorkspaceRoots.has(full)) continue;
-    if (isLiveWorkspaceOwnerMarker(latest, nowMs, staleAgeMs, isPidAlive)) continue;
+    if (!entryStat || nowMs - entryStat.mtimeMs <= staleAgeMs) continue;
+    const marker = await readOwnerMarker(full).catch(() => null);
+    if (isLiveOwner(marker, nowMs, staleAgeMs, isPidAlive)) continue;
+    const latest = await readOwnerMarker(full).catch(() => null);
+    if (liveWorkspaceRoots.has(full) || isLiveOwner(latest, nowMs, staleAgeMs, isPidAlive))
+      continue;
     await removeWorkspaceRoot(full).catch(() => undefined);
   }
 }

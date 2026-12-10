@@ -1,4 +1,4 @@
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createFindingLedger,
@@ -9,22 +9,22 @@ import {
 import {
   createOrchestratorPhaseRef,
   WRONG_PHASE_TOOL_CODE,
-} from "../src/review/orchestrator/phaseToolPolicy.ts";
+} from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
   buildPublishSummaryTool,
   createPublishSummaryState,
-} from "../src/review/orchestrator/publishSummaryTool.ts";
-import { createReviewPublishSession } from "../src/review/publish/reviewPublishSession.ts";
+} from "../src/review/orchestrator/orchestratorTools.ts";
+import { createReviewPublishSession } from "../src/review/publish/reviewPublish.ts";
 import { publishReviewSummaryOnly } from "../src/review/publish/publishSummaryOnly.ts";
-import {
+import type {
   REVIEW_PUBLISH_SUMMARY_FIELDS,
-  type ReviewFinding,
-  type ReviewPayload,
+  ReviewFinding,
+  ReviewPayload,
 } from "../src/review/reviewSchema.ts";
 import { REVIEW_GATE_PROSE_MAX_CHARS } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { completeFindingInventory } from "./helpers/reviewPublishTestHelpers.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 function summarySession() {
   return createReviewPublishSession({
@@ -50,8 +50,8 @@ vi.mock("../src/review/publish/publishSummaryOnly.ts", async (importOriginal) =>
   };
 });
 
-function finding(line: number, severity: ReviewFinding["severity"] = "P1") {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(line: number, severity: ReviewFinding["severity"] = "P1"): ReviewFinding {
+  return {
     severity,
     file: "src/a.ts",
     startLine: line,
@@ -61,35 +61,35 @@ function finding(line: number, severity: ReviewFinding["severity"] = "P1") {
     fixPrompt: `Original fix ${line}.`,
     confidence: 4,
     category: "bug",
-  });
+  };
 }
 
 function accepted(
   findingId: string,
   item: ReviewFinding,
   kind: AcceptedPlacement["kind"] = "posted",
-) {
+): AcceptedPlacement {
   const placement = {
     finding: item,
     inlineLine: kind === "summary_only" ? null : item.startLine,
     inlinePosted: kind !== "summary_only",
   };
   if (kind === "summary_only") {
-    return ((pinnedReturn: AcceptedPlacement) => pinnedReturn)({
+    return {
       kind,
       source: "correctness",
       placement,
       findingId: legacyFindingId(findingId),
       reason: "anchor",
-    });
+    };
   }
-  return ((pinnedReturn: AcceptedPlacement) => pinnedReturn)({
+  return {
     kind,
     source: "correctness",
     placement,
     findingId: legacyFindingId(findingId),
     reviewId: item.startLine,
-  });
+  };
 }
 
 function summaryInput(

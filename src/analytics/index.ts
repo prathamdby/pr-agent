@@ -1,22 +1,72 @@
-import { noopAnalyticsSink } from "./noop.ts";
-import type { AnalyticsSink, CaptureEventInput } from "./types.ts";
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "../errors/appError.ts";
 import {
+  sanitizePostHogEvent,
   sanitizeTelemetryRecord,
   sanitizeTelemetryString,
-} from "../security/sanitizeTelemetryValue.ts";
+} from "../security/redact.ts";
+import { ANALYTICS_SHUTDOWN_TIMEOUT_MS } from "../settings/index.ts";
 
-type AnalyticsState = {
-  readonly sink: AnalyticsSink;
-  readonly enabled: boolean;
+export type CaptureEventInput = {
+  readonly distinctId: string;
+  readonly event: string;
+  readonly properties?: Record<string, unknown>;
 };
 
-const disabledState: AnalyticsState = {
-  sink: noopAnalyticsSink,
+export type AnalyticsSink = {
+  readonly captureEvent: (input: CaptureEventInput) => void;
+  readonly captureException: (
+    error: unknown,
+    distinctId: string,
+    properties?: Record<string, unknown>,
+  ) => void;
+  readonly shutdown: () => Promise<void>;
+};
+
+export type AiCapture = {
+  capture(input: {
+    readonly distinctId: string;
+    readonly event: string;
+    readonly properties: Record<string, unknown>;
+  }): void;
+  flush(): Promise<void>;
+  shutdown(timeoutMs: number): Promise<void>;
+};
+
+const NOOP_SINK: AnalyticsSink = {
+  captureEvent() {},
+  captureException() {},
+  async shutdown() {},
+};
+
+let state: { readonly sink: AnalyticsSink; readonly enabled: boolean } = {
+  sink: NOOP_SINK,
   enabled: false,
 };
 
-let state: AnalyticsState = disabledState;
+export async function createPostHogAiCapture(opts: {
+  readonly projectToken: string;
+  readonly host: string;
+}): Promise<AiCapture> {
+  const { PostHog } = await import("posthog-node");
+  const client = new PostHog(opts.projectToken, {
+    ...(opts.host ? { host: opts.host } : {}),
+    flushInterval: 0,
+    maxQueueSize: 1000,
+    enableExceptionAutocapture: false,
+    enableFullAiCapture: true,
+  });
+  return {
+    capture(input) {
+      client.captureAi({
+        distinctId: input.distinctId,
+        event: input.event,
+        properties: input.properties,
+      });
+    },
+    flush: () => client.flush(),
+    shutdown: (timeoutMs) => client.shutdown(timeoutMs),
+  };
+}
 
 export async function initAnalytics(opts: {
   readonly projectToken: string;
@@ -24,26 +74,54 @@ export async function initAnalytics(opts: {
 }) {
   const projectToken = opts.projectToken.trim();
   if (!projectToken) {
-    state = disabledState;
+    state = { sink: NOOP_SINK, enabled: false };
     return;
   }
-
   try {
-    const { createPostHogSink } = await import("./posthogSink.ts");
-    const nextSink = createPostHogSink({ projectToken, host: opts.host.trim() });
-    state = { sink: nextSink, enabled: true };
+    const { PostHog } = await import("posthog-node");
+    const host = opts.host.trim();
+    const client = new PostHog(projectToken, {
+      ...(host ? { host } : {}),
+      enableExceptionAutocapture: true,
+      before_send: (event) => {
+        const sanitized = sanitizePostHogEvent(event);
+        if (sanitized === event) return event;
+        if (sanitized == null || typeof sanitized.event !== "string") return null;
+        return {
+          ...sanitized,
+          event: sanitized.event,
+          properties: sanitized.properties ?? undefined,
+        };
+      },
+    });
+    state = {
+      enabled: true,
+      sink: {
+        captureEvent(input) {
+          client.capture({
+            distinctId: input.distinctId,
+            event: input.event,
+            ...(input.properties !== undefined ? { properties: input.properties } : {}),
+          });
+        },
+        captureException(error, distinctId, properties) {
+          client.captureException(error, distinctId, properties);
+        },
+        shutdown: () => client.shutdown(ANALYTICS_SHUTDOWN_TIMEOUT_MS),
+      },
+    };
   } catch (error) {
-    state = disabledState;
+    state = { sink: NOOP_SINK, enabled: false };
     throw error;
   }
 }
 
 export function initNoOpAnalytics() {
-  state = disabledState;
+  state = { sink: NOOP_SINK, enabled: false };
 }
 
-export function isAnalyticsEnabled() {
-  return ((pinnedReturn: boolean) => pinnedReturn)(state.enabled);
+export function isAnalyticsEnabled(): boolean {
+  return state.enabled;
 }
 
 export function captureEvent(input: CaptureEventInput) {
@@ -63,19 +141,19 @@ export function captureException(
 ) {
   const safeProperties = sanitizeTelemetryRecord(properties);
   const safeErrorFields = errorAnalyticsFields(error);
-  const forwardedProperties =
+  const forwarded =
     safeProperties === undefined && Object.keys(safeErrorFields).length === 0
       ? undefined
       : { ...safeProperties, ...safeErrorFields };
   state.sink.captureException(
     sanitizeErrorForTelemetry(error),
     sanitizeTelemetryString(distinctId),
-    forwardedProperties,
+    forwarded,
   );
 }
 
-export function shutdownAnalytics() {
+export function shutdownAnalytics(): Promise<void> {
   const current = state.sink;
-  state = disabledState;
-  return ((pinnedReturn: Promise<void>) => pinnedReturn)(current.shutdown());
+  state = { sink: NOOP_SINK, enabled: false };
+  return current.shutdown();
 }

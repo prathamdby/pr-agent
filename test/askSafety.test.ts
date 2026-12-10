@@ -6,8 +6,8 @@ import {
   isSensitivePath,
   pathAllowedForAsk,
 } from "../src/agent/ask/askSafety.ts";
-import { redactOutboundSecrets } from "../src/security/redactOutboundSecrets.ts";
-import { sanitizeAskAnswerText } from "../src/agent/ask/formatAskReply.ts";
+import { redactOutboundSecrets } from "../src/security/redact.ts";
+import { sanitizeAskAnswerText } from "../src/agent/ask/askSafety.ts";
 
 const jwtLikeSecret = `eyJ${"a".repeat(10)}.${"b".repeat(10)}.${"c".repeat(5)}`;
 

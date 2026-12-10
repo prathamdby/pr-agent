@@ -1,9 +1,9 @@
 import { getAppBotIdentity, installationOctokit } from "./appAuth.ts";
 import type { InstallationToken } from "./appAuth.ts";
 import { logDebug, logWarn } from "../evlog.ts";
-import { mintInstallationToken, isInstallationTokenNearExpiry } from "./installationToken.ts";
-import { downloadActionsJobLogs, listFailingActionsJobsForHead } from "./actionsLogs.ts";
-import { listCommitCompareFiles } from "./compareCommitFiles.ts";
+import { mintInstallationToken, isInstallationTokenNearExpiry } from "./appAuth.ts";
+import { downloadActionsJobLogs, listFailingActionsJobsForHead } from "./ciStatus.ts";
+import { listCommitCompareFiles } from "./ciStatus.ts";
 import {
   readCiStatusSources,
   listPullsForHead,
@@ -11,7 +11,7 @@ import {
 } from "./ciStatus.ts";
 import { fetchPullRequestFiles, type PullRequestForFileList } from "./listPullRequestFiles.ts";
 import { isDuplicateCheckRunCreationError } from "./githubErrors.ts";
-import { httpStatus } from "./httpStatus.ts";
+import { httpStatus } from "./githubErrors.ts";
 import {
   createPullRequestReviewWithComments,
   createReviewCheckRun,
@@ -31,8 +31,8 @@ import {
   listReviewThreadResolution,
   resolveReviewThread,
 } from "./reviewThreadResolution.ts";
-import { stopPaginatedPage } from "./paginateOctokit.ts";
-import { sanitizeLogMessage } from "../security/sanitizeLogMessage.ts";
+import { stopPaginatedPage } from "./appAuth.ts";
+import { sanitizeLogMessage } from "../security/redact.ts";
 import type { ReplyTarget } from "../agentWork/types.ts";
 import {
   COMMENT_PAGINATION_MAX_PAGES,
@@ -53,10 +53,10 @@ import type {
   PrSurface,
   ReviewCheckOutcome,
   ThreadBatchReview,
-} from "./prSurfaceTypes.ts";
-import { prReviewState } from "./prSurfaceHelpers.ts";
-import { firstOperationIntentMarker } from "./recoverPrSurfaceMutation.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
+} from "./prSurface.ts";
+import { prReviewState } from "./prSurface.ts";
+import { firstOperationIntentMarker } from "./prSurfaceMutation.ts";
+import { errorMessage } from "../errors/appError.ts";
 import { AppError } from "../errors/appError.ts";
 import {
   isConfirmedCapabilityDenial,
@@ -69,7 +69,7 @@ async function listConversationCommentsForPr(
   repo: string,
   prNumber: number,
   expiresAtTs?: number,
-) {
+): Promise<ListConversationCommentsResult> {
   const octokit = installationOctokit(token, expiresAtTs);
   const commentPage = { page: 0, truncated: false };
   const rows = await octokit.paginate(
@@ -84,9 +84,7 @@ async function listConversationCommentsForPr(
         done,
       ),
   );
-  return ((
-    pinnedReturn: ListConversationCommentsResult | Promise<ListConversationCommentsResult>,
-  ) => pinnedReturn)({
+  return {
     comments: rows.map((comment) => ({
       id: comment.id,
       inReplyToId:
@@ -97,7 +95,7 @@ async function listConversationCommentsForPr(
       body: comment.body ?? "",
     })),
     truncated: commentPage.truncated,
-  });
+  };
 }
 
 async function listPushedCommitsForPr(
@@ -133,7 +131,7 @@ async function listReviewCommentsForPr(
   repo: string,
   prNumber: number,
   expiresAtTs?: number,
-) {
+): Promise<ListReviewCommentsResult> {
   const octokit = installationOctokit(token, expiresAtTs);
   const reviewCommentPage = { page: 0, truncated: false };
   const rows = await octokit.paginate(
@@ -149,26 +147,25 @@ async function listReviewCommentsForPr(
       ),
   );
   const stoppedAtCap = reviewCommentPage.truncated;
-  return ((pinnedReturn: ListReviewCommentsResult | Promise<ListReviewCommentsResult>) =>
-    pinnedReturn)({
+  return {
     comments: rows.map((comment) => ({
       id: comment.id,
       inReplyToId: comment.in_reply_to_id ?? null,
       pullRequestReviewId: comment.pull_request_review_id ?? null,
-      userId: comment.user?.id ?? null,
-      authorLogin: comment.user?.login ?? "unknown",
-      authorAssociation: comment.author_association ?? null,
-      ...(typeof comment.user?.type === "string" ? { authorType: comment.user.type } : {}),
+      userId: comment.user.id,
+      authorLogin: comment.user.login,
+      authorAssociation: comment.author_association,
+      ...(typeof comment.user.type === "string" ? { authorType: comment.user.type } : {}),
       ...(typeof comment.created_at === "string" ? { createdAt: comment.created_at } : {}),
       ...(typeof comment.updated_at === "string" ? { updatedAt: comment.updated_at } : {}),
-      body: comment.body ?? "",
-      path: comment.path ?? null,
+      body: comment.body,
+      path: comment.path,
       line: comment.line ?? null,
       originalLine: comment.original_line ?? null,
       htmlUrl: comment.html_url,
     })),
     truncated: stoppedAtCap,
-  });
+  };
 }
 
 async function listPullRequestReviewsForPr(
@@ -177,7 +174,7 @@ async function listPullRequestReviewsForPr(
   repo: string,
   prNumber: number,
   expiresAtTs?: number,
-) {
+): Promise<readonly PrReview[]> {
   const octokit = installationOctokit(token, expiresAtTs);
   const reviewPage = { page: 0, truncated: false };
   const reviews = await octokit.paginate(
@@ -192,17 +189,15 @@ async function listPullRequestReviewsForPr(
         done,
       ),
   );
-  return ((pinnedReturn: readonly PrReview[] | Promise<readonly PrReview[]>) => pinnedReturn)(
-    reviews.map((review) => ({
-      id: review.id,
-      userId: review.user?.id ?? null,
-      authorLogin: review.user?.login ?? null,
-      body: review.body ?? null,
-      commitId: review.commit_id ?? null,
-      htmlUrl: review.html_url,
-      state: prReviewState(review.state),
-    })),
-  );
+  return reviews.map((review) => ({
+    id: review.id,
+    userId: review.user?.id ?? null,
+    authorLogin: review.user?.login ?? null,
+    body: review.body,
+    commitId: review.commit_id ?? null,
+    htmlUrl: review.html_url,
+    state: prReviewState(review.state),
+  }));
 }
 
 const REVIEW_CHECK_RUN_NAME = "PR Agent Review";
@@ -318,10 +313,9 @@ async function listLifecycleReactions(
   repo: string,
   target: AcknowledgementTarget,
   expiresAtTs?: number,
-) {
+): Promise<readonly ListedReaction[]> {
   const octokit = installationOctokit(token, expiresAtTs);
-  return ((pinnedReturn: readonly ListedReaction[] | Promise<readonly ListedReaction[]>) =>
-    pinnedReturn)(reactionEndpoints(octokit, owner, repo, target).list());
+  return reactionEndpoints(octokit, owner, repo, target).list();
 }
 
 async function deleteReaction(
@@ -412,7 +406,7 @@ async function postSlashReply(
   target: ReplyTarget,
   body: string,
   expiresAtTs?: number,
-) {
+): Promise<{ commentId: number }> {
   const octokit = installationOctokit(token, expiresAtTs);
   if (target.kind === "inlineReviewThread") {
     const { data } = await octokit.rest.pulls.createReplyForReviewComment({
@@ -422,9 +416,7 @@ async function postSlashReply(
       comment_id: target.inReplyToCommentId,
       body,
     });
-    return ((pinnedReturn: { commentId: number } | Promise<{ commentId: number }>) => pinnedReturn)(
-      { commentId: data.id },
-    );
+    return { commentId: data.id };
   }
   const { data } = await octokit.rest.issues.createComment({
     owner,
@@ -433,9 +425,9 @@ async function postSlashReply(
     body,
     ...(firstOperationIntentMarker(body) === undefined ? {} : { request: { retries: 0 } }),
   });
-  return ((pinnedReturn: { commentId: number } | Promise<{ commentId: number }>) => pinnedReturn)({
+  return {
     commentId: data.id,
-  });
+  };
 }
 
 async function getPullRequestHead(
@@ -444,18 +436,14 @@ async function getPullRequestHead(
   repo: string,
   prNumber: number,
   expiresAtTs?: number,
-) {
+): Promise<{ headSha: string; pullRequest: PullRequestForFileList }> {
   const octokit = installationOctokit(token, expiresAtTs);
   const { data } = await octokit.rest.pulls.get({
     owner,
     repo,
     pull_number: prNumber,
   });
-  return ((
-    pinnedReturn:
-      | { headSha: string; pullRequest: PullRequestForFileList }
-      | Promise<{ headSha: string; pullRequest: PullRequestForFileList }>,
-  ) => pinnedReturn)({ headSha: data.head.sha, pullRequest: data });
+  return { headSha: data.head.sha, pullRequest: data };
 }
 
 async function createGithubCheckRunOrRecoverDuplicate(
@@ -466,25 +454,19 @@ async function createGithubCheckRunOrRecoverDuplicate(
   externalId: string,
   summary: string,
   expiresAtTs: number,
-) {
+): Promise<{ id: number; url: string | null }> {
   try {
-    return ((
-      pinnedReturn:
-        | { id: number; url: string | null }
-        | Promise<{ id: number; url: string | null }>,
-    ) => pinnedReturn)(
-      await createReviewCheckRun(
-        token,
-        owner,
-        repo,
-        {
-          name: REVIEW_CHECK_RUN_NAME,
-          headSha,
-          externalId,
-          summary,
-        },
-        expiresAtTs,
-      ),
+    return await createReviewCheckRun(
+      token,
+      owner,
+      repo,
+      {
+        name: REVIEW_CHECK_RUN_NAME,
+        headSha,
+        externalId,
+        summary,
+      },
+      expiresAtTs,
     );
   } catch (createError) {
     if (!isDuplicateCheckRunCreationError(createError)) throw createError;
@@ -498,50 +480,31 @@ async function createGithubCheckRunOrRecoverDuplicate(
       expiresAtTs,
     );
     if (duplicate == null) throw createError;
-    return ((
-      pinnedReturn:
-        | { id: number; url: string | null }
-        | Promise<{ id: number; url: string | null }>,
-    ) => pinnedReturn)(duplicate);
+    return duplicate;
   }
 }
 
-export function createPrSurfaceImpl(params: CreatePrSurfaceParams) {
+export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
   const { cfg, installationId, owner, repo, prNumber } = params;
   let installation: InstallationToken | undefined = params.installation;
   let botUserId: number | undefined;
   let botIdentityLoaded = false;
 
-  async function ensureAuth() {
+  async function ensureAuth(): Promise<{ token: string; expiresAtTs: number }> {
     if (params.tokenResolver) {
       installation = await params.tokenResolver();
-      return ((
-        pinnedReturn:
-          | { token: string; expiresAtTs: number }
-          | Promise<{ token: string; expiresAtTs: number }>,
-      ) => pinnedReturn)({ token: installation.token, expiresAtTs: installation.expiresAtTs });
+      return { token: installation.token, expiresAtTs: installation.expiresAtTs };
     }
     if (installation != null && !isInstallationTokenNearExpiry(installation.expiresAtTs)) {
-      return ((
-        pinnedReturn:
-          | { token: string; expiresAtTs: number }
-          | Promise<{ token: string; expiresAtTs: number }>,
-      ) => pinnedReturn)({ token: installation.token, expiresAtTs: installation.expiresAtTs });
+      return { token: installation.token, expiresAtTs: installation.expiresAtTs };
     }
     const fresh = await mintInstallationToken(cfg, installationId);
     installation = fresh;
-    return ((
-      pinnedReturn:
-        | { token: string; expiresAtTs: number }
-        | Promise<{ token: string; expiresAtTs: number }>,
-    ) => pinnedReturn)({ token: fresh.token, expiresAtTs: fresh.expiresAtTs });
+    return { token: fresh.token, expiresAtTs: fresh.expiresAtTs };
   }
 
-  async function ensureBotUserId() {
-    if (botIdentityLoaded)
-      return ((pinnedReturn: (number | undefined) | Promise<number | undefined>) => pinnedReturn)(
-        botUserId,
-      );
+  async function ensureBotUserId(): Promise<number | undefined> {
+    if (botIdentityLoaded) return botUserId;
     try {
       const bot = await getAppBotIdentity(cfg);
       botUserId = bot.userId;
@@ -555,9 +518,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams) {
       });
       botUserId = undefined;
     }
-    return ((pinnedReturn: (number | undefined) | Promise<number | undefined>) => pinnedReturn)(
-      botUserId,
-    );
+    return botUserId;
   }
 
   const surface = {
@@ -876,10 +837,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams) {
         const { data } = await octokit.rest.users.getById({ account_id: userId });
         return {
           id: data.id,
-          login: data.login ?? "unknown",
+          login: data.login,
           name: data.name ?? null,
           email: data.email ?? null,
-          type: data.type ?? "User",
+          type: data.type,
         };
       } catch {
         return null;
@@ -887,12 +848,12 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams) {
     },
   } satisfies PrSurface;
   const policy = params.capabilities;
-  if (!policy) return ((pinnedReturn: PrSurface) => pinnedReturn)(surface);
+  if (!policy) return surface;
   function guard<Args extends unknown[], Result>(
     operation: InstallationOperation,
     original: (...args: Args) => Promise<Result>,
-  ) {
-    return ((pinnedReturn: (...args: Args) => Promise<Result>) => pinnedReturn)(async (...args) => {
+  ): (...args: Args) => Promise<Result> {
+    return async (...args) => {
       if (policy?.access(operation) === "denied") {
         throw new AppError({
           domain: "github",
@@ -914,9 +875,9 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams) {
           cause: error,
         });
       }
-    });
+    };
   }
-  return ((pinnedReturn: PrSurface) => pinnedReturn)({
+  return {
     ...surface,
     getHead: guard("pullRequestsRead", surface.getHead.bind(surface)),
     getHeadSha: guard("pullRequestsRead", surface.getHeadSha.bind(surface)),
@@ -962,5 +923,5 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams) {
     editReviewComment: guard("reviewWrite", surface.editReviewComment.bind(surface)),
     updatePullRequest: guard("reviewWrite", surface.updatePullRequest.bind(surface)),
     listPushedCommits: guard("pullRequestsRead", surface.listPushedCommits.bind(surface)),
-  });
+  };
 }

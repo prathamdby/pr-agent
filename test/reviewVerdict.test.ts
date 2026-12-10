@@ -1,4 +1,4 @@
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -17,19 +17,22 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
+vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishOnce.ts")>()),
   reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
   findCompletedPublishRecordId: vi.fn(async () => null),
 }));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrSurface } from "../src/github/prSurface.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
-vi.mock("../src/agentWork/workItemStateRepository.ts", () => ({
+vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   getWorkItemCore: vi.fn(async () => null),
 }));
 
-vi.mock("../src/evlog.ts", () => ({
+vi.mock("../src/evlog.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/evlog.ts")>()),
   logWarn: vi.fn(),
 }));
 
@@ -100,6 +103,7 @@ vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) =>
           : await publishStoreState.store.getOperationIntent(_client, params.workItemId, key);
       return row ? { status: row.status, detail: row.detail } : null;
     }),
+    findCompletedPublishRecordId: vi.fn(async () => null),
     resetOwnVerdictRecords: () => records.clear(),
   };
 });
@@ -136,7 +140,7 @@ import {
 } from "../src/agentWork/reviewVerdict.ts";
 
 import { DEFERRED_HEAD_SHA } from "../src/settings/index.ts";
-import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../src/review/statusCopy.ts";
+import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../src/review/reviewSchema.ts";
 import { persistOperationIntent } from "../src/agentWork/operationIntentRepository.ts";
 
 const pool = {} as never;
@@ -156,7 +160,7 @@ function makePrSurface(
     startReviewCheck?: PrSurface["startReviewCheck"];
     finishReviewCheck?: PrSurface["finishReviewCheck"];
   } = {},
-) {
+): PrSurface {
   const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
   vi.spyOn(surface, "startReviewCheck").mockImplementation(
     overrides.startReviewCheck ??
@@ -165,7 +169,7 @@ function makePrSurface(
   vi.spyOn(surface, "finishReviewCheck").mockImplementation(
     overrides.finishReviewCheck ?? (async () => undefined),
   );
-  return ((pinnedReturn: PrSurface) => pinnedReturn)(surface);
+  return surface;
 }
 
 function startParams(prSurface = makePrSurface()) {

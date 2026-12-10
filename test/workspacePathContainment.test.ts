@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stripWorkspaceSymlinks } from "../src/prWorkspace/localPrWorkspace.ts";
 import { assertContainedWorkspacePath } from "../src/prWorkspace/repositoryReader.ts";
-import { createPathPolicy } from "../src/agent/tools/pathPolicy.ts";
+import { createPathPolicy } from "../src/agent/tools/workspaceToolset.ts";
 
 describe("workspace path containment", () => {
   const roots: string[] = [];
@@ -13,10 +13,10 @@ describe("workspace path containment", () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
-  async function tempRoot(prefix: string) {
+  async function tempRoot(prefix: string): Promise<string> {
     const root = await mkdtemp(join(tmpdir(), prefix));
     roots.push(root);
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(root);
+    return root;
   }
 
   it("allows ordinary files inside the root", async () => {

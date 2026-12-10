@@ -126,14 +126,11 @@ arguments and result. `input_sha256` is the SHA-256 of the redacted arguments.
 tool with no result has output `{ status: "cancelled" }`. `$ai_error` is
 `{ code, message }` when the call failed.
 
-A Code Mode `tool:execute` span lists each host call in `codemode_host_calls`:
-`tool`, `input`, `input_sha256`, `status` (`completed`, `error`, or
-`in_flight`), `duration_ms` or `elapsed_ms`, `error_kind`, `output_bytes`, and
-a redacted `output_preview` of at most 4,096 characters. `in_flight` means the
-call was still running when the script ended. To find where a long session spent its
-tool time, open its `tool:execute` spans and sort the host calls by
-`duration_ms`. Repeated `tool` and `input` pairs across spans point to a loop.
-Host-call content goes to PostHog only; it never enters `agent_events`.
+Read-only workspace tools run directly as native tool calls (parallel by default;
+mutation and submit tools run sequentially). Each tool span carries `input_sha256`
+and bounded redacted input/output previews. Repeated `tool` and `input` pairs across
+spans point to a loop. Tool payload content goes to PostHog only; it never enters
+`agent_events`.
 
 The `session` span summarizes a session: `turns`, `tool_calls`, `host_calls`,
 `tool_ms_total`, `model_ms_total`, `last_tool`, `last_end`, and `error_code`.
@@ -517,37 +514,16 @@ A failing head summarizes its CI cell from Actions job logs. `actions_permission
 
 ## Retry and recovery
 
-### Validated review artifact recovery
+### Review retries and idempotent publication
 
-Recovery runs for a review that binds a base sha. Migration 037 adds
-`review_run_artifacts`, not sessions, transcripts, or generic checkpoints.
-Inspect metadata without selecting `envelope`, which contains private structured
-model output and may include redacted code excerpts:
-
-```sql
-SELECT logical_key, artifact_order, kind, input_fingerprint, payload_hash,
-       encoded_bytes, reserved_bytes, created_at
-FROM review_run_artifacts
-WHERE work_item_id = 'WORK_ITEM_UUID'
-ORDER BY artifact_order
-LIMIT 100;
-```
-
-After a crash, a saved brief from schema version 8 can be reused for that same commit. The next worker reads the files again. It posts only when the normal checks pass: the lease is still held, the head matches, and the publish record does not already show success. It does not resume the model conversation. An older saved brief is ignored, and that review runs again.
-A saved brief is reused only when the schema, the installation, the pull request, the reviewed commits, and the settings still match. If any of those differ, the brief is ignored and the review runs again. A GitHub write that already has a receipt is not sent again. A provider rejection with no remote id stops that decision and lets the next one go. If you cannot tell whether GitHub accepted the write, leave the row until a receipt matches. A settlement row is not proof that GitHub accepted the write.
-
-The store is 1 MiB per work item, with 8 KiB reserved for each prepared decision. If the store is full or the saved data does not match, new caching stops and an existing plan can still finish. A storage error retries. A lost lease stops the write. Identical keys are reused. Conflicting content for the same key is an error. Do not edit these rows to force a post.
-
-Saved descriptors do not grant evidence. Recovery uses fresh governed workspace
-reads and reproducible range hashes before normal validation/publish gates.
-Judgment starts a fresh session from normal trusted context, untrusted brief,
-reconstructed ledger, and remaining validated reports. Workspace/read/model
-work charges memoized `beginAttempt`; at the cap, receipt-only reconciliation
-remains reachable without new computation.
-
-Work retention cascades artifact deletion. Never log or
-send envelopes to PostHog, delete them to retry an unknown mutation, reset
-accepted intents, or reopen terminal rows. Migration-first coordinated rollout
+Review computation runs in memory and restarts cleanly on retry. Durable work
+items, PR actor leases, `operation_intents`, and `publish_records` are the sole
+recovery and deduplication authority. A GitHub write that already has a receipt
+in `publish_records` (or reconciles from GitHub markers after a crash) is not
+sent again. The historical `review_run_artifacts` table from migration 037 is
+retained in the schema for compatibility and cascaded by retention, but workers
+no longer read or write it. Never reset
+accepted intents or reopen terminal rows. Migration-first coordinated rollout
 and rollback by the previous release:
 [operations](operations.md#review-reliability-rollout).
 
@@ -687,7 +663,7 @@ or schema reversal.
   no refund, migration or automatic failed-item reopening. Preserve work,
   lease, intent and publish data on rollback. A coordinated code
   rollback restores future claim burn, not previous counts.
-- Escalation is a pure function of the durable attempt count. Attempt 1 is unchanged. Attempt 2 and later get `ESCALATED_TOOL_ROUNDS_MULTIPLIER` × their base tool-round budget, capped at `ESCALATED_TOOL_ROUNDS_CAP`, and run on the `PI_FALLBACK_*` model when it is configured. An escalated verification attempt re-checks only the `MAX_ESCALATED_VERIFICATION_INVENTORY` oldest open findings and reports `inventory_narrowed`; the remainder waits for a later attempt or run. Escalation never widens tool access, workspace path policy, repository-policy trust, or the Code Mode capability boundary. Ask is excluded: it is unleased and governed by its own admission quotas. There is no feature-level retry loop and no escalation on/off switch; each attempt re-acquires the PR actor lease with a fresh epoch.
+- Escalation is a pure function of the durable attempt count. Attempt 1 is unchanged. Attempt 2 and later get `ESCALATED_TOOL_ROUNDS_MULTIPLIER` × their base tool-round budget, capped at `ESCALATED_TOOL_ROUNDS_CAP`, and run on the `PI_FALLBACK_*` model when it is configured. An escalated verification attempt re-checks only the `MAX_ESCALATED_VERIFICATION_INVENTORY` oldest open findings and reports `inventory_narrowed`; the remainder waits for a later attempt or run. Escalation never widens tool access, workspace path policy, repository-policy trust, or workspace tool capabilities. Ask is excluded: it is unleased and governed by its own admission quotas. There is no feature-level retry loop and no escalation on/off switch; each attempt re-acquires the PR actor lease with a fresh epoch.
 - The durable runner emits one `"work completed"` envelope (`work_type`, `outcome`, `reason`, `duration_ms`, `attempt_count`, `owner`, `repo`, `pr_number`, `head_sha`). Terminal failure is `outcome=failed` with classified `failure_domain` / `error_kind`, a sanitized `error_message`, and optional `http_status` / `request_path` when a GitHub call supplied them. `"work item retried"` fires when an acknowledged admitted work attempt returns to the queue, carrying `attempt_count`, `next_attempt`, `retry_disposition`, `escalation_kinds`, and those classified failure fields. `cause_chain` stays on evlog. Executors return closed completion metadata, including the review profile measured over its original executor interval. Capture runs only after the completion mark wins. A rejected mark emits no completion event. A cancel that wins before the executor starts emits no `"work completed"` event. A cancel that wins after the executor has started emits `"work completed"` with `outcome=cancelled`, the cancel reason, and `duration_ms` from the original `started_at`. A committed lost-running `worker_lost` mark emits `"work completed"` with `outcome=failed`, `error_kind=unknown`, `error_message=worker_lost`, and that same `duration_ms`. A committed finish of a lost running row that already had `cancel_requested_at` set emits that event with `outcome=cancelled` or `outcome=superseded` and `reason=cancel_requested`. A stale-queued `queue_delivery_lost` mark, and a committed finish of a queued row that already had `cancel_requested_at` set, emit no `"work completed"` event. Resume keeps `started_at`, so a recovered run that later finishes includes the whole wall clock. A completed work item with a partial publish is `outcome=degraded`. Superseded publish and cancelled lightweight review retain `outcome=superseded` or `lightweight` only when the durable completion mark wins. Telemetry errors cannot retry or fail completed work. Already-published replay, stale-head replacement, no-open-findings short-circuit, emit no completion envelope. Committed intake cancellation/supersession emits separate lifecycle terminals only after commit; execution-stop metadata alone is nonterminal. No telemetry backfill is performed.
 - Review check-run recovery uses the exact remote identity `(owner, repo, head SHA, name, external ID)`, with the requesting work-item ID as `external ID`. The worker recovers only from a structured duplicate-creation error and adopts exactly one provider match. A missing external ID, mismatch, multiple matches, or unrelated validation error stays unresolved; the per-work-item `check_run` publish record is not reassigned.
 - Single-actor exclusion for review, description, triage, and verification lives on the `pr_actor_leases` table (one row per `(resource_key, work_type)`), not on pg-boss queue policies; all work queues use the `standard` policy. The worker acquires the lease and claims the work item in one transaction (a waiting item stays `queued`, so the progress comment's queue rank among queued reviews for the same pull request keeps its meaning; a crash between acquire and claim rolls back, so no held lease ever parks on a queued row), recording the acquired epoch on the item row (`execution_epoch`) in the same statement, renews it on `PR_ACTOR_LEASE_RENEWAL_INTERVAL_SECONDS` only while that work item still holds the epoch, and releases it on completion, terminal failure, retry handoff, a failed claim, or a rejected payload load. A holder-clear from intake cancel or supersede fails the next renew without bumping `lease_epoch`. During leased execute, one observer watches durable skip or hold-loss and aborts the host signal; do not shrink the 120s renew interval to chase cancel. Slash `/review force`, `/cancel`, pull-request close cancel, auto supersede, and triage close cancel all clear the affected lease holder on exact (id, epoch) pairs in the same intake transaction, so a sole replacement can acquire and claim without waiting for that worker to exit or for `PR_ACTOR_LEASE_TTL_SECONDS`; a predecessor cancel never clears a newer epoch when a replacement reuses a cancelled identifier, and unknown epochs fail closed to TTL. If a worker-side SQL release fails after renewal has stopped, the row stays held until `PR_ACTOR_LEASE_TTL_SECONDS` elapses and the watchdog hop steals it. Every blocked delivery, whether the holder is a different item or this item's own crashed execution, completes as a no-op after arming one throttled redelivery (`singletonKey` = work item, `singletonSeconds`/`startAfter`: `PR_ACTOR_LEASE_DEFER_SECONDS`), so the chain re-checks the lease every defer interval until it frees or lapses.
@@ -746,17 +722,12 @@ schema would not restore old session contents or change publication evidence.
 
 ## Workspace search diagnostics
 
-Pinned searches run on the fff host process with `git grep` for files fff
-does not index; writable triage searches use `git grep`. A host that dies, misses
-its deadline, or cannot load its native library logs
-`workspace_search_fff_host_retired` or `workspace_search_fff_fallback` with a
-stage and reason, never the query. That call, and calls during the respawn
-backoff, return the same results through `git grep`. Repeated fallbacks point at
-the image's `@ff-labs/fff-bin-*` package or host memory, not at search results. A grep
+Workspace content searches run `git grep` and path discovery uses an in-process
+fuzzy scorer over tracked files. A grep
 buffer cut returns `truncated: true`, including when no allowed matches survived;
 it does not prove that a finding is absent. Narrow the query or read a focused
 line window. The cap is `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` in
-`src/settings/workspaceConstants.ts`, not a new env setting.
+`src/settings/constants.ts`, not a new env setting.
 `triage_search_matches_filtered` and `verification_search_matches_filtered`
 retain `filteredCount` and `reason: sensitive_or_control_path`; blocked paths and
 matching text are never included. Checkout cleanup and stale-root heartbeats

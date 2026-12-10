@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
-import { DESCRIPTION_PAYLOAD_BASE_EXAMPLE } from "../src/prompts/description/prompt.ts";
+import { DESCRIPTION_PAYLOAD_BASE_EXAMPLE } from "../src/prompts/featurePrompts.ts";
 import {
   buildSubmitDescriptionTool,
   createSubmitDescriptionState,
-} from "../src/agent/description/submitDescriptionTool.ts";
+} from "../src/agent/description/descriptionRun.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 vi.mock("../src/agentWork/operationIntentRepository.ts", () => ({
   persistOperationIntent: vi.fn(),
@@ -149,7 +149,7 @@ describe("submitDescription tool", () => {
     const { executor } = buildTool(undefined, { mapMode: "omit" });
     await executor({ ...DESCRIPTION_PAYLOAD_BASE_EXAMPLE });
 
-    const published = updatePullRequest.mock.calls[0][0];
+    const published = updatePullRequest.mock.calls[0]![0];
     expect(published.body).toContain("handleRequest\n  validateSession\n  next");
   });
 
@@ -165,7 +165,7 @@ describe("submitDescription tool", () => {
       ],
     });
 
-    const published = updatePullRequest.mock.calls[0][0];
+    const published = updatePullRequest.mock.calls[0]![0];
     expect(published.body).not.toContain("src/auth/session.ts");
     expect(published.body).toContain("handleRequest\n  validateSession\n  next");
   });
@@ -178,7 +178,7 @@ describe("submitDescription tool", () => {
       prFiles: { filename: "src/auth/session.ts", changesTitle: "Auth boundary" },
     });
 
-    const published = updatePullRequest.mock.calls[0][0];
+    const published = updatePullRequest.mock.calls[0]![0];
     expect(published.body).toContain("src/auth/session.ts");
     expect(published.body).toContain("Auth boundary");
   });
@@ -190,7 +190,7 @@ describe("submitDescription tool", () => {
       title: "feat: add user session validation.",
     });
 
-    const published = updatePullRequest.mock.calls[0][0];
+    const published = updatePullRequest.mock.calls[0]![0];
     expect(published.title).toBe("Add user session validation");
   });
 
@@ -209,7 +209,7 @@ describe("submitDescription tool", () => {
       visuals: [{ kind: "mermaid", content: raw }],
     });
 
-    const published = updatePullRequest.mock.calls[0][0];
+    const published = updatePullRequest.mock.calls[0]![0];
     expect(published.body).toContain('K["api/admin-users/list proxy"]');
   });
 
@@ -245,7 +245,7 @@ describe("submitDescription tool", () => {
       prFiles,
     });
 
-    const published = updatePullRequest.mock.calls[0][0];
+    const published = updatePullRequest.mock.calls[0]![0];
     expect(published.body).toContain("src/f4.ts");
     expect(published.body).not.toContain("src/f5.ts");
   });

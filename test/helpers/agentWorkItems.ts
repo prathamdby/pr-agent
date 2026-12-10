@@ -61,9 +61,9 @@ const base = {
   cancelRequestedAt: null as Date | null,
 };
 
-export function makeReviewWorkItem(overrides: ReviewOverrides = {}) {
+export function makeReviewWorkItem(overrides: ReviewOverrides = {}): ReviewWorkItem {
   const { payload, reviewLens = "review", source = "auto", ...rest } = overrides;
-  return ((pinnedReturn: ReviewWorkItem) => pinnedReturn)({
+  return {
     ...base,
     type: "review",
     source,
@@ -74,12 +74,12 @@ export function makeReviewWorkItem(overrides: ReviewOverrides = {}) {
       ...payload,
     },
     ...rest,
-  });
+  };
 }
 
-export function makeAskWorkItem(overrides: AskOverrides = {}) {
+export function makeAskWorkItem(overrides: AskOverrides = {}): AskWorkItem {
   const { payload, ...rest } = overrides;
-  return ((pinnedReturn: AskWorkItem) => pinnedReturn)({
+  return {
     ...base,
     type: "ask",
     source: "slash",
@@ -91,12 +91,12 @@ export function makeAskWorkItem(overrides: AskOverrides = {}) {
       ...payload,
     },
     ...rest,
-  });
+  };
 }
 
-export function makeDescriptionWorkItem(overrides: DescriptionOverrides = {}) {
+export function makeDescriptionWorkItem(overrides: DescriptionOverrides = {}): DescriptionWorkItem {
   const { payload, source = "auto", ...rest } = overrides;
-  return ((pinnedReturn: DescriptionWorkItem) => pinnedReturn)({
+  return {
     ...base,
     type: "description",
     source,
@@ -106,12 +106,12 @@ export function makeDescriptionWorkItem(overrides: DescriptionOverrides = {}) {
       ...payload,
     },
     ...rest,
-  });
+  };
 }
 
-export function makeTriageWorkItem(overrides: TriageOverrides = {}) {
+export function makeTriageWorkItem(overrides: TriageOverrides = {}): TriageWorkItem {
   const { payload, ...rest } = overrides;
-  return ((pinnedReturn: TriageWorkItem) => pinnedReturn)({
+  return {
     ...base,
     type: "triage",
     source: "slash",
@@ -125,12 +125,14 @@ export function makeTriageWorkItem(overrides: TriageOverrides = {}) {
       ...payload,
     },
     ...rest,
-  });
+  };
 }
 
-export function makeVerificationWorkItem(overrides: VerificationOverrides = {}) {
+export function makeVerificationWorkItem(
+  overrides: VerificationOverrides = {},
+): VerificationWorkItem {
   const { payload, source = "auto", ...rest } = overrides;
-  return ((pinnedReturn: VerificationWorkItem) => pinnedReturn)({
+  return {
     ...base,
     type: "verification",
     source,
@@ -140,5 +142,5 @@ export function makeVerificationWorkItem(overrides: VerificationOverrides = {}) 
       ...payload,
     },
     ...rest,
-  });
+  };
 }

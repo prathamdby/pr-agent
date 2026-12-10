@@ -1,8 +1,8 @@
 import type { Pool } from "pg";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", () => ({
   loadRenderableHeadCi: vi.fn(async () => ({
     summary: { status: "pending", headline: "⏳ Waiting for CI", failures: [] },
     version: 0,
@@ -17,7 +17,7 @@ const summaryWrite = vi.hoisted(() =>
   })),
 );
 
-vi.mock("../src/review/publish/reviewSummaryComment.ts", () => ({
+vi.mock("../src/review/publish/reviewPublish.ts", () => ({
   createReviewSummaryComment: (deps: {
     readonly prSurface: unknown;
     readonly reviewLens: string;
@@ -46,7 +46,7 @@ vi.mock("../src/evlog.ts", () => ({
 }));
 
 import { logWarn } from "../src/evlog.ts";
-import { tickProgressComment } from "../src/review/orchestrator/stubTick.ts";
+import { tickProgressComment } from "../src/review/orchestrator/orchestratorRun.ts";
 
 const pool = {} as Pool;
 

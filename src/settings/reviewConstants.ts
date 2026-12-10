@@ -3,8 +3,34 @@ export const LABEL_REVIEW_SIZE_PREFIX = "size:";
 export const LABEL_SECURITY_CONCERN = "Possible security concern";
 export const LABEL_CATEGORY_PREFIX = "Category: ";
 
-export const REVIEW_CANCEL_POLL_INTERVAL_MS = 2_000;
+export const LEGACY_REVIEW_LENSES = ["review-security", "review-quality", "review-tests"] as const;
+export const LEGACY_REVIEW_SUMMARY_SENTINELS = [
+  "## PR Agent Security Review",
+  "## PR Agent Quality Review",
+  "## PR Agent Tests Review",
+] as const;
+export const LEGACY_REVIEW_POINTER_BODIES = [
+  "See the security review summary in the PR conversation.",
+  "See the code-quality review summary in the PR conversation.",
+  "See the proposed test cases summary in the PR conversation.",
+] as const;
 
+export type AnyReviewLens = "review" | (typeof LEGACY_REVIEW_LENSES)[number];
+
+export function isAnyReviewLens(value: string): value is AnyReviewLens {
+  return (
+    value === "review" ||
+    value === "review-security" ||
+    value === "review-quality" ||
+    value === "review-tests"
+  );
+}
+
+export function normalizeReviewLens(_lens: AnyReviewLens): "review" {
+  return "review";
+}
+
+export const REVIEW_CANCEL_POLL_INTERVAL_MS = 2_000;
 export const REVIEW_POINTER_BODY = "See the structured review summary in the PR conversation.";
 export const AGENT_FIX_PROMPT_PREAMBLE =
   "Verify each finding against current code. Fix only still-valid issues, skip the rest with a brief reason, and keep changes minimal.";
@@ -20,12 +46,11 @@ export const REVIEW_AWAITING_MAINTAINER_APPROVAL_NOTE =
   "Review waiting for maintainer approval. A maintainer can approve this pull request or comment `/review`.";
 export const REVIEW_PROGRESS_QUEUE_LABEL = "Queue";
 
-export function sanitizeGithubLogin(login: string) {
+export function sanitizeGithubLogin(login: string): string {
   const trimmed = login.trim().replace(/^@+/, "");
-  if (trimmed.length > 0 && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(trimmed)) {
-    return ((pinnedReturn: string) => pinnedReturn)(trimmed);
-  }
-  return ((pinnedReturn: string) => pinnedReturn)("user");
+  return trimmed.length > 0 && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(trimmed)
+    ? trimmed
+    : "user";
 }
 
 export type ReviewCancelAttribution =
@@ -33,43 +58,40 @@ export type ReviewCancelAttribution =
   | { readonly kind: "merged" }
   | { readonly kind: "closed" };
 
-export function reviewCancelAttributionForClosedPr(merged: boolean) {
-  return ((pinnedReturn: ReviewCancelAttribution) => pinnedReturn)(
-    merged ? { kind: "merged" } : { kind: "closed" },
-  );
+export function reviewCancelAttributionForClosedPr(merged: boolean): ReviewCancelAttribution {
+  return merged ? { kind: "merged" } : { kind: "closed" };
 }
 
-export function reviewProgressCancelledNote(attribution: ReviewCancelAttribution) {
+export function reviewProgressCancelledNote(attribution: ReviewCancelAttribution): string {
   switch (attribution.kind) {
     case "merged":
-      return ((pinnedReturn: string) => pinnedReturn)("PR merged.");
+      return "PR merged.";
     case "closed":
-      return ((pinnedReturn: string) => pinnedReturn)("PR closed.");
+      return "PR closed.";
     case "user":
-      return ((pinnedReturn: string) => pinnedReturn)(
-        `Cancelled by @${sanitizeGithubLogin(attribution.login)}. Run \`/review\` to try again.`,
-      );
+      return `Cancelled by @${sanitizeGithubLogin(attribution.login)}. Run \`/review\` to try again.`;
     default: {
       const exhaustive: never = attribution;
-      return ((pinnedReturn: string) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
 }
 
-export function reviewCancelLastError(attribution: ReviewCancelAttribution) {
+export function reviewCancelLastError(attribution: ReviewCancelAttribution): string {
   switch (attribution.kind) {
     case "merged":
-      return ((pinnedReturn: string) => pinnedReturn)("Pull request merged");
+      return "Pull request merged";
     case "closed":
-      return ((pinnedReturn: string) => pinnedReturn)("Pull request closed");
+      return "Pull request closed";
     case "user":
-      return ((pinnedReturn: string) => pinnedReturn)("Cancelled by slash /cancel");
+      return "Cancelled by slash /cancel";
     default: {
       const exhaustive: never = attribution;
-      return ((pinnedReturn: string) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
 }
+
 export const REVIEW_FINDING_FOOTNOTE_INLINE = "Fix prompt on the inline thread.";
 export const REVIEW_FINDING_FOOTNOTE_SUMMARY = "Expand Prompt to fix below (summary-only).";
 export const REVIEW_FINDING_FOOTNOTE_SUMMARY_P3 = "Included in Fix all findings below.";
@@ -110,23 +132,22 @@ export const MAX_AGENT_INSTRUCTION_FILE_BYTES = 32 * 1024;
 
 const AGENT_INSTRUCTION_FILENAME_SET: ReadonlySet<string> = new Set(AGENT_INSTRUCTION_FILENAMES);
 
-export function isAgentInstructionPath(path: string) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(AGENT_INSTRUCTION_FILENAME_SET.has(path));
+export function isAgentInstructionPath(path: string): boolean {
+  return AGENT_INSTRUCTION_FILENAME_SET.has(path);
 }
 
-export function isAllowlistedPolicyPath(path: string) {
-  if (path.includes("\\") || path.includes("\0"))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (isAgentInstructionPath(path)) return ((pinnedReturn: boolean) => pinnedReturn)(true);
+export function isAllowlistedPolicyPath(path: string): boolean {
+  if (path.includes("\\") || path.includes("\0")) return false;
+  if (isAgentInstructionPath(path)) return true;
   const slash = path.indexOf("/");
-  if (slash <= 0 || slash !== path.lastIndexOf("/"))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+  if (slash <= 0 || slash !== path.lastIndexOf("/")) return false;
   const dir = path.slice(0, slash);
   const name = path.slice(slash + 1);
-  if (dir !== REPO_POLICY_DIRNAME || name.length === 0 || name.startsWith("."))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    name.endsWith(REPO_POLICY_EXTENSION) && name.length > REPO_POLICY_EXTENSION.length,
+  return (
+    dir === REPO_POLICY_DIRNAME &&
+    name.length > REPO_POLICY_EXTENSION.length &&
+    !name.startsWith(".") &&
+    name.endsWith(REPO_POLICY_EXTENSION)
   );
 }
 
@@ -147,7 +168,6 @@ export const REVIEW_RISK_PATH_PATTERNS: Readonly<
 };
 
 export const MAX_REVIEW_FOLLOW_UPS = 5;
-
 export const REVIEW_SIZES = ["XS", "S", "M", "L", "XL", "XXL"] as const;
 
 export const REVIEW_FINDING_TITLE_MAX_CHARS = 80;
@@ -173,9 +193,7 @@ export const REVIEW_CHECK_RUN_WAIT_FOR_ID_MS = 15_000;
 export const REVIEW_CHECK_RUN_WAIT_POLL_MS = 100;
 
 export const OWN_COMMIT_STATUS_CONTEXT = "pr-agent/review";
-
 export const CI_STATE_MAX_CHECKS = 200;
-
 export const REVIEW_CI_SUMMARY_MAX_FAILURES = 3;
 export const REVIEW_CI_SUMMARY_LOG_MAX_BYTES = 24_000;
 export const REVIEW_CI_SUMMARY_LOG_PER_JOB_MAX_CHARS = 12_000;
@@ -184,29 +202,19 @@ export const REVIEW_CI_SUMMARY_LOG_RAW_TAIL_MULTIPLE = 4;
 export const REVIEW_CI_SUMMARY_HEADLINE_MAX_CHARS = 240;
 export const REVIEW_CI_SUMMARY_REASON_MAX_CHARS = 400;
 export const REVIEW_CI_SUMMARY_FIX_HINT_MAX_CHARS = 280;
-
 export const REVIEW_CI_SUMMARY_GRANT_CHECKS =
   "PR Agent can't see check runs on this head. In the GitHub App settings, set Checks to Read, then run /review again.";
-
 export const REVIEW_CI_SUMMARY_GRANT_ACTIONS =
   "CI failed, but PR Agent can't download the job logs. Set Actions to Read on the GitHub App so the next summary can explain what broke.";
-
 export const REVIEW_CI_SUMMARY_UNAVAILABLE = "CI status unavailable";
-
 export const REVIEW_CI_SUMMARY_INCOMPLETE =
   "CI results are incomplete; additional checks were not retrieved.";
+
 export const MAX_REVIEW_PAYLOAD_FINDINGS = 128;
 export const MAX_SPECIALIST_FINDINGS = 20;
 export const MAX_INLINE_REVIEW_COMMENTS = 50;
 export const MAX_THREAD_PUBLISH_CALLS = 8;
-
-export const REVIEW_SEVERITY_RANK = {
-  P0: 0,
-  P1: 1,
-  P2: 2,
-  P3: 3,
-} as const;
-
+export const REVIEW_SEVERITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
 export const VALIDATION_REPAIR_ROUNDS = 3;
 export const PUBLISH_RECOVERY_ROUNDS = 2;
 

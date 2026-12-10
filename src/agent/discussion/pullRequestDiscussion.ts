@@ -1,7 +1,7 @@
 import { logWarn } from "../../evlog.ts";
-import { errorMessage } from "../../errors/errorMessage.ts";
+import { errorMessage } from "../../errors/appError.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
-import type { PrConversationComment } from "../../github/prSurfaceTypes.ts";
+import type { PrConversationComment } from "../../github/prSurface.ts";
 import type { ListReviewThreadResolutionResult } from "../../github/reviewThreadResolution.ts";
 
 export type ThreadComment = PrConversationComment;
@@ -24,24 +24,24 @@ export type PullRequestDiscussion = {
   readonly conversation: ConversationLoad;
 };
 
-export function emptyPullRequestDiscussion() {
-  return ((pinnedReturn: PullRequestDiscussion) => pinnedReturn)({
+export function emptyPullRequestDiscussion(): PullRequestDiscussion {
+  return {
     reviewThreads: {
       byRootCommentId: new Map(),
       threads: [],
       status: "ok",
     },
     conversation: { loaded: true, comments: [], groups: [], truncated: false },
-  });
+  };
 }
 
 function rootCommentId(
   start: ThreadComment,
   byId: Map<number, ThreadComment>,
   memo: Map<number, number>,
-) {
+): number {
   const cached = memo.get(start.id);
-  if (cached != null) return ((pinnedReturn: number) => pinnedReturn)(cached);
+  if (cached != null) return cached;
   let current: ThreadComment = start;
   const chain: number[] = [];
   while (current.inReplyToId != null) {
@@ -55,23 +55,24 @@ function rootCommentId(
   memo.set(start.id, rootId);
   memo.set(rootId, rootId);
   for (const id of chain) memo.set(id, rootId);
-  return ((pinnedReturn: number) => pinnedReturn)(rootId);
+  return rootId;
 }
 
-export function commentsInThread(all: readonly ThreadComment[], anchorCommentId: number) {
+export function commentsInThread(
+  all: readonly ThreadComment[],
+  anchorCommentId: number,
+): ThreadComment[] {
   const byId = new Map(all.map((comment) => [comment.id, comment]));
   const anchor = byId.get(anchorCommentId);
-  if (!anchor) return ((pinnedReturn: ThreadComment[]) => pinnedReturn)([]);
+  if (!anchor) return [];
   const memo = new Map<number, number>();
   const rootId = rootCommentId(anchor, byId, memo);
-  return ((pinnedReturn: ThreadComment[]) => pinnedReturn)(
-    all
-      .filter((comment) => rootCommentId(comment, byId, memo) === rootId)
-      .toSorted((a, b) => a.id - b.id),
-  );
+  return all
+    .filter((comment) => rootCommentId(comment, byId, memo) === rootId)
+    .toSorted((a, b) => a.id - b.id);
 }
 
-export function commentThreadGroups(all: readonly ThreadComment[]) {
+export function commentThreadGroups(all: readonly ThreadComment[]): ThreadComment[][] {
   const byId = new Map(all.map((comment) => [comment.id, comment]));
   const memo = new Map<number, number>();
   const groups = new Map<number, ThreadComment[]>();
@@ -86,12 +87,12 @@ export function commentThreadGroups(all: readonly ThreadComment[]) {
       existing.push(comment);
     }
   }
-  return ((pinnedReturn: ThreadComment[][]) => pinnedReturn)(
-    order.map((rootId) => (groups.get(rootId) ?? []).toSorted((a, b) => a.id - b.id)),
-  );
+  return order.map((rootId) => (groups.get(rootId) ?? []).toSorted((a, b) => a.id - b.id));
 }
 
-export async function loadPullRequestDiscussion(prSurface: PrSurface) {
+export async function loadPullRequestDiscussion(
+  prSurface: PrSurface,
+): Promise<PullRequestDiscussion> {
   const conversationPromise = prSurface.listConversationComments().then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error }),
@@ -105,12 +106,10 @@ export async function loadPullRequestDiscussion(prSurface: PrSurface) {
       pr: prSurface.prNumber,
       message: errorMessage(conversationResult.error),
     });
-    return ((pinnedReturn: PullRequestDiscussion | Promise<PullRequestDiscussion>) => pinnedReturn)(
-      { reviewThreads, conversation: { loaded: false } },
-    );
+    return { reviewThreads, conversation: { loaded: false } };
   }
   const conversation = conversationResult.value;
-  return ((pinnedReturn: PullRequestDiscussion | Promise<PullRequestDiscussion>) => pinnedReturn)({
+  return {
     reviewThreads,
     conversation: {
       loaded: true,
@@ -118,5 +117,5 @@ export async function loadPullRequestDiscussion(prSurface: PrSurface) {
       groups: commentThreadGroups(conversation.comments),
       truncated: conversation.truncated,
     },
-  });
+  };
 }

@@ -10,7 +10,7 @@ import {
   APP_ERROR_KINDS,
   type AppErrorDomain,
   type AppErrorShape,
-} from "../src/errors/appErrorCodes.ts";
+} from "../src/errors/appError.ts";
 import {
   classifyFailure,
   classifiedFailureLogFields,

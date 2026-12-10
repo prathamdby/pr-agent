@@ -1,4 +1,7 @@
-import { productionInstallationSurface } from "../installationSurface.ts";
+import {
+  productionInstallationSurface,
+  resolveInstallationPolicy,
+} from "../installationSurface.ts";
 import { unfencedSurface } from "../writeFence.ts";
 import {
   type Config,
@@ -13,7 +16,7 @@ import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
 import { logWarn } from "../../evlog.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../../review/reviewSchema.ts";
-import { createReviewSummaryComment } from "../../review/publish/reviewSummaryComment.ts";
+import { createReviewSummaryComment } from "../../review/publish/reviewPublish.ts";
 import { getProgressCommentOwner } from "../publishRecordRepository.ts";
 import {
   getReviewQueuePosition,
@@ -21,30 +24,18 @@ import {
   type ReviewQueuePosition,
 } from "../workItemStateRepository.ts";
 import { closeReviewVerdictsForWorkItems, reviewVerdict } from "../reviewVerdict.ts";
-import { loadRenderableHeadCi, requestHeadCiProjection } from "../ciProjection.ts";
-import { parseProgressRevisionState } from "../../review/run/commentMarkers.ts";
+import { loadRenderableHeadCi, requestHeadCiProjection } from "../prHeadCiState.ts";
+import { parseProgressRevisionState } from "../../review/run/reviewRender.ts";
 import {
   renderReviewCancelledNotice,
   renderReviewAwaitingApprovalNotice,
   renderReviewProgressComment,
-} from "../../review/run/progressComment.ts";
+} from "../../review/run/reviewRender.ts";
 import type { ReviewMode } from "../../review/reviewSchema.ts";
 import { ACTIVE_WORK_STATUSES, prResourceKey, type AckJobData } from "../types.ts";
-import { canPublishApprovalNotice } from "../intake/reviewApprovals.ts";
-import { errorMessage } from "../../errors/errorMessage.ts";
-import {
-  capabilityObservationUnconfirmed,
-  createReviewCapabilityPolicy,
-  unknownInstallationCapabilities,
-  type InstallationCapabilities,
-  type ReviewCapabilityPolicy,
-} from "../../github/installationCapabilities.ts";
-import {
-  loadGithubCapabilityObservation,
-  nextGithubCapabilityObservationGeneration,
-  recordGithubCapabilityDenial,
-  saveGithubCapabilityObservation,
-} from "../githubCapabilityRepository.ts";
+import { canPublishApprovalNotice } from "../intake/workItemRepository.ts";
+import { errorMessage } from "../../errors/appError.ts";
+import type { ReviewCapabilityPolicy } from "../../github/installationCapabilities.ts";
 
 export async function canAckPublishProgress(
   pool: Pool,
@@ -53,16 +44,16 @@ export async function canAckPublishProgress(
     readonly resourceKey: string;
     readonly reviewLens: ReviewMode;
   },
-) {
+): Promise<boolean> {
   const workItem = await getWorkItemCore(pool, params.workItemId);
   if (workItem == null || !(ACTIVE_WORK_STATUSES as readonly string[]).includes(workItem.status)) {
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+    return false;
   }
   const owner = await getProgressCommentOwner(pool, params.resourceKey, params.reviewLens);
   if (owner != null && owner.workItemId !== params.workItemId) {
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+    return false;
   }
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+  return true;
 }
 
 type AckInstallation = Awaited<ReturnType<typeof productionInstallationSurface.token>>;
@@ -168,32 +159,35 @@ async function publishCancelProgress(
     ? await prSurface.findProgressComment(REVIEW_SUMMARY_SENTINEL)
     : null;
   const rev = existing?.body != null ? parseProgressRevisionState(existing.body) : null;
-  const ownsStub =
+  const ownedComment =
     existing != null &&
-    (rev?.workItemId == null || rev.workItemId === data.cancelProgress.workItemId);
+    (rev?.workItemId == null || rev.workItemId === data.cancelProgress.workItemId)
+      ? existing
+      : null;
   const body = renderReviewCancelledNotice({
     attribution: data.cancelProgress.attribution,
-    progressRevision: ownsStub ? (rev?.revision ?? 0) : 0,
+    progressRevision: ownedComment != null ? (rev?.revision ?? 0) : 0,
     progressWorkItemId: data.cancelProgress.workItemId,
   });
 
-  try {
-    if (!commentsAvailable) {
-    } else if (ownsStub && existing != null) {
-      await prSurface.editComment(existing.id, body);
-    } else {
-      await createReviewSummaryComment({
-        prSurface,
-        reviewLens: "review",
-        coordination: { pool, resourceKey, workItemId: data.cancelProgress.workItemId },
-      }).tick({ body, progressRevision: 0 });
+  if (commentsAvailable) {
+    try {
+      if (ownedComment != null) {
+        await prSurface.editComment(ownedComment.id, body);
+      } else {
+        await createReviewSummaryComment({
+          prSurface,
+          reviewLens: "review",
+          coordination: { pool, resourceKey, workItemId: data.cancelProgress.workItemId },
+        }).tick({ body, progressRevision: 0 });
+      }
+    } catch (error) {
+      logWarn("ack_cancel_comment_failed", {
+        workItemId: data.cancelProgress.workItemId,
+        resourceKey,
+        message: errorMessage(error),
+      });
     }
-  } catch (error) {
-    logWarn("ack_cancel_comment_failed", {
-      workItemId: data.cancelProgress.workItemId,
-      resourceKey,
-      message: errorMessage(error),
-    });
   }
 
   const cancelledWorkItemIds = data.cancelProgress.cancelledWorkItemIds ?? [
@@ -240,35 +234,18 @@ export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, b
       });
     }
   }
-  const scope = { installationId: data.installationId, owner: data.owner, repo: data.repo };
-  const stored = await loadGithubCapabilityObservation(pool, scope);
-  let observation: InstallationCapabilities;
-  let installation: AckInstallation | undefined;
-  if (stored && !capabilityObservationUnconfirmed(stored.capabilities)) {
-    const unknown = unknownInstallationCapabilities(
-      { ...scope, appId: cfg.github.appId },
-      String(stored.generation),
-    );
-    observation = { ...unknown, availability: { ...unknown.availability, ...stored.capabilities } };
-  } else {
-    const fresh = await productionInstallationSurface.preflight({
-      cfg,
-      ...scope,
-      generation: await nextGithubCapabilityObservationGeneration(pool),
-    });
-    observation = fresh.observation;
-    installation = fresh.installation;
-    await saveGithubCapabilityObservation(pool, { ...scope, observation });
-    if (!installation) return;
-  }
-  const capabilities = createReviewCapabilityPolicy(observation, async (operation) => {
-    await recordGithubCapabilityDenial(pool, {
-      ...scope,
-      generation: Number(observation.generation),
-      operation,
-    });
+  const resolved = await resolveInstallationPolicy({
+    cfg,
+    pool,
+    installationSurface: productionInstallationSurface,
+    scope: { installationId: data.installationId, owner: data.owner, repo: data.repo },
   });
-  const prSurface = await ackPrSurface(cfg, data, installation, capabilities);
+  if (
+    resolved.observation.availability.pullRequestsRead === "denied" ||
+    resolved.observation.availability.contentsRead === "denied"
+  )
+    return;
+  const prSurface = await ackPrSurface(cfg, data, resolved.installation, resolved.policy);
   const resourceKey = prResourceKey(data.owner, data.repo, data.prNumber);
 
   if (!data.awaitingApproval && !data.closedApproval) {

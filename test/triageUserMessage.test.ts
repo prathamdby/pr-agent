@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTriageUserContent } from "../src/prompts/triage/prompt.ts";
+import { buildTriageUserContent } from "../src/prompts/featurePrompts.ts";
 
 describe("triage user message", () => {
   it("renders inventory and wraps maintainer replies as untrusted", () => {

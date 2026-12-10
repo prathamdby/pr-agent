@@ -4,7 +4,7 @@ import {
   REVIEW_POINTER_NOTE_LEAD,
   VERIFICATION_STUB_MARKER,
 } from "../src/settings/index.ts";
-import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/legacyReviewLenses.ts";
+import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/index.ts";
 import { renderReviewPointerLensMarker } from "../src/review/run/reviewRender.ts";
 
 const [, QUALITY_REVIEW_POINTER_BODY, TESTS_REVIEW_POINTER_BODY] = LEGACY_REVIEW_POINTER_BODIES;
@@ -14,7 +14,8 @@ const mocks = vi.hoisted(() => ({
   listReviewComments: vi.fn(),
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   installationOctokit: vi.fn(() => ({
     paginate: async (
       route: (params: unknown) => Promise<{ data?: unknown }>,
@@ -45,7 +46,7 @@ import {
   type ReviewThreadComment,
 } from "../src/review/run/reviewPriorFeedback.ts";
 import { createPrSurface } from "../src/github/prSurface.ts";
-import { unavailableFindingInventory } from "../src/review/findingIdentity/findingInventory.ts";
+import { unavailableFindingInventory } from "../src/review/findingMarker.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { MAX_PRIOR_INLINE_REPLY_CHARS } from "../src/settings/index.ts";
 import { unfencedSurface } from "../src/agentWork/writeFence.ts";

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { verifyGithubWebhookSignature } from "../src/webhook/verifySignature.ts";
+import { verifyGithubWebhookSignature } from "../src/webhook/parseGithubPayload.ts";
 
 describe("verifyGithubWebhookSignature", () => {
   const secret = "mysecret";

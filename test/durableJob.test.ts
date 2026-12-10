@@ -1,4 +1,4 @@
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -17,11 +17,12 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
+vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishOnce.ts")>()),
   reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
   findCompletedPublishRecordId: vi.fn(async () => null),
 }));
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
@@ -44,20 +45,23 @@ import { availableInstallationCapabilities } from "../src/github/installationCap
 import { createPrSurface } from "../src/github/prSurface.ts";
 import { createPrSurfaceImpl } from "../src/github/prSurfaceImpl.ts";
 
-vi.mock("../src/agentWork/githubCapabilityRepository.ts", () => ({
+vi.mock("../src/agentWork/githubCapabilitiesRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/githubCapabilitiesRepository.ts")>()),
   nextGithubCapabilityObservationGeneration: vi.fn(async () => "1"),
   loadGithubCapabilityObservation: vi.fn(async () => null),
   recordGithubCapabilityDenial: vi.fn(async () => true),
   saveGithubCapabilityObservation: vi.fn(async () => true),
   changeGithubPreflightFailureCount: vi.fn(async () => 0),
 }));
-vi.mock("../src/github/sharedRateLimitCircuit.ts", () => ({
+vi.mock("../src/github/rateLimitCircuit.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/rateLimitCircuit.ts")>()),
   getSharedRateLimitCircuit: vi.fn(async () => null),
 }));
-import * as capabilitiesRepository from "../src/agentWork/githubCapabilityRepository.ts";
-import { getSharedRateLimitCircuit } from "../src/github/sharedRateLimitCircuit.ts";
+import * as capabilitiesRepository from "../src/agentWork/installationSurface.ts";
+import { getSharedRateLimitCircuit } from "../src/github/rateLimitCircuit.ts";
 
-vi.mock("../src/agentWork/workItemStateRepository.ts", () => ({
+vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   getWorkItem: vi.fn(),
   getWorkItemCore: vi.fn(),
   getWorkItemPayload: vi.fn(),
@@ -85,10 +89,43 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/github/appAuth.ts", () => ({
-  mintInstallationAuth: vi.fn(),
-  getAppBotIdentity: vi.fn(),
-}));
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/github/appAuth.ts")>();
+  return {
+    ...actual,
+    mintInstallationAuth: vi.fn(),
+    mintInstallationToken: async (
+      cfg: Parameters<typeof actual.mintInstallationToken>[0],
+      installationId: number,
+      options?: Parameters<typeof actual.mintInstallationToken>[2],
+    ) => {
+      const now = Date.now();
+      if (options) {
+        const auth = await appAuth.mintScopedInstallationAuth(cfg, installationId, options);
+        const parsed = Date.parse(auth.expires_at);
+        const expiresAtTs = Number.isFinite(parsed) ? parsed : now + 3_600_000;
+        return {
+          token: auth.token,
+          expiresAtTs,
+          ttlMs: Math.max(0, expiresAtTs - now),
+          permissions: auth.permissions,
+          repositories: auth.repositories?.map((r) => r.name) ?? options.repositories,
+          repositorySelection: auth.repository_selection,
+        };
+      }
+      const auth = await appAuth.mintInstallationAuth(cfg, installationId);
+      const parsed = auth.expiresAt ? Date.parse(auth.expiresAt) : Number.NaN;
+      const expiresAtTs = Number.isFinite(parsed) ? parsed : now + 3_600_000;
+      return {
+        token: auth.token,
+        expiresAtTs,
+        ttlMs: Math.max(0, expiresAtTs - now),
+        permissions: auth.permissions,
+      };
+    },
+    getAppBotIdentity: vi.fn(),
+  };
+});
 
 const prSurfaceMocks = vi.hoisted(() => ({
   setAcknowledgementReaction: vi.fn().mockResolvedValue(undefined),
@@ -109,7 +146,8 @@ vi.mock("../src/github/prSurface.ts", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/evlog.ts", () => ({
+vi.mock("../src/evlog.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/evlog.ts")>()),
   logInfo: vi.fn(),
   logWarn: vi.fn(),
   logError: vi.fn(),
@@ -120,7 +158,7 @@ import * as prActorLease from "../src/agentWork/prActorLease.ts";
 import * as appAuth from "../src/github/appAuth.ts";
 import * as evlog from "../src/evlog.ts";
 import { GITHUB_REACTION_MINUS_ONE, GITHUB_REACTION_PLUS_ONE } from "../src/settings/index.ts";
-import * as repositoryView from "../src/prWorkspace/prRepositoryView.ts";
+import * as repositoryView from "../src/prWorkspace/localPrWorkspace.ts";
 import { mockWorkClaim, fakeDurablePrSurface } from "./helpers/executorDurableHarness.ts";
 
 let installationSurface = openInstallationSurface();
@@ -134,10 +172,8 @@ const boss = {
 
 function makeItem(
   overrides: Parameters<typeof makeReviewWorkItem>[0] & { status?: AgentWorkItem["status"] } = {},
-) {
-  return ((pinnedReturn: AgentWorkItem) => pinnedReturn)(
-    makeReviewWorkItem({ status: "queued", ...overrides }),
-  );
+): AgentWorkItem {
+  return makeReviewWorkItem({ status: "queued", ...overrides });
 }
 
 function mockFetchedItem(item: AgentWorkItem | null) {
@@ -157,60 +193,54 @@ function mockFetchedItems(...items: AgentWorkItem[]) {
   }
 }
 
-function makeJob(retryCount = 0, retryLimit = 3) {
-  return ((pinnedReturn: JobWithMetadata<{ workItemId: string }>) => pinnedReturn)({
+function makeJob(retryCount = 0, retryLimit = 3): JobWithMetadata<{ workItemId: string }> {
+  return {
     id: "job-1",
     data: { workItemId: "wi-1" },
     retryCount,
     retryLimit,
     signal: new AbortController().signal,
-  } as unknown as JobWithMetadata<{ workItemId: string }>);
+  } as unknown as JobWithMetadata<{ workItemId: string }>;
 }
 
-function completedResult(degradation?: readonly string[]) {
-  return ((pinnedReturn: DurableExecutionResult) => pinnedReturn)(
-    degradation ? { kind: "completed", degradation } : { kind: "completed" },
-  );
+function completedResult(degradation?: readonly string[]): DurableExecutionResult {
+  return degradation ? { kind: "completed", degradation } : { kind: "completed" };
 }
 
 function rescheduledResult(
   overrides: Partial<Omit<Extract<DurableExecutionResult, { kind: "rescheduled" }>, "kind">> = {},
-) {
-  return ((pinnedReturn: Extract<DurableExecutionResult, { kind: "rescheduled" }>) => pinnedReturn)(
-    {
-      kind: "rescheduled",
-      replacementWorkItemId: "replacement-wi",
-      afterComplete: vi.fn().mockResolvedValue(undefined),
-      ...overrides,
-    },
-  );
+): Extract<DurableExecutionResult, { kind: "rescheduled" }> {
+  return {
+    kind: "rescheduled",
+    replacementWorkItemId: "replacement-wi",
+    afterComplete: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
 }
 
 function runReviewWorkItem(
   overrides: Partial<DurableJobSpec<"review">> & Pick<DurableJobSpec<"review">, "execute">,
-) {
-  return ((pinnedReturn: Promise<void>) => pinnedReturn)(
-    runDurableWorkItem({
-      contextPolicy: createWorkDefinitions({ cfg, pool, boss }).review.contextPolicy,
-      cfg,
-      pool,
-      boss,
-      job: makeJob(),
-      type: "review",
-      prActorLease: { queue: "agent-work-review" },
-      resolveHeadSha: async () => ({ headSha: "x" }),
-      runtime: createDurableRuntime({
-        installationSurface,
-        transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
-      }),
-      ...overrides,
-      execute: async (item, env) => {
-        await env.ensureReviewAccess?.();
-        await env.beginAttempt();
-        return overrides.execute(item, env);
-      },
+): Promise<void> {
+  return runDurableWorkItem({
+    contextPolicy: createWorkDefinitions({ cfg, pool, boss }).review.contextPolicy,
+    cfg,
+    pool,
+    boss,
+    job: makeJob(),
+    type: "review",
+    prActorLease: { queue: "agent-work-review" },
+    resolveHeadSha: async () => ({ headSha: "x" }),
+    runtime: createDurableRuntime({
+      installationSurface,
+      transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
     }),
-  );
+    ...overrides,
+    execute: async (item, env) => {
+      await env.ensureReviewAccess?.();
+      await env.beginAttempt();
+      return overrides.execute(item, env);
+    },
+  });
 }
 
 function defaultMocks() {
@@ -841,7 +871,7 @@ describe("runDurableWorkItem", () => {
 
     expect(repo.markWorkFailed).toHaveBeenCalledWith(pool, "wi-1", boom, 1);
     expect(onTerminalFailure).toHaveBeenCalledTimes(1);
-    const [itemArg, surfaceArg, errArg] = onTerminalFailure.mock.calls[0];
+    const [itemArg, surfaceArg, errArg] = onTerminalFailure.mock.calls[0]!;
     expect(itemArg.id).toBe("wi-1");
     expect(surfaceArg).toMatchObject({ owner: "o", repo: "r" });
     expect(errArg).toBe(boom);
@@ -1223,31 +1253,30 @@ describe("durable execution context policies", () => {
 
 describe("DurableExecutionResult assignability", () => {
   it("accepts completed, completed-degraded, and fully specified rescheduled", () => {
-    expectTypeOf({ kind: "completed" as const }).toMatchTypeOf<DurableExecutionResult>();
+    expectTypeOf({ kind: "completed" as const }).toExtend<DurableExecutionResult>();
     expectTypeOf({
       kind: "completed" as const,
       degradation: ["stale_head"] as const,
-    }).toMatchTypeOf<DurableExecutionResult>();
+    }).toExtend<DurableExecutionResult>();
     expectTypeOf({
       kind: "rescheduled" as const,
       replacementWorkItemId: "replacement-wi",
       afterComplete: async (_boss: PgBoss) => undefined,
-    }).toMatchTypeOf<DurableExecutionResult>();
+    }).toExtend<DurableExecutionResult>();
   });
 
   it("rejects incomplete reschedule and the old optional-flag shapes", () => {
-    expectTypeOf<{ kind: "rescheduled" }>().not.toMatchTypeOf<DurableExecutionResult>();
-    expectTypeOf<{ degraded: true }>().not.toMatchTypeOf<DurableExecutionResult>();
+    expectTypeOf<{ kind: "rescheduled" }>().not.toExtend<DurableExecutionResult>();
+    expectTypeOf<{ degraded: true }>().not.toExtend<DurableExecutionResult>();
     expectTypeOf<{
       rescheduled: true;
       replacementWorkItemId: string;
       afterComplete: (boss: PgBoss) => Promise<void>;
-    }>().not.toMatchTypeOf<DurableExecutionResult>();
+    }>().not.toExtend<DurableExecutionResult>();
   });
 
   it("constructs valid object literals", () => {
-    const accept = (result: DurableExecutionResult) =>
-      ((pinnedReturn: DurableExecutionResult) => pinnedReturn)(result);
+    const accept = (result: DurableExecutionResult): DurableExecutionResult => result;
     accept({ kind: "completed" });
     accept({ kind: "completed", degradation: ["push_stale", "bulk_partial"] });
     accept({

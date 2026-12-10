@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  redactReviewPayloadSecrets,
-  redactReviewText,
-} from "../src/review/findings/reviewPublicOutput.ts";
+import { redactReviewPayloadSecrets, redactReviewText } from "../src/review/findingPipeline.ts";
 import { makeReviewPayload } from "./helpers/reviewPayloadFactory.ts";
 
 describe("reviewPublicOutput", () => {

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import {
   MAX_REPO_POLICY_FILES,
   MAX_REPO_POLICY_INSTRUCTION_CHARS,
 } from "../src/settings/reviewConstants.ts";
-import { renderProposedPolicyChanges } from "../src/review/proposedPolicyChanges.ts";
+import { renderProposedPolicyChanges } from "../src/review/repoPolicy.ts";
 import {
   candidatePolicyPairs,
   loadRepoPolicy,
@@ -21,22 +22,22 @@ import {
   type RepoPolicyRule,
 } from "../src/review/repoPolicy.ts";
 
-async function policyFixture(files: Record<string, string>) {
+async function policyFixture(files: Record<string, string>): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "repo-policy-mdc-"));
   const dir = join(root, ".pr-agent");
   await mkdir(dir);
   for (const [name, content] of Object.entries(files)) {
     await writeFile(join(dir, name), content, "utf8");
   }
-  return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(root);
+  return root;
 }
 
-function policyBodyIsComplete(body: string) {
+function policyBodyIsComplete(body: string): boolean {
   const trimmed = body.trimEnd();
-  return ((pinnedReturn: boolean) => pinnedReturn)(trimmed.endsWith(".") || trimmed.endsWith(")"));
+  return trimmed.endsWith(".") || trimmed.endsWith(")");
 }
 
-function policyBodyIsBalanced(body: string) {
+function policyBodyIsBalanced(body: string): boolean {
   let inCode = false;
   let depth = 0;
   for (let index = 0; index < body.length; index += 1) {
@@ -56,13 +57,13 @@ function policyBodyIsBalanced(body: string) {
     }
     if (char === ")") {
       depth -= 1;
-      if (depth < 0) return ((pinnedReturn: boolean) => pinnedReturn)(false);
+      if (depth < 0) return false;
     }
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(!inCode && depth === 0);
+  return !inCode && depth === 0;
 }
 
-function globMatchesTrackedFile(glob: string, trackedFiles: readonly string[]) {
+function globMatchesTrackedFile(glob: string, trackedFiles: readonly string[]): boolean {
   const rule: RepoPolicyRule = {
     filename: "glob.mdc",
     relativePath: ".pr-agent/glob.mdc",
@@ -70,17 +71,15 @@ function globMatchesTrackedFile(glob: string, trackedFiles: readonly string[]) {
     globs: [glob],
     body: "Glob coverage.",
   };
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    trackedFiles.some((file) => ruleConsidersFile(rule, file)),
-  );
+  return trackedFiles.some((file) => ruleConsidersFile(rule, file));
 }
 
-function trackedRepoFiles() {
-  return ((pinnedReturn: string[]) => pinnedReturn)(
-    execFileSync("git", ["ls-files"], { encoding: "utf8" })
-      .split("\n")
-      .filter((path) => path.length > 0),
-  );
+function trackedRepoFiles(): string[] {
+  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .filter((path) => path.length > 0 && existsSync(path));
 }
 
 describe("loadRepoPolicy", () => {
@@ -153,8 +152,8 @@ Check for side effects.
     const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
-    expect(result.policy.rules[0].globs).toEqual(["src/utils/**"]);
-    expect(result.policy.rules[0].alwaysApply).toBe(false);
+    expect(result.policy.rules[0]?.globs).toEqual(["src/utils/**"]);
+    expect(result.policy.rules[0]?.alwaysApply).toBe(false);
   });
 
   it("defaults to alwaysApply=true when frontmatter has neither globs nor alwaysApply", async () => {
@@ -169,8 +168,8 @@ Always enforce this rule.
     const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
-    expect(result.policy.rules[0].alwaysApply).toBe(true);
-    expect(result.policy.rules[0].globs).toEqual([]);
+    expect(result.policy.rules[0]?.alwaysApply).toBe(true);
+    expect(result.policy.rules[0]?.globs).toEqual([]);
   });
 
   it("skips .mdc file with unclosed frontmatter and loads remaining rules", async () => {
@@ -182,7 +181,7 @@ Always enforce this rule.
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
-    expect(result.policy.rules[0].filename).toBe("valid.mdc");
+    expect(result.policy.rules[0]?.filename).toBe("valid.mdc");
   });
 
   it("returns invalid when .mdc files exist but all have empty bodies", async () => {
@@ -210,7 +209,7 @@ Always enforce this rule.
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
-    expect(result.policy.rules[0].filename).toBe("small.mdc");
+    expect(result.policy.rules[0]?.filename).toBe("small.mdc");
     expect(result.drops).toEqual([{ filename: "big.mdc", reason: "file-skipped" }]);
   });
 
@@ -223,7 +222,7 @@ Always enforce this rule.
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
-    expect(result.policy.rules[0].filename).toBe("a.mdc");
+    expect(result.policy.rules[0]?.filename).toBe("a.mdc");
     expect(result.drops).toEqual([{ filename: "b.mdc", reason: "file-skipped" }]);
   });
 
@@ -517,7 +516,7 @@ describe("ruleConsidersFile and candidatePolicyPairs", () => {
   });
 
   it("treats always-apply as a candidate for any file", () => {
-    expect(ruleConsidersFile(sampleRules.policy.rules[0], "README.md")).toBe(true);
+    expect(ruleConsidersFile(sampleRules.policy.rules[0]!, "README.md")).toBe(true);
     expect(
       candidatePolicyPairs({
         policy: sampleRules,
@@ -527,8 +526,8 @@ describe("ruleConsidersFile and candidatePolicyPairs", () => {
   });
 
   it("keeps a glob-matching rule only for matching files", () => {
-    expect(ruleConsidersFile(sampleRules.policy.rules[1], "src/auth/login.ts")).toBe(true);
-    expect(ruleConsidersFile(sampleRules.policy.rules[1], "src/db/query.ts")).toBe(false);
+    expect(ruleConsidersFile(sampleRules.policy.rules[1]!, "src/auth/login.ts")).toBe(true);
+    expect(ruleConsidersFile(sampleRules.policy.rules[1]!, "src/db/query.ts")).toBe(false);
     expect(
       candidatePolicyPairs({
         policy: sampleRules,

@@ -1,11 +1,11 @@
-import type { WorkExecution, WorkExecutionDependencies } from "../workDefinition.ts";
+import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
 import { createPublishContext } from "../publishOnce.ts";
-import { createFeaturePiSession } from "../../agent/runtime/createFeatureSession.ts";
-import { createReviewSummaryComment } from "../../review/publish/reviewSummaryComment.ts";
-import { renderFailureNoticeWithFindings } from "../../review/run/reviewRunFallback.ts";
-import { loadFindingInventoryOrUnavailable } from "../../review/findingIdentity/findingInventory.ts";
-import { buildFindingView } from "../../review/findingIdentity/findingLifecycle.ts";
+import { createFeaturePiSession } from "../../agent/runtime/featureSession.ts";
+import { createReviewSummaryComment } from "../../review/publish/reviewPublish.ts";
+import { renderFailureNoticeWithFindings } from "../../review/run/reviewRender.ts";
+import { loadFindingInventoryOrUnavailable } from "../../review/findingMarker.ts";
+import { buildFindingView } from "../../review/findingLifecycle.ts";
 import { runReviewForWorkItem } from "../../review/runReviewForWorkItem.ts";
 import {
   isOwnCheckOpen,
@@ -26,14 +26,14 @@ export function createReviewWorkExecution({
   boss,
   installationSurface = productionInstallationSurface,
   createSession = createFeaturePiSession,
-}: WorkExecutionDependencies) {
+}: WorkExecutionDependencies): WorkExecution<"review"> {
   const getBotIdentity = () => installationSurface.botIdentity(cfg);
-  return ((pinnedReturn: WorkExecution<"review">) => pinnedReturn)({
+  return {
     execute: (item, env) =>
       runReviewForWorkItem(item, env, { cfg, pool, boss, getBotIdentity, createSession }),
     onCancelled: async (item, prSurface, _reason, leaseEpoch) => {
-      if (!item.reviewLens) return;
-      const reviewLens = item.reviewLens;
+      const reviewLens: unknown = item.reviewLens;
+      if (reviewLens !== "review") return;
       await reviewVerdict({
         pool,
         prSurface,
@@ -57,7 +57,6 @@ export function createReviewWorkExecution({
       } catch {}
       if (!prSurface) return;
       const reviewLens = item.reviewLens;
-      if (!reviewLens) return;
       const summaryDetail = await createPublishContext(pool, {
         workItemId: item.id,
         resourceKey: item.resourceKey,
@@ -151,5 +150,5 @@ export function createReviewWorkExecution({
         summaryCommentId: commentId,
       }).close({ kind: "crashed" });
     },
-  });
+  };
 }

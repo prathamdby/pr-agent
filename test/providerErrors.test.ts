@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
-import { classifyProviderError } from "../src/agent/providers/providerErrors.ts";
-import { CodeModeHostHalt } from "../src/agent/execution/hostHalt.ts";
+import { classifyProviderError } from "../src/agent/providers.ts";
 
 describe("classifyProviderError", () => {
   it("classifies auth failures", () => {
@@ -53,12 +52,6 @@ describe("classifyProviderError", () => {
         }),
       ),
     ).toBe("cancelled");
-    expect(classifyProviderError(new CodeModeHostHalt("CANCELLED", "cancelled"))).toBe("cancelled");
-    expect(
-      classifyProviderError(
-        new CodeModeHostHalt("TIMEOUT", "Code Mode exceeded 15000ms", { reason: "cell_wall" }),
-      ),
-    ).toBe("timeout");
   });
 
   it("returns unknown for unclassified errors", () => {

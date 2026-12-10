@@ -1,4 +1,4 @@
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 import type { ThreadBatchReview } from "../src/github/prSurface.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
@@ -18,10 +18,14 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agentWork/publishOnce.ts")>();
+  return {
+    ...actual,
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
+  };
+});
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as v from "valibot";
 import type { Pool } from "pg";
@@ -38,35 +42,25 @@ import {
   publishFindingBatch,
   reconciledFindingKey,
   type FindingBatchInput,
-} from "../src/review/publish/publishFindingBatch.ts";
-import type { BoundPolicyJudgePair } from "../src/review/publish/boundPolicyJudge.ts";
+} from "../src/review/publish/reviewPublish.ts";
+import type { BoundPolicyJudgePair } from "../src/review/publish/reviewPublish.ts";
 import {
   createReviewPublishSession,
   type ReviewPublishSession,
   type ReviewPublishSessionInput,
-} from "../src/review/publish/reviewPublishSession.ts";
+} from "../src/review/publish/reviewPublish.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import {
-  reviewFindingSchema,
-  reviewPayloadFromFindings,
-  type ReviewFinding,
-} from "../src/review/reviewSchema.ts";
+import { reviewFindingSchema, type ReviewFinding } from "../src/review/reviewSchema.ts";
 import { REVIEW_POINTER_BODY } from "../src/settings/index.ts";
-import {
-  createReviewArtifactBinding,
-  createReviewArtifactEnvelope,
-  parseReviewArtifactEnvelope,
-} from "../src/review/recovery/reviewArtifacts.ts";
-import { openReviewRecovery } from "../src/review/recovery/reviewRecovery.ts";
-import { buildFindingInventory } from "../src/review/findingIdentity/findingInventory.ts";
+
+import { buildFindingInventory } from "../src/review/findingMarker.ts";
 import {
   legacyFindingId,
   renderFindingMarker,
   type FindingId,
-} from "../src/review/findingIdentity/findingMarker.ts";
-import type { ReconcileOutcome } from "../src/review/findingIdentity/findingReconcile.ts";
-import { recordDeliveredFileRead } from "../src/review/findings/evidenceLedger.ts";
-import { reviewRecoveryInputDigest } from "../src/review/recovery/reviewRecoveryBinding.ts";
+} from "../src/review/findingMarker.ts";
+import type { ReconcileOutcome } from "../src/review/findingLifecycle.ts";
+import { recordDeliveredFileRead } from "../src/review/evidenceLedger.ts";
 import {
   cachedDiffForFiles,
   cachedDiffForLines,
@@ -91,47 +85,21 @@ const finding: ReviewFinding = {
   fixPrompt: "Guard the payload before dereferencing it.",
 };
 
-function findingAt(line: number) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function findingAt(line: number): ReviewFinding {
+  return {
     ...finding,
     startLine: line,
     endLine: line,
     title: `Finding at line ${line}`,
     detail: `The code at line ${line} fails for the covered input.`,
-  });
+  };
 }
 
 const PROGRESS_COMMENT_URL = "https://github.com/o/r/pull/1#issuecomment-99";
 
-const stubPool = {} as Pool;
-
-function memoryRecovery() {
-  const binding = createReviewArtifactBinding(
-    {
-      workItemId: "00000000-0000-4000-8000-000000000002",
-      resourceKey: "o/r#1",
-      owner: "o",
-      repo: "r",
-      prNumber: 1,
-      installationId: 1,
-      baseSha: "base",
-      headSha: "abc1234",
-      mode: "review",
-    },
-    "a".repeat(64),
-  );
-  const rows = new Map<string, unknown>();
-  const store = {
-    load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
-    save: async (value: unknown) => {
-      const envelope = parseReviewArtifactEnvelope(value);
-      if (!envelope) throw new Error("invalid envelope");
-      rows.set(envelope.logicalKey, envelope);
-      return "stored" as const;
-    },
-  };
-  return () => openReviewRecovery(binding, store);
-}
+const stubPool = {
+  query: vi.fn(async () => ({ rows: [], rowCount: 0 })),
+} as unknown as Pool;
 
 function recordLineTenRead(input: FindingBatchInput) {
   if (input.evidenceLedger)
@@ -208,7 +176,7 @@ function batchContext(
   ledger: FindingLedger,
   recordPublishStep = vi.fn(async () => undefined),
   overrides: BatchOverrides = {},
-) {
+): [ReviewPublishSession, FindingBatchInput] {
   const {
     seedFindings,
     source,
@@ -244,7 +212,7 @@ function batchContext(
     recordPublishStep,
     ...sessionOverrides,
   });
-  return ((pinnedReturn: [ReviewPublishSession, FindingBatchInput]) => pinnedReturn)([
+  return [
     session,
     {
       source: source ?? "correctness",
@@ -259,448 +227,13 @@ function batchContext(
       ...(judged === undefined ? {} : { judged }),
       ...(coverageGapCeiling === undefined ? {} : { coverageGapCeiling }),
     },
-  ]);
+  ];
 }
 
 describe("publishFindingBatch", () => {
-  it("binds effective policy and role models without credentials or evolving comments", () => {
-    const cfg = makeTestConfig();
-    const input = {
-      cfg,
-      diff: [["src/a.ts", "patch"]],
-      trustedInputs: "policy",
-      source: "slash",
-      userSupplement: "inspect",
-      prTitle: "Title",
-      prBody: "Body",
-      modelApis: { orchestrator: "openai-responses" },
-    };
-    const digest = reviewRecoveryInputDigest(input);
-    const publication = {
-      checksWrite: true,
-      statusesWrite: false,
-      labelsWrite: true,
-      reactionsWrite: true,
-    };
-    expect(
-      reviewRecoveryInputDigest({ ...input, effectivePublicationCapabilities: publication }),
-    ).not.toBe(digest);
-    expect(
-      reviewRecoveryInputDigest({
-        ...input,
-        effectivePublicationCapabilities: { ...publication, checksWrite: false },
-      }),
-    ).not.toBe(
-      reviewRecoveryInputDigest({ ...input, effectivePublicationCapabilities: publication }),
-    );
-    expect(
-      reviewRecoveryInputDigest({
-        ...input,
-        modelApis: { orchestrator: "anthropic-messages" },
-      }),
-    ).not.toBe(digest);
-    expect(
-      reviewRecoveryInputDigest({
-        ...input,
-        cfg: makeTestConfig({
-          models: { providerKeys: { openai: "changed-secret" } },
-        }),
-      }),
-    ).toBe(digest);
-    expect(reviewRecoveryInputDigest({ ...input, trustedInputs: "changed-policy" })).not.toBe(
-      digest,
-    );
-    expect(
-      reviewRecoveryInputDigest({
-        ...input,
-        cfg: makeTestConfig({
-          models: { orchestratorModel: "other-model" },
-        }),
-      }),
-    ).not.toBe(digest);
-    expect(reviewRecoveryInputDigest({ ...input, userSupplement: "changed-input" })).not.toBe(
-      digest,
-    );
-    expect(
-      reviewRecoveryInputDigest({
-        ...input,
-        escalation: {
-          attempt: 2,
-          kinds: ["fallback_model", "tool_rounds"],
-          model: { provider: "openai", model: "fallback" },
-        },
-      }),
-    ).not.toBe(digest);
-  });
-  it.each([true, false])(
-    "retains a local decision only with reproducible evidence (%s)",
-    async (reproducible) => {
-      const binding = createReviewArtifactBinding(
-        {
-          workItemId: "00000000-0000-4000-8000-000000000001",
-          resourceKey: "o/r#1",
-          owner: "o",
-          repo: "r",
-          prNumber: 1,
-          installationId: 1,
-          baseSha: "base",
-          headSha: "abc1234",
-          mode: "review",
-        },
-        "a".repeat(64),
-      );
-      const artifacts = new Map<string, unknown>();
-      const store = {
-        load: async (key: string) => parseReviewArtifactEnvelope(artifacts.get(key)),
-        save: vi.fn(async (value: unknown) => {
-          const envelope = parseReviewArtifactEnvelope(value);
-          if (!envelope) throw new Error("invalid envelope");
-          artifacts.set(envelope.logicalKey, envelope);
-          return "stored" as const;
-        }),
-      };
-      const recovery = openReviewRecovery(binding, store);
-      const ledger = createFindingLedger({ threadCallCount: 8 });
-      const [session, input] = batchContext(ledger, undefined, {
-        cfg: makeTestConfig({ review: { maxThreadPublishCalls: 8 } }),
-      });
-      if (input.evidenceLedger && reproducible)
-        recordDeliveredFileRead(input.evidenceLedger, {
-          path: "src/a.ts",
-          headSha: "abc1234",
-          tool: "readWorkspaceFile",
-          startLine: 10,
-          endLine: 10,
-          content: "line ten",
-        });
-      const result = await publishFindingBatch([finding], { ...session, recovery }, input);
-      expect(result.kind).toBe("budget_exhausted");
-      if (!reproducible) {
-        expect(store.save).not.toHaveBeenCalled();
-        expect(recovery.canReuseSummary()).toBe(false);
-        return;
-      }
-      const saved = await store.load("decision/0/prepared");
-      expect(saved?.artifact).toMatchObject({
-        canonical: {
-          kind: "threads",
-          source: "correctness",
-          localDelta: {
-            threadCallCount: 1,
-            threadBudgetExhausted: true,
-            accepted: [expect.objectContaining({ kind: "summary_only", reason: "budget" })],
-          },
-        },
-      });
-      expect(
-        Buffer.byteLength(JSON.stringify(await store.load("decision/0/settled"))),
-      ).toBeLessThan(8192);
-      const replay = openReviewRecovery(binding, store);
-      const decisions = await replay.decisions();
-      expect(decisions).toHaveLength(1);
-      const repeated = await publishFindingBatch(
-        [],
-        { ...session, recovery: replay },
-        {
-          ...input,
-          recoveryDecision: decisions[0],
-        },
-      );
-      expect(repeated).toEqual(result);
-      expect(harness.publishThreadBatch).not.toHaveBeenCalled();
-      expect(store.save).toHaveBeenCalledTimes(2);
-      const missed = await publishFindingBatch(
-        [],
-        { ...session, recovery: replay },
-        {
-          ...input,
-          recoveryDecision: decisions[0],
-          recoveryWithoutEvidence: true,
-        },
-      );
-      expect(missed).toMatchObject({
-        kind: "budget_exhausted",
-        delta: { accepted: [], threadCallCount: 1, threadBudgetExhausted: true },
-      });
-    },
-  );
-
-  it("redacts canonical findings and rejects unknown journal fields", () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "head",
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const envelope = createReviewArtifactEnvelope(binding, {
-      kind: "publication_prepared",
-      sequence: 0,
-      decisionId: "d0",
-      operationKey: "local:0",
-      payload: reviewPayloadFromFindings([]),
-      dependencies: [],
-      canonical: {
-        kind: "threads",
-        source: "correctness",
-        ledgerBefore: {
-          accepted: [],
-          reaffirmed: [],
-          suppressedDismissedCount: 0,
-          inlineReviewIds: [],
-          postedInlineCount: 0,
-          threadCallCount: 0,
-          threadBudgetExhausted: false,
-        },
-        localDelta: {
-          accepted: [],
-          reaffirmed: [],
-          suppressedDismissedCount: 0,
-          inlineReviewIds: [],
-          postedInlineCount: 0,
-          threadCallCount: 1,
-          threadBudgetExhausted: false,
-        },
-        inline: [],
-        footers: [],
-        resultKind: "empty",
-        evidence: [],
-        judgmentDegraded: false,
-        counts: { suppressed: 0, capDowngraded: 0 },
-      },
-    });
-    expect(parseReviewArtifactEnvelope(envelope)).toEqual(envelope);
-    expect(
-      parseReviewArtifactEnvelope({
-        ...envelope,
-        artifact: { ...envelope.artifact, transcript: "never saved" },
-      }),
-    ).toBeNull();
-  });
-
-  it("replays the authoritative remote fallback result, not the prepared inline plan", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "abc1234",
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const rows = new Map<string, unknown>();
-    const store = {
-      load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async (value: unknown) => {
-        const envelope = parseReviewArtifactEnvelope(value);
-        if (!envelope) throw new Error("invalid");
-        rows.set(envelope.logicalKey, envelope);
-        return "stored" as const;
-      },
-    };
-    const recovery = openReviewRecovery(binding, store);
-    const second = findingAt(11);
-    harness.publishThreadBatch.mockRejectedValueOnce(
-      Object.assign(new Error("line could not be resolved"), {
-        status: 422,
-        response: {
-          data: {
-            message: "Validation Failed",
-            errors: [{ resource: "PullRequestReviewComment", field: "line", code: "invalid" }],
-          },
-        },
-      }),
-    );
-    const [session, input] = batchContext(createFindingLedger(), undefined, {
-      workItemId: binding.workItemId,
-      operationIntent: {
-        client: {} as Pool,
-        workItemId: binding.workItemId,
-        resourceKey: binding.resourceKey,
-      },
-      cachedDiffIndex: cachedDiffForLines("src/a.ts", [10, 11]),
-      seedFindings: [finding, second],
-    });
-    if (input.evidenceLedger)
-      recordDeliveredFileRead(input.evidenceLedger, {
-        path: "src/a.ts",
-        headSha: "abc1234",
-        tool: "readWorkspaceFile",
-        startLine: 10,
-        endLine: 11,
-        content: "line ten\nline eleven",
-      });
-    const result = await publishFindingBatch([finding, second], { ...session, recovery }, input);
-    expect(result.kind).toBe("published");
-    if (result.kind !== "published") return;
-    expect(
-      result.delta.accepted.some(
-        (entry) => entry.kind === "summary_only" && entry.reason === "anchor",
-      ),
-    ).toBe(true);
-    const replay = openReviewRecovery(binding, store);
-    const decisions = await replay.decisions();
-    harness.publishThreadBatch.mockClear();
-    const repeated = await publishFindingBatch(
-      [],
-      { ...session, recovery: replay },
-      {
-        ...input,
-        recoveryDecision: decisions[0],
-      },
-    );
-    expect(repeated).toEqual(result);
-    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
-  });
   beforeEach(() => {
     harness = createPublishReviewTestHarness();
     vi.clearAllMocks();
-  });
-
-  it("settles a rejected prepared publication before the next source", async () => {
-    harness.publishThreadBatch.mockRejectedValueOnce(
-      Object.assign(new Error("GitHub rejected the review"), { status: 403 }),
-    );
-    const open = memoryRecovery();
-    const recovery = open();
-    const [session, input] = batchContext(createFindingLedger());
-    recordLineTenRead(input);
-    await expect(publishFindingBatch([finding], { ...session, recovery }, input)).rejects.toThrow(
-      /GitHub rejected the review/,
-    );
-    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
-
-    const rejected = await open().decisions();
-    expect(rejected).toHaveLength(1);
-    expect(rejected[0]?.settled?.artifact).toMatchObject({
-      kind: "publication_settled",
-      outcome: "stopped",
-    });
-    if (rejected[0]?.settled?.artifact.kind === "publication_settled") {
-      expect(rejected[0].settled.artifact.remote).toBeUndefined();
-    }
-    expect(rejected[0]?.prepared.artifact.canonical).toMatchObject({ judgmentDegraded: false });
-
-    recovery.setJudgmentDegraded(true);
-    recovery.setCoverage({
-      kind: "partial",
-      unjudged: ["correctness"],
-      note: "Not judged: correctness.",
-    });
-    const published = await publishFindingBatch(
-      [finding],
-      { ...session, recovery },
-      {
-        ...input,
-        source: "security",
-      },
-    );
-    expect(published.kind).toBe("published");
-    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(2);
-    const decisions = await open().decisions();
-    expect(decisions.map((decision) => decision.prepared.logicalKey)).toEqual([
-      "decision/0/prepared",
-      "decision/1/prepared",
-    ]);
-    expect(decisions[0]?.settled?.artifact).toMatchObject({ outcome: "stopped" });
-    expect(decisions[1]?.prepared.artifact.canonical).toMatchObject({ judgmentDegraded: true });
-    expect(decisions[1]?.settled?.artifact).toMatchObject({ outcome: "accepted" });
-  });
-
-  it("keeps the provider rejection when stopped settlement cannot be stored", async () => {
-    const providerError = Object.assign(new Error("GitHub rejected the review"), { status: 403 });
-    harness.publishThreadBatch.mockRejectedValueOnce(providerError);
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000002",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "abc1234",
-        mode: "review",
-      },
-      "b".repeat(64),
-    );
-    const rows = new Map<string, unknown>();
-    const store = {
-      load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async (value: unknown) => {
-        const envelope = parseReviewArtifactEnvelope(value);
-        if (!envelope) throw new Error("invalid envelope");
-        if (envelope.logicalKey.endsWith("/settled")) throw new Error("settlement store failed");
-        rows.set(envelope.logicalKey, envelope);
-        return "stored" as const;
-      },
-    };
-    const recovery = openReviewRecovery(binding, store);
-    const [session, input] = batchContext(createFindingLedger());
-    recordLineTenRead(input);
-    const thrown = await publishFindingBatch([finding], { ...session, recovery }, input).then(
-      () => null,
-      (error: unknown) => error,
-    );
-    expect(thrown).toBeInstanceOf(Error);
-    if (!(thrown instanceof Error)) return;
-    expect(thrown.message).toBe("GitHub rejected the review");
-    expect(thrown.cause).toBeInstanceOf(Error);
-    if (thrown.cause instanceof Error) expect(thrown.cause.message).toBe("settlement store failed");
-    expect(() => recovery.throwIfFailed()).not.toThrow();
-    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
-    const decisions = await openReviewRecovery(binding, store).decisions();
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0]?.settled).toBeNull();
-  });
-
-  it("keeps an unknown publication pending instead of replacing it", async () => {
-    const providerError = Object.assign(new Error("upstream unavailable"), { status: 500 });
-    harness.publishThreadBatch.mockRejectedValueOnce(providerError);
-    const open = memoryRecovery();
-    const recovery = open();
-    const [session, input] = batchContext(createFindingLedger());
-    recordLineTenRead(input);
-    await expect(publishFindingBatch([finding], { ...session, recovery }, input)).rejects.toThrow(
-      /upstream unavailable/,
-    );
-    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
-
-    const reopened = open();
-    expect(await reopened.decisions()).toMatchObject([
-      { prepared: { logicalKey: "decision/0/prepared" }, settled: null },
-    ]);
-    await expect(
-      publishFindingBatch(
-        [finding],
-        { ...session, recovery: reopened },
-        { ...input, source: "security" },
-      ),
-    ).rejects.toSatisfy((error: unknown) => {
-      const reason =
-        typeof error === "object" && error != null && "context" in error
-          ? (error as { context?: { reason?: unknown } }).context?.reason
-          : undefined;
-      return reason !== "pending_decision_conflict";
-    });
-    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
-    expect(await reopened.decisions()).toMatchObject([
-      { prepared: { logicalKey: "decision/0/prepared" }, settled: null },
-    ]);
-    expect(() => reopened.throwIfFailed()).not.toThrow();
-    expect(() => recovery.throwIfFailed()).not.toThrow();
   });
 
   it("returns empty without GitHub writes when the batch has no findings", async () => {
@@ -1432,23 +965,19 @@ describe("publishFindingBatch", () => {
     ]);
   });
 
-  it("derives the batch id from minted finding ids and reuses it on replay", async () => {
+  it("derives the batch id from minted finding ids and records the reconciled operation intent", async () => {
     const pool = stubPool;
     const recordPublishStep = vi.fn(async () => undefined);
-    const openRecovery = memoryRecovery();
     const [session, input] = batchContext(createFindingLedger(), recordPublishStep, {
       operationIntent: { client: pool, workItemId: "wi-1", resourceKey: "o/r#1" },
     });
     recordLineTenRead(input);
 
-    const first = await publishFindingBatch(
-      [finding],
-      { ...session, recovery: openRecovery() },
-      input,
-    );
+    const first = await publishFindingBatch([finding], session, input);
     expect(first.kind).toBe("published");
     const [findingId] = postedFindingIds(first);
     expect(findingId).toMatch(/^f_[0-9A-HJKMNP-TV-Z]{26}$/);
+    if (!findingId) throw new Error("expected minted findingId");
     const expectedBatchId = deterministicInlineBatchId({
       workItemId: "wi-1",
       headSha: "abc1234",
@@ -1465,20 +994,6 @@ describe("publishFindingBatch", () => {
     expect(body.split("\n").at(-1)).toBe(
       renderFindingMarker({ id: findingId, lens: "correctness", severity: "P1" }),
     );
-    expect(
-      (await publishStoreState.store.getOperationIntent(pool, "wi-1", expectedKey))?.status,
-    ).toBe("reconciled");
-
-    harness.publishThreadBatch.mockClear();
-    const replay = openRecovery();
-    const [decision] = await replay.decisions();
-    const second = await publishFindingBatch(
-      [],
-      { ...session, recovery: replay },
-      { ...input, recoveryDecision: decision },
-    );
-    expect(second).toEqual(first);
-    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
     expect(
       (await publishStoreState.store.getOperationIntent(pool, "wi-1", expectedKey))?.status,
     ).toBe("reconciled");
@@ -1528,7 +1043,6 @@ describe("publishFindingBatch", () => {
   it("reconciles an accepted review after a missing response without creating a second review", async () => {
     const pool = stubPool;
     const recordPublishStep = vi.fn(async () => undefined);
-    const openRecovery = memoryRecovery();
     const remoteReview = {
       reviewId: 77,
       reviewUrl: "https://github.com/o/r/pull/1#pullrequestreview-77",
@@ -1578,17 +1092,11 @@ describe("publishFindingBatch", () => {
     });
     recordLineTenRead(input);
 
-    await expect(
-      publishFindingBatch([finding], { ...session, recovery: openRecovery() }, input),
-    ).rejects.toMatchObject({ code: "operation_intent.mutation_outcome_unknown" });
+    await expect(publishFindingBatch([finding], session, input)).rejects.toMatchObject({
+      code: "operation_intent.mutation_outcome_unknown",
+    });
 
-    const replay = openRecovery();
-    const [decision] = await replay.decisions();
-    const recovered = await publishFindingBatch(
-      [],
-      { ...session, recovery: replay },
-      { ...input, recoveryDecision: decision },
-    );
+    const recovered = await publishFindingBatch([finding], session, input);
 
     expect(recovered.kind).toBe("published");
     expect(harness.publishThreadBatch).toHaveBeenCalledOnce();
@@ -1618,7 +1126,6 @@ describe("publishFindingBatch", () => {
 
   it("refuses marker-less recovery evidence as an unknown outcome", async () => {
     const pool = stubPool;
-    const openRecovery = memoryRecovery();
     let lostReview: ThreadBatchReview | undefined;
     harness.publishThreadBatch.mockImplementation(async (review) => {
       lostReview = review;
@@ -1662,9 +1169,9 @@ describe("publishFindingBatch", () => {
     });
     recordLineTenRead(input);
 
-    await expect(
-      publishFindingBatch([finding], { ...session, recovery: openRecovery() }, input),
-    ).rejects.toMatchObject({ code: "operation_intent.mutation_outcome_unknown" });
+    await expect(publishFindingBatch([finding], session, input)).rejects.toMatchObject({
+      code: "operation_intent.mutation_outcome_unknown",
+    });
     expect(harness.publishThreadBatch).toHaveBeenCalledOnce();
   });
 
@@ -1707,7 +1214,6 @@ describe("publishFindingBatch", () => {
 
   it("does not remutate after crash between GitHub accept and reconcile", async () => {
     const pool = stubPool;
-    const openRecovery = memoryRecovery();
     vi.spyOn(publishStoreState.store, "reconcileOperationIntent").mockRejectedValueOnce(
       new Error("crash before reconcile"),
     );
@@ -1721,17 +1227,17 @@ describe("publishFindingBatch", () => {
     );
     recordLineTenRead(input);
 
-    await expect(
-      publishFindingBatch([finding], { ...session, recovery: openRecovery() }, input),
-    ).rejects.toThrow("crash before reconcile");
+    await expect(publishFindingBatch([finding], session, input)).rejects.toThrow(
+      "crash before reconcile",
+    );
 
     expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
-    const replay = openRecovery();
-    const [decision] = await replay.decisions();
-    const savedIds =
-      decision?.prepared.artifact.canonical.kind === "threads"
-        ? decision.prepared.artifact.canonical.inline.map((placement) => placement.findingId)
-        : [];
+
+    harness.publishThreadBatch.mockClear();
+    const recovered = await publishFindingBatch([finding], session, input);
+
+    expect(recovered.kind).toBe("published");
+    const savedIds = postedFindingIds(recovered);
     expect(savedIds).toHaveLength(1);
     const operationKey = reviewInlineBatchOperationKey(
       deterministicInlineBatchId({
@@ -1740,27 +1246,6 @@ describe("publishFindingBatch", () => {
         findingIds: savedIds,
       }),
     );
-    const pending = await publishStoreState.store.getOperationIntent(
-      pool,
-      "wi-crash",
-      operationKey,
-    );
-    expect(pending?.status).toBe("pending");
-    expect(pending?.detail.__result).toEqual(
-      expect.objectContaining({
-        review: expect.objectContaining({ id: 1 }),
-      }),
-    );
-
-    harness.publishThreadBatch.mockClear();
-    const recovered = await publishFindingBatch(
-      [],
-      { ...session, recovery: replay },
-      { ...input, recoveryDecision: decision },
-    );
-
-    expect(recovered.kind).toBe("published");
-    expect(postedFindingIds(recovered)).toEqual(savedIds);
     expect(harness.publishThreadBatch).not.toHaveBeenCalled();
     expect(
       (await publishStoreState.store.getOperationIntent(pool, "wi-crash", operationKey))?.status,

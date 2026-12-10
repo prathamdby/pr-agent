@@ -1,4 +1,4 @@
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -17,11 +17,12 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
+vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishOnce.ts")>()),
   reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
   findCompletedPublishRecordId: vi.fn(async () => null),
 }));
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
@@ -41,19 +42,34 @@ import {
   makeVerificationWorkItem,
 } from "./helpers/agentWorkItems.ts";
 import type { WorkCompletion } from "../src/analytics/workCompleted.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts";
-import { tryLightweightAutoReviewCompletion } from "../src/agentWork/reviewLightweightCompletion.ts";
+import { tryLightweightAutoReviewCompletion } from "../src/agentWork/reviewReschedule.ts";
 import { loadPrHeadCiState } from "../src/agentWork/prHeadCiState.ts";
 
-vi.mock("../src/agentWork/prHeadCiState.ts", () => ({ loadPrHeadCiState: vi.fn() }));
-vi.mock("../src/agentWork/reviewLightweightCompletion.ts", () => ({
-  tryLightweightAutoReviewCompletion: vi.fn(),
-}));
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>();
+  const load = vi.fn();
+  return {
+    ...actual,
+    loadPrHeadCiState: load,
+    loadCiWorkTelemetry: async (
+      poolArg: Parameters<typeof actual.loadCiWorkTelemetry>[0],
+      owner: string,
+      repo: string,
+      headSha: string,
+    ) => {
+      try {
+        return actual.ciWorkTelemetryFromRow(await load(poolArg, owner, repo, headSha));
+      } catch {
+        return { rollup: "none" as const, failingCount: 0, authored: false };
+      }
+    },
+  };
+});
+
 const verdict = vi.hoisted(() => ({
-  pending: vi.fn(async () =>
-    ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null),
-  ),
+  pending: vi.fn(async (): Promise<number | null> => null),
   close: vi.fn(async (_outcome: unknown) => undefined),
   repairIfOpen: vi.fn(async () => undefined),
 }));
@@ -62,25 +78,24 @@ vi.mock("../src/agentWork/reviewVerdict.ts", async (importOriginal) => ({
   reviewVerdict: vi.fn(() => verdict),
 }));
 
-vi.mock("../src/agent/description/descriptionRun.ts", () => ({
+vi.mock("../src/agent/description/descriptionRun.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/description/descriptionRun.ts")>()),
   runFullPrDescription: vi.fn(),
-}));
-vi.mock("../src/prWorkspace/prRepositoryView.ts", () => ({
-  withPrRepositoryView: vi.fn(async (_params, run) => run({ agentCwd: "/tmp", workspace: {} })),
 }));
 vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/prWorkspace/localPrWorkspace.ts")>()),
+  withPrRepositoryView: vi.fn(async (_params, run) => run({ agentCwd: "/tmp", workspace: {} })),
   workspaceCheckoutTelemetryFromError: vi.fn(() => undefined),
 }));
 import { makeTestConfig } from "./helpers/config.ts";
 import { coreOf } from "./helpers/executorDurableHarness.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
-import { withPrRepositoryView } from "../src/prWorkspace/prRepositoryView.ts";
+import { withPrRepositoryView } from "../src/prWorkspace/localPrWorkspace.ts";
 import { workspaceCheckoutTelemetryFromError } from "../src/prWorkspace/localPrWorkspace.ts";
 import type {
   WorkspaceCheckoutTelemetry,
   WorkspaceFetchAttempt,
-} from "../src/prWorkspace/checkoutTelemetry.ts";
+} from "../src/prWorkspace/localPrWorkspace.ts";
 import { initTraces } from "../src/traces/recorder.ts";
 import { isRecord } from "../src/util/typeGuards.ts";
 
@@ -118,12 +133,14 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => ({
   armLeaseWatchdogHop: vi.fn(async () => ({ liveHop: true })),
 }));
 
-vi.mock("../src/agentWork/publishRecordRepository.ts", () => ({
+vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
   loadReviewExecutorPublishContext: vi.fn(),
   getSummaryCommentGithubId: vi.fn(async () => null),
 }));
 
-vi.mock("../src/agentWork/workItemStateRepository.ts", () => ({
+vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   getWorkItem: vi.fn(),
   getWorkItemCore: vi.fn(),
   getWorkItemPayload: vi.fn(),
@@ -144,46 +161,85 @@ vi.mock("../src/agentWork/reviewReschedule.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/agentWork/reviewReschedule.ts")>();
   return {
     ...actual,
+    tryLightweightAutoReviewCompletion: vi.fn(),
     cancelOrphanedStaleHeadReplacementOnTerminalFailure: vi.fn(),
     tryBuildStaleReviewRescheduleResult: vi.fn(),
   };
 });
 
-vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
-  parseRepositoryInstallation: (await importOriginal<typeof import("../src/github/appAuth.ts")>())
-    .parseRepositoryInstallation,
-  installationOctokit: vi.fn(() => {
-    throw new Error("Unexpected live GitHub access in analytics fixture");
-  }),
-  mintInstallationAuth: vi.fn(),
-  mintScopedInstallationAuth: vi.fn(
-    (config: Parameters<typeof appAuth.mintInstallationAuth>[0], installationId: number) =>
-      appAuth.mintInstallationAuth(config, installationId),
-  ),
-  getAppBotIdentity: vi.fn(),
-  lookupRepositoryInstallation: vi.fn(async () => ({
-    id: 99,
-    app_id: 1,
-    suspended_at: null,
-    repository_selection: "all",
-    permissions: {
-      pull_requests: "write",
-      contents: "read",
-      issues: "write",
-      checks: "write",
-      statuses: "write",
-      actions: "read",
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/github/appAuth.ts")>();
+  return {
+    ...actual,
+    installationOctokit: vi.fn(() => {
+      throw new Error("Unexpected live GitHub access in analytics fixture");
+    }),
+    mintInstallationAuth: vi.fn(),
+    mintScopedInstallationAuth: vi.fn(
+      async (
+        config: Parameters<typeof appAuth.mintInstallationAuth>[0],
+        installationId: number,
+      ) => {
+        const auth = await appAuth.mintInstallationAuth(config, installationId);
+        return { token: auth.token, expires_at: auth.expiresAt };
+      },
+    ),
+    mintInstallationToken: async (
+      cfg: Parameters<typeof actual.mintInstallationToken>[0],
+      installationId: number,
+      options?: Parameters<typeof actual.mintInstallationToken>[2],
+    ) => {
+      const now = Date.now();
+      if (options) {
+        const auth = await appAuth.mintScopedInstallationAuth(cfg, installationId, options);
+        const parsed = Date.parse(auth.expires_at);
+        const expiresAtTs = Number.isFinite(parsed) ? parsed : now + 3_600_000;
+        return {
+          token: auth.token,
+          expiresAtTs,
+          ttlMs: Math.max(0, expiresAtTs - now),
+          permissions: auth.permissions,
+          repositories: auth.repositories?.map((r) => r.name) ?? options.repositories,
+          repositorySelection: auth.repository_selection,
+        };
+      }
+      const auth = await appAuth.mintInstallationAuth(cfg, installationId);
+      const parsed = auth.expiresAt ? Date.parse(auth.expiresAt) : Number.NaN;
+      const expiresAtTs = Number.isFinite(parsed) ? parsed : now + 3_600_000;
+      return {
+        token: auth.token,
+        expiresAtTs,
+        ttlMs: Math.max(0, expiresAtTs - now),
+        permissions: auth.permissions,
+      };
     },
-  })),
-}));
-vi.mock("../src/agentWork/githubCapabilityRepository.ts", () => ({
+    getAppBotIdentity: vi.fn(),
+    lookupRepositoryInstallation: vi.fn(async () => ({
+      id: 99,
+      app_id: 1,
+      suspended_at: null,
+      repository_selection: "all",
+      permissions: {
+        pull_requests: "write",
+        contents: "read",
+        issues: "write",
+        checks: "write",
+        statuses: "write",
+        actions: "read",
+      },
+    })),
+  };
+});
+vi.mock("../src/agentWork/githubCapabilitiesRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/githubCapabilitiesRepository.ts")>()),
   nextGithubCapabilityObservationGeneration: vi.fn(async () => "1"),
   loadGithubCapabilityObservation: vi.fn(async () => null),
   recordGithubCapabilityDenial: vi.fn(async () => true),
   saveGithubCapabilityObservation: vi.fn(async () => true),
   changeGithubPreflightFailureCount: vi.fn(async () => 0),
 }));
-vi.mock("../src/github/sharedRateLimitCircuit.ts", () => ({
+vi.mock("../src/github/rateLimitCircuit.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/rateLimitCircuit.ts")>()),
   getSharedRateLimitCircuit: vi.fn(async () => null),
 }));
 
@@ -200,14 +256,18 @@ const cfg = makeTestConfig({
 const pool = {} as Pool;
 const boss = {} as PgBoss;
 
-function reviewJob(workItemId: string, retryCount: number, retryLimit: number) {
-  return ((pinnedReturn: JobWithMetadata<{ workItemId: string }>) => pinnedReturn)({
+function reviewJob(
+  workItemId: string,
+  retryCount: number,
+  retryLimit: number,
+): JobWithMetadata<{ workItemId: string }> {
+  return {
     id: `job-${workItemId}`,
     data: { workItemId },
     retryCount,
     retryLimit,
     signal: new AbortController().signal,
-  } as unknown as JobWithMetadata<{ workItemId: string }>);
+  } as unknown as JobWithMetadata<{ workItemId: string }>;
 }
 
 describe("durableJob analytics forwarding", () => {
@@ -1465,23 +1525,21 @@ describe("durableJob analytics forwarding", () => {
     function dispatchAsk(
       item: ReturnType<typeof makeAskWorkItem>,
       execute: DurableJobSpec<"ask">["execute"],
-    ) {
+    ): Promise<void> {
       vi.mocked(repo.getWorkItem).mockResolvedValue(item);
       vi.mocked(repo.getWorkItemCore).mockResolvedValue(coreOf(item));
       vi.mocked(repo.getWorkItemPayload).mockResolvedValue(item.payload);
-      return ((pinnedReturn: Promise<void>) => pinnedReturn)(
-        runDurableWorkItem({
-          type: "ask",
-          cfg,
-          pool,
-          boss,
-          runtime: createDurableRuntime({ installationSurface }),
-          job: reviewJob(item.id, 0, 3),
-          contextPolicy: { commenterId: () => undefined },
-          resolveHeadSha: async () => ({ headSha: item.headSha }),
-          execute,
-        }),
-      );
+      return runDurableWorkItem({
+        type: "ask",
+        cfg,
+        pool,
+        boss,
+        runtime: createDurableRuntime({ installationSurface }),
+        job: reviewJob(item.id, 0, 3),
+        contextPolicy: { commenterId: () => undefined },
+        resolveHeadSha: async () => ({ headSha: item.headSha }),
+        execute,
+      });
     }
 
     const askCompletion: WorkCompletion = {
@@ -1490,24 +1548,18 @@ describe("durableJob analytics forwarding", () => {
       replyTargetKind: "prConversation",
     };
 
-    async function executionSpan() {
+    async function executionSpan(): Promise<Record<string, unknown> | undefined> {
       await drainTraces();
-      return ((
-        pinnedReturn:
-          | (Record<string, unknown> | undefined)
-          | Promise<Record<string, unknown> | undefined>,
-      ) => pinnedReturn)(spans.find((span) => span.$ai_span_name === "execution"));
+      return spans.find((span) => span.$ai_span_name === "execution");
     }
 
-    function capturedEvent(event: string) {
+    function capturedEvent(event: string): Record<string, unknown> | undefined {
       for (const [input] of mockPostHog.instances[0]?.capture.mock.calls ?? []) {
         if (isRecord(input) && input.event === event && isRecord(input.properties)) {
-          return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(
-            input.properties,
-          );
+          return input.properties;
         }
       }
-      return ((pinnedReturn: Record<string, unknown> | undefined) => pinnedReturn)(undefined);
+      return undefined;
     }
 
     it("annotates the execution span and work completed with a same-attempt sparse fallback", async () => {

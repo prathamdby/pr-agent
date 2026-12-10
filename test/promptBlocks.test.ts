@@ -3,18 +3,18 @@ import {
   wrapTrustedContext,
   wrapUntrustedBlock,
   wrapUntrustedEvidence,
-} from "../src/prompts/shared/safety.ts";
+} from "../src/prompts/shared.ts";
 import {
   securityTripwiresGuidance,
   proseContractGuidance,
-} from "../src/prompts/correctness/prompt.ts";
+} from "../src/prompts/specialistPrompts.ts";
 
-function untrustedBlockBody(label: string, block: string) {
+function untrustedBlockBody(label: string, block: string): string {
   const open = `<${label} untrusted="true">\n`;
   const close = `\n</${label}>`;
   expect(block.startsWith(open)).toBe(true);
   expect(block.endsWith(close)).toBe(true);
-  return ((pinnedReturn: string) => pinnedReturn)(block.slice(open.length, -close.length));
+  return block.slice(open.length, -close.length);
 }
 
 describe("wrapUntrustedBlock", () => {

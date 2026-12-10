@@ -1,4 +1,4 @@
-import { createWorkDefinitions } from "../../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../../src/agentWork/worker.ts";
 import {
   openInstallationSurface,
   productionInstallationSurface,
@@ -16,10 +16,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { PgBoss, SendOptions } from "pg-boss";
-import { loadRenderableHeadCi, requestHeadCiProjection } from "../../src/agentWork/ciProjection.ts";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
+import {
+  loadRenderableHeadCi,
+  requestHeadCiProjection,
+} from "../../src/agentWork/prHeadCiState.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
 import { executeCiProjectionJob } from "../../src/agentWork/executors/ciProjectionExecutor.ts";
-import { listTerminalReviewsWithOpenOwnChecks } from "../../src/agentWork/lostRunningWork.ts";
+import { listTerminalReviewsWithOpenOwnChecks } from "../../src/agentWork/workerHealth.ts";
 import {
   loadPrHeadCiState,
   storePrNumbersForHead,
@@ -32,17 +35,17 @@ import {
   recordGithubCiSourceRead,
   changeGithubPreflightFailureCount,
   recordGithubCapabilityDenial,
-} from "../../src/agentWork/githubCapabilityRepository.ts";
+} from "../../src/agentWork/installationSurface.ts";
 import { getWorkItem } from "../../src/agentWork/workItemStateRepository.ts";
 import { recordReviewCheckRun } from "../../src/agentWork/publishRecordRepository.ts";
 import { loadVerificationThreadLedger } from "../../src/agentWork/verificationThreadLedger.ts";
-import { publishVerificationFailure } from "../../src/agent/verification/publishVerificationFailure.ts";
+import { publishVerificationFailure } from "../../src/agent/verification/publishVerification.ts";
 import { availableInstallationCapabilities } from "../../src/github/installationCapabilities.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
-import * as installationToken from "../../src/github/installationToken.ts";
+import * as installationToken from "../../src/github/appAuth.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
 import * as evlog from "../../src/evlog.ts";
-import * as prWorkspace from "../../src/prWorkspace/prRepositoryView.ts";
+import * as prWorkspace from "../../src/prWorkspace/localPrWorkspace.ts";
 import * as verificationRun from "../../src/agent/verification/verificationRun.ts";
 import type {
   CiProjectionJobData,
@@ -50,7 +53,7 @@ import type {
   QueueConfig,
   WebhookHeaders,
 } from "../../src/agentWork/types.ts";
-import type { CiSummaryAuthor } from "../../src/review/ci/ciAuthor.ts";
+import type { CiSummaryAuthor } from "../../src/review/ci.ts";
 import {
   canonicalizeCiCheckFacts,
   hashCiFacts,
@@ -58,22 +61,22 @@ import {
   observedAtFromGithub,
   type CiCheckFact,
   type CiCheckRunSnapshot,
-} from "../../src/review/ci/ciFacts.ts";
+} from "../../src/review/ci.ts";
 import {
   renderCiRollupMarker,
   parseCiSummaryMarkerVersion,
   renderCiSummaryCell,
-} from "../../src/review/ci/ciSummaryCell.ts";
+} from "../../src/review/ci.ts";
 import { createFindingLedger } from "../../src/review/orchestrator/orchestratorTypes.ts";
-import { tickProgressComment } from "../../src/review/orchestrator/stubTick.ts";
+import { tickProgressComment } from "../../src/review/orchestrator/orchestratorRun.ts";
 import { publishSummaryForTest } from "../helpers/reviewPublishTestHelpers.ts";
 import { makeReviewPayload } from "../helpers/reviewPayloadFactory.ts";
-import { createReviewSummaryComment } from "../../src/review/publish/reviewSummaryComment.ts";
-import { renderReviewProgressComment } from "../../src/review/run/progressComment.ts";
+import { createReviewSummaryComment } from "../../src/review/publish/reviewPublish.ts";
+import { renderReviewProgressComment } from "../../src/review/run/reviewRender.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import { pgBossDb } from "../../src/db/postgres.ts";
 import { createOperationLogger } from "../../src/evlog.ts";
-import { createFakePrSurface } from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { isUnfencedSurface } from "../../src/agentWork/writeFence.ts";
 import {
   ACK_QUEUE,
@@ -128,12 +131,12 @@ const queueConfig: QueueConfig = makeTestConfig({
   concurrency: { installationGroup: DEFAULT_INSTALLATION_GROUP_CONCURRENCY },
 });
 
-function headers(event: string, delivery: string) {
-  return ((pinnedReturn: WebhookHeaders) => pinnedReturn)({
+function headers(event: string, delivery: string): WebhookHeaders {
+  return {
     event,
     delivery,
     rawBody: Buffer.from(JSON.stringify({ action: "completed", delivery })),
-  });
+  };
 }
 
 function intakeLog() {
@@ -150,8 +153,8 @@ async function deleteQueueJobs(boss: PgBoss, queue: string) {
   }
 }
 
-function ciStateFact(overrides: Partial<CiCheckFact> = {}) {
-  return ((pinnedReturn: CiCheckFact) => pinnedReturn)({
+function ciStateFact(overrides: Partial<CiCheckFact> = {}): CiCheckFact {
+  return {
     name: "lint",
     source: "check_run",
     status: "completed",
@@ -162,18 +165,18 @@ function ciStateFact(overrides: Partial<CiCheckFact> = {}) {
     check_run_id: 77,
     observed_at: "2026-09-13T00:00:02.000Z",
     ...overrides,
-  });
+  };
 }
 
-function stubCiAuthor(calls: unknown[]) {
-  return ((pinnedReturn: CiSummaryAuthor) => pinnedReturn)(async (input) => {
+function stubCiAuthor(calls: unknown[]): CiSummaryAuthor {
+  return async (input) => {
     calls.push(input);
     const name = input.checks.find((check) => check.failing)?.name ?? "lint";
     return {
       headline: `❌ authored ${name}`,
       failures: [{ name, reason: "oxfmt failed", fixHint: "run oxfmt" }],
     };
-  });
+  };
 }
 
 function reviewCommentBody(
@@ -181,7 +184,7 @@ function reviewCommentBody(
   version: number,
   workItemId: string,
   options?: { readonly actionPhrase?: string },
-) {
+): string {
   const cell = renderCiSummaryCell(
     { status: "pending", headline: "⏳ Waiting for CI", failures: [] },
     headSha,
@@ -195,23 +198,21 @@ function reviewCommentBody(
           `> No findings, ready to merge. <!-- pr-agent:ci-action fmt=1 -->${options.actionPhrase}<!-- /pr-agent:ci-action -->. All specialists ran with full coverage.`,
           "",
         ];
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [
-      REVIEW_SUMMARY_SENTINEL,
-      "",
-      ...action,
-      `<table><tr><td><strong>CI</strong></td><td>${cell}</td></tr></table>`,
-      "",
-      `<!-- pr-agent:review-meta headSha=${headSha} lens=review stale=false -->`,
-      `<!-- pr-agent:progress-revision workItemId=${workItemId} value=1 -->`,
-    ].join("\n"),
-  );
+  return [
+    REVIEW_SUMMARY_SENTINEL,
+    "",
+    ...action,
+    `<table><tr><td><strong>CI</strong></td><td>${cell}</td></tr></table>`,
+    "",
+    `<!-- pr-agent:review-meta headSha=${headSha} lens=review stale=false -->`,
+    `<!-- pr-agent:progress-revision workItemId=${workItemId} value=1 -->`,
+  ].join("\n");
 }
 
 function checkRunSnapshot(
   overrides: Partial<CiCheckRunSnapshot> & Pick<CiCheckRunSnapshot, "id" | "name">,
-) {
-  return ((pinnedReturn: CiCheckRunSnapshot) => pinnedReturn)({
+): CiCheckRunSnapshot {
+  return {
     status: "completed",
     conclusion: "success",
     htmlUrl: null,
@@ -219,13 +220,11 @@ function checkRunSnapshot(
     outputSummary: null,
     outputText: null,
     ...overrides,
-  });
+  };
 }
 
-function getCiStatusCount(events: readonly { readonly kind: string }[]) {
-  return ((pinnedReturn: number) => pinnedReturn)(
-    events.filter((event) => event.kind === "getCiStatus").length,
-  );
+function getCiStatusCount(events: readonly { readonly kind: string }[]): number {
+  return events.filter((event) => event.kind === "getCiStatus").length;
 }
 
 describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)", () => {
@@ -753,7 +752,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     );
   }
 
-  async function insertReviewWorkItem(headSha: string) {
+  async function insertReviewWorkItem(headSha: string): Promise<string> {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -763,17 +762,15 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
        VALUES ($1, 'review', 'auto', 'running', $2, $3, $4, 9001, $5, 'review', $6, 0, '{}'::jsonb)`,
       [id, OWNER, REPO, PR_NUMBER, headSha, `${OWNER}/${REPO}#${PR_NUMBER}`],
     );
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
-  async function webhookDecision(delivery: string) {
+  async function webhookDecision(delivery: string): Promise<string | undefined> {
     const { rows } = await pool.query<{ processing_decision: string }>(
       "SELECT processing_decision FROM webhook_events WHERE delivery_id = $1",
       [delivery],
     );
-    return ((pinnedReturn: (string | undefined) | Promise<string | undefined>) => pinnedReturn)(
-      rows[0]?.processing_decision,
-    );
+    return rows[0]?.processing_decision;
   }
 
   it("enqueues one projection from workflow_run intake", async () => {
@@ -803,7 +800,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
@@ -831,7 +828,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
@@ -861,7 +858,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
@@ -993,7 +990,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
@@ -1070,7 +1067,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
@@ -1094,7 +1091,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
@@ -1152,14 +1149,14 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
 
     const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
     expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toMatchObject({
+    expect(jobs[0]!.data).toMatchObject({
       kind: "ci_projection",
       owner: OWNER,
       repo: REPO,
       headSha,
-      webhookEventId: events[0].id,
+      webhookEventId: events[0]!.id,
       delivery,
-      correlations: [{ webhookEventId: events[0].id, delivery }],
+      correlations: [{ webhookEventId: events[0]!.id, delivery }],
     });
   });
 
@@ -1267,7 +1264,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       first = applyCiStateIntake(
         boss,
         pool,
-        headers("check_run", deliveries[0]),
+        headers("check_run", deliveries[0]!),
         { ...data, fact: ciStateFact() },
         intakeLog(),
       );
@@ -1276,7 +1273,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       second = applyCiStateIntake(
         boss,
         pool,
-        headers("check_run", deliveries[1]),
+        headers("check_run", deliveries[1]!),
         { ...data, fact: ciStateFact({ name: "test", check_run_id: 88, conclusion: "success" }) },
         intakeLog(),
       );
@@ -1289,23 +1286,23 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
                 "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked",
                 [firstPid],
               )
-            ).rows[0].blocked,
+            ).rows[0]!.blocked,
           { timeout: 2000 },
         )
         .toBe(true);
       releaseFirst();
       await Promise.all([first, second]);
       expect(sends).toHaveLength(2);
-      expect(sends[0].id).not.toBeNull();
-      expect(sends[1].id).toBeNull();
-      expect(sends[1].slot).toBe(sends[0].slot);
+      expect(sends[0]!.id).not.toBeNull();
+      expect(sends[1]!.id).toBeNull();
+      expect(sends[1]!.slot).toBe(sends[0]!.slot);
       const jobs = await boss.findJobs<CiProjectionJobData & { correlations: JobCorrelation[] }>(
         CI_PROJECTION_QUEUE,
         {},
       );
       expect(jobs).toHaveLength(2);
-      const absorbing = jobs.find((job) => job.id === sends[0].id)!;
-      expect(jobs.find((job) => job.id === setupJob.id)?.data).toEqual(setupJob.data);
+      const absorbing = jobs.find((job) => job.id === sends[0]!.id)!;
+      expect(jobs.find((job) => job.id === setupJob!.id)?.data).toEqual(setupJob!.data);
       const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
       expect(row?.version).toBe(2);
       expect(factIn(row?.checks, "lint")?.conclusion).toBe("failure");
@@ -1440,7 +1437,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       await applyCompletedRunCiIntake(
         boss,
         pool,
-        headers("workflow_run", deliveries[0]),
+        headers("workflow_run", deliveries[0]!),
         data,
         intakeLog(),
       );
@@ -1464,14 +1461,14 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       b = applyCompletedRunCiIntake(
         boss,
         pool,
-        headers("workflow_run", deliveries[1]),
+        headers("workflow_run", deliveries[1]!),
         data,
         intakeLog(),
       );
       c = applyCompletedRunCiIntake(
         boss,
         pool,
-        headers("check_suite", deliveries[2]),
+        headers("check_suite", deliveries[2]!),
         data,
         intakeLog(),
       );
@@ -1479,7 +1476,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       void c.catch(() => undefined);
       await bothArrived.promise;
       expect(arrivals.map((arrival) => arrival.id)).toEqual([null, null]);
-      expect(arrivals[0].slot).toBe(arrivals[1].slot);
+      expect(arrivals[0]!.slot).toBe(arrivals[1]!.slot);
       releaseB();
       await expect.poll(() => bAtCommit, { timeout: 2000 }).toBe(true);
       releaseC();
@@ -1493,7 +1490,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
                 "SELECT $1 = ANY(pg_blocking_pids($2)) AS blocked",
                 [bPid, cPid],
               )
-            ).rows[0].blocked,
+            ).rows[0]!.blocked,
           { timeout: 2000 },
         )
         .toBe(true);
@@ -1660,7 +1657,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
             [delivery],
           )
         ).rows[0];
-        const correlation = { webhookEventId: event.id, delivery };
+        const correlation = { webhookEventId: event!.id, delivery };
         await client.query("BEGIN");
         await expect(
           requestHeadCiProjection(boss, { ...data, ...correlation }, { kind: "intake", client }),
@@ -1735,7 +1732,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         repo: REPO,
         headSha,
       };
-      const request = headers("check_run", deliveries[1]);
+      const request = headers("check_run", deliveries[1]!);
       const fingerprint = createHash("sha256").update(request.rawBody).digest("hex");
       const client = await pool.connect();
       const query = client.query.bind(client);
@@ -1763,10 +1760,10 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
                     [CI_PROJECTION_QUEUE, deliveries[0]],
                   )
                 ).rows[0];
-                deletedTarget = target.id;
+                deletedTarget = target!.id;
                 await query("DELETE FROM pgboss.job WHERE name = $1 AND id = $2", [
                   CI_PROJECTION_QUEUE,
-                  target.id,
+                  target!.id,
                 ]);
               }
             }
@@ -1781,7 +1778,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         await applyCiStateIntake(
           boss,
           pool,
-          headers("check_run", deliveries[0]),
+          headers("check_run", deliveries[0]!),
           { ...data, fact: ciStateFact() },
           intakeLog(),
         );
@@ -3233,7 +3230,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     );
 
     const { publishVerificationFailure, clearVerificationFailureSignal } =
-      await import("../../src/agent/verification/publishVerificationFailure.ts");
+      await import("../../src/agent/verification/publishVerification.ts");
     await publishVerificationFailure({
       pool,
       workItemId,

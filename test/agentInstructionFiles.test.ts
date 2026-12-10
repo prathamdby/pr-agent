@@ -7,17 +7,17 @@ import { describe, expect, it } from "vitest";
 import {
   loadAgentInstructionFiles,
   renderAgentInstructionFilesBlock,
-} from "../src/review/agentInstructionFiles.ts";
+} from "../src/review/repoPolicy.ts";
 import { MAX_AGENT_INSTRUCTION_FILE_BYTES } from "../src/settings/reviewConstants.ts";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-async function checkoutWith(files: Record<string, string>) {
+async function checkoutWith(files: Record<string, string>): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "agent-instruction-"));
   for (const [name, content] of Object.entries(files)) {
     await writeFile(join(root, name), content, "utf8");
   }
-  return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(root);
+  return root;
 }
 
 describe("loadAgentInstructionFiles", () => {
@@ -41,9 +41,9 @@ describe("loadAgentInstructionFiles", () => {
       "CLAUDE.md",
       "REVIEW.md",
     ]);
-    expect(result.files[0].body).toContain("Use npm.");
-    expect(result.files[1].body).toBe("@AGENTS.md");
-    expect(result.files[2].body).toBe("Always check tenant scoping.");
+    expect(result.files[0]?.body).toContain("Use npm.");
+    expect(result.files[1]?.body).toBe("@AGENTS.md");
+    expect(result.files[2]?.body).toBe("Always check tenant scoping.");
   });
 
   it("keeps AGENTS.md and CLAUDE.md when REVIEW.md exceeds the remaining budget", async () => {
@@ -92,7 +92,7 @@ describe("loadAgentInstructionFiles", () => {
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.files).toHaveLength(1);
-    expect(result.files[0].filename).toBe("AGENTS.md");
+    expect(result.files[0]?.filename).toBe("AGENTS.md");
   });
 
   it("stops later files when an earlier file breaks the aggregate cap", async () => {
@@ -165,7 +165,9 @@ describe("pr-agent AGENTS.md trusted-context load", () => {
     expect(agentsBody.toLowerCase()).not.toContain("cloud agent");
 
     const prose = agents.replace(/```[\s\S]*?```/g, "");
-    const tokens = new Set([...prose.matchAll(/`([^`\n]+)`/g)].map((match) => match[1]));
+    const tokens = new Set(
+      [...prose.matchAll(/`([^`\n]+)`/g)].flatMap((match) => (match[1] ? [match[1]] : [])),
+    );
     for (const token of tokens) {
       if (!token.includes("/") || token.includes(" ") || token.startsWith("http")) continue;
       if (token.startsWith("/") || token.startsWith("@") || token.startsWith("origin/")) continue;

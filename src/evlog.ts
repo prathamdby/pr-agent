@@ -9,67 +9,37 @@ import {
 import { createLoggerStorage } from "evlog/toolkit";
 import { captureException, isAnalyticsEnabled } from "./analytics/index.ts";
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "./errors/appError.ts";
-import type { Config } from "./settings/index.ts";
-import { sanitizeTelemetryRecord } from "./security/sanitizeTelemetryValue.ts";
+import { LOG_MAX_WIDE_EVENTS, type Config } from "./settings/index.ts";
+import { sanitizeTelemetryRecord } from "./security/redact.ts";
 import { isRecord } from "./util/typeGuards.ts";
 
 export type { RequestLogger };
-
 export type WideEventLevel = "debug" | "info" | "warn" | "error";
 
-const LEVEL_RANK: Record<WideEventLevel, number> = {
-  debug: 0,
-  info: 1,
-  warn: 2,
-  error: 3,
-};
-
-import { LOG_MAX_WIDE_EVENTS } from "./settings/index.ts";
-
-const DEFAULT_MAX_WIDE_EVENTS = LOG_MAX_WIDE_EVENTS;
-
-let globalMinLevel: WideEventLevel = "info";
-let globalMaxWideEvents = DEFAULT_MAX_WIDE_EVENTS;
+const LEVEL_RANK: Record<WideEventLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
+let minLevel: WideEventLevel = "info";
+let maxWideEvents = LOG_MAX_WIDE_EVENTS;
 
 const { storage, useLogger: useLoggerFromStorage } = createLoggerStorage(
   "evlog: call initEvlog() at boot and run handlers inside runWithOperationLogger()",
 );
 
-function isLevelEnabled(level: WideEventLevel) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(LEVEL_RANK[level] >= LEVEL_RANK[globalMinLevel]);
-}
+const levelEnabled = (level: WideEventLevel) => LEVEL_RANK[level] >= LEVEL_RANK[minLevel];
 
-export function tryUseLogger() {
+export function tryUseLogger(): RequestLogger | undefined {
   try {
-    return ((pinnedReturn: RequestLogger | undefined) => pinnedReturn)(useLoggerFromStorage());
+    return useLoggerFromStorage();
   } catch {
-    return ((pinnedReturn: RequestLogger | undefined) => pinnedReturn)(undefined);
+    return undefined;
   }
 }
 
-function eventsArray(logger: RequestLogger) {
+function getEvents(logger: RequestLogger): Array<Record<string, unknown>> {
   const existing: unknown = logger.getContext().events;
-  if (Array.isArray(existing) && existing.every(isRecord))
-    return ((pinnedReturn: Array<Record<string, unknown>>) => pinnedReturn)(existing);
+  if (Array.isArray(existing) && existing.every(isRecord)) return existing;
   const events: Array<Record<string, unknown>> = [];
   logger.set({ events });
-  return ((pinnedReturn: Array<Record<string, unknown>>) => pinnedReturn)(events);
-}
-
-function filterEventsInPlace(logger: RequestLogger) {
-  const events = eventsArray(logger);
-  let write = 0;
-  for (const entry of events) {
-    const level = isWideEventLevel(entry.level) ? entry.level : "info";
-    if (!isLevelEnabled(level)) continue;
-    events[write] = entry;
-    write++;
-  }
-  events.length = write;
-}
-
-function isWideEventLevel(value: unknown): value is WideEventLevel {
-  return typeof value === "string" && Object.hasOwn(LEVEL_RANK, value);
+  return events;
 }
 
 export function recordEvent(
@@ -78,26 +48,21 @@ export function recordEvent(
   fields?: Record<string, unknown>,
   level: WideEventLevel = "info",
 ) {
-  if (!isLevelEnabled(level)) return;
-
-  const events = eventsArray(logger);
-  const ctx = logger.getContext();
-  const dropped = typeof ctx.eventsDropped === "number" ? ctx.eventsDropped : 0;
-
-  if (events.length >= globalMaxWideEvents) {
-    logger.set({ eventsDropped: dropped + 1, lastEvent: "events_truncated" });
+  if (!levelEnabled(level)) return;
+  const events = getEvents(logger);
+  if (events.length >= maxWideEvents) {
+    const dropped = logger.getContext().eventsDropped;
+    logger.set({
+      eventsDropped: (typeof dropped === "number" ? dropped : 0) + 1,
+      lastEvent: "events_truncated",
+    });
     return;
   }
-
-  if (fields === undefined) {
-    events.push({ event, level, at: Date.now() });
-  } else {
-    events.push({ event, level, ...sanitizeTelemetryRecord(fields), at: Date.now() });
-  }
+  events.push({ event, level, ...(fields ? sanitizeTelemetryRecord(fields) : {}), at: Date.now() });
   logger.set({ lastEvent: event });
 }
 
-function recordOrGlobal(
+function emitLog(
   level: WideEventLevel,
   globalFn: (payload: Record<string, unknown>) => void,
   event: string,
@@ -109,81 +74,81 @@ function recordOrGlobal(
     recordEvent(logger, event, safeMeta, level);
     return;
   }
-  if (!isLevelEnabled(level)) return;
-  if (safeMeta === undefined) {
-    globalFn({ event });
-  } else {
-    globalFn({ event, ...safeMeta });
-  }
+  if (!levelEnabled(level)) return;
+  globalFn(safeMeta ? { event, ...safeMeta } : { event });
 }
 
-export function logDebug(event: string, meta?: Record<string, unknown>) {
-  recordOrGlobal("debug", (p) => globalLog.debug(p), event, meta);
-}
-
-export function logInfo(event: string, meta?: Record<string, unknown>) {
-  recordOrGlobal("info", (p) => globalLog.info(p), event, meta);
-}
-
-export function logWarn(event: string, meta?: Record<string, unknown>) {
-  recordOrGlobal("warn", (p) => globalLog.warn(p), event, meta);
-}
-
-function analyticsDistinctIdFromMeta(meta?: Record<string, unknown>) {
-  if (meta == null) return ((pinnedReturn: string) => pinnedReturn)("server");
-  if (typeof meta.analyticsDistinctId === "string" && meta.analyticsDistinctId.length > 0) {
-    return ((pinnedReturn: string) => pinnedReturn)(meta.analyticsDistinctId);
-  }
-  if (typeof meta.installationId === "number") {
-    return ((pinnedReturn: string) => pinnedReturn)(`installation:${meta.installationId}`);
-  }
-  if (typeof meta.installationId === "string" && meta.installationId.length > 0) {
-    return ((pinnedReturn: string) => pinnedReturn)(`installation:${meta.installationId}`);
-  }
-  return ((pinnedReturn: string) => pinnedReturn)("server");
-}
-
-function errorFromLogErrorArgs(event: string, meta?: Record<string, unknown>, error?: unknown) {
-  if (error !== undefined)
-    return ((pinnedReturn: Error) => pinnedReturn)(sanitizeErrorForTelemetry(error));
-  if (typeof meta?.message === "string" && meta.message.length > 0) {
-    return ((pinnedReturn: Error) => pinnedReturn)(
-      sanitizeErrorForTelemetry(new Error(meta.message)),
-    );
-  }
-  return ((pinnedReturn: Error) => pinnedReturn)(sanitizeErrorForTelemetry(new Error(event)));
-}
-
-function forwardLogErrorToAnalytics(
-  event: string,
-  meta?: Record<string, unknown>,
-  error?: unknown,
-) {
-  if (!isAnalyticsEnabled()) return;
-
-  const properties: Record<string, unknown> = { event };
-  if (meta) {
-    for (const [key, value] of Object.entries(meta)) {
-      if (key === "analyticsDistinctId" || key === "error" || key === "err") continue;
-      properties[key] = value;
-    }
-  }
-  Object.assign(properties, errorAnalyticsFields(error));
-
-  captureException(
-    errorFromLogErrorArgs(event, meta, error),
-    analyticsDistinctIdFromMeta(meta),
-    properties,
+export const logDebug = (event: string, meta?: Record<string, unknown>) => {
+  emitLog(
+    "debug",
+    (p) => {
+      globalLog.debug(p);
+    },
+    event,
+    meta,
   );
-}
+};
+export const logInfo = (event: string, meta?: Record<string, unknown>) => {
+  emitLog(
+    "info",
+    (p) => {
+      globalLog.info(p);
+    },
+    event,
+    meta,
+  );
+};
+export const logWarn = (event: string, meta?: Record<string, unknown>) => {
+  emitLog(
+    "warn",
+    (p) => {
+      globalLog.warn(p);
+    },
+    event,
+    meta,
+  );
+};
 
 export function logError(event: string, meta?: Record<string, unknown>, error?: unknown) {
-  const skipAnalyticsException = meta?.skipAnalyticsException === true;
+  const skip = meta?.skipAnalyticsException === true;
   const rest = meta == null ? undefined : { ...meta };
   if (rest && "skipAnalyticsException" in rest) delete rest.skipAnalyticsException;
   const safeMeta = sanitizeTelemetryRecord(rest);
-  recordOrGlobal("error", (p) => globalLog.error(p), event, safeMeta);
-  if (!skipAnalyticsException) forwardLogErrorToAnalytics(event, safeMeta, error);
+  emitLog(
+    "error",
+    (p) => {
+      globalLog.error(p);
+    },
+    event,
+    safeMeta,
+  );
+  if (skip || !isAnalyticsEnabled()) return;
+
+  const distinctId =
+    typeof safeMeta?.analyticsDistinctId === "string" && safeMeta.analyticsDistinctId.length > 0
+      ? safeMeta.analyticsDistinctId
+      : typeof safeMeta?.installationId === "number" ||
+          (typeof safeMeta?.installationId === "string" && safeMeta.installationId.length > 0)
+        ? `installation:${safeMeta.installationId}`
+        : "server";
+  const properties: Record<string, unknown> = { event, ...errorAnalyticsFields(error) };
+  if (safeMeta) {
+    for (const [key, value] of Object.entries(safeMeta)) {
+      if (key !== "analyticsDistinctId" && key !== "error" && key !== "err")
+        properties[key] = value;
+    }
+  }
+  const errObj =
+    error !== undefined
+      ? sanitizeErrorForTelemetry(error)
+      : sanitizeErrorForTelemetry(
+          new Error(
+            typeof safeMeta?.message === "string" && safeMeta.message.length > 0
+              ? safeMeta.message
+              : event,
+          ),
+        );
+  captureException(errObj, distinctId, properties);
 }
 
 export type OperationLoggerMeta = {
@@ -203,63 +168,66 @@ export function initEvlog(
     redact?: boolean;
   },
 ) {
-  globalMinLevel = logLevel;
-  globalMaxWideEvents = options?.maxWideEvents ?? DEFAULT_MAX_WIDE_EVENTS;
-
-  const isProduction = process.env.NODE_ENV === "production";
+  minLevel = logLevel;
+  maxWideEvents = options?.maxWideEvents ?? LOG_MAX_WIDE_EVENTS;
+  const isProd = process.env.NODE_ENV === "production";
   initLogger({
-    env: {
-      service: "pr-agent",
-      environment: process.env.NODE_ENV ?? "development",
-    },
+    env: { service: "pr-agent", environment: process.env.NODE_ENV ?? "development" },
     minLevel: logLevel,
-    pretty: options?.pretty ?? !isProduction,
-    redact: options?.redact ?? isProduction,
+    pretty: options?.pretty ?? !isProd,
+    redact: options?.redact ?? isProd,
     silent: options?.silent ?? false,
     _suppressDrainWarning: options?.suppressDrainWarning ?? false,
   });
 }
 
-export function createOperationLogger(meta: OperationLoggerMeta) {
+export function createOperationLogger(meta: OperationLoggerMeta): AuditableLogger {
   const logger = withAuditMethods(
-    createRequestLogger({
-      method: meta.method,
-      path: meta.path,
-      requestId: meta.requestId,
-    }),
+    createRequestLogger({ method: meta.method, path: meta.path, requestId: meta.requestId }),
   );
-  if (meta.context) {
-    const safeContext = sanitizeTelemetryRecord(meta.context);
-    if (safeContext !== undefined) logger.set(safeContext);
-  }
-  return ((pinnedReturn: AuditableLogger) => pinnedReturn)(logger);
+  const safeContext = sanitizeTelemetryRecord(meta.context);
+  if (safeContext !== undefined) logger.set(safeContext);
+  return logger;
 }
 
 async function emitPrepared(logger: RequestLogger, overrides?: Record<string, unknown>) {
   const context = logger.getContext();
   const safeContext = sanitizeTelemetryRecord(context);
   if (safeContext !== undefined && safeContext !== context) logger.set(safeContext);
-  filterEventsInPlace(logger);
+  const events = getEvents(logger);
+  let write = 0;
+  for (const entry of events) {
+    const lvl =
+      typeof entry.level === "string" && Object.hasOwn(LEVEL_RANK, entry.level)
+        ? (entry.level as WideEventLevel)
+        : "info";
+    if (levelEnabled(lvl)) {
+      events[write] = entry;
+      write++;
+    }
+  }
+  events.length = write;
   logger.set({ emitted: true });
   await Promise.resolve(logger.emit(overrides));
 }
 
-export async function runWithOperationLogger<T>(meta: OperationLoggerMeta, fn: () => Promise<T>) {
+export async function runWithOperationLogger<T>(
+  meta: OperationLoggerMeta,
+  fn: () => Promise<T>,
+): Promise<T> {
   const opLog = createOperationLogger(meta);
-  return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(
-    storage.run(opLog, async () => {
+  return storage.run(opLog, async () => {
+    try {
+      return await fn();
+    } catch (error) {
+      opLog.error(sanitizeErrorForTelemetry(error));
+      throw error;
+    } finally {
       try {
-        return await fn();
-      } catch (e) {
-        opLog.error(sanitizeErrorForTelemetry(e));
-        throw e;
-      } finally {
-        try {
-          await emitPrepared(opLog);
-        } catch {}
-      }
-    }),
-  );
+        await emitPrepared(opLog);
+      } catch {}
+    }
+  });
 }
 
 export async function emitOperationLogger(

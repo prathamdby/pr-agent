@@ -1,4 +1,4 @@
-import type { WorkExecution, WorkExecutionDependencies } from "../workDefinition.ts";
+import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import type { DescriptionWorkItem } from "../types.ts";
 import {
@@ -12,10 +12,10 @@ import {
 import { runFullPrDescription } from "../../agent/description/descriptionRun.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { logWarn } from "../../evlog.ts";
-import { prBodyHasAgentDescriptionBlock } from "../../agent/description/descriptionBodyMerge.ts";
-import { recoverMarkedConversationReply } from "../../github/recoverPrSurfaceMutation.ts";
-import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
-import { decodePostedReply } from "../../github/prSurfaceResults.ts";
+import { prBodyHasAgentDescriptionBlock } from "../../agent/description/descriptionRender.ts";
+import { recoverMarkedConversationReply } from "../../github/prSurfaceMutation.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
+import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
 import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../settings/index.ts";
 
 type DescriptionDegradationReason = "publish_not_completed";
@@ -65,7 +65,10 @@ async function reportUnpublishedDescription(
   return false;
 }
 
-export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDependencies) {
+export function createDescriptionWorkExecution({
+  cfg,
+  pool,
+}: WorkExecutionDependencies): WorkExecution<"description"> {
   const publicationFor = (item: DescriptionWorkItem, leaseEpoch?: number | null) =>
     createPublishContext(pool, {
       workItemId: item.id,
@@ -74,7 +77,7 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
       ...(leaseEpoch === undefined ? {} : { leaseEpoch }),
     });
 
-  return ((pinnedReturn: WorkExecution<"description">) => pinnedReturn)({
+  return {
     execute: async (item, env) => {
       const { prSurface } = env;
       const headSha = env.headSha;
@@ -170,5 +173,5 @@ export function createDescriptionWorkExecution({ cfg, pool }: WorkExecutionDepen
       if (!prSurface) return;
       await reportUnpublishedDescription(item, prSurface, publicationFor(item, leaseEpoch));
     },
-  });
+  };
 }

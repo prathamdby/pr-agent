@@ -11,9 +11,9 @@ import {
   POSTGRES_STATEMENT_TIMEOUT_MS,
 } from "../settings/index.ts";
 import { logWarn } from "../evlog.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
+import { errorMessage } from "../errors/appError.ts";
 
-export function createPgPool(cfg: Pick<Config, "runtime">, max = POSTGRES_POOL_MAX) {
+export function createPgPool(cfg: Pick<Config, "runtime">, max = POSTGRES_POOL_MAX): Pool {
   const pool = new Pool({
     connectionString: cfg.runtime.databaseUrl,
     max,
@@ -35,23 +35,26 @@ export function createPgPool(cfg: Pick<Config, "runtime">, max = POSTGRES_POOL_M
   pool.on("connect", (client) => {
     client.on("error", () => undefined);
   });
-  return ((pinnedReturn: Pool) => pinnedReturn)(pool);
+  return pool;
 }
 
-export function pgBossDb(client: PoolClient) {
-  return ((pinnedReturn: Db) => pinnedReturn)({
+export function pgBossDb(client: PoolClient): Db {
+  return {
     executeSql: async (text: string, values?: unknown[]) => client.query(text, values),
-  });
+  };
 }
 
-export async function inTransaction<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
+export async function inTransaction<T>(
+  pool: Pool,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
   const client = await pool.connect();
   let rollbackError: unknown;
   try {
     await client.query("BEGIN");
     const result = await fn(client);
     await client.query("COMMIT");
-    return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(result);
+    return result;
   } catch (e) {
     try {
       await client.query("ROLLBACK");
@@ -71,7 +74,7 @@ export async function queryOne<T extends QueryResultRow>(
   client: Pool | PoolClient,
   text: string,
   values: unknown[] = [],
-) {
+): Promise<T | null> {
   const result: QueryResult<T> = await client.query(text, values);
-  return ((pinnedReturn: (T | null) | Promise<T | null>) => pinnedReturn)(result.rows[0] ?? null);
+  return result.rows[0] ?? null;
 }

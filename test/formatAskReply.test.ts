@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatAskReply, sanitizeAskAnswerText } from "../src/agent/ask/formatAskReply.ts";
+import { formatAskReply, sanitizeAskAnswerText } from "../src/agent/ask/askSafety.ts";
 import { ASK_TRUNCATED_NOTICE } from "../src/settings/index.ts";
 
 describe("formatAskReply", () => {

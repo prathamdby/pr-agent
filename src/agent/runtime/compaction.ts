@@ -1,0 +1,306 @@
+import type { AgentLoopConfig, AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
+import {
+  contentText,
+  getSupportedThinkingLevels,
+  normalizeContext,
+  type Api,
+  type Model,
+} from "@earendil-works/pi-ai";
+import { SESSION_OVERFLOW_COMPACT_MAX } from "../../settings/index.ts";
+import {
+  COMPACTION_SUMMARY_PREFIX,
+  COMPACTION_SUMMARY_SUFFIX,
+  SUMMARIZATION_SYSTEM_PROMPT,
+  renderCompactionUserPrompt,
+} from "../../prompts/featurePrompts.ts";
+import type { SessionTrace } from "./sessionTrace.ts";
+import { clampThinkingLevel, type CompactionPolicy, type ThinkingLevel } from "./types.ts";
+
+const COMPACTION_RESERVE_TOKENS = 16_384;
+const COMPACTION_KEEP_RECENT_TOKENS = 20_000;
+const ESTIMATED_IMAGE_CHARS = 4_800;
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) || "undefined";
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function contextTokens(usage: {
+  readonly totalTokens: number;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}): number {
+  return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+}
+
+function assistantUsage(message: AgentMessage) {
+  if (message.role !== "assistant" || !("usage" in message)) return undefined;
+  if (message.stopReason === "aborted" || message.stopReason === "error") return undefined;
+  if (contextTokens(message.usage) <= 0) return undefined;
+  return message.usage;
+}
+
+function estimateTokens(message: AgentMessage): number {
+  if (message.role === "user" || message.role === "toolResult") {
+    const content = message.content;
+    if (typeof content === "string") return Math.ceil(content.length / 4);
+    let chars = 0;
+    for (const block of content) {
+      if (block.type === "text" && block.text) chars += block.text.length;
+      else if (block.type === "image") chars += ESTIMATED_IMAGE_CHARS;
+    }
+    return Math.ceil(chars / 4);
+  }
+  if (message.role !== "assistant") return 0;
+  let chars = 0;
+  for (const block of message.content) {
+    if (block.type === "text") chars += block.text.length;
+    else if (block.type === "thinking") chars += block.thinking.length;
+    else chars += block.name.length + safeJsonStringify(block.arguments).length;
+  }
+  return Math.ceil(chars / 4);
+}
+
+function estimateContextTokens(messages: readonly AgentMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    const usage = message ? assistantUsage(message) : undefined;
+    if (usage) {
+      let trailing = 0;
+      for (const m of messages.slice(index + 1)) trailing += estimateTokens(m);
+      return contextTokens(usage) + trailing;
+    }
+  }
+  return messages.reduce((total, message) => total + estimateTokens(message), 0);
+}
+
+function serializeForSummary(messages: readonly AgentMessage[]): string {
+  const lines: string[] = [];
+  for (const message of messages) {
+    if (message.role === "user") {
+      const text =
+        typeof message.content === "string" ? message.content : contentText(message.content);
+      lines.push(`User: ${text}`);
+    } else if (message.role === "assistant") {
+      const text = contentText(message.content);
+      if (text) lines.push(`Assistant: ${text}`);
+    } else if (message.role === "toolResult") {
+      lines.push(`Tool ${message.toolName}: ${contentText(message.content)}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function findSafeCutIndex(
+  messages: readonly AgentMessage[],
+  keepRecentTokens: number,
+): number {
+  if (messages.length === 0) return 0;
+  let tokens = 0;
+  let index = messages.length;
+  while (index > 0) {
+    const previous = messages[index - 1];
+    if (!previous) break;
+    const nextTokens = tokens + estimateTokens(previous);
+    if (tokens > 0 && nextTokens > keepRecentTokens) break;
+    tokens = nextTokens;
+    index -= 1;
+  }
+  while (index < messages.length && messages[index]?.role === "toolResult") {
+    index -= 1;
+    if (index < 0) return 0;
+  }
+  return Math.max(0, index);
+}
+
+async function summarizeMessages(
+  messages: readonly AgentMessage[],
+  model: Model<Api>,
+  streamFn: StreamFn,
+  signal: AbortSignal | undefined,
+  thinkingCeiling: ThinkingLevel,
+  trace?: SessionTrace,
+  onStreamEvent?: () => void,
+): Promise<string | undefined> {
+  const conversationText = serializeForSummary(messages);
+  if (conversationText.length === 0) return undefined;
+  const reasoning = clampThinkingLevel("low", thinkingCeiling);
+  const promptText = renderCompactionUserPrompt(conversationText);
+  const maxTokens = Math.min(
+    Math.floor(0.8 * COMPACTION_RESERVE_TOKENS),
+    model.maxTokens > 0 ? model.maxTokens : 16_384,
+  );
+  try {
+    trace?.beginCompaction(SUMMARIZATION_SYSTEM_PROMPT, promptText);
+    const stream = await streamFn(
+      model,
+      normalizeContext({
+        systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: promptText }],
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+      {
+        maxTokens,
+        cacheRetention: "none",
+        signal,
+        ...(reasoning !== "off" && getSupportedThinkingLevels(model).includes(reasoning)
+          ? { reasoning }
+          : {}),
+      },
+    );
+    if (onStreamEvent) {
+      void (async () => {
+        for await (const streamEvent of stream) {
+          void streamEvent;
+          onStreamEvent();
+        }
+      })().catch(() => undefined);
+    }
+    const response = await stream.result();
+    trace?.endCompaction(response);
+    if (response.stopReason === "error" || response.stopReason === "aborted") return undefined;
+    const text = contentText(response.content).trim();
+    return text.length > 0 ? text : undefined;
+  } catch {
+    trace?.endCompaction(undefined);
+    return undefined;
+  }
+}
+
+function thinkingBoundToPrefix(model: Model<Api>): boolean {
+  const compat = model.compat;
+  return (
+    model.api === "anthropic-messages" &&
+    compat != null &&
+    "forceAdaptiveThinking" in compat &&
+    compat.forceAdaptiveThinking === true
+  );
+}
+
+function withoutThinking(message: AgentMessage): AgentMessage {
+  if (message.role !== "assistant" || !message.content.some((part) => part.type === "thinking")) {
+    return message;
+  }
+  return { ...message, content: message.content.filter((part) => part.type !== "thinking") };
+}
+
+export async function compactAgentMessages(params: {
+  readonly trace?: SessionTrace;
+  readonly messages: readonly AgentMessage[];
+  readonly model: Model<Api>;
+  readonly streamFn: StreamFn;
+  readonly signal?: AbortSignal;
+  readonly thinkingCeiling: ThinkingLevel;
+  readonly onStreamEvent?: () => void;
+}): Promise<AgentMessage[] | undefined> {
+  let restStart = 0;
+  while (restStart < params.messages.length && params.messages[restStart]?.role === "system") {
+    restStart += 1;
+  }
+  const leadingSystem = params.messages.slice(0, restStart);
+  const rest = params.messages.slice(restStart);
+  const cut = findSafeCutIndex(rest, COMPACTION_KEEP_RECENT_TOKENS);
+  if (cut <= 0) return undefined;
+  const retained = thinkingBoundToPrefix(params.model)
+    ? rest.slice(cut).map(withoutThinking)
+    : rest.slice(cut);
+  const summary = await summarizeMessages(
+    rest.slice(0, cut),
+    params.model,
+    params.streamFn,
+    params.signal,
+    params.thinkingCeiling,
+    params.trace,
+    params.onStreamEvent,
+  );
+  if (!summary) return undefined;
+  const summaryMessage: AgentMessage = {
+    role: "user",
+    content: `${COMPACTION_SUMMARY_PREFIX}${summary}${COMPACTION_SUMMARY_SUFFIX}`,
+    timestamp: Date.now(),
+  };
+  return [...leadingSystem, summaryMessage, ...retained];
+}
+
+export async function compactIfNeeded(params: {
+  readonly trace?: SessionTrace;
+  readonly messages: readonly AgentMessage[];
+  readonly model: Model<Api>;
+  readonly streamFn: StreamFn;
+  readonly signal?: AbortSignal;
+  readonly thinkingCeiling: ThinkingLevel;
+  readonly onStreamEvent?: () => void;
+}): Promise<AgentMessage[] | undefined> {
+  if (
+    estimateContextTokens(params.messages) <=
+    params.model.contextWindow - COMPACTION_RESERVE_TOKENS
+  ) {
+    return undefined;
+  }
+  return compactAgentMessages(params);
+}
+
+export function dropTrailingErrorAssistant(messages: AgentMessage[]) {
+  const last = messages[messages.length - 1];
+  if (last?.role === "assistant" && "stopReason" in last && last.stopReason === "error") {
+    messages.pop();
+  }
+}
+
+export function createSessionCompaction(
+  policy: CompactionPolicy,
+  rt: {
+    readonly model: AgentLoopConfig["model"];
+    readonly streamFn: StreamFn;
+    readonly signal: AbortSignal;
+    readonly thinkingCeiling: ThinkingLevel;
+    readonly onCompaction: (reason: "window" | "overflow") => void;
+    readonly onCompactionProgress?: () => void;
+    readonly trace?: SessionTrace;
+  },
+) {
+  let overflowCompacts = 0;
+  const compactOpts = (messages: readonly AgentMessage[]) => ({
+    messages,
+    model: rt.model,
+    streamFn: rt.streamFn,
+    signal: rt.signal,
+    thinkingCeiling: rt.thinkingCeiling,
+    trace: rt.trace,
+    ...(rt.onCompactionProgress ? { onStreamEvent: rt.onCompactionProgress } : {}),
+  });
+  const prepareNextTurn: NonNullable<AgentLoopConfig["prepareNextTurn"]> = async ({ context }) => {
+    const compacted = await compactIfNeeded(compactOpts(context.messages));
+    if (!compacted) return undefined;
+    rt.onCompaction("window");
+    context.messages.length = 0;
+    context.messages.push(...compacted);
+    rt.trace?.compacted(compacted);
+    return { context };
+  };
+  return {
+    prepareNextTurn: policy.enabled ? prepareNextTurn : undefined,
+    async recoverOverflow(messages: AgentMessage[]): Promise<boolean> {
+      if (overflowCompacts >= SESSION_OVERFLOW_COMPACT_MAX) return false;
+      dropTrailingErrorAssistant(messages);
+      const compacted = await compactAgentMessages(compactOpts(messages));
+      if (!compacted) return false;
+      overflowCompacts += 1;
+      rt.onCompaction("overflow");
+      messages.length = 0;
+      messages.push(...compacted);
+      rt.trace?.compacted(compacted);
+      return true;
+    },
+  };
+}

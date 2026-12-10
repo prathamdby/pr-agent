@@ -6,7 +6,7 @@ import { LOCAL_WORKSPACE_READ_MAX_LINE_CHARACTERS } from "../src/settings/index.
 import {
   readTextWithOutputBudget,
   shouldSpillToFile,
-} from "../src/agent/tools/toolOutputBudget.ts";
+} from "../src/agent/tools/readWorkspaceTextFile.ts";
 import {
   readBudgetedWorkspaceTextFile,
   spillTextToSessionFile,
@@ -317,13 +317,11 @@ describe("shouldSpillToFile", () => {
 });
 
 describe("readBudgetedWorkspaceTextFile spill gate", () => {
-  async function writeTempFile(content: string) {
+  async function writeTempFile(content: string): Promise<{ dir: string; path: string }> {
     const dir = await mkdtemp(join(tmpdir(), "tool-output-budget-"));
     const path = join(dir, "input.txt");
     await writeFile(path, content, "utf8");
-    return ((
-      pinnedReturn: { dir: string; path: string } | Promise<{ dir: string; path: string }>,
-    ) => pinnedReturn)({ dir, path });
+    return { dir, path };
   }
 
   it("returns a non-truncated read inline without spilling", async () => {

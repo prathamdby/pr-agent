@@ -3,6 +3,6 @@
   "kind": "module",
   "specifierPrefix": "pg-boss",
   "skipTypeOnly": true,
-  "allow": ["src/db/", "src/agentWork/boss.ts"],
+  "allow": ["src/db/", "src/agentWork/runtime.ts"],
   "mustCatch": ["import { PgBoss } from \"pg-boss\";"]
 }

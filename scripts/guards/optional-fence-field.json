@@ -2,7 +2,7 @@
   "id": "optional-fence-field",
   "kind": "optional-field",
   "identifiers": ["fence", "mutationBoundary"],
-  "allow": ["src/github/fakePrSurface.ts"],
+  "allow": [],
   "mustCatch": [
     "readonly fence?: WriteFence;",
     "readonly mutationBoundary?: PrSurfaceMutationBoundary;"

@@ -1,18 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { makeTestConfig } from "./helpers/config.ts";
 const intakeCfg = makeTestConfig();
-import { Effect } from "effect";
 import type { Pool, PoolClient } from "pg";
 import type { PgBoss } from "pg-boss";
 import { createOperationLogger } from "../src/evlog.ts";
-import { makeAgentWorkScheduler } from "../src/agentWork/scheduler.ts";
+import { makeAgentWorkScheduler } from "../src/agentWork/runtime.ts";
 import {
   ACK_QUEUE,
   ASK_QUEUE,
   ASK_USAGE_HINT,
   MAX_ASK_QUESTION_CHARS,
 } from "../src/settings/index.ts";
-import { ASK_QUESTION_TOO_LONG_HINT } from "../src/commands/parseAskQuestion.ts";
+import { ASK_QUESTION_TOO_LONG_HINT } from "../src/commands/parseCommand.ts";
 import * as postgres from "../src/db/postgres.ts";
 
 function makeSlashInput(body: string) {
@@ -92,9 +91,7 @@ describe("makeAgentWorkScheduler /ask slash", () => {
     });
     const long = "a".repeat(MAX_ASK_QUESTION_CHARS + 1);
 
-    await Effect.runPromise(
-      scheduler.submit({ kind: "slash", input: makeSlashInput(`/ask ${long}`) }, intakeLog),
-    );
+    await scheduler.submit({ kind: "slash", input: makeSlashInput(`/ask ${long}`) }, intakeLog);
 
     expect(sentJobs).toHaveLength(1);
     expect(sentJobs[0]?.queue).toBe(ACK_QUEUE);
@@ -135,9 +132,7 @@ describe("makeAgentWorkScheduler /ask slash", () => {
       path: "/webhooks",
     });
 
-    await Effect.runPromise(
-      scheduler.submit({ kind: "slash", input: makeSlashInput("/ask") }, intakeLog),
-    );
+    await scheduler.submit({ kind: "slash", input: makeSlashInput("/ask") }, intakeLog);
 
     expect(sentJobs).toHaveLength(1);
     expect(sentJobs[0]?.data.reply).toEqual({
@@ -183,34 +178,32 @@ describe("makeAgentWorkScheduler /ask slash", () => {
       path: "/webhooks",
     });
 
-    await Effect.runPromise(
-      scheduler.submit(
-        {
-          kind: "slash",
-          input: {
-            headers: {
-              event: "pull_request_review_comment",
-              delivery: "d-thread-reply",
-              rawBody: Buffer.from("{}"),
-            },
-            installationId: 42,
-            owner: "acme",
-            repo: "app",
+    await scheduler.submit(
+      {
+        kind: "slash",
+        input: {
+          headers: {
+            event: "pull_request_review_comment",
+            delivery: "d-thread-reply",
+            rawBody: Buffer.from("{}"),
+          },
+          installationId: 42,
+          owner: "acme",
+          repo: "app",
+          prNumber: 7,
+          commentId: 101,
+          commenterId: 1,
+          body: "@pr-agent[bot] why is this P1?",
+          command: "ask",
+          botLogin: "pr-agent[bot]",
+          replyTarget: {
+            kind: "inlineReviewThread",
             prNumber: 7,
-            commentId: 101,
-            commenterId: 1,
-            body: "@pr-agent[bot] why is this P1?",
-            command: "ask",
-            botLogin: "pr-agent[bot]",
-            replyTarget: {
-              kind: "inlineReviewThread",
-              prNumber: 7,
-              inReplyToCommentId: 100,
-            },
+            inReplyToCommentId: 100,
           },
         },
-        intakeLog,
-      ),
+      },
+      intakeLog,
     );
 
     expect(workItemInserts).toHaveLength(1);

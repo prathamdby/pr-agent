@@ -8,21 +8,20 @@ const { listWorkflowRunsForRepo, listJobsForWorkflowRun, downloadJobLogsForWorkf
     downloadJobLogsForWorkflowRun: vi.fn(),
   }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   installationOctokit: vi.fn(() => ({
     paginate: async (
       route: (params: { page?: number; per_page?: number }) => Promise<{ data?: unknown }>,
       params: { page?: number; per_page?: number },
       map?: (response: { data: unknown }, done: () => void) => unknown,
     ) => {
-      const read = (raw: unknown) => {
-        if (Array.isArray(raw) || raw == null || typeof raw !== "object")
-          return ((pinnedReturn: unknown) => pinnedReturn)(raw);
-        if ("workflow_runs" in raw)
-          return ((pinnedReturn: unknown) => pinnedReturn)(raw.workflow_runs);
-        if ("jobs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.jobs);
-        if ("check_runs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.check_runs);
-        return ((pinnedReturn: unknown) => pinnedReturn)(raw);
+      const read = (raw: unknown): unknown => {
+        if (Array.isArray(raw) || raw == null || typeof raw !== "object") return raw;
+        if ("workflow_runs" in raw) return raw.workflow_runs;
+        if ("jobs" in raw) return raw.jobs;
+        if ("check_runs" in raw) return raw.check_runs;
+        return raw;
       };
       if (!map) return read((await route(params))?.data);
       const perPage = params.per_page ?? 100;
@@ -55,7 +54,7 @@ import {
   isGithubNotFoundError,
   isMissingActionsPermissionError,
   listFailingActionsJobsForHead,
-} from "../src/github/actionsLogs.ts";
+} from "../src/github/ciStatus.ts";
 
 beforeEach(() => {
   listWorkflowRunsForRepo.mockReset();

@@ -5,36 +5,30 @@ import {
 } from "./requireDatabase.ts";
 import { quoteDatabaseIdent, workerDatabaseNames } from "./workerDatabases.ts";
 
-export default async function globalSetup() {
+export default async function globalSetup(): Promise<Awaited<() => Promise<void>>> {
   await assertIntegrationDatabaseReady();
   const adminUrl = process.env.DATABASE_URL;
   if (typeof adminUrl !== "string" || adminUrl.length === 0) {
-    return ((pinnedReturn: (() => Promise<void>) | Promise<() => Promise<void>>) => pinnedReturn)(
-      async () => {},
-    );
+    return async () => {};
   }
   if (allowIntegrationSkipWithoutDatabase() && !(await databaseAcceptsConnections(adminUrl))) {
-    return ((pinnedReturn: (() => Promise<void>) | Promise<() => Promise<void>>) => pinnedReturn)(
-      async () => {},
-    );
+    return async () => {};
   }
 
   const names = workerDatabaseNames(adminUrl);
   await recreateWorkerDatabases(adminUrl, names);
-  return ((pinnedReturn: (() => Promise<void>) | Promise<() => Promise<void>>) => pinnedReturn)(
-    async () => {
-      await dropWorkerDatabases(adminUrl, names);
-    },
-  );
+  return async () => {
+    await dropWorkerDatabases(adminUrl, names);
+  };
 }
 
-async function databaseAcceptsConnections(connectionString: string) {
+async function databaseAcceptsConnections(connectionString: string): Promise<boolean> {
   const pool = new Pool({ connectionString, max: 1, connectionTimeoutMillis: 2_000 });
   try {
     await pool.query("SELECT 1");
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+    return true;
   } catch {
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+    return false;
   } finally {
     await pool.end();
   }

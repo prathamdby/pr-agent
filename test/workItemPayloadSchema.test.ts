@@ -4,7 +4,7 @@ import {
   normalizeStaleHeadReplacement,
   parseWorkItemPayload,
   WorkItemPayloadValidationError,
-} from "../src/agentWork/workItemPayloadSchema.ts";
+} from "../src/agentWork/workItemStateRepository.ts";
 import type { AgentWorkItemCore, WorkType } from "../src/agentWork/types.ts";
 import { AppError } from "../src/errors/appError.ts";
 import {

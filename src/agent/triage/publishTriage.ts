@@ -1,4 +1,4 @@
-import { decodeProgressComment } from "../../github/prSurfaceResults.ts";
+import { decodeProgressComment } from "../../github/prSurfaceMutation.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { isDeepStrictEqual } from "node:util";
 import { assertPrActorLeaseHeld } from "../../agentWork/prActorLease.ts";
@@ -10,16 +10,16 @@ import type { Pool } from "pg";
 import * as v from "valibot";
 import { pullRequestBranchInfo } from "../../github/listPullRequestFiles.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
-import { findCommentIdByMarker } from "../../github/prSurfaceHelpers.ts";
-import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
-import { recoverMarkedProgressComment } from "../../github/recoverPrSurfaceMutation.ts";
+import { findCommentIdByMarker } from "../../github/prSurface.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
+import { recoverMarkedProgressComment } from "../../github/prSurfaceMutation.ts";
 import type { ReviewThreadResolution } from "../../github/reviewThreadResolution.ts";
-import { redactReviewText } from "../../review/findings/reviewPublicOutput.ts";
+import { redactReviewText } from "../../review/findingPipeline.ts";
 import {
   appendRootResolutionReceipt,
   unpostedResolutionReceipt,
-} from "../../review/findingIdentity/resolutionReceipt.ts";
-import { threadMutationLock } from "../../review/findingIdentity/threadMutationLock.ts";
+} from "../../review/findingMarker.ts";
+import { threadMutationLock } from "../../review/findingMarker.ts";
 import type { BotFindingThread } from "../../review/run/reviewPriorFeedback.ts";
 import {
   TriagePayloadSchema,
@@ -39,7 +39,7 @@ import {
   assertTriagePullRequestWritable,
   TriageCancelledError,
   TriageClosedPullRequestError,
-} from "./triageErrors.ts";
+} from "./triagePolicy.ts";
 import { loadPrHeadCiState } from "../../agentWork/prHeadCiState.ts";
 import {
   operationIntentMarker,
@@ -141,27 +141,21 @@ export type StoredTriagePreviewDetail = {
   readonly payload: TriagePayload;
 };
 
-export function parseStoredTriagePreviewDetail(detail: unknown) {
-  if (!isRecord(detail))
-    return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
+export function parseStoredTriagePreviewDetail(detail: unknown): StoredTriagePreviewDetail | null {
+  if (!isRecord(detail)) return null;
   const entry = detail;
-  if (typeof entry.headSha !== "string" || entry.headSha.length === 0)
-    return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
-  if (!Array.isArray(entry.threadRootCommentIds) || !Array.isArray(entry.hunks))
-    return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
+  if (typeof entry.headSha !== "string" || entry.headSha.length === 0) return null;
+  if (!Array.isArray(entry.threadRootCommentIds) || !Array.isArray(entry.hunks)) return null;
   const payload = v.safeParse(TriagePayloadSchema, entry.payload);
-  if (!payload.success)
-    return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
+  if (!payload.success) return null;
   const threadRootCommentIds: number[] = [];
   for (const id of entry.threadRootCommentIds) {
-    if (typeof id !== "number" || !Number.isInteger(id) || id <= 0)
-      return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
+    if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) return null;
     threadRootCommentIds.push(id);
   }
   const hunks: TriagePreviewHunk[] = [];
   for (const raw of entry.hunks) {
-    if (!isRecord(raw))
-      return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
+    if (!isRecord(raw)) return null;
     const hunk = raw;
     if (
       typeof hunk.threadRootCommentId !== "number" ||
@@ -170,7 +164,7 @@ export function parseStoredTriagePreviewDetail(detail: unknown) {
       typeof hunk.subject !== "string" ||
       typeof hunk.diff !== "string"
     ) {
-      return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)(null);
+      return null;
     }
     hunks.push({
       threadRootCommentId: hunk.threadRootCommentId,
@@ -178,53 +172,45 @@ export function parseStoredTriagePreviewDetail(detail: unknown) {
       diff: hunk.diff,
     });
   }
-  return ((pinnedReturn: StoredTriagePreviewDetail | null) => pinnedReturn)({
+  return {
     headSha: entry.headSha,
     threadRootCommentIds,
     hunks,
     payload: payload.output,
-  });
+  };
 }
 
-function parseStoredCommit(value: unknown) {
-  if (!isRecord(value)) return ((pinnedReturn: TriageCommittedDetail | null) => pinnedReturn)(null);
+function parseStoredCommit(value: unknown): TriageCommittedDetail | null {
+  if (!isRecord(value)) return null;
   const entry = value;
-  return ((pinnedReturn: TriageCommittedDetail | null) => pinnedReturn)(
-    typeof entry.sha === "string" &&
-      typeof entry.subject === "string" &&
-      typeof entry.diff === "string"
-      ? { sha: entry.sha, subject: entry.subject, diff: entry.diff }
-      : null,
-  );
+  return typeof entry.sha === "string" &&
+    typeof entry.subject === "string" &&
+    typeof entry.diff === "string"
+    ? { sha: entry.sha, subject: entry.subject, diff: entry.diff }
+    : null;
 }
 
 function inferStoredPushOutcome(
   entry: Record<string, unknown>,
   commits: readonly TriageCommittedDetail[],
-) {
-  if (isTriagePushOutcome(entry.pushOutcome))
-    return ((pinnedReturn: TriagePushOutcome) => pinnedReturn)(entry.pushOutcome);
-  if (entry.staleHead === true) return ((pinnedReturn: TriagePushOutcome) => pinnedReturn)("stale");
-  return ((pinnedReturn: TriagePushOutcome) => pinnedReturn)(
-    commits.length > 0 ? "pushed" : "not-needed",
-  );
+): TriagePushOutcome {
+  if (isTriagePushOutcome(entry.pushOutcome)) return entry.pushOutcome;
+  if (entry.staleHead === true) return "stale";
+  return commits.length > 0 ? "pushed" : "not-needed";
 }
 
-export function parseStoredTriagePushDetail(detail: unknown) {
-  if (!isRecord(detail))
-    return ((pinnedReturn: StoredTriagePushDetail | null) => pinnedReturn)(null);
+export function parseStoredTriagePushDetail(detail: unknown): StoredTriagePushDetail | null {
+  if (!isRecord(detail)) return null;
   const entry = detail;
   const payload = v.safeParse(TriagePayloadSchema, entry.payload);
-  if (!payload.success || !Array.isArray(entry.commits))
-    return ((pinnedReturn: StoredTriagePushDetail | null) => pinnedReturn)(null);
+  if (!payload.success || !Array.isArray(entry.commits)) return null;
   const parsedCommits: TriageCommittedDetail[] = [];
   for (const raw of entry.commits) {
     const commit = parseStoredCommit(raw);
-    if (commit === null)
-      return ((pinnedReturn: StoredTriagePushDetail | null) => pinnedReturn)(null);
+    if (commit === null) return null;
     parsedCommits.push(commit);
   }
-  return ((pinnedReturn: StoredTriagePushDetail | null) => pinnedReturn)({
+  return {
     payload: payload.output,
     commits: parsedCommits,
     pushOutcome: inferStoredPushOutcome(entry, parsedCommits),
@@ -235,7 +221,7 @@ export function parseStoredTriagePushDetail(detail: unknown) {
       Array.isArray(entry.pushedShas) && entry.pushedShas.every((sha) => typeof sha === "string")
         ? entry.pushedShas
         : undefined,
-  });
+  };
 }
 
 function storedTriagePushRecord(params: {
@@ -245,7 +231,7 @@ function storedTriagePushRecord(params: {
   readonly committedShas: readonly string[];
   readonly commits: readonly TriageCommittedDetail[];
   readonly payload: TriagePayload;
-}) {
+}): Record<string, unknown> {
   const shared = {
     pushOutcome: params.outcome,
     payload: params.payload,
@@ -254,17 +240,17 @@ function storedTriagePushRecord(params: {
     headRef: params.headRef,
   };
   if (params.outcome === "stale" || params.outcome === "closed") {
-    return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
+    return {
       ...shared,
       ...(params.outcome === "stale" ? { staleHead: true } : {}),
       attemptedShas: params.committedShas,
-    });
+    };
   }
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
+  return {
     ...shared,
     pushedShas: params.committedShas,
     pushedHeadSha: params.committedShas.at(-1) ?? params.headSha,
-  });
+  };
 }
 
 function shouldReplyToTriageThread(
@@ -284,36 +270,41 @@ function shouldReplyToTriageThread(
   }
 }
 
-function shouldResolveTriageThread(verdict: TriageVerdict, pushOutcome: TriagePushOutcome) {
+function shouldResolveTriageThread(
+  verdict: TriageVerdict,
+  pushOutcome: TriagePushOutcome,
+): boolean {
   switch (verdict.verdict) {
     case "skipped":
-      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+      return false;
     case "fixed":
-      return ((pinnedReturn: boolean) => pinnedReturn)(pushOutcome === "pushed");
+      return pushOutcome === "pushed";
     case "already-resolved":
     case "dismissed":
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
+      return true;
     default: {
       const exhaustive: never = verdict;
-      return ((pinnedReturn: boolean) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
 }
 
-function replyBody(verdict: Extract<TriageVerdict, { verdict: "fixed" | "already-resolved" }>) {
+function replyBody(
+  verdict: Extract<TriageVerdict, { verdict: "fixed" | "already-resolved" }>,
+): string {
   if (verdict.verdict === "fixed") {
-    return ((pinnedReturn: string) => pinnedReturn)(
-      redactReviewText(
-        `**Triage**: Fixed in ${verdict.commitSha.slice(0, 7)} - ${verdict.evidence}`,
-      ),
+    return redactReviewText(
+      `**Triage**: Fixed in ${verdict.commitSha.slice(0, 7)} - ${verdict.evidence}`,
     );
   }
-  return ((pinnedReturn: string) => pinnedReturn)(
-    redactReviewText(`**Triage**: Already resolved - ${verdict.evidence}`),
-  );
+  return redactReviewText(`**Triage**: Already resolved - ${verdict.evidence}`);
 }
 
-async function findMarkedComment(prSurface: PrSurface, marker: string, rootCommentId?: number) {
+async function findMarkedComment(
+  prSurface: PrSurface,
+  marker: string,
+  rootCommentId?: number,
+): Promise<{ readonly id: number } | null> {
   const botLogin = await prSurface.getBotLogin();
   const { comments } = await prSurface.listReviewComments();
   const id = findCommentIdByMarker(
@@ -323,9 +314,7 @@ async function findMarkedComment(prSurface: PrSurface, marker: string, rootComme
       comment.authorLogin === botLogin &&
       (rootCommentId == null || comment.inReplyToId === rootCommentId),
   );
-  return ((
-    pinnedReturn: ({ readonly id: number } | null) | Promise<{ readonly id: number } | null>,
-  ) => pinnedReturn)(id == null ? null : { id });
+  return id == null ? null : { id };
 }
 
 async function replyToThread(
@@ -459,10 +448,8 @@ export async function publishTriagePreview(params: PublishTriagePreviewParams) {
   }).record();
 }
 
-export async function publishTriage(params: PublishTriageParams) {
-  return ((pinnedReturn: PublishTriageResult | Promise<PublishTriageResult>) => pinnedReturn)(
-    publishTriageBody(params, { kind: "fresh", checkout: params.checkout }),
-  );
+export async function publishTriage(params: PublishTriageParams): Promise<PublishTriageResult> {
+  return publishTriageBody(params, { kind: "fresh", checkout: params.checkout });
 }
 
 type TriagePublication =
@@ -474,7 +461,9 @@ type RecoveryTriageParams = Omit<PublishTriageParams, "checkout" | "payload"> & 
   readonly recoveryInventory?: readonly BotFindingThread[];
 };
 
-export async function recoverTriagePublication(params: RecoveryTriageParams) {
+export async function recoverTriagePublication(
+  params: RecoveryTriageParams,
+): Promise<PublishTriageResult | null> {
   const ctx = createPublishContext(params.pool, {
     workItemId: params.workItemId,
     resourceKey: params.resourceKey,
@@ -486,29 +475,20 @@ export async function recoverTriagePublication(params: RecoveryTriageParams) {
     (await ctx.withoutNewer("triage_push", "triage_report"));
   const operationKey = triagePushOperationKey(params.resourceKey);
   const intent = detail == null ? await ctx.intent(operationKey) : null;
-  if (detail == null && intent == null)
-    return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-      pinnedReturn)(null);
-  if (intent?.status === "failed")
-    return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-      pinnedReturn)(null);
+  if (detail == null && intent == null) return null;
+  if (intent?.status === "failed") return null;
   if (
     intent != null &&
     intent.detail.__mutating !== true &&
     !Object.hasOwn(intent.detail, "__result") &&
     intent.status === "pending"
   )
-    return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-      pinnedReturn)(null);
-  if (intent?.detail.unknownResolution === "terminal")
-    return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-      pinnedReturn)(ctx.failClosed(intent));
+    return null;
+  if (intent?.detail.unknownResolution === "terminal") return ctx.failClosed(intent);
   const retained = detail ?? intent?.detail.pushPlan;
   const push = parseStoredTriagePushDetail(retained);
   if (push == null || !isRecord(retained)) {
-    if (intent != null)
-      return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-        pinnedReturn)(ctx.failClosed(intent));
+    if (intent != null) return ctx.failClosed(intent);
     throw new AppError({
       domain: "triage",
       kind: "invalid_stored_push",
@@ -527,7 +507,7 @@ export async function recoverTriagePublication(params: RecoveryTriageParams) {
       push.headRef == null ||
       push.pushedShas == null ||
       push.baseHeadSha == null ||
-      item?.headSha?.toLowerCase() !== push.baseHeadSha.toLowerCase() ||
+      item?.headSha.toLowerCase() !== push.baseHeadSha.toLowerCase() ||
       item.resourceKey !== params.resourceKey ||
       item.type !== "triage" ||
       !roots.success ||
@@ -535,8 +515,7 @@ export async function recoverTriagePublication(params: RecoveryTriageParams) {
       new Set(roots.output).size !== verdictIds.size ||
       !roots.output.every((id) => verdictIds.has(id))
     )
-      return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-        pinnedReturn)(ctx.failClosed(intent));
+      return ctx.failClosed(intent);
   }
   const inventory = retainedPublicationInventory(push, params);
   const publicationParams = inventory == null ? null : { ...params, inventory };
@@ -548,15 +527,10 @@ export async function recoverTriagePublication(params: RecoveryTriageParams) {
     !matches &&
     storedPushMatchesPublication(push, publicationParams, { prePushHead: true });
   if (!matches && !reconciledHeadMiss) {
-    if (intent != null)
-      return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-        pinnedReturn)(ctx.failClosed(intent));
-    return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-      pinnedReturn)(null);
+    if (intent != null) return ctx.failClosed(intent);
+    return null;
   }
-  if (inventory == null)
-    return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-      pinnedReturn)(null);
+  if (inventory == null) return null;
   await assertTriagePublicationActive(params);
   if (intent != null) {
     try {
@@ -600,28 +574,26 @@ export async function recoverTriagePublication(params: RecoveryTriageParams) {
           payload: push.payload,
         }),
       });
-      return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-        pinnedReturn)(
-        publishTriageBody(
-          { ...params, inventory, payload: push.payload },
-          { kind: "retained", push: closed },
-        ),
+      return publishTriageBody(
+        { ...params, inventory, payload: push.payload },
+        { kind: "retained", push: closed },
       );
     }
     await ctx.record({ step: "triage_push", detail: retained });
   }
-  return ((pinnedReturn: (PublishTriageResult | null) | Promise<PublishTriageResult | null>) =>
-    pinnedReturn)(
-    publishTriageBody({ ...params, inventory, payload: push.payload }, { kind: "retained", push }),
+  return publishTriageBody(
+    { ...params, inventory, payload: push.payload },
+    { kind: "retained", push },
   );
 }
 
-function retainedPublicationInventory(push: StoredTriagePushDetail, params: RecoveryTriageParams) {
-  if (params.recoveryInventory == null)
-    return ((pinnedReturn: readonly BotFindingThread[] | null) => pinnedReturn)(params.inventory);
+function retainedPublicationInventory(
+  push: StoredTriagePushDetail,
+  params: RecoveryTriageParams,
+): readonly BotFindingThread[] | null {
+  if (params.recoveryInventory == null) return params.inventory;
   const ids = new Set(push.payload.verdicts.map((verdict) => verdict.threadRootCommentId));
-  if (params.inventory.some((thread) => !ids.has(thread.rootCommentId)))
-    return ((pinnedReturn: readonly BotFindingThread[] | null) => pinnedReturn)(null);
+  if (params.inventory.some((thread) => !ids.has(thread.rootCommentId))) return null;
   const inventory = params.recoveryInventory.filter((thread) => ids.has(thread.rootCommentId));
   const unresolvedIds = new Set(params.inventory.map((thread) => thread.rootCommentId));
   if (
@@ -631,41 +603,39 @@ function retainedPublicationInventory(push: StoredTriagePushDetail, params: Reco
         params.resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved !== true,
     )
   )
-    return ((pinnedReturn: readonly BotFindingThread[] | null) => pinnedReturn)(null);
-  return ((pinnedReturn: readonly BotFindingThread[] | null) => pinnedReturn)(inventory);
+    return null;
+  return inventory;
 }
 
 function storedPushMatchesPublication(
   push: StoredTriagePushDetail,
   params: RecoveryTriageParams,
   options?: { readonly prePushHead?: boolean },
-) {
-  if (push.pushOutcome === "stale" || push.pushOutcome === "closed")
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+): boolean {
+  if (push.pushOutcome === "stale" || push.pushOutcome === "closed") return false;
   if (!options?.prePushHead && push.pushedHeadSha?.toLowerCase() !== params.headSha.toLowerCase())
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (push.headRef != null && push.headRef !== params.headRef)
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    return false;
+  if (push.headRef != null && push.headRef !== params.headRef) return false;
   const verdictIds = new Set(push.payload.verdicts.map((verdict) => verdict.threadRootCommentId));
   if (
     verdictIds.size !== params.inventory.length ||
     !params.inventory.every((thread) => verdictIds.has(thread.rootCommentId))
   )
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    return false;
   const shas = push.commits.map((commit) => commit.sha);
   if (
     push.pushedShas != null &&
     (push.pushedShas.length !== shas.length ||
       !push.pushedShas.every((sha, index) => sha === shas[index]))
   )
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    return false;
   if (push.pushOutcome === "pushed" && (shas.length === 0 || shas.at(-1) !== push.pushedHeadSha))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
+    return false;
+  return (
     push.pushOutcome !== "pushed" ||
-      !push.payload.verdicts.some(
-        (verdict) => verdict.verdict === "fixed" && !shas.includes(verdict.commitSha),
-      ),
+    !push.payload.verdicts.some(
+      (verdict) => verdict.verdict === "fixed" && !shas.includes(verdict.commitSha),
+    )
   );
 }
 
@@ -689,7 +659,7 @@ async function assertTriageWriteAllowed(
 async function publishTriageBody(
   params: Omit<PublishTriageParams, "checkout">,
   publication: TriagePublication,
-) {
+): Promise<PublishTriageResult> {
   await assertTriagePublicationActive(params);
   let pushOutcome: TriagePushOutcome =
     publication.kind === "retained" ? publication.push.pushOutcome : "not-needed";
@@ -999,9 +969,9 @@ async function publishTriageBody(
     }),
   });
 
-  return ((pinnedReturn: PublishTriageResult | Promise<PublishTriageResult>) => pinnedReturn)({
+  return {
     pushOutcome,
     missingThreadAction,
     ...(partialBulk ? { partialBulk: true } : {}),
-  });
+  };
 }

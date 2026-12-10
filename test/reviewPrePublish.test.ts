@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { prepareReviewPayloadForPublish } from "../src/review/findings/findingPipeline.ts";
-import { planInlinePlacements } from "../src/review/placement/reviewDiffPlacement.ts";
+import { prepareReviewPayloadForPublish } from "../src/review/findingPipeline.ts";
+import { planInlinePlacements } from "../src/review/placement.ts";
 import type { ReviewPayload } from "../src/review/reviewSchema.ts";
 import { makeReviewPayload } from "./helpers/reviewPayloadFactory.ts";
 
 type ReviewFinding = ReviewPayload["findings"][number];
 
-function makeFinding(overrides: Partial<ReviewFinding> = {}) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function makeFinding(overrides: Partial<ReviewFinding> = {}): ReviewFinding {
+  return {
     severity: "P1",
     file: "src/a.ts",
     startLine: 1,
@@ -16,7 +16,7 @@ function makeFinding(overrides: Partial<ReviewFinding> = {}) {
     detail: "Details.",
     fixPrompt: "Fix it.",
     ...overrides,
-  });
+  };
 }
 
 const secretDetail = "Found DATABASE_URL=postgres://pr_agent:pr_agent@localhost:5432/pr_agent";

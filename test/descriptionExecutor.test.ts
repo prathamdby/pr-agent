@@ -33,7 +33,7 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async (importOriginal) 
   };
 });
 import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 import { createLeaseMutationBoundary } from "../src/agentWork/leasedExecution.ts";
 import {
   descriptionPrBodyOperationKey,
@@ -100,7 +100,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/prWorkspace/prRepositoryView.ts", () => ({
+vi.mock("../src/prWorkspace/localPrWorkspace.ts", () => ({
   withPrRepositoryView: mocks.withPrRepositoryView,
 }));
 
@@ -109,7 +109,7 @@ vi.mock("../src/github/appAuth.ts", () => ({
   getAppBotIdentity: vi.fn(),
 }));
 
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import * as prActorLease from "../src/agentWork/prActorLease.ts";
 import { AppError } from "../src/errors/appError.ts";

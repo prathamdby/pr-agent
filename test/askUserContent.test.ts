@@ -1,27 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildAskUserContent } from "../src/prompts/ask/prompt.ts";
+import { buildAskUserContent } from "../src/prompts/featurePrompts.ts";
 import {
   DISCUSSION_CONVERSATION_NOT_LOADED,
   DISCUSSION_INCOMPLETE_NOTICE,
   DISCUSSION_OMISSION_MARKER,
   formatPullRequestDiscussion,
-} from "../src/prompts/shared/context.ts";
+} from "../src/prompts/shared.ts";
 import { MAX_ASK_THREAD_TRANSCRIPT_CHARS } from "../src/settings/index.ts";
-import type { AskRunParams } from "../src/agent/ask/askRunTypes.ts";
+import type { AskRunParams } from "../src/agent/ask/askRun.ts";
 import {
   emptyPullRequestDiscussion,
   loadPullRequestDiscussion,
   type PullRequestDiscussion,
 } from "../src/agent/discussion/pullRequestDiscussion.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import type { ReviewThreadSnapshot } from "../src/github/reviewThreadResolution.ts";
-import { buildVerificationRunSetup } from "../src/agent/verification/verificationRunSetup.ts";
+import { buildVerificationUserContent } from "../src/prompts/featurePrompts.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 
-function baseParams(overrides: Partial<AskRunParams> = {}) {
+function baseParams(overrides: Partial<AskRunParams> = {}): AskRunParams {
   const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
-  return ((pinnedReturn: AskRunParams) => pinnedReturn)({
+  return {
     cfg: makeTestConfig(),
     prSurface: surface,
     owner: "o",
@@ -33,7 +32,7 @@ function baseParams(overrides: Partial<AskRunParams> = {}) {
     workspace: {} as AskRunParams["workspace"],
     discussion: emptyPullRequestDiscussion(),
     ...overrides,
-  });
+  };
 }
 
 function snapshot(params: {
@@ -46,8 +45,8 @@ function snapshot(params: {
   readonly isOutdated?: boolean;
   readonly commentsComplete?: boolean;
   readonly extra?: ReviewThreadSnapshot["comments"];
-}) {
-  return ((pinnedReturn: ReviewThreadSnapshot) => pinnedReturn)({
+}): ReviewThreadSnapshot {
+  return {
     threadNodeId: `thread-${params.rootCommentId}`,
     isResolved: params.isResolved,
     rootCommentId: params.rootCommentId,
@@ -70,11 +69,11 @@ function snapshot(params: {
       },
       ...(params.extra ?? []),
     ],
-  });
+  };
 }
 
-function discussionFrom(threads: readonly ReviewThreadSnapshot[]) {
-  return ((pinnedReturn: PullRequestDiscussion) => pinnedReturn)({
+function discussionFrom(threads: readonly ReviewThreadSnapshot[]): PullRequestDiscussion {
+  return {
     reviewThreads: {
       byRootCommentId: new Map(
         threads.map((thread) => [
@@ -86,7 +85,7 @@ function discussionFrom(threads: readonly ReviewThreadSnapshot[]) {
       status: "ok",
     },
     conversation: { loaded: true, comments: [], groups: [], truncated: false },
-  });
+  };
 }
 
 describe("buildAskUserContent discussion", () => {
@@ -174,14 +173,12 @@ describe("buildAskUserContent discussion", () => {
         discussionTrigger: { kind: "conversation", commentId: 81 },
       }),
     );
-    const verification = buildVerificationRunSetup({
-      cfg: makeTestConfig(),
+    const verification = buildVerificationUserContent({
       owner: "o",
       repo: "r",
       prNumber: 1,
       headSha: "abc",
-      workspace: mockLocalPrWorkspace(),
-      inventory: [
+      threads: [
         {
           rootCommentId: 11,
           lens: "review",
@@ -190,12 +187,16 @@ describe("buildAskUserContent discussion", () => {
           severity: "P1",
           titleSnippet: "Only open work item",
           humanReplies: [],
+          authorizedReplies: [],
+          untrustedReplies: [],
+          objections: [],
+          findingExcerpt: openBody,
           threadUrl: "https://github.test/open",
         },
       ],
       pushedCommits: [],
       discussion,
-    }).userContent;
+    });
 
     for (const message of [ask, verification]) {
       expect(message).toContain(resolvedBody);

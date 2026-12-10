@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { classifyFailure } from "../src/errors/classifiedFailure.ts";
 import * as evlog from "../src/evlog.ts";
-import { publishReviewRunFailureNotice } from "../src/review/run/reviewRunFallback.ts";
+import { publishReviewRunFailureNotice } from "../src/review/run/reviewRender.ts";
 import type { ReviewRunSetup } from "../src/review/run/reviewRunSetup.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 vi.mock("../src/github/reviewPublish.ts", () => ({
   upsertReviewSummaryComment: vi.fn(async () => ({ id: 1 })),

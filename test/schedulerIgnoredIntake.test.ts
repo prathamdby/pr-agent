@@ -1,8 +1,7 @@
 import crypto from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Effect, Layer } from "effect";
-import { AgentWorkScheduler } from "../src/agentWork/scheduler.ts";
-import { processWebhookPostRequestEffect } from "../src/effect/programs/processWebhookRequestEffect.ts";
+import type { AgentWorkScheduler } from "../src/agentWork/runtime.ts";
+import { processWebhookPostRequest } from "../src/server.ts";
 import * as evlog from "../src/evlog.ts";
 import * as appAuth from "../src/github/appAuth.ts";
 import * as githubPayload from "../src/webhook/parseGithubPayload.ts";
@@ -23,20 +22,15 @@ function request(event: string, body: Buffer, signature = true) {
 }
 function run(
   req: { headers: Record<string, string | undefined>; rawBody: Buffer },
-  submit: AgentWorkScheduler["Service"]["submit"],
+  submit: AgentWorkScheduler["submit"],
   runCfg = cfg,
 ) {
-  return Effect.runPromise(
-    processWebhookPostRequestEffect({
-      cfg: runCfg,
-      request: req,
-      intakeLog: evlog.createOperationLogger({ method: "POST", path: "/webhooks" }),
-    }).pipe(
-      Effect.provide(
-        Layer.succeed(AgentWorkScheduler, { submit, ping: () => Effect.succeed(true) }),
-      ),
-    ),
-  );
+  return processWebhookPostRequest({
+    cfg: runCfg,
+    scheduler: { submit, ping: async () => true },
+    request: req,
+    intakeLog: evlog.createOperationLogger({ method: "POST", path: "/webhooks" }),
+  });
 }
 describe("webhook request admission boundary", () => {
   afterEach(() => {
@@ -85,7 +79,7 @@ describe("webhook request admission boundary", () => {
   ] as const)(
     "rejects %s before durable submission: status=%s",
     async (event, body, signature, status, responseBody) => {
-      const submit = vi.fn(() => Effect.void);
+      const submit = vi.fn(async () => undefined);
       expect(await run(request(event, Buffer.from(body), signature), submit)).toEqual({
         status,
         body: responseBody,
@@ -100,12 +94,10 @@ describe("webhook request admission boundary", () => {
     });
     let entered = false;
     let responded = false;
-    const result = run(request("ping", Buffer.from("{}")), () =>
-      Effect.promise(() => {
-        entered = true;
-        return gate;
-      }),
-    ).then((value) => {
+    const result = run(request("ping", Buffer.from("{}")), async () => {
+      entered = true;
+      await gate;
+    }).then((value) => {
       responded = true;
       return value;
     });
@@ -120,9 +112,9 @@ describe("webhook request admission boundary", () => {
   it("returns 503 and preserves the scheduler error channel", async () => {
     const record = vi.spyOn(evlog, "recordEvent");
     expect(
-      await run(request("ping", Buffer.from("{}")), () =>
-        Effect.fail(new Error("scheduler failed")),
-      ),
+      await run(request("ping", Buffer.from("{}")), async () => {
+        throw new Error("scheduler failed");
+      }),
     ).toEqual({ status: 503, body: "service unavailable" });
     expect(
       record.mock.calls.some(
@@ -130,12 +122,22 @@ describe("webhook request admission boundary", () => {
       ),
     ).toBe(true);
   });
-  it("returns 503 and the existing timeout fields", async () => {
+  it("returns 503 and the existing timeout fields when pre-submit dispatch stalls", async () => {
     const record = vi.spyOn(evlog, "recordEvent");
+    vi.spyOn(appAuth, "getAppBotIdentity").mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve({ login: "bot", userId: 1 }), 40)),
+    );
     const tightCfg = makeTestConfig({ webhook: { secret: "secret", timeoutMs: 1 } });
-    expect(
-      await run(request("ping", Buffer.from("{}")), () => Effect.sleep("20 millis"), tightCfg),
-    ).toEqual({
+    const body = Buffer.from(
+      JSON.stringify({
+        action: "created",
+        installation: { id: 1 },
+        repository: { owner: { login: "o" }, name: "r" },
+        issue: { number: 3, pull_request: {} },
+        comment: { id: 99, user: { id: 7 }, author_association: "OWNER", body: "/review" },
+      }),
+    );
+    expect(await run(request("issue_comment", body), async () => undefined, tightCfg)).toEqual({
       status: 503,
       body: "service unavailable",
     });
@@ -147,7 +149,7 @@ describe("webhook request admission boundary", () => {
     vi.spyOn(githubPayload, "parseGithubPayload").mockImplementation(() => {
       throw new TypeError("parse blew up");
     });
-    const submit = vi.fn(() => Effect.void);
+    const submit = vi.fn(async () => undefined);
     const body = Buffer.from(JSON.stringify({ action: "opened" }));
     expect(await run(request("pull_request", body), submit)).toEqual({
       status: 503,
@@ -157,7 +159,7 @@ describe("webhook request admission boundary", () => {
   });
   it("returns 200 when an uninterruptible submit outlasts the response budget", async () => {
     const tightCfg = makeTestConfig({ webhook: { secret: "secret", timeoutMs: 1 } });
-    const submit = vi.fn(() => Effect.sleep("20 millis").pipe(Effect.uninterruptible));
+    const submit = vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
     expect(await run(request("ping", Buffer.from("{}")), submit, tightCfg)).toEqual({
       status: 200,
       body: "ok",
@@ -175,7 +177,7 @@ describe("webhook request admission boundary", () => {
         comment: { id: 99, user: { id: 7 }, author_association: "NONE", body: "/review" },
       }),
     );
-    const submit = vi.fn(() => Effect.void);
+    const submit = vi.fn(async () => undefined);
     expect(await run(request("issue_comment", body), submit)).toEqual({
       status: 503,
       body: "service unavailable",
@@ -189,7 +191,7 @@ describe("webhook request admission boundary", () => {
     });
     const emit = vi.spyOn(evlog, "emitOperationLogger").mockImplementation(async () => gate);
     try {
-      expect(await run(request("ping", Buffer.from("{}")), () => Effect.void)).toEqual({
+      expect(await run(request("ping", Buffer.from("{}")), async () => undefined)).toEqual({
         status: 200,
         body: "ok",
       });

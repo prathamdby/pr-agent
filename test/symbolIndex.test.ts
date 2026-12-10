@@ -4,8 +4,8 @@ import {
   isIndexableSourcePath,
   querySymbolIndex,
   symbolIndexStatus,
-} from "../src/prWorkspace/symbolIndex.ts";
-import { formatSymbolIndexStatusLine } from "../src/prompts/orchestrator/context.ts";
+} from "../src/prWorkspace/workspaceSearch.ts";
+import { formatSymbolIndexStatusLine } from "../src/prompts/orchestratorPrompt.ts";
 
 describe("symbolIndex", () => {
   it("indexes TypeScript function definitions", async () => {

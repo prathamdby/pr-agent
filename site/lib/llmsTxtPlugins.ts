@@ -75,7 +75,7 @@ export function llmsClientNudgePlugin() {
     name: "llms-client-nudge-inline",
     enforce: "pre",
     load(id, options) {
-      const cleanId = normalizePath(id.split("?", 1)[0]).replaceAll("\\", "/");
+      const cleanId = normalizePath(id.split("?", 1)[0] ?? id).replaceAll("\\", "/");
       if (cleanId !== normalizePath(nudgeModulePath).replaceAll("\\", "/")) return null;
       const isClient =
         this.environment !== undefined ? this.environment.name === "client" : options?.ssr !== true;

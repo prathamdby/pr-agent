@@ -1,5 +1,4 @@
-import type { AgentRunnerTurn } from "../../agent/providers/interface.ts";
-import { emptyCodeModeCapHits, type CodeModeCapReason } from "../../agent/execution/hostHalt.ts";
+import type { AgentRunnerTurn } from "../../agent/providers.ts";
 import type { AgentSessionRole } from "../../agent/runtime/types.ts";
 import type { PromptCacheBreak } from "../../agent/runtime/promptCachePolicy.ts";
 import { classifyFailure, type ClassifiedFailure } from "../../errors/classifiedFailure.ts";
@@ -104,7 +103,6 @@ export type ReviewRunMetricsSnapshot = {
   readonly toolResultBytes: number;
   readonly toolResultCharacters: number;
   readonly modelTurnCount: number;
-  readonly codeModeCapHits: Record<CodeModeCapReason, number>;
   readonly cacheBreakSection: PromptCacheBreak["section"] | null;
   readonly cacheBreakByte: number | null;
   readonly cacheBreakSession: AgentSessionRole | null;
@@ -163,7 +161,6 @@ type MutableReviewRunMetrics = {
   toolResultBytes: number;
   toolResultCharacters: number;
   modelTurnCount: number;
-  codeModeCapHits: Record<CodeModeCapReason, number>;
   cacheBreakSection: PromptCacheBreak["section"] | null;
   cacheBreakByte: number | null;
   cacheBreakSession: AgentSessionRole | null;
@@ -194,8 +191,8 @@ function createEmptyMetrics(meta: {
   model: string;
   mode: string;
   startedAtMs?: number;
-}) {
-  return ((pinnedReturn: MutableReviewRunMetrics) => pinnedReturn)({
+}): MutableReviewRunMetrics {
+  return {
     provider: meta.provider,
     model: meta.model,
     mode: meta.mode,
@@ -226,7 +223,6 @@ function createEmptyMetrics(meta: {
     toolResultBytes: 0,
     toolResultCharacters: 0,
     modelTurnCount: 0,
-    codeModeCapHits: emptyCodeModeCapHits(),
     cacheBreakSection: null,
     cacheBreakByte: null,
     cacheBreakSession: null,
@@ -249,29 +245,33 @@ function createEmptyMetrics(meta: {
     toolMs: 0,
     providerSendMs: 0,
     specialistTokensRecorded: false,
-  });
+  };
 }
 
-function getOrInitMetrics(meta?: { provider: string; model: string; mode: string }) {
+function getOrInitMetrics(meta?: {
+  provider: string;
+  model: string;
+  mode: string;
+}): MutableReviewRunMetrics | null {
   const logger = tryUseLogger();
-  if (!logger) return ((pinnedReturn: MutableReviewRunMetrics | null) => pinnedReturn)(null);
+  if (!logger) return null;
   const existing = metricsByLogger.get(logger);
-  if (existing) return ((pinnedReturn: MutableReviewRunMetrics | null) => pinnedReturn)(existing);
-  if (!meta) return ((pinnedReturn: MutableReviewRunMetrics | null) => pinnedReturn)(null);
+  if (existing) return existing;
+  if (!meta) return null;
   const created = createEmptyMetrics(meta);
   metricsByLogger.set(logger, created);
   logger.set({ reviewRunMetrics: created });
-  return ((pinnedReturn: MutableReviewRunMetrics | null) => pinnedReturn)(created);
+  return created;
 }
 
 function bumpRecord(map: Record<string, number>, key: string, delta = 1) {
   map[key] = (map[key] ?? 0) + delta;
 }
 
-function addKnownCacheTotal(current: number | null, delta: number | undefined) {
-  if (delta === undefined) return ((pinnedReturn: number | null) => pinnedReturn)(current);
-  if (current === null) return ((pinnedReturn: number | null) => pinnedReturn)(delta);
-  return ((pinnedReturn: number | null) => pinnedReturn)(current + delta);
+function addKnownCacheTotal(current: number | null, delta: number | undefined): number | null {
+  if (delta === undefined) return current;
+  if (current === null) return delta;
+  return current + delta;
 }
 
 function recordModelTurnUsage(
@@ -298,21 +298,18 @@ export function deriveCacheExcellenceMetrics(params: {
   readonly providerInputTokens: number;
   readonly cacheReadTokens: number | null;
   readonly cacheWriteTokens: number | null;
-}) {
+}): {
+  readonly cacheHitRate: number | null;
+  readonly cacheWriteAmplification: number | null;
+} {
   if (params.cacheReadTokens == null || params.cacheWriteTokens == null) {
-    return ((pinnedReturn: {
-      readonly cacheHitRate: number | null;
-      readonly cacheWriteAmplification: number | null;
-    }) => pinnedReturn)({ cacheHitRate: null, cacheWriteAmplification: null });
+    return { cacheHitRate: null, cacheWriteAmplification: null };
   }
   const denominator = params.providerInputTokens + params.cacheReadTokens + params.cacheWriteTokens;
-  return ((pinnedReturn: {
-    readonly cacheHitRate: number | null;
-    readonly cacheWriteAmplification: number | null;
-  }) => pinnedReturn)({
+  return {
     cacheHitRate: denominator > 0 ? params.cacheReadTokens / denominator : null,
     cacheWriteAmplification: params.cacheWriteTokens / Math.max(params.cacheReadTokens, 1),
-  });
+  };
 }
 
 export function recordReviewMetric(event: ReviewMetricEvent) {
@@ -430,10 +427,10 @@ export function recordAgentTurnMetrics(
   }
 }
 
-export async function recordReviewPhaseSpan<T>(phase: string, run: () => Promise<T>) {
+export async function recordReviewPhaseSpan<T>(phase: string, run: () => Promise<T>): Promise<T> {
   const startedAt = Date.now();
   try {
-    return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(await run());
+    return await run();
   } finally {
     recordReviewMetric({
       kind: "phase_span",
@@ -506,9 +503,9 @@ export function recordPromptCacheBreak(observed: {
   metrics.cacheBreakSession = observed.session;
 }
 
-export function snapshotReviewRunMetrics() {
+export function snapshotReviewRunMetrics(): ReviewRunMetricsSnapshot | null {
   const metrics = getOrInitMetrics();
-  if (!metrics) return ((pinnedReturn: ReviewRunMetricsSnapshot | null) => pinnedReturn)(null);
+  if (!metrics) return null;
   const wallClockMs = Date.now() - metrics.startedAtMs;
   const generationMs = Math.max(0, metrics.providerSendMs - metrics.toolMs);
   const cacheExcellence = deriveCacheExcellenceMetrics({
@@ -516,7 +513,7 @@ export function snapshotReviewRunMetrics() {
     cacheReadTokens: metrics.cacheReadTokens,
     cacheWriteTokens: metrics.cacheWriteTokens,
   });
-  return ((pinnedReturn: ReviewRunMetricsSnapshot | null) => pinnedReturn)({
+  return {
     provider: metrics.provider,
     model: metrics.model,
     mode: metrics.mode,
@@ -544,7 +541,6 @@ export function snapshotReviewRunMetrics() {
     toolResultBytes: metrics.toolResultBytes,
     toolResultCharacters: metrics.toolResultCharacters,
     modelTurnCount: metrics.modelTurnCount,
-    codeModeCapHits: { ...metrics.codeModeCapHits },
     cacheBreakSection: metrics.cacheBreakSection,
     cacheBreakByte: metrics.cacheBreakByte,
     cacheBreakSession: metrics.cacheBreakSession,
@@ -575,14 +571,7 @@ export function snapshotReviewRunMetrics() {
       ? { providerOutputTps: metrics.providerOutputTokens / (generationMs / 1000) }
       : {}),
     ...(metrics.lightweight !== undefined ? { lightweight: metrics.lightweight } : {}),
-  });
-}
-
-export function recordCodeModeCapHit(reason: CodeModeCapReason | undefined) {
-  if (reason == null) return;
-  const metrics = getOrInitMetrics();
-  if (!metrics) return;
-  metrics.codeModeCapHits[reason] += 1;
+  };
 }
 
 export function logReviewRunCompleted(extra?: Record<string, unknown>) {

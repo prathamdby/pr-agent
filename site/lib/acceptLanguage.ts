@@ -33,7 +33,7 @@ function preferences(header: string) {
   const asked = new Map<ProgrammingLanguage, Preference>();
   for (const [index, raw] of header.split(",").entries()) {
     const parts = raw.split(";");
-    const language = SPELLINGS.get(parts[0].trim().toLowerCase());
+    const language = SPELLINGS.get((parts[0] ?? "").trim().toLowerCase());
     if (language === undefined) {
       continue;
     }

@@ -10,11 +10,12 @@ import {
   type SlashCommandInput,
 } from "../../src/agentWork/intake/slashIntake.ts";
 import { executeAckJob } from "../../src/agentWork/executors/ackExecutor.ts";
-import * as installationToken from "../../src/github/installationToken.ts";
+import * as installationToken from "../../src/github/appAuth.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
-import { parseProgressRevisionState } from "../../src/review/run/commentMarkers.ts";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
+import { parseProgressRevisionState } from "../../src/review/run/reviewRender.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
 import {
   acquirePrActorLease,
   assertPrActorLeaseHeld,
@@ -159,7 +160,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     await deleteQueueJobs(boss);
   });
 
-  async function acquireReviewLease(workItemId: string, resourceKey: string) {
+  async function acquireReviewLease(workItemId: string, resourceKey: string): Promise<number> {
     const acquisition = await acquirePrActorLease(pool, {
       resourceKey,
       workType: "review",
@@ -168,7 +169,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
       ttlSeconds: 900,
     });
     if (!acquisition.acquired) throw new Error(`expected lease acquisition for ${workItemId}`);
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(acquisition.leaseEpoch);
+    return acquisition.leaseEpoch;
   }
 
   function makeDescribeInput(repo: string, delivery: string, commentId: number) {
@@ -271,7 +272,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
       cOpen = true;
       const bPid = (await query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
       const cPid = (await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-      await applySlashCommandIntake(boss, a, inputs[0], testFeatures);
+      await applySlashCommandIntake(boss, a, inputs[0]!, testFeatures);
       await a.query("UPDATE agent_work_items SET status = $2 WHERE resource_key = $1", [
         resourceKey,
         status,
@@ -280,12 +281,12 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
         "SELECT id, to_jsonb(w) AS item FROM agent_work_items w WHERE resource_key = $1",
         [resourceKey],
       );
-      winnerId = before.rows[0].id;
+      winnerId = before.rows[0]!.id;
       const progressBefore = await a.query(
         "SELECT to_jsonb(p) AS item FROM publish_records p WHERE resource_key = $1",
         [resourceKey],
       );
-      intake = applySlashCommandIntake(boss, b, inputs[1], testFeatures);
+      intake = applySlashCommandIntake(boss, b, inputs[1]!, testFeatures);
       void intake.catch(() => undefined);
       await expect
         .poll(
@@ -315,7 +316,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
         ).rows,
       ).toEqual(progressBefore.rows);
       const sibling = {
-        ...inputs[1],
+        ...inputs[1]!,
         repo: `${repo}-sibling`,
         headers: {
           event: EVENT,
@@ -402,14 +403,14 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     const accepted = await pool.query(
       `SELECT e.id FROM webhook_events e JOIN webhook_event_replays r ON r.webhook_event_id = e.id
        WHERE e.delivery_id = $1`,
-      [inputs[1].headers.delivery],
+      [inputs[1]!.headers.delivery],
     );
     expect(accepted.rows).toHaveLength(1);
     const acks = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).filter(
       (job) => job.data.repo === repo,
     );
     expect(acks).toHaveLength(2);
-    const losingAck = acks.find((job) => job.data.delivery === inputs[1].headers.delivery)!.data;
+    const losingAck = acks.find((job) => job.data.delivery === inputs[1]!.headers.delivery)!.data;
     const expectedBody = {
       review: "A `/review` run is already queued or in progress for this pull request.",
       description: DESCRIPTION_ALREADY_IN_PROGRESS,
@@ -423,14 +424,14 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
       [repo, winnerId],
     );
     expect(jobsBefore.rows).toHaveLength(3);
-    for (const delivery of [inputs[1].headers.delivery, randomUUID()]) {
+    for (const delivery of [inputs[1]!.headers.delivery, randomUUID()]) {
       const replay = await inTransaction(pool, (client) =>
         applySlashCommandIntake(
           boss,
           client,
           {
-            ...inputs[1],
-            headers: { ...inputs[1].headers, delivery },
+            ...inputs[1]!,
+            headers: { ...inputs[1]!.headers, delivery },
           },
           testFeatures,
         ),
@@ -448,12 +449,12 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     expect(
       (
         await pool.query("SELECT id FROM webhook_events WHERE delivery_id = $1", [
-          inputs[1].headers.delivery,
+          inputs[1]!.headers.delivery,
         ])
       ).rows,
     ).toEqual(accepted.rows);
     if (type === "review") {
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo, prNumber: 77 });
+      const fake = createFakePrSurface({ owner: OWNER, repo, prNumber: 77 });
       const tokenSpy = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "test-token",
         expiresAtTs: Date.now() + 3_600_000,
@@ -466,7 +467,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
       try {
         await executeAckJob(makeTestConfig(), pool, losingAck, boss);
         expect(fake.controls.replies).toEqual([
-          { target: inputs[1].replyTarget, body: expectedBody },
+          { target: inputs[1]!.replyTarget, body: expectedBody },
         ]);
       } finally {
         tokenSpy.mockRestore();
@@ -593,7 +594,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     ]);
     expect(work.rows).toHaveLength(1);
     expect(jobs.filter((job) => job.data.workItemId === work.rows[0].id)).toHaveLength(1);
-    const fake = prSurface.createFakePrSurface({ owner: OWNER, repo, prNumber: 77 });
+    const fake = createFakePrSurface({ owner: OWNER, repo, prNumber: 77 });
     const tokenSpy = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
       token: "test-token",
       expiresAtTs: Date.now() + 3_600_000,
@@ -1033,9 +1034,9 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     const newWorkItemId = rows[0]?.id;
     expect(newWorkItemId).toBeTruthy();
 
-    const replacementJob = await reviewJobFor(boss, newWorkItemId);
+    const replacementJob = await reviewJobFor(boss, newWorkItemId!);
     expect(replacementJob?.state).toBe("created");
-    const failedJob = await boss.getJobById(REVIEW_QUEUE, failedJobId!);
+    const [failedJob] = await boss.findJobs(REVIEW_QUEUE, { id: failedJobId! });
     expect(failedJob?.state).toBe("failed");
   });
 
@@ -1102,7 +1103,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     expect(rows).toEqual(expect.arrayContaining([{ id: oldWorkItemId, status: "cancelled" }]));
     expect(newRow?.status).toBe("queued");
 
-    const oldJob = await boss.getJobById(REVIEW_QUEUE, oldJobId!);
+    const [oldJob] = await boss.findJobs(REVIEW_QUEUE, { id: oldJobId! });
     expect(oldJob?.state).toBe("created");
     const replacementJob = await reviewJobFor(boss, newRow!.id);
     expect(replacementJob?.state).toBe("created");
@@ -1174,19 +1175,19 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
         await b.query("BEGIN");
         bOpen = true;
         const { rows: pids } = await b.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-        await applySlashCommandIntake(boss, a, inputs[0], testFeatures);
+        await applySlashCommandIntake(boss, a, inputs[0]!, testFeatures);
         const { rows: staged } = await a.query<{ id: string }>(
           "SELECT id FROM agent_work_items WHERE resource_key = $1 AND status = 'queued'",
           [resourceKey],
         );
-        firstId = staged[0].id;
-        pending = applySlashCommandIntake(boss, b, inputs[1], testFeatures);
+        firstId = staged[0]!.id;
+        pending = applySlashCommandIntake(boss, b, inputs[1]!, testFeatures);
         void pending.catch(() => undefined);
         await expect
           .poll(async () => {
             const { rows } = await observer.query<{ blocked: boolean }>(
               "SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked",
-              [pids[0].pid],
+              [pids[0]!.pid],
             );
             return rows[0]?.blocked;
           })
@@ -1211,13 +1212,13 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
       );
       const active = rows.filter((row) => row.status === "queued" || row.status === "running");
       expect(active).toHaveLength(1);
-      const survivorId = active[0].id;
+      const survivorId = active[0]!.id;
       const acks = (await boss.findJobs<AckJobData>(ACK_QUEUE, {}))
         .filter((job) => job.data.owner === OWNER && job.data.repo === repo)
         .map((job) => job.data);
       expect(acks).toHaveLength(2);
-      const firstAck = acks.find((ack) => ack.delivery === inputs[0].headers.delivery)!;
-      const secondAck = acks.find((ack) => ack.delivery === inputs[1].headers.delivery)!;
+      const firstAck = acks.find((ack) => ack.delivery === inputs[0]!.headers.delivery)!;
+      const secondAck = acks.find((ack) => ack.delivery === inputs[1]!.headers.delivery)!;
       expect(firstAck.workItemId).toBe(firstId);
       expect(firstAck.progress).toMatchObject({ lens: "review", source: "slash" });
       const reviewJobs = await boss.findJobs<{ workItemId: string }>(REVIEW_QUEUE, {});
@@ -1261,7 +1262,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
         );
       }
       if (prior === "queued") {
-        const fake = prSurface.createFakePrSurface({ owner: OWNER, repo, prNumber: 44 });
+        const fake = createFakePrSurface({ owner: OWNER, repo, prNumber: 44 });
         const tokenSpy = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
           token: "test-token",
           expiresAtTs: Date.now() + 3_600_000,
@@ -1501,7 +1502,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
       "SELECT work_item_id FROM publish_records WHERE resource_key = $1 AND step = 'progress_comment'",
       [resourceKey],
     );
-    expect(rolledBackOwner.rows[0]?.work_item_id).toBe(predecessor.id);
+    expect(rolledBackOwner.rows[0]?.work_item_id).toBe(predecessor!.id);
 
     await inTransaction(pool, (client) =>
       applySlashCommandIntake(boss, client, forcedInput, testFeatures),
@@ -1512,7 +1513,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
         [resourceKey],
       )
     ).rows;
-    expect(committedRows.find((row) => row.id === predecessor.id)?.status).toBe("cancelled");
+    expect(committedRows.find((row) => row.id === predecessor!.id)?.status).toBe("cancelled");
     const replacement = committedRows.filter((row) => row.status === "queued");
     expect(replacement).toHaveLength(1);
     const retryAckIds = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).map((job) => job.id);
@@ -1647,9 +1648,9 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     );
     expect(rows45).toEqual([{ id: siblingWorkItemId, status: "running" }]);
 
-    const oldJob = await boss.getJobById(REVIEW_QUEUE, oldJobId!);
+    const [oldJob] = await boss.findJobs(REVIEW_QUEUE, { id: oldJobId! });
     expect(oldJob?.state).toBe("created");
-    const siblingJob = await boss.getJobById(REVIEW_QUEUE, siblingJobId!);
+    const [siblingJob] = await boss.findJobs(REVIEW_QUEUE, { id: siblingJobId! });
     expect(siblingJob?.state).toBe("created");
 
     const ackJobs = await boss.findJobs(ACK_QUEUE, {});

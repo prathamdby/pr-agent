@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { readTextWithOutputBudget } from "../src/agent/tools/toolOutputBudget.ts";
-import { recordDeliveredFileRead } from "../src/review/findings/evidenceLedger.ts";
-import { assertFindingsHaveEvidence } from "../src/review/findings/evidenceValidator.ts";
+import { readTextWithOutputBudget } from "../src/agent/tools/readWorkspaceTextFile.ts";
+import { recordDeliveredFileRead } from "../src/review/evidenceLedger.ts";
+import { assertFindingsHaveEvidence } from "../src/review/evidenceLedger.ts";
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import { LOCAL_WORKSPACE_READ_MAX_LINE_CHARACTERS } from "../src/settings/index.ts";
 import { createTestEvidenceLedger, seedEvidenceForFinding } from "./helpers/evidenceTestHelpers.ts";
 
-function finding(overrides: Partial<ReviewFinding> = {}) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(overrides: Partial<ReviewFinding> = {}): ReviewFinding {
+  return {
     severity: "P1",
     file: "src/a.ts",
     startLine: 4,
@@ -16,7 +16,7 @@ function finding(overrides: Partial<ReviewFinding> = {}) {
     detail: "Details.",
     fixPrompt: "Fix it.",
     ...overrides,
-  });
+  };
 }
 
 describe("assertFindingsHaveEvidence", () => {

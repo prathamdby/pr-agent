@@ -5,11 +5,11 @@ import {
   renderReviewCancelledNotice,
   renderReviewFailureNotice,
   renderReviewProgressComment,
-} from "../src/review/run/progressComment.ts";
+} from "../src/review/run/reviewRender.ts";
 import {
   parseProgressRevisionState,
   parseReviewMetaFromCommentBody,
-} from "../src/review/run/commentMarkers.ts";
+} from "../src/review/run/reviewRender.ts";
 import {
   REVIEW_FAILURE_ALERT,
   REVIEW_PROGRESS_NOTE,
@@ -29,7 +29,7 @@ import {
   STATUS_RUNNING,
   STATUS_SKIPPED,
   STATUS_WAITING,
-} from "../src/review/statusCopy.ts";
+} from "../src/review/reviewSchema.ts";
 
 describe("progressComment fallback wording", () => {
   it("uses neutral failure notice without attempt counts or server logs", () => {

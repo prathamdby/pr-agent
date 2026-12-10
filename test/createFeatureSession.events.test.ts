@@ -3,20 +3,20 @@ import type { AgentEventInsertRow } from "../src/agentWork/agentEventsRepository
 import { makeTestConfig } from "./helpers/config.ts";
 
 const { appendAgentEvents, fakePiSession } = vi.hoisted(() => {
-  function fakePiSession() {
-    return ((pinnedReturn: {
-      role: "orchestrator";
-      primary: { provider: "openai"; model: "gpt-4o-mini" };
-      send: ReturnType<typeof vi.fn>;
-      abort: ReturnType<typeof vi.fn>;
-      dispose: ReturnType<typeof vi.fn>;
-    }) => pinnedReturn)({
+  function fakePiSession(): {
+    role: "orchestrator";
+    primary: { provider: "openai"; model: "gpt-4o-mini" };
+    send: ReturnType<typeof vi.fn>;
+    abort: ReturnType<typeof vi.fn>;
+    dispose: ReturnType<typeof vi.fn>;
+  } {
+    return {
       role: "orchestrator",
       primary: { provider: "openai", model: "gpt-4o-mini" },
       send: vi.fn(),
       abort: vi.fn(async () => undefined),
       dispose: vi.fn(async () => undefined),
-    });
+    };
   }
   return {
     appendAgentEvents: vi.fn(
@@ -57,10 +57,10 @@ vi.mock("../src/agent/runtime/piSession.ts", () => ({
   DEFAULT_TOOL_POLICY: {},
 }));
 
-import { createFeaturePiSession } from "../src/agent/runtime/createFeatureSession.ts";
+import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
 import { createPiSession } from "../src/agent/runtime/piSession.ts";
 import { safeAppendAgentEvents } from "../src/agentWork/agentEventsRepository.ts";
-import { createFakePiSession } from "../src/agent/runtime/fakePiSession.ts";
+import { createFakePiSession } from "./helpers/fakePiSession.ts";
 
 describe("createFeaturePiSession agent events", () => {
   beforeEach(() => {
@@ -206,28 +206,21 @@ describe("createFeaturePiSession agent events", () => {
     expect(appendAgentEvents).toHaveBeenCalledTimes(1);
   });
 
-  it("wires execute abort through session.abort", async () => {
+  it("wires hostSignal abort through session.abort", async () => {
     const cfg = makeTestConfig({ agentEvents: { enabled: false } });
-    let seenSignal: AbortSignal | undefined;
     const session = await createFeaturePiSession({
       role: "orchestrator",
       cfg,
       systemPrompt: "system",
       tools: [],
-      executors: {
-        execute: async (_args, ctx) => {
-          seenSignal = ctx?.signal;
-          return { ok: true };
-        },
-      },
+      executors: {},
       sessionContext,
     });
-    const wrappedExecute = vi.mocked(createPiSession).mock.calls.at(-1)?.[0]?.executors?.execute;
-    expect(typeof wrappedExecute).toBe("function");
+    const hostSignal = vi.mocked(createPiSession).mock.calls.at(-1)?.[0]?.hostSignal;
+    expect(hostSignal?.aborted).toBe(false);
 
     await session.abort();
-    await wrappedExecute!({});
-    expect(seenSignal?.aborted).toBe(true);
+    expect(hostSignal?.aborted).toBe(true);
   });
 });
 

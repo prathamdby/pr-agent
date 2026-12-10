@@ -6,12 +6,11 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
       client: import("pg").Pool | import("pg").PoolClient,
       identity: import("../src/agentWork/publishOnce.ts").PublicationIdentity,
     ) => actual.createPublishContext(client, identity, publishStoreState.records),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
-import {
-  createFakePublishStore,
-  createFakePublishRecords,
-} from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore, createFakePublishRecords } from "./helpers/fakePublishStore.ts";
 import { publishStepSpecs } from "../src/agentWork/publishOnce.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
@@ -39,10 +38,7 @@ beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
   publishStoreState.records = createFakePublishRecords(publishStepSpecs);
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { publishReviewForTest } from "./helpers/reviewPublishTestHelpers.ts";
 import { cachedDiffForLines, testPublishState } from "./helpers/reviewPublishTestHelpers.ts";
@@ -60,7 +56,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => {
   const { createPublishRecordReadMock, createOwnVerdictCloseMock } =
-    await import("./helpers/publishReviewTestSetup.ts");
+    await import("./helpers/publishRecordMocks.ts");
   return {
     ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
     ...createPublishRecordReadMock(),
@@ -68,7 +64,8 @@ vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) =>
   };
 });
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>()),
   loadRenderableHeadCi: vi.fn(async () => ({
     summary: { status: "pending", headline: "⏳ Waiting for CI", failures: [] },
     version: 0,
@@ -76,7 +73,7 @@ vi.mock("../src/agentWork/ciProjection.ts", () => ({
   requestHeadCiProjection: vi.fn(async () => "skipped"),
 }));
 
-import { attachSummaryCommentCoordination } from "../src/review/publish/reviewSummaryComment.ts";
+import { attachSummaryCommentCoordination } from "../src/review/publish/reviewPublish.ts";
 import * as verdictOwner from "../src/agentWork/reviewVerdict.ts";
 
 const payload = publishReviewTestPayload;
@@ -129,7 +126,7 @@ describe("publishReview check run completion", () => {
       ...baseParams,
       payload: {
         ...payload,
-        findings: [{ ...payload.findings[0], severity: "P2" }],
+        findings: [{ ...payload.findings[0]!, severity: "P2" }],
       },
       publishState: testPublishState({ inlineReviewIds: [1] }),
       cachedDiffIndex: cachedDiffForLines("src/x.ts", [4]),
@@ -162,7 +159,7 @@ describe("publishReview check run completion", () => {
         ...payload,
         findings: [
           {
-            ...payload.findings[0],
+            ...payload.findings[0]!,
             severity: "P3",
             fixPrompt: "Polish the advisory copy.",
           },

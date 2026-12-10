@@ -1,6 +1,6 @@
 import { fenceForEpoch, isUnfencedSurface } from "../../src/agentWork/writeFence.ts";
 import { createDurableRuntime } from "../../src/agentWork/durableJob.ts";
-import { createWorkDefinitions } from "../../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../../src/agentWork/installationSurface.ts";
 import type { PrSurfaceMutation } from "../../src/github/prSurface.ts";
 import {
@@ -9,10 +9,7 @@ import {
   postgresPublishRecords,
   postgresPublishStore,
 } from "../../src/agentWork/publishOnce.ts";
-import {
-  createFakePublishRecords,
-  createFakePublishStore,
-} from "../../src/agentWork/fakePublishStore.ts";
+import { createFakePublishRecords, createFakePublishStore } from "../helpers/fakePublishStore.ts";
 import { isRecord } from "../../src/util/typeGuards.ts";
 import { randomUUID } from "node:crypto";
 import { fork } from "node:child_process";
@@ -23,7 +20,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Pool } from "pg";
 import { PgBoss, type JobWithMetadata } from "pg-boss";
 import * as intentRepository from "../../src/agentWork/operationIntentRepository.ts";
-import * as reconciliation from "../../src/agentWork/reconcilePendingIntents.ts";
+import * as reconciliation from "../../src/agentWork/publishOnce.ts";
 import * as durableJob from "../../src/agentWork/durableJob.ts";
 import type { DurableJobSpec } from "../../src/agentWork/durableJob.ts";
 import { acquirePrActorLease } from "../../src/agentWork/prActorLease.ts";
@@ -58,17 +55,17 @@ import {
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as surfaceFactory from "../../src/github/prSurface.ts";
 import { withPrSurfaceMutationBoundary } from "../../src/github/prSurfaceMutation.ts";
-import { recoverPrSurfaceMutation } from "../../src/github/recoverPrSurfaceMutation.ts";
+import { recoverPrSurfaceMutation } from "../../src/github/prSurfaceMutation.ts";
 import { findReviewCheckRunByName } from "../../src/github/reviewPublish.ts";
 import { CHECK_RUNS_MAX_PAGES, CHECK_RUNS_PAGE_SIZE } from "../../src/settings/index.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../../src/review/reviewSchema.ts";
-import { initialProgressTickState } from "../../src/review/run/progressComment.ts";
+import { initialProgressTickState } from "../../src/review/run/reviewRender.ts";
 import {
   parseProgressRevisionState,
   withProgressRevisionComment,
-} from "../../src/review/run/commentMarkers.ts";
+} from "../../src/review/run/reviewRender.ts";
 import { createReviewWorkExecution } from "../../src/agentWork/executors/reviewExecutor.ts";
-import { tickProgressComment } from "../../src/review/orchestrator/stubTick.ts";
+import { tickProgressComment } from "../../src/review/orchestrator/orchestratorRun.ts";
 import {
   renderReviewPointerLensMarker,
   renderStaleReviewMetadataComment,
@@ -77,8 +74,8 @@ import {
   renderCiRollupMarker,
   renderCiActionPhrase,
   renderCiSummaryCell,
-} from "../../src/review/ci/ciSummaryCell.ts";
-import { wrapDescriptionAgentBlock } from "../../src/agent/description/descriptionBodyMerge.ts";
+} from "../../src/review/ci.ts";
+import { wrapDescriptionAgentBlock } from "../../src/agent/description/descriptionRender.ts";
 import { makeTestConfig } from "../helpers/config.ts";
 import {
   runInOperationIntentFrame,
@@ -99,26 +96,15 @@ import {
   reviewCommitStatusOperationKey,
   reviewLabelsOperationKey,
 } from "../../src/agentWork/publishOnce.ts";
-import { createFakePrSurface } from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import { hasDatabase, integrationPool } from "./db.ts";
 import { publishTriage, recoverTriagePublication } from "../../src/agent/triage/publishTriage.ts";
 import {
-  openReviewArtifactStore,
-  REVIEW_ARTIFACT_BUDGET_BYTES,
-  REVIEW_SETTLEMENT_RESERVE_BYTES,
-} from "../../src/agentWork/reviewArtifactRepository.ts";
-import {
-  createReviewArtifactBinding,
-  createReviewArtifactEnvelope,
-  reviewArtifactHash,
-} from "../../src/review/recovery/reviewArtifacts.ts";
-import { reviewPayloadFromFindings } from "../../src/review/reviewSchema.ts";
-import {
   createEvidenceLedger,
   recordDeliveredFileRead,
   revalidateEvidenceDescriptors,
-} from "../../src/review/findings/evidenceLedger.ts";
+} from "../../src/review/evidenceLedger.ts";
 
 describe("review artifact evidence descriptors", () => {
   it("revalidates fresh governed reads rather than replaying response hashes as range hashes", async () => {
@@ -750,611 +736,6 @@ try {
         await pool.query("DELETE FROM agent_work_items WHERE id = $1", [id]);
       }
     }
-  });
-
-  describe("bounded private review artifacts", () => {
-    const brief = {
-      prIntent: "Review the change",
-      architectureNotes: "",
-      riskAreas: [],
-      fileMap: "",
-      specialistFocus: { correctness: "", security: "", quality: "", tests: "" },
-    };
-    let binding: ReturnType<typeof createReviewArtifactBinding>;
-    let store: ReturnType<typeof openReviewArtifactStore>;
-    beforeEach(async () => {
-      const id = randomUUID();
-      const resourceKey = `artifact-it/r-${id}#1`;
-      binding = createReviewArtifactBinding(
-        {
-          workItemId: id,
-          resourceKey,
-          owner: "artifact-it",
-          repo: `r-${id}`,
-          prNumber: 1,
-          installationId: 42,
-          baseSha: "base",
-          headSha: "head",
-          mode: "review",
-        },
-        "a".repeat(64),
-      );
-      await pool.query(
-        `INSERT INTO agent_work_items
-          (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload, execution_epoch)
-         VALUES ($1, 'review', 'auto', 'running', $2, $3, 1, 42, 'head', 'review', $4, '{}', 7)`,
-        [id, binding.owner, binding.repo, resourceKey],
-      );
-      await pool.query(
-        `INSERT INTO pr_actor_leases (resource_key, work_type, lease_epoch, work_item_id, holder_id, expires_at)
-         VALUES ($1, 'review', 7, $2, 'artifact-it', now() + interval '5 minutes')`,
-        [resourceKey, id],
-      );
-      store = openReviewArtifactStore(pool, binding, 7);
-    });
-    afterEach(async () => {
-      await pool.query("DELETE FROM pr_actor_leases WHERE resource_key = $1", [
-        binding.resourceKey,
-      ]);
-      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [binding.workItemId]);
-    });
-
-    it("validates, redacts, binds immutable identity and handles identical retry", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, {
-        kind: "brief",
-        brief: { ...brief, architectureNotes: "OPENAI_API_KEY=sk-secret-value" },
-      });
-      expect(await store.save(envelope)).toBe("stored");
-      expect(await store.save(envelope)).toBe("existing");
-      expect(await store.load("brief")).toEqual(envelope);
-      expect(JSON.stringify(await store.load("brief"))).not.toContain("sk-secret-value");
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "brief",
-            brief: { ...brief, prIntent: "Changed" },
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "artifact_conflict" },
-      });
-      const { inputFingerprint: _inputFingerprint, ...identity } = binding;
-      const other = createReviewArtifactBinding(
-        { ...identity, headSha: "another" },
-        "a".repeat(64),
-      );
-      expect(await openReviewArtifactStore(pool, other, 7).load("brief")).toBeNull();
-      await expect(
-        store.save(createReviewArtifactEnvelope(other, { kind: "brief", brief })),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const changedInputs = createReviewArtifactBinding(identity, "b".repeat(64));
-      const changedStore = openReviewArtifactStore(pool, changedInputs, 7);
-      expect(await changedStore.load("brief")).toBeNull();
-      expect(
-        await changedStore.save(
-          createReviewArtifactEnvelope(changedInputs, { kind: "brief", brief }),
-        ),
-      ).toBe("incompatible");
-      expect(await store.load("brief")).toEqual(envelope);
-      await expect(
-        store.save({ ...envelope, artifact: { kind: "brief", brief, transcript: "forbidden" } }),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const report = createReviewArtifactEnvelope(binding, {
-        kind: "report",
-        specialist: "correctness",
-        report: { status: "no_findings", findings: [] },
-        evidence: [],
-      });
-      await expect(
-        store.save({
-          ...report,
-          artifact: {
-            ...report.artifact,
-            evidence: [
-              {
-                version: 1,
-                kind: "file_range",
-                path: "src/a.ts",
-                startLine: 1,
-                endLine: 1,
-                contentHash: "a".repeat(64),
-                headSha: "different",
-              },
-            ],
-          },
-        }),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const plan = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "one",
-        sequence: 0,
-        operationKey: "review:batch:one",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [],
-      });
-      await expect(
-        store.save({
-          ...plan,
-          artifact: { ...plan.artifact, operationKey: "token=secret-value" },
-        }),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-    });
-
-    it.each(["stale", "null", "cancelled", "terminal", "wrong_execution"] as const)(
-      "rejects %s write authority",
-      async (state) => {
-        if (state === "cancelled")
-          await pool.query(
-            "UPDATE agent_work_items SET cancel_requested_at = now() WHERE id = $1",
-            [binding.workItemId],
-          );
-        if (state === "terminal")
-          await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [
-            binding.workItemId,
-          ]);
-        if (state === "wrong_execution")
-          await pool.query("UPDATE agent_work_items SET execution_epoch = 8 WHERE id = $1", [
-            binding.workItemId,
-          ]);
-        const epoch = state === "stale" ? 6 : state === "null" ? null : 7;
-        await expect(
-          openReviewArtifactStore(pool, binding, epoch).save(
-            createReviewArtifactEnvelope(binding, { kind: "brief", brief }),
-          ),
-        ).rejects.toMatchObject({
-          code:
-            state === "cancelled" || state === "terminal"
-              ? "agent_work.execution_aborted"
-              : "agent_work.pr_actor_lease_lost",
-        });
-        expect(
-          (
-            await pool.query("SELECT * FROM review_run_artifacts WHERE work_item_id = $1", [
-              binding.workItemId,
-            ])
-          ).rows,
-        ).toEqual([]);
-      },
-    );
-
-    it("treats unknown versions and damaged hashes as cache misses", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, { kind: "brief", brief });
-      await store.save(envelope);
-      const report = createReviewArtifactEnvelope(binding, {
-        kind: "report",
-        specialist: "security",
-        report: { status: "no_findings", findings: [] },
-        evidence: [],
-        openedPaths: ["src/a.ts"],
-      });
-      await store.save(report);
-      expect(await store.load("report/security")).toEqual(await store.load("report/security"));
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({ ...envelope, contractVersion: "future" }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      expect(
-        JSON.parse(
-          (
-            await pool.query<{ envelope: string }>(
-              "SELECT envelope FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = 'brief'",
-              [binding.workItemId],
-            )
-          ).rows[0].envelope,
-        ),
-      ).toMatchObject({ contractVersion: "future" });
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({ ...envelope, schemaVersion: 0 }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({ ...envelope, schemaVersion: 7 }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      await pool.query(
-        "UPDATE review_run_artifacts SET envelope = $2, payload_hash = repeat('0', 64) WHERE work_item_id = $1",
-        [binding.workItemId, JSON.stringify(envelope)],
-      );
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      expect(
-        (
-          await pool.query<{ payload_hash: string }>(
-            "SELECT payload_hash FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = 'brief'",
-            [binding.workItemId],
-          )
-        ).rows[0].payload_hash,
-      ).toBe("0".repeat(64));
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({
-          ...envelope,
-          artifact: { kind: "brief", brief: { ...brief, prIntent: "token=x ".repeat(249) } },
-        }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-    });
-
-    it("requires exact ordered dependencies and settles only the corresponding immutable decision", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, { kind: "brief", brief });
-      await store.save(envelope);
-      const prepared = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "decision-one",
-        sequence: 0,
-        operationKey: "review:batch:one",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [{ logicalKey: "brief", payloadHash: reviewArtifactHash(envelope) }],
-      });
-      expect(await store.save(prepared)).toBe("stored");
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "unrelated",
-            sequence: 0,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "accepted",
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "prepared_decision_mismatch" },
-      });
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_prepared",
-            decisionId: "decision-one",
-            sequence: 0,
-            operationKey: "review:batch:one",
-            payload: reviewPayloadFromFindings([]),
-            dependencies: [{ logicalKey: "brief", payloadHash: "0".repeat(64) }],
-          }),
-        ),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const settled = createReviewArtifactEnvelope(binding, {
-        kind: "publication_settled",
-        decisionId: "decision-one",
-        sequence: 0,
-        preparedHash: reviewArtifactHash(prepared),
-        outcome: "accepted",
-      });
-      expect(await store.save(settled)).toBe("stored");
-      expect(await store.save(settled)).toBe("existing");
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "decision-one",
-            sequence: 0,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "stopped",
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "artifact_conflict" },
-      });
-      expect(await store.load("decision/0/prepared")).toEqual(prepared);
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "decision-one",
-            sequence: 1,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "accepted",
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "prepared_decision_missing" },
-      });
-    });
-
-    it.each([
-      "hash",
-      "missing",
-      "version",
-      "identity",
-      "dependency_hash",
-      "duplicate",
-      "cycle",
-      "prepared_hash",
-      "prepared_identity",
-      "missing_prepared",
-      "missing_previous",
-    ] as const)(
-      "misses dependent artifacts after %s corruption without changing rows",
-      async (damage) => {
-        const original = createReviewArtifactEnvelope(binding, { kind: "brief", brief });
-        const first = createReviewArtifactEnvelope(binding, {
-          kind: "publication_prepared",
-          decisionId: "first",
-          sequence: 0,
-          operationKey: "review:batch:first",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [{ logicalKey: "brief", payloadHash: reviewArtifactHash(original) }],
-        });
-        const settled = createReviewArtifactEnvelope(binding, {
-          kind: "publication_settled",
-          decisionId: "first",
-          sequence: 0,
-          preparedHash: reviewArtifactHash(first),
-          outcome: "accepted",
-        });
-        const second = createReviewArtifactEnvelope(binding, {
-          kind: "publication_prepared",
-          decisionId: "second",
-          sequence: 1,
-          operationKey: "review:batch:second",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [],
-        });
-        const summary = createReviewArtifactEnvelope(binding, {
-          kind: "final_summary",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [
-            { logicalKey: second.logicalKey, payloadHash: reviewArtifactHash(second) },
-          ],
-        });
-        for (const envelope of [original, first, settled, second, summary])
-          expect(await store.save(envelope)).toBe("stored");
-        for (const envelope of [first, settled, second, summary])
-          expect(await store.load(envelope.logicalKey)).toEqual(envelope);
-
-        if (
-          damage === "missing" ||
-          damage === "missing_prepared" ||
-          damage === "missing_previous"
-        ) {
-          await pool.query(
-            "DELETE FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = $2",
-            [
-              binding.workItemId,
-              damage === "missing"
-                ? "brief"
-                : damage === "missing_prepared"
-                  ? first.logicalKey
-                  : settled.logicalKey,
-            ],
-          );
-        } else if (damage === "hash") {
-          await pool.query(
-            "UPDATE review_run_artifacts SET payload_hash = repeat('0', 64) WHERE work_item_id = $1 AND logical_key = 'brief'",
-            [binding.workItemId],
-          );
-        } else if (damage === "version") {
-          await pool.query(
-            "UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1 AND logical_key = 'brief'",
-            [binding.workItemId, JSON.stringify({ ...original, contractVersion: "future" })],
-          );
-        } else {
-          const corrupted =
-            damage === "identity"
-              ? { ...original, binding: { ...binding, headSha: "another" } }
-              : damage === "prepared_hash" || damage === "prepared_identity"
-                ? createReviewArtifactEnvelope(binding, {
-                    kind: "publication_settled",
-                    sequence: 0,
-                    outcome: "accepted",
-                    preparedHash:
-                      damage === "prepared_hash" ? "0".repeat(64) : reviewArtifactHash(first),
-                    decisionId: damage === "prepared_identity" ? "another" : "first",
-                  })
-                : createReviewArtifactEnvelope(binding, {
-                    kind: "publication_prepared",
-                    decisionId: "first",
-                    sequence: 0,
-                    operationKey: "review:batch:first",
-                    payload: reviewPayloadFromFindings([]),
-                    dependencies:
-                      damage === "duplicate"
-                        ? [
-                            { logicalKey: "brief", payloadHash: reviewArtifactHash(original) },
-                            { logicalKey: "brief", payloadHash: reviewArtifactHash(original) },
-                          ]
-                        : [
-                            {
-                              logicalKey: damage === "cycle" ? second.logicalKey : "brief",
-                              payloadHash:
-                                damage === "cycle" ? reviewArtifactHash(second) : "0".repeat(64),
-                            },
-                          ],
-                  });
-          await pool.query(
-            "UPDATE review_run_artifacts SET envelope = $3, payload_hash = $4 WHERE work_item_id = $1 AND logical_key = $2",
-            [
-              binding.workItemId,
-              corrupted.logicalKey,
-              JSON.stringify(corrupted),
-              reviewArtifactHash(corrupted),
-            ],
-          );
-        }
-        const before = await pool.query(
-          "SELECT * FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY logical_key",
-          [binding.workItemId],
-        );
-        expect(await store.load(second.logicalKey)).toBeNull();
-        expect(await store.load(summary.logicalKey)).toBeNull();
-        expect(await store.save(second)).toBe("incompatible");
-        expect(await store.save(summary)).toBe("incompatible");
-        if (damage !== "missing_previous") {
-          expect(await store.load(settled.logicalKey)).toBeNull();
-          if (damage !== "prepared_hash" && damage !== "prepared_identity")
-            expect(await store.load(first.logicalKey)).toBeNull();
-        }
-        expect(
-          (
-            await pool.query(
-              "SELECT * FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY logical_key",
-              [binding.workItemId],
-            )
-          ).rows,
-        ).toEqual(before.rows);
-      },
-    );
-
-    it("serializes concurrent budget admission and reserves settlement before a plan", async () => {
-      const prepared = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "last-plan",
-        sequence: 0,
-        operationKey: "review:batch:last",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [],
-      });
-      const envelopeBytes = Buffer.byteLength(JSON.stringify(prepared), "utf8");
-      const fillerBytes =
-        REVIEW_ARTIFACT_BUDGET_BYTES - envelopeBytes - REVIEW_SETTLEMENT_RESERVE_BYTES;
-      await pool.query(
-        `INSERT INTO review_run_artifacts (work_item_id, logical_key, artifact_order, kind, input_fingerprint, payload_hash, envelope)
-         VALUES ($1, 'fixture-filler', 999, 'brief', $2, repeat('f', 64), $3)`,
-        [
-          binding.workItemId,
-          binding.inputFingerprint,
-          `{"padding":"${"x".repeat(fillerBytes - 14)}"}`,
-        ],
-      );
-      expect(await store.save(prepared)).toBe("stored");
-      const reports = ["correctness", "security"] as const;
-      expect(
-        await Promise.all(
-          reports.map((specialist) =>
-            store.save(
-              createReviewArtifactEnvelope(binding, {
-                kind: "report",
-                specialist,
-                report: { status: "no_findings", findings: [] },
-                evidence: [],
-              }),
-            ),
-          ),
-        ),
-      ).toEqual(["capacity", "capacity"]);
-      expect(
-        await store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "last-plan",
-            sequence: 0,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "recovered",
-          }),
-        ),
-      ).toBe("stored");
-      const usage = await pool.query<{ bytes: string }>(
-        "SELECT SUM(encoded_bytes + reserved_bytes) AS bytes FROM review_run_artifacts WHERE work_item_id = $1",
-        [binding.workItemId],
-      );
-      expect(Number(usage.rows[0]?.bytes)).toBeLessThanOrEqual(REVIEW_ARTIFACT_BUDGET_BYTES);
-    });
-
-    it("allows only one winner when concurrent writes each fit but their sum does not", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, {
-        kind: "report",
-        specialist: "correctness",
-        report: { status: "no_findings", findings: [] },
-        evidence: [],
-      });
-      const bytes = Buffer.byteLength(JSON.stringify(envelope));
-      await pool.query(
-        `INSERT INTO review_run_artifacts (work_item_id, logical_key, artifact_order, kind, input_fingerprint, payload_hash, envelope)
-         VALUES ($1, 'fixture-filler', 999, 'brief', $2, repeat('f', 64), $3)`,
-        [
-          binding.workItemId,
-          binding.inputFingerprint,
-          `{"padding":"${"x".repeat(REVIEW_ARTIFACT_BUDGET_BYTES - bytes - 32 - 14)}"}`,
-        ],
-      );
-      const results = await Promise.all(
-        (["correctness", "security"] as const).map((specialist) =>
-          store.save(
-            createReviewArtifactEnvelope(binding, {
-              kind: "report",
-              specialist,
-              report: { status: "no_findings", findings: [] },
-              evidence: [],
-            }),
-          ),
-        ),
-      );
-      expect(results.toSorted()).toEqual(["capacity", "stored"]);
-      const usage = await pool.query<{ bytes: string }>(
-        "SELECT SUM(encoded_bytes + reserved_bytes) AS bytes FROM review_run_artifacts WHERE work_item_id = $1",
-        [binding.workItemId],
-      );
-      expect(Number(usage.rows[0]?.bytes)).toBeLessThanOrEqual(REVIEW_ARTIFACT_BUDGET_BYTES);
-    });
-
-    it("reports capacity when a fresh artifact's dependency walk exceeds the budget", async () => {
-      const evidence: {
-        version: 1;
-        kind: "file_range";
-        path: string;
-        startLine: number;
-        endLine: number;
-        headSha: string;
-        contentHash: string;
-      }[] = [];
-      const reportWith = () =>
-        createReviewArtifactEnvelope(binding, {
-          kind: "report",
-          specialist: "correctness",
-          report: { status: "no_findings", findings: [] },
-          evidence,
-        });
-      const maxBytes = REVIEW_ARTIFACT_BUDGET_BYTES - 64;
-      let bytes = Buffer.byteLength(JSON.stringify(reportWith()), "utf8");
-      for (let segments = 400; segments > 0;) {
-        const read = {
-          version: 1 as const,
-          kind: "file_range" as const,
-          path: `src/${evidence.length}/${"segment/".repeat(segments)}file.ts`,
-          startLine: 1,
-          endLine: 1,
-          headSha: binding.headSha,
-          contentHash: "a".repeat(64),
-        };
-        const added = Buffer.byteLength(JSON.stringify(read), "utf8") + (evidence.length ? 1 : 0);
-        if (bytes + added <= maxBytes) {
-          evidence.push(read);
-          bytes += added;
-        } else segments = Math.floor(segments / 2);
-      }
-      const report = reportWith();
-      expect(Buffer.byteLength(JSON.stringify(report), "utf8")).toBe(bytes);
-      expect(await store.save(report)).toBe("stored");
-      const prepared = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "over-budget",
-        sequence: 0,
-        operationKey: "review:batch:over-budget",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [{ logicalKey: report.logicalKey, payloadHash: reviewArtifactHash(report) }],
-      });
-      expect(bytes + Buffer.byteLength(JSON.stringify(prepared), "utf8")).toBeGreaterThan(
-        REVIEW_ARTIFACT_BUDGET_BYTES,
-      );
-      expect(await store.save(prepared)).toBe("capacity");
-      expect(await store.load(report.logicalKey)).toEqual(report);
-      expect(
-        (
-          await pool.query("SELECT logical_key FROM review_run_artifacts WHERE work_item_id = $1", [
-            binding.workItemId,
-          ])
-        ).rows,
-      ).toEqual([{ logical_key: report.logicalKey }]);
-    });
   });
 
   it.each(["postgres", "fake"] as const)(
@@ -3544,12 +2925,10 @@ try {
         });
       }
       const mutate = vi.fn(async () => ({ commentId: 90 }));
-      const recover = vi.fn(async () =>
-        ((
-          pinnedReturn:
-            | ({ kind: "absent" } | { kind: "reconciled"; value: { commentId: number } })
-            | Promise<{ kind: "absent" } | { kind: "reconciled"; value: { commentId: number } }>,
-        ) => pinnedReturn)({ kind: "absent" }),
+      const recover = vi.fn(
+        async (): Promise<
+          { kind: "absent" } | { kind: "reconciled"; value: { commentId: number } }
+        > => ({ kind: "absent" }),
       );
       const params = {
         client: pool,
