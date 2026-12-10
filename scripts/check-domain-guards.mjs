@@ -35,13 +35,11 @@ const BANNED_PACKAGES = [
   },
   {
     name: "quickjs-emscripten",
-    reason:
-      "Workspace tools run directly with native parallel executionMode, without QuickJS Code Mode.",
+    reason: "Workspace Code Mode runs on native @earendil-works/pi-codemode without QuickJS.",
   },
   {
     name: "@jitl/quickjs-wasmfile-release-sync",
-    reason:
-      "Workspace tools run directly with native parallel executionMode, without QuickJS Code Mode.",
+    reason: "Workspace Code Mode runs on native @earendil-works/pi-codemode without QuickJS.",
   },
   {
     name: "@ff-labs/fff-node",

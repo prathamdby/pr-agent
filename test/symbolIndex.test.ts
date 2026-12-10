@@ -3,6 +3,7 @@ import {
   buildSymbolIndex,
   isIndexableSourcePath,
   querySymbolIndex,
+  querySymbolsInFile,
   symbolIndexStatus,
 } from "../src/prWorkspace/workspaceSearch.ts";
 import { formatSymbolIndexStatusLine } from "../src/prompts/orchestratorPrompt.ts";
@@ -85,5 +86,25 @@ describe("symbolIndex", () => {
     ]);
     expect(querySymbolIndex(index, "sym_05")).toEqual([]);
     expect(querySymbolIndex(index, "sym_10")).toEqual([]);
+  });
+
+  it("lists symbols per file in line order through querySymbolsInFile", async () => {
+    const index = await buildSymbolIndex(["src/a.ts", "src/b.ts"], async (path) => {
+      if (path === "src/a.ts") {
+        return ["export function first() {}", "const x = 1;", "export class Second {}"].join("\n");
+      }
+      if (path === "src/b.ts") return "export const helper = () => 1;\n";
+      return null;
+    });
+
+    const expected = [
+      { name: "first", line: 1, kind: "function" },
+      { name: "x", line: 2, kind: "variable" },
+      { name: "Second", line: 3, kind: "class" },
+    ];
+    expect(querySymbolsInFile(index, "src/a.ts")).toEqual(expected);
+    expect(querySymbolsInFile(index, "./src/a.ts")).toEqual(expected);
+    expect(querySymbolsInFile(index, "src/missing.ts")).toEqual([]);
+    expect(querySymbolsInFile(null, "src/a.ts")).toEqual([]);
   });
 });

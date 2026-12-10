@@ -27,6 +27,7 @@ import {
   renderOrchestratorReconTurn,
   renderOrchestratorBriefRepair,
   renderOrchestratorSummaryRepair,
+  appendBriefContextSlices,
   appendChangedFileSeed,
   formatReviewPathProfileBlock,
   formatCheckoutCoverageBlock,
@@ -98,6 +99,8 @@ import {
   createSubmitTriageState,
   createTriageWorkspaceToolState,
 } from "../src/agent/triage/triageRun.ts";
+import type { Tool as PiTool } from "@earendil-works/pi-ai";
+import { buildCodemodePiTool } from "../src/agent/runtime/codemode.ts";
 import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
 import {
   buildSubmitVerificationTool,
@@ -137,6 +140,11 @@ const emptyFindingInventory = buildFindingInventory({
 
 function unavailable(): never {
   throw new Error("Prompt inspection must not execute workspace, config, or provider actions");
+}
+
+function withCodemode(list: readonly PiTool[]): PiTool[] {
+  const codemode = buildCodemodePiTool(list);
+  return codemode ? [...list, codemode] : [...list];
 }
 
 async function dumpAll() {
@@ -193,7 +201,7 @@ async function dumpAll() {
     listCommittedDetails: () => [],
   };
   const local = buildWorkspaceTools(workspace.reader);
-  const specialist = [...local.piTools, buildSubmitFindingsReportPiTool()];
+  const specialist = withCodemode([...local.piTools, buildSubmitFindingsReportPiTool()]);
   const phaseRef = { current: "recon" } satisfies Parameters<typeof buildSpecialistBriefTool>[0];
   const ctx = {
     owner: "",
@@ -292,17 +300,17 @@ async function dumpAll() {
       security: specialist,
       quality: specialist,
       tests: specialist,
-      orchestrator: [
+      orchestrator: withCodemode([
         ...local.piTools,
         buildSpecialistBriefTool(phaseRef).piTool,
         thread,
         declareDuplicate,
         summary,
-      ],
-      ask: [...local.piTools],
-      description: [...local.piTools, description],
-      triage: [...triageWorkspace, triage],
-      verification: [...verificationWorkspace.piTools, verification],
+      ]),
+      ask: withCodemode([...local.piTools]),
+      description: withCodemode([...local.piTools, description]),
+      triage: withCodemode([...triageWorkspace, triage]),
+      verification: withCodemode([...verificationWorkspace.piTools, verification]),
       ciSummary: [],
       boundPolicyJudge: [],
     },
@@ -411,6 +419,14 @@ const sampleChangedFileSeed: ChangedFileSeed = {
     { path: "src/auth/session-next.ts", status: "renamed", oldPath: "src/auth/previous.ts" },
   ],
   listOmitted: 4,
+  diffs: [
+    {
+      path: "src/auth/session.ts",
+      headSha: "abc123",
+      diff: "@@ -10,2 +10,3 @@\n export function openSession() {\n+  return token;\n }",
+      truncated: false,
+    },
+  ],
   excerpts: [
     {
       path: "src/auth/session.ts",
@@ -418,6 +434,7 @@ const sampleChangedFileSeed: ChangedFileSeed = {
       tool: "changed_file_seed",
       startLine: 10,
       endLine: 12,
+      symbol: "openSession",
       content: "export function openSession() {\n  return token;\n}",
     },
   ],
@@ -463,6 +480,18 @@ const sampleBrief: SpecialistBrief = {
       area: "Sample area",
       files: ["src/auth/session.ts"],
       reason: "Sample reason.",
+      lenses: ["correctness", "security"],
+      anchors: [{ path: "src/auth/session.ts", startLine: 10, endLine: 12, symbol: "openSession" }],
+    },
+  ],
+  contextSlices: [
+    {
+      path: "src/auth/middleware.ts",
+      startLine: 1,
+      endLine: 3,
+      symbol: "requireSession",
+      why: "Caller middleware reading openSession output.",
+      lenses: ["security"],
     },
   ],
   fileMap: "src/auth/session.ts: sample",
@@ -702,11 +731,25 @@ function dumpUsers() {
       },
       "correctness",
     ),
-    briefSeeded: appendChangedFileSeed(
-      renderBriefMessage(sampleBrief, "correctness", {
-        pullRequestMetadata: { title: "Sample PR title", body: "Sample PR body." },
-      }),
-      sampleChangedFileSeed,
+    briefSeeded: appendBriefContextSlices(
+      appendChangedFileSeed(
+        renderBriefMessage(sampleBrief, "correctness", {
+          pullRequestMetadata: { title: "Sample PR title", body: "Sample PR body." },
+        }),
+        sampleChangedFileSeed,
+      ),
+      [
+        {
+          path: "src/auth/middleware.ts",
+          headSha: "abc123",
+          tool: "brief_context_slice",
+          startLine: 1,
+          endLine: 3,
+          symbol: "requireSession",
+          why: "Caller middleware reading openSession output.",
+          content: "export function requireSession() {\n  return openSession();\n}",
+        },
+      ],
     ),
   };
 }

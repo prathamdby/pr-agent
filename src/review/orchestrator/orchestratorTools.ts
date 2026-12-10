@@ -1,12 +1,17 @@
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import * as v from "valibot";
+import { isSensitivePath } from "../../agent/ask/askSafety.ts";
 import type { AgentRunnerToolExecutor } from "../../agent/providers.ts";
 import { safeEmitDecisionEvent } from "../../agent/runtime/agentEvents.ts";
 import type { PiSession } from "../../agent/runtime/types.ts";
 import { parseToolInput, toToolParameters } from "../../agent/tools/toolHelpers.ts";
 import type { GovernedReadWindow } from "../../agent/tools/workspaceToolset.ts";
 import { AppError, toAppError } from "../../errors/appError.ts";
+import type { PinnedRepositoryReader } from "../../prWorkspace/repositoryReader.ts";
 import {
+  BRIEF_SLICE_ANCHOR_PADDING_LINES,
+  BRIEF_SLICE_MAX_LINES,
+  BRIEF_SLICE_MAX_TOTAL_BYTES,
   JUDGMENT_EXCERPT_CONTEXT_LINES,
   JUDGMENT_EXCERPT_MAX_LINES,
   JUDGMENT_EXCERPT_MAX_TOTAL_BYTES,
@@ -15,7 +20,13 @@ import {
   REVIEW_SEVERITY_RANK,
 } from "../../settings/index.ts";
 import type { AsyncMutex } from "../../util/asyncMutex.ts";
-import type { DeliveredFileRead, EvidenceLedger } from "../evidenceLedger.ts";
+import {
+  normalizeEvidencePath,
+  recordDeliveredFileRead,
+  type DeliveredFileRead,
+  type EvidenceLedger,
+} from "../evidenceLedger.ts";
+import type { ChangedFileSeed } from "../run/reviewRunSetup.ts";
 import {
   MAX_OVERLAP_ROUNDS,
   reconcileObservation,
@@ -78,6 +89,7 @@ import {
   ledgerFindings,
   settleBefore,
   SKIPPABLE_SPECIALIST_IDS,
+  SPECIALIST_IDS,
   specialistReportSchema,
   type AcceptedFindingSlimReference,
   type AcceptedPlacement,
@@ -89,6 +101,37 @@ import {
   type SpecialistReport,
 } from "./orchestratorTypes.ts";
 
+export const briefCodeAnchorSchema = v.pipe(
+  v.object({
+    path: v.pipe(v.string(), v.minLength(1), v.maxLength(500)),
+    startLine: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+    endLine: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+    symbol: v.optional(v.pipe(v.string(), v.maxLength(160))),
+  }),
+  v.check((anchor) => anchor.endLine >= anchor.startLine, "endLine must be >= startLine."),
+);
+
+export const briefContextSliceSchema = v.pipe(
+  v.object({
+    path: v.pipe(v.string(), v.minLength(1), v.maxLength(500)),
+    startLine: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+    endLine: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+    symbol: v.optional(v.pipe(v.string(), v.maxLength(160))),
+    why: v.pipe(v.string(), v.minLength(1), v.maxLength(300)),
+    lenses: v.optional(
+      v.pipe(
+        v.array(v.picklist(SPECIALIST_IDS)),
+        v.minLength(1),
+        v.maxLength(SPECIALIST_IDS.length),
+      ),
+    ),
+  }),
+  v.check((slice) => slice.endLine >= slice.startLine, "endLine must be >= startLine."),
+);
+
+export type BriefCodeAnchor = v.InferOutput<typeof briefCodeAnchorSchema>;
+export type BriefContextSlice = v.InferOutput<typeof briefContextSliceSchema>;
+
 export const specialistBriefSchema = v.object({
   prIntent: v.pipe(v.string(), v.minLength(1), v.maxLength(2000)),
   architectureNotes: v.pipe(v.string(), v.maxLength(6000)),
@@ -98,6 +141,14 @@ export const specialistBriefSchema = v.object({
         area: v.pipe(v.string(), v.maxLength(200)),
         files: v.pipe(v.array(v.string()), v.maxLength(20)),
         reason: v.pipe(v.string(), v.maxLength(500)),
+        lenses: v.optional(
+          v.pipe(
+            v.array(v.picklist(SPECIALIST_IDS)),
+            v.minLength(1),
+            v.maxLength(SPECIALIST_IDS.length),
+          ),
+        ),
+        anchors: v.optional(v.pipe(v.array(briefCodeAnchorSchema), v.maxLength(8))),
       }),
     ),
     v.maxLength(12),
@@ -109,6 +160,7 @@ export const specialistBriefSchema = v.object({
     quality: v.pipe(v.string(), v.maxLength(1500)),
     tests: v.pipe(v.string(), v.maxLength(1500)),
   }),
+  contextSlices: v.optional(v.pipe(v.array(briefContextSliceSchema), v.maxLength(24))),
   skipSpecialists: v.optional(
     v.pipe(
       v.array(
@@ -147,7 +199,7 @@ export function buildSpecialistBriefTool(
   const piTool: PiTool = {
     name: "submit_specialist_brief",
     description:
-      "Submit the reconnaissance brief that every specialist receives. Call it once your investigation is done. Risk areas and focus notes are hypotheses for the specialists to verify, so name files and reasons rather than conclusions. A rejected call returns the validation error; fix the named fields and call again. Optional skipSpecialists names a security, quality, or tests lens the change gives nothing to check, each with a reason; correctness always runs.",
+      "Submit the reconnaissance brief that every specialist receives. Call it once your investigation is done. Risk areas and focus notes are hypotheses for the specialists to verify, so name concrete paths, line anchors, symbols, and owning lenses rather than conclusions. Use contextSlices to point at surrounding non-diff files (callers, interfaces, middleware, sibling copies, existing tests) by path and line range; the server opens those slices and any unseeded risk anchors verbatim into the targeted specialists' prompts and read ledgers. A rejected call returns the validation error; fix the named fields and call again. Optional skipSpecialists names a security, quality, or tests lens the change gives nothing to check, each with a reason; correctness always runs.",
     parameters: toToolParameters(specialistBriefSchema),
   };
   const executor: AgentRunnerToolExecutor = async (args) => {
@@ -540,6 +592,198 @@ export function slimAcceptedFindings(
     count,
     awaiting,
   };
+}
+
+export type MaterializedBriefSlice = DeliveredFileRead & {
+  readonly symbol?: string;
+  readonly why: string;
+};
+
+type SliceRequest = {
+  readonly path: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly symbol?: string;
+  readonly why: string;
+};
+
+function isRangeCoveredBySeedExcerpts(
+  excerpts: ChangedFileSeed["excerpts"],
+  normalizedPath: string,
+  startLine: number,
+  endLine: number,
+): boolean {
+  for (const excerpt of excerpts) {
+    if (normalizeEvidencePath(excerpt.path) !== normalizedPath) continue;
+    if (excerpt.startLine > startLine || excerpt.endLine < endLine) continue;
+    const clampedOverlap = excerpt.clampedLines?.some(
+      (line) => line >= startLine && line <= endLine,
+    );
+    if (!clampedOverlap) return true;
+  }
+  return false;
+}
+
+function mergeSliceRequests(
+  requests: readonly SliceRequest[],
+  maxLinesPerSlice: number,
+): SliceRequest[] {
+  const pathOrder: string[] = [];
+  const byPath = new Map<string, SliceRequest[]>();
+  for (const request of requests) {
+    let bucket = byPath.get(request.path);
+    if (!bucket) {
+      bucket = [];
+      byPath.set(request.path, bucket);
+      pathOrder.push(request.path);
+    }
+    bucket.push(request);
+  }
+
+  const mergedAll: SliceRequest[] = [];
+  for (const path of pathOrder) {
+    const sorted = (byPath.get(path) ?? []).toSorted(
+      (a, b) => a.startLine - b.startLine || a.endLine - b.endLine,
+    );
+    const merged: SliceRequest[] = [];
+    for (const item of sorted) {
+      const prev = merged.at(-1);
+      if (
+        prev != null &&
+        item.startLine <= prev.endLine + BRIEF_SLICE_ANCHOR_PADDING_LINES &&
+        Math.max(prev.endLine, item.endLine) - prev.startLine + 1 <= maxLinesPerSlice
+      ) {
+        const whyParts = [...new Set([prev.why, item.why])];
+        const joinedWhy = whyParts.join("; ");
+        const why = joinedWhy.length <= 300 ? joinedWhy : prev.why;
+        const symbol = prev.symbol ?? item.symbol;
+        merged[merged.length - 1] = {
+          path,
+          startLine: prev.startLine,
+          endLine: Math.max(prev.endLine, item.endLine),
+          why,
+          ...(symbol != null ? { symbol } : {}),
+        };
+      } else {
+        merged.push(item);
+      }
+    }
+    mergedAll.push(...merged);
+  }
+  return mergedAll;
+}
+
+export async function materializeBriefContextSlices(params: {
+  readonly brief: SpecialistBrief;
+  readonly specialist: SpecialistId;
+  readonly changedFileSeed: ChangedFileSeed;
+  readonly reader: Pick<PinnedRepositoryReader, "isPathInCheckout" | "changedFileByPath">;
+  readonly read: (window: GovernedReadWindow) => Promise<DeliveredFileRead | null>;
+  readonly headSha: string;
+  readonly maxLinesPerSlice?: number;
+  readonly maxTotalBytes?: number;
+}): Promise<MaterializedBriefSlice[]> {
+  const maxLinesPerSlice = params.maxLinesPerSlice ?? BRIEF_SLICE_MAX_LINES;
+  const maxTotalBytes = params.maxTotalBytes ?? BRIEF_SLICE_MAX_TOTAL_BYTES;
+  if (maxLinesPerSlice <= 0 || maxTotalBytes <= 0) return [];
+
+  const candidates: SliceRequest[] = [];
+  const pushCandidate = (raw: {
+    readonly path: string;
+    readonly startLine: number;
+    readonly endLine: number;
+    readonly symbol?: string;
+    readonly why: string;
+    readonly padNarrow?: boolean;
+  }) => {
+    const normalized = normalizeEvidencePath(raw.path.trim());
+    if (
+      normalized.length === 0 ||
+      isSensitivePath(normalized) ||
+      params.reader.changedFileByPath.get(normalized)?.status === "deleted" ||
+      !params.reader.isPathInCheckout(normalized)
+    ) {
+      return;
+    }
+    let startLine = Math.max(1, raw.startLine);
+    let endLine = Math.max(startLine, raw.endLine);
+    if (raw.padNarrow && endLine - startLine + 1 <= BRIEF_SLICE_ANCHOR_PADDING_LINES) {
+      startLine = Math.max(1, startLine - BRIEF_SLICE_ANCHOR_PADDING_LINES);
+      endLine += BRIEF_SLICE_ANCHOR_PADDING_LINES;
+    }
+    endLine = Math.min(endLine, startLine + maxLinesPerSlice - 1);
+    if (
+      isRangeCoveredBySeedExcerpts(params.changedFileSeed.excerpts, normalized, startLine, endLine)
+    ) {
+      return;
+    }
+    const symbol = raw.symbol?.trim();
+    const why = raw.why.trim() || "Referenced by reconnaissance.";
+    candidates.push({
+      path: normalized,
+      startLine,
+      endLine,
+      why,
+      ...(symbol != null && symbol.length > 0 ? { symbol } : {}),
+    });
+  };
+
+  for (const slice of params.brief.contextSlices ?? []) {
+    if (slice.lenses != null && !slice.lenses.includes(params.specialist)) continue;
+    pushCandidate(slice);
+  }
+  for (const risk of params.brief.riskAreas) {
+    if (risk.anchors == null || risk.anchors.length === 0) continue;
+    if (risk.lenses != null && !risk.lenses.includes(params.specialist)) continue;
+    for (const anchor of risk.anchors) {
+      pushCandidate({ ...anchor, why: risk.area, padNarrow: true });
+    }
+  }
+
+  const merged = mergeSliceRequests(candidates, maxLinesPerSlice);
+  const slices: MaterializedBriefSlice[] = [];
+  let remainingBytes = maxTotalBytes;
+
+  for (const request of merged) {
+    if (remainingBytes <= 0) break;
+    const delivered = await params
+      .read({
+        path: request.path,
+        startLine: request.startLine,
+        endLine: request.endLine,
+        headSha: params.headSha,
+        allowLineWindowTruncation: true,
+      })
+      .catch(() => null);
+    if (delivered == null || delivered.content.length === 0) continue;
+    if (
+      isRangeCoveredBySeedExcerpts(
+        params.changedFileSeed.excerpts,
+        request.path,
+        delivered.startLine,
+        delivered.endLine,
+      )
+    ) {
+      continue;
+    }
+    const bytes = Buffer.byteLength(delivered.content, "utf8");
+    if (bytes > remainingBytes) continue;
+    remainingBytes -= bytes;
+    slices.push({
+      ...delivered,
+      tool: "brief_context_slice",
+      why: request.why,
+      ...(request.symbol != null ? { symbol: request.symbol } : {}),
+    });
+  }
+  return slices;
+}
+
+export function recordMaterializedBriefSlices(
+  ledger: EvidenceLedger,
+  slices: readonly MaterializedBriefSlice[],
+) {
+  for (const slice of slices) recordDeliveredFileRead(ledger, slice);
 }
 
 export type CitedExcerpt = {

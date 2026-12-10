@@ -24,7 +24,9 @@ import type { CachedPrDiffIndex } from "./reviewDiffIndex.ts";
 import {
   createWorkspaceSearch,
   querySymbolIndex,
+  querySymbolsInFile,
   symbolIndexStatus,
+  type PathSymbolEntry,
   type SymbolIndex,
   type SymbolIndexEntry,
   type SymbolIndexStatus,
@@ -138,6 +140,7 @@ export type PinnedRepositoryReader = RepositoryReader & {
   readonly getCoverage: () => CheckoutCoverage;
   readonly findFiles: (params: WorkspaceFileSearchParams) => Promise<WorkspaceFileSearchResult>;
   readonly lookupSymbol: (name: string, maxResults?: number) => readonly SymbolIndexEntry[];
+  readonly lookupSymbolsInFile?: (path: string) => readonly PathSymbolEntry[];
   readonly getSymbolIndexStatus: () => SymbolIndexStatus;
 };
 
@@ -757,6 +760,7 @@ export function createPinnedRepositoryReader(params: {
       findFiles: workspaceSearch.findFiles,
       lookupSymbol: (name, maxResults = LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS) =>
         querySymbolIndex(symbolIndex, name, maxResults),
+      lookupSymbolsInFile: (path) => querySymbolsInFile(symbolIndex, path),
       getSymbolIndexStatus: () => symbolIndexStatus(symbolIndex),
     },
     dispose: () => {

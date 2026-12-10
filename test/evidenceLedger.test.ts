@@ -18,6 +18,7 @@ import {
   unreadChangedPaths,
 } from "../src/review/evidenceLedger.ts";
 import { buildChangedFileSeed, recordChangedFileSeed } from "../src/review/run/reviewRunSetup.ts";
+import { recordMaterializedBriefSlices } from "../src/review/orchestrator/orchestratorTools.ts";
 
 describe("evidenceLedger", () => {
   const headSha = "a".repeat(40);
@@ -287,6 +288,98 @@ describe("evidenceLedger", () => {
       await writeFile(join(root, path), "alpha line\nbeta changed\n");
       expect(
         await revalidateEvidenceDescriptors(createEvidenceLedger(headSha), [descriptor], read),
+      ).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("records seeded diffs and materialized brief context slices into the ledger", async () => {
+    const root = await mkdtemp(join(tmpdir(), "brief-slice-evidence-"));
+    const path = "src/caller.ts";
+    const original = "line one\nline two\nline three\n";
+    try {
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), original);
+      const changedFiles = [{ path, status: "modified" as const }];
+      const checkoutPaths = new Set([path]);
+      const reader = {
+        ...createWritableRepositoryReader(root),
+        headSha,
+        changedFiles,
+        changedFileByPath: new Map(changedFiles.map((file) => [file.path, file])),
+        checkoutPaths,
+        sortedCheckoutPaths: [path],
+        checkoutMode: "full" as const,
+        diffIndex: { files: new Map(), truncated: false, listPullRequestFilesIngested: false },
+        stats: { truncated: false, totalChanges: 1, fileCount: 1 },
+        getDiffForPath: async () => ({
+          availability: "available" as const,
+          reason: null,
+          diff: "@@ -1,2 +1,3 @@\n line one\n+line two\n line three\n",
+        }),
+        getBlameForPath: async () => "",
+        isPathInCheckout: (candidate: string) => checkoutPaths.has(candidate),
+        getCoverage: () =>
+          buildCheckoutCoverage({
+            checkoutMode: "full",
+            checkoutPaths,
+            changedFiles,
+            stats: { truncated: false },
+          }),
+        findFiles: async () => ({ paths: [], truncated: false }),
+        lookupSymbol: () => [],
+        getSymbolIndexStatus: () => ({ available: false as const }),
+      };
+      const read = createGovernedReviewEvidenceReader(reader, headSha);
+      const ledger = createEvidenceLedger(headSha);
+      recordChangedFileSeed(ledger, {
+        files: changedFiles,
+        listOmitted: 0,
+        diffs: [
+          {
+            path,
+            headSha,
+            diff: "@@ -1,2 +1,3 @@\n line one\n+line two\n line three\n",
+            truncated: false,
+          },
+        ],
+        excerpts: [],
+      });
+      expect(ledger.hasOpened(path)).toBe(true);
+      expect(ledger.covers(path, 1, 3)).toBe(true);
+      expect(ledger.snapshot().some((entry) => entry.tool === "changed_file_diff_seed")).toBe(true);
+
+      const sliceLedger = createEvidenceLedger(headSha);
+      recordMaterializedBriefSlices(sliceLedger, [
+        {
+          path,
+          headSha,
+          tool: "brief_context_slice",
+          startLine: 1,
+          endLine: 2,
+          why: "Caller lines.",
+          content: "line one\nline two",
+        },
+      ]);
+      const descriptor = sliceLedger.snapshot()[0]?.descriptor;
+      expect(sliceLedger.covers(path, 1, 2)).toBe(true);
+      const revalidateRead = (entry: Parameters<typeof read>[0]) =>
+        read({ ...entry, allowLineWindowTruncation: true });
+      expect(
+        await revalidateEvidenceDescriptors(
+          createEvidenceLedger(headSha),
+          [descriptor],
+          revalidateRead,
+        ),
+      ).toBe(true);
+      await writeFile(join(root, path), "line one\nline mutated\nline three\n");
+      expect(
+        await revalidateEvidenceDescriptors(
+          createEvidenceLedger(headSha),
+          [descriptor],
+          revalidateRead,
+        ),
       ).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });

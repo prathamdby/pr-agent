@@ -114,7 +114,7 @@ A replacement review keeps the progress comment. A late tick from the earlier ru
 
 On shutdown the worker stops taking jobs, waits briefly for in-flight work to record an outcome, and exits. Work that outlives that window is recovered by a later worker. The bounds are `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` and `SHUTDOWN_SETTLE_TIMEOUT_MS`. Compose sets `stop_grace_period: 40s` on web and worker.
 
-Sessions keep computation in memory. The upgrade drops unused saved-session tables and keeps work items, leases, intents, publish records, and agent events. Upgrade the workers together before you resume work. Old worker code cannot read a database that has already dropped those tables. The Pi packages stay pinned at `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai` 1.0.0. Drain the workers, then switch them together.
+Sessions keep computation in memory. The upgrade drops unused saved-session tables and keeps work items, leases, intents, publish records, and agent events. Upgrade the workers together before you resume work. Old worker code cannot read a database that has already dropped those tables. The Pi packages stay pinned at `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai`, and `@earendil-works/pi-codemode` 1.8.0. Drain the workers, then switch them together.
 
 ## Large PRs and GitHub rate limits
 
@@ -309,7 +309,7 @@ The rest of this section is what gets redacted, and which log fields you can que
 
 ## Agent session upgrade
 
-Session behavior, migration 036, and the Pi 1.0.0 pin are in [If a run is interrupted](#if-a-run-is-interrupted). Snapshot env keys are ignored. A capped submit repair keeps its last validation error. Compaction framing and token estimates stay in the process. The pin has no migration. Roll back by draining the workers and restoring the previous image. An in-flight session is in memory and does not need a data repair.
+Session behavior, migration 036, and the Pi 1.8.0 pin are in [If a run is interrupted](#if-a-run-is-interrupted). Snapshot env keys are ignored. A capped submit repair keeps its last validation error. Compaction framing and token estimates stay in the process. The pin has no migration. Roll back by draining the workers and restoring the previous image. An in-flight session is in memory and does not need a data repair.
 
 ## Review reliability rollout
 

@@ -1320,6 +1320,43 @@ describe("local workspace tools", () => {
     }
   });
 
+  it("skips evidenceLedger writes when workspace tools execute nested inside codemode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-tools-codemode-evidence-"));
+    try {
+      await writeWorkspaceFiles(root, { "src/changed.ts": "line1\nline2\nline3\n" });
+      const patch = ["@@ -1,1 +1,3 @@", " line1", "+line2", "+line3"].join("\n");
+      const workspace = mockWorkspace(root, ["src/changed.ts"], {
+        getDiffForPath: async () => ({ availability: "available", reason: null, diff: patch }),
+      });
+      const evidenceLedger = createTestEvidenceLedger("deadbeef");
+      const { executors } = buildWorkspaceTools(workspace.reader, {
+        limits: testLimits(),
+        evidenceLedger,
+        headSha: "deadbeef",
+      });
+      const nestedCtx = {
+        signal: new AbortController().signal,
+        toolCallId: "call:cm:1",
+        nestedInCodemode: true,
+      };
+
+      await executors.readWorkspaceFile?.(
+        { path: "src/changed.ts", startLine: 1, maxLines: 5 },
+        nestedCtx,
+      );
+      await executors.getWorkspaceDiff?.({ path: "src/changed.ts" }, nestedCtx);
+
+      expect(evidenceLedger.snapshot()).toHaveLength(0);
+      expect(evidenceLedger.covers("src/changed.ts", 1, 3)).toBe(false);
+
+      await executors.readWorkspaceFile?.({ path: "src/changed.ts", startLine: 1, maxLines: 5 });
+
+      expect(evidenceLedger.covers("src/changed.ts", 1, 3)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("readWorkspaceFile includes coverage when path is missing from checkout", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-tools-"));
     try {

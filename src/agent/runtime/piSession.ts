@@ -22,6 +22,7 @@ import {
   type Tool as PiTool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
 import { AppError, errorMessage, toAppError, type AppErrorCode } from "../../errors/appError.ts";
 import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../../prompts/shared.ts";
 import {
@@ -41,6 +42,7 @@ import {
   type TurnEnd,
 } from "../providers.ts";
 import { createSanitizedEventSink } from "./agentEvents.ts";
+import { createCodemodeAgentTool } from "./codemode.ts";
 import { createSessionCompaction, dropTrailingErrorAssistant } from "./compaction.ts";
 import { createSessionModels } from "./modelsCatalog.ts";
 import {
@@ -541,6 +543,24 @@ function usagePayload(u: ReturnType<typeof exactUsageFromProviderUsage>) {
     : {};
 }
 
+const activeSessionCacheIds = new Map<string, number>();
+
+function retainSessionCacheId(sessionCacheId: string): void {
+  activeSessionCacheIds.set(sessionCacheId, (activeSessionCacheIds.get(sessionCacheId) ?? 0) + 1);
+}
+
+function releaseSessionCacheId(sessionCacheId: string): void {
+  const remaining = (activeSessionCacheIds.get(sessionCacheId) ?? 1) - 1;
+  if (remaining > 0) {
+    activeSessionCacheIds.set(sessionCacheId, remaining);
+    return;
+  }
+  activeSessionCacheIds.delete(sessionCacheId);
+  try {
+    cleanupSessionResources(sessionCacheId);
+  } catch {}
+}
+
 export async function createPiSession(params: PiSessionCreateParams): Promise<PiSession> {
   const sessionId = randomUUID();
   let traceSpanId: string | undefined;
@@ -606,18 +626,26 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         }
       : {}),
   });
-  const trace = createSessionTrace(params, model, sessionId, getAttempts);
-  const tools = toCoreTools(
-    params.tools,
-    params.executors,
-    params.hostSignal,
-    params.refreshBeforeTool,
-  );
+  retainSessionCacheId(sessionCacheId);
+  const codemodeHandle = createCodemodeAgentTool({
+    tools: params.tools,
+    executors: params.executors,
+    hostSignal: params.hostSignal,
+    refreshBeforeTool: params.refreshBeforeTool,
+    timeoutMs: params.cfg.provider.promptTimeoutMs,
+  });
+  const traceTools = codemodeHandle ? [...params.tools, codemodeHandle.piTool] : params.tools;
+  const trace = createSessionTrace(params, model, sessionId, getAttempts, traceTools);
+  const tools = [
+    ...toCoreTools(params.tools, params.executors, params.hostSignal, params.refreshBeforeTool),
+    ...(codemodeHandle ? [codemodeHandle.agentTool] : []),
+  ];
 
   let abortPromise: Promise<void> | undefined;
   const abort = (): Promise<void> => {
     abortPromise ??= (async () => {
       sessionAbort.abort();
+      await codemodeHandle?.closeActive();
       emitSession({
         kind: "cancellation",
         role: params.role,
@@ -628,6 +656,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     })();
     return abortPromise;
   };
+  let disposed = false;
 
   return {
     role: params.role,
@@ -958,8 +987,12 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     },
     abort,
     async dispose() {
+      if (disposed) return;
+      disposed = true;
       sessionAbort.abort();
+      await codemodeHandle?.closeActive();
       trace.dispose();
+      releaseSessionCacheId(sessionCacheId);
     },
   };
 }
