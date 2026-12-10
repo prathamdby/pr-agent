@@ -238,6 +238,7 @@ export function compactionPolicyForRole(role: AgentSessionRole): CompactionPolic
 }
 
 export const SEQUENTIAL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "codemode",
   "submit_findings_report",
   "submit_specialist_brief",
   "publish_thread",

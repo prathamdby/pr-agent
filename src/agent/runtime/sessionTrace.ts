@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
-import { contentText, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import {
+  contentText,
+  type Api,
+  type AssistantMessage,
+  type Model,
+  type Tool as PiTool,
+} from "@earendil-works/pi-ai";
 import { isPlainObject } from "../../util/typeGuards.ts";
 import { logWarn } from "../../evlog.ts";
 import {
@@ -70,13 +76,14 @@ function createRecording(
   model: Model<Api>,
   sessionId: string,
   getAttempts: () => number,
+  registeredTools: readonly PiTool[] = params.tools,
 ) {
   const opened = openTraceSession({ provider: model.provider, model: model.id });
   if (!opened) return undefined;
   const recording: TraceHandle = opened;
   const role = params.traceRole ?? params.role;
   const specialist = params.specialistId;
-  const toolDefs = params.tools.map(({ name, description, parameters }) => ({
+  const toolDefs = registeredTools.map(({ name, description, parameters }) => ({
     type: "function" as const,
     function: {
       name,
@@ -230,7 +237,9 @@ function createRecording(
 
   function usageFields(message: AssistantMessage) {
     const exact = exactUsageFromProviderUsage(message.usage);
-    const catalogPriced = Object.values(model.cost).some((c) => Number.isFinite(c) && c > 0);
+    const catalogPriced = Object.values(model.cost).some(
+      (c) => typeof c === "number" && Number.isFinite(c) && c > 0,
+    );
     const cost = message.usage.cost.total;
     const status: TraceStatus =
       message.stopReason === "aborted"
@@ -329,6 +338,12 @@ function createRecording(
     const now = Date.now();
     toolMs += now - tool.startedAt;
     const output = result === undefined ? { status, ...(error != null ? { error } : {}) } : result;
+    const hostCalls =
+      isPlainObject(result) &&
+      isPlainObject(result.details) &&
+      Array.isArray(result.details.hostCalls)
+        ? result.details.hostCalls
+        : undefined;
     const redactedArgs = recording.redact(tool.args);
     const body: ToolBody = {
       name: tool.name,
@@ -357,6 +372,7 @@ function createRecording(
       ...identity(tool.phase),
       inputState: body.input,
       outputState: body.output,
+      ...(hostCalls !== undefined ? { hostCalls } : {}),
       extra: { ...tool.extra, input_sha256: body.input_sha256 },
     });
   }
@@ -445,7 +461,7 @@ function createRecording(
         }
       }
       if (event.type === "tool_execution_start") {
-        const known = params.tools.find((d) => d.name === event.toolName)?.name;
+        const known = registeredTools.find((d) => d.name === event.toolName)?.name;
         const tool: OpenTool = {
           id: randomUUID(),
           startedAt: Date.now(),
@@ -578,6 +594,14 @@ function createRecording(
 
 function toolFailure(result: unknown, isError: boolean) {
   let error = isError ? (plainError(result) ?? "tool_error") : undefined;
+  if (
+    error == null &&
+    isPlainObject(result) &&
+    isPlainObject(result.details) &&
+    result.details.ok === false
+  ) {
+    error = typeof result.details.error === "string" ? result.details.error : "tool_error";
+  }
   const parts: readonly unknown[] =
     isPlainObject(result) && Array.isArray(result.content) ? result.content : [];
   for (const part of parts) {
@@ -638,8 +662,11 @@ export function createSessionTrace(
   model: Model<Api>,
   sessionId: string,
   getAttempts: () => number,
+  registeredTools: readonly PiTool[] = params.tools,
 ): SessionTrace {
-  const recording = observe(() => createRecording(params, model, sessionId, getAttempts));
+  const recording = observe(() =>
+    createRecording(params, model, sessionId, getAttempts, registeredTools),
+  );
   if (!recording) return noTrace;
   return {
     addSecret: protect(recording.addSecret),

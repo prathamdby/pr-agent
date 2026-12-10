@@ -151,7 +151,7 @@ export const APP_ERROR_KINDS = {
     "models_json_unknown_provider_no_catalog",
     "models_json_unresolvable_api",
   ],
-  tool: ["input_validation_failed", "submit_rejected"],
+  tool: ["codemode_worker_busy", "input_validation_failed", "submit_rejected"],
   triage: [
     "cancelled",
     "closed_pull_request",

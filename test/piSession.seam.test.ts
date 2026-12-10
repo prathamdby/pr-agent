@@ -4,6 +4,7 @@ import {
   createAssistantMessageEventStream,
   getCurrentTools,
   type AssistantMessage,
+  type Tool as PiTool,
   type ToolCall,
 } from "@earendil-works/pi-ai";
 import { makeTestConfig } from "./helpers/config.ts";
@@ -13,6 +14,12 @@ import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts
 import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { MAX_TOOL_ROUNDS_DESCRIBE, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
+import {
+  buildCodemodePiTool,
+  CODEMODE_TOOL_NAME,
+  createCodemodeAgentTool,
+  type CodemodeToolDetails,
+} from "../src/agent/runtime/codemode.ts";
 
 const runAgentLoop = vi.hoisted(() => vi.fn());
 const realAgentLoop = vi.hoisted(
@@ -942,5 +949,236 @@ describe("description run tool budget", () => {
           ? [{ tool: "listChangedFiles", text: "Tool listChangedFiles not found" }]
           : [],
     );
+  });
+});
+
+describe("native Pi codemode runtime", () => {
+  const sampleTools: readonly PiTool[] = [
+    {
+      name: "listChangedFiles",
+      description: "List changed files in the PR.",
+      parameters: {
+        type: "object",
+        properties: { maxResults: { type: "integer" } },
+      },
+    },
+    {
+      name: "readWorkspaceFile",
+      description: "Read a file from the workspace.",
+      parameters: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string" },
+          startLine: { type: "integer" },
+          endLine: { type: "integer" },
+        },
+      },
+    },
+    {
+      name: "editWorkspaceFile",
+      description: "Mutate a workspace file.",
+      parameters: { type: "object" },
+    },
+    {
+      name: "publish_thread",
+      description: "Publish an inline thread.",
+      parameters: { type: "object" },
+    },
+  ];
+
+  it("omits codemode when no read-only workspace tools are present or codemode already exists", () => {
+    expect(buildCodemodePiTool([])).toBeUndefined();
+    expect(
+      buildCodemodePiTool([
+        { name: "publish_thread", description: "publish", parameters: { type: "object" } },
+      ]),
+    ).toBeUndefined();
+    expect(
+      buildCodemodePiTool([
+        ...sampleTools,
+        { name: CODEMODE_TOOL_NAME, description: "existing", parameters: { type: "object" } },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it("declares only read-only workspace tools and excludes mutation and submit tools", () => {
+    const piTool = buildCodemodePiTool(sampleTools);
+    expect(piTool).toBeDefined();
+    expect(piTool?.name).toBe(CODEMODE_TOOL_NAME);
+    expect(piTool?.description).toContain("listChangedFiles(");
+    expect(piTool?.description).toContain("readWorkspaceFile(");
+    expect(piTool?.description).not.toContain("editWorkspaceFile");
+    expect(piTool?.description).not.toContain("publish_thread");
+  });
+
+  it("executes batched async reads in the codemode sandbox, invokes refreshBeforeTool, and records hostCalls", async () => {
+    const refreshed: string[] = [];
+    const seenToolCallIds: string[] = [];
+    const handle = createCodemodeAgentTool({
+      tools: sampleTools,
+      refreshBeforeTool: async (name) => {
+        refreshed.push(name);
+      },
+      executors: {
+        listChangedFiles: async (_args, ctx) => {
+          seenToolCallIds.push(ctx?.toolCallId ?? "");
+          return {
+            files: [
+              { path: "src/a.ts", status: "modified", presentInCheckout: true },
+              { path: "src/b.ts", status: "added", presentInCheckout: true },
+            ],
+            total: 2,
+            truncated: false,
+            headSha: "abc123",
+            continuation: null,
+          };
+        },
+        readWorkspaceFile: async (args, ctx) => {
+          seenToolCallIds.push(ctx?.toolCallId ?? "");
+          const path = String(args.path ?? "");
+          return {
+            path,
+            content: path === "src/a.ts" ? "export const a = 1;" : "export const b = 2;",
+            startLine: 1,
+            endLine: 1,
+          };
+        },
+      },
+    });
+    expect(handle).toBeDefined();
+
+    const result = await handle!.agentTool.execute("call-1", {
+      code: `
+        const listed = await tools.listChangedFiles({});
+        const files = await Promise.all(
+          listed.files.map((f) => tools.readWorkspaceFile({ path: f.path })),
+        );
+        text(files.map((f) => f.path + ":" + f.content).join("\\n"));
+        return { count: files.length };
+      `,
+    });
+
+    const textBlock = result.content[0];
+    expect(textBlock?.type).toBe("text");
+    if (textBlock?.type === "text") {
+      expect(textBlock.text).toContain("src/a.ts:export const a = 1;");
+      expect(textBlock.text).toContain("src/b.ts:export const b = 2;");
+      expect(textBlock.text).toContain('{"count":2}');
+    }
+    const details = result.details as CodemodeToolDetails;
+    expect(details.ok).toBe(true);
+    expect(details.nestedCallCount).toBe(3);
+    expect(details.hostCalls.map((c) => c.name)).toEqual([
+      "listChangedFiles",
+      "readWorkspaceFile",
+      "readWorkspaceFile",
+    ]);
+    expect(details.hostCalls.every((c) => c.ok)).toBe(true);
+    expect(refreshed).toEqual(["listChangedFiles", "readWorkspaceFile", "readWorkspaceFile"]);
+    expect(seenToolCallIds).toEqual(["call-1:cm:1", "call-1:cm:2", "call-1:cm:3"]);
+    await handle!.closeActive();
+  });
+
+  it("persists store() values across calls on success and discards them on script error", async () => {
+    const handle = createCodemodeAgentTool({
+      tools: [sampleTools[0]!],
+      executors: {
+        listChangedFiles: async () => ({
+          files: [{ path: "src/x.ts", status: "modified", presentInCheckout: true }],
+          total: 1,
+          truncated: false,
+          headSha: "deadbeef",
+          continuation: null,
+        }),
+      },
+    });
+    expect(handle).toBeDefined();
+    expect(handle!.agentTool.executionMode).toBe("sequential");
+
+    const first = await handle!.agentTool.execute("c1", {
+      code: `
+        const listed = await tools.listChangedFiles({});
+        store("paths", listed.files.map((f) => f.path));
+        return "saved";
+      `,
+    });
+    expect((first.details as CodemodeToolDetails).ok).toBe(true);
+
+    const failed = await handle!.agentTool.execute("c2", {
+      code: `
+        await tools.listChangedFiles({});
+        store("paths", ["corrupted"]);
+        throw new Error("boom");
+      `,
+    });
+    const failedDetails = failed.details as CodemodeToolDetails;
+    expect(failed.isError).toBe(true);
+    expect(failedDetails.ok).toBe(false);
+    expect(failedDetails.error).toContain("boom");
+    expect(failedDetails.hostCalls).toHaveLength(1);
+
+    const third = await handle!.agentTool.execute("c3", {
+      code: `return load("paths");`,
+    });
+    const textBlock = third.content[0];
+    expect(textBlock?.type === "text" && textBlock.text).toBe('["src/x.ts"]');
+    await handle!.closeActive();
+  });
+
+  it("enforces the nested call ceiling and truncates oversized output", async () => {
+    const spy = vi.fn(async () => ({
+      files: [],
+      total: 0,
+      truncated: false,
+      headSha: "abc",
+      continuation: null,
+    }));
+    const handle = createCodemodeAgentTool({
+      tools: [sampleTools[0]!],
+      executors: { listChangedFiles: spy },
+    });
+    expect(handle).toBeDefined();
+
+    const limited = await handle!.agentTool.execute("c-limit", {
+      code: `
+        for (let i = 0; i < 70; i += 1) {
+          await tools.listChangedFiles({});
+        }
+      `,
+    });
+    const limitedDetails = limited.details as CodemodeToolDetails;
+    expect(limitedDetails.ok).toBe(false);
+    expect(limitedDetails.error).toContain("nested call limit");
+    expect(spy).toHaveBeenCalledTimes(64);
+
+    const big = await handle!.agentTool.execute("c-big", {
+      code: `text("a".repeat(40_000));`,
+    });
+    const bigText = big.content[0];
+    expect(bigText?.type).toBe("text");
+    if (bigText?.type === "text") {
+      expect(bigText.text).toContain("[truncated: 40000 total chars");
+      expect(bigText.text.length).toBeLessThan(33_000);
+    }
+    await handle!.closeActive();
+  });
+
+  it("rejects empty code and respects host abort signals", async () => {
+    const handle = createCodemodeAgentTool({
+      tools: [sampleTools[0]!],
+      executors: { listChangedFiles: async () => ({ files: [] }) },
+    });
+    expect(handle).toBeDefined();
+
+    await expect(handle!.agentTool.execute("c-empty", { code: "   " })).rejects.toThrow(
+      "non-empty JavaScript",
+    );
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      handle!.agentTool.execute("c-abort", { code: "return 1;" }, controller.signal),
+    ).rejects.toThrow();
   });
 });

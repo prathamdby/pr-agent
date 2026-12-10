@@ -98,6 +98,8 @@ import {
   createSubmitTriageState,
   createTriageWorkspaceToolState,
 } from "../src/agent/triage/triageRun.ts";
+import type { Tool as PiTool } from "@earendil-works/pi-ai";
+import { buildCodemodePiTool } from "../src/agent/runtime/codemode.ts";
 import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
 import {
   buildSubmitVerificationTool,
@@ -137,6 +139,11 @@ const emptyFindingInventory = buildFindingInventory({
 
 function unavailable(): never {
   throw new Error("Prompt inspection must not execute workspace, config, or provider actions");
+}
+
+function withCodemode(list: readonly PiTool[]): PiTool[] {
+  const codemode = buildCodemodePiTool(list);
+  return codemode ? [...list, codemode] : [...list];
 }
 
 async function dumpAll() {
@@ -193,7 +200,7 @@ async function dumpAll() {
     listCommittedDetails: () => [],
   };
   const local = buildWorkspaceTools(workspace.reader);
-  const specialist = [...local.piTools, buildSubmitFindingsReportPiTool()];
+  const specialist = withCodemode([...local.piTools, buildSubmitFindingsReportPiTool()]);
   const phaseRef = { current: "recon" } satisfies Parameters<typeof buildSpecialistBriefTool>[0];
   const ctx = {
     owner: "",
@@ -292,17 +299,17 @@ async function dumpAll() {
       security: specialist,
       quality: specialist,
       tests: specialist,
-      orchestrator: [
+      orchestrator: withCodemode([
         ...local.piTools,
         buildSpecialistBriefTool(phaseRef).piTool,
         thread,
         declareDuplicate,
         summary,
-      ],
-      ask: [...local.piTools],
-      description: [...local.piTools, description],
-      triage: [...triageWorkspace, triage],
-      verification: [...verificationWorkspace.piTools, verification],
+      ]),
+      ask: withCodemode([...local.piTools]),
+      description: withCodemode([...local.piTools, description]),
+      triage: withCodemode([...triageWorkspace, triage]),
+      verification: withCodemode([...verificationWorkspace.piTools, verification]),
       ciSummary: [],
       boundPolicyJudge: [],
     },
