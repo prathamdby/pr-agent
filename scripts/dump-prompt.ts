@@ -27,6 +27,7 @@ import {
   renderOrchestratorReconTurn,
   renderOrchestratorBriefRepair,
   renderOrchestratorSummaryRepair,
+  appendBriefContextSlices,
   appendChangedFileSeed,
   formatReviewPathProfileBlock,
   formatCheckoutCoverageBlock,
@@ -418,6 +419,14 @@ const sampleChangedFileSeed: ChangedFileSeed = {
     { path: "src/auth/session-next.ts", status: "renamed", oldPath: "src/auth/previous.ts" },
   ],
   listOmitted: 4,
+  diffs: [
+    {
+      path: "src/auth/session.ts",
+      headSha: "abc123",
+      diff: "@@ -10,2 +10,3 @@\n export function openSession() {\n+  return token;\n }",
+      truncated: false,
+    },
+  ],
   excerpts: [
     {
       path: "src/auth/session.ts",
@@ -425,6 +434,7 @@ const sampleChangedFileSeed: ChangedFileSeed = {
       tool: "changed_file_seed",
       startLine: 10,
       endLine: 12,
+      symbol: "openSession",
       content: "export function openSession() {\n  return token;\n}",
     },
   ],
@@ -470,6 +480,18 @@ const sampleBrief: SpecialistBrief = {
       area: "Sample area",
       files: ["src/auth/session.ts"],
       reason: "Sample reason.",
+      lenses: ["correctness", "security"],
+      anchors: [{ path: "src/auth/session.ts", startLine: 10, endLine: 12, symbol: "openSession" }],
+    },
+  ],
+  contextSlices: [
+    {
+      path: "src/auth/middleware.ts",
+      startLine: 1,
+      endLine: 3,
+      symbol: "requireSession",
+      why: "Caller middleware reading openSession output.",
+      lenses: ["security"],
     },
   ],
   fileMap: "src/auth/session.ts: sample",
@@ -709,11 +731,25 @@ function dumpUsers() {
       },
       "correctness",
     ),
-    briefSeeded: appendChangedFileSeed(
-      renderBriefMessage(sampleBrief, "correctness", {
-        pullRequestMetadata: { title: "Sample PR title", body: "Sample PR body." },
-      }),
-      sampleChangedFileSeed,
+    briefSeeded: appendBriefContextSlices(
+      appendChangedFileSeed(
+        renderBriefMessage(sampleBrief, "correctness", {
+          pullRequestMetadata: { title: "Sample PR title", body: "Sample PR body." },
+        }),
+        sampleChangedFileSeed,
+      ),
+      [
+        {
+          path: "src/auth/middleware.ts",
+          headSha: "abc123",
+          tool: "brief_context_slice",
+          startLine: 1,
+          endLine: 3,
+          symbol: "requireSession",
+          why: "Caller middleware reading openSession output.",
+          content: "export function requireSession() {\n  return openSession();\n}",
+        },
+      ],
     ),
   };
 }

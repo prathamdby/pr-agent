@@ -1801,6 +1801,64 @@ describe("runOrchestratedPrReview", () => {
     );
   });
 
+  it("materializes lens-targeted contextSlices into specialist prompts and ledgers", async () => {
+    const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { dirname, join } = await import("node:path");
+    const root = await mkdtemp(join(tmpdir(), "orch-slices-"));
+    try {
+      const target = "src/auth/middleware.ts";
+      await mkdir(dirname(join(root, target)), { recursive: true });
+      await writeFile(
+        join(root, target),
+        "export function requireAuth(req: Req) {\n  if (!req.session) throw new Error('denied');\n}\n",
+      );
+      const checkout = new Set([target]);
+      const localWorkspace: LocalPrWorkspace = {
+        ...workspace,
+        reader: {
+          ...workspace.reader,
+          ...createWritableRepositoryReader(root),
+          checkoutPaths: checkout,
+          sortedCheckoutPaths: [target],
+          isPathInCheckout: (filePath) => checkout.has(filePath),
+          getDiffForPath: async () => ({ availability: "available", reason: null, diff: "" }),
+        },
+      };
+      testState.submittedBrief = {
+        ...defaultSubmittedBrief(),
+        contextSlices: [
+          {
+            path: target,
+            startLine: 1,
+            endLine: 3,
+            symbol: "requireAuth",
+            why: "Middleware gating auth routes.",
+            lenses: ["security"],
+          },
+        ],
+      };
+
+      const run = runOrchestratedPrReview({ ...params(), workspace: localWorkspace });
+      for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+        testState.outcomes.get(specialist)?.resolve(empty(specialist));
+      }
+
+      await expect(run).resolves.toMatchObject({ published: true });
+      const securityMsg = testState.briefMessages.find((m) => m.includes("## security focus"));
+      const testsMsg = testState.briefMessages.find((m) => m.includes("## tests focus"));
+      expect(securityMsg).toContain("Source: brief_context_slice src/auth/middleware.ts L1-L3");
+      expect(securityMsg).toContain("Why: Middleware gating auth routes.");
+      expect(securityMsg).toContain("Symbol: requireAuth");
+      expect(securityMsg).toContain("1: export function requireAuth(req: Req) {");
+      expect(testsMsg).not.toContain("brief_context_slice src/auth/middleware.ts");
+      expect(testState.ledgerOpens.security.has(target)).toBe(true);
+      expect(testState.ledgerOpens.tests.has(target)).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("falls back to a deterministic brief when recon never submits one", async () => {
     testState.reconSubmitsBrief = false;
     const run = runOrchestratedPrReview(params());

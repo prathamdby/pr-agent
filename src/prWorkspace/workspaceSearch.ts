@@ -25,8 +25,14 @@ export type SymbolIndexEntry = {
   readonly line: number;
   readonly kind: SymbolKind;
 };
+export type PathSymbolEntry = {
+  readonly name: string;
+  readonly line: number;
+  readonly kind: SymbolKind;
+};
 export type SymbolIndex = {
   readonly byName: ReadonlyMap<string, readonly SymbolIndexEntry[]>;
+  readonly byPath: ReadonlyMap<string, readonly PathSymbolEntry[]>;
   readonly symbolCount: number;
 };
 export type SymbolIndexStatus =
@@ -68,6 +74,7 @@ export async function buildSymbolIndex(
     options?.readConcurrency ?? LOCAL_WORKSPACE_SYMBOL_INDEX_READ_CONCURRENCY,
   );
   const byName = new Map<string, SymbolIndexEntry[]>();
+  const byPath = new Map<string, PathSymbolEntry[]>();
   let symbolCount = 0;
   const indexable = paths.filter(isIndexableSourcePath);
 
@@ -102,15 +109,20 @@ export async function buildSymbolIndex(
           }
         }
         if (!name || !kind) continue;
+        const lineNumber = i + 1;
         const list = byName.get(name);
-        const entry: SymbolIndexEntry = { path, line: i + 1, kind };
+        const entry: SymbolIndexEntry = { path, line: lineNumber, kind };
         if (list) list.push(entry);
         else byName.set(name, [entry]);
+        const pathList = byPath.get(path);
+        const pathEntry: PathSymbolEntry = { name, line: lineNumber, kind };
+        if (pathList) pathList.push(pathEntry);
+        else byPath.set(path, [pathEntry]);
         symbolCount += 1;
       }
     }
   }
-  return { byName, symbolCount };
+  return { byName, byPath, symbolCount };
 }
 
 export function querySymbolIndex(
@@ -119,6 +131,14 @@ export function querySymbolIndex(
   maxResults = LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS,
 ): readonly SymbolIndexEntry[] {
   return index && name ? (index.byName.get(name) ?? []).slice(0, maxResults) : [];
+}
+
+export function querySymbolsInFile(
+  index: SymbolIndex | null | undefined,
+  path: string,
+): readonly PathSymbolEntry[] {
+  if (!index || !path) return [];
+  return index.byPath.get(path.replace(/^\.\//, "")) ?? [];
 }
 
 export function symbolIndexStatus(index: SymbolIndex | null | undefined): SymbolIndexStatus {

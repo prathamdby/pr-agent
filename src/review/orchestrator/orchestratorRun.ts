@@ -29,6 +29,7 @@ import { classifyFailure, classifiedFailureLogFields } from "../../errors/classi
 import { logInfo, logWarn } from "../../evlog.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import {
+  appendBriefContextSlices,
   appendChangedFileSeed,
   appendTrustedSpecialistContext,
   ORCHESTRATOR_MISSING_BRIEF_ERROR,
@@ -106,6 +107,8 @@ import {
   createPublishSummaryState,
   judgmentInventory,
   loadCitedExcerpts,
+  materializeBriefContextSlices,
+  recordMaterializedBriefSlices,
   slimAcceptedFindings,
   type JudgmentLane,
   type SpecialistBrief,
@@ -1370,10 +1373,32 @@ export async function runOrchestratedPrReview(
       findingInventory,
       acceptedOpenThreads(publishThread.getLedger()),
     );
+    const activeSpecialists = SPECIALIST_IDS.filter(
+      (specialist) => !state.skippedSpecialists.includes(specialist),
+    );
+    const slicesBySpecialist = new Map(
+      await Promise.all(
+        activeSpecialists.map(
+          async (specialist) =>
+            [
+              specialist,
+              await materializeBriefContextSlices({
+                brief,
+                specialist,
+                changedFileSeed,
+                reader: params.workspace.reader,
+                read: readEvidence,
+                headSha: params.headSha,
+              }),
+            ] as const,
+        ),
+      ),
+    );
     const pending = new Map<SpecialistId, Promise<SpecialistOutcome>>();
-    for (const specialist of SPECIALIST_IDS) {
-      if (state.skippedSpecialists.includes(specialist)) continue;
+    for (const specialist of activeSpecialists) {
       recordChangedFileSeed(setup.specialistLedgers[specialist], changedFileSeed);
+      const briefSlices = slicesBySpecialist.get(specialist) ?? [];
+      recordMaterializedBriefSlices(setup.specialistLedgers[specialist], briefSlices);
       const controller = new AbortController();
       specialistControllers.set(specialist, controller);
       pending.set(
@@ -1383,15 +1408,18 @@ export async function runOrchestratedPrReview(
           cwd: sessionCwd,
           specialist,
           briefMessage: appendTrustedSpecialistContext(
-            appendChangedFileSeed(
-              renderBriefMessage(
-                brief,
-                specialist,
-                submittedBrief == null
-                  ? { pullRequestMetadata: { title: params.prTitle, body: params.prBody } }
-                  : undefined,
+            appendBriefContextSlices(
+              appendChangedFileSeed(
+                renderBriefMessage(
+                  brief,
+                  specialist,
+                  submittedBrief == null
+                    ? { pullRequestMetadata: { title: params.prTitle, body: params.prBody } }
+                    : undefined,
+                ),
+                changedFileSeed,
               ),
-              changedFileSeed,
+              briefSlices,
             ),
             setup.trustedContext,
           ),

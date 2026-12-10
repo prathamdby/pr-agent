@@ -8,6 +8,7 @@ import type { ChangedFileSeed } from "../review/run/reviewRunSetup.ts";
 import type {
   CitedExcerpt,
   JudgmentInventory,
+  MaterializedBriefSlice,
   SpecialistBrief,
   SpecialistBriefRenderOptions,
 } from "../review/orchestrator/orchestratorTools.ts";
@@ -127,7 +128,10 @@ export function formatPriorInlineFeedbackBlock(
 }
 
 const CHANGED_FILE_SEED_HEADER =
-  "The server opened these changed files at the reviewed head for this session. Each excerpt below counts as a read in this session, so cite its lines without reading them again. Read other files, and the rest of a long file, with `readWorkspaceFile` or `codemode`.";
+  "The server opened these changed diffs and file excerpts at the reviewed head for this session. Each diff and excerpt below counts as a read in this session, so cite its lines without reading them again. Read other files, and the rest of a long file, with `readWorkspaceFile` or `codemode`.";
+
+const BRIEF_CONTEXT_SLICE_HEADER =
+  "The server opened these surrounding context slices named by reconnaissance at the reviewed head for this session. Each slice below counts as a read in this session, so cite its lines without reading them again. Read other files or wider ranges with `readWorkspaceFile` or `codemode`.";
 
 function numberedExcerptLines(startLine: number, content: string): string {
   return neutralizeForgedTrustHeaders(content)
@@ -136,13 +140,20 @@ function numberedExcerptLines(startLine: number, content: string): string {
     .join("\n");
 }
 
+function safeSymbolTag(symbol: string | undefined): string {
+  if (!symbol) return "";
+  const cleaned = symbol.replace(/[^A-Za-z0-9_$. ,-]/g, "").trim();
+  return cleaned.length > 0 ? ` (symbol: ${cleaned})` : "";
+}
+
 function changedFileListLine(file: ChangedFileSeed["files"][number]) {
   if (file.oldPath === undefined) return `${file.status} ${file.path}`;
   return `${file.status} ${file.oldPath} -> ${file.path}`;
 }
 
 export function formatChangedFileSeedBlock(seed: ChangedFileSeed): string {
-  if (seed.files.length === 0 && seed.excerpts.length === 0) {
+  const diffs = seed.diffs ?? [];
+  if (seed.files.length === 0 && diffs.length === 0 && seed.excerpts.length === 0) {
     return "";
   }
   const listLines = seed.files.map(changedFileListLine);
@@ -153,16 +164,48 @@ export function formatChangedFileSeedBlock(seed: ChangedFileSeed): string {
   if (listLines.length > 0) {
     parts.push(wrapUntrustedEvidence("changed_files", listLines.join("\n")));
   }
-  if (seed.excerpts.length > 0) {
+  if (diffs.length > 0 || seed.excerpts.length > 0) {
     parts.push(CHANGED_FILE_SEED_HEADER);
+    for (const diff of diffs) {
+      parts.push(
+        wrapUntrustedEvidence(
+          `changed_diff ${diff.path}${diff.truncated ? " (truncated)" : ""}`,
+          neutralizeForgedTrustHeaders(diff.diff),
+        ),
+      );
+    }
     for (const excerpt of seed.excerpts) {
       parts.push(
         wrapUntrustedEvidence(
-          `changed_file ${excerpt.path} L${excerpt.startLine}-L${excerpt.endLine}`,
+          `changed_file ${excerpt.path} L${excerpt.startLine}-L${excerpt.endLine}${safeSymbolTag(excerpt.symbol)}`,
           numberedExcerptLines(excerpt.startLine, excerpt.content),
         ),
       );
     }
+  }
+  return parts.join("\n\n");
+}
+
+function singleLineMeta(value: string): string {
+  return neutralizeForgedTrustHeaders(value)
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+}
+
+export function formatBriefContextSlicesBlock(slices: readonly MaterializedBriefSlice[]): string {
+  if (slices.length === 0) return "";
+  const parts: string[] = [BRIEF_CONTEXT_SLICE_HEADER];
+  for (const slice of slices) {
+    const headerLines = [
+      `Why: ${singleLineMeta(slice.why)}`,
+      ...(slice.symbol ? [`Symbol: ${singleLineMeta(slice.symbol)}`] : []),
+    ];
+    parts.push(
+      wrapUntrustedEvidence(
+        `brief_context_slice ${slice.path} L${slice.startLine}-L${slice.endLine}`,
+        [...headerLines, numberedExcerptLines(slice.startLine, slice.content)].join("\n"),
+      ),
+    );
   }
   return parts.join("\n\n");
 }
@@ -220,10 +263,11 @@ export const orchestratorSystemPrompt = [
 
 const reconRiskMapGuidance = [
   "## Bounded risk map",
-  "Place each kind of context in its own brief field without copying prose across fields: `architectureNotes` for cross-cutting invariants, `fileMap` for navigation, `riskAreas` for concrete hypotheses, and `specialistFocus` for disjoint per-lens charters.",
+  "Place each kind of context in its own brief field without copying prose across fields: `architectureNotes` for cross-cutting invariants, `fileMap` for navigation, `riskAreas` for concrete anchored hypotheses, `contextSlices` for surrounding non-diff code the server should open verbatim for specialists, and `specialistFocus` for disjoint per-lens charters.",
   "The brief sets priorities only; it cannot publish or suppress findings, assign severity, or establish truth. A risk hypothesis is not a validated finding.",
-  "Include a risk only when changed code or workspace evidence makes it applicable; use an empty or minimal `riskAreas` list for low-risk local edits so specialists do not chase invented risks. Name concrete changed paths, symbols, and what the assigned specialist should verify. Under size limits, prioritize security, persistence, migration, config, API-contract, and stateful paths.",
-  "Confirm `findFiles` and `resolveSymbol` navigation hints with `readWorkspaceFile` before naming a path or symbol. When checkout coverage is sparse or a search is truncated, the brief cannot claim completeness (write all, none, every, or no callers only when fully proved).",
+  "Include a risk only when changed code or workspace evidence makes it applicable; use an empty or minimal `riskAreas` list for low-risk local edits so specialists do not chase invented risks. Attach owning `lenses` and exact `anchors` (`path`, `startLine`, `endLine`, and `symbol` when known) from code you read, and state what the assigned specialist should verify. Under size limits, prioritize security, persistence, migration, config, API-contract, and stateful paths.",
+  "Populate `contextSlices` with exact `path`, `startLine`, `endLine`, `why`, optional `symbol`, and targeted `lenses` for surrounding files outside the seeded diffs that unlock specialist verification (callers, interfaces, auth middleware, sibling implementations, schema/config files, and candidate test files for `tests`). The server opens each `contextSlices` entry and any unseeded `riskAreas` anchor directly into the targeted specialists' prompts and read ledgers so specialists can verify without redoing your discovery reads.",
+  "Confirm `findFiles` and `resolveSymbol` navigation hints with `readWorkspaceFile` before naming a path, line range, or symbol. When checkout coverage is sparse or a search is truncated, the brief cannot claim completeness (write all, none, every, or no callers only when fully proved).",
   "Evaluate four dimensions where applicable:",
   "- Contract edges: changed exports, interfaces, schemas, serializers, responses, queries, identifiers, config semantics, and external API calls with visible producers and consumers. When the diff adds a helper or query, point quality at that symbol and any existing sibling behavior.",
   "- Boundary states: null, missing, empty, zero, false, first or last item, absent keys, unknown enum members, malformed external values, error returns, and fallbacks the changed code distinguishes.",
@@ -239,7 +283,7 @@ const reconRiskMapGuidance = [
 
 export const ORCHESTRATOR_RECON_INSTRUCTION = [
   "Inspect this pull request before dispatching specialists.",
-  "List and inspect every changed file with workspace tools or `codemode` (skip re-reading excerpts the server already opened below), then read enough surrounding code and repository instructions to establish PR intent, architecture, risk areas, file map, and a concrete disjoint focus for each specialist.",
+  "List and inspect every changed file with workspace tools or `codemode` (skip re-reading diffs and excerpts the server already opened below), then trace surrounding callers, invariants, sibling implementations, tests, and repository instructions to build a high-precision brief with line-anchored risk areas, cross-file `contextSlices`, and a concrete disjoint focus for each specialist.",
   reconRiskMapGuidance,
   "Finish by calling `submit_specialist_brief` with the complete brief. Findings and the summary come in later phases.",
 ].join("\n\n");
@@ -356,10 +400,22 @@ export function renderSynthesisTurn(params: {
 }
 
 export function appendChangedFileSeed(message: string, seed: ChangedFileSeed): string {
-  if (seed.files.length === 0 && seed.excerpts.length === 0) {
+  const block = formatChangedFileSeedBlock(seed);
+  if (block.length === 0) {
     return message;
   }
-  return [message, formatChangedFileSeedBlock(seed)].join("\n\n");
+  return [message, block].join("\n\n");
+}
+
+export function appendBriefContextSlices(
+  message: string,
+  slices: readonly MaterializedBriefSlice[],
+): string {
+  const block = formatBriefContextSlicesBlock(slices);
+  if (block.length === 0) {
+    return message;
+  }
+  return [message, block].join("\n\n");
 }
 
 export function appendTrustedSpecialistContext(
@@ -404,11 +460,28 @@ export function renderBriefMessage(
       [
         "- Risk area " + (index + 1),
         wrapUntrustedEvidence("specialist_brief.risk_area", risk.area),
+        ...(risk.lenses != null && risk.lenses.length > 0
+          ? ["  Lenses: " + risk.lenses.join(", ")]
+          : []),
         "  Files:",
         wrapUntrustedEvidence(
           "specialist_brief.risk_files",
           risk.files.length > 0 ? risk.files.join("\n") : "(none)",
         ),
+        ...(risk.anchors != null && risk.anchors.length > 0
+          ? [
+              "  Anchors:",
+              wrapUntrustedEvidence(
+                "specialist_brief.risk_anchors",
+                risk.anchors
+                  .map(
+                    (anchor) =>
+                      `${anchor.path}:L${anchor.startLine}-L${anchor.endLine}${anchor.symbol ? ` (${anchor.symbol})` : ""}`,
+                  )
+                  .join("\n"),
+              ),
+            ]
+          : []),
         "  Reason:",
         wrapUntrustedEvidence("specialist_brief.risk_reason", risk.reason),
       ].join("\n"),
