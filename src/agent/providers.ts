@@ -40,6 +40,7 @@ export type AgentToolCallContext = {
   readonly role?: AgentSessionRole;
   readonly provider?: string;
   readonly model?: string;
+  readonly nestedInCodemode?: boolean;
 };
 
 export type AgentRunnerToolExecutor = (

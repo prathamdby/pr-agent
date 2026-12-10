@@ -8,6 +8,7 @@ import {
   type CodemodeTool,
 } from "@earendil-works/pi-codemode";
 import { AppError, errorMessage } from "../../errors/appError.ts";
+import { wrapUntrustedEvidence } from "../../prompts/shared.ts";
 import { recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { combineAbortSignals, type AgentRunnerToolExecutor } from "../providers.ts";
@@ -360,7 +361,7 @@ function buildCodemodePiToolFromEligible(eligible: readonly PiTool[]): PiTool {
   const description = [
     "Run an async JavaScript program in an isolated sandbox to batch, filter, or cross-reference the read-only workspace tools declared above in one turn.",
     "Write raw JavaScript with top-level await (not a Markdown fence). Use Promise.all or Promise.allSettled for independent reads, text(value) to emit output, store(key, value) and load(key) to keep JSON data across codemode calls in this session, and exit() to finish early.",
-    "Only the declared read-only tools.* helpers are available (matching the sibling tool contracts above); there is no filesystem, network, or mutation access. Output and return value cap at 32,000 chars, so filter and slice inside the script.",
+    "Only the declared read-only tools.* helpers are available (matching the sibling tool contracts above); there is no filesystem, network, or mutation access. Output and return value cap at 32,000 chars, so filter and slice inside the script. Nested reads inside codemode do not credit the review read ledger; call readWorkspaceFile or getWorkspaceDiff directly for unseeded lines you cite.",
     "",
     declarations,
   ].join("\n");
@@ -405,7 +406,7 @@ export function createCodemodeAgentTool(params: {
   if (eligible.length === 0) return undefined;
   const piTool = buildCodemodePiToolFromEligible(eligible);
 
-  const sessionStore: Record<string, unknown> = {};
+  const sessionStore: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const activeSandboxes = new Set<CodemodeSandbox>();
   const runTimeoutMs =
     typeof params.timeoutMs === "number" && params.timeoutMs > 0
@@ -480,6 +481,7 @@ export function createCodemodeAgentTool(params: {
               const result = await executor(asToolArgs(nestedArgs), {
                 signal: combineAbortSignals([toolCtx.signal, loopSignal, params.hostSignal]),
                 toolCallId: `${toolCallId}:cm:${callSeq}`,
+                nestedInCodemode: true,
               });
               const durationMs = Date.now() - callStartedAt;
               const serialized =
@@ -558,7 +560,10 @@ export function createCodemodeAgentTool(params: {
         } else if (result.error.kind === "aborted" && execSignal.aborted) {
           throw new DOMException("Aborted", "AbortError");
         }
-        const text = formatCodemodeOutput(result);
+        const text = wrapUntrustedEvidence(
+          `tool.${CODEMODE_TOOL_NAME}`,
+          formatCodemodeOutput(result),
+        );
         const durationMs = Date.now() - startedAt;
         safeRecordMetric({
           kind: "tool_call",

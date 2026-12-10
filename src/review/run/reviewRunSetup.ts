@@ -537,6 +537,7 @@ function wrapReviewToolExecutors(
       name,
       async (args, ctx?) => {
         const result = await executor(args, ctx);
+        if (ctx?.nestedInCodemode) return result;
         recordDeliveredWorkspaceEvidence(result, {
           tool: name,
           ledger: options.evidenceLedger,
