@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { validateReviewPayload } from "../src/review/findings/reviewFindingValidator.ts";
+import { validateReviewPayload } from "../src/review/findingPipeline.ts";
 import {
   createCachedPrDiffIndex,
   ingestListPullRequestFilesResult,
@@ -341,9 +341,10 @@ describe("validateReviewPayload", () => {
     index.listPullRequestFilesIngested = true;
     index.files.set("a.ts", {
       patchOmitted: false,
-      commentableRightLineRanges: Array.from({ length: 25 }, (_, i) =>
-        ((pinnedReturn: [number, number]) => pinnedReturn)([i + 1, i + 1]),
-      ),
+      commentableRightLineRanges: Array.from({ length: 25 }, (_, i): [number, number] => [
+        i + 1,
+        i + 1,
+      ]),
       additions: 25,
       deletions: 0,
     });

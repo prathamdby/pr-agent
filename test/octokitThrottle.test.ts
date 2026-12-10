@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as evlog from "../src/evlog.ts";
-import { onRateLimit, onSecondaryRateLimit } from "../src/github/octokitThrottle.ts";
+import { onRateLimit, onSecondaryRateLimit } from "../src/github/appAuth.ts";
 import {
   PRIMARY_RATE_LIMIT_MAX_RETRIES,
   SECONDARY_RATE_LIMIT_MAX_RETRIES,

@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { isProvenInlineAnchorRejection } from "../src/github/githubErrors.ts";
-import { isKnownNoAcceptanceMutationError } from "../src/github/mutationErrorContract.ts";
+import { isKnownNoAcceptanceMutationError } from "../src/github/githubErrors.ts";
 import {
   isDefinitelyNoAcceptanceReviewError,
   isInlineAnchorPublishError,
   isLineResolutionPublishError,
-} from "../src/github/reviewErrors.ts";
+} from "../src/github/githubErrors.ts";
 
 describe("isDefinitelyNoAcceptanceReviewError", () => {
   it("does not treat an ambiguous non-line-resolution 422 as unaccepted", () => {

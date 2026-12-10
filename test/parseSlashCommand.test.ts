@@ -3,7 +3,7 @@ import {
   isReviewForceCommand,
   parseSlashCommand,
   parseTriageCommand,
-} from "../src/commands/parseSlashCommand.ts";
+} from "../src/commands/parseCommand.ts";
 
 describe("parseSlashCommand", () => {
   it("parses first non-empty line command", () => {

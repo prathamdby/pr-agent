@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
+import type { AgentRunnerUsageMetadata } from "../agent/providers.ts";
+import { inTransaction } from "../db/postgres.ts";
+import { AppError } from "../errors/appError.ts";
 import {
-  type Config,
   DEFAULT_ASK_ACTOR_BURST,
   DEFAULT_ASK_ACTOR_MAX_OUTSTANDING,
   DEFAULT_ASK_ACTOR_REFILL_SECONDS,
@@ -14,38 +16,12 @@ import {
   DEFAULT_ASK_REPOSITORY_BURST,
   DEFAULT_ASK_REPOSITORY_MAX_OUTSTANDING,
   DEFAULT_ASK_REPOSITORY_REFILL_SECONDS,
+  type Config,
 } from "../settings/index.ts";
-import { inTransaction } from "../db/postgres.ts";
 import { createAskWorkItem } from "./intake/workItemRepository.ts";
 import { prResourceKey } from "./types.ts";
-import { AppError } from "../errors/appError.ts";
-import type { AgentRunnerUsageMetadata } from "../agent/providers/usageMetadata.ts";
 
 export type AskQuotaConfig = Config["ask"];
-
-export function defaultAskQuotaConfig() {
-  return ((pinnedReturn: AskQuotaConfig) => pinnedReturn)({
-    actorMaxOutstanding: DEFAULT_ASK_ACTOR_MAX_OUTSTANDING,
-    repositoryMaxOutstanding: DEFAULT_ASK_REPOSITORY_MAX_OUTSTANDING,
-    installationMaxOutstanding: DEFAULT_ASK_INSTALLATION_MAX_OUTSTANDING,
-    actorBurst: DEFAULT_ASK_ACTOR_BURST,
-    repositoryBurst: DEFAULT_ASK_REPOSITORY_BURST,
-    installationBurst: DEFAULT_ASK_INSTALLATION_BURST,
-    actorRefillSeconds: DEFAULT_ASK_ACTOR_REFILL_SECONDS,
-    repositoryRefillSeconds: DEFAULT_ASK_REPOSITORY_REFILL_SECONDS,
-    installationRefillSeconds: DEFAULT_ASK_INSTALLATION_REFILL_SECONDS,
-    providerBudgetTokens: DEFAULT_ASK_PROVIDER_BUDGET_TOKENS,
-    providerBudgetWindowSeconds: DEFAULT_ASK_PROVIDER_BUDGET_WINDOW_SECONDS,
-    providerReservationTokens: DEFAULT_ASK_PROVIDER_RESERVATION_TOKENS,
-  });
-}
-
-export function resolveAskQuotaConfig(config: Partial<AskQuotaConfig> | undefined) {
-  return ((pinnedReturn: AskQuotaConfig) => pinnedReturn)({
-    ...defaultAskQuotaConfig(),
-    ...config,
-  });
-}
 
 export type AskQuotaRejectionReason =
   | "actor_outstanding"
@@ -60,99 +36,73 @@ export type AskQuotaAdmission =
   | { readonly kind: "admitted"; readonly providerReservationTokens: number }
   | { readonly kind: "throttled"; readonly reason: AskQuotaRejectionReason };
 
+export type AskAdmission =
+  | { readonly kind: "retained"; readonly id: string; readonly webhookEventId: string | null }
+  | {
+      readonly kind: "admitted";
+      readonly id: string;
+      readonly created: boolean;
+      readonly providerReservationTokens: number;
+    }
+  | { readonly kind: "throttled"; readonly reason: AskQuotaRejectionReason };
+
 type AskQuotaScope = "actor" | "repository" | "installation";
-
-type AskQuotaBucketRow = {
-  readonly scope: AskQuotaScope;
-  readonly scope_key: string;
-  readonly token_balance: number;
-  readonly last_refill_at: Date | string;
-  readonly outstanding_count: number;
-  readonly provider_tokens_used: string | number;
-  readonly provider_tokens_reserved: string | number;
-  readonly provider_window_started_at: Date | string;
-};
-
-type AskQuotaBucket = AskQuotaBucketRow & {
-  readonly tokenBalance: number;
-  readonly outstandingCount: number;
-  readonly providerTokensUsed: number;
-  readonly providerTokensReserved: number;
-  readonly providerWindowStartedAt: Date;
-};
-
-type AskQuotaScopeParams = {
+type ScopeDescriptor = {
   readonly scope: AskQuotaScope;
   readonly key: string;
   readonly maxOutstanding: number;
   readonly burst: number;
   readonly refillSeconds: number;
 };
+type LoadedBucket = {
+  readonly scope: AskQuotaScope;
+  readonly key: string;
+  readonly tokenBalance: number;
+  readonly outstandingCount: number;
+  readonly providerTokensUsed: number;
+  readonly providerTokensReserved: number;
+};
 
-const BUCKET_LOCK_ORDER: readonly AskQuotaScope[] = ["installation", "repository", "actor"];
-
-const ADMISSION_CHECK_ORDER: readonly AskQuotaScope[] = ["actor", "repository", "installation"];
-
-function installationScopeKey(installationId: number) {
-  return ((pinnedReturn: string) => pinnedReturn)(`installation:${installationId}`);
+export function defaultAskQuotaConfig(): AskQuotaConfig {
+  return {
+    actorMaxOutstanding: DEFAULT_ASK_ACTOR_MAX_OUTSTANDING,
+    repositoryMaxOutstanding: DEFAULT_ASK_REPOSITORY_MAX_OUTSTANDING,
+    installationMaxOutstanding: DEFAULT_ASK_INSTALLATION_MAX_OUTSTANDING,
+    actorBurst: DEFAULT_ASK_ACTOR_BURST,
+    repositoryBurst: DEFAULT_ASK_REPOSITORY_BURST,
+    installationBurst: DEFAULT_ASK_INSTALLATION_BURST,
+    actorRefillSeconds: DEFAULT_ASK_ACTOR_REFILL_SECONDS,
+    repositoryRefillSeconds: DEFAULT_ASK_REPOSITORY_REFILL_SECONDS,
+    installationRefillSeconds: DEFAULT_ASK_INSTALLATION_REFILL_SECONDS,
+    providerBudgetTokens: DEFAULT_ASK_PROVIDER_BUDGET_TOKENS,
+    providerBudgetWindowSeconds: DEFAULT_ASK_PROVIDER_BUDGET_WINDOW_SECONDS,
+    providerReservationTokens: DEFAULT_ASK_PROVIDER_RESERVATION_TOKENS,
+  };
 }
 
-function repositoryScopeKey(installationId: number, owner: string, repo: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `repository:${installationId}:${owner.trim().toLowerCase()}/${repo.trim().toLowerCase()}`,
-  );
+export function resolveAskQuotaConfig(config: Partial<AskQuotaConfig> | undefined): AskQuotaConfig {
+  return { ...defaultAskQuotaConfig(), ...config };
 }
 
-function actorScopeKey(installationId: number, commenterId: number) {
-  return ((pinnedReturn: string) => pinnedReturn)(`actor:${installationId}:${commenterId}`);
+export function createAskExecutionId(): string {
+  return randomUUID();
 }
 
-function scopeParams(
-  config: AskQuotaConfig,
-  input: {
-    readonly installationId: number;
-    readonly owner: string;
-    readonly repo: string;
-    readonly commenterId: number;
-  },
-) {
-  return ((pinnedReturn: readonly AskQuotaScopeParams[]) => pinnedReturn)([
-    {
-      scope: "installation",
-      key: installationScopeKey(input.installationId),
-      maxOutstanding: config.installationMaxOutstanding,
-      burst: config.installationBurst,
-      refillSeconds: config.installationRefillSeconds,
-    },
-    {
-      scope: "repository",
-      key: repositoryScopeKey(input.installationId, input.owner, input.repo),
-      maxOutstanding: config.repositoryMaxOutstanding,
-      burst: config.repositoryBurst,
-      refillSeconds: config.repositoryRefillSeconds,
-    },
-    {
-      scope: "actor",
-      key: actorScopeKey(input.installationId, input.commenterId),
-      maxOutstanding: config.actorMaxOutstanding,
-      burst: config.actorBurst,
-      refillSeconds: config.actorRefillSeconds,
-    },
-  ]);
+function nonNegNum(value: string | number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
-function numberValue(value: string | number) {
-  const parsed = typeof value === "number" ? value : Number(value);
-  return ((pinnedReturn: number) => pinnedReturn)(
-    Number.isFinite(parsed) && parsed >= 0 ? parsed : 0,
-  );
-}
+const instKey = (id: number) => `installation:${id}`;
+const repoKey = (id: number, owner: string, repo: string) =>
+  `repository:${id}:${owner.trim().toLowerCase()}/${repo.trim().toLowerCase()}`;
+const actorKey = (id: number, commenterId: number) => `actor:${id}:${commenterId}`;
 
 async function lockAndRefillBucket(
   client: PoolClient,
-  params: AskQuotaScopeParams,
+  desc: ScopeDescriptor,
   config: AskQuotaConfig,
-) {
+): Promise<LoadedBucket> {
   await client.query(
     `INSERT INTO ask_quota_buckets (
        scope, scope_key, token_balance, last_refill_at,
@@ -160,201 +110,67 @@ async function lockAndRefillBucket(
        provider_window_started_at, updated_at
      ) VALUES ($1, $2, $3, now(), 0, 0, 0, now(), now())
      ON CONFLICT (scope, scope_key) DO NOTHING`,
-    [params.scope, params.key, params.burst],
+    [desc.scope, desc.key, desc.burst],
   );
-
-  const result = await client.query<AskQuotaBucketRow>(
-    `SELECT scope, scope_key, token_balance, last_refill_at,
-            outstanding_count, provider_tokens_used, provider_tokens_reserved,
-            provider_window_started_at
+  const { rows } = await client.query<{
+    token_balance: number;
+    last_refill_at: Date | string;
+    outstanding_count: number;
+    provider_tokens_used: string | number;
+    provider_tokens_reserved: string | number;
+    provider_window_started_at: Date | string;
+  }>(
+    `SELECT token_balance, last_refill_at, outstanding_count, provider_tokens_used,
+            provider_tokens_reserved, provider_window_started_at
        FROM ask_quota_buckets
       WHERE scope = $1 AND scope_key = $2
       FOR UPDATE`,
-    [params.scope, params.key],
+    [desc.scope, desc.key],
   );
-  const row = result.rows[0];
+  const row = rows[0];
   if (!row) {
     throw new AppError({
       domain: "agent_work",
       kind: "ask_quota_bucket_missing",
-      message: `Ask quota bucket ${params.scope}/${params.key} was not created`,
-      context: { scope: params.scope },
+      message: `Ask quota bucket ${desc.scope}/${desc.key} was not created`,
+      context: { scope: desc.scope },
     });
   }
-
   const now = Date.now();
   const elapsedSeconds = Math.max(0, (now - new Date(row.last_refill_at).getTime()) / 1000);
   const tokenBalance = Math.min(
-    params.burst,
-    Math.max(0, row.token_balance) + elapsedSeconds / params.refillSeconds,
+    desc.burst,
+    Math.max(0, row.token_balance) + elapsedSeconds / desc.refillSeconds,
   );
-  let providerTokensUsed = numberValue(row.provider_tokens_used);
+  let providerTokensUsed = nonNegNum(row.provider_tokens_used);
   let providerWindowStartedAt = new Date(row.provider_window_started_at);
-  const providerTokensReserved = numberValue(row.provider_tokens_reserved);
   if (
-    params.scope === "installation" &&
+    desc.scope === "installation" &&
     config.providerBudgetTokens > 0 &&
     now - providerWindowStartedAt.getTime() >= config.providerBudgetWindowSeconds * 1000
   ) {
     providerTokensUsed = 0;
     providerWindowStartedAt = new Date(now);
   }
-
   await client.query(
     `UPDATE ask_quota_buckets
-        SET token_balance = $3,
-            last_refill_at = clock_timestamp(),
-            provider_tokens_used = $4,
-            provider_window_started_at = $5,
-            updated_at = clock_timestamp()
+        SET token_balance = $3, last_refill_at = clock_timestamp(),
+            provider_tokens_used = $4, provider_window_started_at = $5, updated_at = clock_timestamp()
       WHERE scope = $1 AND scope_key = $2`,
-    [params.scope, params.key, tokenBalance, providerTokensUsed, providerWindowStartedAt],
+    [desc.scope, desc.key, tokenBalance, providerTokensUsed, providerWindowStartedAt],
   );
-
-  return ((pinnedReturn: AskQuotaBucket | Promise<AskQuotaBucket>) => pinnedReturn)({
-    ...row,
+  return {
+    scope: desc.scope,
+    key: desc.key,
     tokenBalance,
     outstandingCount: row.outstanding_count,
     providerTokensUsed,
-    providerTokensReserved,
-    providerWindowStartedAt,
-  });
-}
-
-function bucketByScope(buckets: readonly AskQuotaBucket[], scope: AskQuotaScope) {
-  const bucket = buckets.find((candidate) => candidate.scope === scope);
-  if (!bucket) {
-    throw new AppError({
-      domain: "agent_work",
-      kind: "ask_quota_scope_missing",
-      message: `Ask quota scope ${scope} was not loaded`,
-      context: { scope },
-    });
-  }
-  return ((pinnedReturn: AskQuotaBucket) => pinnedReturn)(bucket);
-}
-
-async function reserveAskQuota(
-  client: PoolClient,
-  params: {
-    readonly workItemId: string;
-    readonly installationId: number;
-    readonly owner: string;
-    readonly repo: string;
-    readonly commenterId: number;
-  },
-  config: AskQuotaConfig,
-) {
-  const scopes = scopeParams(config, params);
-  const buckets: AskQuotaBucket[] = [];
-  for (const scope of BUCKET_LOCK_ORDER) {
-    const descriptor = scopes.find((candidate) => candidate.scope === scope);
-    if (!descriptor) throw new Error(`missing ask quota descriptor ${scope}`);
-    buckets.push(await lockAndRefillBucket(client, descriptor, config));
-  }
-
-  for (const scope of ADMISSION_CHECK_ORDER) {
-    const descriptor = scopes.find((candidate) => candidate.scope === scope);
-    if (!descriptor) throw new Error(`missing ask quota descriptor ${scope}`);
-    const bucket = bucketByScope(buckets, scope);
-    if (bucket.outstandingCount >= descriptor.maxOutstanding) {
-      return ((pinnedReturn: AskQuotaAdmission | Promise<AskQuotaAdmission>) => pinnedReturn)({
-        kind: "throttled",
-        reason: `${scope}_outstanding` as AskQuotaRejectionReason,
-      });
-    }
-    if (bucket.tokenBalance < 1) {
-      return ((pinnedReturn: AskQuotaAdmission | Promise<AskQuotaAdmission>) => pinnedReturn)({
-        kind: "throttled",
-        reason: `${scope}_rate` as AskQuotaRejectionReason,
-      });
-    }
-  }
-
-  const installation = bucketByScope(buckets, "installation");
-  const providerReservationTokens =
-    config.providerBudgetTokens > 0 ? config.providerReservationTokens : 0;
-  if (
-    providerReservationTokens > 0 &&
-    installation.providerTokensUsed +
-      installation.providerTokensReserved +
-      providerReservationTokens >
-      config.providerBudgetTokens
-  ) {
-    return ((pinnedReturn: AskQuotaAdmission | Promise<AskQuotaAdmission>) => pinnedReturn)({
-      kind: "throttled",
-      reason: "provider_budget",
-    });
-  }
-
-  for (const descriptor of scopes) {
-    const bucket = bucketByScope(buckets, descriptor.scope);
-    await client.query(
-      `UPDATE ask_quota_buckets
-          SET token_balance = $3,
-              outstanding_count = outstanding_count + 1,
-              updated_at = clock_timestamp()
-        WHERE scope = $1 AND scope_key = $2`,
-      [descriptor.scope, descriptor.key, bucket.tokenBalance - 1],
-    );
-  }
-
-  if (providerReservationTokens > 0) {
-    await client.query(
-      `UPDATE ask_quota_buckets
-          SET provider_tokens_reserved = provider_tokens_reserved + $2,
-              updated_at = clock_timestamp()
-        WHERE scope = 'installation' AND scope_key = $1`,
-      [installationScopeKey(params.installationId), providerReservationTokens],
-    );
-  }
-
-  await client.query(
-    `INSERT INTO ask_quota_reservations (
-       work_item_id, actor_scope_key, repository_scope_key,
-       installation_scope_key, reserved_provider_tokens
-     ) VALUES ($1, $2, $3, $4, $5)`,
-    [
-      params.workItemId,
-      actorScopeKey(params.installationId, params.commenterId),
-      repositoryScopeKey(params.installationId, params.owner, params.repo),
-      installationScopeKey(params.installationId),
-      providerReservationTokens,
-    ],
-  );
-
-  return ((pinnedReturn: AskQuotaAdmission | Promise<AskQuotaAdmission>) => pinnedReturn)({
-    kind: "admitted",
-    providerReservationTokens,
-  });
-}
-
-async function decrementOutstanding(
-  client: PoolClient,
-  scope: AskQuotaScope,
-  key: string,
-  providerTokensReserved = 0,
-) {
-  const result = await client.query(
-    `UPDATE ask_quota_buckets
-        SET outstanding_count = GREATEST(0, outstanding_count - 1),
-            provider_tokens_reserved = GREATEST(0, provider_tokens_reserved - $3),
-            updated_at = clock_timestamp()
-      WHERE scope = $1 AND scope_key = $2`,
-    [scope, key, providerTokensReserved],
-  );
-  if ((result.rowCount ?? 0) === 0) {
-    throw new AppError({
-      domain: "agent_work",
-      kind: "ask_quota_bucket_missing_on_release",
-      message: `Ask quota bucket ${scope}/${key} was missing during release`,
-      context: { scope },
-    });
-  }
+    providerTokensReserved: nonNegNum(row.provider_tokens_reserved),
+  };
 }
 
 async function releaseAskQuotaReservation(client: PoolClient, workItemId: string) {
-  const result = await client.query<{
+  const { rows } = await client.query<{
     actor_scope_key: string;
     repository_scope_key: string;
     installation_scope_key: string;
@@ -363,91 +179,42 @@ async function releaseAskQuotaReservation(client: PoolClient, workItemId: string
   }>(
     `SELECT actor_scope_key, repository_scope_key, installation_scope_key,
             reserved_provider_tokens, released_at
-       FROM ask_quota_reservations
-      WHERE work_item_id = $1
-      FOR UPDATE`,
+       FROM ask_quota_reservations WHERE work_item_id = $1 FOR UPDATE`,
     [workItemId],
   );
-  const reservation = result.rows[0];
-  if (!reservation || reservation.released_at != null) return;
-
+  const res = rows[0];
+  if (!res || res.released_at != null) return;
   await client.query(
-    `UPDATE ask_quota_reservations
-        SET released_at = clock_timestamp()
-      WHERE work_item_id = $1 AND released_at IS NULL`,
+    "UPDATE ask_quota_reservations SET released_at = clock_timestamp() WHERE work_item_id = $1 AND released_at IS NULL",
     [workItemId],
   );
-  await decrementOutstanding(
-    client,
-    "installation",
-    reservation.installation_scope_key,
-    numberValue(reservation.reserved_provider_tokens),
-  );
-  await decrementOutstanding(client, "repository", reservation.repository_scope_key);
-  await decrementOutstanding(client, "actor", reservation.actor_scope_key);
+  const decrements: readonly [AskQuotaScope, string, number][] = [
+    ["installation", res.installation_scope_key, nonNegNum(res.reserved_provider_tokens)],
+    ["repository", res.repository_scope_key, 0],
+    ["actor", res.actor_scope_key, 0],
+  ];
+  for (const [scope, key, reserved] of decrements) {
+    const upd = await client.query(
+      `UPDATE ask_quota_buckets
+          SET outstanding_count = GREATEST(0, outstanding_count - 1),
+              provider_tokens_reserved = GREATEST(0, provider_tokens_reserved - $3),
+              updated_at = clock_timestamp()
+        WHERE scope = $1 AND scope_key = $2`,
+      [scope, key, reserved],
+    );
+    if ((upd.rowCount ?? 0) === 0) {
+      throw new AppError({
+        domain: "agent_work",
+        kind: "ask_quota_bucket_missing_on_release",
+        message: `Ask quota bucket ${scope}/${key} was missing during release`,
+        context: { scope },
+      });
+    }
+  }
   await client.query(
     "DELETE FROM ask_quota_reservations WHERE work_item_id = $1 AND released_at IS NOT NULL",
     [workItemId],
   );
-}
-
-export function createAskExecutionId() {
-  return ((pinnedReturn: string) => pinnedReturn)(randomUUID());
-}
-
-type AskQuotaReservationLock = {
-  readonly installation_scope_key: string;
-  readonly reserved_provider_tokens: string | number;
-  readonly provider_usage_known: boolean;
-  readonly released_at: Date | null;
-  readonly unknown_usage_charged: string | number;
-  readonly unknown_usage_window_started_at: Date | string | null;
-};
-
-type AskQuotaBucketApplication =
-  | { readonly kind: "adjust"; readonly reservedRelease: number; readonly usedDelta: number }
-  | { readonly kind: "receipt_only" };
-
-function sameProviderWindow(
-  left: Date | string | null | undefined,
-  right: Date | string | null | undefined,
-) {
-  if (left == null || right == null) return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    new Date(left).getTime() === new Date(right).getTime(),
-  );
-}
-
-function bucketApplicationForReceipt(input: {
-  readonly reserved: number;
-  readonly unknownCharged: number;
-  readonly alreadyKnown: boolean;
-  readonly released: boolean;
-  readonly sameUnknownWindow: boolean;
-  readonly actualTokens: number;
-}) {
-  if (input.released && input.unknownCharged > 0 && !input.sameUnknownWindow) {
-    return ((pinnedReturn: AskQuotaBucketApplication) => pinnedReturn)({ kind: "receipt_only" });
-  }
-  if (input.alreadyKnown) {
-    return ((pinnedReturn: AskQuotaBucketApplication) => pinnedReturn)({
-      kind: "adjust",
-      reservedRelease: 0,
-      usedDelta: input.actualTokens,
-    });
-  }
-  if (!input.released) {
-    return ((pinnedReturn: AskQuotaBucketApplication) => pinnedReturn)({
-      kind: "adjust",
-      reservedRelease: input.reserved,
-      usedDelta: input.actualTokens,
-    });
-  }
-  return ((pinnedReturn: AskQuotaBucketApplication) => pinnedReturn)({
-    kind: "adjust",
-    reservedRelease: 0,
-    usedDelta: input.actualTokens - input.unknownCharged,
-  });
 }
 
 export async function recordAskProviderUsage(
@@ -460,7 +227,7 @@ export async function recordAskProviderUsage(
 ) {
   const totalTokens = params.usage?.totalTokens;
   if (totalTokens == null || !Number.isFinite(totalTokens) || totalTokens < 0) return;
-  if (params.executionId.length === 0) {
+  if (!params.executionId) {
     throw new AppError({
       domain: "agent_work",
       kind: "ask_quota_execution_id_missing",
@@ -469,30 +236,30 @@ export async function recordAskProviderUsage(
     });
   }
   const actualTokens = Math.floor(totalTokens);
-
   await inTransaction(pool, async (client) => {
-    const result = await client.query<AskQuotaReservationLock>(
-      `SELECT installation_scope_key, reserved_provider_tokens,
-              provider_usage_known, released_at, unknown_usage_charged,
-              unknown_usage_window_started_at
-         FROM ask_quota_reservations
-        WHERE work_item_id = $1
-        FOR UPDATE`,
+    const resRows = await client.query<{
+      installation_scope_key: string;
+      reserved_provider_tokens: string | number;
+      provider_usage_known: boolean;
+      released_at: Date | null;
+      unknown_usage_charged: string | number;
+      unknown_usage_window_started_at: Date | string | null;
+    }>(
+      `SELECT installation_scope_key, reserved_provider_tokens, provider_usage_known,
+              released_at, unknown_usage_charged, unknown_usage_window_started_at
+         FROM ask_quota_reservations WHERE work_item_id = $1 FOR UPDATE`,
       [params.workItemId],
     );
-    const reservation = result.rows[0];
-    if (!reservation) return;
+    const res = resRows.rows[0];
+    if (!res) return;
 
     const existing = await client.query<{ provider_tokens_used: string | number }>(
-      `SELECT provider_tokens_used
-         FROM ask_quota_execution_receipts
-        WHERE work_item_id = $1 AND execution_id = $2
-        FOR UPDATE`,
+      `SELECT provider_tokens_used FROM ask_quota_execution_receipts
+        WHERE work_item_id = $1 AND execution_id = $2 FOR UPDATE`,
       [params.workItemId, params.executionId],
     );
-    const prior = existing.rows[0];
-    if (prior) {
-      if (numberValue(prior.provider_tokens_used) !== actualTokens) {
+    if (existing.rows[0]) {
+      if (nonNegNum(existing.rows[0].provider_tokens_used) !== actualTokens) {
         throw new AppError({
           domain: "agent_work",
           kind: "ask_quota_execution_conflict",
@@ -503,14 +270,10 @@ export async function recordAskProviderUsage(
       return;
     }
 
-    const bucket = await client.query<{
-      provider_window_started_at: Date | string;
-    }>(
-      `SELECT provider_window_started_at
-         FROM ask_quota_buckets
-        WHERE scope = 'installation' AND scope_key = $1
-        FOR UPDATE`,
-      [reservation.installation_scope_key],
+    const bucket = await client.query<{ provider_window_started_at: Date | string }>(
+      `SELECT provider_window_started_at FROM ask_quota_buckets
+        WHERE scope = 'installation' AND scope_key = $1 FOR UPDATE`,
+      [res.installation_scope_key],
     );
     if (!bucket.rows[0]) {
       throw new AppError({
@@ -521,66 +284,49 @@ export async function recordAskProviderUsage(
     }
 
     await client.query(
-      `INSERT INTO ask_quota_execution_receipts (
-         work_item_id, execution_id, provider_tokens_used
-       ) VALUES ($1, $2, $3)`,
+      "INSERT INTO ask_quota_execution_receipts (work_item_id, execution_id, provider_tokens_used) VALUES ($1, $2, $3)",
       [params.workItemId, params.executionId, actualTokens],
     );
 
-    const application = bucketApplicationForReceipt({
-      reserved: numberValue(reservation.reserved_provider_tokens),
-      unknownCharged: numberValue(reservation.unknown_usage_charged),
-      alreadyKnown: reservation.provider_usage_known,
-      released: reservation.released_at != null,
-      sameUnknownWindow: sameProviderWindow(
-        reservation.unknown_usage_window_started_at,
-        bucket.rows[0].provider_window_started_at,
-      ),
-      actualTokens,
-    });
+    const unknownCharged = nonNegNum(res.unknown_usage_charged);
+    const sameWindow =
+      res.unknown_usage_window_started_at == null ||
+      new Date(res.unknown_usage_window_started_at).getTime() ===
+        new Date(bucket.rows[0].provider_window_started_at).getTime();
 
-    switch (application.kind) {
-      case "receipt_only":
-        await client.query(
-          `UPDATE ask_quota_reservations
-              SET provider_usage_known = true,
-                  provider_tokens_used = provider_tokens_used + $2,
-                  updated_at = clock_timestamp()
-            WHERE work_item_id = $1`,
-          [params.workItemId, actualTokens],
-        );
-        return;
-      case "adjust": {
-        await client.query(
-          `UPDATE ask_quota_reservations
-              SET provider_usage_known = true,
-                  provider_tokens_used = provider_tokens_used + $2,
-                  reserved_provider_tokens = 0,
-                  unknown_usage_charged = 0,
-                  updated_at = clock_timestamp()
-            WHERE work_item_id = $1`,
-          [params.workItemId, actualTokens],
-        );
-        await client.query(
-          `UPDATE ask_quota_buckets
-              SET provider_tokens_reserved = GREATEST(0, provider_tokens_reserved - $2),
-                  provider_tokens_used = GREATEST(0, provider_tokens_used + $3),
-                  updated_at = clock_timestamp()
-            WHERE scope = 'installation' AND scope_key = $1`,
-          [reservation.installation_scope_key, application.reservedRelease, application.usedDelta],
-        );
-        return;
-      }
-      default: {
-        const _exhaustive: never = application;
-        throw new AppError({
-          domain: "agent_work",
-          kind: "ask_quota_receipt_application_unknown",
-          message: "Ask quota receipt application was not recognized",
-          context: { workItemId: params.workItemId, kind: _exhaustive },
-        });
-      }
+    if (res.released_at != null && unknownCharged > 0 && !sameWindow) {
+      await client.query(
+        `UPDATE ask_quota_reservations
+            SET provider_usage_known = true, provider_tokens_used = provider_tokens_used + $2, updated_at = clock_timestamp()
+          WHERE work_item_id = $1`,
+        [params.workItemId, actualTokens],
+      );
+      return;
     }
+
+    const reservedRelease =
+      !res.provider_usage_known && res.released_at == null
+        ? nonNegNum(res.reserved_provider_tokens)
+        : 0;
+    const usedDelta =
+      res.provider_usage_known || res.released_at == null
+        ? actualTokens
+        : actualTokens - unknownCharged;
+    await client.query(
+      `UPDATE ask_quota_reservations
+          SET provider_usage_known = true, provider_tokens_used = provider_tokens_used + $2,
+              reserved_provider_tokens = 0, unknown_usage_charged = 0, updated_at = clock_timestamp()
+        WHERE work_item_id = $1`,
+      [params.workItemId, actualTokens],
+    );
+    await client.query(
+      `UPDATE ask_quota_buckets
+          SET provider_tokens_reserved = GREATEST(0, provider_tokens_reserved - $2),
+              provider_tokens_used = GREATEST(0, provider_tokens_used + $3),
+              updated_at = clock_timestamp()
+        WHERE scope = 'installation' AND scope_key = $1`,
+      [res.installation_scope_key, reservedRelease, usedDelta],
+    );
   });
 }
 
@@ -588,26 +334,22 @@ export async function deleteExpiredAskQuotaState(
   pool: Pool,
   retentionSeconds: number,
   batchSize: number,
-) {
+): Promise<number> {
   let deleted = 0;
   for (;;) {
     const result = await pool.query(
       `DELETE FROM ask_quota_buckets
         WHERE (scope, scope_key) IN (
-          SELECT b.scope, b.scope_key
-            FROM ask_quota_buckets b
+          SELECT b.scope, b.scope_key FROM ask_quota_buckets b
            WHERE b.updated_at < now() - ($1::bigint * interval '1 second')
-             AND b.outstanding_count = 0
-             AND b.provider_tokens_reserved = 0
+             AND b.outstanding_count = 0 AND b.provider_tokens_reserved = 0
              AND NOT EXISTS (
-               SELECT 1
-                 FROM ask_quota_reservations r
-                WHERE r.released_at IS NULL
-                  AND (
-                    (b.scope = 'actor' AND r.actor_scope_key = b.scope_key)
-                    OR (b.scope = 'repository' AND r.repository_scope_key = b.scope_key)
-                    OR (b.scope = 'installation' AND r.installation_scope_key = b.scope_key)
-                  )
+               SELECT 1 FROM ask_quota_reservations r
+                WHERE r.released_at IS NULL AND (
+                  (b.scope = 'actor' AND r.actor_scope_key = b.scope_key)
+                  OR (b.scope = 'repository' AND r.repository_scope_key = b.scope_key)
+                  OR (b.scope = 'installation' AND r.installation_scope_key = b.scope_key)
+                )
              )
            LIMIT $2::int
         )`,
@@ -615,96 +357,127 @@ export async function deleteExpiredAskQuotaState(
     );
     const batch = result.rowCount ?? 0;
     deleted += batch;
-    if (batch < batchSize)
-      return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(deleted);
+    if (batch < batchSize) return deleted;
   }
 }
 
-type AskAdmissionInput = Parameters<typeof createAskWorkItem>[1] & { readonly commenterId: number };
-export type AskAdmission =
-  | { readonly kind: "retained"; readonly id: string; readonly webhookEventId: string | null }
-  | {
-      readonly kind: "admitted";
-      readonly id: string;
-      readonly created: boolean;
-      readonly providerReservationTokens: number;
-    }
-  | { readonly kind: "throttled"; readonly reason: AskQuotaRejectionReason };
-
-type RetainedAskMention = {
-  readonly id: string;
-  readonly webhookEventId: string | null;
-};
-
-function askMentionLockKey(input: AskAdmissionInput) {
-  return ((pinnedReturn: string) => pinnedReturn)(
+export async function admitAsk(
+  client: PoolClient,
+  input: Parameters<typeof createAskWorkItem>[1] & { readonly commenterId: number },
+  config: AskQuotaConfig,
+): Promise<AskAdmission> {
+  const resourceKey = prResourceKey(input.ref.owner, input.ref.repo, input.ref.prNumber);
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
     JSON.stringify([
       "ask_mention_intake",
       input.ref.installationId,
-      prResourceKey(input.ref.owner, input.ref.repo, input.ref.prNumber),
+      resourceKey,
       input.replyTarget.kind,
       input.commentId,
     ]),
-  );
-}
-
-async function findRetainedAskForMention(client: PoolClient, input: AskAdmissionInput) {
-  await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-    askMentionLockKey(input),
   ]);
-  const { rows } = await client.query<{ id: string; webhook_event_id: string | null }>(
-    `SELECT id, webhook_event_id
-       FROM agent_work_items
-      WHERE type = 'ask'
-        AND installation_id = $1
-        AND resource_key = $2
-        AND payload->'replyTarget'->>'kind' = $3
-        AND payload->>'commentId' = $4
+  const existing = await client.query<{ id: string; webhook_event_id: string | null }>(
+    `SELECT id, webhook_event_id FROM agent_work_items
+      WHERE type = 'ask' AND installation_id = $1 AND resource_key = $2
+        AND payload->'replyTarget'->>'kind' = $3 AND payload->>'commentId' = $4
       ORDER BY CASE WHEN webhook_event_id = $5::uuid THEN 0 ELSE 1 END, created_at, id
       LIMIT 1`,
     [
       input.ref.installationId,
-      prResourceKey(input.ref.owner, input.ref.repo, input.ref.prNumber),
+      resourceKey,
       input.replyTarget.kind,
       String(input.commentId),
       input.webhookEventId,
     ],
   );
-  const row = rows[0];
-  return ((pinnedReturn: (RetainedAskMention | null) | Promise<RetainedAskMention | null>) =>
-    pinnedReturn)(row ? { id: row.id, webhookEventId: row.webhook_event_id } : null);
-}
-
-export async function admitAsk(
-  client: PoolClient,
-  input: AskAdmissionInput,
-  config: AskQuotaConfig,
-) {
-  const retained = await findRetainedAskForMention(client, input);
-  if (retained)
-    return ((pinnedReturn: AskAdmission | Promise<AskAdmission>) => pinnedReturn)({
+  if (existing.rows[0]) {
+    return {
       kind: "retained",
-      ...retained,
-    });
+      id: existing.rows[0].id,
+      webhookEventId: existing.rows[0].webhook_event_id,
+    };
+  }
+
   const workItemId = input.workItemId ?? randomUUID();
-  const reservation = await reserveAskQuota(
-    client,
+  const descriptors: readonly ScopeDescriptor[] = [
     {
-      workItemId,
-      installationId: input.ref.installationId,
-      owner: input.ref.owner,
-      repo: input.ref.repo,
-      commenterId: input.commenterId,
+      scope: "installation",
+      key: instKey(input.ref.installationId),
+      maxOutstanding: config.installationMaxOutstanding,
+      burst: config.installationBurst,
+      refillSeconds: config.installationRefillSeconds,
     },
-    config,
+    {
+      scope: "repository",
+      key: repoKey(input.ref.installationId, input.ref.owner, input.ref.repo),
+      maxOutstanding: config.repositoryMaxOutstanding,
+      burst: config.repositoryBurst,
+      refillSeconds: config.repositoryRefillSeconds,
+    },
+    {
+      scope: "actor",
+      key: actorKey(input.ref.installationId, input.commenterId),
+      maxOutstanding: config.actorMaxOutstanding,
+      burst: config.actorBurst,
+      refillSeconds: config.actorRefillSeconds,
+    },
+  ];
+  const buckets = new Map<AskQuotaScope, LoadedBucket>();
+  for (const desc of descriptors) {
+    buckets.set(desc.scope, await lockAndRefillBucket(client, desc, config));
+  }
+  for (const scope of ["actor", "repository", "installation"] as const) {
+    const desc = descriptors.find((d) => d.scope === scope);
+    const bucket = buckets.get(scope);
+    if (!desc || !bucket) throw new Error(`missing ask quota scope ${scope}`);
+    if (bucket.outstandingCount >= desc.maxOutstanding) {
+      return { kind: "throttled", reason: `${scope}_outstanding` };
+    }
+    if (bucket.tokenBalance < 1) return { kind: "throttled", reason: `${scope}_rate` };
+  }
+  const instBucket = buckets.get("installation");
+  if (!instBucket) throw new Error("missing installation bucket");
+  const providerReservationTokens =
+    config.providerBudgetTokens > 0 ? config.providerReservationTokens : 0;
+  if (
+    providerReservationTokens > 0 &&
+    instBucket.providerTokensUsed + instBucket.providerTokensReserved + providerReservationTokens >
+      config.providerBudgetTokens
+  ) {
+    return { kind: "throttled", reason: "provider_budget" };
+  }
+  for (const desc of descriptors) {
+    const bucket = buckets.get(desc.scope);
+    if (!bucket) continue;
+    await client.query(
+      `UPDATE ask_quota_buckets
+          SET token_balance = $3, outstanding_count = outstanding_count + 1, updated_at = clock_timestamp()
+        WHERE scope = $1 AND scope_key = $2`,
+      [desc.scope, desc.key, bucket.tokenBalance - 1],
+    );
+  }
+  if (providerReservationTokens > 0) {
+    await client.query(
+      `UPDATE ask_quota_buckets
+          SET provider_tokens_reserved = provider_tokens_reserved + $2, updated_at = clock_timestamp()
+        WHERE scope = 'installation' AND scope_key = $1`,
+      [instKey(input.ref.installationId), providerReservationTokens],
+    );
+  }
+  await client.query(
+    `INSERT INTO ask_quota_reservations (
+       work_item_id, actor_scope_key, repository_scope_key, installation_scope_key, reserved_provider_tokens
+     ) VALUES ($1, $2, $3, $4, $5)`,
+    [
+      workItemId,
+      actorKey(input.ref.installationId, input.commenterId),
+      repoKey(input.ref.installationId, input.ref.owner, input.ref.repo),
+      instKey(input.ref.installationId),
+      providerReservationTokens,
+    ],
   );
-  if (reservation.kind === "throttled")
-    return ((pinnedReturn: AskAdmission | Promise<AskAdmission>) => pinnedReturn)(reservation);
+
   const inserted = await createAskWorkItem(client, { ...input, workItemId });
   if (!inserted.created) await releaseAskQuotaReservation(client, workItemId);
-  return ((pinnedReturn: AskAdmission | Promise<AskAdmission>) => pinnedReturn)({
-    kind: "admitted",
-    ...inserted,
-    providerReservationTokens: reservation.providerReservationTokens,
-  });
+  return { kind: "admitted", ...inserted, providerReservationTokens };
 }

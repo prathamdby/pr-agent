@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { findExistingAskReplyComment } from "../src/agent/ask/recoverAskReply.ts";
+import { findExistingAskReplyComment } from "../src/agent/ask/askSafety.ts";
 import { askReplyOperationKey, operationIntentMarker } from "../src/agentWork/publishOnce.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 describe("findExistingAskReplyComment", () => {
   it("recovers a reply posted under the unscoped ask operation key", async () => {

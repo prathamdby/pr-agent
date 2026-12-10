@@ -2,11 +2,11 @@ import {
   createEvidenceLedger,
   hashNormalizedLineText,
   type EvidenceLedger,
-} from "../../src/review/findings/evidenceLedger.ts";
+} from "../../src/review/evidenceLedger.ts";
 import type { ReviewFinding } from "../../src/review/reviewSchema.ts";
 
-export function createTestEvidenceLedger(headSha = "abc1234") {
-  return ((pinnedReturn: EvidenceLedger) => pinnedReturn)(createEvidenceLedger(headSha));
+export function createTestEvidenceLedger(headSha = "abc1234"): EvidenceLedger {
+  return createEvidenceLedger(headSha);
 }
 
 export function seedEvidenceForFinding(

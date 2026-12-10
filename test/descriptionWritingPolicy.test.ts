@@ -3,7 +3,7 @@ import {
   enforceDescriptionMapPayload,
   resolveDescriptionBodyScale,
   resolveDescriptionWritingPolicy,
-} from "../src/agent/description/descriptionWritingPolicy.ts";
+} from "../src/agent/description/descriptionSchema.ts";
 import type { DescriptionPayload } from "../src/agent/description/descriptionSchema.ts";
 import {
   DESCRIPTION_BODY_L_BULLET_MAX,
@@ -19,13 +19,12 @@ import {
   DESCRIPTION_MAP_OMIT_MAX_LINE_CHANGES,
 } from "../src/settings/index.ts";
 
-const basePayload = (prFiles?: DescriptionPayload["prFiles"]) =>
-  ((pinnedReturn: DescriptionPayload) => pinnedReturn)({
-    title: "t",
-    type: ["Enhancement"],
-    description: "- Main",
-    ...(prFiles ? { prFiles } : {}),
-  });
+const basePayload = (prFiles?: DescriptionPayload["prFiles"]): DescriptionPayload => ({
+  title: "t",
+  type: ["Enhancement"],
+  description: "- Main",
+  ...(prFiles ? { prFiles } : {}),
+});
 
 const mapEntry = (filename: string) => ({
   filename,

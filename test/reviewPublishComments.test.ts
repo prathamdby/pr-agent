@@ -1,17 +1,22 @@
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
 import { makeReviewPayload } from "./helpers/reviewPayloadFactory.ts";
 import { describe, expect, it } from "vitest";
 import { publishSummaryForTest } from "./helpers/reviewPublishTestHelpers.ts";
 import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
-import type { InlinePlacement } from "../src/review/placement/reviewDiffPlacement.ts";
+import type { InlinePlacement } from "../src/review/placement.ts";
 import type { PrReviewComment } from "../src/github/prSurface.ts";
 
-function reviewComment(c: { path: string; line: number; id: number; url: string }) {
-  return ((pinnedReturn: PrReviewComment) => pinnedReturn)({
+function reviewComment(c: {
+  path: string;
+  line: number;
+  id: number;
+  url: string;
+}): PrReviewComment {
+  return {
     id: c.id,
     inReplyToId: null,
     pullRequestReviewId: null,
@@ -22,11 +27,11 @@ function reviewComment(c: { path: string; line: number; id: number; url: string 
     originalLine: c.line,
     htmlUrl: c.url,
     authorLogin: "pr-agent[bot]",
-  });
+  };
 }
 
-function finding(overrides: Partial<ReviewFinding> = {}) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(overrides: Partial<ReviewFinding> = {}): ReviewFinding {
+  return {
     severity: "P1",
     file: "src/x.ts",
     startLine: 4,
@@ -35,19 +40,19 @@ function finding(overrides: Partial<ReviewFinding> = {}) {
     detail: "Bad logic.",
     fixPrompt: "Fix it.",
     ...overrides,
-  });
+  };
 }
 
 function placement(
   f: ReviewFinding,
   opts: { inlinePosted?: boolean; inlineLine?: number | null } = {},
-) {
+): InlinePlacement {
   const inlinePosted = opts.inlinePosted ?? true;
-  return ((pinnedReturn: InlinePlacement) => pinnedReturn)({
+  return {
     finding: f,
     inlineLine: inlinePosted ? (opts.inlineLine ?? f.startLine) : null,
     inlinePosted,
-  });
+  };
 }
 
 describe("published inline comment links", () => {

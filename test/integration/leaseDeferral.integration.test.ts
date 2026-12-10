@@ -19,7 +19,7 @@ import {
   getWorkItem,
   markWorkCompleted,
 } from "../../src/agentWork/workItemStateRepository.ts";
-import { createFakePrSurface } from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import {
@@ -72,7 +72,11 @@ type DeferredRow = {
   readonly priority: number;
 };
 
-async function deferredRows(pool: Pool, singletonKey: string, queue: string = REVIEW_QUEUE) {
+async function deferredRows(
+  pool: Pool,
+  singletonKey: string,
+  queue: string = REVIEW_QUEUE,
+): Promise<readonly DeferredRow[]> {
   const { rows } = await pool.query<DeferredRow>(
     `SELECT id::text AS id, state::text AS state, start_after, group_id,
             singleton_on, data, output, priority
@@ -81,9 +85,7 @@ async function deferredRows(pool: Pool, singletonKey: string, queue: string = RE
       ORDER BY created_on, id`,
     [queue, singletonKey],
   );
-  return ((pinnedReturn: readonly DeferredRow[] | Promise<readonly DeferredRow[]>) => pinnedReturn)(
-    rows,
-  );
+  return rows;
 }
 
 describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)", () => {
@@ -962,6 +964,7 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
           notifyPollingIntervalSeconds: queueConfig.queue.pollingIntervalSeconds,
         },
         async ([job]) => {
+          if (!job) return;
           handled.push(job.data.kind);
           if (job.data.kind === "backlog") {
             await new Promise((resolve) => setTimeout(resolve, 25));

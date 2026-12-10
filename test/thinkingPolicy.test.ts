@@ -4,7 +4,7 @@ import {
   clampToModelSupportedLevel,
   resolveThinkingLevel,
   thinkingPolicyFromCeiling,
-} from "../src/agent/runtime/thinkingPolicy.ts";
+} from "../src/agent/runtime/types.ts";
 
 describe("thinkingPolicy", () => {
   const policy = thinkingPolicyFromCeiling("high");

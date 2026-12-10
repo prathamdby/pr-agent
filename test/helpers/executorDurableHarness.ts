@@ -1,11 +1,8 @@
 import { vi } from "vitest";
 import type { JobWithMetadata } from "pg-boss";
 import type { AgentWorkItem, AgentWorkItemCore } from "../../src/agentWork/types.ts";
-import {
-  createFakePrSurface,
-  type FakePrSurfaceControls,
-  type PrReviewComment,
-} from "../../src/github/prSurface.ts";
+import { type PrReviewComment } from "../../src/github/prSurface.ts";
+import { createFakePrSurface, type FakePrSurfaceControls } from "./fakePrSurface.ts";
 import { VERIFICATION_STUB_MARKER } from "../../src/settings/index.ts";
 import { renderReviewPointerLensMarker } from "../../src/review/run/reviewRender.ts";
 import type { BotFindingThread } from "../../src/review/run/reviewPriorFeedback.ts";
@@ -32,15 +29,17 @@ export function resetDurablePrSurface(
   return durableSurfaceBundle;
 }
 
-export function durablePrSurfaceControls() {
-  return ((pinnedReturn: FakePrSurfaceControls) => pinnedReturn)(durableSurfaceBundle.controls);
+export function durablePrSurfaceControls(): FakePrSurfaceControls {
+  return durableSurfaceBundle.controls;
 }
 
 const SEEDED_BOT_USER_ID = 999;
 let seededComments: PrReviewComment[] = [];
 
-function seedComment(comment: Partial<PrReviewComment> & Pick<PrReviewComment, "id" | "body">) {
-  return ((pinnedReturn: PrReviewComment) => pinnedReturn)({
+function seedComment(
+  comment: Partial<PrReviewComment> & Pick<PrReviewComment, "id" | "body">,
+): PrReviewComment {
+  return {
     inReplyToId: null,
     pullRequestReviewId: null,
     userId: null,
@@ -51,7 +50,7 @@ function seedComment(comment: Partial<PrReviewComment> & Pick<PrReviewComment, "
     originalLine: null,
     htmlUrl: "",
     ...comment,
-  });
+  };
 }
 
 export function seedBotFindingThreads(
@@ -146,43 +145,43 @@ export function fakeDurablePrSurface(
   return durableSurfaceBundle.surface;
 }
 
-export function coreOf(item: AgentWorkItem) {
+export function coreOf(item: AgentWorkItem): AgentWorkItemCore {
   switch (item.type) {
     case "review": {
       const { payload: _payload, ...core } = item;
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)(core);
+      return core;
     }
     case "ask": {
       const { payload: _payload, ...core } = item;
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)(core);
+      return core;
     }
     case "description": {
       const { payload: _payload, ...core } = item;
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)(core);
+      return core;
     }
     case "triage": {
       const { payload: _payload, ...core } = item;
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)(core);
+      return core;
     }
     case "verification": {
       const { payload: _payload, ...core } = item;
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)(core);
+      return core;
     }
     default: {
       const exhaustive: never = item;
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
 }
 
-export function mockWorkClaim(overrides: Partial<WorkClaim> = {}) {
-  return ((pinnedReturn: WorkClaim) => pinnedReturn)({
+export function mockWorkClaim(overrides: Partial<WorkClaim> = {}): WorkClaim {
+  return {
     createdAt: new Date("2026-01-01T00:00:00.000Z"),
     startedAt: new Date("2026-01-01T00:00:05.000Z"),
     attemptCount: 1,
     resumed: false,
     ...overrides,
-  });
+  };
 }
 
 export function setupDefaultDurableRepositoryMocks() {
@@ -196,9 +195,13 @@ export function setupDefaultDurableRepositoryMocks() {
   vi.mocked(repo.markWorkPublishDegraded).mockResolvedValue(undefined);
 }
 
-export function makeDurableJobMetadata(workItemId = "wi-1", retryCount = 0, retryLimit = 3) {
+export function makeDurableJobMetadata(
+  workItemId = "wi-1",
+  retryCount = 0,
+  retryLimit = 3,
+): JobWithMetadata<{ workItemId: string }> {
   const now = new Date();
-  return ((pinnedReturn: JobWithMetadata<{ workItemId: string }>) => pinnedReturn)({
+  return {
     id: "job-1",
     name: "agent-work",
     data: { workItemId },
@@ -232,5 +235,5 @@ export function makeDurableJobMetadata(workItemId = "wi-1", retryCount = 0, retr
     sourceRetryCount: null,
     sourceOutput: null,
     sourceRootId: null,
-  });
+  };
 }

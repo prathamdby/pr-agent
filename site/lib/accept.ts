@@ -36,7 +36,7 @@ export function parseAccept(header: string) {
   const entries: AcceptEntry[] = [];
   for (const raw of header.split(",")) {
     const parts = raw.split(";");
-    const type = parts[0].trim().toLowerCase();
+    const type = (parts[0] ?? "").trim().toLowerCase();
     if (type === "" || !type.includes("/")) {
       continue;
     }

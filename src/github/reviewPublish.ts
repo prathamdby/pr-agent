@@ -1,7 +1,7 @@
 import { installationOctokit } from "./appAuth.ts";
 import { AppError } from "../errors/appError.ts";
-import { httpStatus } from "./httpStatus.ts";
-import { stopPaginatedPage } from "./paginateOctokit.ts";
+import { httpStatus } from "./githubErrors.ts";
+import { stopPaginatedPage } from "./appAuth.ts";
 import {
   CHECK_RUNS_MAX_PAGES,
   CHECK_RUNS_PAGE_SIZE,
@@ -33,7 +33,7 @@ export async function findReviewCheckRunByName(
   name: string,
   externalId: string,
   expiresAtTs?: number,
-) {
+): Promise<{ id: number; url: string | null } | null> {
   const octokit = installationOctokit(token, expiresAtTs);
   const checkPage = { page: 0, truncated: false };
   const runs = await octokit.paginate(
@@ -62,18 +62,9 @@ export async function findReviewCheckRunByName(
     (check) =>
       check.name === name && check.head_sha === headSha && check.external_id === externalId,
   );
-  if (matches.length !== 1)
-    return ((
-      pinnedReturn:
-        | ({ id: number; url: string | null } | null)
-        | Promise<{ id: number; url: string | null } | null>,
-    ) => pinnedReturn)(null);
-  const run = matches[0];
-  return ((
-    pinnedReturn:
-      | ({ id: number; url: string | null } | null)
-      | Promise<{ id: number; url: string | null } | null>,
-  ) => pinnedReturn)({ id: run.id, url: run.html_url ?? null });
+  const [run] = matches;
+  if (matches.length !== 1 || !run) return null;
+  return { id: run.id, url: run.html_url ?? null };
 }
 
 export async function createReviewCheckRun(
@@ -87,7 +78,7 @@ export async function createReviewCheckRun(
     summary: string;
   },
   expiresAtTs?: number,
-) {
+): Promise<{ id: number; url: string | null }> {
   const octokit = installationOctokit(token, expiresAtTs);
   const { data } = await octokit.rest.checks.create({
     owner,
@@ -102,9 +93,7 @@ export async function createReviewCheckRun(
       summary: params.summary,
     },
   });
-  return ((
-    pinnedReturn: { id: number; url: string | null } | Promise<{ id: number; url: string | null }>,
-  ) => pinnedReturn)({ id: data.id, url: data.html_url ?? null });
+  return { id: data.id, url: data.html_url ?? null };
 }
 
 export async function updateReviewCheckRun(
@@ -150,7 +139,7 @@ export async function createPullRequestReviewWithComments(
     commitId?: string;
   },
   expiresAtTs?: number,
-) {
+): Promise<{ id: number; url: string }> {
   const octokit = installationOctokit(token, expiresAtTs);
   const { data } = await octokit.rest.pulls.createReview({
     owner,
@@ -161,8 +150,7 @@ export async function createPullRequestReviewWithComments(
     comments: params.comments,
     commit_id: params.commitId,
   });
-  return ((pinnedReturn: { id: number; url: string } | Promise<{ id: number; url: string }>) =>
-    pinnedReturn)({ id: data.id, url: data.html_url });
+  return { id: data.id, url: data.html_url };
 }
 
 export async function dismissPullRequestReview(
@@ -199,7 +187,7 @@ export async function getIssueCommentIfSentinel(
   commentId: number,
   sentinel: string,
   expiresAtTs?: number,
-) {
+): Promise<IssueCommentWithBody | null> {
   const octokit = installationOctokit(token, expiresAtTs);
   try {
     const { data } = await octokit.rest.issues.getComment({
@@ -208,18 +196,11 @@ export async function getIssueCommentIfSentinel(
       comment_id: commentId,
     });
     const body = data.body ?? "";
-    if (!body.startsWith(sentinel))
-      return ((
-        pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>,
-      ) => pinnedReturn)(null);
-    return ((pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>) =>
-      pinnedReturn)({ id: data.id, url: data.html_url, body });
+    if (!body.startsWith(sentinel)) return null;
+    return { id: data.id, url: data.html_url, body };
   } catch (e: unknown) {
     const status = httpStatus(e);
-    if (status === 404)
-      return ((
-        pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>,
-      ) => pinnedReturn)(null);
+    if (status === 404) return null;
     throw e;
   }
 }
@@ -231,7 +212,7 @@ export async function findIssueCommentBySentinel(
   issueNumber: number,
   sentinel: string,
   expiresAtTs?: number,
-) {
+): Promise<IssueCommentWithBody | null> {
   const octokit = installationOctokit(token, expiresAtTs);
   let lastMatch: IssueCommentWithBody | null = null;
 
@@ -256,8 +237,7 @@ export async function findIssueCommentBySentinel(
     }
   }
 
-  return ((pinnedReturn: (IssueCommentWithBody | null) | Promise<IssueCommentWithBody | null>) =>
-    pinnedReturn)(lastMatch);
+  return lastMatch;
 }
 
 export async function resolveVerifiedSummaryCommentRef(
@@ -268,7 +248,7 @@ export async function resolveVerifiedSummaryCommentRef(
   sentinel: string,
   hintCommentId?: number | null,
   expiresAtTs?: number,
-) {
+): Promise<ResolvedSummaryCommentRef | null> {
   if (hintCommentId != null) {
     const verified = await getIssueCommentIfSentinel(
       token,
@@ -278,12 +258,7 @@ export async function resolveVerifiedSummaryCommentRef(
       sentinel,
       expiresAtTs,
     );
-    if (verified)
-      return ((
-        pinnedReturn:
-          | (ResolvedSummaryCommentRef | null)
-          | Promise<ResolvedSummaryCommentRef | null>,
-      ) => pinnedReturn)({ ...verified, source: "hint" });
+    if (verified) return { ...verified, source: "hint" };
   }
   const found = await findIssueCommentBySentinel(
     token,
@@ -293,9 +268,7 @@ export async function resolveVerifiedSummaryCommentRef(
     sentinel,
     expiresAtTs,
   );
-  return ((
-    pinnedReturn: (ResolvedSummaryCommentRef | null) | Promise<ResolvedSummaryCommentRef | null>,
-  ) => pinnedReturn)(found ? { ...found, source: "scan" } : null);
+  return found ? { ...found, source: "scan" } : null;
 }
 
 async function createIssueComment(
@@ -305,7 +278,7 @@ async function createIssueComment(
   issueNumber: number,
   body: string,
   expiresAtTs?: number,
-) {
+): Promise<{ id: number; url: string }> {
   const octokit = installationOctokit(token, expiresAtTs);
   const { data } = await octokit.rest.issues.createComment({
     owner,
@@ -313,8 +286,7 @@ async function createIssueComment(
     issue_number: issueNumber,
     body,
   });
-  return ((pinnedReturn: { id: number; url: string } | Promise<{ id: number; url: string }>) =>
-    pinnedReturn)({ id: data.id, url: data.html_url });
+  return { id: data.id, url: data.html_url };
 }
 
 export async function updateIssueComment(
@@ -343,20 +315,16 @@ export async function upsertReviewSummaryComment(
   sentinel: string = REVIEW_SUMMARY_SENTINEL,
   knownExisting?: IssueCommentRef | null,
   expiresAtTs?: number,
-) {
+): Promise<{ id: number; updated: boolean }> {
   const existing =
     knownExisting ??
     (await findIssueCommentBySentinel(token, owner, repo, prNumber, sentinel, expiresAtTs));
   if (existing) {
     await updateIssueComment(token, owner, repo, existing.id, body, expiresAtTs);
-    return ((
-      pinnedReturn: { id: number; updated: boolean } | Promise<{ id: number; updated: boolean }>,
-    ) => pinnedReturn)({ id: existing.id, updated: true });
+    return { id: existing.id, updated: true };
   }
   const created = await createIssueComment(token, owner, repo, prNumber, body, expiresAtTs);
-  return ((
-    pinnedReturn: { id: number; updated: boolean } | Promise<{ id: number; updated: boolean }>,
-  ) => pinnedReturn)({ id: created.id, updated: false });
+  return { id: created.id, updated: false };
 }
 
 export async function listPullRequestLabels(
@@ -365,7 +333,7 @@ export async function listPullRequestLabels(
   repo: string,
   pullNumber: number,
   expiresAtTs?: number,
-) {
+): Promise<string[]> {
   const octokit = installationOctokit(token, expiresAtTs);
   const labelPage = { page: 0, truncated: false };
   const labels = await octokit.paginate(
@@ -380,7 +348,7 @@ export async function listPullRequestLabels(
         done,
       ),
   );
-  return ((pinnedReturn: string[] | Promise<string[]>) => pinnedReturn)(labels.map((l) => l.name));
+  return labels.map((l) => l.name);
 }
 
 export async function setPullRequestLabels(

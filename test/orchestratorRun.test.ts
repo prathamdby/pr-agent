@@ -1,4 +1,4 @@
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
 import { createWritableRepositoryReader } from "../src/prWorkspace/repositoryReader.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PiSession, PiSessionSendOptions } from "../src/agent/runtime/types.ts";
@@ -21,48 +21,37 @@ import {
   resolveSkippedSpecialists,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 import type { Pool } from "pg";
-import { reviewPayloadFromFindings, type ReviewFinding } from "../src/review/reviewSchema.ts";
+import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import {
   MAX_TOOL_ROUNDS,
   REVIEW_GATE_PROSE_UNASSESSED,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,
 } from "../src/settings/index.ts";
-import { buildReviewPathProfile } from "../src/review/placement/reviewPathProfile.ts";
-import { buildReviewSizeBudget } from "../src/review/run/reviewSizeBudget.ts";
+import { buildReviewPathProfile } from "../src/review/placement.ts";
+import { buildReviewSizeBudget } from "../src/review/run/reviewRunSetup.ts";
 import { renderRepoPolicyBlock } from "../src/review/repoPolicy.ts";
-import { FINDING_ANTI_SUPPRESSION, wrapUntrustedBlock } from "../src/prompts/shared/safety.ts";
+import { FINDING_ANTI_SUPPRESSION, wrapUntrustedBlock } from "../src/prompts/shared.ts";
 import {
   ORCHESTRATOR_RECON_INSTRUCTION,
   buildTrustedReviewContextForReview,
-} from "../src/prompts/orchestrator/prompt.ts";
+} from "../src/prompts/orchestratorPrompt.ts";
 import * as evlog from "../src/evlog.ts";
 import { snapshotReviewRunMetrics } from "../src/review/run/reviewRunMetrics.ts";
-import {
-  openReviewRecovery,
-  snapshotFindingLedger,
-} from "../src/review/recovery/reviewRecovery.ts";
-import { publishReviewSummaryOnly } from "../src/review/publish/publishSummaryOnly.ts";
-import { renderReviewProgressComment } from "../src/review/run/progressComment.ts";
-import {
-  createReviewArtifactBinding,
-  createReviewArtifactEnvelope,
-  parseReviewArtifactEnvelope,
-  reviewArtifactHash,
-} from "../src/review/recovery/reviewArtifacts.ts";
+import { renderReviewProgressComment } from "../src/review/run/reviewRender.ts";
 
 type Deferred<T> = {
   readonly promise: Promise<T>;
   readonly resolve: (value: T) => void;
 };
 
-function deferred<T>() {
+function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((resolvePromise) => {
     resolve = resolvePromise;
   });
-  return ((pinnedReturn: Deferred<T>) => pinnedReturn)({ promise, resolve });
+  return { promise, resolve };
 }
 
 const testState = vi.hoisted(() => ({
@@ -152,7 +141,8 @@ const publishRecordMocks = vi.hoisted(() => ({
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", () => publishRecordMocks);
 
-vi.mock("../src/review/run/reviewRunSetup.ts", () => {
+vi.mock("../src/review/run/reviewRunSetup.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/review/run/reviewRunSetup.ts")>();
   const trackLedger = (key: "review" | "correctness" | "security" | "quality" | "tests") => ({
     headSha: "a".repeat(40),
     record: (read: { path?: string }) => {
@@ -168,6 +158,7 @@ vi.mock("../src/review/run/reviewRunSetup.ts", () => {
     snapshot: () => testState.findingEvidence,
   });
   return {
+    ...actual,
     ledgerForFindingSource: (
       source: string,
       ledgers: { orchestrator: unknown; specialists: Record<string, unknown> },
@@ -199,6 +190,7 @@ vi.mock("../src/review/run/reviewRunSetup.ts", () => {
         tests: trackLedger("tests"),
       },
       prSurface: createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 }).surface,
+      bindReviewThreads: vi.fn(),
     })),
   };
 });
@@ -236,7 +228,8 @@ vi.mock("../src/review/orchestrator/specialistRun.ts", () => ({
   ),
 }));
 
-vi.mock("../src/review/orchestrator/publishThreadTool.ts", () => ({
+vi.mock("../src/review/orchestrator/orchestratorTools.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/orchestrator/orchestratorTools.ts")>()),
   buildPublishThreadTool: vi.fn(
     (params: {
       session: { resolveProgressCommentUrl: () => Promise<string | undefined> };
@@ -326,9 +319,6 @@ vi.mock("../src/review/orchestrator/publishThreadTool.ts", () => ({
       };
     },
   ),
-}));
-
-vi.mock("../src/review/orchestrator/publishSummaryTool.ts", () => ({
   createPublishSummaryState: vi.fn(() => ({ published: false, lastValidationError: null })),
   buildPublishSummaryTool: vi.fn(
     (params: { state: { published: boolean }; getCoverage: () => ReviewCoverage }) => {
@@ -346,54 +336,64 @@ vi.mock("../src/review/orchestrator/publishSummaryTool.ts", () => ({
   ),
 }));
 
-vi.mock("../src/review/orchestrator/stubTick.ts", () => ({
-  tickProgressComment: vi.fn(
-    async (params: {
-      progressRevision: number;
-      tickState: {
-        kind: string;
-        reason?: "superseded" | "stale_head" | "host_abort";
-        recon?: string;
-        specialists?: Record<string, { phase: string }>;
-      };
-    }) => {
-      testState.ticks.push({
-        progressRevision: params.progressRevision,
-        kind: params.tickState.kind,
-        ...(params.tickState.kind === "terminal" ? { reason: params.tickState.reason } : {}),
-        recon: params.tickState.recon,
-        specialists: params.tickState.specialists,
-      });
-    },
-  ),
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>()),
+  loadRenderableHeadCi: vi.fn(async () => ({
+    summary: { status: "pending" as const, headline: "Waiting for CI", failures: [] },
+    version: 0,
+  })),
+  requestHeadCiProjection: vi.fn(async () => "skipped" as const),
 }));
 
-vi.mock("../src/review/run/reviewRunFallback.ts", () => ({
-  publishReviewRunFailureNotice: vi.fn(async () => {
-    testState.failureNotices += 1;
-  }),
+vi.mock("../src/review/publish/reviewPublish.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/publish/reviewPublish.ts")>()),
+  createReviewSummaryComment: vi.fn(() => ({
+    tick: vi.fn(async () => undefined),
+    conclude: vi.fn(async () => undefined),
+  })),
 }));
+
+vi.mock("../src/review/run/reviewRender.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/review/run/reviewRender.ts")>();
+  return {
+    ...actual,
+    renderReviewProgressComment: vi.fn(
+      (params: Parameters<typeof actual.renderReviewProgressComment>[0]) => {
+        if (
+          params.progressWorkItemId != null &&
+          params.progressRevision != null &&
+          params.tickState != null
+        ) {
+          testState.ticks.push({
+            progressRevision: params.progressRevision,
+            kind: params.tickState.kind,
+            ...(params.tickState.kind === "terminal" ? { reason: params.tickState.reason } : {}),
+            recon: params.tickState.recon,
+            specialists: params.tickState.specialists,
+          });
+        }
+        return actual.renderReviewProgressComment(params);
+      },
+    ),
+    publishReviewRunFailureNotice: vi.fn(async () => {
+      testState.failureNotices += 1;
+    }),
+  };
+});
 
 vi.mock("../src/review/publish/publishSummaryOnly.ts", () => ({
   publishReviewSummaryOnly: vi.fn(
     async (
       _session: unknown,
       input: { readonly payload: Record<string, unknown>; readonly coverage?: ReviewCoverage },
-    ) => {
+    ): Promise<
+      | { readonly kind: "published"; readonly summaryCommentId: number }
+      | { readonly kind: "stopped"; readonly reason: "superseded" }
+    > => {
       testState.publishOrder.push("summary");
       testState.deterministicSummaries.push(input.payload);
       testState.summaryCoverages.push(input.coverage);
-      return ((
-        pinnedReturn:
-          | (
-              | { readonly kind: "published"; readonly summaryCommentId: number }
-              | { readonly kind: "stopped"; readonly reason: "superseded" }
-            )
-          | Promise<
-              | { readonly kind: "published"; readonly summaryCommentId: number }
-              | { readonly kind: "stopped"; readonly reason: "superseded" }
-            >,
-      ) => pinnedReturn)({ kind: "published", summaryCommentId: 10 });
+      return { kind: "published", summaryCommentId: 10 };
     },
   ),
 }));
@@ -402,8 +402,8 @@ const runner = vi.hoisted(() => ({
   createSession: vi.fn(),
 }));
 
-vi.mock("../src/agent/runtime/agentEventSink.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/agent/runtime/agentEventSink.ts")>();
+vi.mock("../src/agent/runtime/agentEvents.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agent/runtime/agentEvents.ts")>();
   return {
     ...actual,
     emitWorkSpan: vi.fn(),
@@ -419,7 +419,7 @@ import {
   nextStep,
   type ReviewStepFacts,
   type ReviewStepKind,
-} from "../src/review/orchestrator/runStep.ts";
+} from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
   reviewRunCoverage,
   runOrchestratedPrReview,
@@ -476,8 +476,8 @@ function defaultSubmittedBrief() {
   };
 }
 
-function finding(specialist: SpecialistId, extras: Partial<ReviewFinding> = {}) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(specialist: SpecialistId, extras: Partial<ReviewFinding> = {}): ReviewFinding {
+  return {
     severity: "P2",
     file: `src/${specialist}.ts`,
     startLine: 1,
@@ -486,14 +486,14 @@ function finding(specialist: SpecialistId, extras: Partial<ReviewFinding> = {}) 
     detail: `The ${specialist} path is incorrect.`,
     fixPrompt: `Fix the ${specialist} path.`,
     ...extras,
-  });
+  };
 }
 
 function acceptedPlacement(
   kind: AcceptedPlacement["kind"],
   source: AcceptedPlacement["source"],
   item: ReviewFinding,
-) {
+): AcceptedPlacement {
   const base = {
     source,
     placement: {
@@ -504,18 +504,19 @@ function acceptedPlacement(
     findingId: legacyFindingId(`${source}:${item.file}:${item.startLine}`),
   } as const;
   if (kind === "summary_only") {
-    return ((pinnedReturn: AcceptedPlacement) => pinnedReturn)({ kind, ...base, reason: "anchor" });
+    return { kind, ...base, reason: "anchor" };
   }
-  return ((pinnedReturn: AcceptedPlacement) => pinnedReturn)({
+  return {
     kind,
     ...base,
     reviewId: kind === "posted" ? 11 : 22,
-  });
+  };
 }
 
-function reported(items: readonly ReviewFinding[]) {
-  return ((pinnedReturn: Extract<SpecialistOutcome, { readonly kind: "report" }>["report"]) =>
-    pinnedReturn)({
+function reported(
+  items: readonly ReviewFinding[],
+): Extract<SpecialistOutcome, { readonly kind: "report" }>["report"] {
+  return {
     status: "findings",
     findings: items.map((item) => ({
       suggestedSeverity: item.severity,
@@ -529,28 +530,28 @@ function reported(items: readonly ReviewFinding[]) {
       ...(item.confidence != null ? { confidence: item.confidence } : {}),
       ...(item.category != null ? { category: item.category } : {}),
     })),
-  });
+  };
 }
 
-function report(specialist: SpecialistId) {
-  return ((pinnedReturn: SpecialistOutcome) => pinnedReturn)({
+function report(specialist: SpecialistId): SpecialistOutcome {
+  return {
     kind: "report",
     specialist,
     durationMs: 1,
     report: reported([finding(specialist)]),
-  });
+  };
 }
 
-function empty(specialist: SpecialistId) {
-  return ((pinnedReturn: SpecialistOutcome) => pinnedReturn)({
+function empty(specialist: SpecialistId): SpecialistOutcome {
+  return {
     kind: "empty",
     specialist,
     durationMs: 1,
-  });
+  };
 }
 
-function failed(specialist: SpecialistId, message = `${specialist} failed`) {
-  return ((pinnedReturn: SpecialistOutcome) => pinnedReturn)({
+function failed(specialist: SpecialistId, message = `${specialist} failed`): SpecialistOutcome {
+  return {
     kind: "error",
     specialist,
     durationMs: 1,
@@ -560,12 +561,12 @@ function failed(specialist: SpecialistId, message = `${specialist} failed`) {
       message,
       cause: new Error(message),
     }),
-  });
+  };
 }
 
-function params() {
+function params(): OrchestratedReviewRunParams {
   const now = Date.now();
-  return ((pinnedReturn: OrchestratedReviewRunParams) => pinnedReturn)({
+  return {
     cfg: makeTestConfig(),
     prSurface: createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 }).surface,
     owner: "o",
@@ -584,14 +585,16 @@ function params() {
     },
     gate: { check: async () => ({ kind: "continue" }) },
     createSession: runner.createSession,
-  });
+  };
 }
 
-function paramsWithGate(check: OrchestratedReviewRunParams["gate"]["check"]) {
-  return ((pinnedReturn: OrchestratedReviewRunParams) => pinnedReturn)({
+function paramsWithGate(
+  check: OrchestratedReviewRunParams["gate"]["check"],
+): OrchestratedReviewRunParams {
+  return {
     ...params(),
     gate: { check },
-  });
+  };
 }
 
 function coordinatedRecordPublishStep() {
@@ -607,11 +610,11 @@ function coordinatedRecordPublishStep() {
   );
 }
 
-function hardDeadlineParams() {
+function hardDeadlineParams(): OrchestratedReviewRunParams {
   const startedAt = Date.now();
   const modelStopAtMs = startedAt + 50;
   const returnByMs = startedAt + 100;
-  return ((pinnedReturn: OrchestratedReviewRunParams) => pinnedReturn)({
+  return {
     ...params(),
     timing: {
       modelStopAtMs,
@@ -619,7 +622,7 @@ function hardDeadlineParams() {
       remainingModelMs: () => Math.max(0, modelStopAtMs - Date.now()),
       remainingTotalMs: () => Math.max(0, returnByMs - Date.now()),
     },
-  });
+  };
 }
 
 describe("reviewRunCoverage", () => {
@@ -902,203 +905,6 @@ describe("runOrchestratedPrReview", () => {
   afterEach(() => {
     vi.useRealTimers();
     evlog.initEvlog("error", { silent: true, suppressDrainWarning: true });
-  });
-
-  it.each([false, true])(
-    "bootstraps all remaining validated reports as untrusted evidence (positive=%s)",
-    async (positive) => {
-      const binding = createReviewArtifactBinding(
-        {
-          workItemId: "00000000-0000-4000-8000-000000000001",
-          resourceKey: "o/r#1",
-          owner: "o",
-          repo: "r",
-          prNumber: 1,
-          installationId: 1,
-          baseSha: "base",
-          headSha: "a".repeat(40),
-          mode: "review",
-        },
-        "a".repeat(64),
-      );
-      const rows = new Map([
-        [
-          "brief",
-          createReviewArtifactEnvelope(binding, { kind: "brief", brief: defaultSubmittedBrief() }),
-        ],
-        ...(["correctness", "security", "quality", "tests"] as const).map(
-          (specialist) =>
-            [
-              `report/${specialist}`,
-              createReviewArtifactEnvelope(binding, {
-                kind: "report",
-                specialist,
-                report: { status: "no_findings", findings: [] },
-                evidence: [],
-              }),
-            ] as const,
-        ),
-      ]);
-      if (positive) {
-        for (const specialist of ["correctness", "quality", "security"] as const) {
-          const item = finding(specialist, {
-            detail: `${specialist}-unique-cached-evidence`,
-            fixPrompt: "Guard the changed path.",
-          });
-          testState.judgmentBySource.set(specialist, [item]);
-          rows.set(
-            `report/${specialist}`,
-            createReviewArtifactEnvelope(binding, {
-              kind: "report",
-              specialist,
-              report: reported([item]),
-              evidence: [],
-              ...(specialist === "correctness" ? { openedPaths: ["src/correctness.ts"] } : {}),
-            }),
-          );
-        }
-        const ledger = snapshotFindingLedger(createFindingLedger());
-        const prepared = createReviewArtifactEnvelope(binding, {
-          kind: "publication_prepared",
-          decisionId: "settled-security",
-          sequence: 0,
-          operationKey: "local:security:0",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [],
-          canonical: {
-            kind: "threads",
-            source: "security",
-            ledgerBefore: ledger,
-            localDelta: ledger,
-            inline: [],
-            footers: [],
-            counts: { suppressed: 0, capDowngraded: 0 },
-            resultKind: "empty",
-            evidence: [],
-            judgmentDegraded: false,
-            openedPaths: ["src/security.ts"],
-          },
-        });
-        rows.set(prepared.logicalKey, prepared);
-        const settled = createReviewArtifactEnvelope(binding, {
-          kind: "publication_settled",
-          decisionId: "settled-security",
-          sequence: 0,
-          preparedHash: reviewArtifactHash(prepared),
-          outcome: "accepted",
-        });
-        rows.set(settled.logicalKey, settled);
-      }
-      const load = vi.fn(async (key: string) => rows.get(key) ?? null);
-      const recovery = openReviewRecovery(binding, { load, save: async () => "stored" });
-      const result = await runOrchestratedPrReview({
-        ...params(),
-        recovery,
-        workspace: { ...workspace, reader: { ...workspace.reader, isPathInCheckout: () => true } },
-        trustedContext: "normal trusted policy",
-      });
-      expect(result.published).toBe(true);
-      expect(testState.briefMessages).toEqual([]);
-      expect(
-        testState.sentPrompts.some((prompt) => prompt.includes(ORCHESTRATOR_RECON_INSTRUCTION)),
-      ).toBe(false);
-      expect(testState.sentPrompts[0]).toContain("cached_review_brief");
-      expect(testState.sentPrompts[0]).toContain("untrusted");
-      expect(testState.sentPrompts[0]).toContain("normal trusted policy");
-      if (positive) {
-        const firstPrompt = testState.sentPrompts[0];
-        const untrustedBlocks = [
-          ...firstPrompt.matchAll(
-            /<untrusted_evidence untrusted="true">[\s\S]*?<\/untrusted_evidence>/g,
-          ),
-        ].map((match) => match[0]);
-        for (const specialist of ["correctness", "quality"]) {
-          expect(
-            untrustedBlocks.some(
-              (block) =>
-                block.includes(`Source: cached_report_${specialist}`) &&
-                block.includes(`${specialist}-unique-cached-evidence`),
-            ),
-          ).toBe(true);
-        }
-        expect(firstPrompt).not.toContain("security-unique-cached-evidence");
-        expect(testState.publishOrder).not.toContain("security");
-        expect([...testState.ledgerOpens.correctness]).toEqual(["src/correctness.ts"]);
-        expect([...testState.ledgerOpens.security]).toEqual(["src/security.ts"]);
-        expect(testState.ledgerOpens.tests.size).toBe(0);
-        expect(testState.ledgerOpens.quality.size).toBe(0);
-        expect(testState.ledgerOpens.review.size).toBe(0);
-      }
-      expect(load).toHaveBeenCalledWith("report/correctness");
-    },
-  );
-
-  it("loads a supplied recovery session", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const load = vi.fn(async () => {
-      throw new Error("recovery read");
-    });
-    const save = vi.fn(async () => {
-      throw new Error("recovery write");
-    });
-    const recovery = openReviewRecovery(binding, { load, save });
-    const run = runOrchestratedPrReview({ ...params(), recovery });
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const)
-      testState.outcomes.get(specialist)?.resolve(empty(specialist));
-    await expect(run).rejects.toThrow("recovery read");
-    expect(load).toHaveBeenCalled();
-  });
-
-  it("stops before synthesis when a specialist report cannot be stored", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const storageError = new AppError({
-      domain: "publish_store",
-      kind: "invalid_detail",
-      message: "artifact store unavailable",
-    });
-    const save = vi.fn(async (envelope: unknown) => {
-      if ((envelope as { logicalKey?: string }).logicalKey === "report/correctness")
-        throw storageError;
-      return "stored" as const;
-    });
-    const recovery = openReviewRecovery(binding, { load: async () => null, save });
-    const run = runOrchestratedPrReview({
-      ...params(),
-      recovery,
-    });
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const)
-      testState.outcomes.get(specialist)?.resolve(empty(specialist));
-    await expect(run).rejects.toBe(storageError);
-    expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({ logicalKey: "report/correctness" }),
-    );
-    expect(testState.publishOrder).not.toContain("summary");
   });
 
   it("escalates recon and judgment budgets, the attempt model, and the specialist plan", async () => {
@@ -1870,97 +1676,6 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.failureNotices).toBe(1);
   });
 
-  function recoveryWithSeededFailures(failed: readonly SpecialistId[]) {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const summary = createReviewArtifactEnvelope(binding, {
-      kind: "final_summary",
-      payload: reviewPayloadFromFindings([]),
-      dependencies: [],
-      inputs: {
-        kind: "summary",
-        ledger: snapshotFindingLedger(createFindingLedger()),
-        coverage: { kind: "partial", failed: [...failed], note: "seeded" },
-        staleReview: false,
-        judgmentDegraded: false,
-        briefFallback: false,
-      },
-    });
-    return openReviewRecovery(binding, {
-      load: async (key) => (key === summary.logicalKey ? summary : null),
-      save: async () => "stored",
-    });
-  }
-
-  it("does not post a failure notice when seeded specialists succeed", async () => {
-    vi.mocked(publishReviewSummaryOnly).mockResolvedValueOnce({
-      kind: "stopped",
-      reason: "superseded",
-    });
-    const run = runOrchestratedPrReview({
-      ...params(),
-      recovery: recoveryWithSeededFailures(["correctness", "security", "quality"]),
-    });
-    testState.outcomes.get("correctness")?.resolve(empty("correctness"));
-    testState.outcomes.get("security")?.resolve(report("security"));
-    testState.outcomes.get("quality")?.resolve(empty("quality"));
-    testState.outcomes.get("tests")?.resolve(failed("tests"));
-
-    await expect(run).resolves.toMatchObject({ published: true });
-    expect(testState.failureNotices).toBe(0);
-    expect(testState.summaryNotes).toEqual(["Coverage partial: tests specialist failed."]);
-  });
-
-  it("counts a seeded failure once in the coverage note", async () => {
-    vi.mocked(publishReviewSummaryOnly).mockResolvedValueOnce({
-      kind: "stopped",
-      reason: "superseded",
-    });
-    const run = runOrchestratedPrReview({
-      ...params(),
-      recovery: recoveryWithSeededFailures(["correctness"]),
-    });
-    testState.outcomes.get("correctness")?.resolve(failed("correctness"));
-    testState.outcomes.get("security")?.resolve(empty("security"));
-    testState.outcomes.get("quality")?.resolve(empty("quality"));
-    testState.outcomes.get("tests")?.resolve(empty("tests"));
-
-    await expect(run).resolves.toMatchObject({ published: true });
-    expect(testState.failureNotices).toBe(0);
-    expect(testState.summaryNotes).toEqual(["Coverage partial: correctness specialist failed."]);
-  });
-
-  it("posts the failure notice when a seeded specialist fails with the others", async () => {
-    vi.mocked(publishReviewSummaryOnly).mockResolvedValueOnce({
-      kind: "stopped",
-      reason: "superseded",
-    });
-    const run = runOrchestratedPrReview({
-      ...params(),
-      recovery: recoveryWithSeededFailures(["tests"]),
-    });
-    testState.outcomes.get("correctness")?.resolve(failed("correctness"));
-    testState.outcomes.get("security")?.resolve(failed("security"));
-    testState.outcomes.get("quality")?.resolve(failed("quality"));
-    testState.outcomes.get("tests")?.resolve(failed("tests"));
-
-    await expect(run).resolves.toMatchObject({ published: false });
-    expect(testState.publishOrder).toEqual([]);
-    expect(testState.failureNotices).toBe(1);
-  });
-
   it("surfaces specialist insufficient-credits failure as lastFailure on soft-fail", async () => {
     evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
     await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
@@ -2251,170 +1966,6 @@ describe("runOrchestratedPrReview", () => {
       true,
     );
     expect(testState.deterministicSummaries).toHaveLength(1);
-  });
-
-  it("stops before a later summary when a prepared publication is still unsettled", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000839",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "c".repeat(64),
-    );
-    const rows = new Map<string, unknown>();
-    const store = {
-      load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async (value: unknown) => {
-        const envelope = parseReviewArtifactEnvelope(value);
-        if (!envelope) throw new Error("invalid envelope");
-        rows.set(envelope.logicalKey, envelope);
-        return "stored" as const;
-      },
-    };
-    const recovery = openReviewRecovery(binding, store);
-    testState.findingEvidence = [
-      {
-        descriptor: {
-          version: 1,
-          kind: "file_range",
-          path: "src/correctness.ts",
-          startLine: 1,
-          endLine: 1,
-          headSha: "a".repeat(40),
-          contentHash: "a".repeat(64),
-        },
-      },
-    ];
-    const ledger = snapshotFindingLedger(createFindingLedger());
-    const providerError = Object.assign(new Error("upstream unavailable"), { status: 500 });
-    testState.pendingPublicationFailure = {
-      prepare: async () => {
-        await recovery.prepare(reviewPayloadFromFindings([]), "review:inline:pending", {
-          kind: "threads",
-          source: "correctness",
-          ledgerBefore: ledger,
-          localDelta: ledger,
-          inline: [],
-          footers: [],
-          baseSha: "d".repeat(40),
-          resultKind: "remote",
-          evidence: [],
-          judgmentDegraded: false,
-          briefFallback: false,
-          coverage: { kind: "full" },
-          counts: { suppressed: 0, capDowngraded: 0 },
-        });
-      },
-      error: providerError,
-    };
-    const run = runOrchestratedPrReview({ ...params(), recovery });
-    testState.outcomes.get("correctness")?.resolve(report("correctness"));
-    testState.outcomes.get("security")?.resolve(empty("security"));
-    testState.outcomes.get("quality")?.resolve(empty("quality"));
-    testState.outcomes.get("tests")?.resolve(empty("tests"));
-
-    await expect(run).rejects.toThrow(/upstream unavailable/);
-    expect(testState.publishOrder).not.toContain("summary");
-    expect(testState.deterministicSummaries).toHaveLength(0);
-    const decisions = await openReviewRecovery(binding, store).decisions();
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0]?.settled).toBeNull();
-    expect(decisions[0]?.prepared.artifact.operationKey).toBe("review:inline:pending");
-  });
-
-  it("rejudges a specialist after a stopped publication", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000839",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "d".repeat(64),
-    );
-    const item = finding("correctness");
-    testState.judgmentBySource.set("correctness", [item]);
-    const ledger = snapshotFindingLedger(createFindingLedger());
-    const prepared = createReviewArtifactEnvelope(binding, {
-      kind: "publication_prepared",
-      decisionId: "stopped-correctness",
-      sequence: 0,
-      operationKey: "review:inline:stopped",
-      payload: reviewPayloadFromFindings([]),
-      dependencies: [],
-      canonical: {
-        kind: "threads",
-        source: "correctness",
-        ledgerBefore: ledger,
-        localDelta: ledger,
-        inline: [],
-        footers: [],
-        counts: { suppressed: 0, capDowngraded: 0 },
-        resultKind: "remote",
-        evidence: [],
-        judgmentDegraded: false,
-        briefFallback: false,
-        coverage: { kind: "full" },
-        baseSha: "d".repeat(40),
-      },
-    });
-    const rows = new Map<string, unknown>([
-      [
-        "brief",
-        createReviewArtifactEnvelope(binding, { kind: "brief", brief: defaultSubmittedBrief() }),
-      ],
-      [
-        "report/correctness",
-        createReviewArtifactEnvelope(binding, {
-          kind: "report",
-          specialist: "correctness",
-          report: reported([item]),
-          evidence: [],
-        }),
-      ],
-      ...(["security", "quality", "tests"] as const).map(
-        (specialist) =>
-          [
-            `report/${specialist}`,
-            createReviewArtifactEnvelope(binding, {
-              kind: "report",
-              specialist,
-              report: { status: "no_findings", findings: [] },
-              evidence: [],
-            }),
-          ] as const,
-      ),
-      [prepared.logicalKey, prepared],
-      [
-        "decision/0/settled",
-        createReviewArtifactEnvelope(binding, {
-          kind: "publication_settled",
-          decisionId: "stopped-correctness",
-          sequence: 0,
-          preparedHash: reviewArtifactHash(prepared),
-          outcome: "stopped",
-        }),
-      ],
-    ]);
-    const recovery = openReviewRecovery(binding, {
-      load: async (key) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async () => "stored" as const,
-    });
-    const result = await runOrchestratedPrReview({ ...params(), recovery });
-    expect(result.published).toBe(true);
-    expect(testState.publishOrder).toContain("correctness");
   });
 
   it("preserves a report when judgment publish_thread throws", async () => {
@@ -2932,118 +2483,7 @@ describe("runOrchestratedPrReview", () => {
     await fallback;
     expect(testState.briefMessages).toHaveLength(4);
 
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const cachedRows = new Map([
-      [
-        "report/tests",
-        createReviewArtifactEnvelope(binding, {
-          kind: "report",
-          specialist: "tests",
-          report: reported([finding("tests")]),
-          evidence: [],
-        }),
-      ],
-    ]);
-    testState.submittedBrief = {
-      ...defaultSubmittedBrief(),
-      skipSpecialists: [{ specialist: "tests", reason: "No test surface." }],
-    };
     testState.reconSubmitsBrief = true;
-    testState.outcomes.clear();
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
-      testState.outcomes.set(specialist, deferred());
-    }
-    testState.briefMessages.length = 0;
-    testState.judgmentPrompts.length = 0;
-    const cached = runOrchestratedPrReview({
-      ...params(),
-      recovery: openReviewRecovery(binding, {
-        load: async (key) => cachedRows.get(key) ?? null,
-        save: async () => "stored",
-      }),
-    });
-    for (const specialist of ["correctness", "security", "quality"] as const) {
-      testState.outcomes.get(specialist)?.resolve(empty(specialist));
-    }
-    const cachedResult = await cached;
-    expect(testState.briefMessages.some((message) => message.includes("## tests focus"))).toBe(
-      false,
-    );
-    expect(testState.judgmentPrompts.some((prompt) => prompt.includes("Judge the tests"))).toBe(
-      true,
-    );
-    expect(cachedResult.coverage).toEqual({ kind: "full" });
-
-    const ledger = snapshotFindingLedger(createFindingLedger());
-    const prepared = createReviewArtifactEnvelope(binding, {
-      kind: "publication_prepared",
-      decisionId: "settled-tests",
-      sequence: 0,
-      operationKey: "local:tests:0",
-      payload: reviewPayloadFromFindings([]),
-      dependencies: [],
-      canonical: {
-        kind: "threads",
-        source: "tests",
-        ledgerBefore: ledger,
-        localDelta: ledger,
-        inline: [],
-        footers: [],
-        counts: { suppressed: 0, capDowngraded: 0 },
-        resultKind: "empty",
-        evidence: [],
-        judgmentDegraded: false,
-      },
-    });
-    const settled = createReviewArtifactEnvelope(binding, {
-      kind: "publication_settled",
-      decisionId: "settled-tests",
-      sequence: 0,
-      preparedHash: reviewArtifactHash(prepared),
-      outcome: "accepted",
-    });
-    const recoveredRows = new Map([
-      [prepared.logicalKey, prepared],
-      [settled.logicalKey, settled],
-    ]);
-    testState.outcomes.clear();
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
-      testState.outcomes.set(specialist, deferred());
-    }
-    testState.briefMessages.length = 0;
-    testState.judgmentPrompts.length = 0;
-    const recovered = runOrchestratedPrReview({
-      ...params(),
-      recovery: openReviewRecovery(binding, {
-        load: async (key) => recoveredRows.get(key) ?? null,
-        save: async () => "stored",
-      }),
-    });
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
-      testState.outcomes.get(specialist)?.resolve(empty(specialist));
-    }
-    const recoveredResult = await recovered;
-    expect(testState.briefMessages.some((message) => message.includes("## tests focus"))).toBe(
-      true,
-    );
-    expect(testState.judgmentPrompts.some((prompt) => prompt.includes("Judge the tests"))).toBe(
-      false,
-    );
-    expect(recoveredResult.coverage).toEqual({ kind: "full" });
-
     testState.publishOrder.length = 0;
     testState.failureNotices = 0;
     testState.submittedBrief = {
@@ -3076,7 +2516,7 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.publishOrder).toEqual([]);
   });
 
-  it("seeds one changed file into recon and dispatched briefs, not a cached lens", async () => {
+  it("seeds one changed file into recon and dispatched briefs", async () => {
     const path = "src/seeded.ts";
     const content = "seeded-line-alpha";
     const reader = {
@@ -3103,41 +2543,11 @@ describe("runOrchestratedPrReview", () => {
           stats: { truncated: false },
         }),
     };
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "a".repeat(40),
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const rows = new Map([
-      [
-        "report/quality",
-        createReviewArtifactEnvelope(binding, {
-          kind: "report",
-          specialist: "quality",
-          report: { status: "no_findings", findings: [] },
-          evidence: [],
-          openedPaths: [path],
-        }),
-      ],
-    ]);
     const result = runOrchestratedPrReview({
       ...params(),
       workspace: { ...workspace, reader },
-      recovery: openReviewRecovery(binding, {
-        load: async (key) => rows.get(key) ?? null,
-        save: async () => "stored",
-      }),
     });
-    for (const specialist of ["correctness", "security", "tests"] as const) {
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
       testState.outcomes.get(specialist)?.resolve(empty(specialist));
     }
     const finished = await result;
@@ -3146,11 +2556,10 @@ describe("runOrchestratedPrReview", () => {
     );
     expect(recon).toContain("changed_file src/seeded.ts");
     expect(recon).toContain(content);
-    expect(testState.briefMessages).toHaveLength(3);
+    expect(testState.briefMessages).toHaveLength(4);
     for (const message of testState.briefMessages) {
       expect(message).toContain("changed_file src/seeded.ts");
       expect(message).toContain(content);
-      expect(message).not.toContain("## quality focus");
     }
     expect(finished.coverage).toEqual({ kind: "full" });
     expect(JSON.stringify(finished.coverage)).not.toContain("Unread");

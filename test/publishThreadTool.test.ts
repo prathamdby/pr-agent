@@ -21,23 +21,13 @@ vi.mock("../src/agentWork/agentEventsRepository.ts", async (importOriginal) => {
   };
 });
 import { createAsyncMutex } from "../src/util/asyncMutex.ts";
-import { candidateFindingId } from "../src/review/orchestrator/judgmentDisposition.ts";
-import { loadCitedExcerpts } from "../src/review/orchestrator/judgmentExcerpts.ts";
-import {
-  createEvidenceLedger,
-  recordDeliveredFileRead,
-} from "../src/review/findings/evidenceLedger.ts";
-import {
-  createReviewArtifactBinding,
-  parseReviewArtifactEnvelope,
-} from "../src/review/recovery/reviewArtifacts.ts";
-import { openReviewRecovery } from "../src/review/recovery/reviewRecovery.ts";
-import * as publishOnceModule from "../src/agentWork/publishOnce.ts";
-import * as operationIntentRepository from "../src/agentWork/operationIntentRepository.ts";
-import type { ReviewRecovery } from "../src/review/recovery/reviewRecovery.ts";
+import { candidateFindingId } from "../src/review/orchestrator/orchestratorTools.ts";
+import { loadCitedExcerpts } from "../src/review/orchestrator/orchestratorTools.ts";
+import { createEvidenceLedger, recordDeliveredFileRead } from "../src/review/evidenceLedger.ts";
+
 import type { OperationIntentContext } from "../src/agentWork/publishOnce.ts";
-import type { SpecialistReport } from "../src/review/orchestrator/specialistReport.ts";
-import { NO_CANDIDATE_TEST_GAP } from "../src/review/orchestrator/testsEvidence.ts";
+import type { SpecialistReport } from "../src/review/orchestrator/orchestratorTypes.ts";
+import { NO_CANDIDATE_TEST_GAP } from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
   createFindingLedger,
   type SpecialistId,
@@ -45,9 +35,9 @@ import {
 import {
   createOrchestratorPhaseRef,
   WRONG_PHASE_TOOL_CODE,
-} from "../src/review/orchestrator/phaseToolPolicy.ts";
-import { buildPublishThreadTool } from "../src/review/orchestrator/publishThreadTool.ts";
-import { createReviewPublishSession } from "../src/review/publish/reviewPublishSession.ts";
+} from "../src/review/orchestrator/orchestratorTypes.ts";
+import { buildPublishThreadTool } from "../src/review/orchestrator/orchestratorTools.ts";
+import { createReviewPublishSession } from "../src/review/publish/reviewPublish.ts";
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import {
@@ -56,15 +46,15 @@ import {
   completeFindingInventory,
 } from "./helpers/reviewPublishTestHelpers.ts";
 import type { CachedPrDiffIndex } from "../src/prWorkspace/reviewDiffIndex.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import type { PrSurface } from "../src/github/prSurface.ts";
 const emptyInventory = completeFindingInventory();
 const eventPool = new Pool();
 
 let nextReviewId = 100;
 
-function finding(line: number) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(line: number): ReviewFinding {
+  return {
     severity: "P1",
     severityRationale: "The trigger is reachable in the changed branch.",
     file: "src/a.ts",
@@ -73,7 +63,7 @@ function finding(line: number) {
     title: `Bug at line ${line}`,
     detail: `The changed path at line ${line} returns the wrong value.`,
     fixPrompt: `Correct the path at line ${line}.`,
-  });
+  };
 }
 
 function acceptedDispositions(source: SpecialistId, findings: readonly ReviewFinding[]) {
@@ -121,13 +111,11 @@ function threadSession(
   shouldAbortPublish?: () => Promise<boolean>,
   cfg = makeTestConfig(),
   extras?: {
-    readonly recovery?: ReviewRecovery;
     readonly operationIntent?: OperationIntentContext;
     readonly cachedDiffIndex?: CachedPrDiffIndex;
   },
 ) {
   return createReviewPublishSession({
-    recovery: extras?.recovery,
     operationIntent: extras?.operationIntent,
     cfg,
     ctx: {
@@ -621,34 +609,6 @@ function gate() {
   return { promise, resolve };
 }
 
-function memoryRecovery() {
-  const binding = createReviewArtifactBinding(
-    {
-      workItemId: "00000000-0000-4000-8000-000000000099",
-      resourceKey: "o/r#1",
-      owner: "o",
-      repo: "r",
-      prNumber: 1,
-      installationId: 1,
-      baseSha: "base",
-      headSha: "abc1234",
-      mode: "review",
-    },
-    "a".repeat(64),
-  );
-  const rows = new Map<string, unknown>();
-  const store = {
-    load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
-    save: async (value: unknown) => {
-      const envelope = parseReviewArtifactEnvelope(value);
-      if (!envelope) throw new Error("invalid envelope");
-      rows.set(envelope.logicalKey, envelope);
-      return "stored" as const;
-    },
-  };
-  return openReviewRecovery(binding, store);
-}
-
 function acceptOnly(
   source: SpecialistId,
   row: {
@@ -1029,96 +989,6 @@ describe("dispositions-only publish_thread", () => {
       expect.objectContaining({ id: posted.findingId, source: "security", heldBy: "run" }),
     ]);
   });
-
-  it("replays the hydrated payload stored for recovery", async () => {
-    const publishOnce = vi
-      .spyOn(publishOnceModule, "publishOnce")
-      .mockImplementation(async (params) => params.mutate());
-    const intent = vi.spyOn(operationIntentRepository, "getOperationIntent").mockResolvedValue({
-      id: "intent-1",
-      workItemId: "00000000-0000-4000-8000-000000000099",
-      operationKey: "op",
-      mutationKind: "github.inline_review",
-      status: "reconciled",
-      publishRecordId: null,
-      leaseEpoch: 1,
-      detail: {},
-    });
-    try {
-      const recovery = memoryRecovery();
-      const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
-      const publishThreadBatch = vi
-        .spyOn(surface, "publishThreadBatch")
-        .mockImplementation(async () => {
-          nextReviewId += 1;
-          return {
-            reviewId: nextReviewId,
-            reviewUrl: `https://example.com/reviews/${nextReviewId}`,
-          };
-        });
-      const evidence = createEvidenceLedger("abc1234");
-      recordDeliveredFileRead(evidence, {
-        path: "src/a.ts",
-        headSha: "abc1234",
-        tool: "readWorkspaceFile",
-        startLine: 10,
-        endLine: 10,
-        content: "const value = 1;",
-      });
-      const tool = buildPublishThreadTool({
-        phaseRef: createOrchestratorPhaseRef("judgment"),
-        session: threadSession(surface, undefined, makeTestConfig(), {
-          recovery,
-          operationIntent: {
-            client: {} as Pool,
-            workItemId: "00000000-0000-4000-8000-000000000099",
-            resourceKey: "o/r#1",
-            leaseEpoch: 1,
-          },
-        }),
-        inventory: emptyInventory,
-        initialLedger: createFindingLedger(),
-        evidenceLedgerFor: () => evidence,
-      });
-      tool.setSource("correctness");
-      const row = finding(10);
-      const detail = "Hydrated from the specialist report.";
-      tool.setReport({
-        status: "findings",
-        findings: [
-          {
-            suggestedSeverity: "P2",
-            file: row.file,
-            startLine: row.startLine,
-            endLine: row.endLine,
-            title: row.title,
-            detail,
-            fixPrompt: row.fixPrompt,
-          },
-        ],
-      });
-
-      const published = await tool.executor(acceptOnly("correctness", row).payload);
-      expect(published.kind).toBe("published");
-      const [decision] = await recovery.decisions();
-      if (decision == null) throw new Error("missing recovery decision");
-      expect(decision.prepared.artifact.payload.findings[0]).toMatchObject({
-        detail,
-        severity: "P2",
-        title: row.title,
-      });
-      publishThreadBatch.mockClear();
-
-      await tool.replay(decision);
-
-      const body = publishThreadBatch.mock.calls[0]?.[0].comments?.[0]?.body ?? "";
-      expect(body).toContain(detail);
-      expect(body).toContain("**P2**");
-    } finally {
-      publishOnce.mockRestore();
-      intent.mockRestore();
-    }
-  });
 });
 
 describe("loadCitedExcerpts", () => {
@@ -1321,7 +1191,6 @@ describe("publish_thread session bindings", () => {
   });
 
   it("serializes two bindings onto one ledger and keeps overlap rounds per binding", async () => {
-    const recovery = memoryRecovery();
     const releasePublish = gate();
     const publishEntered = gate();
     let active = 0;
@@ -1350,7 +1219,6 @@ describe("publish_thread session bindings", () => {
     const tool = buildPublishThreadTool({
       phaseRef: createOrchestratorPhaseRef("judgment"),
       session: threadSession(surface, undefined, makeTestConfig(), {
-        recovery,
         cachedDiffIndex: cachedDiffForFiles([
           { file: "src/a.ts", lines: [10, 11, 12] },
           { file: "src/b.ts", lines: [10] },
@@ -1422,8 +1290,6 @@ describe("publish_thread session bindings", () => {
     ).toBe("Quality bug");
     expect(correctness.getCallCount()).toBe(1);
     expect(quality.getCallCount()).toBe(1);
-    const decisions = await recovery.decisions();
-    expect(decisions.map((decision) => decision.prepared.artifact.sequence)).toEqual([0, 1]);
 
     const posted = tool.getLedger().accepted.find((entry) => entry.source === "correctness");
     if (posted == null) throw new Error("expected a correctness finding");

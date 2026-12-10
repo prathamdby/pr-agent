@@ -5,7 +5,7 @@ import {
   mergeDescriptionIntoPrBody,
   prBodyHasAgentDescriptionBlock,
   wrapDescriptionAgentBlock,
-} from "../src/agent/description/descriptionBodyMerge.ts";
+} from "../src/agent/description/descriptionRender.ts";
 import {
   DESCRIPTION_AGENT_BODY_BEGIN,
   DESCRIPTION_AGENT_BODY_END,

@@ -7,14 +7,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import { Pool } from "pg";
 import { REPORT_OBSTACLE_NAME } from "../../src/agent/feedback/reportObstacle.ts";
-import { createFeaturePiSession } from "../../src/agent/runtime/createFeatureSession.ts";
-import { createFakePiSession } from "../../src/agent/runtime/fakePiSession.ts";
+import { createFeaturePiSession } from "../../src/agent/runtime/featureSession.ts";
+import { createFakePiSession } from "../helpers/fakePiSession.ts";
 import type { PiSessionCreateParams } from "../../src/agent/runtime/types.ts";
 import { makeTestConfig } from "../helpers/config.ts";
 import { claimSummaryCommentCreation } from "../../src/agentWork/publishRecordRepository.ts";
 import { persistOperationIntent } from "../../src/agentWork/operationIntentRepository.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
-import { ciCheckFactStorageKey, type CiCheckFact } from "../../src/review/ci/ciFacts.ts";
+import { ciCheckFactStorageKey, type CiCheckFact } from "../../src/review/ci.ts";
 import { hasDatabase, integrationPool } from "./db.ts";
 
 const MIGRATIONS_DIR = join(import.meta.dirname, "../../migrations");
@@ -69,12 +69,10 @@ const EXPECTED_MIGRATIONS = [
   "047_ci_state_checks_trigger_scope.sql",
 ].toSorted();
 
-function migrationFilesOnDisk() {
-  return ((pinnedReturn: string[]) => pinnedReturn)(
-    readdirSync(MIGRATIONS_DIR)
-      .filter((name) => name.endsWith(".sql"))
-      .toSorted(),
-  );
+function migrationFilesOnDisk(): string[] {
+  return readdirSync(MIGRATIONS_DIR)
+    .filter((name) => name.endsWith(".sql"))
+    .toSorted();
 }
 
 describe("migrations inventory", () => {

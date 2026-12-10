@@ -39,13 +39,11 @@ const HTML_LINK = `<${LANDING_PAGE_MARKDOWN.path}>; rel="alternate"; type="${LAN
 const MARKDOWN_LINK = `<${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const LANDING_MARKDOWN_LINK = `</>; rel="canonical", ${MARKDOWN_LINK}`;
 
-function rendered(status: number) {
-  return ((pinnedReturn: Response) => pinnedReturn)(
-    new Response('<!DOCTYPE html><html lang="en"><body>page</body></html>', {
-      status,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
-    }),
-  );
+function rendered(status: number): Response {
+  return new Response('<!DOCTYPE html><html lang="en"><body>page</body></html>', {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
 }
 
 function withBrowser(

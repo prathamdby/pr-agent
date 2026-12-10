@@ -93,8 +93,8 @@ export async function withSessionLock<T>(
   key: SessionLockKey,
   options: TrySessionLockOptions | WaitSessionLockOptions,
   apply: (client: PoolClient) => Promise<T>,
-) {
-  const poolMax = pool.options.max ?? (key.kind === "own_verdict" ? 10 : 0);
+): Promise<T | undefined> {
+  const poolMax = (pool.options.max as number | undefined) ?? (key.kind === "own_verdict" ? 10 : 0);
   const capacity = Math.max(options.mode === "try" ? 1 : 0, Math.floor(poolMax / 2));
   if (capacity < 1 || (options.mode === "try" && poolMax === 1 && !options.unleased)) {
     throw options.capacityError(poolMax);
@@ -129,8 +129,7 @@ export async function withSessionLock<T>(
     if (options.mode === "wait") options.onAcquireError(error);
     throw error;
   }
-  if (retained == null)
-    return ((pinnedReturn: (T | undefined) | Promise<T | undefined>) => pinnedReturn)(undefined);
+  if (retained == null) return undefined;
   const client = retained;
   let value: T | undefined;
   let failure: { readonly error: unknown } | undefined;
@@ -161,5 +160,5 @@ export async function withSessionLock<T>(
     }
   }
   if (failure != null) throw failure.error;
-  return ((pinnedReturn: (T | undefined) | Promise<T | undefined>) => pinnedReturn)(value);
+  return value;
 }

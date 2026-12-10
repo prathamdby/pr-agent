@@ -1,30 +1,38 @@
-import { fencedWrite } from "./fencedWrite.ts";
-import { UNLEASED_WORK_TYPES, unleasedFence } from "./writeFence.ts";
+import * as v from "valibot";
+import { AppError, errorMessage } from "../errors/appError.ts";
+import { fencedWrite, UNLEASED_WORK_TYPES, unleasedFence, type WriteFence } from "./writeFence.ts";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction, queryOne } from "../db/postgres.ts";
 import { logWarn } from "../evlog.ts";
-import { sanitizeLogMessage } from "../security/sanitizeLogMessage.ts";
+import { sanitizeLogMessage } from "../security/redact.ts";
 import {
+  ASK_QUEUE,
+  DESCRIPTION_QUEUE,
   isAnyReviewLens,
+  LEGACY_REVIEW_LENSES,
   normalizeReviewLens,
+  REVIEW_QUEUE,
   STALE_QUEUED_WORK_GRACE_SECONDS,
+  TRIAGE_QUEUE,
+  VERIFICATION_QUEUE,
   type AnyReviewLens,
 } from "../settings/index.ts";
-import type { AgentWorkItem, AgentWorkItemCore, WorkStatus, WorkType } from "./types.ts";
+import type { WorkSource } from "../review/reviewSchema.ts";
+import { isRecord, nonEmptyString } from "../util/typeGuards.ts";
+import type {
+  AgentWorkItem,
+  AgentWorkItemCore,
+  AskWorkPayload,
+  DescriptionWorkPayload,
+  ReviewWorkPayload,
+  StaleHeadReplacement,
+  StaleHeadReplacementState,
+  TriageWorkPayload,
+  VerificationWorkPayload,
+  WorkStatus,
+  WorkType,
+} from "./types.ts";
 import { lockPrActorLeaseForUpdate } from "./prActorLease.ts";
-import {
-  leaseFenceSql,
-  liveQueueJobSql,
-  lostRunningWorkLivenessSql,
-  staleQueuedWorkLivenessSql,
-  transition,
-} from "./workItemTransitions.ts";
-import {
-  attachWorkItemPayload,
-  STALE_HEAD_REPLACEMENT_ID_SQL,
-  WorkItemPayloadValidationError,
-} from "./workItemPayloadSchema.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
 
 type AgentWorkRow = {
   id: string;
@@ -67,7 +75,7 @@ function invalidWorkItemRow(row: Omit<AgentWorkRow, "payload">, detail: string):
   );
 }
 
-function mapWorkItemCore(row: Omit<AgentWorkRow, "payload">) {
+function mapWorkItemCore(row: Omit<AgentWorkRow, "payload">): AgentWorkItemCore {
   const base = workItemRowBase(row);
   switch (row.type) {
     case "review": {
@@ -77,50 +85,50 @@ function mapWorkItemCore(row: Omit<AgentWorkRow, "payload">) {
       if (!isAnyReviewLens(row.review_lens)) {
         invalidWorkItemRow(row, `invalid review_lens "${row.review_lens}"`);
       }
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)({
+      return {
         ...base,
         type: "review",
         source: row.source,
         reviewLens: normalizeReviewLens(row.review_lens),
-      });
+      };
     }
     case "ask": {
       if (row.source !== "slash") {
         invalidWorkItemRow(row, `expected source "slash", got "${row.source}"`);
       }
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)({
+      return {
         ...base,
         type: "ask",
         source: "slash",
         reviewLens: null,
-      });
+      };
     }
     case "description": {
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)({
+      return {
         ...base,
         type: "description",
         source: row.source,
         reviewLens: null,
-      });
+      };
     }
     case "triage": {
       if (row.source !== "slash") {
         invalidWorkItemRow(row, `expected source "slash", got "${row.source}"`);
       }
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)({
+      return {
         ...base,
         type: "triage",
         source: "slash",
         reviewLens: null,
-      });
+      };
     }
     case "verification": {
-      return ((pinnedReturn: AgentWorkItemCore) => pinnedReturn)({
+      return {
         ...base,
         type: "verification",
         source: row.source,
         reviewLens: null,
-      });
+      };
     }
     default: {
       const exhaustive: never = row.type;
@@ -132,13 +140,14 @@ function mapWorkItemCore(row: Omit<AgentWorkRow, "payload">) {
   }
 }
 
-function mapWorkItem(row: AgentWorkRow) {
-  return ((pinnedReturn: AgentWorkItem) => pinnedReturn)(
-    attachWorkItemPayload(mapWorkItemCore(row), row.payload),
-  );
+function mapWorkItem(row: AgentWorkRow): AgentWorkItem {
+  return attachWorkItemPayload(mapWorkItemCore(row), row.payload);
 }
 
-export async function getWorkItem(client: Pool | PoolClient, id: string) {
+export async function getWorkItem(
+  client: Pool | PoolClient,
+  id: string,
+): Promise<AgentWorkItem | null> {
   const row = await queryOne<AgentWorkRow>(
     client,
     `SELECT id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, head_sha,
@@ -147,12 +156,10 @@ export async function getWorkItem(client: Pool | PoolClient, id: string) {
 		  WHERE id = $1`,
     [id],
   );
-  return ((pinnedReturn: (AgentWorkItem | null) | Promise<AgentWorkItem | null>) => pinnedReturn)(
-    row ? mapWorkItem(row) : null,
-  );
+  return row ? mapWorkItem(row) : null;
 }
 
-export async function getWorkItemCore(pool: Pool, id: string) {
+export async function getWorkItemCore(pool: Pool, id: string): Promise<AgentWorkItemCore | null> {
   const row = await queryOne<Omit<AgentWorkRow, "payload">>(
     pool,
     `SELECT id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, head_sha,
@@ -161,11 +168,13 @@ export async function getWorkItemCore(pool: Pool, id: string) {
 		  WHERE id = $1`,
     [id],
   );
-  return ((pinnedReturn: (AgentWorkItemCore | null) | Promise<AgentWorkItemCore | null>) =>
-    pinnedReturn)(row ? mapWorkItemCore(row) : null);
+  return row ? mapWorkItemCore(row) : null;
 }
 
-export async function getActiveReviewWorkItem(client: Pool | PoolClient, resourceKey: string) {
+export async function getActiveReviewWorkItem(
+  client: Pool | PoolClient,
+  resourceKey: string,
+): Promise<{ id: string } | null> {
   const result = await client.query<{ id: string }>(
     `SELECT id
        FROM agent_work_items
@@ -175,9 +184,7 @@ export async function getActiveReviewWorkItem(client: Pool | PoolClient, resourc
       LIMIT 1`,
     [resourceKey],
   );
-  return ((pinnedReturn: ({ id: string } | null) | Promise<{ id: string } | null>) => pinnedReturn)(
-    result.rows[0] ?? null,
-  );
+  return result.rows[0] ?? null;
 }
 
 export type ReviewQueuePosition = {
@@ -185,7 +192,10 @@ export type ReviewQueuePosition = {
   readonly total: number;
 };
 
-export async function getReviewQueuePosition(pool: Pool, workItemId: string) {
+export async function getReviewQueuePosition(
+  pool: Pool,
+  workItemId: string,
+): Promise<ReviewQueuePosition | null> {
   const row = await queryOne<{ position: number; total: number }>(
     pool,
     `WITH target AS (
@@ -209,9 +219,7 @@ export async function getReviewQueuePosition(pool: Pool, workItemId: string) {
      FROM target`,
     [workItemId],
   );
-  if (row == null)
-    return ((pinnedReturn: (ReviewQueuePosition | null) | Promise<ReviewQueuePosition | null>) =>
-      pinnedReturn)(null);
+  if (row == null) return null;
   const position = row.position;
   const total = row.total;
   if (
@@ -220,24 +228,22 @@ export async function getReviewQueuePosition(pool: Pool, workItemId: string) {
     position < 1 ||
     total < position
   ) {
-    return ((pinnedReturn: (ReviewQueuePosition | null) | Promise<ReviewQueuePosition | null>) =>
-      pinnedReturn)(null);
+    return null;
   }
-  return ((pinnedReturn: (ReviewQueuePosition | null) | Promise<ReviewQueuePosition | null>) =>
-    pinnedReturn)({ position, total });
+  return { position, total };
 }
 
-export async function getWorkItemPayload(pool: Pool, id: string) {
+export async function getWorkItemPayload(pool: Pool, id: string): Promise<unknown> {
   const row = await queryOne<{ payload: unknown }>(
     pool,
     "SELECT payload FROM agent_work_items WHERE id = $1",
     [id],
   );
-  return ((pinnedReturn: unknown) => pinnedReturn)(row == null ? undefined : row.payload);
+  return row == null ? undefined : row.payload;
 }
 
-function sanitizeWorkError(error: unknown) {
-  return ((pinnedReturn: string) => pinnedReturn)(sanitizeLogMessage(errorMessage(error)));
+function sanitizeWorkError(error: unknown): string {
+  return sanitizeLogMessage(errorMessage(error));
 }
 
 export type WorkClaim = {
@@ -251,7 +257,7 @@ export async function claimWorkForExecution(
   db: Pool | PoolClient,
   id: string,
   leaseEpoch?: number | null,
-) {
+): Promise<WorkClaim | null> {
   const claimed = await transition(db, {
     selector: { id },
     lockPrior: { id },
@@ -263,14 +269,13 @@ export async function claimWorkForExecution(
     returning: ["created_at", "started_at", "attempt_count", "prior_status"],
   });
   const row = claimed.rows[0];
-  if (!row)
-    return ((pinnedReturn: (WorkClaim | null) | Promise<WorkClaim | null>) => pinnedReturn)(null);
-  return ((pinnedReturn: (WorkClaim | null) | Promise<WorkClaim | null>) => pinnedReturn)({
+  if (!row) return null;
+  return {
     createdAt: row.created_at,
     startedAt: row.started_at,
     attemptCount: row.attempt_count,
     resumed: row.prior_status === "running",
-  });
+  };
 }
 
 export type WorkAttemptResult =
@@ -283,43 +288,41 @@ export async function beginWorkAttempt(
   id: string,
   leaseEpoch: number | null,
   attemptLimit: number,
-) {
-  return ((pinnedReturn: WorkAttemptResult | Promise<WorkAttemptResult>) => pinnedReturn)(
-    inTransaction(pool, async (client) => {
-      if (leaseEpoch != null) await lockPrActorLeaseForUpdate(client, id, leaseEpoch);
-      const row = await queryOne<{
-        status: WorkStatus;
-        cancel_requested_at: Date | null;
-        attempt_count: number;
-        created_at: Date;
-        started_at: Date;
-      }>(
-        client,
-        `SELECT status, cancel_requested_at, attempt_count, created_at, started_at
+): Promise<WorkAttemptResult> {
+  return inTransaction(pool, async (client) => {
+    if (leaseEpoch != null) await lockPrActorLeaseForUpdate(client, id, leaseEpoch);
+    const row = await queryOne<{
+      status: WorkStatus;
+      cancel_requested_at: Date | null;
+      attempt_count: number;
+      created_at: Date;
+      started_at: Date;
+    }>(
+      client,
+      `SELECT status, cancel_requested_at, attempt_count, created_at, started_at
          FROM agent_work_items WHERE id = $1 FOR UPDATE`,
-        [id],
-      );
-      if (row == null || row.status !== "running" || row.cancel_requested_at != null) {
-        return { kind: "unavailable" };
-      }
-      if (row.attempt_count >= attemptLimit) {
-        return { kind: "exhausted", attemptCount: row.attempt_count };
-      }
-      await client.query(
-        `UPDATE agent_work_items SET attempt_count = attempt_count + 1, updated_at = now()
+      [id],
+    );
+    if (row == null || row.status !== "running" || row.cancel_requested_at != null) {
+      return { kind: "unavailable" };
+    }
+    if (row.attempt_count >= attemptLimit) {
+      return { kind: "exhausted", attemptCount: row.attempt_count };
+    }
+    await client.query(
+      `UPDATE agent_work_items SET attempt_count = attempt_count + 1, updated_at = now()
          WHERE id = $1`,
-        [id],
-      );
-      return {
-        kind: "started",
-        claim: {
-          createdAt: row.created_at,
-          startedAt: row.started_at,
-          attemptCount: row.attempt_count + 1,
-        },
-      };
-    }),
-  );
+      [id],
+    );
+    return {
+      kind: "started",
+      claim: {
+        createdAt: row.created_at,
+        startedAt: row.started_at,
+        attemptCount: row.attempt_count + 1,
+      },
+    };
+  });
 }
 
 export async function markWorkPublishDegraded(pool: Pool, id: string, leaseEpoch: number | null) {
@@ -342,7 +345,11 @@ export async function markWorkPublishDegraded(pool: Pool, id: string, leaseEpoch
   }
 }
 
-export async function markWorkCompleted(pool: Pool, id: string, leaseEpoch: number | null) {
+export async function markWorkCompleted(
+  pool: Pool,
+  id: string,
+  leaseEpoch: number | null,
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id },
     from: ["running"],
@@ -350,14 +357,14 @@ export async function markWorkCompleted(pool: Pool, id: string, leaseEpoch: numb
     unlessCancelRequested: true,
     fence: typeof leaseEpoch === "number" ? { kind: "lease", epoch: leaseEpoch } : unleasedFence(),
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
 export async function forceMarkRescheduledParentCompleted(
   pool: Pool,
   id: string,
   leaseEpoch: number,
-) {
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id },
     from: ["running", "queued"],
@@ -367,7 +374,7 @@ export async function forceMarkRescheduledParentCompleted(
     where: () => `AND ${STALE_HEAD_REPLACEMENT_ID_SQL} IS NOT NULL`,
     fence: { kind: "lease", epoch: leaseEpoch },
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
 export async function updateRunningWorkHeadSha(
@@ -375,7 +382,7 @@ export async function updateRunningWorkHeadSha(
   id: string,
   headSha: string,
   leaseEpoch: number | null,
-) {
+): Promise<boolean> {
   const result = await fencedWrite(pool, id, leaseEpoch, { before: false }, () =>
     pool.query(
       `UPDATE agent_work_items
@@ -388,13 +395,13 @@ export async function updateRunningWorkHeadSha(
       [id, headSha, leaseEpoch],
     ),
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)((result.rowCount ?? 0) > 0);
+  return (result.rowCount ?? 0) > 0;
 }
 
 export async function transitionCancelRequestedLostRunning(
   pool: Pool,
   row: { readonly id: string; readonly linked: boolean },
-) {
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id: row.id },
     from: ["running"],
@@ -404,13 +411,13 @@ export async function transitionCancelRequestedLostRunning(
       `AND w.cancel_requested_at IS NOT NULL
       ${lostRunningWorkLivenessSql("statement_timestamp()")}`,
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
 export async function transitionCancelRequestedStaleQueued(
   pool: Pool,
   row: { readonly id: string; readonly linked: boolean; readonly type: WorkType },
-) {
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id: row.id },
     from: ["queued"],
@@ -420,7 +427,7 @@ export async function transitionCancelRequestedStaleQueued(
       `AND w.cancel_requested_at IS NOT NULL
       ${row.type === "ask" ? liveQueueJobSql() : staleQueuedWorkLivenessSql("statement_timestamp()")}`,
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
 async function markOrphanedWorkFailed(
@@ -429,101 +436,99 @@ async function markOrphanedWorkFailed(
   status: "running" | "queued",
   lastError: "worker_lost" | "queue_delivery_lost",
   where: (bind: (value: unknown) => string, type: WorkType) => string,
-) {
-  let protectedQuery = false;
+): Promise<boolean> {
+  const queryState = { protected: false };
   try {
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-      await inTransaction(pool, async (client) => {
-        await client.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-        await client.query("SET LOCAL statement_timeout = '1000ms'");
-        await client.query("SET LOCAL idle_in_transaction_session_timeout = '1000ms'");
-        const target = await queryOne<{ resource_key: string; type: WorkType }>(
-          client,
-          `SELECT resource_key, type FROM agent_work_items
+    return await inTransaction(pool, async (client) => {
+      await client.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      await client.query("SET LOCAL statement_timeout = '1000ms'");
+      await client.query("SET LOCAL idle_in_transaction_session_timeout = '1000ms'");
+      const target = await queryOne<{ resource_key: string; type: WorkType }>(
+        client,
+        `SELECT resource_key, type FROM agent_work_items
           WHERE id = $1
             AND type IN ('review', 'description', 'triage', 'verification', 'ask')
             AND status = $2 AND cancel_requested_at IS NULL`,
-          [id, status],
-        );
-        if (!target) return false;
+        [id, status],
+      );
+      if (!target) return false;
 
-        protectedQuery = true;
-        const unleased = (UNLEASED_WORK_TYPES as readonly string[]).includes(target.type);
-        if (!unleased) {
-          const leaseSql = `SELECT 1 FROM pr_actor_leases
+      queryState.protected = true;
+      const unleased = (UNLEASED_WORK_TYPES as readonly string[]).includes(target.type);
+      if (!unleased) {
+        const leaseSql = `SELECT 1 FROM pr_actor_leases
           WHERE resource_key = $1 AND work_type = $2 FOR UPDATE NOWAIT`;
-          const lease = await client.query(leaseSql, [target.resource_key, target.type]);
-          if (lease.rows.length === 0) {
-            await client.query("LOCK TABLE pr_actor_leases IN SHARE MODE NOWAIT");
-            await client.query(leaseSql, [target.resource_key, target.type]);
-          }
+        const lease = await client.query(leaseSql, [target.resource_key, target.type]);
+        if (lease.rows.length === 0) {
+          await client.query("LOCK TABLE pr_actor_leases IN SHARE MODE NOWAIT");
+          await client.query(leaseSql, [target.resource_key, target.type]);
         }
-        await client.query("LOCK TABLE pgboss.job IN SHARE MODE NOWAIT");
-        await client.query("LOCK TABLE agent_work_items IN ROW EXCLUSIVE MODE NOWAIT");
-        const locked = await client.query(
-          `SELECT id FROM agent_work_items
+      }
+      await client.query("LOCK TABLE pgboss.job IN SHARE MODE NOWAIT");
+      await client.query("LOCK TABLE agent_work_items IN ROW EXCLUSIVE MODE NOWAIT");
+      const locked = await client.query(
+        `SELECT id FROM agent_work_items
           WHERE id = $1 AND resource_key = $2 AND type = $3 FOR UPDATE NOWAIT`,
-          [id, target.resource_key, target.type],
-        );
-        if (locked.rows.length === 0) {
-          protectedQuery = false;
-          return false;
-        }
-        const result = await transition(client, {
-          selector: { id, resourceKey: target.resource_key, type: target.type },
-          from: [status],
-          to: "failed",
-          unlessCancelRequested: true,
-          lastError,
-          where: (bind) => where(bind, target.type),
-          fence: unleasedFence(),
-        });
-        protectedQuery = false;
-        return result.rowCount > 0;
-      }),
-    );
+        [id, target.resource_key, target.type],
+      );
+      if (locked.rows.length === 0) {
+        queryState.protected = false;
+        return false;
+      }
+      const result = await transition(client, {
+        selector: { id, resourceKey: target.resource_key, type: target.type },
+        from: [status],
+        to: "failed",
+        unlessCancelRequested: true,
+        lastError,
+        where: (bind) => where(bind, target.type),
+        fence: unleasedFence(),
+      });
+      queryState.protected = false;
+      return result.rowCount > 0;
+    });
   } catch (error) {
     if (
-      protectedQuery &&
+      queryState.protected &&
       typeof error === "object" &&
       error !== null &&
       "code" in error &&
       (error.code === "55P03" || error.code === "57014")
     ) {
-      return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+      return false;
     }
     throw error;
   }
 }
 
-export async function markLostRunningWorkFailed(pool: Pool, id: string, minAgeSeconds: number) {
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-    markOrphanedWorkFailed(
-      pool,
-      id,
-      "running",
-      "worker_lost",
-      (bind) =>
-        `AND w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+export async function markLostRunningWorkFailed(
+  pool: Pool,
+  id: string,
+  minAgeSeconds: number,
+): Promise<boolean> {
+  return markOrphanedWorkFailed(
+    pool,
+    id,
+    "running",
+    "worker_lost",
+    (bind) =>
+      `AND w.type IN ('review', 'description', 'triage', 'verification', 'ask')
             AND w.started_at IS NOT NULL
             AND w.started_at < statement_timestamp() - (${bind(minAgeSeconds)} * interval '1 second')
             ${lostRunningWorkLivenessSql("statement_timestamp()")}`,
-    ),
   );
 }
 
-export async function markStaleQueuedWorkFailed(pool: Pool, id: string) {
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-    markOrphanedWorkFailed(
-      pool,
-      id,
-      "queued",
-      "queue_delivery_lost",
-      (bind, type) =>
-        `AND w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+export async function markStaleQueuedWorkFailed(pool: Pool, id: string): Promise<boolean> {
+  return markOrphanedWorkFailed(
+    pool,
+    id,
+    "queued",
+    "queue_delivery_lost",
+    (bind, type) =>
+      `AND w.type IN ('review', 'description', 'triage', 'verification', 'ask')
             AND w.created_at < statement_timestamp() - (${bind(STALE_QUEUED_WORK_GRACE_SECONDS)} * interval '1 second')
             ${type === "ask" ? liveQueueJobSql() : staleQueuedWorkLivenessSql("statement_timestamp()")}`,
-    ),
   );
 }
 
@@ -532,7 +537,7 @@ export async function markWorkFailed(
   id: string,
   error: unknown,
   leaseEpoch?: number | null,
-) {
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id },
     from: ["running"],
@@ -541,10 +546,14 @@ export async function markWorkFailed(
     lastError: sanitizeWorkError(error),
     fence: typeof leaseEpoch === "number" ? { kind: "lease", epoch: leaseEpoch } : unleasedFence(),
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
-export async function markQueuedWorkCancelled(pool: Pool, id: string, error: unknown) {
+export async function markQueuedWorkCancelled(
+  pool: Pool,
+  id: string,
+  error: unknown,
+): Promise<boolean> {
   const cancel = {
     selector: { id },
     to: "cancelled" as const,
@@ -552,15 +561,13 @@ export async function markQueuedWorkCancelled(pool: Pool, id: string, error: unk
     lastError: sanitizeWorkError(error),
     fence: unleasedFence(),
   };
-  if ((await transition(pool, { ...cancel, from: ["queued"] })).rowCount > 0)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+  if ((await transition(pool, { ...cancel, from: ["queued"] })).rowCount > 0) return true;
 
   type CancellationTarget = { status: WorkStatus; execution_epoch: string | number | null };
   const targetSql = "SELECT status, execution_epoch FROM agent_work_items WHERE id = $1";
   let target = await queryOne<CancellationTarget>(pool, targetSql, [id]);
-  if (!target) return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  if (target.status === "cancelled")
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+  if (!target) return false;
+  if (target.status === "cancelled") return true;
   const observedEpoch = Number(target.execution_epoch);
   if (target.status === "queued") {
     const queuedEpoch = target.execution_epoch;
@@ -570,32 +577,26 @@ export async function markQueuedWorkCancelled(pool: Pool, id: string, error: unk
       where: (bind) => `AND w.execution_epoch IS NOT DISTINCT FROM ${bind(queuedEpoch)}::bigint`,
       fence: unleasedFence(),
     });
-    if (retry.rowCount > 0)
-      return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+    if (retry.rowCount > 0) return true;
     target = await queryOne<CancellationTarget>(pool, targetSql, [id]);
-    if (!target) return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-    if (observedEpoch > 0 && Number(target.execution_epoch) !== observedEpoch)
-      return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-    if (target.status === "cancelled")
-      return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+    if (!target) return false;
+    if (observedEpoch > 0 && Number(target.execution_epoch) !== observedEpoch) return false;
+    if (target.status === "cancelled") return true;
   }
   const epoch = observedEpoch > 0 ? observedEpoch : Number(target.execution_epoch);
-  if (target.status !== "running" || !Number.isSafeInteger(epoch) || epoch <= 0)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-    inTransaction(pool, async (client) => {
-      await lockPrActorLeaseForUpdate(client, id, epoch);
-      const cancelled = await transition(client, {
-        ...cancel,
-        from: ["queued", "running"],
-        where: (bind) => `AND w.execution_epoch = ${bind(epoch)}`,
-        fence: { kind: "lease", epoch },
-      });
-      if (cancelled.rowCount > 0) return true;
-      const current = await queryOne<CancellationTarget>(client, targetSql, [id]);
-      return current?.status === "cancelled" && Number(current.execution_epoch) === epoch;
-    }),
-  );
+  if (target.status !== "running" || !Number.isSafeInteger(epoch) || epoch <= 0) return false;
+  return inTransaction(pool, async (client) => {
+    await lockPrActorLeaseForUpdate(client, id, epoch);
+    const cancelled = await transition(client, {
+      ...cancel,
+      from: ["queued", "running"],
+      where: (bind) => `AND w.execution_epoch = ${bind(epoch)}`,
+      fence: { kind: "lease", epoch },
+    });
+    if (cancelled.rowCount > 0) return true;
+    const current = await queryOne<CancellationTarget>(client, targetSql, [id]);
+    return current?.status === "cancelled" && Number(current.execution_epoch) === epoch;
+  });
 }
 
 export async function markWorkRetrying(
@@ -603,7 +604,7 @@ export async function markWorkRetrying(
   id: string,
   error: unknown,
   leaseEpoch: number | null,
-) {
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id },
     from: ["running"],
@@ -612,26 +613,555 @@ export async function markWorkRetrying(
     lastError: sanitizeWorkError(error),
     fence: typeof leaseEpoch === "number" ? { kind: "lease", epoch: leaseEpoch } : unleasedFence(),
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
-export async function markWorkCancelled(pool: Pool, id: string, leaseEpoch?: number | null) {
+export async function markWorkCancelled(
+  pool: Pool,
+  id: string,
+  leaseEpoch?: number | null,
+): Promise<boolean> {
   const result = await transition(pool, {
     selector: { id },
     from: ["queued", "running"],
     to: "cancelled",
     fence: typeof leaseEpoch === "number" ? { kind: "lease", epoch: leaseEpoch } : unleasedFence(),
   });
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(result.rowCount > 0);
+  return result.rowCount > 0;
 }
 
-export async function shouldSkipWork(pool: Pool, item: Pick<AgentWorkItem, "id">) {
+export async function shouldSkipWork(
+  pool: Pool,
+  item: Pick<AgentWorkItem, "id">,
+): Promise<boolean> {
   const row = await queryOne<{
     status: WorkStatus;
     cancel_requested_at: Date | null;
   }>(pool, "SELECT status, cancel_requested_at FROM agent_work_items WHERE id = $1", [item.id]);
-  if (!row) return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-    row.status === "superseded" || row.status === "cancelled" || row.cancel_requested_at != null,
+  if (!row) return true;
+  return (
+    row.status === "superseded" || row.status === "cancelled" || row.cancel_requested_at != null
   );
+}
+
+export function liveQueueJobSql(): string {
+  return `AND NOT EXISTS (
+            SELECT 1 FROM pgboss.job j
+             WHERE j.name = CASE w.type
+               WHEN 'review' THEN '${REVIEW_QUEUE}'
+               WHEN 'description' THEN '${DESCRIPTION_QUEUE}'
+               WHEN 'triage' THEN '${TRIAGE_QUEUE}'
+               WHEN 'verification' THEN '${VERIFICATION_QUEUE}'
+               WHEN 'ask' THEN '${ASK_QUEUE}'
+             END
+               AND j.state IN ('created', 'active', 'retry')
+               AND (
+                 j.id = w.id
+                 OR j.singleton_key = w.id::text
+                 OR j.data @> jsonb_build_object('workItemId', w.id::text)
+               )
+          )`;
+}
+
+export function lostRunningWorkLivenessSql(
+  clock: "$1::timestamptz" | "statement_timestamp()",
+): string {
+  return `AND NOT EXISTS (
+            SELECT 1 FROM pr_actor_leases l
+             WHERE l.work_item_id = w.id
+               AND l.expires_at > ${clock}
+          )
+          ${liveQueueJobSql()}`;
+}
+
+export function staleQueuedWorkLivenessSql(
+  clock: "$1::timestamptz" | "statement_timestamp()",
+): string {
+  return `AND CASE
+            WHEN w.type = 'ask' THEN true
+            ELSE NOT EXISTS (
+              SELECT 1 FROM pr_actor_leases l
+               WHERE l.resource_key = w.resource_key
+                 AND l.work_type = w.type
+                 AND l.work_item_id IS NOT NULL
+                 AND l.expires_at > ${clock}
+            )
+          END
+          ${liveQueueJobSql()}`;
+}
+
+export function leaseFenceSql(workItemIdColumn: string, epochParam: string): string {
+  return `AND (${epochParam}::bigint IS NULL OR EXISTS (
+	          SELECT 1 FROM pr_actor_leases l
+	          WHERE l.work_item_id = ${workItemIdColumn} AND l.lease_epoch = ${epochParam}
+	            AND l.expires_at > now()))`;
+}
+
+type TransitionRow = {
+  readonly id: string;
+  readonly source: WorkSource;
+  readonly head_sha: string;
+  readonly created_at: Date;
+  readonly started_at: Date;
+  readonly attempt_count: number;
+  readonly payload: unknown;
+  readonly execution_epoch: string | number | null;
+  readonly prior_status: WorkStatus;
+};
+
+export type TransitionColumn = keyof TransitionRow;
+
+type TransitionSelectorFields = {
+  readonly resourceKey?: string;
+  readonly type?: WorkType;
+  readonly reviewLens?: string;
+  readonly source?: WorkSource;
+};
+
+export type TransitionSelector =
+  | (TransitionSelectorFields & { readonly id: string })
+  | (TransitionSelectorFields & { readonly resourceKey: string; readonly type: WorkType })
+  | (TransitionSelectorFields & {
+      readonly resourceKey: string;
+      readonly reviewLens: string;
+      readonly source: WorkSource;
+    });
+
+export type TransitionSpec<K extends TransitionColumn> = {
+  readonly selector: TransitionSelector;
+  readonly from: readonly WorkStatus[];
+  readonly to: WorkStatus;
+  readonly unlessCancelRequested?: boolean;
+  readonly fence: WriteFence;
+  readonly where?: (bind: (value: unknown) => string) => string;
+  readonly lastError?: string;
+  readonly requestCancel?: boolean;
+  readonly payloadPatch?: string;
+  readonly executionEpoch?: number | null;
+  readonly keepCompletedAt?: boolean;
+  readonly lockPrior?: { readonly id: string };
+  readonly returning?: readonly K[];
+};
+
+export type TransitionResult<K extends TransitionColumn> = {
+  readonly rowCount: number;
+  readonly rows: readonly Pick<TransitionRow, K>[];
+};
+
+const SELECTOR_COLUMNS = [
+  ["id", "id"],
+  ["resourceKey", "resource_key"],
+  ["type", "type"],
+  ["reviewLens", "review_lens"],
+  ["source", "source"],
+] as const;
+
+function selectorValue(
+  selector: TransitionSelector,
+  key: (typeof SELECTOR_COLUMNS)[number][0],
+): string | undefined {
+  switch (key) {
+    case "id":
+      return "id" in selector ? selector.id : undefined;
+    case "resourceKey":
+      return selector.resourceKey;
+    case "type":
+      return "type" in selector ? selector.type : undefined;
+    case "reviewLens":
+      return "reviewLens" in selector ? selector.reviewLens : undefined;
+    case "source":
+      return "source" in selector ? selector.source : undefined;
+    default:
+      return undefined;
+  }
+}
+
+const TARGET_STAMP: Record<WorkStatus, "started" | "completed" | "none"> = {
+  queued: "none",
+  running: "started",
+  superseded: "none",
+  cancelled: "completed",
+  completed: "completed",
+  failed: "completed",
+};
+
+function statusLiteral(status: WorkStatus): string {
+  return `'${status}'`;
+}
+
+function statusPredicate(from: readonly WorkStatus[]): string {
+  const [only, ...rest] = from;
+  if (only != null && rest.length === 0) return `w.status = ${statusLiteral(only)}`;
+  return `w.status IN (${from.map(statusLiteral).join(", ")})`;
+}
+
+export async function transition<K extends TransitionColumn = never>(
+  db: Pool | PoolClient,
+  spec: TransitionSpec<K>,
+): Promise<TransitionResult<K>> {
+  const params: unknown[] = [];
+  const bind = (value: unknown): string => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+
+  const assignments = [`status = ${statusLiteral(spec.to)}`];
+  const stamp = TARGET_STAMP[spec.to];
+  if (stamp === "started") assignments.push("started_at = COALESCE(w.started_at, now())");
+  if (spec.executionEpoch !== undefined) {
+    assignments.push(
+      `execution_epoch = COALESCE(${bind(spec.executionEpoch)}::bigint, w.execution_epoch)`,
+    );
+  }
+  if (spec.requestCancel) {
+    assignments.push("cancel_requested_at = COALESCE(w.cancel_requested_at, now())");
+  }
+  if (spec.lastError !== undefined) assignments.push(`last_error = ${bind(spec.lastError)}`);
+  if (stamp === "completed") {
+    assignments.push(
+      spec.keepCompletedAt
+        ? "completed_at = COALESCE(w.completed_at, now())"
+        : "completed_at = now()",
+    );
+  }
+  if (spec.payloadPatch !== undefined) {
+    assignments.push(
+      `payload = COALESCE(w.payload, '{}'::jsonb) || ${bind(spec.payloadPatch)}::jsonb`,
+    );
+  }
+  assignments.push("updated_at = now()");
+
+  let prior = "";
+  let from = "";
+  const predicates: string[] = [];
+  if (spec.lockPrior) {
+    prior = `WITH prior AS (
+       SELECT id, status
+       FROM agent_work_items
+       WHERE id = ${bind(spec.lockPrior.id)}
+       FOR UPDATE
+     )
+     `;
+    from = "FROM prior";
+    predicates.push("w.id = prior.id");
+  }
+  for (const [key, column] of SELECTOR_COLUMNS) {
+    const value = selectorValue(spec.selector, key);
+    if (value === undefined) continue;
+    if (spec.lockPrior != null && key === "id" && value === spec.lockPrior.id) continue;
+    predicates.push(`w.${column} = ${bind(value)}`);
+  }
+  predicates.push(statusPredicate(spec.from));
+  if (spec.unlessCancelRequested) predicates.push("w.cancel_requested_at IS NULL");
+  const extra = [
+    spec.where?.(bind),
+    spec.fence.kind === "lease" && spec.executionEpoch === undefined
+      ? leaseFenceSql("w.id", bind(spec.fence.epoch))
+      : undefined,
+  ].filter((fragment) => fragment !== undefined);
+
+  const returning = (spec.returning ?? []).map((column) =>
+    column === "prior_status" ? "prior.status AS prior_status" : `w.${column}`,
+  );
+  const result = await db.query<Pick<TransitionRow, K>>(
+    `${prior}UPDATE agent_work_items AS w
+        SET ${assignments.join(",\n            ")}
+       ${from}
+      WHERE ${predicates.join("\n        AND ")}
+        ${extra.join("\n        ")}${returning.length > 0 ? `\n    RETURNING ${returning.join(", ")}` : ""}`,
+    params,
+  );
+  return {
+    rowCount: result.rowCount ?? 0,
+    rows: result.rows,
+  };
+}
+
+export const STALE_HEAD_REPLACEMENT_ID_SQL = `COALESCE(
+          payload->'staleHeadReplacement'->>'replacementWorkItemId',
+          NULLIF(payload->>'staleHeadReplacementWorkItemId', '')
+        )`;
+
+function asReplacementState(value: unknown): StaleHeadReplacementState | undefined {
+  return value === "pending-enqueue" || value === "enqueued" ? value : undefined;
+}
+
+export function normalizeStaleHeadReplacement(raw: {
+  readonly staleHeadRescheduled?: unknown;
+  readonly staleHeadReplacement?: unknown;
+  readonly staleHeadReplacementWorkItemId?: unknown;
+  readonly staleHeadReplacementEnqueued?: unknown;
+}): StaleHeadReplacement | undefined {
+  const nested = isRecord(raw.staleHeadReplacement) ? raw.staleHeadReplacement : undefined;
+  const nestedId = nonEmptyString(nested?.replacementWorkItemId);
+  const legacyId = nonEmptyString(raw.staleHeadReplacementWorkItemId);
+  const replacementWorkItemId =
+    nestedId ?? (raw.staleHeadRescheduled === true ? undefined : legacyId);
+  if (!replacementWorkItemId) return undefined;
+  const state =
+    asReplacementState(nested?.state) ??
+    (raw.staleHeadReplacementEnqueued === true ? "enqueued" : "pending-enqueue");
+  return {
+    replacementWorkItemId,
+    state,
+  };
+}
+
+const ReviewModeSchema = v.pipe(
+  v.picklist(["review", ...LEGACY_REVIEW_LENSES]),
+  v.transform(normalizeReviewLens),
+);
+const WorkSourceSchema = v.picklist(["auto", "slash"]);
+
+const positiveInt = () => v.pipe(v.number(), v.integer(), v.gtValue(0));
+
+const ReplyTargetSchema = v.variant("kind", [
+  v.looseObject({
+    kind: v.literal("prConversation"),
+    prNumber: positiveInt(),
+  }),
+  v.looseObject({
+    kind: v.literal("inlineReviewThread"),
+    prNumber: positiveInt(),
+    inReplyToCommentId: positiveInt(),
+  }),
+]);
+
+const CodeAnchorSchema = v.looseObject({
+  path: v.pipe(v.string(), v.minLength(1)),
+  line: positiveInt(),
+  startLine: v.optional(positiveInt()),
+  side: v.optional(v.picklist(["LEFT", "RIGHT"])),
+  diffHunk: v.optional(v.string()),
+});
+
+const AckTargetSchema = v.variant("kind", [
+  v.looseObject({
+    kind: v.literal("pr"),
+    prNumber: positiveInt(),
+  }),
+  v.looseObject({
+    kind: v.literal("issueComment"),
+    commentId: positiveInt(),
+  }),
+  v.looseObject({
+    kind: v.literal("reviewComment"),
+    commentId: positiveInt(),
+  }),
+]);
+
+const ReviewWorkPayloadFieldsSchema = v.looseObject({
+  mode: ReviewModeSchema,
+  source: WorkSourceSchema,
+  repositorySizeKb: v.optional(v.number()),
+  userSupplement: v.optional(v.string()),
+  commenterId: v.optional(v.pipe(v.number(), v.integer())),
+  ackTargets: v.optional(v.array(AckTargetSchema)),
+  publishDegraded: v.optional(v.boolean()),
+  staleHeadRescheduled: v.optional(v.boolean()),
+  staleHeadReplacement: v.optional(v.unknown()),
+  staleHeadReplacementWorkItemId: v.optional(v.unknown()),
+  staleHeadReplacementEnqueued: v.optional(v.unknown()),
+  pushFollowUp: v.optional(
+    v.object({
+      webhookEventId: v.pipe(v.string(), v.minLength(1)),
+      replacementWorkItemId: v.optional(v.pipe(v.string(), v.minLength(1))),
+      state: v.optional(v.picklist(["pending-enqueue", "enqueued"])),
+    }),
+  ),
+  cancelAttribution: v.optional(
+    v.variant("kind", [
+      v.object({ kind: v.literal("user"), login: v.pipe(v.string(), v.minLength(1)) }),
+      v.object({ kind: v.literal("merged") }),
+      v.object({ kind: v.literal("closed") }),
+    ]),
+  ),
+});
+
+const ReviewWorkPayloadSchema = v.pipe(
+  ReviewWorkPayloadFieldsSchema,
+  v.transform((input) => {
+    const {
+      staleHeadReplacement: _nested,
+      staleHeadReplacementWorkItemId: _legacyId,
+      staleHeadReplacementEnqueued: _legacyEnqueued,
+      ...rest
+    } = input;
+    const staleHeadReplacement = normalizeStaleHeadReplacement(input);
+    return staleHeadReplacement === undefined ? rest : { ...rest, staleHeadReplacement };
+  }),
+);
+
+const AskWorkPayloadSchema = v.looseObject({
+  question: v.string(),
+  replyTarget: ReplyTargetSchema,
+  repositorySizeKb: v.optional(v.number()),
+  codeAnchor: v.optional(CodeAnchorSchema),
+  commenterId: v.optional(v.pipe(v.number(), v.integer())),
+  commentId: positiveInt(),
+  ackTargets: v.optional(v.array(AckTargetSchema)),
+});
+
+const DescriptionWorkPayloadSchema = v.looseObject({
+  source: WorkSourceSchema,
+  repositorySizeKb: v.optional(v.number()),
+  userSupplement: v.optional(v.string()),
+  commenterId: v.optional(v.pipe(v.number(), v.integer())),
+  ackTargets: v.optional(v.array(AckTargetSchema)),
+});
+
+const TriageWorkPayloadFieldsSchema = v.looseObject({
+  source: v.literal("slash"),
+  repositorySizeKb: v.optional(v.number()),
+  commenterId: v.optional(v.pipe(v.number(), v.integer())),
+  commentId: positiveInt(),
+  scope: v.picklist(["all", "thread"]),
+  mode: v.optional(v.picklist(["apply", "preview", "bulk"])),
+  excludeThreadRootCommentIds: v.optional(v.array(positiveInt())),
+  threadAnchorCommentId: v.optional(positiveInt()),
+  needsThreadRootResolution: v.optional(v.boolean()),
+  replyTarget: ReplyTargetSchema,
+  publishDegraded: v.optional(v.boolean()),
+  ackTargets: v.optional(v.array(AckTargetSchema)),
+  cancelAttribution: v.optional(
+    v.variant("kind", [
+      v.object({ kind: v.literal("user"), login: v.pipe(v.string(), v.minLength(1)) }),
+      v.object({ kind: v.literal("merged") }),
+      v.object({ kind: v.literal("closed") }),
+    ]),
+  ),
+});
+
+const TriageWorkPayloadSchema = v.pipe(
+  TriageWorkPayloadFieldsSchema,
+  v.transform((input) => ({
+    ...input,
+    mode: input.mode ?? "apply",
+  })),
+);
+
+const VerificationWorkPayloadSchema = v.looseObject({
+  source: WorkSourceSchema,
+  repositorySizeKb: v.optional(v.number()),
+  pushBeforeSha: v.optional(v.pipe(v.string(), v.minLength(1))),
+  ackTargets: v.optional(v.array(AckTargetSchema)),
+  publishDegraded: v.optional(v.boolean()),
+});
+
+export class WorkItemPayloadValidationError extends AppError {
+  readonly workType: WorkType;
+
+  constructor(workType: WorkType, message: string) {
+    super({
+      domain: "agent_work",
+      kind: "invalid_payload",
+      message,
+      context: { workType },
+    });
+    this.name = "WorkItemPayloadValidationError";
+    this.workType = workType;
+  }
+}
+
+function parseWithSchema<T>(
+  workType: WorkType,
+  schema: v.GenericSchema<unknown, T>,
+  raw: unknown,
+): T {
+  const result = v.safeParse(schema, raw);
+  if (!result.success) {
+    const issue = result.issues[0];
+    const detail = `${v.getDotPath(issue) ?? "(root)"}: ${issue.message}`;
+    throw new WorkItemPayloadValidationError(
+      workType,
+      `Invalid ${workType} work item payload: ${detail}`,
+    );
+  }
+  return result.output;
+}
+
+export function parseWorkItemPayload(type: "review", raw: unknown): ReviewWorkPayload;
+export function parseWorkItemPayload(type: "ask", raw: unknown): AskWorkPayload;
+export function parseWorkItemPayload(type: "description", raw: unknown): DescriptionWorkPayload;
+export function parseWorkItemPayload(type: "triage", raw: unknown): TriageWorkPayload;
+export function parseWorkItemPayload(type: "verification", raw: unknown): VerificationWorkPayload;
+export function parseWorkItemPayload(
+  type: WorkType,
+  raw: unknown,
+):
+  | ReviewWorkPayload
+  | AskWorkPayload
+  | DescriptionWorkPayload
+  | TriageWorkPayload
+  | VerificationWorkPayload;
+export function parseWorkItemPayload(
+  type: WorkType,
+  raw: unknown,
+):
+  | ReviewWorkPayload
+  | AskWorkPayload
+  | DescriptionWorkPayload
+  | TriageWorkPayload
+  | VerificationWorkPayload {
+  switch (type) {
+    case "review":
+      return parseWithSchema(type, ReviewWorkPayloadSchema, raw);
+    case "ask":
+      return parseWithSchema(type, AskWorkPayloadSchema, raw);
+    case "description":
+      return parseWithSchema(type, DescriptionWorkPayloadSchema, raw);
+    case "triage":
+      return parseWithSchema(type, TriageWorkPayloadSchema, raw);
+    case "verification":
+      return parseWithSchema(type, VerificationWorkPayloadSchema, raw);
+    default: {
+      const exhaustive: never = type;
+      throw new WorkItemPayloadValidationError(
+        "review",
+        `Unknown work item type: ${String(exhaustive)}`,
+      );
+    }
+  }
+}
+
+export function attachWorkItemPayload<T extends WorkType>(
+  core: Extract<AgentWorkItemCore, { type: T }>,
+  raw: unknown,
+): Extract<AgentWorkItem, { type: T }>;
+export function attachWorkItemPayload(core: AgentWorkItemCore, raw: unknown): AgentWorkItem;
+export function attachWorkItemPayload(core: AgentWorkItemCore, raw: unknown): AgentWorkItem {
+  switch (core.type) {
+    case "review":
+      return {
+        ...core,
+        payload: parseWorkItemPayload("review", raw),
+      };
+    case "ask":
+      return {
+        ...core,
+        payload: parseWorkItemPayload("ask", raw),
+      };
+    case "description":
+      return {
+        ...core,
+        payload: parseWorkItemPayload("description", raw),
+      };
+    case "triage":
+      return {
+        ...core,
+        payload: parseWorkItemPayload("triage", raw),
+      };
+    case "verification":
+      return {
+        ...core,
+        payload: parseWorkItemPayload("verification", raw),
+      };
+    default: {
+      const exhaustive: never = core;
+      throw new WorkItemPayloadValidationError(
+        "review",
+        `Unknown work item core: ${String(exhaustive)}`,
+      );
+    }
+  }
 }

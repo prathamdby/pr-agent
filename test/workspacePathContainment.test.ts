@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stripWorkspaceSymlinks } from "../src/prWorkspace/localPrWorkspace.ts";
 import { assertContainedWorkspacePath } from "../src/prWorkspace/repositoryReader.ts";
-import { createPathPolicy } from "../src/agent/tools/pathPolicy.ts";
+import { createPathPolicy } from "../src/agent/tools/workspaceToolset.ts";
 
 describe("workspace path containment", () => {
   const roots: string[] = [];
@@ -13,10 +13,10 @@ describe("workspace path containment", () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
-  async function tempRoot(prefix: string) {
+  async function tempRoot(prefix: string): Promise<string> {
     const root = await mkdtemp(join(tmpdir(), prefix));
     roots.push(root);
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(root);
+    return root;
   }
 
   it("allows ordinary files inside the root", async () => {
@@ -64,6 +64,9 @@ describe("workspace path containment", () => {
 
     for (const kind of ["verification", "triage"] as const) {
       const policy = createPathPolicy(root, { kind });
+      expect(policy.allows("src/safe.ts")).toBe(true);
+      expect(policy.allows("package.json")).toBe(false);
+      expect(policy.allows(".github/workflows/ci.yml")).toBe(false);
       await expect(policy.allowsSearch("src/safe.ts")).resolves.toBe(true);
       await expect(policy.allowsSearch("docs/escape.ts")).resolves.toBe(false);
       await expect(policy.allowsSearch("docs/control.ts")).resolves.toBe(false);

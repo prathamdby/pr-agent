@@ -4,7 +4,7 @@ import {
   ASK_QUESTION_TOO_LONG_HINT,
   parseAskQuestion,
   parseAskQuestionResult,
-} from "../src/commands/parseAskQuestion.ts";
+} from "../src/commands/parseCommand.ts";
 
 describe("parseAskQuestionResult", () => {
   it("extracts unquoted question from first line", () => {

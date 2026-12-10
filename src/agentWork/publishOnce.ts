@@ -4,16 +4,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { queryOne } from "../db/postgres.ts";
-import { logWarn } from "../evlog.ts";
-import { fencedWrite } from "./fencedWrite.ts";
-import { fenceForEpoch, type WriteFence } from "./writeFence.ts";
-import {
-  ASK_PUBLISH_LENS,
+import { logInfo, logWarn } from "../evlog.ts";
+import { fencedWrite, fenceForEpoch, type WriteFence } from "./writeFence.ts";
+import type {
   DESCRIPTION_PUBLISH_LENS,
   TRIAGE_PUBLISH_LENS,
   VERIFICATION_PUBLISH_LENS,
-  type AnyReviewLens,
 } from "../settings/index.ts";
+import { ASK_PUBLISH_LENS, type AnyReviewLens } from "../settings/index.ts";
 import {
   AppError,
   errorLogFields,
@@ -21,14 +19,15 @@ import {
   throwIfAborted,
   toAppError,
 } from "../errors/appError.ts";
-import type { AppErrorCode } from "../errors/appErrorCodes.ts";
-import { sanitizeLogMessage } from "../security/sanitizeLogMessage.ts";
+import type { AppErrorCode } from "../errors/appError.ts";
+import { sanitizeLogMessage } from "../security/redact.ts";
 import { type OperationIntentRow } from "./operationIntentRepository.ts";
-import { findCompletedPublishRecordId } from "./reconcilePendingIntents.ts";
+import { findCompletedPublishRecordId } from "./publishRecordRepository.ts";
+export { findCompletedPublishRecordId };
 import { assertPrActorLeaseHeld } from "./prActorLease.ts";
-import { isKnownNoAcceptanceMutationError } from "../github/mutationErrorContract.ts";
-import { httpStatus } from "../github/httpStatus.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
+import { isKnownNoAcceptanceMutationError } from "../github/githubErrors.ts";
+import { httpStatus } from "../github/githubErrors.ts";
+import { errorMessage } from "../errors/appError.ts";
 
 export type OperationIntentContext = {
   readonly client: Pool | PoolClient;
@@ -75,14 +74,12 @@ export type PublishOnceParams<T> = {
 
 const operationIntentFrame = new AsyncLocalStorage<{ readonly operationKey: string }>();
 
-export function runInOperationIntentFrame<T>(operationKey: string, fn: () => T) {
-  return ((pinnedReturn: T) => pinnedReturn)(operationIntentFrame.run({ operationKey }, fn));
+export function runInOperationIntentFrame<T>(operationKey: string, fn: () => T): T {
+  return operationIntentFrame.run({ operationKey }, fn);
 }
 
-export function currentOperationIntentKey() {
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(
-    operationIntentFrame.getStore()?.operationKey,
-  );
+export function currentOperationIntentKey(): string | undefined {
+  return operationIntentFrame.getStore()?.operationKey;
 }
 
 export type OperationIntentRecovery<T> =
@@ -103,11 +100,9 @@ function askOperationKey(
   kind: "reply" | "failure_reply",
   resourceKey: string,
   targetCommentId?: number,
-) {
+): string {
   const base = `ask:${kind}:${resourceKey}`;
-  return ((pinnedReturn: string) => pinnedReturn)(
-    targetCommentId == null ? base : `${base}:${targetCommentId}`,
-  );
+  return targetCommentId == null ? base : `${base}:${targetCommentId}`;
 }
 
 export function askReplyOperationKey(resourceKey: string, targetCommentId?: number) {
@@ -118,16 +113,16 @@ export function askFailureReplyOperationKey(resourceKey: string, targetCommentId
   return askOperationKey("failure_reply", resourceKey, targetCommentId);
 }
 
-export function descriptionPrBodyOperationKey(resourceKey: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`description:pr_body:${resourceKey}`);
+export function descriptionPrBodyOperationKey(resourceKey: string): string {
+  return `description:pr_body:${resourceKey}`;
 }
 
-export function descriptionFailureReplyOperationKey(resourceKey: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`description:failure_reply:${resourceKey}`);
+export function descriptionFailureReplyOperationKey(resourceKey: string): string {
+  return `description:failure_reply:${resourceKey}`;
 }
 
-export function reviewInlineBatchOperationKey(batchId: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`review:inline:${batchId}`);
+export function reviewInlineBatchOperationKey(batchId: string): string {
+  return `review:inline:${batchId}`;
 }
 
 export function deterministicInlineBatchId(params: {
@@ -145,93 +140,82 @@ export function reviewDuplicateOperationKey(step: {
   readonly duplicateId: string;
   readonly canonicalId: string;
   readonly threadId: string;
-}) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `review:${step.kind}:${step.duplicateId}:${step.canonicalId}:${step.threadId}`,
-  );
+}): string {
+  return `review:${step.kind}:${step.duplicateId}:${step.canonicalId}:${step.threadId}`;
 }
 
-export function reviewSummaryOperationKey(resourceKey: string, reviewLens: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`review:summary:${reviewLens}:${resourceKey}`);
+export function reviewSummaryOperationKey(resourceKey: string, reviewLens: string): string {
+  return `review:summary:${reviewLens}:${resourceKey}`;
 }
 
-export function triagePushOperationKey(resourceKey: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`triage:push:${resourceKey}`);
+export function triagePushOperationKey(resourceKey: string): string {
+  return `triage:push:${resourceKey}`;
 }
 
-export function triageThreadOperationKey(rootCommentId: number) {
-  return ((pinnedReturn: string) => pinnedReturn)(`triage:thread:${rootCommentId}`);
+export function triageThreadOperationKey(rootCommentId: number): string {
+  return `triage:thread:${rootCommentId}`;
 }
 
-export function triageReportOperationKey(resourceKey: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`triage:report:${resourceKey}`);
+export function triageReportOperationKey(resourceKey: string): string {
+  return `triage:report:${resourceKey}`;
 }
 
-export function triagePreviewOperationKey(resourceKey: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`triage:preview:${resourceKey}`);
+export function triagePreviewOperationKey(resourceKey: string): string {
+  return `triage:preview:${resourceKey}`;
 }
 
-export function verificationThreadOperationKey(rootCommentId: number) {
-  return ((pinnedReturn: string) => pinnedReturn)(`verification:thread:${rootCommentId}`);
+export function verificationThreadOperationKey(rootCommentId: number): string {
+  return `verification:thread:${rootCommentId}`;
 }
 
 export function verificationObjectionAnswerOperationKey(
   rootCommentId: number,
   objectionCommentId: number,
   updatedAt: string,
-) {
+): string {
   const digest = crypto.createHash("sha256").update(updatedAt).digest("hex");
   const revision = digest.slice(0, 16);
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `verification:objection:${rootCommentId}:${objectionCommentId}:${revision}`,
-  );
+  return `verification:objection:${rootCommentId}:${objectionCommentId}:${revision}`;
 }
 
-export function reviewCheckOperationKey(workItemId: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`review:check_run:${workItemId}`);
+export function reviewCheckOperationKey(workItemId: string): string {
+  return `review:check_run:${workItemId}`;
 }
 
 export function reviewCommitStatusOperationKey(
   resourceKey: string,
   headSha: string,
   state: "pending" | "success" | "failure" | "error",
-) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `review:commit_status:${resourceKey}:${headSha}:${state}`,
-  );
+): string {
+  return `review:commit_status:${resourceKey}:${headSha}:${state}`;
 }
 
-export function reviewLabelsOperationKey(resourceKey: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`review:labels:${resourceKey}`);
+export function reviewLabelsOperationKey(resourceKey: string): string {
+  return `review:labels:${resourceKey}`;
 }
 
-export function reviewVerdictReviewOperationKey(workItemId: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(`review:verdict_review:${workItemId}`);
+export function reviewVerdictReviewOperationKey(workItemId: string): string {
+  return `review:verdict_review:${workItemId}`;
 }
 
-export function operationIntentMarker(operationKey: string, operationInstance: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `<!-- pr-agent:operation-intent ${crypto
-      .createHash("sha256")
-      .update(`${operationKey}\0${operationInstance}`)
-      .digest("hex")
-      .slice(0, 24)} -->`,
-  );
+export function operationIntentMarker(operationKey: string, operationInstance: string): string {
+  return `<!-- pr-agent:operation-intent ${crypto
+    .createHash("sha256")
+    .update(`${operationKey}\0${operationInstance}`)
+    .digest("hex")
+    .slice(0, 24)} -->`;
 }
 
 function resolveReconcileDetail<T>(
   params: PublishOnceParams<T>,
   result?: { readonly value: unknown },
-) {
-  if (typeof params.reconcileDetail !== "function")
-    return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(params.reconcileDetail ?? {});
-  if (result === undefined) return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({});
+): Record<string, unknown> {
+  if (typeof params.reconcileDetail !== "function") return params.reconcileDetail ?? {};
+  if (result === undefined) return {};
   if (params.decodeResult === undefined)
     throw new Error("A result-dependent reconciliation requires a result decoder");
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(
-    params.reconcileDetail(
-      decodePublishResult({ ...params, decodeResult: params.decodeResult }, result.value),
-    ),
+  return params.reconcileDetail(
+    decodePublishResult({ ...params, decodeResult: params.decodeResult }, result.value),
   );
 }
 
@@ -240,10 +224,10 @@ function decodePublishResult<T>(
   value: unknown,
 ): T;
 function decodePublishResult<T>(params: PublishOnceParams<T>, value: unknown): unknown;
-function decodePublishResult<T>(params: PublishOnceParams<T>, value: unknown) {
-  if (params.decodeResult === undefined) return ((pinnedReturn: unknown) => pinnedReturn)(value);
+function decodePublishResult<T>(params: PublishOnceParams<T>, value: unknown): unknown {
+  if (params.decodeResult === undefined) return value;
   try {
-    return ((pinnedReturn: unknown) => pinnedReturn)(params.decodeResult(value));
+    return params.decodeResult(value);
   } catch (error) {
     throw unknownOutcomeError(
       params,
@@ -254,30 +238,25 @@ function decodePublishResult<T>(params: PublishOnceParams<T>, value: unknown) {
   }
 }
 
-function isRemoteMutationError(error: unknown) {
-  if (httpStatus(error) != null) return ((pinnedReturn: boolean) => pinnedReturn)(true);
-  if (typeof error !== "object" || error == null)
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    "response" in error && typeof error.response === "object" && error.response != null,
-  );
+function isRemoteMutationError(error: unknown): boolean {
+  if (httpStatus(error) != null) return true;
+  if (typeof error !== "object" || error == null) return false;
+  return "response" in error && typeof error.response === "object" && error.response != null;
 }
 
-function hasStashedResult(detail: Record<string, unknown>) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    Object.hasOwn(detail, OPERATION_INTENT_RESULT_KEY),
-  );
+function hasStashedResult(detail: Record<string, unknown>): boolean {
+  return Object.hasOwn(detail, OPERATION_INTENT_RESULT_KEY);
 }
 
-function stashedResultValue(detail: Record<string, unknown>) {
+function stashedResultValue(detail: Record<string, unknown>): unknown {
   const value = detail[OPERATION_INTENT_RESULT_KEY];
-  return ((pinnedReturn: unknown) => pinnedReturn)(value === null ? undefined : value);
+  return value === null ? undefined : value;
 }
 
-function leaseEpochDetail<T>(params: PublishOnceParams<T>) {
-  return ((pinnedReturn: { readonly leaseEpoch: number } | Record<string, never>) => pinnedReturn)(
-    params.leaseEpoch == null ? {} : { leaseEpoch: params.leaseEpoch },
-  );
+function leaseEpochDetail<T>(
+  params: PublishOnceParams<T>,
+): { readonly leaseEpoch: number } | Record<string, never> {
+  return params.leaseEpoch == null ? {} : { leaseEpoch: params.leaseEpoch };
 }
 
 function inFlightReconcileTarget<T>(params: PublishOnceParams<T>, intent: OperationIntentRow) {
@@ -289,16 +268,14 @@ function inFlightReconcileTarget<T>(params: PublishOnceParams<T>, intent: Operat
   };
 }
 
-function allowsUndefinedSuccess<T>(params: PublishOnceParams<T>) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    params.allowsUndefinedResult === true || params.recover == null,
-  );
+function allowsUndefinedSuccess<T>(params: PublishOnceParams<T>): boolean {
+  return params.allowsUndefinedResult === true || params.recover == null;
 }
 
 async function finishWithStashedResult<T>(
   params: PublishOnceParams<T>,
   intent: OperationIntentRow,
-) {
+): Promise<unknown> {
   const value = decodePublishResult(params, stashedResultValue(intent.detail));
   if (intent.status !== "reconciled") {
     await assertMutationReady(params);
@@ -312,7 +289,7 @@ async function finishWithStashedResult<T>(
       },
     });
   }
-  return ((pinnedReturn: unknown) => pinnedReturn)(value);
+  return value;
 }
 
 type RecoveryAttempt =
@@ -323,11 +300,11 @@ async function recoverByExactEvidence<T>(
   params: PublishOnceParams<T>,
   intent: OperationIntentRow,
   publishRecordId: string | null,
-) {
+): Promise<RecoveryAttempt> {
   if (params.recover == null)
-    return ((pinnedReturn: RecoveryAttempt | Promise<RecoveryAttempt>) => pinnedReturn)({
+    return {
       found: false,
-    });
+    };
   let recovery: OperationIntentRecovery<unknown>;
   try {
     recovery = await params.recover(intent, publishRecordId);
@@ -347,9 +324,9 @@ async function recoverByExactEvidence<T>(
   }
   await assertMutationReady(params);
   if (recovery.kind !== "reconciled")
-    return ((pinnedReturn: RecoveryAttempt | Promise<RecoveryAttempt>) => pinnedReturn)({
+    return {
       found: false,
-    });
+    };
   const value = decodePublishResult(params, recovery.value);
 
   const resultDetail = {
@@ -363,10 +340,10 @@ async function recoverByExactEvidence<T>(
     publishRecordId: recovery.publishRecordId ?? publishRecordId,
     detail: resultDetail,
   });
-  return ((pinnedReturn: RecoveryAttempt | Promise<RecoveryAttempt>) => pinnedReturn)({
+  return {
     found: true,
     value,
-  });
+  };
 }
 
 async function finishVoidSuccess<T>(
@@ -374,7 +351,7 @@ async function finishVoidSuccess<T>(
   intent: OperationIntentRow,
   extraDetail: Record<string, unknown>,
   publishRecordId?: string | null,
-) {
+): Promise<unknown> {
   const value = decodePublishResult(params, undefined);
   await assertMutationReady(params);
   await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
@@ -387,7 +364,7 @@ async function finishVoidSuccess<T>(
       [OPERATION_INTENT_RESULT_KEY]: null,
     },
   });
-  return ((pinnedReturn: unknown) => pinnedReturn)(value);
+  return value;
 }
 
 const UNKNOWN_MUTATION_MESSAGE =
@@ -400,27 +377,25 @@ function unknownOutcomeError<T>(
   message: string,
   terminal: boolean,
   cause?: unknown,
-) {
-  return ((pinnedReturn: AppError) => pinnedReturn)(
-    new AppError({
-      domain: "operation_intent",
-      kind: "mutation_outcome_unknown",
-      message,
-      cause,
-      context: {
-        workItemId: params.workItemId,
-        operationKey: params.operationKey,
-        mutationKind: params.mutationKind,
-        ...(terminal ? { unknownResolution: "terminal" } : {}),
-      },
-    }),
-  );
+): AppError {
+  return new AppError({
+    domain: "operation_intent",
+    kind: "mutation_outcome_unknown",
+    message,
+    cause,
+    context: {
+      workItemId: params.workItemId,
+      operationKey: params.operationKey,
+      mutationKind: params.mutationKind,
+      ...(terminal ? { unknownResolution: "terminal" } : {}),
+    },
+  });
 }
 
 async function recoverAfterMutatingWithoutResult<T>(
   params: PublishOnceParams<T>,
   intent: OperationIntentRow,
-) {
+): Promise<unknown> {
   let publishRecordId: string | null;
   try {
     publishRecordId = await findCompletedPublishRecordId(params.client, intent.workItemId, intent);
@@ -446,19 +421,17 @@ async function recoverAfterMutatingWithoutResult<T>(
     if (!isAppError(error) || error.code !== "operation_intent.recovery_failed") throw error;
     observationError = error;
   }
-  if (recovered.found) return ((pinnedReturn: unknown) => pinnedReturn)(recovered.value);
+  if (recovered.found) return recovered.value;
 
   if (publishRecordId != null && allowsUndefinedSuccess(params)) {
-    return ((pinnedReturn: unknown) => pinnedReturn)(
-      finishVoidSuccess(
-        params,
-        intent,
-        {
-          reconciledFromPublishRecord: true,
-          recoveredAfterMutating: true,
-        },
-        publishRecordId,
-      ),
+    return finishVoidSuccess(
+      params,
+      intent,
+      {
+        reconciledFromPublishRecord: true,
+        recoveredAfterMutating: true,
+      },
+      publishRecordId,
     );
   }
   await assertMutationReady(params);
@@ -513,14 +486,14 @@ async function assertMutationReady<T>(params: PublishOnceParams<T>) {
   }
 }
 
-async function withRetainedDescriptionIdentity<T>(params: PublishOnceParams<T>) {
+async function withRetainedDescriptionIdentity<T>(
+  params: PublishOnceParams<T>,
+): Promise<PublishOnceParams<T>> {
   if (
     params.mutationKind !== "github.pr_surface.publishDescription" ||
     params.detail?.surfaceMethod !== "publishDescription"
   )
-    return ((pinnedReturn: PublishOnceParams<T> | Promise<PublishOnceParams<T>>) => pinnedReturn)(
-      params,
-    );
+    return params;
   await assertMutationReady(params);
   const retained = await (
     params.store ?? postgresPublishStore
@@ -534,15 +507,12 @@ async function withRetainedDescriptionIdentity<T>(params: PublishOnceParams<T>) 
     operationMarker:
       typeof params.detail.operationMarker === "string" ? params.detail.operationMarker : undefined,
   });
-  if (retained == null)
-    return ((pinnedReturn: PublishOnceParams<T> | Promise<PublishOnceParams<T>>) => pinnedReturn)(
-      params,
-    );
-  return ((pinnedReturn: PublishOnceParams<T> | Promise<PublishOnceParams<T>>) => pinnedReturn)({
+  if (retained == null) return params;
+  return {
     ...params,
     operationKey: retained.operationKey,
     detail: { ...params.detail, inputHash: retained.inputHash },
-  });
+  };
 }
 
 function assertFenceAgrees<T>(params: PublishOnceParams<T>) {
@@ -556,13 +526,11 @@ export function publishOnce<T>(
   requested: PublishOnceParams<T> & { readonly decodeResult: (value: unknown) => T },
 ): Promise<T>;
 export function publishOnce<T>(requested: PublishOnceParams<T>): Promise<unknown>;
-export async function publishOnce<T>(requested: PublishOnceParams<T>) {
+export async function publishOnce<T>(requested: PublishOnceParams<T>): Promise<unknown> {
   assertFenceAgrees(requested);
   const params = await withRetainedDescriptionIdentity(requested);
   if (params.delegation == null)
-    return ((pinnedReturn: unknown) => pinnedReturn)(
-      runInOperationIntentFrame(params.operationKey, () => publishOnceBody(params)),
-    );
+    return runInOperationIntentFrame(params.operationKey, () => publishOnceBody(params));
   const parent = await (params.store ?? postgresPublishStore).persistOperationIntent(
     params.client,
     {
@@ -594,35 +562,33 @@ export async function publishOnce<T>(requested: PublishOnceParams<T>) {
       detail: { __mutating: false },
     });
   }
-  return ((pinnedReturn: unknown) => pinnedReturn)(
-    runInOperationIntentFrame(params.operationKey, () =>
-      publishOnceBody({
-        ...params,
-        mutate: async () => {
-          const marked = await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(
-            params.client,
-            {
-              workItemId: params.workItemId,
-              operationKey: params.operationKey,
-              leaseEpoch: params.leaseEpoch,
-              detail: { delegationEntered: true },
-            },
-          );
-          if (marked == null)
-            throw new AppError({
-              domain: "operation_intent",
-              kind: "reconcile_no_row",
-              message: "Own verdict delegation marker returned no row",
-              context: { workItemId: params.workItemId },
-            });
-          return params.mutate();
-        },
-      }),
-    ),
+  return runInOperationIntentFrame(params.operationKey, () =>
+    publishOnceBody({
+      ...params,
+      mutate: async () => {
+        const marked = await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(
+          params.client,
+          {
+            workItemId: params.workItemId,
+            operationKey: params.operationKey,
+            leaseEpoch: params.leaseEpoch,
+            detail: { delegationEntered: true },
+          },
+        );
+        if (marked == null)
+          throw new AppError({
+            domain: "operation_intent",
+            kind: "reconcile_no_row",
+            message: "Own verdict delegation marker returned no row",
+            context: { workItemId: params.workItemId },
+          });
+        return params.mutate();
+      },
+    }),
   );
 }
 
-async function publishOnceBody<T>(params: PublishOnceParams<T>) {
+async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown> {
   await assertMutationReady(params);
   const intent = await (params.store ?? postgresPublishStore).persistOperationIntent(
     params.client,
@@ -637,7 +603,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
   await assertMutationReady(params);
 
   if (hasStashedResult(intent.detail)) {
-    return ((pinnedReturn: unknown) => pinnedReturn)(finishWithStashedResult(params, intent));
+    return finishWithStashedResult(params, intent);
   }
 
   if (intent.status === "outcome_unknown" && intent.detail.unknownResolution === "terminal") {
@@ -646,19 +612,15 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
 
   if (intent.status === "reconciled") {
     const recovered = await recoverByExactEvidence(params, intent, null);
-    if (recovered.found) return ((pinnedReturn: unknown) => pinnedReturn)(recovered.value);
+    if (recovered.found) return recovered.value;
     if (allowsUndefinedSuccess(params)) {
-      return ((pinnedReturn: unknown) => pinnedReturn)(
-        finishVoidSuccess(params, intent, {}, intent.publishRecordId),
-      );
+      return finishVoidSuccess(params, intent, {}, intent.publishRecordId);
     }
     throw unknownOutcomeError(params, RECONCILED_REMUTATE_MESSAGE, true);
   }
 
   if (intent.status === "outcome_unknown") {
-    return ((pinnedReturn: unknown) => pinnedReturn)(
-      recoverAfterMutatingWithoutResult(params, intent),
-    );
+    return recoverAfterMutatingWithoutResult(params, intent);
   }
 
   const inFlight = await (params.store ?? postgresPublishStore).findInFlightMutatingIntent(
@@ -666,9 +628,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
     { workItemId: params.workItemId, operationKey: params.operationKey },
   );
   if (inFlight != null) {
-    return ((pinnedReturn: unknown) => pinnedReturn)(
-      recoverAfterMutatingWithoutResult(params, inFlight),
-    );
+    return recoverAfterMutatingWithoutResult(params, inFlight);
   }
 
   await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(params.client, {
@@ -734,7 +694,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
       ...leaseEpochDetail(params),
       detail: resultDetail,
     });
-    return ((pinnedReturn: unknown) => pinnedReturn)(result);
+    return result;
   } catch (error) {
     if (
       !sendStarted &&
@@ -772,7 +732,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>) {
           detail: params.detail,
         });
         const recovered = await recoverByExactEvidence(params, intentForRecovery, null);
-        if (recovered.found) return ((pinnedReturn: unknown) => pinnedReturn)(recovered.value);
+        if (recovered.found) return recovered.value;
       }
       await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
         workItemId: params.workItemId,
@@ -818,7 +778,7 @@ async function getLatestCompletedPublishStepDetail(
   resourceKey: string,
   reviewLens: PublishLens,
   step: PublishStep,
-) {
+): Promise<Record<string, unknown> | null> {
   const row = await queryOne<{ detail: Record<string, unknown> | null }>(
     pool,
     `SELECT detail
@@ -831,9 +791,7 @@ async function getLatestCompletedPublishStepDetail(
 		  LIMIT 1`,
     [resourceKey, reviewLens, step],
   );
-  return ((
-    pinnedReturn: (Record<string, unknown> | null) | Promise<Record<string, unknown> | null>,
-  ) => pinnedReturn)(row?.detail ?? null);
+  return row?.detail ?? null;
 }
 
 async function getCompletedPublishStepDetail(
@@ -842,7 +800,7 @@ async function getCompletedPublishStepDetail(
   resourceKey: string,
   reviewLens: PublishLens,
   step: PublishStep,
-) {
+): Promise<Record<string, unknown> | null> {
   const row = await queryOne<{ detail: Record<string, unknown> | null }>(
     pool,
     `SELECT detail
@@ -855,9 +813,7 @@ async function getCompletedPublishStepDetail(
 		  LIMIT 1`,
     [workItemId, resourceKey, reviewLens, step],
   );
-  return ((
-    pinnedReturn: (Record<string, unknown> | null) | Promise<Record<string, unknown> | null>,
-  ) => pinnedReturn)(row?.detail ?? null);
+  return row?.detail ?? null;
 }
 
 async function getCompletedPublishStepDetailWithoutNewerStep(
@@ -866,7 +822,7 @@ async function getCompletedPublishStepDetailWithoutNewerStep(
   reviewLens: PublishLens,
   step: PublishStep,
   newerStep: PublishStep,
-) {
+): Promise<Record<string, unknown> | null> {
   const row = await queryOne<{ detail: Record<string, unknown> | null }>(
     pool,
     `SELECT current_step.detail
@@ -888,9 +844,7 @@ async function getCompletedPublishStepDetailWithoutNewerStep(
       LIMIT 1`,
     [resourceKey, reviewLens, step, newerStep],
   );
-  return ((
-    pinnedReturn: (Record<string, unknown> | null) | Promise<Record<string, unknown> | null>,
-  ) => pinnedReturn)(row?.detail ?? null);
+  return row?.detail ?? null;
 }
 
 async function recordPublishStep(
@@ -1135,8 +1089,7 @@ export function createPublishContext(
         kind: "publish_owner_missing",
         message: "Publication requires a step",
       });
-    const spec = publishStepSpecs[value.step];
-    if (spec == null || identity.leaseEpoch === undefined)
+    if (identity.leaseEpoch === undefined)
       throw new AppError({
         domain: "agent_work",
         kind: "publish_owner_missing",
@@ -1275,4 +1228,44 @@ export function createPublishContext(
       actedThreadIds: readonly number[],
     ) => record({ step, detail: { actedThreadIds } }),
   };
+}
+
+type ReconcilePendingIntentsResult = {
+  readonly reconciled: number;
+  readonly stillPending: number;
+};
+
+export async function reconcilePendingIntents(
+  client: Pool | PoolClient,
+  workItemId: string,
+  leaseEpoch?: number | null,
+): Promise<ReconcilePendingIntentsResult> {
+  const pending = await postgresPublishStore.listPendingOperationIntents(client, workItemId);
+  let reconciled = 0;
+
+  for (const intent of pending) {
+    const publishRecordId = await findCompletedPublishRecordId(client, workItemId, intent);
+    if (publishRecordId == null) continue;
+
+    const row = await postgresPublishStore.reconcileOperationIntent(client, {
+      workItemId,
+      operationKey: intent.operationKey,
+      status: "reconciled",
+      publishRecordId,
+      leaseEpoch,
+      detail: { reconciledFromPublishRecord: true },
+    });
+    if (row != null) reconciled += 1;
+  }
+
+  const stillPending = pending.length - reconciled;
+  if (reconciled > 0) {
+    logInfo("operation_intents_reconciled", {
+      workItemId,
+      reconciled,
+      stillPending,
+    });
+  }
+
+  return { reconciled, stillPending };
 }

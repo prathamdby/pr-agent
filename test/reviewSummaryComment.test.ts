@@ -15,10 +15,12 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         ...actual.postgresPublishRecords,
         write: publicationWrites.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
 const recordPublishStep = publicationWrites.write;
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -37,16 +39,13 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import type { Pool, PoolClient } from "pg";
 import type { PrSurface } from "../src/github/prSurface.ts";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { publishReviewForTest } from "./helpers/reviewPublishTestHelpers.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
-import { renderReviewFailureNotice } from "../src/review/run/progressComment.ts";
+import { renderReviewFailureNotice } from "../src/review/run/reviewRender.ts";
 import { cachedDiffForLines, testPublishState } from "./helpers/reviewPublishTestHelpers.ts";
 import {
   createPublishReviewTestHarness,
@@ -61,7 +60,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => {
   const { createPublishRecordReadMock, createOwnVerdictCloseMock } =
-    await import("./helpers/publishReviewTestSetup.ts");
+    await import("./helpers/publishRecordMocks.ts");
   return {
     ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
     ...createPublishRecordReadMock(),
@@ -74,7 +73,7 @@ vi.mock("../src/evlog.ts", async (importOriginal) => {
   return { ...actual, logWarn: vi.fn() };
 });
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", () => ({
   loadRenderableHeadCi: vi.fn(async () => ({
     summary: { status: "pending", headline: "⏳ Waiting for CI", failures: [] },
     version: 0,
@@ -85,7 +84,7 @@ vi.mock("../src/agentWork/ciProjection.ts", () => ({
 import {
   attachSummaryCommentCoordination,
   createReviewSummaryComment,
-} from "../src/review/publish/reviewSummaryComment.ts";
+} from "../src/review/publish/reviewPublish.ts";
 import {
   claimSummaryCommentCreation,
   getProgressCommentOwner,
@@ -134,12 +133,11 @@ it("renders one concise optional-capability notice without changing review outpu
 });
 
 function createLockedPool() {
-  const query = vi.fn(async (_sql: string, _values?: unknown[]) =>
-    ((
-      pinnedReturn:
-        | { rows: { locked: boolean; unlocked?: boolean }[] }
-        | Promise<{ rows: { locked: boolean; unlocked?: boolean }[] }>,
-    ) => pinnedReturn)({
+  const query = vi.fn(
+    async (
+      _sql: string,
+      _values?: unknown[],
+    ): Promise<{ rows: { locked: boolean; unlocked?: boolean }[] }> => ({
       rows: [{ locked: true, unlocked: true }],
     }),
   );

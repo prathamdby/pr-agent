@@ -1,25 +1,25 @@
 import { createHash } from "node:crypto";
-import { automatedQualitySystemPrompt } from "../src/prompts/quality/prompt.ts";
-import { automatedReviewTestsSystemPrompt } from "../src/prompts/tests/prompt.ts";
-import { automatedSecuritySystemPrompt } from "../src/prompts/security/prompt.ts";
+import { automatedQualitySystemPrompt } from "../src/prompts/specialistPrompts.ts";
+import { automatedReviewTestsSystemPrompt } from "../src/prompts/specialistPrompts.ts";
+import { automatedSecuritySystemPrompt } from "../src/prompts/specialistPrompts.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentRunnerTurn } from "../src/agent/providers/interface.ts";
+import type { AgentRunnerTurn } from "../src/agent/providers.ts";
 import type { PiSession } from "../src/agent/runtime/types.ts";
 import { escalatedToolRounds, escalationForAttempt } from "../src/agentWork/retryPolicy.ts";
-import { buildAskSystemPrompt } from "../src/prompts/ask/prompt.ts";
-import { CI_SUMMARY_SYSTEM_PROMPT } from "../src/prompts/ci/prompt.ts";
-import { SUMMARIZATION_SYSTEM_PROMPT } from "../src/prompts/compaction/prompt.ts";
-import { descriptionSystemPrompt } from "../src/prompts/description/prompt.ts";
-import { BOUND_POLICY_JUDGE_SYSTEM_PROMPT } from "../src/prompts/judge/prompt.ts";
+import { buildAskSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { CI_SUMMARY_SYSTEM_PROMPT } from "../src/prompts/featurePrompts.ts";
+import { SUMMARIZATION_SYSTEM_PROMPT } from "../src/prompts/featurePrompts.ts";
+import { descriptionSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { BOUND_POLICY_JUDGE_SYSTEM_PROMPT } from "../src/prompts/orchestratorPrompt.ts";
 import {
   orchestratorHarness,
   orchestratorSystemPrompt,
   renderBriefMessage,
-} from "../src/prompts/orchestrator/prompt.ts";
-import { triageSystemPrompt } from "../src/prompts/triage/prompt.ts";
-import { verificationSystemPrompt } from "../src/prompts/verification/prompt.ts";
-import { buildAutomatedSystemPrompt } from "../src/prompts/correctness/prompt.ts";
-import { specialistSharedPrefix } from "../src/prompts/shared/prefix.ts";
+} from "../src/prompts/orchestratorPrompt.ts";
+import { triageSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { verificationSystemPrompt } from "../src/prompts/featurePrompts.ts";
+import { buildAutomatedSystemPrompt } from "../src/prompts/specialistPrompts.ts";
+import { specialistSharedPrefix } from "../src/prompts/shared.ts";
 import {
   causalPublicationContract,
   highStakesTrivialTrapGuidance,
@@ -27,25 +27,20 @@ import {
   readOnlyReviewGuidance,
   scopePushbackGuidance,
   severityRubric,
-} from "../src/prompts/shared/behavior.ts";
-import { communicationGuidance } from "../src/prompts/shared/communication.ts";
-import { specialistFindingsReportContract } from "../src/prompts/shared/output.ts";
+} from "../src/prompts/shared.ts";
+import { communicationGuidance } from "../src/prompts/shared.ts";
+import { specialistFindingsReportContract } from "../src/prompts/shared.ts";
 import {
   agentInstructionFilesGuidance,
   priorInlineFeedbackGuidance,
   repoPolicyGuidance,
   specialistUntrustedEvidenceGuidance,
   userSupplementGuidance,
-} from "../src/prompts/shared/safety.ts";
-import { specialistInvestigationHarness } from "../src/prompts/shared/tools.ts";
+} from "../src/prompts/shared.ts";
+import { specialistInvestigationHarness } from "../src/prompts/shared.ts";
 import { MAX_TOOL_ROUNDS, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { NO_CANDIDATE_TEST_GAP } from "../src/review/orchestrator/testsEvidence.ts";
-import {
-  SPECIALIST_REPEATED_EXECUTE_NUDGE,
-  createSpecialistExecuteRepeat,
-  specialistExecuteCalls,
-} from "../src/agent/runtime/specialistExecuteRepeat.ts";
+import { NO_CANDIDATE_TEST_GAP } from "../src/review/orchestrator/orchestratorTypes.ts";
 import { createTestEvidenceLedger, seedEvidenceForFinding } from "./helpers/evidenceTestHelpers.ts";
 
 type AttemptBehavior =
@@ -76,7 +71,8 @@ vi.mock("../src/traces/recorder.ts", async (importOriginal) => ({
   recordExecutionSpan: runnerMocks.recordExecutionSpan,
 }));
 
-vi.mock("../src/agent/runtime/createFeatureSession.ts", () => ({
+vi.mock("../src/agent/runtime/featureSession.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/runtime/featureSession.ts")>()),
   createFeaturePiSession: runnerMocks.createSession,
 }));
 
@@ -1005,74 +1001,5 @@ describe("runSpecialist", () => {
     expect(runnerMocks.createSession).toHaveBeenCalledTimes(1);
     expect(runnerMocks.sessions[0]?.abort).toHaveBeenCalledTimes(1);
     expect(runnerMocks.sessions[0]?.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it("nudges once at three identical executes and stops that session at six", () => {
-    const repeat = createSpecialistExecuteRepeat();
-    const same = (result = "value") => ({
-      toolName: "execute",
-      code: "return coverage",
-      result,
-    });
-    const feed = (
-      calls: readonly { toolName: string; code: string; result: string }[],
-      refused = false,
-    ) => {
-      const action = repeat.observe({ refused, calls });
-      return { action, nudges: repeat.takeNudges() };
-    };
-
-    expect(feed([same(), same()]).nudges).toEqual([]);
-    expect(feed([same()])).toEqual({
-      action: "continue",
-      nudges: [SPECIALIST_REPEATED_EXECUTE_NUDGE],
-    });
-    expect(feed([same()]).nudges).toEqual([]);
-    expect(feed([same()]).nudges).toEqual([]);
-    expect(feed([same()]).action).toBe("stop");
-
-    const changed = createSpecialistExecuteRepeat();
-    for (let index = 0; index < 7; index += 1) {
-      const action = changed.observe({
-        refused: false,
-        calls: [{ toolName: "execute", code: "return coverage", result: `r${index}` }],
-      });
-      expect(action).toBe("continue");
-      expect(changed.takeNudges()).toEqual([]);
-    }
-
-    const refused = createSpecialistExecuteRepeat();
-    expect(
-      refused.observe({
-        refused: true,
-        calls: [same(), same(), same(), same(), same(), same()],
-      }),
-    ).toBe("continue");
-    expect(refused.takeNudges()).toEqual([]);
-
-    const submit = createSpecialistExecuteRepeat();
-    expect(
-      submit.observe({
-        refused: false,
-        calls: Array.from({ length: 6 }, () => ({
-          toolName: "submit_findings_report",
-          code: "return coverage",
-          result: "same",
-        })),
-      }),
-    ).toBe("continue");
-    expect(submit.takeNudges()).toEqual([]);
-  });
-
-  it("counts an execute only when its result is paired by call id", () => {
-    expect(
-      specialistExecuteCalls({
-        calls: [
-          { id: "e1", name: "execute", arguments: { code: "return 1" } },
-          { id: "s1", name: "submit_findings_report", arguments: { status: "no_findings" } },
-        ],
-        results: [{ toolCallId: "e1", text: "1" }],
-      }),
-    ).toEqual([{ toolName: "execute", code: "return 1", result: "1" }]);
   });
 });

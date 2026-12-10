@@ -1,0 +1,403 @@
+import {
+  BOT_SECRET_PATTERNS,
+  MAX_LOG_MESSAGE_LEN,
+  MAX_LOG_REDACTION_SCAN_LEN,
+  type Config,
+} from "../settings/index.ts";
+import { isRecord } from "../util/typeGuards.ts";
+
+const CIRCULAR = "[circular]";
+const UNSUPPORTED = "[unsupported]";
+const MAX_DEPTH = 32;
+const NUL = String.fromCharCode(0);
+const MIN_SECRET_MATCH_LEN = 6;
+const SENSITIVE_KEY_CACHE_LIMIT = 2_048;
+const PARTIAL_PRIVATE_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*$/g;
+const TRACE_CREDENTIAL_RE =
+  /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----|(?:ghs_[A-Za-z0-9._-]+|gh[phorsu]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|npm_[A-Za-z0-9]{36}|sk_(?:live|test)_[A-Za-z0-9]+|sk-[A-Za-z0-9_-]+|xox(?:[a-z]-|e\.)[A-Za-z0-9.-]+|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@/gi;
+const BOT_SECRET_PRECHECK_RE = new RegExp(
+  BOT_SECRET_PATTERNS.map((pattern) => `(?:${pattern.source})`).join("|"),
+  "i",
+);
+
+const CREDIT_CARD_RE = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g;
+const CREDIT_CARD_HINT_RE = /\d{4}[\s-]?\d{4}/;
+const EMAIL_RE = /[\w.+-]+@[\w-]+\.[\w.]+/g;
+const IPV4_RE = /\b(?!0\.0\.0\.0\b)(?!127\.0\.0\.1\b)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g;
+const PHONE_RE = /(?:\+\d{1,3}[\s.-]?\(?\d{1,4}\)?|\(\d{1,4}\))(?:[\s.-]?\d{2,4}){2,4}\b/g;
+const IBAN_RE =
+  /\b[A-Z]{2}\d{2}[\s-]?[\dA-Z]{4}[\s-]?[\dA-Z]{4}[\s-]?[\dA-Z]{4}[\s-]?[\dA-Z]{0,4}[\s-]?[\dA-Z]{0,4}[\s-]?[\dA-Z]{0,4}\b/g;
+const IBAN_HINT_RE = /[A-Z]{2}\d{2}/;
+const HAS_DIGIT_RE = /\d/;
+
+const SENSITIVE_KEYS = new Set([
+  "authorization",
+  "cookie",
+  "header",
+  "headers",
+  "password",
+  "passwd",
+  "secret",
+  "signature",
+  "query",
+  "body",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "apitoken",
+  "apikey",
+  "privatekey",
+  "clientsecret",
+  "secretkey",
+  "credential",
+  "credentials",
+  "connectionstring",
+  "databaseurl",
+]);
+
+const SENSITIVE_SUFFIXES = [
+  "token",
+  "password",
+  "passwd",
+  "secret",
+  "apikey",
+  "apitoken",
+  "privatekey",
+  "clientsecret",
+  "secretkey",
+  "credential",
+  "credentials",
+  "connectionstring",
+  "databaseurl",
+  "authorization",
+];
+
+const sensitiveKeyCache = new Map<string, boolean>();
+
+function isSensitiveKey(key: string): boolean {
+  const cached = sensitiveKeyCache.get(key);
+  if (cached !== undefined) return cached;
+  const norm = key.replaceAll(/[_-]/g, "").toLowerCase();
+  const sensitive =
+    SENSITIVE_KEYS.has(norm) ||
+    SENSITIVE_SUFFIXES.some((suffix) => norm.length > suffix.length && norm.endsWith(suffix));
+  if (sensitiveKeyCache.size >= SENSITIVE_KEY_CACHE_LIMIT) sensitiveKeyCache.clear();
+  sensitiveKeyCache.set(key, sensitive);
+  return sensitive;
+}
+
+function setProp(target: Record<string, unknown>, key: string, value: unknown) {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value,
+    });
+    return;
+  }
+  target[key] = value;
+}
+
+export function redactOutboundSecrets(text: string): string {
+  if (text.length < MIN_SECRET_MATCH_LEN || !BOT_SECRET_PRECHECK_RE.test(text)) return text;
+  let out = text;
+  for (const pattern of BOT_SECRET_PATTERNS) {
+    out = out.replace(pattern, "[redacted]");
+  }
+  return out;
+}
+
+export function redactPii(text: string): string {
+  if (text.length < 5) return text;
+  let out = text;
+  if (out.includes("@")) {
+    out = out.replace(EMAIL_RE, (match) => {
+      if (match.indexOf("@") < 1) return "***@***";
+      return `${match[0]}***@***${match.slice(match.lastIndexOf("."))}`;
+    });
+  }
+  if (!HAS_DIGIT_RE.test(out)) return out;
+  if (out.length >= 7 && out.includes(".")) {
+    out = out.replace(IPV4_RE, (match) => `***.***.***.${match.split(".").pop() ?? ""}`);
+  }
+  if (out.includes("+") || out.includes("(")) {
+    out = out.replace(PHONE_RE, (match) => {
+      const digits = match.replace(/[^\d]/g, "");
+      if (match.startsWith("+") && digits.length > 4) {
+        const ccMatch = match.match(/^\+\d{1,3}/);
+        return `${ccMatch ? ccMatch[0] : "+"}******${digits.slice(-2)}`;
+      }
+      if (digits.length > 2) return `${"*".repeat(digits.length - 2)}${digits.slice(-2)}`;
+      return "***";
+    });
+  }
+  if (out.length >= 16) {
+    if (IBAN_HINT_RE.test(out)) {
+      out = out.replace(IBAN_RE, (match) => {
+        const clean = match.replace(/[\s-]/g, "");
+        return `${clean.slice(0, 4)}****${clean.slice(-3)}`;
+      });
+    }
+    if (CREDIT_CARD_HINT_RE.test(out)) {
+      out = out.replace(CREDIT_CARD_RE, (match) => `****${match.replace(/[\s-]/g, "").slice(-4)}`);
+    }
+  }
+  return out;
+}
+
+function redactString(text: string, includePii: boolean): string {
+  const noSecrets = redactOutboundSecrets(text);
+  return includePii ? redactPii(noSecrets) : noSecrets;
+}
+
+export function sanitizeLogMessage(raw: string): string {
+  const clean = raw.split(NUL).join("");
+  const bounded =
+    clean.length <= MAX_LOG_REDACTION_SCAN_LEN
+      ? clean
+      : clean.slice(0, MAX_LOG_REDACTION_SCAN_LEN).replace(PARTIAL_PRIVATE_KEY_RE, "[redacted]");
+  return redactOutboundSecrets(bounded).slice(0, MAX_LOG_MESSAGE_LEN);
+}
+
+export function createSecretRedactor(
+  cfg: Pick<Config, "github" | "models" | "webhook" | "runtime" | "posthog">,
+) {
+  const secrets = new Set<string>();
+  let sorted: string[] = [];
+  let dirty = false;
+  const addSecret = (value: string | undefined) => {
+    if (!value) return;
+    const before = secrets.size;
+    secrets.add(value);
+    secrets.add(JSON.stringify(value).slice(1, -1));
+    if (secrets.size !== before) dirty = true;
+  };
+  [
+    cfg.github.privateKey,
+    cfg.webhook.secret,
+    cfg.runtime.databaseUrl,
+    ...Object.values(cfg.models.providerKeys),
+    cfg.posthog.projectToken,
+  ].forEach(addSecret);
+  return {
+    addSecret,
+    redact(text: string): string {
+      if (dirty) {
+        sorted = [...secrets].toSorted((a, b) => b.length - a.length);
+        dirty = false;
+      }
+      let out = text;
+      for (const secret of sorted) {
+        if (out.includes(secret)) out = out.split(secret).join("[redacted]");
+      }
+      return out.replace(TRACE_CREDENTIAL_RE, "[redacted]");
+    },
+  };
+}
+
+function walkTelemetry(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth: number,
+  includePii: boolean,
+): { readonly value: unknown; readonly changed: boolean } {
+  if (typeof value === "string") {
+    const next = redactString(value, includePii);
+    return { value: next, changed: next !== value };
+  }
+  if (value == null || typeof value === "boolean") return { value, changed: false };
+  if (typeof value === "number") {
+    return Number.isFinite(value)
+      ? { value, changed: false }
+      : { value: String(value), changed: true };
+  }
+  if (typeof value === "bigint") return { value: value.toString(), changed: true };
+  if (typeof value === "symbol") {
+    return {
+      value:
+        value.description === undefined
+          ? "Symbol"
+          : `Symbol(${redactString(value.description, includePii)})`,
+      changed: true,
+    };
+  }
+  if (typeof value === "function" || typeof value !== "object") {
+    return { value: UNSUPPORTED, changed: true };
+  }
+  if (seen.has(value)) return { value: CIRCULAR, changed: true };
+  if (depth >= MAX_DEPTH) return { value: UNSUPPORTED, changed: true };
+  if (value instanceof Date) {
+    return {
+      value: Number.isNaN(value.getTime())
+        ? "[invalid date]"
+        : redactString(value.toISOString(), includePii),
+      changed: true,
+    };
+  }
+  if (value instanceof URL || value instanceof RegExp) {
+    return { value: redactString(value.toString(), includePii), changed: true };
+  }
+  if (value instanceof Map || value instanceof Set) return { value: UNSUPPORTED, changed: true };
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let next: unknown[] | undefined;
+      for (let i = 0; i < value.length; i += 1) {
+        const res = walkTelemetry(value[i], seen, depth + 1, includePii);
+        if (next === undefined) {
+          if (res.changed) {
+            next = value.slice(0, i);
+            next.push(res.value);
+          }
+        } else {
+          next.push(res.value);
+        }
+      }
+      return next !== undefined ? { value: next, changed: true } : { value, changed: false };
+    }
+    if (value instanceof Error) {
+      const next: Record<string, unknown> = {};
+      setProp(
+        next,
+        "name",
+        redactString(typeof value.name === "string" ? value.name : "Error", includePii),
+      );
+      setProp(
+        next,
+        "message",
+        redactString(typeof value.message === "string" ? value.message : "", includePii),
+      );
+      if (typeof value.stack === "string")
+        setProp(next, "stack", redactString(value.stack, includePii));
+      if ("cause" in value)
+        setProp(next, "cause", walkTelemetry(value.cause, seen, depth + 1, includePii).value);
+      for (const key of Object.keys(value)) {
+        if (key === "name" || key === "message" || key === "stack" || key === "cause") continue;
+        setProp(
+          next,
+          key,
+          isSensitiveKey(key)
+            ? "[redacted]"
+            : walkTelemetry(Reflect.get(value, key), seen, depth + 1, includePii).value,
+        );
+      }
+      return { value: next, changed: true };
+    }
+    if ("toJSON" in value && typeof Reflect.get(value, "toJSON") === "function") {
+      return { value: UNSUPPORTED, changed: true };
+    }
+    const keys = Object.keys(value);
+    let next: Record<string, unknown> | undefined;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i] ?? "";
+      if (isSensitiveKey(key)) {
+        if (next === undefined) {
+          next = {};
+          for (let j = 0; j < i; j += 1) {
+            const priorKey = keys[j] ?? "";
+            setProp(next, priorKey, Reflect.get(value, priorKey));
+          }
+        }
+        setProp(next, key, "[redacted]");
+        continue;
+      }
+      const res = walkTelemetry(Reflect.get(value, key), seen, depth + 1, includePii);
+      if (next === undefined) {
+        if (res.changed) {
+          next = {};
+          for (let j = 0; j < i; j += 1) {
+            const priorKey = keys[j] ?? "";
+            setProp(next, priorKey, Reflect.get(value, priorKey));
+          }
+          setProp(next, key, res.value);
+        }
+      } else {
+        setProp(next, key, res.value);
+      }
+    }
+    return next !== undefined ? { value: next, changed: true } : { value, changed: false };
+  } catch {
+    return { value: UNSUPPORTED, changed: true };
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export type TelemetrySanitizeOptions = {
+  readonly redactPii?: boolean;
+};
+
+export function sanitizeTelemetryString(value: string, options?: TelemetrySanitizeOptions): string {
+  return redactString(value, options?.redactPii === true);
+}
+
+export function sanitizeTelemetryValue(
+  value: unknown,
+  options?: TelemetrySanitizeOptions,
+): unknown {
+  const includePii = options?.redactPii === true;
+  if (typeof value === "string") return redactString(value, includePii);
+  if (value == null || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "symbol") {
+    return value.description === undefined
+      ? "Symbol"
+      : `Symbol(${redactString(value.description, includePii)})`;
+  }
+  if (typeof value !== "object") return UNSUPPORTED;
+  return walkTelemetry(value, new WeakSet(), 0, includePii).value;
+}
+
+export function sanitizeTelemetryRecord(
+  value: Record<string, unknown> | undefined,
+  options?: TelemetrySanitizeOptions,
+): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  const sanitized = sanitizeTelemetryValue(value, options);
+  return isRecord(sanitized) ? sanitized : {};
+}
+
+export function sanitizeTelemetryRecordChanges(
+  value: Record<string, unknown>,
+  options?: TelemetrySanitizeOptions & { readonly skipKey?: string },
+): Record<string, unknown> | null {
+  const includePii = options?.redactPii === true;
+  const skipKey = options?.skipKey;
+  const seen = new WeakSet<object>();
+  seen.add(value);
+  let updates: Record<string, unknown> | null = null;
+  for (const key of Object.keys(value)) {
+    if (key === skipKey) continue;
+    if (isSensitiveKey(key)) {
+      updates ??= {};
+      setProp(updates, key, "[redacted]");
+      continue;
+    }
+    const raw = Reflect.get(value, key);
+    const res = walkTelemetry(raw, seen, 1, includePii);
+    if (res.changed) {
+      updates ??= {};
+      setProp(updates, key, res.value);
+    }
+  }
+  return updates;
+}
+
+export type PostHogEventMessage = {
+  readonly properties?: Record<string | number, unknown> | null;
+  readonly [key: string]: unknown;
+};
+
+export function sanitizePostHogEvent(
+  event: PostHogEventMessage | null,
+): PostHogEventMessage | null {
+  if (event == null) return null;
+  const sanitized = sanitizeTelemetryValue(event);
+  return isRecord(sanitized) && (sanitized.properties == null || isRecord(sanitized.properties))
+    ? sanitized
+    : { properties: {} };
+}

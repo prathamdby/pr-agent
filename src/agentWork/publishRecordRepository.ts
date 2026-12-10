@@ -1,4 +1,4 @@
-import { fencedWrite } from "./fencedWrite.ts";
+import { fencedWrite } from "./writeFence.ts";
 import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import * as v from "valibot";
@@ -12,20 +12,16 @@ import {
   type FindingSource,
 } from "../review/orchestrator/orchestratorTypes.ts";
 import { reviewFindingSchema, type ReviewFinding } from "../review/reviewSchema.ts";
-import { reviewFindingPlacementKey } from "../review/placement/reviewDiffPlacement.ts";
-import {
-  derivedFindingId,
-  isFindingId,
-  type FindingId,
-} from "../review/findingIdentity/findingMarker.ts";
+import { reviewFindingPlacementKey } from "../review/placement.ts";
+import { derivedFindingId, isFindingId, type FindingId } from "../review/findingMarker.ts";
 import { DEFERRED_HEAD_SHA, type AnyReviewLens } from "../settings/index.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import type { OperationIntentRow } from "./operationIntentRepository.ts";
 
-function finiteGithubId(raw: string | null | undefined) {
-  if (!raw) return ((pinnedReturn: number | null) => pinnedReturn)(null);
+function finiteGithubId(raw: string | null | undefined): number | null {
+  if (!raw) return null;
   const id = Number(raw);
-  return ((pinnedReturn: number | null) => pinnedReturn)(Number.isFinite(id) ? id : null);
+  return Number.isFinite(id) ? id : null;
 }
 
 export async function claimSummaryCommentCreation(
@@ -34,7 +30,7 @@ export async function claimSummaryCommentCreation(
   resourceKey: string,
   reviewLens: AnyReviewLens,
   leaseEpoch?: number | null,
-) {
+): Promise<boolean> {
   const result = await fencedWrite(
     pool,
     workItemId,
@@ -53,7 +49,7 @@ export async function claimSummaryCommentCreation(
         [crypto.randomUUID(), workItemId, resourceKey, reviewLens, leaseEpoch ?? null],
       ),
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)((result.rowCount ?? 0) > 0);
+  return (result.rowCount ?? 0) > 0;
 }
 
 export async function getSummaryCommentGithubId(
@@ -81,7 +77,7 @@ export async function getProgressCommentOwner(
   pool: Pool | PoolClient,
   resourceKey: string,
   reviewLens: AnyReviewLens,
-) {
+): Promise<{ readonly workItemId: string; readonly generation: number } | null> {
   const row = await queryOne<{ work_item_id: string; generation: number | null }>(
     pool,
     `SELECT work_item_id, (detail->>'progressGeneration')::integer AS generation
@@ -92,27 +88,18 @@ export async function getProgressCommentOwner(
       LIMIT 1`,
     [resourceKey, reviewLens],
   );
-  if (row == null)
-    return ((
-      pinnedReturn:
-        | ({ readonly workItemId: string; readonly generation: number } | null)
-        | Promise<{ readonly workItemId: string; readonly generation: number } | null>,
-    ) => pinnedReturn)(null);
-  return ((
-    pinnedReturn:
-      | ({ readonly workItemId: string; readonly generation: number } | null)
-      | Promise<{ readonly workItemId: string; readonly generation: number } | null>,
-  ) => pinnedReturn)({
+  if (row == null) return null;
+  return {
     workItemId: row.work_item_id,
     generation: row.generation == null || !Number.isFinite(row.generation) ? 0 : row.generation,
-  });
+  };
 }
 
 export async function getProgressCommentRevision(
   pool: Pool | PoolClient,
   resourceKey: string,
   reviewLens: AnyReviewLens,
-) {
+): Promise<{ readonly workItemId: string; readonly revision: number } | null> {
   const row = await queryOne<{ work_item_id: string; revision: number | null }>(
     pool,
     `SELECT work_item_id, (detail->>'progressRevision')::integer AS revision
@@ -125,20 +112,14 @@ export async function getProgressCommentRevision(
       LIMIT 1`,
     [resourceKey, reviewLens],
   );
-  return ((
-    pinnedReturn:
-      | ({ readonly workItemId: string; readonly revision: number } | null)
-      | Promise<{ readonly workItemId: string; readonly revision: number } | null>,
-  ) => pinnedReturn)(
-    row?.revision == null ? null : { workItemId: row.work_item_id, revision: row.revision },
-  );
+  return row?.revision == null ? null : { workItemId: row.work_item_id, revision: row.revision };
 }
 
 export async function getProgressStubPostedAtMs(
   pool: Pool | PoolClient,
   resourceKey: string,
   reviewLens: AnyReviewLens,
-) {
+): Promise<number | null> {
   const row = await queryOne<{ stub_posted_at_ms: string | number | null }>(
     pool,
     `SELECT detail->>'stubPostedAtMs' AS stub_posted_at_ms
@@ -151,12 +132,9 @@ export async function getProgressStubPostedAtMs(
       LIMIT 1`,
     [resourceKey, reviewLens],
   );
-  if (row?.stub_posted_at_ms == null)
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null);
+  if (row?.stub_posted_at_ms == null) return null;
   const value = Number(row.stub_posted_at_ms);
-  return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(
-    Number.isFinite(value) ? value : null,
-  );
+  return Number.isFinite(value) ? value : null;
 }
 
 export async function getReviewCheckRunGithubId(
@@ -203,11 +181,9 @@ const ownVerdictMutationKinds = {
   status: ["github.review_commit_status", "github.pr_surface.setReviewCommitStatus"],
 };
 
-function ownVerdictSurfaceState(value: unknown, applied: boolean) {
-  if (applied) return ((pinnedReturn: OwnVerdictSurfaceState) => pinnedReturn)("applied");
-  return ((pinnedReturn: OwnVerdictSurfaceState) => pinnedReturn)(
-    value === "skipped-for-this-run" || value === "blocked" ? value : "unresolved",
-  );
+function ownVerdictSurfaceState(value: unknown, applied: boolean): OwnVerdictSurfaceState {
+  if (applied) return "applied";
+  return value === "skipped-for-this-run" || value === "blocked" ? value : "unresolved";
 }
 type OwnVerdictIdentity = {
   readonly workItemId: string;
@@ -216,12 +192,12 @@ type OwnVerdictIdentity = {
   readonly leaseEpoch?: number | null;
 };
 
-export function ownVerdictStatusApplicable(selected: SelectedOwnVerdict) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
+export function ownVerdictStatusApplicable(selected: SelectedOwnVerdict): boolean {
+  return (
     selected.status != null &&
-      selected.status.enabled &&
-      selected.status.headSha.length > 0 &&
-      selected.status.headSha !== DEFERRED_HEAD_SHA,
+    selected.status.enabled &&
+    selected.status.headSha.length > 0 &&
+    selected.status.headSha !== DEFERRED_HEAD_SHA
   );
 }
 
@@ -272,7 +248,7 @@ export async function hasOwnVerdictSurfaceAcceptance(
   client: Pool | PoolClient,
   params: OwnVerdictIdentity,
   surface: "check" | "status",
-) {
+): Promise<boolean> {
   const row = await queryOne<{ applicable: boolean }>(
     client,
     `SELECT EXISTS (
@@ -283,14 +259,14 @@ export async function hasOwnVerdictSurfaceAcceptance(
      ) AS applicable`,
     [params.workItemId, ownVerdictMutationKinds[surface]],
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(row?.applicable === true);
+  return row?.applicable === true;
 }
 
 export async function hasUnresolvedDelegatedOwnStatus(
   client: Pool | PoolClient,
   workItemId: string,
   operationKey: string,
-) {
+): Promise<boolean> {
   const row = await queryOne<{ unresolved: boolean }>(
     client,
     `SELECT EXISTS (
@@ -311,7 +287,7 @@ export async function hasUnresolvedDelegatedOwnStatus(
      ) AS unresolved`,
     [workItemId, operationKey],
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(row?.unresolved === true);
+  return row?.unresolved === true;
 }
 
 export async function recordOwnVerdictSurfaceState(
@@ -352,38 +328,30 @@ export async function recordOwnVerdictSurfaceState(
   );
 }
 
-export function ownVerdictCloseOperationKey(params: OwnVerdictIdentity) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `review:check_run_close:${params.workItemId}:${params.reviewLens}`,
-  );
+export function ownVerdictCloseOperationKey(params: OwnVerdictIdentity): string {
+  return `review:check_run_close:${params.workItemId}:${params.reviewLens}`;
 }
 
 export async function getDelegatedOwnVerdictFinish(
   client: Pool | PoolClient,
   params: OwnVerdictIdentity,
-) {
-  return ((
-    pinnedReturn:
-      | (Pick<OperationIntentRow, "status" | "detail"> | null)
-      | Promise<Pick<OperationIntentRow, "status" | "detail"> | null>,
-  ) => pinnedReturn)(
-    queryOne<Pick<OperationIntentRow, "status" | "detail">>(
-      client,
-      `SELECT status, detail FROM operation_intents
+): Promise<Pick<OperationIntentRow, "status" | "detail"> | null> {
+  return queryOne<Pick<OperationIntentRow, "status" | "detail">>(
+    client,
+    `SELECT status, detail FROM operation_intents
       WHERE work_item_id = $1
         AND mutation_kind = 'github.pr_surface.finishReviewCheck'
         AND detail->>'parentOperationKey' = $2
       ORDER BY created_at DESC
       LIMIT 1`,
-      [params.workItemId, ownVerdictCloseOperationKey(params)],
-    ),
+    [params.workItemId, ownVerdictCloseOperationKey(params)],
   );
 }
 
 async function hasLegacyOwnVerdictCompletion(
   client: Pool | PoolClient,
   params: OwnVerdictIdentity,
-) {
+): Promise<boolean> {
   const row = await queryOne<{ blocked: boolean }>(
     client,
     `SELECT EXISTS (
@@ -412,7 +380,7 @@ async function hasLegacyOwnVerdictCompletion(
      ) AS blocked`,
     [params.workItemId, ownVerdictCloseOperationKey(params)],
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(row?.blocked === true);
+  return row?.blocked === true;
 }
 
 async function reconcileSavedOwnVerdictAcceptance(
@@ -625,25 +593,23 @@ export async function withOwnVerdictClose<T>(
   pool: Pool,
   params: OwnVerdictIdentity,
   apply: (client: PoolClient) => Promise<T>,
-) {
-  return ((pinnedReturn: (T | undefined) | Promise<T | undefined>) => pinnedReturn)(
-    withSessionLock(
-      pool,
-      { kind: "own_verdict", workItemId: params.workItemId, reviewLens: params.reviewLens },
-      {
-        mode: "try",
-        unleased: params.leaseEpoch == null,
-        capacityError: () =>
-          new AppError({
-            domain: "agent_work",
-            kind: "own_verdict_capacity",
-            message: "Leased own verdict close requires nested database capacity",
-            context: { workItemId: params.workItemId },
-          }),
-        onContended: (client) => getOwnVerdictCloseRecord(client, params),
-      },
-      apply,
-    ),
+): Promise<T | undefined> {
+  return withSessionLock(
+    pool,
+    { kind: "own_verdict", workItemId: params.workItemId, reviewLens: params.reviewLens },
+    {
+      mode: "try",
+      unleased: params.leaseEpoch == null,
+      capacityError: () =>
+        new AppError({
+          domain: "agent_work",
+          kind: "own_verdict_capacity",
+          message: "Leased own verdict close requires nested database capacity",
+          context: { workItemId: params.workItemId },
+        }),
+      onContended: (client) => getOwnVerdictCloseRecord(client, params),
+    },
+    apply,
   );
 }
 
@@ -656,7 +622,7 @@ export async function reserveReviewCheckRun(
     leaseEpoch?: number | null;
     detail?: Record<string, unknown>;
   },
-) {
+): Promise<boolean> {
   const result = await fencedWrite(
     pool,
     params.workItemId,
@@ -693,7 +659,7 @@ export async function reserveReviewCheckRun(
         ],
       ),
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)((result.rowCount ?? 0) > 0);
+  return (result.rowCount ?? 0) > 0;
 }
 
 export async function recordReviewCheckRun(
@@ -754,7 +720,7 @@ export async function releaseUnstartedReviewCheckRunReservation(
     leaseEpoch?: number | null;
     staleBefore?: Date;
   },
-) {
+): Promise<boolean> {
   const values: unknown[] = [params.workItemId, params.resourceKey, params.reviewLens];
   const leaseParam =
     params.leaseEpoch == null ? null : (values.push(params.leaseEpoch), values.length);
@@ -806,10 +772,13 @@ export async function releaseUnstartedReviewCheckRunReservation(
         values,
       ),
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)((result.rowCount ?? 0) > 0);
+  return (result.rowCount ?? 0) > 0;
 }
 
-export async function listTriageEligibleInlineReviews(pool: Pool, resourceKey: string) {
+export async function listTriageEligibleInlineReviews(
+  pool: Pool,
+  resourceKey: string,
+): Promise<Map<number, AnyReviewLens>> {
   const result = await pool.query<{ github_id: string; review_lens: AnyReviewLens }>(
     `SELECT github_id, review_lens
        FROM publish_records
@@ -827,8 +796,7 @@ export async function listTriageEligibleInlineReviews(pool: Pool, resourceKey: s
       reviewLenses.set(reviewId, row.review_lens);
     }
   }
-  return ((pinnedReturn: Map<number, AnyReviewLens> | Promise<Map<number, AnyReviewLens>>) =>
-    pinnedReturn)(reviewLenses);
+  return reviewLenses;
 }
 
 type StoredInlineBatchRef = {
@@ -842,11 +810,8 @@ type StoredInlineBatchRef = {
   }[];
 };
 
-function parseStoredPlacement(value: unknown) {
-  if (!isRecord(value))
-    return ((pinnedReturn: StoredInlineBatchRef["placements"][number] | null) => pinnedReturn)(
-      null,
-    );
+function parseStoredPlacement(value: unknown): StoredInlineBatchRef["placements"][number] | null {
+  if (!isRecord(value)) return null;
   const finding = v.safeParse(reviewFindingSchema, value.finding);
   const resolvedLine = Number(value.resolvedLine);
   const findingId = value.findingId;
@@ -856,20 +821,17 @@ function parseStoredPlacement(value: unknown) {
     resolvedLine <= 0 ||
     (findingId !== undefined && (typeof findingId !== "string" || !isFindingId(findingId)))
   ) {
-    return ((pinnedReturn: StoredInlineBatchRef["placements"][number] | null) => pinnedReturn)(
-      null,
-    );
+    return null;
   }
-  return ((pinnedReturn: StoredInlineBatchRef["placements"][number] | null) => pinnedReturn)({
+  return {
     finding: finding.output,
     resolvedLine,
     findingId: findingId ?? null,
-  });
+  };
 }
 
-export function parseStoredInlineBatches(detail: Record<string, unknown>) {
-  if (!Array.isArray(detail.batches))
-    return ((pinnedReturn: StoredInlineBatchRef[]) => pinnedReturn)([]);
+export function parseStoredInlineBatches(detail: Record<string, unknown>): StoredInlineBatchRef[] {
+  if (!Array.isArray(detail.batches)) return [];
   const batches: StoredInlineBatchRef[] = [];
   for (const value of detail.batches) {
     if (!isRecord(value)) continue;
@@ -888,13 +850,13 @@ export function parseStoredInlineBatches(detail: Record<string, unknown>) {
         : [],
     });
   }
-  return ((pinnedReturn: StoredInlineBatchRef[]) => pinnedReturn)(batches);
+  return batches;
 }
 
 function parseResumedPlacements(
   rows: readonly { step: string; detail?: Record<string, unknown> | null }[],
   workItemId: string,
-) {
+): AcceptedPlacement[] {
   const inlineRow = rows.find((row) => row.step === "inline_review");
   const accepted: AcceptedPlacement[] = [];
   const seen = new Set<string>();
@@ -923,7 +885,7 @@ function parseResumedPlacements(
       });
     }
   }
-  return ((pinnedReturn: AcceptedPlacement[]) => pinnedReturn)(accepted);
+  return accepted;
 }
 
 function parseReviewPublishStateRows(
@@ -933,7 +895,11 @@ function parseReviewPublishStateRows(
     detail?: Record<string, unknown> | null;
   }[],
   workItemId: string,
-) {
+): {
+  summaryPublished: boolean;
+  inlineReviewIds: number[];
+  threadCallCount: number;
+} {
   const steps = new Set(rows.map((row) => row.step));
   const inlineRow = rows.find((row) => row.step === "inline_review");
   const inlineReviewIds = new Set<number>();
@@ -949,17 +915,13 @@ function parseReviewPublishStateRows(
       inlineReviewIds.add(legacyReviewId);
     }
   }
-  return ((pinnedReturn: {
-    summaryPublished: boolean;
-    inlineReviewIds: number[];
-    threadCallCount: number;
-  }) => pinnedReturn)({
+  return {
     summaryPublished: steps.has("summary_comment"),
     inlineReviewIds: [...inlineReviewIds],
     threadCallCount:
       batches.filter((batch) => batch.workItemId === workItemId).length ||
       (batches.length === 0 && inlineReviewIds.size > 0 ? 1 : 0),
-  });
+  };
 }
 
 export type ReviewExecutorPublishContext = {
@@ -978,7 +940,7 @@ export async function loadReviewExecutorPublishContext(
   workItemId: string,
   resourceKey: string,
   reviewLens: AnyReviewLens,
-) {
+): Promise<ReviewExecutorPublishContext> {
   const row = await queryOne<{
     current_publish:
       | { step: string; github_id: string | null; detail: Record<string, unknown> | null }[]
@@ -1028,8 +990,7 @@ export async function loadReviewExecutorPublishContext(
     row?.latest_progress_comment_github_id != null
       ? Number(row.latest_progress_comment_github_id)
       : null;
-  return ((pinnedReturn: ReviewExecutorPublishContext | Promise<ReviewExecutorPublishContext>) =>
-    pinnedReturn)({
+  return {
     publishState: parseReviewPublishStateRows(currentPublish, workItemId),
     shouldLinkToSummary,
     resumedPlacements: parseResumedPlacements(currentPublish, workItemId),
@@ -1037,5 +998,181 @@ export async function loadReviewExecutorPublishContext(
       progressCommentGithubId != null && Number.isFinite(progressCommentGithubId)
         ? progressCommentGithubId
         : null,
-  });
+  };
+}
+
+export type VerificationThreadVerdict = "skipped" | "dismissed" | "fixed" | "already-resolved";
+
+export type VerificationThreadCompletion = {
+  readonly workItemId: string;
+  readonly operationKey: string;
+  readonly headSha: string;
+  readonly verdict: VerificationThreadVerdict;
+  readonly stubOutcome: "written" | "missing" | "not_required";
+  readonly stubCommentId?: number;
+  readonly resolutionOutcome: "resolved" | "not_required";
+};
+
+const isPosInt = (val: unknown): val is number =>
+  typeof val === "number" && Number.isSafeInteger(val) && val > 0;
+const isVerdict = (val: unknown): val is VerificationThreadVerdict =>
+  val === "skipped" || val === "dismissed" || val === "fixed" || val === "already-resolved";
+
+export function parseVerificationThreadCompletion(
+  c: unknown,
+): VerificationThreadCompletion | undefined {
+  if (
+    !isRecord(c) ||
+    typeof c.workItemId !== "string" ||
+    c.workItemId.length === 0 ||
+    typeof c.operationKey !== "string" ||
+    !/^verification:thread:\d+$/.test(c.operationKey) ||
+    typeof c.headSha !== "string" ||
+    c.headSha.length === 0 ||
+    !isVerdict(c.verdict) ||
+    (c.stubOutcome !== "written" &&
+      c.stubOutcome !== "missing" &&
+      c.stubOutcome !== "not_required") ||
+    (c.resolutionOutcome !== "resolved" && c.resolutionOutcome !== "not_required") ||
+    (c.stubOutcome === "written" && !isPosInt(c.stubCommentId))
+  ) {
+    return undefined;
+  }
+  return {
+    workItemId: c.workItemId,
+    operationKey: c.operationKey,
+    headSha: c.headSha,
+    verdict: c.verdict,
+    stubOutcome: c.stubOutcome,
+    ...(c.stubOutcome === "written" && isPosInt(c.stubCommentId)
+      ? { stubCommentId: c.stubCommentId }
+      : {}),
+    resolutionOutcome: c.resolutionOutcome,
+  };
+}
+
+export function matchesVerificationThreadCompletion(
+  receipt: VerificationThreadCompletion | undefined,
+  expected: {
+    readonly workItemId: string;
+    readonly operationKey: string;
+    readonly headSha: unknown;
+    readonly verdict: unknown;
+    readonly requiresStub: unknown;
+  },
+): boolean {
+  if (!receipt || typeof expected.requiresStub !== "boolean") return false;
+  return (
+    receipt.workItemId === expected.workItemId &&
+    receipt.operationKey === expected.operationKey &&
+    receipt.headSha === expected.headSha &&
+    receipt.verdict === expected.verdict &&
+    receipt.resolutionOutcome === (expected.verdict === "skipped" ? "not_required" : "resolved") &&
+    (expected.requiresStub
+      ? receipt.stubOutcome === "written" ||
+        ((expected.verdict === "fixed" || expected.verdict === "already-resolved") &&
+          receipt.stubOutcome === "missing")
+      : receipt.stubOutcome === "not_required")
+  );
+}
+
+const TRIAGE_THREAD_KEY = /^triage:thread:(\d+)(?::resolve)?$/;
+const VERIFICATION_THREAD_KEY = /^verification:thread:(\d+)$/;
+
+function triageThreadRootFromOperationKey(operationKey: string) {
+  const match = TRIAGE_THREAD_KEY.exec(operationKey);
+  if (!match) return null;
+  return { rootCommentId: Number(match[1]), isResolve: operationKey.endsWith(":resolve") };
+}
+
+function verificationThreadRootFromOperationKey(operationKey: string): number | null {
+  const match = VERIFICATION_THREAD_KEY.exec(operationKey);
+  return match ? Number(match[1]) : null;
+}
+
+export async function findCompletedPublishRecordId(
+  client: Pool | PoolClient,
+  workItemId: string,
+  intent: OperationIntentRow,
+): Promise<string | null> {
+  const detail = intent.detail;
+  const step = detail.step;
+  if (typeof step !== "string") return null;
+
+  const triageThread = triageThreadRootFromOperationKey(intent.operationKey);
+  const verificationRoot = verificationThreadRootFromOperationKey(intent.operationKey);
+  if (
+    verificationRoot != null &&
+    (typeof detail.headSha !== "string" ||
+      typeof detail.verdict !== "string" ||
+      typeof detail.requiresStub !== "boolean")
+  ) {
+    return null;
+  }
+  if (triageThread?.isResolve) return null;
+
+  const values: unknown[] = [workItemId, step];
+  let query = `
+    SELECT id, detail
+    FROM publish_records
+    WHERE work_item_id = $1
+      AND step = $2
+      AND status = 'completed'`;
+
+  if (typeof detail.reviewLens === "string") {
+    values.push(detail.reviewLens);
+    query += ` AND review_lens = $${values.length}`;
+  }
+  if (typeof detail.resourceKey === "string") {
+    values.push(detail.resourceKey);
+    query += ` AND resource_key = $${values.length}`;
+  }
+  if (typeof detail.batchId === "string") {
+    values.push(detail.batchId);
+    query += ` AND detail @> jsonb_build_object('batches', jsonb_build_array(jsonb_build_object('batchId', $${values.length}::text)))`;
+  }
+
+  if (triageThread != null) {
+    values.push(String(triageThread.rootCommentId));
+    query += ` AND detail @> jsonb_build_object('actedThreadIds', jsonb_build_array(($${values.length}::text)::bigint))`;
+  } else if (verificationRoot != null) {
+    values.push(String(verificationRoot));
+    const rootIndex = values.length;
+    values.push(
+      JSON.stringify({
+        workItemId,
+        operationKey: intent.operationKey,
+        headSha: detail.headSha,
+        verdict: detail.verdict,
+      }),
+    );
+    query += ` AND detail -> 'threads' -> $${rootIndex}::text -> 'completion' @> $${values.length}::jsonb`;
+  } else if (typeof detail.threadRootCommentId === "number") {
+    values.push(String(detail.threadRootCommentId));
+    query += ` AND detail @> jsonb_build_object('threadRootCommentId', ($${values.length}::text)::bigint)`;
+  }
+
+  query += " ORDER BY updated_at DESC LIMIT 1";
+  const row = await queryOne<{ id: string; detail: unknown }>(client, query, values);
+  if (row != null && verificationRoot != null) {
+    const rawThreads =
+      isRecord(row.detail) && isRecord(row.detail.threads) ? row.detail.threads : null;
+    const rawEntry = rawThreads?.[String(verificationRoot)];
+    const receipt =
+      isRecord(rawEntry) && isVerdict(rawEntry.lastVerdict)
+        ? parseVerificationThreadCompletion(rawEntry.completion)
+        : undefined;
+    if (
+      !matchesVerificationThreadCompletion(receipt, {
+        workItemId,
+        operationKey: intent.operationKey,
+        headSha: detail.headSha,
+        verdict: detail.verdict,
+        requiresStub: detail.requiresStub,
+      })
+    ) {
+      return null;
+    }
+  }
+  return row?.id ?? null;
 }

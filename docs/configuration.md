@@ -2,7 +2,7 @@
 
 Change a setting in `.env`, then recreate the web and worker containers so they read it. The nine `FEATURE_*` switches are listed below, and what they do is in [features.md](features.md). What the running app does is in [operations.md](operations.md).
 
-A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Defaults for environment variables live in `src/settings/defaults.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`.
+A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Defaults for environment variables live in `src/settings/config.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`.
 
 The files to edit when you add a setting are in [Development](development.md#add-a-setting).
 
@@ -48,23 +48,16 @@ The files to edit when you add a setting are in [Development](development.md#add
 ## Tuning
 
 `REVIEW_RECOVERY_ENABLED` is not a setting. A process that still has the name
-in its environment boots, and the name is not read. Recovery runs for every review with a base commit. Startup already prepares it. You do not run that migration by hand. See [rollout](operations.md#review-reliability-rollout).
+in its environment boots, and the name is not read. Review retries restart cleanly in memory and reconcile GitHub writes from `publish_records` and `operation_intents`. Workers no longer read or write the historical `review_run_artifacts` table from migration 037; work-item retention still cascades any leftover rows. See [rollout](operations.md#review-reliability-rollout).
 
 `REVIEW_TESTS_EVIDENCE` defaults to `false`. Set it to `true` or `false`. Empty uses the default. `1`, `yes`, and `TRUE` fail startup with `config.invalid_enum`. It is not a `FEATURE_*` mode. `true` makes a tests coverage gap name files that specialist opened. Path checks apply either way. A sensitive path is rejected even when the pull request changes it.
 
 Set `REVIEW_CHECK_FAIL_SEVERITY` in `.env` to `P0`, `P1`, `P2`, or `P3`. The default is `P2`. Findings at that severity or higher fail the `PR Agent Review` check. `P3` fails the check only when the threshold is `P3`. An empty string fails startup with `config.invalid_enum`. There is no `off` value. In code the value is `cfg.review.checkFailSeverity`.
 
-Fixed store limits live in `src/agentWork/reviewArtifactRepository.ts`:
-`REVIEW_ARTIFACT_BUDGET_BYTES=1048576` (1 MiB of UTF-8 per work item) and
-`REVIEW_SETTLEMENT_RESERVE_BYTES=8192` (8 KiB per prepared decision, included in
-that budget). They are not env settings. Work-item retention cascades the
-artifact rows. Disabling scheduled retention leaves them.
-
 `AGENT_EVENTS_ENABLED` controls local metadata audit persistence only.
-`POSTHOG_PROJECT_TOKEN` independently enables PostHog. Neither setting decides
-whether a review writes artifacts, and they do not change artifact retention.
+`POSTHOG_PROJECT_TOKEN` independently enables PostHog.
 
-AI traces are independent of agent events and of review artifacts. They are
+AI traces are independent of agent events. They are
 worker-only and require `POSTHOG_PROJECT_TOKEN`. The web process does not emit
 them. Each event is at most 1 MiB after redaction. The worker queues at most
 400 spans and 8 MiB, and flushes every 500 ms. A full queue, or an event that
@@ -126,7 +119,7 @@ Upgrade web and worker together.
 
 Former env tuning knobs (tool-round caps, byte limits, timeouts, anchor-menu
 caps, CI-summary waits, workspace limits) are now code constants in
-`src/settings/*Constants.ts`. See the tables below.
+`src/settings/constants.ts` and `src/settings/reviewConstants.ts`. See the tables below.
 
 Progress ownership conflicts use the existing `warn` log level. No new setting
 is required. See [the queue runbook](agent-work-ops.md#inspect-queue-health).
@@ -139,7 +132,7 @@ Inspection and rollout:
 
 ### Project `models.json` (optional Pi catalog)
 
-`loadConfig()` resolves an optional Pi `models.json` catalog path (strict subset parsed in [`src/agent/runtime/modelsJsonCatalog.ts`](../src/agent/runtime/modelsJsonCatalog.ts)). **`ROLE=worker`** validates that `PI_PROVIDER` / `PI_MODEL` (and orchestrator/fallback pairs when set) resolve against built-ins ∪ that file before any agent session starts. **`ROLE=web`** only resolves the path and keeps the env selection strings for boot logs. It does not construct Core sessions or overlay the catalog into a live `Models` collection. Selection stays in env; the file is only the catalog.
+`loadConfig()` resolves an optional Pi `models.json` catalog path (strict subset parsed in [`src/agent/runtime/modelsCatalog.ts`](../src/agent/runtime/modelsCatalog.ts)). **`ROLE=worker`** validates that `PI_PROVIDER` / `PI_MODEL` (and orchestrator/fallback pairs when set) resolve against built-ins ∪ that file before any agent session starts. **`ROLE=web`** only resolves the path and keeps the env selection strings for boot logs. It does not construct Core sessions or overlay the catalog into a live `Models` collection. Selection stays in env; the file is only the catalog.
 
 **Resolution order**
 
@@ -174,7 +167,7 @@ Pi reference (upstream `earendil-works/pi`):
 - Built-in provider catalog code: [packages/ai](https://github.com/earendil-works/pi/tree/main/packages/ai).
 - Provider extensions (`registerProvider`, OAuth flows): [packages/coding-agent/docs/custom-provider.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/custom-provider.md). Those are code extensions, not catalog entries, so they do not apply to the `models.json` below.
 
-Base provider fields (parsed in [`src/agent/runtime/modelsJsonCatalog.ts`](../src/agent/runtime/modelsJsonCatalog.ts)):
+Base provider fields (parsed in [`src/agent/runtime/modelsCatalog.ts`](../src/agent/runtime/modelsCatalog.ts)):
 
 | Field        | Required | Notes                                                                                                                              |
 | ------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -544,11 +537,10 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `SESSION_CACHE_ID_MAX_LENGTH`                | 64. OpenAI-style `prompt_cache_key` clamp for Pi session ids                                                                                                    |
 | `SESSION_TURN_RETRY_MAX`                     | 1. Core `runAgentLoopContinue` after a retryable assistant error with no admitted tool from that turn                                                           |
 | `SESSION_TURN_RETRY_BASE_DELAY_MS`           | 250. base delay before the first turn retry; doubles on each later retry                                                                                        |
-| `SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS`       | 65536 UTF-16 code units of encoded arguments per tool call, except Code Mode `execute`                                                                          |
-| `SESSION_CODE_MODE_ARGUMENT_MAX_CHARS`       | 393227 UTF-16 code units for encoded `execute` arguments, allowing for JSON escaping at the decoded source limit                                                |
+| `SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS`       | 65536 UTF-16 code units of encoded arguments per tool call                                                                                                      |
 | `SESSION_OVERFLOW_COMPACT_MAX`               | 1. compact-and-continue after a context-overflow assistant error; a second overflow is terminal                                                                 |
-| `SPECIALIST_EXECUTE_NUDGE_AT`                | 3 identical `execute` results for one code. The next specialist request carries one nudge                                                                       |
-| `SPECIALIST_EXECUTE_STOP_AT`                 | 6 identical `execute` results for one code. That specialist's turn ends and a submitted report is kept. Other specialists continue                              |
+| `SPECIALIST_REPEAT_NUDGE_AT`                 | 3 identical tool-call results in a specialist session. The next specialist request carries one nudge                                                            |
+| `SPECIALIST_REPEAT_STOP_AT`                  | 6 identical tool-call results in a specialist session. That specialist's turn ends and a submitted report is kept. Other specialists continue                   |
 | `VALIDATION_REPAIR_ROUNDS`                   | 3                                                                                                                                                               |
 | `SUBMIT_ONLY_MAX_TOOL_ROUNDS`                | 2 per submit-only turn (repair, synthesis, summary recovery); not scaled by escalation                                                                          |
 | `PUBLISH_RECOVERY_ROUNDS`                    | 2 summary recovery sends                                                                                                                                        |
@@ -559,7 +551,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 
 The worker checks streamed argument deltas and the JSON encoding of final tool arguments. If either exceeds the per-call limit, the worker stops the provider request before tools run, logs `tool_call_arguments_exceeded`, and retries the turn only if its shared retry budget remains. Provider usage reported before the cutoff still counts.
 
-Code Mode's `execute` gets room for the worst-case JSON encoding of a 64 KiB script. The sandbox still enforces its separate 64 KiB limit on decoded UTF-8 source.
+Workspace read-only tools are exposed directly to the model (parallel by default); mutation and terminal submit tools run sequentially.
 
 ### Description
 
@@ -623,15 +615,15 @@ When a description turn uses all its evidence rounds, the next model request off
 
 `MAX_ASK_THREAD_TRANSCRIPT_CHARS` is the character ceiling for the shared ask and verification discussion block.
 
-| Symbol                            | Default                                                                                                                                                                                                                          |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                             |
-| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                            |
-| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                                 |
-| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                        |
-| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                               |
-| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification search, and triage reads, search, writes, staging, and commits                                                                                                          |
-| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every `.jsonc` file at any depth and case, blocked by triage workspace reads, search, writes, staging, and commits, and by verification search. Lives in `src/agent/triage/triageWritePolicy.ts`. |
+| Symbol                            | Default                                                                                                                                                                                                                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                                          |
+| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                                         |
+| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                                              |
+| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                                     |
+| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                                            |
+| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification reads, diffs, and search, and triage reads, search, writes, staging, and commits                                                                                                     |
+| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every `.jsonc` file at any depth and case, blocked by triage workspace reads, search, writes, staging, and commits, and by verification reads, diffs, and search. Lives in `src/agent/triage/triagePolicy.ts`. |
 
 ### GitHub API
 
@@ -662,16 +654,8 @@ When a description turn uses all its evidence rounds, the next model request off
 
 | Symbol                                           | Default                |
 | ------------------------------------------------ | ---------------------- |
+| `LOCAL_WORKSPACE_GREP_CONCURRENCY`               | 4                      |
 | `LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE`       | 256                    |
-| `LOCAL_WORKSPACE_FFF_SCAN_TIMEOUT_MS`            | 10000                  |
-| `LOCAL_WORKSPACE_FFF_CALL_TIMEOUT_MS`            | 20000                  |
-| `LOCAL_WORKSPACE_FFF_GREP_TIME_BUDGET_MS`        | 5000                   |
-| `LOCAL_WORKSPACE_FFF_GREP_PAGE_FILES`            | 200                    |
-| `LOCAL_WORKSPACE_FFF_MAX_COLLECTED_MATCHES`      | 10000                  |
-| `LOCAL_WORKSPACE_FFF_MAX_INDEXED_FILES`          | 200000                 |
-| `LOCAL_WORKSPACE_FFF_MAX_LIVE_INDEXES`           | 8                      |
-| `LOCAL_WORKSPACE_FFF_MAX_FILE_BYTES`             | 10485760               |
-| `LOCAL_WORKSPACE_FFF_RESPAWN_BACKOFF_MS`         | 30000                  |
 | `LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY`          | 32                     |
 | `PR_REPOSITORY_VIEW_RELEASE_GRACE_MS`            | 60000                  |
 | `LOCAL_WORKSPACE_CLONE_TIMEOUT_MS`               | 60000                  |
@@ -707,35 +691,7 @@ When a description turn uses all its evidence rounds, the next model request off
 
 `LOCAL_WORKSPACE_MAX_FETCH_BYTES` is enforced while workspace Git commands write objects, including temporary object-transfer files and lazy blob backfill, not only after checkout. The object-store scanner polls at `LOCAL_WORKSPACE_OBJECT_STORE_CAP_POLL_MS`; when allocated object-store bytes cross the cap, the worker terminates the Git process group and reports `pr_workspace.fetch_too_large`. The same total ceiling applies to read-only full and sparse checkouts, base-policy object fetches, writable triage checkouts, and later pinned Git object reads. A full-checkout cap hit may use the existing sparse fallback once, unless a changed path cannot be encoded as a sparse pattern; a sparse cap hit is terminal.
 
-Pinned searches run on the fff host with `git grep` for the remainder; writable triage searches use `git grep` alone. The `LOCAL_WORKSPACE_FFF_*` constants bound the host: scan and request deadlines, the paging budget, the indexed-file cap above which a checkout skips fff, live indexes per host, the file size fff reads, and the respawn backoff after a host dies. Both paths apply `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result and the tool `maxResults` after parse. A buffer cut returns partial results with `truncated: true`, not proof of absence. Those limits do not use Git 2.40 `--max-count`. Debian bookworm Git 2.39.x in the application image is enough.
-
-### Code Mode
-
-| Symbol                                 | Default                                                                                             |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `CODE_MODE_INTERRUPT_CHECKS`           | 50000                                                                                               |
-| `CODE_MODE_CPU_BUDGET_MS`              | 80                                                                                                  |
-| `CODE_MODE_MAX_TOOL_CALLS`             | 25                                                                                                  |
-| `CODE_MODE_HOST_IN_FLIGHT`             | 4                                                                                                   |
-| `CODE_MODE_TIMEOUT_MS`                 | 15000                                                                                               |
-| `CODE_MODE_SERIALIZE_MAX_DEPTH`        | 8                                                                                                   |
-| `CODE_MODE_SERIALIZE_MAX_ARRAY_LENGTH` | 100                                                                                                 |
-| `CODE_MODE_SERIALIZE_MAX_STRING_BYTES` | 32768                                                                                               |
-| `CODE_MODE_MAX_STRING_REPEAT`          | 65536                                                                                               |
-| `CODE_MODE_MAX_ARRAY_ALLOCATION`       | 65536                                                                                               |
-| `CODE_MODE_MAX_SOURCE_BYTES`           | 65536                                                                                               |
-| `CODE_MODE_STATE_MAX_BYTES`            | 65536                                                                                               |
-| `CODE_MODE_HOST_TO_GUEST_MAX_BYTES`    | 262144                                                                                              |
-| `CODE_MODE_MAX_OUTPUT_BYTES`           | 262144                                                                                              |
-| `CODE_MODE_GUEST_HEAP_BYTES`           | 8388608                                                                                             |
-| `CODE_MODE_GUEST_STACK_BYTES`          | 524288                                                                                              |
-| `CODE_MODE_PENDING_JOBS_PER_PUMP`      | 64                                                                                                  |
-| `CODE_MODE_EXECUTOR_POOL_SIZE`         | 4                                                                                                   |
-| `CODE_MODE_EXECUTOR_QUEUE_LENGTH`      | 8                                                                                                   |
-| `CODE_MODE_EXECUTOR_QUEUE_WAIT_MS`     | 10000                                                                                               |
-| `CODE_MODE_EXECUTOR_KINDS`             | `worker_threads` \| `in_process`. `Config.codeMode.executorKind` (`src/settings/slices/service.ts`) |
-
-Review, ask, and verification expose one model-visible `execute` tool. Scripts call canonical workspace capabilities as `tools.*`. Terminal submit and publish tools stay native siblings. Each cell runs in QuickJS WASM with an interrupt and an 80ms guest CPU budget. `Config.codeMode.executorKind` is `worker_threads` for compiled production and `in_process` for TypeScript sources (Vitest, dev); callers pass it down as a parameter. The interpreter does not use `eval`, V8 isolates, or native add-ons. `CODE_MODE_MAX_STRING_REPEAT` also caps `+` concatenation. `CODE_MODE_MAX_ARRAY_ALLOCATION` also caps `Array.from`.
+Workspace content searches run `git grep` and path discovery uses an in-process fuzzy path scorer over tracked files. Both apply `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result and the tool `maxResults` after parse. A buffer cut returns partial results with `truncated: true`, not proof of absence. Those limits do not use Git 2.40 `--max-count`. Debian bookworm Git 2.39.x in the application image is enough.
 
 ### Removed settings
 
@@ -790,7 +746,7 @@ The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
 | `LOG_MAX_WIDE_EVENTS`                               | 128                                                           |
 | `HEALTH_DB_PING_TIMEOUT_MS`                         | 2000 (`/ready` Postgres ping budget)                          |
 
-Prompt prose lives in `src/prompts/shared/` and `src/prompts/<role>/prompt.ts`, including review personas and description prose.
+Prompt prose lives in `src/prompts/` (`shared.ts`, `orchestratorPrompt.ts`, `specialistPrompts.ts`, `featurePrompts.ts`).
 
 Private specialist orchestration constants (not exported from `src/settings/`): `INITIAL_JITTER_MAX_MS` (`3000`) and `RETRY_BACKOFF_BASE_MS` (`500`) live in `src/review/orchestrator/specialistRun.ts`.
 
@@ -798,6 +754,7 @@ Private specialist orchestration constants (not exported from `src/settings/`): 
 
 `AGENT_RESUME_SNAPSHOT_KEY` and `AGENT_RESUME_SNAPSHOT_MARGIN_SECONDS` are ignored.
 Sessions run in memory. Durable work, operation intents, and publish records
-still own retries and publication recovery. Migration 036 drops only the unread
-agent checkpoint and session snapshot tables. Migration 037 adds the separate
-validated review artifact store (`review_run_artifacts`), not replacement sessions.
+still own retries and publication recovery. Migration 036 drops the unread
+agent checkpoint and session snapshot tables. Migration 037 added
+`review_run_artifacts`, which remains in the schema for compatibility and is
+cascaded by retention, though workers no longer read or write it.

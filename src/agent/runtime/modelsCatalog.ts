@@ -1,0 +1,383 @@
+import { readFile } from "node:fs/promises";
+import * as v from "valibot";
+import {
+  createProvider,
+  envApiKeyAuth,
+  InMemoryCredentialStore,
+  type Api,
+  type KnownApi,
+  type Model,
+  type MutableModels,
+  type ProviderStreams,
+} from "@earendil-works/pi-ai";
+import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { azureOpenAIResponsesApi } from "@earendil-works/pi-ai/api/azure-openai-responses.lazy";
+import { bedrockConverseStreamApi } from "@earendil-works/pi-ai/api/bedrock-converse-stream.lazy";
+import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
+import { googleVertexApi } from "@earendil-works/pi-ai/api/google-vertex.lazy";
+import { mistralConversationsApi } from "@earendil-works/pi-ai/api/mistral-conversations.lazy";
+import { openAICodexResponsesApi } from "@earendil-works/pi-ai/api/openai-codex-responses.lazy";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { piMessagesApi } from "@earendil-works/pi-ai/api/pi-messages.lazy";
+import {
+  builtinModels,
+  getBuiltinModels,
+  getBuiltinProviders,
+} from "@earendil-works/pi-ai/providers/all";
+import { AppError, isAppError } from "../../errors/appError.ts";
+import {
+  MODELS_JSON_FILENAME,
+  defaultModelsJsonCandidatePath,
+  resolveModelsJsonPath,
+  type Config,
+  type ResolveModelsJsonPathOptions,
+} from "../../settings/index.ts";
+export {
+  MODELS_JSON_FILENAME,
+  defaultModelsJsonCandidatePath,
+  resolveModelsJsonPath,
+  type ResolveModelsJsonPathOptions,
+};
+
+const ENV_BRACED_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const ENV_BARE_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+
+export function expandEnvTemplate(value: string): string {
+  const name = ENV_BRACED_RE.exec(value)?.[1] ?? ENV_BARE_RE.exec(value)?.[1];
+  return name ? (process.env[name] ?? "") : value;
+}
+
+const nonEmptyStr = v.pipe(
+  v.string(),
+  v.check((s) => s.trim().length > 0, "must be a non-empty string"),
+);
+const finitePos = v.pipe(v.number(), v.finite(), v.gtValue(0));
+const finiteNonNeg = v.pipe(v.number(), v.finite(), v.minValue(0));
+
+const compatSchema = v.strictObject({
+  supportsDeveloperRole: v.optional(v.boolean()),
+  supportsReasoningEffort: v.optional(v.boolean()),
+  forceAdaptiveThinking: v.optional(v.boolean()),
+  supportsTemperature: v.optional(v.boolean()),
+  supportsStrictTools: v.optional(v.boolean()),
+  supportsMidConvoEffort: v.optional(v.boolean()),
+  supportsMidConvoSystemMessages: v.optional(v.boolean()),
+  supportsMidConvoToolChanges: v.optional(v.boolean()),
+});
+
+const thinkingLevelEntry = v.union([v.null(), nonEmptyStr]);
+const thinkingLevelMapSchema = v.strictObject({
+  off: v.optional(thinkingLevelEntry),
+  minimal: v.optional(thinkingLevelEntry),
+  low: v.optional(thinkingLevelEntry),
+  medium: v.optional(thinkingLevelEntry),
+  high: v.optional(thinkingLevelEntry),
+  xhigh: v.optional(thinkingLevelEntry),
+  max: v.optional(thinkingLevelEntry),
+});
+
+const costSchema = v.strictObject({
+  input: v.optional(finiteNonNeg, 0),
+  output: v.optional(finiteNonNeg, 0),
+  cacheRead: v.optional(finiteNonNeg, 0),
+  cacheWrite: v.optional(finiteNonNeg, 0),
+});
+
+const modelSchema = v.strictObject({
+  id: nonEmptyStr,
+  name: v.optional(nonEmptyStr),
+  reasoning: v.optional(v.boolean(), false),
+  input: v.optional(v.pipe(v.array(v.picklist(["text", "image"])), v.minLength(1)), ["text"]),
+  contextWindow: v.optional(finitePos, 128_000),
+  maxTokens: v.optional(finitePos, 16_384),
+  cost: v.optional(costSchema, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+  compat: v.optional(compatSchema),
+  thinkingLevelMap: v.optional(thinkingLevelMapSchema),
+});
+
+const providerSchema = v.strictObject({
+  name: v.optional(nonEmptyStr),
+  baseUrl: nonEmptyStr,
+  api: nonEmptyStr,
+  apiKey: nonEmptyStr,
+  authHeader: v.optional(v.boolean()),
+  compat: v.optional(compatSchema),
+  headers: v.optional(v.record(v.string(), v.string())),
+  models: v.pipe(v.array(modelSchema), v.minLength(1)),
+});
+
+const catalogSchema = v.strictObject({
+  providers: v.record(nonEmptyStr, providerSchema),
+});
+
+export type ModelsJsonCompat = v.InferOutput<typeof compatSchema>;
+export type ModelsJsonThinkingLevelMap = Readonly<Record<string, string | null>>;
+export type ModelsJsonCost = v.InferOutput<typeof costSchema>;
+
+export type ModelsJsonModel = {
+  readonly id: string;
+  readonly name: string;
+  readonly reasoning: boolean;
+  readonly input: ReadonlyArray<"text" | "image">;
+  readonly contextWindow: number;
+  readonly maxTokens: number;
+  readonly cost: ModelsJsonCost;
+  readonly compat?: ModelsJsonCompat;
+  readonly thinkingLevelMap?: ModelsJsonThinkingLevelMap;
+};
+
+export type ModelsJsonProvider = {
+  readonly name?: string;
+  readonly baseUrl: string;
+  readonly api: string;
+  readonly apiKey: string;
+  readonly authHeader?: boolean;
+  readonly compat?: ModelsJsonCompat;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly models: readonly ModelsJsonModel[];
+};
+
+export type ModelsJsonCatalog = {
+  readonly providers: Readonly<Record<string, ModelsJsonProvider>>;
+};
+
+function invalidSchema(detail: string): AppError {
+  return new AppError({
+    domain: "settings",
+    kind: "models_json_load_error",
+    message: `Invalid models.json schema: ${detail}`,
+  });
+}
+
+export function parseModelsJsonCatalog(text: string): ModelsJsonCatalog {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw invalidSchema("file is not valid JSON");
+  }
+  const parsed = v.safeParse(catalogSchema, raw);
+  if (!parsed.success) {
+    const issue = parsed.issues[0];
+    const path = issue.path?.map((p) => String(p.key)).join(".") || "root";
+    throw invalidSchema(`${path}: ${issue.message}`);
+  }
+  const providers: Record<string, ModelsJsonProvider> = {};
+  for (const [id, p] of Object.entries(parsed.output.providers)) {
+    providers[id] = {
+      ...(p.name !== undefined ? { name: p.name } : {}),
+      baseUrl: p.baseUrl,
+      api: p.api,
+      apiKey: expandEnvTemplate(p.apiKey),
+      ...(p.authHeader !== undefined ? { authHeader: p.authHeader } : {}),
+      ...(p.compat !== undefined ? { compat: p.compat } : {}),
+      ...(p.headers !== undefined ? { headers: p.headers } : {}),
+      models: p.models.map((m) => {
+        const thinkingMap: Record<string, string | null> | undefined = m.thinkingLevelMap
+          ? { ...m.thinkingLevelMap }
+          : undefined;
+        return {
+          id: m.id,
+          name: m.name ?? m.id,
+          reasoning: m.reasoning,
+          input: m.input,
+          contextWindow: m.contextWindow,
+          maxTokens: m.maxTokens,
+          cost: m.cost,
+          ...(m.compat !== undefined ? { compat: m.compat } : {}),
+          ...(thinkingMap !== undefined ? { thinkingLevelMap: thinkingMap } : {}),
+        };
+      }),
+    };
+  }
+  return { providers };
+}
+
+export async function loadModelsJsonCatalog(path: string): Promise<ModelsJsonCatalog> {
+  try {
+    return parseModelsJsonCatalog(await readFile(path, "utf8"));
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError({
+      domain: "settings",
+      kind: "models_json_load_error",
+      message: "Invalid models.json schema",
+      context: { modelsJsonPath: path },
+      cause: error,
+    });
+  }
+}
+
+const KNOWN_API_STREAMS: Record<KnownApi, () => ProviderStreams> = {
+  "openai-responses": openAIResponsesApi,
+  "openai-completions": openAICompletionsApi,
+  "openai-codex-responses": openAICodexResponsesApi,
+  "azure-openai-responses": azureOpenAIResponsesApi,
+  "anthropic-messages": anthropicMessagesApi,
+  "google-generative-ai": googleGenerativeAIApi,
+  "google-vertex": googleVertexApi,
+  "mistral-conversations": mistralConversationsApi,
+  "bedrock-converse-stream": bedrockConverseStreamApi,
+  "pi-messages": piMessagesApi,
+};
+
+function streamsForApi(api: string): ProviderStreams {
+  if (!Object.hasOwn(KNOWN_API_STREAMS, api)) {
+    throw invalidSchema(`unknown provider api: ${api}`);
+  }
+  return KNOWN_API_STREAMS[api as KnownApi]();
+}
+
+function toPiModel(
+  providerId: string,
+  baseUrl: string,
+  api: string,
+  entry: ModelsJsonModel,
+  providerCompat: ModelsJsonCompat | undefined,
+): Model<Api> {
+  const compat =
+    providerCompat || entry.compat ? { ...providerCompat, ...entry.compat } : undefined;
+  return {
+    id: entry.id,
+    name: entry.name,
+    api,
+    provider: providerId,
+    baseUrl,
+    reasoning: entry.reasoning,
+    input: [...entry.input],
+    cost: { ...entry.cost },
+    contextWindow: entry.contextWindow,
+    maxTokens: entry.maxTokens,
+    ...(compat ? { compat } : {}),
+    ...(entry.thinkingLevelMap ? { thinkingLevelMap: { ...entry.thinkingLevelMap } } : {}),
+  };
+}
+
+function catalogApiKeyAuth(
+  providerId: string,
+  catalogKey: string,
+  authHeader: boolean | undefined,
+  headers: Readonly<Record<string, string>> | undefined,
+) {
+  const fallback = envApiKeyAuth(`${providerId} API key`, [
+    `${providerId.toUpperCase().replaceAll("-", "_")}_API_KEY`,
+  ]);
+  return {
+    name: `${providerId} API key`,
+    resolve: async (input: Parameters<typeof fallback.resolve>[0]) => {
+      const stored = await fallback.resolve(input);
+      const key = stored?.auth.apiKey || catalogKey || undefined;
+      if (!key) return undefined;
+      const merged = { ...headers };
+      if (authHeader) merged.Authorization = `Bearer ${key}`;
+      return {
+        auth: {
+          apiKey: key,
+          ...(Object.keys(merged).length > 0 ? { headers: merged } : {}),
+        },
+        source: stored?.source ?? "models.json",
+      };
+    },
+  };
+}
+
+export async function overlayCatalog(
+  catalogPath: string | null,
+  credentials: InMemoryCredentialStore,
+): Promise<MutableModels> {
+  const models = builtinModels({ credentials });
+  if (!catalogPath) return models;
+  const catalog = await loadModelsJsonCatalog(catalogPath);
+  for (const [id, provider] of Object.entries(catalog.providers)) {
+    if (provider.apiKey.length > 0) {
+      await credentials.modify(id, async () => ({ type: "api_key", key: provider.apiKey }));
+    }
+    models.setProvider(
+      createProvider({
+        id,
+        name: provider.name ?? id,
+        baseUrl: provider.baseUrl,
+        headers: provider.headers ? { ...provider.headers } : undefined,
+        auth: {
+          apiKey: catalogApiKeyAuth(id, provider.apiKey, provider.authHeader, provider.headers),
+        },
+        models: provider.models.map((entry) =>
+          toPiModel(id, provider.baseUrl, provider.api, entry, provider.compat),
+        ),
+        api: streamsForApi(provider.api),
+      }),
+    );
+  }
+  return models;
+}
+
+export type SessionModels = {
+  readonly models: MutableModels;
+  readonly credentials: InMemoryCredentialStore;
+};
+
+export async function createSessionModels(cfg: Config): Promise<SessionModels> {
+  const credentials = new InMemoryCredentialStore();
+  const models = await overlayCatalog(cfg.models.jsonPath, credentials);
+  for (const [provider, key] of Object.entries(cfg.models.providerKeys)) {
+    if (key.trim()) {
+      await credentials.modify(provider, async () => ({ type: "api_key", key: key.trim() }));
+    }
+  }
+  return { models, credentials };
+}
+
+export async function assertPiModelSelection(options: {
+  readonly modelsJsonPath: string | null;
+  readonly piProvider: string;
+  readonly piModel: string;
+  readonly catalogCandidatePath?: string;
+}): Promise<string> {
+  const { modelsJsonPath, piProvider, piModel } = options;
+  if (!modelsJsonPath) {
+    const providers: readonly string[] = getBuiltinProviders();
+    if (!providers.includes(piProvider)) {
+      const lookedFor = options.catalogCandidatePath ?? defaultModelsJsonCandidatePath();
+      throw new AppError({
+        domain: "settings",
+        kind: "models_json_unknown_provider_no_catalog",
+        message: `PI_PROVIDER "${piProvider}" is unknown and no models.json catalog was loaded (looked for ${lookedFor}). Mount or copy ${MODELS_JSON_FILENAME} into the process cwd, or set MODELS_JSON_PATH. Built-ins: ${providers.slice(0, 12).join(", ")}…`,
+        context: { piProvider, lookedFor, providers: providers.slice(0, 12) },
+      });
+    }
+    const provider = getBuiltinProviders().find((candidate) => candidate === piProvider);
+    const models: readonly Model<Api>[] = provider === undefined ? [] : getBuiltinModels(provider);
+    const api = models.find((c) => c.id === piModel)?.api ?? models[0]?.api;
+    if (api) return api;
+    throw new AppError({
+      domain: "settings",
+      kind: "models_json_unresolvable_api",
+      message: `PI_PROVIDER "${piProvider}" has no resolvable API type`,
+      context: { piProvider },
+    });
+  }
+
+  try {
+    const models = await overlayCatalog(modelsJsonPath, new InMemoryCredentialStore());
+    const model = models.getModel(piProvider, piModel);
+    if (!model) {
+      throw new AppError({
+        domain: "settings",
+        kind: "models_json_model_not_found",
+        message: `PI_PROVIDER/PI_MODEL "${piProvider}/${piModel}" not found in ${MODELS_JSON_FILENAME} or the built-in catalog`,
+        context: { piProvider, piModel },
+      });
+    }
+    return model.api;
+  } catch (error) {
+    if (isAppError(error)) throw error;
+    throw new AppError({
+      domain: "settings",
+      kind: "models_json_load_error",
+      message: "Invalid models.json schema",
+      context: { modelsJsonPath },
+      cause: error,
+    });
+  }
+}

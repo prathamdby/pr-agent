@@ -1,4 +1,4 @@
-import { ASK_RETRY_NUDGE, ASK_SHORTEN_NUDGE } from "../src/prompts/ask/prompt.ts";
+import { ASK_RETRY_NUDGE, ASK_SHORTEN_NUDGE } from "../src/prompts/featurePrompts.ts";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { ASK_FAILURE_MESSAGE, ASK_TRUNCATED_NOTICE } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
@@ -7,7 +7,8 @@ import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 const sendMock = vi.fn();
 const disposeMock = vi.fn(async () => undefined);
 
-vi.mock("../src/agent/runtime/createFeatureSession.ts", () => ({
+vi.mock("../src/agent/runtime/featureSession.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/runtime/featureSession.ts")>()),
   createFeaturePiSession: vi.fn(async () => ({
     role: "ask",
     send: sendMock,
@@ -18,8 +19,8 @@ vi.mock("../src/agent/runtime/createFeatureSession.ts", () => ({
 
 import { runAskRun } from "../src/agent/ask/askRun.ts";
 import { emptyPullRequestDiscussion } from "../src/agent/discussion/pullRequestDiscussion.ts";
-import { createFeaturePiSession } from "../src/agent/runtime/createFeatureSession.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 const cfg = makeTestConfig({
   concurrency: { review: 1, ask: 3 },

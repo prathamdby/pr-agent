@@ -1,45 +1,37 @@
-import { githubAppIdentityKey } from "./appIdentityKey.ts";
+import { createHash } from "node:crypto";
 import { createAppAuth, type InstallationAccessTokenAuthentication } from "@octokit/auth-app";
-import { Octokit } from "@octokit/rest";
+import type { Octokit as CoreOctokit } from "@octokit/core";
 import { retry } from "@octokit/plugin-retry";
 import { throttling } from "@octokit/plugin-throttling";
-import { type Config, INSTALLATION_TOKEN_FALLBACK_TTL_MS } from "../settings/index.ts";
-import { AppError } from "../errors/appError.ts";
+import { Octokit } from "@octokit/rest";
+import type { EndpointDefaults } from "@octokit/types";
+import { AppError, errorMessage } from "../errors/appError.ts";
 import { logDebug } from "../evlog.ts";
-import { onRateLimit, onSecondaryRateLimit } from "./octokitThrottle.ts";
-import { noteGithubRequestSuccess } from "./rateLimitCircuit.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
+import {
+  type Config,
+  INSTALLATION_TOKEN_FALLBACK_TTL_MS,
+  PRIMARY_RATE_LIMIT_MAX_RETRIES,
+  SECONDARY_RATE_LIMIT_MAX_RETRIES,
+} from "../settings/index.ts";
 import { unrefTimer } from "../util/unrefTimer.ts";
 import {
   parseInstallationPermissions,
   type InstallationPermissions,
 } from "./installationCapabilities.ts";
+import { noteGithubRequestSuccess, noteRateLimitRetryExhausted } from "./rateLimitCircuit.ts";
 
 const ThrottledOctokit = Octokit.plugin(retry, throttling);
 export type InstallationOctokit = InstanceType<typeof ThrottledOctokit>;
-type CachedInstallationOctokit = {
-  readonly octokit: InstallationOctokit;
-  expiresAtTs: number;
-  evictionTimer: ReturnType<typeof setTimeout> | null;
-};
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export type BotIdentity = { userId: number; login: string };
 
-export type InstallationToken = {
-  readonly token: string;
-  readonly expiresAtTs: number;
-  readonly ttlMs: number;
-  readonly permissions?: InstallationPermissions;
-  readonly repositories?: readonly string[];
-  readonly repositorySelection?: "all" | "selected";
-};
-
 export type InstallationTokenOptions = {
   readonly signal?: AbortSignal;
   readonly repositories?: string[];
 };
+
 export type RepositoryInstallation = {
   readonly id: number;
   readonly app_id: number | string;
@@ -48,7 +40,96 @@ export type RepositoryInstallation = {
   readonly repository_selection: "all" | "selected";
 };
 
-export function parseRepositoryInstallation(value: unknown) {
+export type PaginatedOctokitResult<T> = {
+  readonly items: T[];
+  readonly truncated: boolean;
+};
+
+export function stopPaginatedPage<T>(
+  state: { page: number; truncated: boolean },
+  data: readonly T[],
+  perPage: number,
+  maxPages: number | undefined,
+  done: () => void,
+): T[] {
+  state.page += 1;
+  if (data.length === 0 || data.length < perPage) done();
+  else if (maxPages != null && state.page >= maxPages) {
+    state.truncated = true;
+    done();
+  }
+  return [...data];
+}
+
+export async function paginateOctokitPagesWithMeta<T>(options: {
+  perPage: number;
+  maxPages?: number;
+  fetchPage: (page: number, perPage: number) => Promise<readonly T[]>;
+}): Promise<PaginatedOctokitResult<T>> {
+  const items: T[] = [];
+  for (let page = 1; ; page += 1) {
+    const data = await options.fetchPage(page, options.perPage);
+    if (data.length === 0) break;
+    items.push(...data);
+    if (data.length < options.perPage) break;
+    if (options.maxPages != null && page >= options.maxPages) return { items, truncated: true };
+  }
+  return { items, truncated: false };
+}
+
+export function onRateLimit(
+  retryAfter: number,
+  options: Required<EndpointDefaults>,
+  _octokit: CoreOctokit,
+  retryCount: number,
+): boolean {
+  const willRetry = retryCount < PRIMARY_RATE_LIMIT_MAX_RETRIES;
+  logDebug("octokit_on_rate_limit", {
+    method: options.method,
+    url: options.url,
+    retryAfter,
+    retryCount,
+    willRetry,
+  });
+  if (!willRetry) noteRateLimitRetryExhausted("primary");
+  return willRetry;
+}
+
+export function onSecondaryRateLimit(
+  retryAfter: number,
+  options: Required<EndpointDefaults>,
+  _octokit: CoreOctokit,
+  retryCount: number,
+): boolean {
+  const willRetry = retryAfter > 0 && retryCount < SECONDARY_RATE_LIMIT_MAX_RETRIES;
+  logDebug("octokit_on_secondary_rate_limit", {
+    method: options.method,
+    url: options.url,
+    retryAfter,
+    retryCount,
+    willRetry,
+  });
+  if (!willRetry) noteRateLimitRetryExhausted("secondary");
+  return willRetry;
+}
+
+const identityKeyCache = new WeakMap<
+  Config["github"],
+  { readonly appId: string; readonly privateKey: string; readonly hash: string }
+>();
+
+export function githubAppIdentityKey(cfg: Pick<Config, "github">): string {
+  const { appId, privateKey } = cfg.github;
+  const cached = identityKeyCache.get(cfg.github);
+  if (cached && cached.appId === appId && cached.privateKey === privateKey) return cached.hash;
+  const hash = createHash("sha256")
+    .update(JSON.stringify([appId, privateKey]))
+    .digest("hex");
+  identityKeyCache.set(cfg.github, { appId, privateKey, hash });
+  return hash;
+}
+
+export function parseRepositoryInstallation(value: unknown): RepositoryInstallation | undefined {
   if (
     typeof value !== "object" ||
     value == null ||
@@ -58,8 +139,9 @@ export function parseRepositoryInstallation(value: unknown) {
     !("suspended_at" in value) ||
     !("permissions" in value) ||
     !("repository_selection" in value)
-  )
-    return ((pinnedReturn: RepositoryInstallation | undefined) => pinnedReturn)(undefined);
+  ) {
+    return undefined;
+  }
   if (
     typeof value.id !== "number" ||
     !Number.isSafeInteger(value.id) ||
@@ -71,18 +153,23 @@ export function parseRepositoryInstallation(value: unknown) {
       (typeof value.suspended_at !== "string" ||
         !Number.isFinite(Date.parse(value.suspended_at)))) ||
     (value.repository_selection !== "all" && value.repository_selection !== "selected")
-  )
-    return ((pinnedReturn: RepositoryInstallation | undefined) => pinnedReturn)(undefined);
+  ) {
+    return undefined;
+  }
   const permissions = parseInstallationPermissions(value.permissions);
-  if (!permissions)
-    return ((pinnedReturn: RepositoryInstallation | undefined) => pinnedReturn)(undefined);
-  return ((pinnedReturn: RepositoryInstallation | undefined) => pinnedReturn)({
+  if (!permissions) return undefined;
+  return {
     id: value.id,
     app_id: value.app_id,
     suspended_at: value.suspended_at,
     repository_selection: value.repository_selection,
     permissions,
-  });
+  };
+}
+
+async function mintAppJwtToken(cfg: Pick<Config, "github">): Promise<string> {
+  const authFn = createAppAuth({ appId: cfg.github.appId, privateKey: cfg.github.privateKey });
+  return (await authFn({ type: "app" })).token;
 }
 
 export async function lookupRepositoryInstallation(
@@ -90,16 +177,15 @@ export async function lookupRepositoryInstallation(
   owner: string,
   repo: string,
   signal?: AbortSignal,
-) {
+): Promise<unknown> {
   const jwt = await mintAppJwtToken(cfg);
   signal?.throwIfAborted();
-  const octokit = new Octokit({ auth: jwt });
-  const { data } = await octokit.rest.apps.getRepoInstallation({
+  const { data } = await new Octokit({ auth: jwt }).rest.apps.getRepoInstallation({
     owner,
     repo,
     request: { signal },
   });
-  return ((pinnedReturn: unknown) => pinnedReturn)(data);
+  return data;
 }
 
 export async function mintScopedInstallationAuth(
@@ -109,8 +195,7 @@ export async function mintScopedInstallationAuth(
 ) {
   const jwt = await mintAppJwtToken(cfg);
   options.signal?.throwIfAborted();
-  const octokit = new Octokit({ auth: jwt });
-  const { data } = await octokit.rest.apps.createInstallationAccessToken({
+  const { data } = await new Octokit({ auth: jwt }).rest.apps.createInstallationAccessToken({
     installation_id: installationId,
     repositories: options.repositories,
     request: { signal: options.signal },
@@ -131,59 +216,49 @@ export async function mintScopedInstallationAuth(
   return data;
 }
 
-export async function mintInstallationAuth(cfg: Pick<Config, "github">, installationId: number) {
-  const auth = createAppAuth({
-    appId: cfg.github.appId,
-    privateKey: cfg.github.privateKey,
+export async function mintInstallationAuth(
+  cfg: Pick<Config, "github">,
+  installationId: number,
+): Promise<InstallationAccessTokenAuthentication> {
+  return createAppAuth({ appId: cfg.github.appId, privateKey: cfg.github.privateKey })({
+    type: "installation",
+    installationId,
   });
-  return ((
-    pinnedReturn:
-      | InstallationAccessTokenAuthentication
-      | Promise<InstallationAccessTokenAuthentication>,
-  ) => pinnedReturn)(
-    auth({
-      type: "installation",
-      installationId,
-    }),
-  );
 }
 
-function clearInstallationOctokitEntry(entry: CachedInstallationOctokit) {
-  if (!entry.evictionTimer) return;
-  clearTimeout(entry.evictionTimer);
-  entry.evictionTimer = null;
-}
+type CachedOctokit = {
+  readonly octokit: InstallationOctokit;
+  expiresAtTs: number;
+  evictionTimer: ReturnType<typeof setTimeout> | null;
+};
 
 export function createInstallationOctokitCache() {
-  const installationOctokitByToken = new Map<string, CachedInstallationOctokit>();
-  function scheduleInstallationOctokitEviction(token: string, entry: CachedInstallationOctokit) {
-    clearInstallationOctokitEntry(entry);
+  const cache = new Map<string, CachedOctokit>();
+  const scheduleEviction = (token: string, entry: CachedOctokit) => {
+    if (entry.evictionTimer) clearTimeout(entry.evictionTimer);
     const delayMs = Math.max(0, Math.min(entry.expiresAtTs - Date.now(), MAX_TIMER_DELAY_MS));
-    const timer = setTimeout(() => {
-      const current = installationOctokitByToken.get(token);
-      if (current !== entry || current.expiresAtTs > Date.now()) return;
-      installationOctokitByToken.delete(token);
+    entry.evictionTimer = setTimeout(() => {
+      const cur = cache.get(token);
+      if (cur === entry && cur.expiresAtTs <= Date.now()) cache.delete(token);
     }, delayMs);
-    entry.evictionTimer = timer;
-    unrefTimer(timer);
-  }
+    unrefTimer(entry.evictionTimer);
+  };
 
-  function installationOctokit(token: string, expiresAtTs?: number) {
+  return function getInstallationOctokit(token: string, expiresAtTs?: number): InstallationOctokit {
     const now = Date.now();
-    const cached = installationOctokitByToken.get(token);
+    const cached = cache.get(token);
     if (cached) {
       if (cached.expiresAtTs <= now) {
-        clearInstallationOctokitEntry(cached);
-        installationOctokitByToken.delete(token);
+        if (cached.evictionTimer) clearTimeout(cached.evictionTimer);
+        cache.delete(token);
       } else {
         if (expiresAtTs != null && expiresAtTs !== cached.expiresAtTs) {
           cached.expiresAtTs = expiresAtTs;
-          scheduleInstallationOctokitEviction(token, cached);
+          scheduleEviction(token, cached);
         }
-        return ((pinnedReturn: InstallationOctokit) => pinnedReturn)(cached.octokit);
+        return cached.octokit;
       }
     }
-
     const octokit = new ThrottledOctokit({
       auth: token,
       throttle: { onRateLimit, onSecondaryRateLimit },
@@ -191,29 +266,56 @@ export function createInstallationOctokitCache() {
     octokit.hook.after("request", () => {
       noteGithubRequestSuccess();
     });
-    const entry = {
+    const entry: CachedOctokit = {
       octokit,
       expiresAtTs: expiresAtTs ?? now + INSTALLATION_TOKEN_FALLBACK_TTL_MS,
       evictionTimer: null,
     };
-    installationOctokitByToken.set(token, entry);
-    scheduleInstallationOctokitEviction(token, entry);
-    return ((pinnedReturn: InstallationOctokit) => pinnedReturn)(octokit);
-  }
-
-  return installationOctokit;
+    cache.set(token, entry);
+    scheduleEviction(token, entry);
+    return octokit;
+  };
 }
 
 export const installationOctokit = createInstallationOctokitCache();
 
-async function mintAppJwtToken(cfg: Pick<Config, "github">) {
-  const authFn = createAppAuth({
-    appId: cfg.github.appId,
-    privateKey: cfg.github.privateKey,
-  });
-  const appAuth = await authFn({ type: "app" });
-  return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(appAuth.token);
+export function createAppBotIdentityLookup() {
+  const cache = new Map<string, BotIdentity | Promise<BotIdentity>>();
+  return async function resolveBotIdentity(cfg: Pick<Config, "github">): Promise<BotIdentity> {
+    const key = githubAppIdentityKey(cfg);
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const pending = (async () => {
+      const jwt = await mintAppJwtToken(cfg);
+      const { data } = await new ThrottledOctokit({
+        auth: jwt,
+        throttle: { onRateLimit, onSecondaryRateLimit },
+      }).rest.apps.getAuthenticated();
+      if (!data?.slug) {
+        throw new AppError({
+          domain: "github",
+          kind: "missing_app_slug",
+          message: "GitHub App /app response missing slug (cannot resolve bot user)",
+        });
+      }
+      const { data: user } = await new ThrottledOctokit({
+        throttle: { onRateLimit, onSecondaryRateLimit },
+      }).rest.users.getByUsername({ username: `${data.slug}[bot]` });
+      return { userId: user.id, login: user.login };
+    })();
+    cache.set(key, pending);
+    try {
+      const identity = await pending;
+      cache.set(key, identity);
+      return identity;
+    } catch (error) {
+      if (cache.get(key) === pending) cache.delete(key);
+      throw error;
+    }
+  };
 }
+
+export const getAppBotIdentity = createAppBotIdentityLookup();
 
 export function prewarmAppBotIdentity(cfg: Pick<Config, "github">) {
   void getAppBotIdentity(cfg).catch((error: unknown) => {
@@ -221,58 +323,5 @@ export function prewarmAppBotIdentity(cfg: Pick<Config, "github">) {
       githubAppId: cfg.github.appId,
       message: errorMessage(error),
     });
-  });
-}
-
-export function createAppBotIdentityLookup() {
-  const appBotIdentityByAppId = new Map<string, BotIdentity | Promise<BotIdentity>>();
-  async function getAppBotIdentity(cfg: Pick<Config, "github">) {
-    const identityKey = githubAppIdentityKey(cfg);
-    const cached = appBotIdentityByAppId.get(identityKey);
-    if (cached) return ((pinnedReturn: BotIdentity | Promise<BotIdentity>) => pinnedReturn)(cached);
-
-    const pending = resolveBotIdentityViaAppSlug(cfg);
-    appBotIdentityByAppId.set(identityKey, pending);
-    try {
-      const identity = await pending;
-      appBotIdentityByAppId.set(identityKey, identity);
-      return ((pinnedReturn: BotIdentity | Promise<BotIdentity>) => pinnedReturn)(identity);
-    } catch (error) {
-      if (appBotIdentityByAppId.get(identityKey) === pending) {
-        appBotIdentityByAppId.delete(identityKey);
-      }
-      throw error;
-    }
-  }
-
-  return getAppBotIdentity;
-}
-
-export const getAppBotIdentity = createAppBotIdentityLookup();
-
-async function resolveBotIdentityViaAppSlug(cfg: Pick<Config, "github">) {
-  const jwtToken = await mintAppJwtToken(cfg);
-  const jwtOctokit = new ThrottledOctokit({
-    auth: jwtToken,
-    throttle: { onRateLimit, onSecondaryRateLimit },
-  });
-  const { data } = await jwtOctokit.rest.apps.getAuthenticated();
-  if (!data?.slug) {
-    throw new AppError({
-      domain: "github",
-      kind: "missing_app_slug",
-      message: "GitHub App /app response missing slug (cannot resolve bot user)",
-    });
-  }
-  const slug = data.slug;
-  const anon = new ThrottledOctokit({
-    throttle: { onRateLimit, onSecondaryRateLimit },
-  });
-  const { data: user } = await anon.rest.users.getByUsername({
-    username: `${slug}[bot]`,
-  });
-  return ((pinnedReturn: BotIdentity | Promise<BotIdentity>) => pinnedReturn)({
-    userId: user.id,
-    login: user.login,
   });
 }

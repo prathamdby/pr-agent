@@ -1,9 +1,7 @@
-import { Effect, Exit, Fiber, Layer } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import type { PgBoss } from "pg-boss";
 import { createExecutionTracker } from "../src/agentWork/executionTracker.ts";
-import { AgentWorkExecutions, AgentWorkExecutionsLive } from "../src/agentWork/runtime.ts";
-import { AgentWorkerLive, stopWorkerConsumers } from "../src/agentWork/worker.ts";
+import { startWorkerConsumers, stopWorkerConsumers } from "../src/agentWork/worker.ts";
 import * as workerHealthModule from "../src/agentWork/workerHealth.ts";
 import { WORKER_CONSUMER_QUEUES } from "../src/agentWork/workerHealth.ts";
 import { ACK_QUEUE, RETENTION_QUEUE } from "../src/settings/index.ts";
@@ -34,17 +32,7 @@ vi.mock("../src/agentWork/executors/ackExecutor.ts", () => ({
   executeAckJob: vi.fn(() => shutdownHarness.ack.pending),
 }));
 
-vi.mock("../src/agentWork/retention.ts", () => ({
-  ensureRetentionSchedule: vi.fn(async () => undefined),
-  runRetention: vi.fn(async () => ({})),
-}));
-
-vi.mock("../src/agentWork/lostRunningWork.ts", () => ({
-  reconcileLostRunningWork: vi.fn(async () => undefined),
-  reconcileStaleQueuedWork: vi.fn(async () => undefined),
-}));
-
-vi.mock("../src/agentWork/projectionRepair.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", () => ({
   scanProjectionRepairPending: vi.fn(async () => ({
     pendingScanned: 0,
     enqueued: 0,
@@ -61,7 +49,18 @@ vi.mock("../src/agentWork/workerHealth.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/agentWork/workerHealth.ts")>();
   return {
     ...actual,
-    collectQueueDiagnostics: vi.fn(async () => ({ lostRunningWorkItems: [] })),
+    ensureRetentionSchedule: vi.fn(async () => undefined),
+    runRetention: vi.fn(async () => ({})),
+    reconcileLostRunningWork: vi.fn(async () => undefined),
+    reconcileStaleQueuedWork: vi.fn(async () => undefined),
+    collectQueueDiagnostics: vi.fn(async () => ({
+      at: new Date().toISOString(),
+      queues: [],
+      deadLetters: [],
+      oldestRunningWorkItemAgeMs: null,
+      staleQueuedWorkItems: [],
+      lostRunningWorkItems: [],
+    })),
     logQueueDiagnosticsReport: vi.fn(),
     startPeriodicQueueDiagnostics: vi.fn(() => ({ stop: () => undefined })),
     startWorkerHealthServer: vi.fn(() => ({ close: async () => undefined })),
@@ -91,17 +90,6 @@ describe("stopWorkerConsumers", () => {
 });
 
 describe("worker startup diagnostics and queue polling", () => {
-  function launchWorker(boss: PgBoss, cfg = makeTestConfig({ runtime: { role: "worker" } })) {
-    return Effect.runFork(
-      Effect.scoped(
-        Effect.gen(function* () {
-          yield* Layer.launch(AgentWorkerLive(cfg, {} as never, boss, createExecutionTracker()));
-          yield* Effect.never;
-        }),
-      ),
-    );
-  }
-
   function registrationBoss(options?: Map<string, unknown>, onRegistered?: () => void) {
     return {
       work: vi.fn(async (queue: string, workOptions: unknown) => {
@@ -115,14 +103,10 @@ describe("worker startup diagnostics and queue polling", () => {
 
   it("pins the notify backstop to the configured poll for every notify-enabled queue", async () => {
     const options = new Map<string, unknown>();
-    const registered = signal();
     const cfg = makeTestConfig({ runtime: { role: "worker" } });
-    const boss = registrationBoss(options, () => {
-      if (options.size === WORKER_CONSUMER_QUEUES.length) registered.resolve();
-    });
-    const fiber = launchWorker(boss, cfg);
+    const boss = registrationBoss(options);
+    const handle = await startWorkerConsumers(cfg, {} as never, boss, createExecutionTracker());
     try {
-      await registered.promise;
       for (const queue of WORKER_CONSUMER_QUEUES) {
         if (queue === RETENTION_QUEUE) continue;
         expect(options.get(queue)).toMatchObject({
@@ -131,7 +115,7 @@ describe("worker startup diagnostics and queue polling", () => {
         });
       }
     } finally {
-      await Effect.runPromise(Fiber.interrupt(fiber));
+      await handle.close();
     }
   });
 
@@ -140,19 +124,15 @@ describe("worker startup diagnostics and queue polling", () => {
       new Error("diagnostics boot failure"),
     );
     vi.mocked(workerHealthModule.startWorkerHealthServer).mockClear();
-    const fiber = launchWorker(registrationBoss());
-    try {
-      const outcome = await Promise.race([
-        Effect.runPromise(Fiber.await(fiber)).then((exit) =>
-          Exit.isFailure(exit) ? ("failed" as const) : ("completed" as const),
-        ),
-        new Promise<"running">((resolve) => setTimeout(() => resolve("running"), 50)),
-      ]);
-      expect(outcome).toBe("failed");
-      expect(workerHealthModule.startWorkerHealthServer).not.toHaveBeenCalled();
-    } finally {
-      await Effect.runPromise(Fiber.interrupt(fiber));
-    }
+    await expect(
+      startWorkerConsumers(
+        makeTestConfig({ runtime: { role: "worker" } }),
+        {} as never,
+        registrationBoss(),
+        createExecutionTracker(),
+      ),
+    ).rejects.toThrow("diagnostics boot failure");
+    expect(workerHealthModule.startWorkerHealthServer).not.toHaveBeenCalled();
   });
 
   it("holds health startup and consumer shutdown ordering behind a pending initial sweep", async () => {
@@ -188,22 +168,29 @@ describe("worker startup diagnostics and queue polling", () => {
       return { close: async () => undefined } as never;
     });
     const boss = registrationBoss();
-    const fiber = launchWorker(boss);
+    const starting = startWorkerConsumers(
+      makeTestConfig({ runtime: { role: "worker" } }),
+      {} as never,
+      boss,
+      createExecutionTracker(),
+    );
+    let handle: { close: () => Promise<void> } | undefined;
     try {
       await diagnosticsStarted.promise;
       expect(workerHealthModule.startWorkerHealthServer).not.toHaveBeenCalled();
       releaseDiagnostics();
       await healthStarted.promise;
+      handle = await starting;
     } finally {
       releaseDiagnostics();
-      await Effect.runPromise(Fiber.interrupt(fiber));
+      await handle?.close();
     }
     expect(boss.offWork).toHaveBeenCalledTimes(WORKER_CONSUMER_QUEUES.length);
   });
 });
 
 describe("in-flight handler settle", () => {
-  it("runs queue handlers inside the tracker and waits for them on dispose", async () => {
+  it("runs queue handlers inside the tracker and waits for them on settle", async () => {
     shutdownHarness.ack.arm();
     const handlers = new Map<
       string,
@@ -222,26 +209,13 @@ describe("in-flight handler settle", () => {
       ),
       offWork: vi.fn(async () => undefined),
     };
-    const fiber = Effect.runFork(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const executions = yield* AgentWorkExecutions;
-          yield* Layer.launch(
-            AgentWorkerLive(
-              makeTestConfig({ runtime: { role: "worker" } }),
-              {} as never,
-              boss as never,
-              executions,
-            ),
-          );
-          yield* Effect.never;
-        }).pipe(Effect.provide(AgentWorkExecutionsLive(makeTestConfig()))),
-      ),
+    const executions = createExecutionTracker();
+    const handle = await startWorkerConsumers(
+      makeTestConfig({ runtime: { role: "worker" } }),
+      {} as never,
+      boss as never,
+      executions,
     );
-
-    await vi.waitFor(() => {
-      expect(handlers.has(ACK_QUEUE)).toBe(true);
-    });
 
     let handlerFinished = false;
     void handlers.get(ACK_QUEUE)!([{ id: "job-1", data: { workItemId: "w1" } }]).then(() => {
@@ -249,57 +223,18 @@ describe("in-flight handler settle", () => {
     });
     await Promise.resolve();
 
-    const disposed = Effect.runPromise(Fiber.interrupt(fiber));
+    const settling = executions.settle(5_000);
     const raced = await Promise.race([
-      disposed.then(() => "disposed" as const),
+      settling.then(() => "settled" as const),
       new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 20)),
     ]);
     expect(raced).toBe("waiting");
     expect(handlerFinished).toBe(false);
 
     shutdownHarness.ack.release();
-    await disposed;
+    await settling;
+    await handle.close();
     expect(handlerFinished).toBe(true);
-  });
-
-  it("returns from dispose when an in-flight handler outlasts the settle timeout", async () => {
-    let releaseHandler: () => void = () => undefined;
-    const handler = new Promise<void>((resolve) => {
-      releaseHandler = resolve;
-    });
-
-    let releaseScope: () => void = () => undefined;
-    const holdScope = new Promise<void>((resolve) => {
-      releaseScope = resolve;
-    });
-    const reachedHold = (() => {
-      let resolve!: () => void;
-      const promise = new Promise<void>((done) => {
-        resolve = done;
-      });
-      return { promise, resolve };
-    })();
-    const disposed = Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const executions = yield* AgentWorkExecutions;
-          yield* Effect.promise(async () => {
-            void executions.track(() => handler);
-          });
-          reachedHold.resolve();
-          yield* Effect.promise(() => holdScope);
-        }).pipe(Effect.provide(AgentWorkExecutionsLive(makeTestConfig()))),
-      ),
-    );
-
-    await reachedHold.promise;
-    const started = Date.now();
-    releaseScope();
-    await disposed;
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeGreaterThanOrEqual(4_500);
-    expect(elapsed).toBeLessThan(7_000);
-    releaseHandler();
   });
 
   it("keeps waiting for handlers tracked after settle reads the set", async () => {

@@ -310,6 +310,44 @@ describe("evlog wide events", () => {
 
     expect(wide).toMatchObject({ duration: expect.any(String), durationMs: expect.any(Number) });
   });
+
+  it("sanitizes manually added events and array fields in place without duplicating entries", async () => {
+    evlog.initEvlog("info", { silent: true, redact: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    logger.set({
+      events: [{ event: "manual", level: "info", password: "opaque-password" }],
+      tags: [`Bearer ${TOKEN}`, "safe"],
+    });
+    vi.spyOn(logger, "emit").mockResolvedValue(null);
+
+    await evlog.emitOperationLogger(logger);
+
+    const ctx = logger.getContext();
+    expect(ctx.events).toEqual([{ event: "manual", level: "info", password: "[redacted]" }]);
+    expect(ctx.tags).toEqual(["[redacted]", "safe"]);
+  });
+
+  it("masks IPv4, credit card, phone, and IBAN PII when redact is enabled", () => {
+    evlog.initEvlog("info", { silent: true, redact: true, suppressDrainWarning: true });
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    logger.set({
+      email: "alice@example.com",
+      ip: "192.168.1.42",
+      card: "4111 2222 3333 4444",
+      phone: "+33 6 12 34 56 78",
+      iban: "FR76 3000 6000 0112 3456 7890 189",
+    });
+
+    const wide = logger.emit();
+
+    expect(wide).toMatchObject({
+      email: "a***@***.com",
+      ip: "***.***.***.42",
+      card: "****4444",
+      phone: "+33******78",
+      iban: "FR76****189",
+    });
+  });
 });
 
 describe("runWithOperationLogger", () => {

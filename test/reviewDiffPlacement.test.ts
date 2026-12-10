@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  applyInlineCommentCap,
-  planInlinePlacements,
-} from "../src/review/placement/reviewDiffPlacement.ts";
-import { isLineResolutionPublishError } from "../src/github/reviewErrors.ts";
+import { applyInlineCommentCap, planInlinePlacements } from "../src/review/placement.ts";
+import { isLineResolutionPublishError } from "../src/github/githubErrors.ts";
 import {
   createCachedPrDiffIndex,
   ingestListPullRequestFilesResult,

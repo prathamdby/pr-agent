@@ -1,5 +1,5 @@
-import { buildReviewSizeBudget } from "../src/review/run/reviewSizeBudget.ts";
-import { buildReviewPathProfile } from "../src/review/placement/reviewPathProfile.ts";
+import { buildReviewSizeBudget } from "../src/review/run/reviewRunSetup.ts";
+import { buildReviewPathProfile } from "../src/review/placement.ts";
 vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/agentWork/publishOnce.ts")>();
   return {
@@ -13,9 +13,11 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         completed: mocks.completed,
         write: mocks.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 import { operationIntentMarker, reviewSummaryOperationKey } from "../src/agentWork/publishOnce.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
@@ -35,10 +37,7 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
 import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
@@ -55,7 +54,7 @@ import { AppError } from "../src/errors/appError.ts";
 import { DESCRIPTION_AGENT_HEADER } from "../src/settings/index.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { createFakePrSurface, type FakePrSurfaceEvent } from "../src/github/prSurface.ts";
+import { createFakePrSurface, type FakePrSurfaceEvent } from "./helpers/fakePrSurface.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
 
@@ -76,24 +75,15 @@ const mocks = vi.hoisted(() => ({
   getAppBotIdentity: vi.fn(),
   logInfo: vi.fn(),
   logWarn: vi.fn(),
-  getSummaryCommentGithubId: vi.fn(async () =>
-    ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null),
-  ),
+  getSummaryCommentGithubId: vi.fn(async (): Promise<number | null> => null),
   getProgressCommentOwner: vi.fn(async () => ({
     workItemId: "00000000-0000-4000-8000-000000000001",
     generation: 0,
   })),
-  getProgressStubPostedAtMs: vi.fn(async () =>
-    ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(null),
-  ),
-  getWorkItem: vi.fn(async () =>
-    ((pinnedReturn: unknown | Promise<unknown>) => pinnedReturn)(null),
-  ),
+  getProgressStubPostedAtMs: vi.fn(async (): Promise<number | null> => null),
+  getWorkItem: vi.fn(async (): Promise<unknown> => null),
   write: vi.fn(),
-  completed: vi.fn(async (..._args: unknown[]) =>
-    ((pinnedReturn: (Record<string, unknown> | null) | Promise<Record<string, unknown> | null>) =>
-      pinnedReturn)(null),
-  ),
+  completed: vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown> | null> => null),
   shouldSkipWork: vi.fn(async () => false),
   ensureReviewAccess: vi.fn(async () => undefined),
   summaryConclude: vi.fn(
@@ -104,17 +94,37 @@ const mocks = vi.hoisted(() => ({
   ),
 }));
 
-vi.mock("../src/agentWork/workItemStateRepository.ts", () => ({
+vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   shouldSkipWork: mocks.shouldSkipWork,
   getWorkItem: mocks.getWorkItem,
   getWorkItemCore: vi.fn(async () => ({ type: "review", status: "completed" })),
 }));
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => {
-  const { createOwnVerdictCloseMock } = await import("./helpers/publishReviewTestSetup.ts");
+  let selected: unknown;
   return {
     ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
-    ...createOwnVerdictCloseMock(),
+    findCompletedPublishRecordId: vi.fn(async () => null),
+    getOwnVerdictCloseRecord: vi.fn(async () => ({
+      selected,
+      githubId: 111,
+      checkApplied: false,
+      statusApplied: false,
+    })),
+    withOwnVerdictClose: vi.fn(
+      async (client: unknown, _params: unknown, apply: (client: unknown) => unknown) =>
+        apply(client),
+    ),
+    claimOwnVerdict: vi.fn(async (_client: unknown, params: { selected: unknown }) => {
+      selected = params.selected;
+      return { selected, githubId: 111, checkApplied: false, statusApplied: false };
+    }),
+    recordOwnVerdictSurfaceApplied: vi.fn(async () => undefined),
+    recordOwnVerdictSurfaceState: vi.fn(async () => undefined),
+    getDelegatedOwnVerdictFinish: vi.fn(async () => null),
+    hasOwnVerdictSurfaceAcceptance: vi.fn(async () => false),
+    hasUnresolvedDelegatedOwnStatus: vi.fn(async () => false),
     loadReviewExecutorPublishContext: mocks.loadPublishContext,
     getSummaryCommentGithubId: mocks.getSummaryCommentGithubId,
     getProgressCommentOwner: mocks.getProgressCommentOwner,
@@ -122,9 +132,8 @@ vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) =>
   };
 });
 
-vi.mock("../src/review/publish/reviewSummaryComment.ts", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("../src/review/publish/reviewSummaryComment.ts")>();
+vi.mock("../src/review/publish/reviewPublish.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/review/publish/reviewPublish.ts")>();
   return {
     ...actual,
     createReviewSummaryComment: (
@@ -135,23 +144,26 @@ vi.mock("../src/review/publish/reviewSummaryComment.ts", async (importOriginal) 
   };
 });
 
-vi.mock("../src/agentWork/prActorLease.ts", () => ({
+vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prActorLease.ts")>()),
   isPrActorLeaseHeld: vi.fn().mockResolvedValue(true),
 }));
 
-vi.mock("../src/review/orchestrator/orchestratorRun.ts", () => ({
+vi.mock("../src/review/orchestrator/orchestratorRun.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/orchestrator/orchestratorRun.ts")>()),
   runOrchestratedPrReview: mocks.runOrchestratedPrReview,
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   getAppBotIdentity: mocks.getAppBotIdentity,
 }));
 
 import * as listPullRequestFiles from "../src/github/listPullRequestFiles.ts";
-import * as reviewLightweightCompletion from "../src/agentWork/reviewLightweightCompletion.ts";
-import * as prWorkspace from "../src/prWorkspace/prRepositoryView.ts";
-import * as reviewTrustedContext from "../src/review/run/reviewTrustedContext.ts";
-import * as orchestratorPrompts from "../src/prompts/orchestrator/prompt.ts";
+import * as reviewLightweightCompletion from "../src/agentWork/reviewReschedule.ts";
+import * as prWorkspace from "../src/prWorkspace/localPrWorkspace.ts";
+import * as reviewTrustedContext from "../src/review/run/reviewPriorFeedback.ts";
+import * as orchestratorPrompts from "../src/prompts/orchestratorPrompt.ts";
 import * as reviewReschedule from "../src/agentWork/reviewReschedule.ts";
 import * as evlog from "../src/evlog.ts";
 import * as reviewPublish from "../src/github/reviewPublish.ts";
@@ -161,10 +173,10 @@ import {
   RATE_LIMIT_CIRCUIT_THRESHOLD,
 } from "../src/github/rateLimitCircuit.ts";
 import * as verdictOwner from "../src/agentWork/reviewVerdict.ts";
-import * as publishCloseOutcomeReview from "../src/review/publish/publishCloseOutcomeReview.ts";
-import * as findingInventory from "../src/review/findingIdentity/findingInventory.ts";
+import * as publishCloseOutcomeReview from "../src/review/publish/reviewPublish.ts";
+import * as findingInventory from "../src/review/findingMarker.ts";
 import * as prSurfaceModule from "../src/github/prSurface.ts";
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 
 let runExecution: () => Promise<unknown>;
@@ -244,7 +256,7 @@ function mockDurableExecution(
     ? pullRequest
     : undefined,
   escalation?: EscalationPlan,
-) {
+): CapturedDurableExecution {
   const captured: CapturedDurableExecution = {};
   durableSurfaceBundle = createFakePrSurface(
     { owner: "o", repo: "r", prNumber: 1 },
@@ -279,13 +291,11 @@ function mockDurableExecution(
       }),
     );
   });
-  return ((pinnedReturn: CapturedDurableExecution) => pinnedReturn)(captured);
+  return captured;
 }
 
 const verdictMethods = {
-  pending: vi.fn(async () =>
-    ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(123),
-  ),
+  pending: vi.fn(async (): Promise<number | null> => 123),
   close: vi.fn(async (_outcome: verdictOwner.OwnVerdictOutcome) => undefined),
   repairIfOpen: vi.fn(async () => undefined),
 };
@@ -307,9 +317,8 @@ describe("review work definition", () => {
           ? undefined
           : `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-${summaryCommentId}`,
     );
-    mocks.completed.mockImplementation(async (..._args: unknown[]) =>
-      ((pinnedReturn: (Record<string, unknown> | null) | Promise<Record<string, unknown> | null>) =>
-        pinnedReturn)(null),
+    mocks.completed.mockImplementation(
+      async (..._args: unknown[]): Promise<Record<string, unknown> | null> => null,
     );
     vi.spyOn(verdictOwner, "ownCheckCloseIntents").mockResolvedValue([null, null]);
     vi.spyOn(listPullRequestFiles, "fetchPullRequestFiles").mockImplementation(mocks.fetchPrFiles);

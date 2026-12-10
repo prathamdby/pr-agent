@@ -27,28 +27,30 @@ const mocks = vi.hoisted(() => ({
   getActiveReviewWorkItem: vi.fn(),
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   getAppBotIdentity: mocks.getAppBotIdentity,
 }));
 
-vi.mock("../src/prWorkspace/prRepositoryView.ts", () => ({
+vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/prWorkspace/localPrWorkspace.ts")>()),
   withPrRepositoryView: mocks.withPrRepositoryView,
 }));
 
-vi.mock("../src/agent/verification/verificationRun.ts", () => ({
+vi.mock("../src/agent/verification/verificationRun.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/verification/verificationRun.ts")>()),
   runVerification: mocks.runVerification,
 }));
 
-vi.mock("../src/agent/verification/publishVerification.ts", () => ({
+vi.mock("../src/agent/verification/publishVerification.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/verification/publishVerification.ts")>()),
   publishVerification: mocks.publishVerification,
-}));
-
-vi.mock("../src/agent/verification/publishVerificationFailure.ts", () => ({
   publishVerificationFailure: mocks.publishVerificationFailure,
   clearVerificationFailureSignal: mocks.clearVerificationFailureSignal,
 }));
 
-vi.mock("../src/review/repoPolicy.ts", () => ({
+vi.mock("../src/review/repoPolicy.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/repoPolicy.ts")>()),
   loadRepoPolicy: mocks.loadRepoPolicy,
 }));
 
@@ -73,7 +75,8 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => ({
   publishOnce: vi.fn(async (params: { mutate: () => Promise<unknown> }) => params.mutate()),
 }));
 
-vi.mock("../src/review/findingIdentity/threadMutationLock.ts", () => ({
+vi.mock("../src/review/findingMarker.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/findingMarker.ts")>()),
   threadMutationLock: () => (apply: () => Promise<unknown>) => apply(),
 }));
 
@@ -86,14 +89,14 @@ vi.mock("../src/agentWork/verificationThreadLedger.ts", async (importOriginal) =
   };
 });
 
-import { mintFindingId, renderFindingMarker } from "../src/review/findingIdentity/findingMarker.ts";
+import { mintFindingId, renderFindingMarker } from "../src/review/findingMarker.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import {
   STALE_VERIFICATION_RESULT,
   verificationHeadFreshness,
-} from "../src/agentWork/verificationPublishGate.ts";
+} from "../src/agentWork/verificationThreadLedger.ts";
 import { makeVerificationWorkItem } from "./helpers/agentWorkItems.ts";
 
 let runExecution: () => Promise<unknown>;
@@ -153,8 +156,8 @@ function findingThread(
     humanReplies: string[];
     hasTriageReply: boolean;
   }> = {},
-) {
-  return ((pinnedReturn: BotFindingThread) => pinnedReturn)({
+): BotFindingThread {
+  return {
     rootCommentId,
     lens: "review" as const,
     path: "src/app.ts",
@@ -164,46 +167,41 @@ function findingThread(
     humanReplies: [] as string[],
     threadUrl: "https://github.test/thread",
     ...overrides,
+  };
+}
+
+function callArgument(fn: {
+  mock: { calls: readonly (readonly unknown[])[] };
+}): Record<string, unknown> {
+  const value = fn.mock.calls[0]?.[0];
+  if (!isRecord(value)) throw new Error("expected an object argument");
+  return value;
+}
+
+function inventoryThreads(argument: Record<string, unknown>): readonly Record<string, unknown>[] {
+  if (!Array.isArray(argument.inventory)) throw new Error("expected an inventory");
+  return argument.inventory.map((thread) => {
+    if (!isRecord(thread)) throw new Error("expected a thread");
+    return thread;
   });
 }
 
-function callArgument(fn: { mock: { calls: readonly (readonly unknown[])[] } }) {
-  const value = fn.mock.calls[0]?.[0];
-  if (!isRecord(value)) throw new Error("expected an object argument");
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(value);
-}
-
-function inventoryThreads(argument: Record<string, unknown>) {
-  if (!Array.isArray(argument.inventory)) throw new Error("expected an inventory");
-  return ((pinnedReturn: readonly Record<string, unknown>[]) => pinnedReturn)(
-    argument.inventory.map((thread) => {
-      if (!isRecord(thread)) throw new Error("expected a thread");
-      return thread;
-    }),
-  );
-}
-
-function objectionCommentIds(thread: Record<string, unknown> | undefined) {
-  if (thread == null || thread.objections == null)
-    return ((pinnedReturn: number[] | undefined) => pinnedReturn)(undefined);
+function objectionCommentIds(thread: Record<string, unknown> | undefined): number[] | undefined {
+  if (thread == null || thread.objections == null) return undefined;
   if (!Array.isArray(thread.objections)) throw new Error("expected objections");
-  return ((pinnedReturn: number[] | undefined) => pinnedReturn)(
-    thread.objections.map((objection) => {
-      if (!isRecord(objection) || typeof objection.commentId !== "number") {
-        throw new Error("expected an objection");
-      }
-      return objection.commentId;
-    }),
-  );
+  return thread.objections.map((objection) => {
+    if (!isRecord(objection) || typeof objection.commentId !== "number") {
+      throw new Error("expected an objection");
+    }
+    return objection.commentId;
+  });
 }
 
-function rootCommentIds(threads: readonly Record<string, unknown>[]) {
-  return ((pinnedReturn: number[]) => pinnedReturn)(
-    threads.map((thread) => {
-      if (typeof thread.rootCommentId !== "number") throw new Error("expected a root comment id");
-      return thread.rootCommentId;
-    }),
-  );
+function rootCommentIds(threads: readonly Record<string, unknown>[]): number[] {
+  return threads.map((thread) => {
+    if (typeof thread.rootCommentId !== "number") throw new Error("expected a root comment id");
+    return thread.rootCommentId;
+  });
 }
 
 async function addUserObjections(

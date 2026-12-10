@@ -23,7 +23,7 @@
     "landmines-structure/colocated-tests": "off",
     "landmines-structure/package-exports": "error",
     "landmines-structure/test-file-names": "off",
-    "landmines-types/no-explicit-return-types": "error",
+    "landmines-types/no-explicit-return-types": "off",
     "pr-agent/prompt-layout": "error",
     "pr-agent/prompt-imports": "error",
     "pr-agent/prompt-sinks": "error",
@@ -35,6 +35,10 @@
     ],
     "typescript/await-thenable": "error",
     "typescript/consistent-return": "error",
+    "typescript/consistent-type-imports": "error",
+    "typescript/no-deprecated": "error",
+    "typescript/prefer-readonly": "error",
+    "typescript/switch-exhaustiveness-check": "error",
     "typescript/no-array-delete": "error",
     "typescript/no-base-to-string": "error",
     "typescript/no-duplicate-type-constituents": "error",
@@ -70,12 +74,6 @@
   },
   "overrides": [
     {
-      "files": ["src/agent/execution/**", "test/codeMode.test.ts"],
-      "rules": {
-        "unicorn/require-post-message-target-origin": "off"
-      }
-    },
-    {
       "files": ["src/**"],
       "rules": {
         "pr-agent/prompt-style": "error"
@@ -85,7 +83,9 @@
       "files": ["src/**/*.ts"],
       "rules": {
         "typescript/no-explicit-any": "error",
-        "typescript/no-non-null-assertion": "error"
+        "typescript/no-non-null-assertion": "error",
+        "typescript/no-confusing-void-expression": "error",
+        "typescript/no-unnecessary-condition": "error"
       }
     },
     {
@@ -107,7 +107,8 @@
         "typescript/no-unnecessary-boolean-literal-compare": "off",
         "typescript/no-unnecessary-type-assertion": "off",
         "typescript/require-array-sort-compare": "off",
-        "typescript/unbound-method": "off"
+        "typescript/unbound-method": "off",
+        "typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }]
       }
     }
   ]

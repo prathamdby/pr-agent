@@ -11,9 +11,11 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         completed: mocks.completed,
         write: mocks.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -32,10 +34,7 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
 import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -64,36 +63,41 @@ const mocks = vi.hoisted(() => ({
   createAskExecutionId: vi.fn(),
 }));
 
-vi.mock("../src/agent/ask/askRun.ts", () => ({
+vi.mock("../src/agent/ask/askRun.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/ask/askRun.ts")>()),
   runAskRun: mocks.runAskRun,
 }));
 
-vi.mock("../src/prWorkspace/prRepositoryView.ts", () => ({
+vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/prWorkspace/localPrWorkspace.ts")>()),
   withPrRepositoryView: mocks.withPrRepositoryView,
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   getAppBotIdentity: mocks.getAppBotIdentity,
 }));
 
-vi.mock("../src/agent/ask/recoverAskReply.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/agent/ask/recoverAskReply.ts")>();
+vi.mock("../src/agent/ask/askSafety.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agent/ask/askSafety.ts")>();
   return {
     ...actual,
     findExistingAskReplyComment: mocks.findExistingAskReplyComment,
   };
 });
 
-vi.mock("../src/evlog.ts", () => ({
+vi.mock("../src/evlog.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/evlog.ts")>()),
   logWarn: vi.fn(),
 }));
 
-vi.mock("../src/agentWork/askQuota.ts", () => ({
+vi.mock("../src/agentWork/askQuota.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/askQuota.ts")>()),
   recordAskProviderUsage: mocks.recordAskProviderUsage,
   createAskExecutionId: mocks.createAskExecutionId,
 }));
 
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 
 let runExecution: () => Promise<unknown>;

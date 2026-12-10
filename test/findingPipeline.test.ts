@@ -2,13 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   prepareFindingsForPublish,
   prepareReviewPayloadForPublish,
-} from "../src/review/findings/findingPipeline.ts";
-import { mintFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+} from "../src/review/findingPipeline.ts";
+import { mintFindingId } from "../src/review/findingMarker.ts";
 import {
   createCachedPrDiffIndex,
   ingestListPullRequestFilesResult,
 } from "../src/prWorkspace/reviewDiffIndex.ts";
-import type { InlinePlacement } from "../src/review/placement/reviewDiffPlacement.ts";
+import type { InlinePlacement } from "../src/review/placement.ts";
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import {
   createTestEvidenceLedger,
@@ -17,8 +17,8 @@ import {
 } from "./helpers/evidenceTestHelpers.ts";
 import { makeReviewPayload } from "./helpers/reviewPayloadFactory.ts";
 
-function finding(overrides: Partial<ReviewFinding> = {}) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(overrides: Partial<ReviewFinding> = {}): ReviewFinding {
+  return {
     severity: "P1",
     file: "src/a.ts",
     startLine: 1,
@@ -27,15 +27,15 @@ function finding(overrides: Partial<ReviewFinding> = {}) {
     detail: "Details.",
     fixPrompt: "Fix it.",
     ...overrides,
-  });
+  };
 }
 
-function placement(item: ReviewFinding) {
-  return ((pinnedReturn: InlinePlacement) => pinnedReturn)({
+function placement(item: ReviewFinding): InlinePlacement {
+  return {
     finding: item,
     inlineLine: item.startLine,
     inlinePosted: true,
-  });
+  };
 }
 
 describe("findingPipeline", () => {

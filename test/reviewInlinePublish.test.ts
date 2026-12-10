@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toAppError } from "../src/errors/appError.ts";
-import { publishInlineReviewComments } from "../src/review/placement/reviewInlinePublish.ts";
+import { publishInlineReviewComments } from "../src/review/placement.ts";
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
-import type { InlinePlacement } from "../src/review/placement/reviewDiffPlacement.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import type { InlinePlacement } from "../src/review/placement.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import type { PrSurface } from "../src/github/prSurface.ts";
 
-function finding(severity: ReviewFinding["severity"], file: string, line: number) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(severity: ReviewFinding["severity"], file: string, line: number): ReviewFinding {
+  return {
     severity,
     file,
     startLine: line,
@@ -15,21 +15,21 @@ function finding(severity: ReviewFinding["severity"], file: string, line: number
     title: `${severity} issue`,
     detail: "detail",
     fixPrompt: "fix",
-  });
+  };
 }
 
-function placement(f: ReviewFinding) {
-  return ((pinnedReturn: InlinePlacement) => pinnedReturn)({
+function placement(f: ReviewFinding): InlinePlacement {
+  return {
     finding: f,
     inlineLine: f.startLine,
     inlinePosted: true,
-  });
+  };
 }
 
-function surfaceWithPublish(publishImpl: PrSurface["publishThreadBatch"]) {
+function surfaceWithPublish(publishImpl: PrSurface["publishThreadBatch"]): PrSurface {
   const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
   vi.spyOn(surface, "publishThreadBatch").mockImplementation(publishImpl);
-  return ((pinnedReturn: PrSurface) => pinnedReturn)(surface);
+  return surface;
 }
 
 describe("publishInlineReviewComments", () => {

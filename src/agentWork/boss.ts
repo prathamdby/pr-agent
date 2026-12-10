@@ -2,7 +2,6 @@ import { PgBoss, type ConstructorOptions, type QueueOptions } from "pg-boss";
 import {
   type Config,
   ACK_DEAD_LETTER_QUEUE,
-  PG_BOSS_EVENT_LOG_WINDOW_MS,
   ACK_QUEUE,
   ASK_DEAD_LETTER_QUEUE,
   ASK_QUEUE,
@@ -10,6 +9,7 @@ import {
   CI_PROJECTION_QUEUE,
   DESCRIPTION_DEAD_LETTER_QUEUE,
   DESCRIPTION_QUEUE,
+  PG_BOSS_EVENT_LOG_WINDOW_MS,
   PG_BOSS_POOL_MAX_WEB,
   PG_BOSS_POOL_MAX_WORKER,
   REVIEW_DEAD_LETTER_QUEUE,
@@ -19,10 +19,10 @@ import {
   VERIFICATION_DEAD_LETTER_QUEUE,
   VERIFICATION_QUEUE,
 } from "../settings/index.ts";
-import { logDebug, logWarn, logError } from "../evlog.ts";
+import { logDebug, logError, logWarn } from "../evlog.ts";
+import { errorCode, errorMessage } from "../errors/appError.ts";
 import type { QueueConfig } from "./types.ts";
 import { leasedWorkQueues } from "./writeFence.ts";
-import { errorCode, errorMessage } from "../errors/errorMessage.ts";
 
 type BossConfig = Pick<Config, "runtime">;
 
@@ -40,8 +40,8 @@ const RETIRED_CI_REFRESH_QUEUE = "agent-work-ci-refresh";
 const RETIRED_CI_REFRESH_DEAD_LETTER_QUEUE = "agent-work-ci-refresh-dead";
 const RETIRED_CODE_INDEX_BUILD_QUEUE = "code-index-build";
 
-function queueDefaults(cfg: QueueConfig) {
-  return ((pinnedReturn: QueueOptions) => pinnedReturn)({
+function queueDefaults(cfg: QueueConfig): QueueOptions {
+  return {
     retryLimit: cfg.queue.retryLimit,
     retryDelay: cfg.queue.retryDelaySeconds,
     retryBackoff: true,
@@ -50,44 +50,42 @@ function queueDefaults(cfg: QueueConfig) {
     heartbeatSeconds: cfg.queue.heartbeatSeconds,
     retentionSeconds: cfg.queue.retentionSeconds,
     deleteAfterSeconds: cfg.queue.deleteAfterSeconds,
-  });
+  };
 }
 
-export function bossConstructorOptions(cfg: BossConfig) {
+export function bossConstructorOptions(cfg: BossConfig): ConstructorOptions {
   const workerOwnsMaintenance = cfg.runtime.role === "worker";
-  return ((pinnedReturn: ConstructorOptions) => pinnedReturn)({
+  return {
     connectionString: cfg.runtime.databaseUrl,
     application_name: "pr-agent",
     max: workerOwnsMaintenance ? PG_BOSS_POOL_MAX_WORKER : PG_BOSS_POOL_MAX_WEB,
     schedule: workerOwnsMaintenance,
     supervise: workerOwnsMaintenance,
     useListenNotify: workerOwnsMaintenance,
-  });
+  };
 }
 
-export function createPgBossEventGate(windowMs: number) {
+export function createPgBossEventGate(
+  windowMs: number,
+): (key: string, now?: number) => number | null {
   const windows = new Map<string, { windowStart: number; repeats: number }>();
-  return ((pinnedReturn: (key: string, now?: number) => number | null) => pinnedReturn)(
-    (key, now = Date.now()) => {
-      const window = windows.get(key);
-      if (window == null || now - window.windowStart >= windowMs) {
-        const previousRepeats = window?.repeats ?? 0;
-        windows.set(key, { windowStart: now, repeats: 0 });
-        return previousRepeats;
-      }
-      window.repeats += 1;
-      return null;
-    },
-  );
+  return (key, now = Date.now()) => {
+    const window = windows.get(key);
+    if (window == null || now - window.windowStart >= windowMs) {
+      const previousRepeats = window?.repeats ?? 0;
+      windows.set(key, { windowStart: now, repeats: 0 });
+      return previousRepeats;
+    }
+    window.repeats += 1;
+    return null;
+  };
 }
 
-function pgBossEventKey(error: { message: string; code?: unknown }) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    typeof error.code === "string" && error.code.length > 0 ? error.code : error.message,
-  );
+function pgBossEventKey(error: { message: string; code?: unknown }): string {
+  return typeof error.code === "string" && error.code.length > 0 ? error.code : error.message;
 }
 
-export async function createStartedBoss(cfg: BossConfig) {
+export async function createStartedBoss(cfg: BossConfig): Promise<PgBoss> {
   const boss = new PgBoss(bossConstructorOptions(cfg));
   const eventGate = createPgBossEventGate(PG_BOSS_EVENT_LOG_WINDOW_MS);
   boss.on("error", (error) => {
@@ -106,7 +104,7 @@ export async function createStartedBoss(cfg: BossConfig) {
     await boss.stop({ close: true, graceful: false, timeout: 1_000 }).catch(() => undefined);
     throw error;
   }
-  return ((pinnedReturn: PgBoss | Promise<PgBoss>) => pinnedReturn)(boss);
+  return boss;
 }
 
 export async function ensureAgentQueues(boss: PgBoss, cfg: QueueConfig) {
@@ -158,8 +156,8 @@ export async function ensureAgentQueues(boss: PgBoss, cfg: QueueConfig) {
   await ensureJobNameSingletonKeyIndex(boss);
 }
 
-function isDuplicateRelationError(error: unknown) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(errorCode(error) === "42P07");
+function isDuplicateRelationError(error: unknown): boolean {
+  return errorCode(error) === "42P07";
 }
 
 async function ensureJobNameSingletonKeyIndex(boss: Pick<PgBoss, "getDb">) {
@@ -186,10 +184,8 @@ function retiredQueueLiveCount(
       }
     | null
     | undefined,
-) {
-  return ((pinnedReturn: number) => pinnedReturn)(
-    (stats?.queuedCount ?? 0) + (stats?.activeCount ?? 0) + (stats?.deferredCount ?? 0),
-  );
+): number {
+  return (stats?.queuedCount ?? 0) + (stats?.activeCount ?? 0) + (stats?.deferredCount ?? 0);
 }
 
 export async function retireLeftoverCiRefreshQueues(boss: RetiredQueueBoss) {

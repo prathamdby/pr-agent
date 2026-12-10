@@ -15,7 +15,7 @@ import {
   listTerminalReviewsWithOpenOwnChecks,
   reconcileLostRunningWork,
   reconcileStaleQueuedWork,
-} from "../../src/agentWork/lostRunningWork.ts";
+} from "../../src/agentWork/workerHealth.ts";
 import * as workState from "../../src/agentWork/workItemStateRepository.ts";
 import {
   claimWorkForExecution,
@@ -29,6 +29,7 @@ import * as analytics from "../../src/analytics/index.ts";
 import * as evlog from "../../src/evlog.ts";
 import * as installationToken from "../../src/github/installationToken.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import {
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_QUEUE_DELETE_AFTER_SECONDS,
@@ -118,7 +119,10 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     readonly ageSeconds?: number;
     readonly now?: Date;
     readonly installationId?: number;
-  }) {
+  }): Promise<{
+    readonly id: string;
+    readonly resourceKey: string;
+  }> {
     const id = randomUUID();
     const type = options?.type ?? "review";
     const ageSeconds = options?.ageSeconds ?? STALE_QUEUED_WORK_GRACE_SECONDS + 60;
@@ -146,17 +150,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         ageSeconds,
       ],
     );
-    return ((
-      pinnedReturn:
-        | {
-            readonly id: string;
-            readonly resourceKey: string;
-          }
-        | Promise<{
-            readonly id: string;
-            readonly resourceKey: string;
-          }>,
-    ) => pinnedReturn)({ id, resourceKey });
+    return { id, resourceKey };
   }
 
   async function insertJobMatchingWorkItemId(options: {
@@ -176,7 +170,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     );
   }
 
-  async function staleIds(now = new Date()) {
+  async function staleIds(now = new Date()): Promise<readonly string[]> {
     const report = await collectQueueDiagnostics({
       boss,
       pool,
@@ -184,15 +178,13 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       diagnosticQueues: [REVIEW_QUEUE, DESCRIPTION_QUEUE, ASK_QUEUE],
       dlqQueues: [],
     });
-    return ((pinnedReturn: readonly string[] | Promise<readonly string[]>) => pinnedReturn)(
-      report.staleQueuedWorkItems.map((row) => row.workItemId),
-    );
+    return report.staleQueuedWorkItems.map((row) => row.workItemId);
   }
 
   async function insertAgedQuotaAsk(options?: {
     readonly ageSeconds?: number;
     readonly now?: Date;
-  }) {
+  }): Promise<{ readonly id: string; readonly resourceKey: string }> {
     const id = randomUUID();
     const ageSeconds = options?.ageSeconds ?? STALE_QUEUED_WORK_GRACE_SECONDS + 60;
     const now = options?.now ?? new Date();
@@ -240,23 +232,17 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       "SELECT resource_key FROM agent_work_items WHERE id = $1",
       [id],
     );
-    return ((
-      pinnedReturn:
-        | { readonly id: string; readonly resourceKey: string }
-        | Promise<{ readonly id: string; readonly resourceKey: string }>,
-    ) => pinnedReturn)({ id, resourceKey: row.rows[0]?.resource_key ?? `${OWNER}/r#1` });
+    return { id, resourceKey: row.rows[0]?.resource_key ?? `${OWNER}/r#1` };
   }
 
-  async function outstandingAskCount() {
+  async function outstandingAskCount(): Promise<number | null> {
     const { rows } = await pool.query<{ outstanding_count: number }>(
       `SELECT outstanding_count
          FROM ask_quota_buckets
         WHERE scope = 'installation' AND scope_key = $1`,
       [`installation:${ASK_INSTALLATION_ID}`],
     );
-    return ((pinnedReturn: (number | null) | Promise<number | null>) => pinnedReturn)(
-      rows[0]?.outstanding_count ?? null,
-    );
+    return rows[0]?.outstanding_count ?? null;
   }
 
   it("flags a queued review with no live lease and no pg-boss job", async () => {
@@ -418,7 +404,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         features: { ...makeTestConfig().features, commitStatus: true },
       });
       const { id, resourceKey } = await insertAgedQueuedWork({ type: workType });
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "synthetic-integration-token",
         expiresAtTs: Date.now() + 60_000,
@@ -698,7 +684,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         [jobId, queue, JSON.stringify({ owner: OWNER, workItemId: id })],
       );
     }
-    const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+    const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
     const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
       token: "synthetic-integration-token",
       expiresAtTs: Date.now() + 60_000,
@@ -1039,7 +1025,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         "UPDATE agent_work_items SET status = 'running', started_at = created_at WHERE id = $1",
         [id],
       );
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "synthetic-integration-token",
         expiresAtTs: Date.now() + 60_000,
@@ -1167,7 +1153,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         "UPDATE agent_work_items SET status = 'running', started_at = created_at WHERE id = $1",
         [id],
       );
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "synthetic-integration-token",
         expiresAtTs: Date.now() + 60_000,
@@ -1594,7 +1580,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         WHERE id = $1`,
       [id, workType, workType === "triage" ? "slash" : "auto"],
     );
-    const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+    const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
     const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
       token: "synthetic-integration-token",
       expiresAtTs: Date.now() + 60_000,
@@ -1799,7 +1785,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           WHERE id = $1`,
         [id, workType, workType === "triage" || workType === "ask" ? "slash" : "auto"],
       );
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "synthetic-integration-token",
         expiresAtTs: Date.now() + 60_000,
@@ -1940,7 +1926,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       const cfg = makeTestConfig({ features: { ...defaults.features, commitStatus: true } });
       const { id, resourceKey } = await insertAgedQueuedWork();
       await pool.query("UPDATE agent_work_items SET status = 'cancelled' WHERE id = $1", [id]);
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "synthetic-integration-token",
         expiresAtTs: Date.now() + 60_000,
@@ -2082,7 +2068,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           owner: OWNER,
           repo: "r",
         });
-        const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+        const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
         Object.defineProperty(fake.surface, "capabilities", {
           value: createReviewCapabilityPolicy({
             ...available,
@@ -2124,7 +2110,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           saveGithubCapabilityObservation,
           loadGithubCapabilityObservation,
           recordGithubCapabilityDenial,
-        } = await import("../../src/agentWork/githubCapabilityRepository.ts");
+        } = await import("../../src/agentWork/installationSurface.ts");
         const { availableInstallationCapabilities } =
           await import("../../src/github/installationCapabilities.ts");
         const availability = availableInstallationCapabilities({
@@ -2148,7 +2134,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           },
         });
         try {
-          const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+          const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
           vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
             token: "synthetic-integration-token",
             expiresAtTs: Date.now() + 60_000,
@@ -2192,7 +2178,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
                 `
             const { Pool } = await import("pg");
             const { productionInstallationSurface } = await import("./src/agentWork/installationSurface.ts");
-            const { reconcileLostRunningWork } = await import("./src/agentWork/lostRunningWork.ts");
+            const { reconcileLostRunningWork } = await import("./src/agentWork/workerHealth.ts");
             const { makeTestConfig } = await import("./test/helpers/config.ts");
             let tokenCalls = 0, surfaceCalls = 0;
             productionInstallationSurface.token = async () => { tokenCalls++; throw new Error("Denied token polling"); };
@@ -2275,7 +2261,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         "UPDATE agent_work_items SET status = 'running', started_at = created_at WHERE id = $1",
         [id],
       );
-      const fake = prSurface.createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "synthetic-integration-token",
         expiresAtTs: Date.now() + 60_000,

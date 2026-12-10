@@ -1,20 +1,26 @@
-vi.mock("../src/review/findingIdentity/threadMutationLock.ts", () => ({
-  threadMutationLock: () => (apply: () => Promise<unknown>) => apply(),
-}));
+vi.mock("../src/review/findingMarker.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/review/findingMarker.ts")>();
+  return {
+    ...actual,
+    threadMutationLock: () => (apply: () => Promise<unknown>) => apply(),
+  };
+});
 vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/agentWork/publishOnce.ts")>();
-  const { createFakePublishRecords } = await import("../src/agentWork/fakePublishStore.ts");
+  const { createFakePublishRecords } = await import("./helpers/fakePublishStore.ts");
   const records = createFakePublishRecords(actual.publishStepSpecs);
   return {
     ...actual,
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
     createPublishContext: (
       client: import("pg").Pool | import("pg").PoolClient,
       identity: import("../src/agentWork/publishOnce.ts").PublicationIdentity,
     ) => actual.createPublishContext(client, identity, records),
   };
 });
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -33,10 +39,6 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
@@ -46,15 +48,17 @@ import {
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { makeReviewPayload } from "./helpers/reviewPayloadFactory.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 function configuredSummarySurface() {
   const bundle = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
   bundle.controls.setReviewComments(
-    [
-      [10, 41],
-      [20, 42],
-    ].map(([line, id]) => ({
+    (
+      [
+        [10, 41],
+        [20, 42],
+      ] as const
+    ).map(([line, id]) => ({
       id,
       inReplyToId: null,
       pullRequestReviewId: null,
@@ -97,7 +101,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => {
   const { createPublishRecordReadMock, createOwnVerdictCloseMock } =
-    await import("./helpers/publishReviewTestSetup.ts");
+    await import("./helpers/publishRecordMocks.ts");
   return {
     ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
     ...createPublishRecordReadMock(),
@@ -105,7 +109,7 @@ vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) =>
   };
 });
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", () => ({
   loadRenderableHeadCi: vi.fn(async () => ({
     summary: { status: "pending", headline: "⏳ Waiting for CI", failures: [] },
     version: 0,
@@ -114,19 +118,14 @@ vi.mock("../src/agentWork/ciProjection.ts", () => ({
 }));
 
 import * as verdictOwner from "../src/agentWork/reviewVerdict.ts";
-import { attachSummaryCommentCoordination } from "../src/review/publish/reviewSummaryComment.ts";
+import { attachSummaryCommentCoordination } from "../src/review/publish/reviewPublish.ts";
 import type { Pool, PoolClient } from "pg";
 import { publishReviewSummaryOnly } from "../src/review/publish/publishSummaryOnly.ts";
-import { publishCloseOutcomeReview } from "../src/review/publish/publishCloseOutcomeReview.ts";
-import { createReviewPublishSession } from "../src/review/publish/reviewPublishSession.ts";
-import { openReviewRecovery } from "../src/review/recovery/reviewRecovery.ts";
-import {
-  createReviewArtifactBinding,
-  parseReviewArtifactEnvelope,
-} from "../src/review/recovery/reviewArtifacts.ts";
+import { publishCloseOutcomeReview } from "../src/review/publish/reviewPublish.ts";
+import { createReviewPublishSession } from "../src/review/publish/reviewPublish.ts";
 
-function finding(line: number) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function finding(line: number): ReviewFinding {
+  return {
     severity: "P1",
     file: "src/a.ts",
     startLine: line,
@@ -134,7 +133,7 @@ function finding(line: number) {
     title: `Bug at line ${line}`,
     detail: `The code at line ${line} returns the wrong value.`,
     fixPrompt: `Fix src/a.ts line ${line}.`,
-  });
+  };
 }
 
 describe("publishReviewSummaryOnly", () => {
@@ -143,37 +142,8 @@ describe("publishReviewSummaryOnly", () => {
     vi.clearAllMocks();
   });
 
-  it("prepares final summary inputs and the summary-only ledger before the remote mutation", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000001",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "head",
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
-    const rows = new Map<string, unknown>();
-    const recovery = openReviewRecovery(binding, {
-      load: async (key) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async (envelope) => {
-        const parsed = parseReviewArtifactEnvelope(envelope);
-        if (!parsed) throw new Error("invalid");
-        rows.set(parsed.logicalKey, parsed);
-        return "stored";
-      },
-    });
+  it("renders partial coverage and unjudged specialists in the summary", async () => {
     const { surface, upsertProgressComment } = configuredSummarySurface();
-    upsertProgressComment.mockImplementation(async () => {
-      expect(rows.has("final-summary")).toBe(true);
-      expect(rows.has("decision/0/prepared")).toBe(true);
-      return { id: 2, updated: false };
-    });
     const item = finding(10);
     const ledger = createFindingLedger({
       accepted: [
@@ -197,7 +167,6 @@ describe("publishReviewSummaryOnly", () => {
       ctx: { owner: "o", repo: "r", prNumber: 1, headSha: "head", hasDescriptionReviewMap: false },
       prSurface: surface,
       findingInventory: completeFindingInventory(),
-      recovery,
     });
     await expect(
       publishReviewSummaryOnly(session, {
@@ -215,57 +184,18 @@ describe("publishReviewSummaryOnly", () => {
       summaryCommentId: 2,
       check: { conclusion: "failure", blockingCount: 1 },
     });
-    expect(parseReviewArtifactEnvelope(rows.get("final-summary"))?.artifact).toMatchObject({
-      inputs: {
-        kind: "summary",
-        ledger: {
-          threadCallCount: 9,
-          threadBudgetExhausted: true,
-          accepted: [expect.objectContaining({ reason: "budget" })],
-        },
-        coverage: { kind: "partial", failed: ["tests"], unjudged: ["quality"] },
-      },
-    });
-    expect(parseReviewArtifactEnvelope(rows.get("decision/0/settled"))?.artifact).toMatchObject({
-      remote: { githubId: 2 },
-    });
     const summaryBody = upsertProgressComment.mock.calls[0]?.[0];
     expect(summaryBody).toContain("Judgment did not finish for quality.");
     expect(summaryBody).toContain("All specialists ran except tests, not judged: quality.");
   });
 
-  it("names skipped tests in the summary and persists them on coverage", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000842",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "head",
-        mode: "review",
-      },
-      "c".repeat(64),
-    );
-    const rows = new Map<string, unknown>();
-    const recovery = openReviewRecovery(binding, {
-      load: async (key) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async (envelope) => {
-        const parsed = parseReviewArtifactEnvelope(envelope);
-        if (!parsed) throw new Error("invalid");
-        rows.set(parsed.logicalKey, parsed);
-        return "stored";
-      },
-    });
+  it("names skipped tests in the summary", async () => {
     const { surface, upsertProgressComment } = configuredSummarySurface();
     const session = createReviewPublishSession({
       cfg: makeTestConfig(),
       ctx: { owner: "o", repo: "r", prNumber: 1, headSha: "head", hasDescriptionReviewMap: false },
       prSurface: surface,
       findingInventory: completeFindingInventory(),
-      recovery,
     });
     await expect(
       publishReviewSummaryOnly(session, {
@@ -278,69 +208,6 @@ describe("publishReviewSummaryOnly", () => {
     expect(summaryBody).toContain(
       "Specialists ran with full coverage; tests skipped as not applicable.",
     );
-    expect(parseReviewArtifactEnvelope(rows.get("final-summary"))?.artifact).toMatchObject({
-      kind: "final_summary",
-      inputs: { kind: "summary", coverage: { kind: "full", skipped: ["tests"] } },
-    });
-  });
-
-  it("does not send a summary again after rejection settles stopped", async () => {
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId: "00000000-0000-4000-8000-000000000839",
-        resourceKey: "o/r#1",
-        owner: "o",
-        repo: "r",
-        prNumber: 1,
-        installationId: 1,
-        baseSha: "base",
-        headSha: "head",
-        mode: "review",
-      },
-      "b".repeat(64),
-    );
-    const rows = new Map<string, unknown>();
-    const store = {
-      load: async (key: string) => parseReviewArtifactEnvelope(rows.get(key)),
-      save: async (envelope: unknown) => {
-        const parsed = parseReviewArtifactEnvelope(envelope);
-        if (!parsed) throw new Error("invalid");
-        rows.set(parsed.logicalKey, parsed);
-        return "stored" as const;
-      },
-    };
-    const recovery = openReviewRecovery(binding, store);
-    const { surface, upsertProgressComment } = configuredSummarySurface();
-    upsertProgressComment.mockRejectedValueOnce(
-      Object.assign(new Error("GitHub rejected the review"), { status: 403 }),
-    );
-    const session = createReviewPublishSession({
-      cfg: makeTestConfig(),
-      ctx: { owner: "o", repo: "r", prNumber: 1, headSha: "head", hasDescriptionReviewMap: false },
-      prSurface: surface,
-      findingInventory: completeFindingInventory(),
-      recovery,
-    });
-    const payload = makeReviewPayload({ findings: [] });
-    const input = {
-      payload,
-      ledger: createFindingLedger(),
-      coverage: { kind: "full" as const },
-    };
-    await expect(publishReviewSummaryOnly(session, input)).rejects.toThrow(/rejected/);
-    expect(upsertProgressComment).toHaveBeenCalledTimes(1);
-    const decisions = await recovery.decisions();
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0]?.settled?.artifact).toMatchObject({
-      kind: "publication_settled",
-      outcome: "stopped",
-    });
-    expect(decisions[0]?.settled?.artifact).not.toHaveProperty("remote");
-    await expect(
-      publishReviewSummaryOnly(session, { ...input, recoveryDecision: decisions[0] }),
-    ).resolves.toEqual({ kind: "stopped", reason: "superseded" });
-    expect(upsertProgressComment).toHaveBeenCalledTimes(1);
-    expect(await openReviewRecovery(binding, store).decisions()).toHaveLength(1);
   });
 
   it("links placements to comments from every inline review batch", async () => {

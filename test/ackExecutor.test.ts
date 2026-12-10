@@ -30,11 +30,15 @@ import {
   GITHUB_REACTION_PLUS_ONE,
   REVIEW_SUMMARY_SENTINEL,
 } from "../src/settings/index.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import * as prSurfaceModule from "../src/github/prSurface.ts";
 
 let surfaceBundle = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
 
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
+  getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
+}));
 vi.mock("../src/github/installationToken.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/github/installationToken.ts")>()),
   mintInstallationToken: vi.fn(async () => ({
@@ -43,11 +47,8 @@ vi.mock("../src/github/installationToken.ts", async (importOriginal) => ({
     ttlMs: 3_600_000,
   })),
 }));
-
-vi.mock("../src/github/appAuth.ts", () => ({
-  getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
-}));
-vi.mock("../src/agentWork/githubCapabilityRepository.ts", () => ({
+vi.mock("../src/agentWork/githubCapabilitiesRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/githubCapabilitiesRepository.ts")>()),
   nextGithubCapabilityObservationGeneration: vi.fn(async () => "1"),
   recordGithubCapabilityDenial: vi.fn(async () => true),
   loadGithubCapabilityObservation: vi.fn(async () => ({
@@ -70,7 +71,8 @@ vi.mock("../src/agentWork/githubCapabilityRepository.ts", () => ({
   saveGithubCapabilityObservation: vi.fn(async () => true),
 }));
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>()),
   loadRenderableHeadCi: vi.fn(async () => ({
     summary: { status: "pending", headline: "⏳ Waiting for CI", failures: [] },
     version: 0,
@@ -78,13 +80,15 @@ vi.mock("../src/agentWork/ciProjection.ts", () => ({
   requestHeadCiProjection: vi.fn(async () => "skipped"),
 }));
 
-vi.mock("../src/agentWork/publishRecordRepository.ts", () => ({
+vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
   getSummaryCommentGithubId: vi.fn(async () => null),
   getProgressCommentOwner: vi.fn(async () => null),
   claimSummaryCommentCreation: vi.fn(async () => true),
 }));
 
-vi.mock("../src/agentWork/workItemStateRepository.ts", () => ({
+vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   getReviewQueuePosition: vi.fn(async () => null),
   getWorkItemCore: vi.fn(async () => ({
     id: "wi-1",
@@ -100,9 +104,8 @@ const summaryWrite = vi.hoisted(() =>
   })),
 );
 
-vi.mock("../src/review/publish/reviewSummaryComment.ts", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("../src/review/publish/reviewSummaryComment.ts")>();
+vi.mock("../src/review/publish/reviewPublish.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/review/publish/reviewPublish.ts")>();
   return {
     ...actual,
     createReviewSummaryComment: (
@@ -127,7 +130,8 @@ vi.mock("../src/review/publish/reviewSummaryComment.ts", async (importOriginal) 
   };
 });
 
-vi.mock("../src/agentWork/reviewVerdict.ts", () => ({
+vi.mock("../src/agentWork/reviewVerdict.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/reviewVerdict.ts")>()),
   closeReviewVerdictsForWorkItems: vi.fn(async () => undefined),
   reviewVerdict: vi.fn(() => ({
     pending: vi.fn(async () => 123),
@@ -136,11 +140,12 @@ vi.mock("../src/agentWork/reviewVerdict.ts", () => ({
   })),
 }));
 
-vi.mock("../src/evlog.ts", () => ({
+vi.mock("../src/evlog.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/evlog.ts")>()),
   logWarn: vi.fn(),
 }));
 
-import { loadRenderableHeadCi } from "../src/agentWork/ciProjection.ts";
+import { loadRenderableHeadCi } from "../src/agentWork/prHeadCiState.ts";
 import { getProgressCommentOwner } from "../src/agentWork/publishRecordRepository.ts";
 import {
   getReviewQueuePosition,
@@ -151,7 +156,7 @@ import { closeReviewVerdictsForWorkItems, reviewVerdict } from "../src/agentWork
 import {
   renderReviewProgressComment,
   renderReviewFailureNotice,
-} from "../src/review/run/progressComment.ts";
+} from "../src/review/run/reviewRender.ts";
 import {
   REVIEW_PROGRESS_QUEUE_LABEL,
   REVIEW_PROGRESS_QUEUED_NOTE,
@@ -167,15 +172,15 @@ import {
 import {
   loadGithubCapabilityObservation,
   saveGithubCapabilityObservation,
-} from "../src/agentWork/githubCapabilityRepository.ts";
+} from "../src/agentWork/installationSurface.ts";
 import { productionInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import { AppError } from "../src/errors/appError.ts";
 
 const cfg = makeTestConfig({ features: { ...makeTestConfig().features, commitStatus: false } });
 const pool = {} as Pool;
 
-function ackData() {
-  return ((pinnedReturn: AckJobData) => pinnedReturn)({
+function ackData(): AckJobData {
+  return {
     kind: "ack",
     installationId: 42,
     owner: "o",
@@ -186,7 +191,7 @@ function ackData() {
       { kind: "issueComment", commentId: 10 },
       { kind: "reviewComment", commentId: 20 },
     ],
-  });
+  };
 }
 
 describe("executeAckJob", () => {
@@ -783,8 +788,8 @@ describe("executeAckJob", () => {
         body: expect.stringContaining(REVIEW_PROGRESS_QUEUED_NOTE),
       }),
     );
-    const cancelOrder = vi.mocked(closeReviewVerdictsForWorkItems).mock.invocationCallOrder[0];
-    const progressOrder = vi.mocked(summaryWrite).mock.invocationCallOrder[0];
+    const cancelOrder = vi.mocked(closeReviewVerdictsForWorkItems).mock.invocationCallOrder[0]!;
+    const progressOrder = vi.mocked(summaryWrite).mock.invocationCallOrder[0]!;
     expect(cancelOrder).toBeLessThan(progressOrder);
   });
 

@@ -16,8 +16,7 @@ import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import { describe, expect, it, afterEach } from "vitest";
-import { runCodeModeScript } from "../src/agent/codemode/runScript.ts";
-import type { CodeModeCapabilityExecutors } from "../src/agent/codemode/types.ts";
+import type { AgentRunnerToolExecutor } from "../src/agent/providers.ts";
 import {
   buildWorkspaceTools,
   createGovernedReviewEvidenceReader,
@@ -28,13 +27,13 @@ import {
   READ_SPILL_FILENAME_PREFIX,
 } from "../src/agent/tools/readWorkspaceTextFile.ts";
 import { createAskPathGate } from "../src/agent/ask/askSafety.ts";
-import { formatCheckoutCoverageBlock } from "../src/prompts/orchestrator/context.ts";
+import { formatCheckoutCoverageBlock } from "../src/prompts/orchestratorPrompt.ts";
 import { createCachedPrDiffIndex } from "../src/prWorkspace/reviewDiffIndex.ts";
 import {
   type LocalPrWorkspace,
   prepareLocalPrWorkspace,
 } from "../src/prWorkspace/localPrWorkspace.ts";
-import { isTriageSearchPathAllowed } from "../src/agent/tools/pathPolicy.ts";
+import { isTriageSearchPathAllowed } from "../src/agent/tools/workspaceToolset.ts";
 import {
   buildCheckoutCoverage,
   gitGrepWorkspace,
@@ -51,19 +50,15 @@ import {
   LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
 } from "../src/settings/index.ts";
 import { createTestEvidenceLedger } from "./helpers/evidenceTestHelpers.ts";
-import {
-  hashNormalizedLineText,
-  recordDeliveredFileRead,
-} from "../src/review/findings/evidenceLedger.ts";
-import { loadCitedExcerpts } from "../src/review/orchestrator/judgmentExcerpts.ts";
+import { hashNormalizedLineText, recordDeliveredFileRead } from "../src/review/evidenceLedger.ts";
+import { loadCitedExcerpts } from "../src/review/orchestrator/orchestratorTools.ts";
 import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
-import { recordMarshalledEvidence } from "../src/agent/execution/marshal.ts";
-import { rankPathsByQuery } from "../src/prWorkspace/fff/workspaceSearch.ts";
+import { rankPathsByQuery } from "../src/prWorkspace/workspaceSearch.ts";
 import {
   buildSymbolIndex,
   querySymbolIndex,
   symbolIndexStatus,
-} from "../src/prWorkspace/symbolIndex.ts";
+} from "../src/prWorkspace/workspaceSearch.ts";
 import {
   type ListPullRequestFilesResult,
   type PullRequestFileEntry,
@@ -73,21 +68,21 @@ import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 import {
   buildTriageWorkspaceTools,
   createTriageWorkspaceToolState,
-} from "../src/agent/triage/triageWorkspaceTools.ts";
+} from "../src/agent/triage/triageRun.ts";
 import { type WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
 import { type BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 
 const exec = promisify(execFile);
 
-function testLimits(overrides: Partial<LocalWorkspaceToolLimits> = {}) {
-  return ((pinnedReturn: LocalWorkspaceToolLimits) => pinnedReturn)({
+function testLimits(overrides: Partial<LocalWorkspaceToolLimits> = {}): LocalWorkspaceToolLimits {
+  return {
     searchMaxFiles: 100,
     searchMaxTotalBytes: 1_000_000,
     maxFileBytes: 100_000,
     readResponseBytes: 8_000,
     diffResponseBytes: 4_000,
     ...overrides,
-  });
+  };
 }
 
 function mockWorkspace(
@@ -103,7 +98,7 @@ function mockWorkspace(
     lookupSymbol?: LocalPrWorkspace["reader"]["lookupSymbol"];
     getSymbolIndexStatus?: LocalPrWorkspace["reader"]["getSymbolIndexStatus"];
   },
-) {
+): LocalPrWorkspace {
   const paths = new Set(checkoutPaths);
   const privateGitDir = join(agentCwd, ".git");
   const changedFiles = overrides?.changedFiles ?? [
@@ -112,7 +107,7 @@ function mockWorkspace(
   const headSha = overrides?.headSha ?? "a".repeat(40);
   const checkoutMode = overrides?.checkoutMode ?? "full";
   const stats = overrides?.stats ?? { truncated: false, totalChanges: 1, fileCount: 1 };
-  return ((pinnedReturn: LocalPrWorkspace) => pinnedReturn)({
+  return {
     rootDir: agentCwd,
     privateGitDir,
     agentCwd,
@@ -151,7 +146,7 @@ function mockWorkspace(
       getSymbolIndexStatus: overrides?.getSymbolIndexStatus ?? (() => ({ available: false })),
     },
     cleanup: async () => {},
-  });
+  };
 }
 
 const FIRST_CHANGED_FILE_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -171,13 +166,11 @@ type ChangedFilePageView = {
   readonly warning?: string;
 };
 
-function changedPaths(count: number) {
-  return ((pinnedReturn: LocalPrChangedFile[]) => pinnedReturn)(
-    Array.from({ length: count }, (_, index) => ({
-      path: `src/file-${String(index).padStart(3, "0")}.ts`,
-      status: "modified",
-    })),
-  );
+function changedPaths(count: number): LocalPrChangedFile[] {
+  return Array.from({ length: count }, (_, index) => ({
+    path: `src/file-${String(index).padStart(3, "0")}.ts`,
+    status: "modified",
+  }));
 }
 
 function pageWorkspace(
@@ -418,16 +411,6 @@ describe("local workspace tools", () => {
       expect(JSON.stringify(out)).not.toContain("not this path");
       expect(ledger.snapshot()[0]?.contentHash).toBe(hashNormalizedLineText(expectedContent));
       expect(JSON.stringify(ledger.snapshot())).not.toContain(title);
-      recordMarshalledEvidence(out, {
-        tool: "readWorkspaceFile",
-        ledger,
-        headSha: "abc1234",
-      });
-      expect(
-        ledger
-          .snapshot()
-          .every((read) => read.contentHash === hashNormalizedLineText(expectedContent)),
-      ).toBe(true);
       expect(JSON.stringify(ledger.snapshot())).not.toContain(detail);
       const again = await executors.readWorkspaceFile?.({
         path: "src/admin.ts",
@@ -2155,14 +2138,17 @@ describe("local workspace tools", () => {
     }
   }
 
-  function prFileEntry(path: string, status: string, options: SetupOptions) {
+  function prFileEntry(
+    path: string,
+    status: string,
+    options: SetupOptions,
+  ): PullRequestFileEntry | null {
     const omitted = options.omittedPatchPaths?.includes(path) === true;
     const absent = options.absentPatchPaths?.includes(path) === true;
     const patch = options.patches?.[path];
     const previousFilename = options.previousFilenames?.[path];
-    if (patch == null && !omitted && !absent && status !== "removed")
-      return ((pinnedReturn: PullRequestFileEntry | null) => pinnedReturn)(null);
-    return ((pinnedReturn: PullRequestFileEntry | null) => pinnedReturn)({
+    if (patch == null && !omitted && !absent && status !== "removed") return null;
+    return {
       filename: path,
       status,
       additions: status === "removed" ? 0 : 1,
@@ -2171,7 +2157,7 @@ describe("local workspace tools", () => {
       ...(previousFilename ? { previousFilename } : {}),
       ...(omitted ? { patchOmitted: true } : {}),
       ...(patch != null && !omitted ? { patch } : {}),
-    });
+    };
   }
 
   describe("buildWorkspaceTools", () => {
@@ -2496,6 +2482,13 @@ describe("local workspace tools", () => {
           truncated: false,
           filtered: true,
         });
+
+        await expect(executors.readWorkspaceFile({ path: "package.json" })).rejects.toMatchObject({
+          code: "verification.sensitive_path_blocked",
+        });
+        await expect(
+          executors.getWorkspaceDiff({ path: ".github/workflows/ci.yml" }),
+        ).rejects.toMatchObject({ code: "verification.sensitive_path_blocked" });
       });
 
       it("matches literal punctuation and unusual filenames", async () => {
@@ -2735,77 +2728,6 @@ describe("local workspace tools", () => {
         });
       });
 
-      it.skipIf(process.platform !== "linux")(
-        "bounds matched-line reads independently of file size",
-        async () => {
-          const measurements = [];
-          for (const fileBytes of [1024 * 1024, 8 * 1024 * 1024]) {
-            const content =
-              `${"filler".padEnd(1023, "x")}\n`.repeat(fileBytes / 1024 - 1) +
-              "resourceNeedle at EOF\n";
-            const { workspace } = await setup(
-              Object.fromEntries(
-                Array.from({ length: 8 }, (_, index) => [`src/file-${index}.txt`, content]),
-              ),
-            );
-            await workspace.reader.grepLiteral({ query: "warmIndexMissing", maxResults: 20 });
-            for (const maxResults of [20, 5000]) {
-              const before = await readFile("/proc/self/io", "utf8");
-              const memoryBefore = process.memoryUsage();
-              const startedAt = performance.now();
-              const result = await workspace.reader.grepLiteral({
-                query: "resourceNeedle",
-                maxResults,
-                maxOutputBytes: 1_000_000,
-              });
-              const after = await readFile("/proc/self/io", "utf8");
-              const bytesRead =
-                Number(after.match(/^rchar: (\d+)/m)?.[1]) -
-                Number(before.match(/^rchar: (\d+)/m)?.[1]);
-              const measurement = {
-                benchmark: "pinned-search-materialization",
-                fileCount: 8,
-                fileBytes,
-                maxResults,
-                bytesRead,
-                elapsedMs: performance.now() - startedAt,
-                heapDelta: process.memoryUsage().heapUsed - memoryBefore.heapUsed,
-                rss: process.memoryUsage().rss,
-              };
-              measurements.push(measurement);
-              console.info(JSON.stringify(measurement));
-              expect(result.matches).toHaveLength(8);
-              expect(result.truncated).toBe(false);
-            }
-          }
-          for (const measurement of measurements) {
-            expect(measurement.bytesRead).toBeLessThan(2 * 1024 * 1024);
-          }
-        },
-      );
-
-      it.skipIf(process.platform !== "linux")(
-        "reuses a read chunk for dense nearby matches",
-        async () => {
-          const { workspace } = await setup({
-            "src/dense.txt": `${"denseNeedle".padEnd(127, "x")}\n`.repeat(8192),
-          });
-          await workspace.reader.grepLiteral({ query: "warmIndexMissing", maxResults: 20 });
-          const before = await readFile("/proc/self/io", "utf8");
-          const result = await workspace.reader.grepLiteral({
-            query: "denseNeedle",
-            maxResults: 200,
-          });
-          const after = await readFile("/proc/self/io", "utf8");
-          const bytesRead =
-            Number(after.match(/^rchar: (\d+)/m)?.[1]) -
-            Number(before.match(/^rchar: (\d+)/m)?.[1]);
-          expect(result.matches).toHaveLength(200);
-          expect(result.truncated).toBe(true);
-          expect(bytesRead).toBeLessThan(256 * 1024);
-        },
-      );
-
       it("ranks files by how many search terms they contain", async () => {
         const { workspace } = await setup({
           "src/a.ts": "renewLease();\nrenewLease();\n",
@@ -2916,42 +2838,6 @@ describe("local workspace tools", () => {
         await expect(
           executors.findFiles?.({ query: "Lease", maxResults: 2 }),
         ).resolves.toMatchObject({ truncated: true });
-      });
-
-      it("keeps searching with git grep when the fff host dies", async () => {
-        const { workspace } = await setup({
-          "src/a.ts": "export const hostNeedle = 1;\n",
-          "src/b.ts": "export const hostNeedle = 2;\n",
-        });
-        const { executors } = buildWorkspaceTools(workspace.reader, { limits: testLimits() });
-        const expected = {
-          matches: [
-            { path: "src/a.ts", line: 1, text: "export const hostNeedle = 1;" },
-            { path: "src/b.ts", line: 1, text: "export const hostNeedle = 2;" },
-          ],
-          truncated: false,
-          pathsSearched: 2,
-          filesScanned: 2,
-        };
-        await expect(executors.searchWorkspace?.({ query: "hostNeedle" })).resolves.toEqual(
-          expected,
-        );
-
-        const { stdout } = await exec("ps", ["-o", "pid=,args=", "--ppid", String(process.pid)]);
-        const hostPids = stdout
-          .split("\n")
-          .filter((line) => line.includes("prWorkspace/fff/host"))
-          .map((line) => Number.parseInt(line.trim(), 10));
-        expect(hostPids.length).toBeGreaterThan(0);
-        for (const pid of hostPids) process.kill(pid, "SIGKILL");
-
-        await expect(executors.searchWorkspace?.({ query: "hostNeedle" })).resolves.toEqual(
-          expected,
-        );
-        await expect(executors.findFiles?.({ query: "b.ts" })).resolves.toEqual({
-          paths: ["src/b.ts"],
-          truncated: false,
-        });
       });
 
       it("returns a deleted path's cached PR patch without requiring the file at head", async () => {
@@ -3089,34 +2975,10 @@ describe("local workspace tools", () => {
 
         const readGuest = async (
           label: string,
-          capabilities: CodeModeCapabilityExecutors,
+          capabilities: { readonly getWorkspaceDiff: AgentRunnerToolExecutor },
           requested: readonly { readonly case: string; readonly path: string }[],
         ) => {
-          const result = await runCodeModeScript({
-            executorKind: "in_process",
-            capabilities,
-            code: `
-              const cases = ${JSON.stringify(requested)};
-              const rows = [];
-              for (const item of cases) {
-                const result = await tools.getWorkspaceDiff({ path: item.path });
-                rows.push({
-                  surface: ${JSON.stringify(label)},
-                  case: item.case,
-                  availability: result.availability ?? null,
-                  reason: result.reason ?? null,
-                  currentPath: result.currentPath ?? null,
-                  diffLength: typeof result.diff === "string" ? result.diff.length : null,
-                  truncation: result.truncation ?? null,
-                });
-              }
-              rows
-            `,
-          });
-          expect(result.ok).toBe(true);
-          if (!result.ok) return [];
-          expect(result.toolCalls.every((call) => call.status === "completed")).toBe(true);
-          return result.output as Array<{
+          const rows: Array<{
             surface: string;
             case: string;
             availability: string | null;
@@ -3124,7 +2986,26 @@ describe("local workspace tools", () => {
             currentPath: string | null;
             diffLength: number | null;
             truncation: unknown;
-          }>;
+          }> = [];
+          for (const item of requested) {
+            const result = (await capabilities.getWorkspaceDiff({ path: item.path })) as {
+              availability?: string;
+              reason?: string | null;
+              currentPath?: string | null;
+              diff?: string;
+              truncation?: unknown;
+            };
+            rows.push({
+              surface: label,
+              case: item.case,
+              availability: result.availability ?? null,
+              reason: result.reason ?? null,
+              currentPath: result.currentPath ?? null,
+              diffLength: typeof result.diff === "string" ? result.diff.length : null,
+              truncation: result.truncation ?? null,
+            });
+          }
+          return rows;
         };
 
         const verification = await readGuest("verification", executors, cases);
@@ -3273,8 +3154,8 @@ describe("local workspace tools", () => {
 {
   const exec = promisify(execFile);
 
-  function findingThread(overrides: Partial<BotFindingThread> = {}) {
-    return ((pinnedReturn: BotFindingThread) => pinnedReturn)({
+  function findingThread(overrides: Partial<BotFindingThread> = {}): BotFindingThread {
+    return {
       rootCommentId: 101,
       lens: "review",
       path: "src/app.ts",
@@ -3284,11 +3165,14 @@ describe("local workspace tools", () => {
       humanReplies: [],
       threadUrl: "https://example.test/thread/101",
       ...overrides,
-    });
+    };
   }
 
-  function mockCheckout(dir: string, commitImpl?: WritablePrCheckout["commit"]) {
-    return ((pinnedReturn: WritablePrCheckout) => pinnedReturn)({
+  function mockCheckout(
+    dir: string,
+    commitImpl?: WritablePrCheckout["commit"],
+  ): WritablePrCheckout {
+    return {
       dir,
       reader: createWritableRepositoryReader(dir),
       headRef: "feature",
@@ -3302,10 +3186,10 @@ describe("local workspace tools", () => {
       push: async () => {},
       listCommittedShas: () => [],
       listCommittedDetails: () => [],
-    });
+    };
   }
 
-  async function initCheckout(files: Readonly<Record<string, string>>) {
+  async function initCheckout(files: Readonly<Record<string, string>>): Promise<string> {
     const root = await mkdtemp(join(tmpdir(), "triage-ws-tools-"));
     for (const [path, content] of Object.entries(files)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
@@ -3316,7 +3200,7 @@ describe("local workspace tools", () => {
     await exec("git", ["config", "user.name", "Test"], { cwd: root });
     await exec("git", ["add", "."], { cwd: root });
     await exec("git", ["commit", "-m", "seed"], { cwd: root });
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(root);
+    return root;
   }
 
   describe("triage read profile", () => {

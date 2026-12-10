@@ -11,12 +11,12 @@ import {
 } from "../../src/agentWork/prActorLease.ts";
 import * as repository from "../../src/agentWork/publishRecordRepository.ts";
 import * as evlog from "../../src/evlog.ts";
-import { createFakePrSurface } from "../../src/github/prSurface.ts";
-import { isKnownNoAcceptanceMutationError } from "../../src/github/mutationErrorContract.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
+import { isKnownNoAcceptanceMutationError } from "../../src/github/githubErrors.ts";
 import { publishOnce } from "../../src/agentWork/publishOnce.ts";
 import { fenceForEpoch } from "../../src/agentWork/writeFence.ts";
-import { createReviewSummaryComment } from "../../src/review/publish/reviewSummaryComment.ts";
-import { tickProgressComment } from "../../src/review/orchestrator/stubTick.ts";
+import { createReviewSummaryComment } from "../../src/review/publish/reviewPublish.ts";
+import { tickProgressComment } from "../../src/review/orchestrator/orchestratorRun.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../../src/review/reviewSchema.ts";
 import {
   createAskWorkItem,
@@ -26,7 +26,7 @@ import {
   createVerificationWorkItem,
   recordReviewLifecycleObservation,
 } from "../../src/agentWork/intake/workItemRepository.ts";
-import { acquireAutoWorkIntakeLock } from "../../src/agentWork/autoWorkEnqueue.ts";
+import { acquireAutoWorkIntakeLock } from "../../src/agentWork/intake/workItemRepository.ts";
 import { createReviewRescheduleWorkItem } from "../../src/agentWork/reviewReschedule.ts";
 import {
   getReviewQueuePosition,
@@ -83,7 +83,7 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
     await pool.query("DELETE FROM webhook_events WHERE event_name = $1", [EVENT]);
   });
 
-  async function acquireReviewLease(workItemId: string, resourceKey: string) {
+  async function acquireReviewLease(workItemId: string, resourceKey: string): Promise<number> {
     const acquisition = await acquirePrActorLease(pool, {
       resourceKey,
       workType: "review",
@@ -92,7 +92,7 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
       ttlSeconds: 900,
     });
     if (!acquisition.acquired) throw new Error(`expected lease acquisition for ${workItemId}`);
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(acquisition.leaseEpoch);
+    return acquisition.leaseEpoch;
   }
 
   it.each([
@@ -734,7 +734,7 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
                       "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))) AS blocked",
                       [pid],
                     )
-                  ).rows[0].blocked;
+                  ).rows[0]!.blocked;
                   return blocked || finished;
                 },
                 { timeout: 5000 },
@@ -1086,35 +1086,35 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
 
     const firstSamePrId = await inTransaction(pool, (client) =>
       createReviewWorkItem(client, {
-        webhookEventId: events[0],
+        webhookEventId: events[0]!,
         source: "auto",
         ref: makeRef(repo, 101),
       }),
     );
     const secondSamePrId = await inTransaction(pool, (client) =>
       createReviewWorkItem(client, {
-        webhookEventId: events[1],
+        webhookEventId: events[1]!,
         source: "auto",
         ref: makeRef(repo, 101),
       }),
     );
     const otherPrId = await inTransaction(pool, (client) =>
       createReviewWorkItem(client, {
-        webhookEventId: events[2],
+        webhookEventId: events[2]!,
         source: "auto",
         ref: makeRef(repo, 102),
       }),
     );
     const runningId = await inTransaction(pool, (client) =>
       createReviewWorkItem(client, {
-        webhookEventId: events[3],
+        webhookEventId: events[3]!,
         source: "auto",
         ref: makeRef(repo, 101),
       }),
     );
     const askInsert = await inTransaction(pool, (client) =>
       createAskWorkItem(client, {
-        webhookEventId: events[4],
+        webhookEventId: events[4]!,
         ref: makeRef(repo, 101),
         question: "queue noise?",
         replyTarget: { kind: "prConversation", prNumber: 101 },

@@ -1,21 +1,23 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
-import type { AiCapture } from "../analytics/posthogSink.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { createPostHogAiCapture, type AiCapture } from "../analytics/index.ts";
 import { isAppError } from "../errors/appError.ts";
 import { logWarn } from "../evlog.ts";
+import { createSecretRedactor } from "../security/redact.ts";
 import { type Config, SHUTDOWN_SETTLE_TIMEOUT_MS } from "../settings/index.ts";
 import { isPlainObject } from "../util/typeGuards.ts";
-import { createTraceRedactor, redactTraceValue } from "./content.ts";
 
 export const TRACE_EVENT_BYTES = 1024 * 1024;
-const MAX_QUEUED = 400;
-const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
-const RESERVE_QUEUED = 50;
-const RESERVE_QUEUED_BYTES = 64 * 1024;
-const METADATA_STRING_CHARS = 256;
-const FLUSH_MS = 500;
-const MARKER = "[trace content truncated]";
-const CONTENT_KEYS: ReadonlySet<string> = new Set([
+export const TRACE_CONTENT_TRUNCATED = "[trace content truncated]";
+export const TRACE_MESSAGE_CHARS = 8_192;
+export const TRACE_SYSTEM_CHARS = 24_576;
+export const TRACE_TOOL_STATE_CHARS = 16_384;
+export const TRACE_ERROR_CHARS = 2_000;
+export const TRACE_FINDING_CHARS = 500;
+export const TRACE_FINDING_LIMIT = 12;
+export const TRACE_LAST_TURNS = 6;
+
+const CONTENT_KEYS = new Set([
   "$ai_input",
   "$ai_output_choices",
   "$ai_tools",
@@ -25,6 +27,30 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export type TraceStatus = "ok" | "error" | "cancelled";
+
+export type PostHogPart =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "thinking"; readonly thinking: string }
+  | {
+      readonly type: "function";
+      readonly id: string;
+      readonly function: { readonly name: string; readonly arguments: unknown };
+    }
+  | { readonly type: "tool_result"; readonly tool_use_id: string; readonly content: string };
+
+export type PostHogMessage = {
+  readonly role: "system" | "user" | "assistant";
+  readonly content: string | readonly PostHogPart[];
+};
+
+export type FindingSnapshot = {
+  readonly file: string;
+  readonly title: string;
+  readonly severity?: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly detail?: string;
+};
 
 export type TraceDraft = {
   readonly event: "$ai_generation" | "$ai_span";
@@ -70,6 +96,19 @@ export type TraceWork = {
   readonly model: string;
 };
 
+export type TraceHandle = {
+  readonly executionId: string;
+  readonly workItemId: string | null;
+  readonly executionSpanId: string;
+  readonly provider: string;
+  readonly model: string;
+  addSecret(value: string | undefined): void;
+  redact(value: unknown): unknown;
+  emit(draft: TraceDraft): void;
+  fail(status: Exclude<TraceStatus, "ok">, errorCode: string): void;
+  closeOwnedExecution(): void;
+};
+
 type ExecutionState = {
   readonly executionId: string;
   readonly executionSpanId: string;
@@ -91,6 +130,176 @@ type ExecutionState = {
   truncated: number;
 };
 
+export const sha256Hex = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+export function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) || "";
+  } catch {
+    return TRACE_CONTENT_TRUNCATED;
+  }
+}
+
+export function boundText(
+  text: string,
+  limit: number,
+): { readonly text: string; readonly truncated: boolean } {
+  if (text.length <= limit) return { text, truncated: false };
+  const marker = `\n${TRACE_CONTENT_TRUNCATED}`;
+  return { text: `${text.slice(0, Math.max(0, limit - marker.length))}${marker}`, truncated: true };
+}
+
+function walkStrings(value: unknown, limit: number, depth: number, seen: WeakSet<object>): unknown {
+  if (typeof value === "string") return boundText(value, limit).text;
+  if (typeof value === "number" || typeof value === "boolean" || value == null) return value;
+  if (depth >= 8 || typeof value !== "object" || seen.has(value)) return TRACE_CONTENT_TRUNCATED;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => walkStrings(item, limit, depth + 1, seen));
+  if (!isPlainObject(value)) return TRACE_CONTENT_TRUNCATED;
+  return Object.fromEntries(
+    Object.entries(value).map(([k, v]) => [k, walkStrings(v, limit, depth + 1, seen)]),
+  );
+}
+
+export function boundTraceValue(value: unknown, stringLimit: number, totalLimit: number): unknown {
+  try {
+    const bounded = walkStrings(value, stringLimit, 0, new WeakSet());
+    const json = safeJson(bounded);
+    return json.length <= totalLimit ? bounded : boundText(json, totalLimit).text;
+  } catch {
+    return TRACE_CONTENT_TRUNCATED;
+  }
+}
+
+export function toPostHogOutputChoices(parts: readonly PostHogPart[]): unknown[] {
+  return parts.length === 0 ? [] : [{ role: "assistant", content: parts }];
+}
+
+export function findingSnapshots(value: unknown): FindingSnapshot[] {
+  const found: FindingSnapshot[] = [];
+  const visit = (current: unknown, depth: number, inFindings: boolean) => {
+    if (found.length >= TRACE_FINDING_LIMIT || depth > 8) return;
+    if (Array.isArray(current)) {
+      for (const item of current) {
+        if (
+          inFindings &&
+          isPlainObject(item) &&
+          typeof item.file === "string" &&
+          item.file.length > 0 &&
+          typeof item.title === "string" &&
+          item.title.length > 0 &&
+          (typeof item.severity === "string" || typeof item.startLine === "number")
+        ) {
+          found.push({
+            file: boundText(item.file, TRACE_FINDING_CHARS).text,
+            title: boundText(item.title, TRACE_FINDING_CHARS).text,
+            ...(typeof item.severity === "string" ? { severity: item.severity } : {}),
+            ...(typeof item.startLine === "number" ? { startLine: item.startLine } : {}),
+            ...(typeof item.endLine === "number" ? { endLine: item.endLine } : {}),
+            ...(typeof item.detail === "string"
+              ? { detail: boundText(item.detail, TRACE_FINDING_CHARS).text }
+              : {}),
+          });
+        } else {
+          visit(item, depth + 1, inFindings);
+        }
+      }
+      return;
+    }
+    if (!isPlainObject(current)) return;
+    for (const [key, item] of Object.entries(current)) {
+      visit(item, depth + 1, inFindings || key === "findings");
+    }
+  };
+  try {
+    visit(value, 0, false);
+  } catch {}
+  return found;
+}
+
+function walkRedact(value: unknown, redact: (s: string) => string, seen: WeakSet<object>): unknown {
+  if (typeof value === "string") return redact(value);
+  if (typeof value === "number" || typeof value === "boolean" || value == null) return value;
+  if (typeof value !== "object" || seen.has(value)) return TRACE_CONTENT_TRUNCATED;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => walkRedact(item, redact, seen));
+  if (isPlainObject(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, walkRedact(v, redact, seen)]),
+    );
+  }
+  const json = safeJson(value);
+  return json ? redact(json) : TRACE_CONTENT_TRUNCATED;
+}
+
+function metadataOnly(props: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { trace_content_dropped: true };
+  for (const [k, v] of Object.entries(props)) {
+    if (!CONTENT_KEYS.has(k)) {
+      out[k] = typeof v === "string" && v.length > 256 ? TRACE_CONTENT_TRUNCATED : v;
+    }
+  }
+  return out;
+}
+
+function buildProperties(
+  exec: ExecutionState,
+  draft: TraceDraft,
+  redact: (v: unknown) => unknown,
+): Record<string, unknown> {
+  const props: Record<string, unknown> = {
+    $ai_trace_id: exec.executionId,
+    $ai_session_id: exec.workItemId,
+    $ai_span_id: draft.spanId,
+    $ai_span_name: draft.spanName,
+    $ai_provider: draft.provider,
+    $ai_model: draft.model,
+    $ai_latency: draft.latencyMs / 1000,
+    $process_person_profile: false,
+    status: draft.status,
+    ...(draft.parentId != null ? { $ai_parent_id: draft.parentId } : {}),
+    ...(draft.ttftMs != null ? { $ai_time_to_first_token: draft.ttftMs / 1000 } : {}),
+    ...(draft.reasoningMs != null ? { reasoning_seconds: draft.reasoningMs / 1000 } : {}),
+    ...(draft.isError ? { $ai_is_error: true } : {}),
+    ...(draft.error != null ? { $ai_error: redact(draft.error) } : {}),
+    ...(draft.phase != null ? { phase: draft.phase } : {}),
+    ...(draft.role != null ? { session_role: draft.role } : {}),
+    ...(draft.specialist != null ? { specialist_id: draft.specialist } : {}),
+    ...(draft.inputTokens != null ? { $ai_input_tokens: draft.inputTokens } : {}),
+    ...(draft.outputTokens != null ? { $ai_output_tokens: draft.outputTokens } : {}),
+    ...(draft.cacheReadTokens != null ? { $ai_cache_read_tokens: draft.cacheReadTokens } : {}),
+    ...(draft.cacheWriteTokens != null ? { $ai_cache_write_tokens: draft.cacheWriteTokens } : {}),
+    ...(draft.cacheWrite1hTokens != null
+      ? { $ai_cache_write_1h_tokens: draft.cacheWrite1hTokens }
+      : {}),
+    ...(draft.totalTokens != null ? { $ai_total_tokens: draft.totalTokens } : {}),
+    ...(draft.costUsd != null && draft.costUsd > 0 ? { $ai_total_cost_usd: draft.costUsd } : {}),
+    ...(exec.owner != null ? { owner: exec.owner } : {}),
+    ...(exec.repo != null ? { repo: exec.repo } : {}),
+    ...(exec.prNumber != null ? { pr_number: exec.prNumber } : {}),
+    ...(exec.headSha != null ? { head_sha: exec.headSha } : {}),
+    ...(draft.input !== undefined ? { $ai_input: redact(draft.input) } : {}),
+    ...(draft.outputChoices !== undefined
+      ? { $ai_output_choices: redact(draft.outputChoices) }
+      : {}),
+    ...(draft.tools !== undefined ? { $ai_tools: redact(draft.tools) } : {}),
+    ...(draft.inputState !== undefined ? { $ai_input_state: redact(draft.inputState) } : {}),
+    ...(draft.outputState !== undefined ? { $ai_output_state: redact(draft.outputState) } : {}),
+    ...(draft.hostCalls !== undefined ? { codemode_host_calls: redact(draft.hostCalls) } : {}),
+  };
+  const extra = draft.extra == null ? undefined : redact(draft.extra);
+  if (isPlainObject(extra)) Object.assign(props, extra);
+  return props;
+}
+
+const context = new AsyncLocalStorage<ExecutionState>();
+
+const MAX_QUEUED = 400;
+const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
+const RESERVE_QUEUED = 50;
+const RESERVE_QUEUED_BYTES = 64 * 1024;
+const FLUSH_MS = 500;
+
 type QueuedEvent = {
   readonly event: string;
   readonly distinctId: string;
@@ -99,10 +308,116 @@ type QueuedEvent = {
   readonly reserve: boolean;
 };
 
-const context = new AsyncLocalStorage<ExecutionState>();
+function eventBytes(properties: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(properties));
+}
+
+function markerValue(value: unknown): string {
+  return typeof value === "string"
+    ? `${value.slice(0, 1024)}\n${TRACE_CONTENT_TRUNCATED}`
+    : TRACE_CONTENT_TRUNCATED;
+}
+
+function truncatePart(part: unknown): unknown {
+  if (!isPlainObject(part)) return part;
+  const next: Record<string, unknown> = { ...part };
+  for (const key of ["text", "thinking", "content", "arguments"]) {
+    const field = next[key];
+    if (typeof field === "string" && field.length > 2048) {
+      next[key] = `${field.slice(0, 2048)}\n${TRACE_CONTENT_TRUNCATED}`;
+    } else if (Array.isArray(field)) {
+      next[key] = field.slice(0, 8).map(truncatePart);
+    } else if (field != null && typeof field === "object") {
+      try {
+        const json = JSON.stringify(field);
+        if (json.length > 2048) next[key] = `${json.slice(0, 2048)}\n${TRACE_CONTENT_TRUNCATED}`;
+      } catch {
+        next[key] = TRACE_CONTENT_TRUNCATED;
+      }
+    }
+  }
+  if (isPlainObject(next.function)) next.function = truncatePart(next.function);
+  return next;
+}
+
+function elideInput(input: unknown): unknown {
+  if (!Array.isArray(input)) return markerValue(input);
+  const bounded = input.map((message) => {
+    if (!isPlainObject(message)) return markerValue(message);
+    const next: Record<string, unknown> = { ...message };
+    if (typeof next.content === "string") next.content = markerValue(next.content);
+    else if (Array.isArray(next.content)) next.content = next.content.slice(0, 8).map(truncatePart);
+    return next;
+  });
+  return bounded.length < 3
+    ? bounded
+    : [bounded[0], { role: "user", content: TRACE_CONTENT_TRUNCATED }, bounded[bounded.length - 1]];
+}
+
+function shrinkHostCalls(value: unknown): unknown {
+  if (!Array.isArray(value)) return markerValue(value);
+  return value.map((call) => {
+    if (!isPlainObject(call)) return call;
+    const next: Record<string, unknown> = { ...call };
+    for (const key of ["input", "output_preview"]) {
+      const field = next[key];
+      if (typeof field === "string" && field.length > 512) {
+        next[key] = `${field.slice(0, 512)}\n${TRACE_CONTENT_TRUNCATED}`;
+      }
+    }
+    return next;
+  });
+}
+
+function fitProperties(
+  properties: Record<string, unknown>,
+): { readonly properties: Record<string, unknown>; readonly bytes: number } | undefined {
+  let bytes = eventBytes(properties);
+  if (bytes <= TRACE_EVENT_BYTES) return { properties, bytes };
+  let next = properties;
+  const check = () => {
+    bytes = eventBytes(next);
+    return bytes <= TRACE_EVENT_BYTES ? { properties: next, bytes } : undefined;
+  };
+  if (next.$ai_input !== undefined) {
+    next = { ...next, $ai_input: elideInput(next.$ai_input) };
+    const hit = check();
+    if (hit) return hit;
+    next = { ...next, $ai_input: [{ role: "user", content: TRACE_CONTENT_TRUNCATED }] };
+    const hit2 = check();
+    if (hit2) return hit2;
+  }
+  if (next.codemode_host_calls !== undefined) {
+    next = { ...next, codemode_host_calls: shrinkHostCalls(next.codemode_host_calls) };
+    const hit = check();
+    if (hit) return hit;
+    next = { ...next, codemode_host_calls: TRACE_CONTENT_TRUNCATED };
+    const hit2 = check();
+    if (hit2) return hit2;
+  }
+  for (const key of ["$ai_tools", "$ai_input_state", "$ai_output_state"] as const) {
+    if (next[key] !== undefined) {
+      next = { ...next, [key]: TRACE_CONTENT_TRUNCATED };
+      const hit = check();
+      if (hit) return hit;
+    }
+  }
+  if (next.$ai_output_choices !== undefined) {
+    const choices = Array.isArray(next.$ai_output_choices)
+      ? next.$ai_output_choices.map(truncatePart)
+      : markerValue(next.$ai_output_choices);
+    next = { ...next, $ai_output_choices: choices };
+    const hit = check();
+    if (hit) return hit;
+  }
+  return undefined;
+}
 
 class TraceRecorder {
   private readonly redactor;
+  private capture: AiCapture | undefined;
+  private loading: Promise<AiCapture> | undefined;
+  private readonly loader: (() => Promise<AiCapture>) | undefined;
   private readonly queue: QueuedEvent[] = [];
   private queued = 0;
   private queuedBytes = 0;
@@ -111,53 +426,27 @@ class TraceRecorder {
   private flushing: Promise<void> | undefined;
   private closed = false;
   private readonly timer;
-  private resolvedCapture: AiCapture | undefined;
-  private readonly loadCapture: (() => Promise<AiCapture>) | undefined;
-  private loadingCapture: Promise<AiCapture> | undefined;
 
   constructor(cfg: Config, capture: AiCapture | (() => Promise<AiCapture>)) {
-    if (typeof capture === "function") {
-      this.loadCapture = capture;
-    } else {
-      this.resolvedCapture = capture;
-    }
-    this.redactor = createTraceRedactor(cfg);
+    this.redactor = createSecretRedactor(cfg);
+    if (typeof capture === "function") this.loader = capture;
+    else this.capture = capture;
     this.timer = setInterval(() => void this.flush(), FLUSH_MS);
     this.timer.unref();
-  }
-
-  private async ensureCapture() {
-    if (this.resolvedCapture !== undefined) return this.resolvedCapture;
-    if (this.loadingCapture === undefined) {
-      const loader = this.loadCapture;
-      if (loader === undefined) return undefined;
-      this.loadingCapture = loader()
-        .then((sink) => {
-          this.resolvedCapture = sink;
-          return sink;
-        })
-        .catch((error) => {
-          this.loadingCapture = undefined;
-          throw error;
-        });
-    }
-    return this.loadingCapture;
   }
 
   addSecret(value: string | undefined) {
     this.redactor.addSecret(value);
   }
 
-  redact(value: unknown) {
-    return ((pinnedReturn: unknown) => pinnedReturn)(
-      redactTraceValue(value, (text) => this.redactor.redact(text)),
-    );
+  redact(value: unknown): unknown {
+    return walkRedact(value, (s) => this.redactor.redact(s), new WeakSet());
   }
 
-  emit(execution: ExecutionState, draft: TraceDraft) {
+  emit(exec: ExecutionState, draft: TraceDraft) {
     if (this.closed) return;
     try {
-      const full = propertiesFor(execution, draft, (value) => this.redact(value));
+      const full = buildProperties(exec, draft, (v) => this.redact(v));
       const fitted = fitProperties(full);
       if (!fitted) {
         logWarn("agent_trace_event_degraded", { kind: draft.spanName, bytes: TRACE_EVENT_BYTES });
@@ -165,8 +454,9 @@ class TraceRecorder {
       let properties = fitted ? fitted.properties : metadataOnly(full);
       let degraded = fitted === undefined;
       let bytes = fitted ? fitted.bytes : eventBytes(properties);
+      const isExec = draft.spanName === "execution" && draft.parentId === null;
       const reserve = this.queued >= MAX_QUEUED || this.queuedBytes + bytes > MAX_QUEUED_BYTES;
-      if (reserve && !degraded && !isExecutionSpan(draft)) {
+      if (reserve && !degraded && !isExec) {
         logWarn("agent_trace_span_degraded", { kind: draft.spanName, bytes });
         properties = metadataOnly(properties);
         degraded = true;
@@ -178,15 +468,16 @@ class TraceRecorder {
           (this.reserveQueued >= RESERVE_QUEUED ||
             this.reserveBytes + bytes > RESERVE_QUEUED_BYTES))
       ) {
-        execution.dropped += 1;
+        exec.dropped += 1;
         logWarn("agent_trace_span_dropped", { kind: draft.spanName, bytes });
         return;
       }
-      if (degraded) execution.degraded += 1;
-      else if (fitted && fitted.properties !== full) execution.truncated += 1;
+      if (degraded) exec.degraded += 1;
+      else if (fitted && fitted.properties !== full) exec.truncated += 1;
       this.queue.push({
+        distinctId:
+          exec.installationId != null ? `installation:${exec.installationId}` : "pr-agent",
         event: draft.event,
-        distinctId: distinctId(execution),
         properties,
         bytes,
         reserve,
@@ -227,16 +518,16 @@ class TraceRecorder {
       else bytes += entry.bytes;
     }
     try {
-      const capture = await this.ensureCapture();
-      if (capture === undefined) return;
+      const sink = await this.resolveCapture();
+      if (!sink) return;
       for (const entry of batch) {
-        capture.capture({
+        sink.capture({
           distinctId: entry.distinctId,
           event: entry.event,
           properties: entry.properties,
         });
       }
-      await capture.flush();
+      await sink.flush();
     } catch {
       logWarn("agent_trace_send_failed", { count: batch.length });
     } finally {
@@ -249,6 +540,22 @@ class TraceRecorder {
     }
   }
 
+  private async resolveCapture(): Promise<AiCapture | undefined> {
+    if (this.capture !== undefined) return this.capture;
+    if (this.loading === undefined && this.loader !== undefined) {
+      this.loading = this.loader()
+        .then((sink) => {
+          this.capture = sink;
+          return sink;
+        })
+        .catch((error) => {
+          this.loading = undefined;
+          throw error;
+        });
+    }
+    return this.loading;
+  }
+
   async drain() {
     clearInterval(this.timer);
     this.closed = true;
@@ -259,10 +566,8 @@ class TraceRecorder {
         (async () => {
           await this.flushing;
           while (this.queue.length > 0) await this.flush();
-          const capture = this.resolvedCapture;
-          if (capture !== undefined) {
-            const remaining = Math.max(0, deadline - Date.now());
-            await capture.shutdown(remaining);
+          if (this.capture !== undefined) {
+            await this.capture.shutdown(Math.max(0, deadline - Date.now()));
           }
         })(),
         new Promise<void>((resolve) => {
@@ -283,161 +588,38 @@ class TraceRecorder {
 
 let recorder: TraceRecorder | undefined;
 
-export function initTraces(cfg: Config, capture?: AiCapture) {
-  if (cfg.runtime.role !== "worker")
-    return ((pinnedReturn: () => Promise<void>) => pinnedReturn)(async () => undefined);
+export function initTraces(cfg: Config, capture?: AiCapture): () => Promise<void> {
+  if (cfg.runtime.role !== "worker") return async () => undefined;
   const token = cfg.posthog.projectToken.trim();
-  if (!capture && token.length === 0)
-    return ((pinnedReturn: () => Promise<void>) => pinnedReturn)(async () => undefined);
+  if (!capture && token.length === 0) return async () => undefined;
   const previous = recorder;
-  recorder = undefined;
-  let active: TraceRecorder | undefined;
-  try {
-    active = new TraceRecorder(
-      cfg,
-      capture ??
-        (async () => {
-          const { createPostHogAiCapture } = await import("../analytics/posthogSink.ts");
-          return createPostHogAiCapture({ projectToken: token, host: cfg.posthog.host });
-        }),
-    );
-    recorder = active;
-  } catch {
-    logWarn("agent_trace_init_failed");
-  }
-  if (previous) void previous.drain().catch(() => logWarn("agent_trace_drain_failed"));
-  return ((pinnedReturn: () => Promise<void>) => pinnedReturn)(async () => {
-    if (recorder === active) recorder = undefined;
-    await active?.drain().catch(() => logWarn("agent_trace_drain_failed"));
-  });
-}
-
-export type TraceHandle = {
-  readonly executionId: string;
-  readonly workItemId: string | null;
-  readonly executionSpanId: string;
-  readonly provider: string;
-  readonly model: string;
-  addSecret(value: string | undefined): void;
-  redact(value: unknown): unknown;
-  emit(draft: TraceDraft): void;
-  fail(status: Exclude<TraceStatus, "ok">, errorCode: string): void;
-  closeOwnedExecution(): void;
-};
-
-export function openTraceSession(input: { readonly provider: string; readonly model: string }) {
-  const active = recorder;
-  if (!active) return ((pinnedReturn: TraceHandle | undefined) => pinnedReturn)(undefined);
-  const current = context.getStore();
-  const execution =
-    current ??
-    executionState({
-      executionId: randomUUID(),
-      workItemId: null,
-      provider: input.provider,
-      model: input.model,
-    });
-  const owned = current == null;
-  return ((pinnedReturn: TraceHandle | undefined) => pinnedReturn)(
-    handle(active, execution, input.provider, input.model, owned),
+  const active = new TraceRecorder(
+    cfg,
+    capture ?? (() => createPostHogAiCapture({ projectToken: token, host: cfg.posthog.host })),
   );
+  recorder = active;
+  if (previous) void previous.drain();
+  return async () => {
+    if (recorder === active) recorder = undefined;
+    await active.drain();
+  };
 }
 
-export function recordExecutionSpan(draft: Omit<TraceDraft, "provider" | "model" | "parentId">) {
-  const active = recorder;
-  const execution = context.getStore();
-  if (!active || !execution) return;
-  active.emit(execution, {
-    ...draft,
-    provider: execution.provider,
-    model: execution.model,
-    parentId: execution.executionSpanId,
-  });
-}
-
-export function annotateExecution(input: {
-  readonly extra: Readonly<Record<string, string | number | boolean | null>>;
-}) {
-  const execution = context.getStore();
-  if (!execution) return;
-  Object.assign(execution.annotations, input.extra);
-}
-
-export async function startWorkTrace<T>(work: TraceWork, run: () => Promise<T>) {
-  const active = recorder;
-  if (!active) return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(run());
-  const execution = executionState({
-    executionId: work.executionId,
-    workItemId: work.workItemId,
-    owner: work.owner,
-    repo: work.repo,
-    prNumber: work.prNumber,
-    headSha: work.headSha,
-    installationId: work.installationId,
-    provider: work.provider,
-    model: work.model,
-  });
-  try {
-    return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(await context.run(execution, run));
-  } catch (error) {
-    if (execution.status === "ok") {
-      execution.status = "error";
-      execution.errorCode = "execution_failed";
-      if (isAppError(error)) execution.errorDetail = { code: error.code, message: error.message };
-    }
-    throw error;
-  } finally {
-    active.emit(execution, executionDraft(execution));
-  }
-}
-
-function handle(
-  active: TraceRecorder,
-  execution: ExecutionState,
-  provider: string,
-  model: string,
-  owned: boolean,
-) {
-  return ((pinnedReturn: TraceHandle) => pinnedReturn)({
-    executionId: execution.executionId,
-    workItemId: execution.workItemId,
-    executionSpanId: execution.executionSpanId,
-    provider,
-    model,
-    addSecret(value) {
-      active.addSecret(value);
-    },
-    redact(value) {
-      return active.redact(value);
-    },
-    emit(draft) {
-      active.emit(execution, draft);
-    },
-    fail(status, errorCode) {
-      if (execution.status === "ok") {
-        execution.status = status;
-        execution.errorCode = errorCode;
-      }
-    },
-    closeOwnedExecution() {
-      if (!owned) return;
-      active.emit(execution, executionDraft(execution));
-    },
-  });
-}
-
-function executionState(input: {
-  readonly executionId: string;
-  readonly workItemId: string | null;
-  readonly owner?: string;
-  readonly repo?: string;
-  readonly prNumber?: number;
-  readonly headSha?: string;
-  readonly installationId?: number;
-  readonly provider: string;
-  readonly model: string;
-}) {
-  return ((pinnedReturn: ExecutionState) => pinnedReturn)({
+function makeExec(
+  input: Omit<
+    ExecutionState,
+    | "executionSpanId"
+    | "startedAt"
+    | "status"
+    | "errorCode"
+    | "errorDetail"
+    | "annotations"
+    | "dropped"
+    | "degraded"
+    | "truncated"
+  >,
+): ExecutionState {
+  return {
     ...input,
     executionSpanId: randomUUID(),
     startedAt: Date.now(),
@@ -448,249 +630,105 @@ function executionState(input: {
     dropped: 0,
     degraded: 0,
     truncated: 0,
-  });
+  };
 }
 
-function executionDraft(execution: ExecutionState) {
-  return ((pinnedReturn: TraceDraft) => pinnedReturn)({
+function execDraft(exec: ExecutionState): TraceDraft {
+  return {
     event: "$ai_span",
-    spanId: execution.executionSpanId,
+    spanId: exec.executionSpanId,
     parentId: null,
     spanName: "execution",
-    provider: execution.provider,
-    model: execution.model,
-    status: execution.status,
-    latencyMs: Date.now() - execution.startedAt,
-    ...(execution.status === "error"
-      ? { isError: true, error: execution.errorDetail ?? execution.errorCode ?? "error" }
+    provider: exec.provider,
+    model: exec.model,
+    status: exec.status,
+    latencyMs: Date.now() - exec.startedAt,
+    ...(exec.status === "error"
+      ? { isError: true, error: exec.errorDetail ?? exec.errorCode ?? "error" }
       : {}),
     extra: {
-      ...execution.annotations,
-      trace_events_dropped: execution.dropped,
-      trace_events_degraded: execution.degraded,
-      trace_events_truncated: execution.truncated,
+      ...exec.annotations,
+      trace_events_dropped: exec.dropped,
+      trace_events_degraded: exec.degraded,
+      trace_events_truncated: exec.truncated,
     },
+  };
+}
+
+export function openTraceSession(input: {
+  readonly provider: string;
+  readonly model: string;
+}): TraceHandle | undefined {
+  const active = recorder;
+  if (!active) return undefined;
+  const current = context.getStore();
+  const exec =
+    current ??
+    makeExec({
+      executionId: randomUUID(),
+      workItemId: null,
+      provider: input.provider,
+      model: input.model,
+    });
+  const owned = current == null;
+  return {
+    executionId: exec.executionId,
+    workItemId: exec.workItemId,
+    executionSpanId: exec.executionSpanId,
+    provider: input.provider,
+    model: input.model,
+    addSecret: (v) => {
+      active.addSecret(v);
+    },
+    redact: (v) => active.redact(v),
+    emit: (draft) => {
+      active.emit(exec, draft);
+    },
+    fail: (status, code) => {
+      if (exec.status === "ok") {
+        exec.status = status;
+        exec.errorCode = code;
+      }
+    },
+    closeOwnedExecution: () => {
+      if (owned) active.emit(exec, execDraft(exec));
+    },
+  };
+}
+
+export function recordExecutionSpan(draft: Omit<TraceDraft, "provider" | "model" | "parentId">) {
+  const active = recorder;
+  const exec = context.getStore();
+  if (!active || !exec) return;
+  active.emit(exec, {
+    ...draft,
+    provider: exec.provider,
+    model: exec.model,
+    parentId: exec.executionSpanId,
   });
 }
 
-function isExecutionSpan(draft: TraceDraft) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    draft.spanName === "execution" && draft.parentId === null,
-  );
+export function annotateExecution(input: {
+  readonly extra: Readonly<Record<string, string | number | boolean | null>>;
+}) {
+  const exec = context.getStore();
+  if (exec) Object.assign(exec.annotations, input.extra);
 }
 
-function distinctId(execution: ExecutionState) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    execution.installationId != null ? `installation:${execution.installationId}` : "pr-agent",
-  );
-}
-
-function propertiesFor(
-  execution: ExecutionState,
-  draft: TraceDraft,
-  redact: (value: unknown) => unknown,
-) {
-  const properties: Record<string, unknown> = {
-    $ai_trace_id: execution.executionId,
-    $ai_session_id: execution.workItemId,
-    $ai_span_id: draft.spanId,
-    $ai_span_name: draft.spanName,
-    $ai_provider: draft.provider,
-    $ai_model: draft.model,
-    $ai_latency: draft.latencyMs / 1000,
-    $process_person_profile: false,
-    status: draft.status,
-  };
-  if (draft.parentId != null) properties.$ai_parent_id = draft.parentId;
-  if (draft.ttftMs != null) properties.$ai_time_to_first_token = draft.ttftMs / 1000;
-  if (draft.reasoningMs != null) properties.reasoning_seconds = draft.reasoningMs / 1000;
-  if (draft.isError) properties.$ai_is_error = true;
-  if (draft.error != null) properties.$ai_error = redact(draft.error);
-  if (draft.phase != null) properties.phase = draft.phase;
-  if (draft.role != null) properties.session_role = draft.role;
-  if (draft.specialist != null) properties.specialist_id = draft.specialist;
-
-  assignCount(properties, "$ai_input_tokens", draft.inputTokens);
-  assignCount(properties, "$ai_output_tokens", draft.outputTokens);
-  assignCount(properties, "$ai_cache_read_tokens", draft.cacheReadTokens);
-  assignCount(properties, "$ai_cache_write_tokens", draft.cacheWriteTokens);
-  assignCount(properties, "$ai_cache_write_1h_tokens", draft.cacheWrite1hTokens);
-  assignCount(properties, "$ai_total_tokens", draft.totalTokens);
-  if (draft.costUsd != null && draft.costUsd > 0) properties.$ai_total_cost_usd = draft.costUsd;
-
-  if (execution.owner != null) properties.owner = execution.owner;
-  if (execution.repo != null) properties.repo = execution.repo;
-  if (execution.prNumber != null) properties.pr_number = execution.prNumber;
-  if (execution.headSha != null) properties.head_sha = execution.headSha;
-
-  if (draft.input !== undefined) properties.$ai_input = redact(draft.input);
-  if (draft.outputChoices !== undefined)
-    properties.$ai_output_choices = redact(draft.outputChoices);
-  if (draft.tools !== undefined) properties.$ai_tools = redact(draft.tools);
-  if (draft.inputState !== undefined) properties.$ai_input_state = redact(draft.inputState);
-  if (draft.outputState !== undefined) properties.$ai_output_state = redact(draft.outputState);
-  if (draft.hostCalls !== undefined) properties.codemode_host_calls = redact(draft.hostCalls);
-  const extra = draft.extra == null ? undefined : redact(draft.extra);
-  if (isPlainObject(extra)) Object.assign(properties, extra);
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(properties);
-}
-
-function assignCount(properties: Record<string, unknown>, key: string, value: number | undefined) {
-  if (value != null) properties[key] = value;
-}
-
-function eventBytes(properties: Record<string, unknown>) {
-  return ((pinnedReturn: number) => pinnedReturn)(Buffer.byteLength(JSON.stringify(properties)));
-}
-
-type FittedProperties = {
-  readonly properties: Record<string, unknown>;
-  readonly bytes: number;
-};
-
-function fitProperties(properties: Record<string, unknown>) {
-  let bytes = eventBytes(properties);
-  if (bytes <= TRACE_EVENT_BYTES)
-    return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({ properties, bytes });
-  let next = properties;
-  if (next.$ai_input !== undefined) {
-    next = { ...next, $ai_input: elideInput(next.$ai_input) };
-    bytes = eventBytes(next);
-    if (bytes <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-        properties: next,
-        bytes,
-      });
-    next = { ...next, $ai_input: [{ role: "user", content: MARKER }] };
-    bytes = eventBytes(next);
-    if (bytes <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-        properties: next,
-        bytes,
-      });
-  }
-  if (next.codemode_host_calls !== undefined) {
-    next = { ...next, codemode_host_calls: shrinkHostCalls(next.codemode_host_calls) };
-    bytes = eventBytes(next);
-    if (bytes <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-        properties: next,
-        bytes,
-      });
-    next = { ...next, codemode_host_calls: MARKER };
-    bytes = eventBytes(next);
-    if (bytes <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-        properties: next,
-        bytes,
-      });
-  }
-  if (next.$ai_tools !== undefined) {
-    next = { ...next, $ai_tools: MARKER };
-    bytes = eventBytes(next);
-    if (bytes <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-        properties: next,
-        bytes,
-      });
-  }
-  for (const key of ["$ai_input_state", "$ai_output_state"] as const) {
-    if (next[key] !== undefined) {
-      next = { ...next, [key]: MARKER };
-      bytes = eventBytes(next);
-      if (bytes <= TRACE_EVENT_BYTES)
-        return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-          properties: next,
-          bytes,
-        });
+export async function startWorkTrace<T>(work: TraceWork, run: () => Promise<T>): Promise<T> {
+  const active = recorder;
+  if (!active) return run();
+  const exec = makeExec(work);
+  try {
+    return await context.run(exec, run);
+  } catch (error) {
+    if (exec.status === "ok") {
+      exec.status = "error";
+      exec.errorCode = "execution_failed";
+      if (isAppError(error)) exec.errorDetail = { code: error.code, message: error.message };
     }
+    throw error;
+  } finally {
+    active.emit(exec, execDraft(exec));
   }
-  if (next.$ai_output_choices !== undefined) {
-    next = { ...next, $ai_output_choices: truncateChoices(next.$ai_output_choices) };
-    bytes = eventBytes(next);
-    if (bytes <= TRACE_EVENT_BYTES)
-      return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)({
-        properties: next,
-        bytes,
-      });
-  }
-  return ((pinnedReturn: FittedProperties | undefined) => pinnedReturn)(undefined);
-}
-
-function metadataOnly(properties: Record<string, unknown>) {
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(properties)) {
-    if (CONTENT_KEYS.has(key)) continue;
-    next[key] = typeof value === "string" && value.length > METADATA_STRING_CHARS ? MARKER : value;
-  }
-  next.trace_content_dropped = true;
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(next);
-}
-
-function elideInput(input: unknown) {
-  if (!Array.isArray(input)) return ((pinnedReturn: unknown) => pinnedReturn)(markerValue(input));
-  const bounded = input.map((message) => boundMessage(message));
-  if (bounded.length < 3) return ((pinnedReturn: unknown) => pinnedReturn)(bounded);
-  const head = bounded[0];
-  const tail = bounded[bounded.length - 1];
-  return ((pinnedReturn: unknown) => pinnedReturn)([head, { role: "user", content: MARKER }, tail]);
-}
-
-function boundMessage(message: unknown) {
-  if (!isPlainObject(message))
-    return ((pinnedReturn: unknown) => pinnedReturn)(markerValue(message));
-  const next: Record<string, unknown> = { ...message };
-  if (typeof next.content === "string") next.content = markerValue(next.content);
-  else if (Array.isArray(next.content)) next.content = next.content.slice(0, 8).map(truncatePart);
-  return ((pinnedReturn: unknown) => pinnedReturn)(next);
-}
-
-function markerValue(value: unknown) {
-  if (typeof value === "string")
-    return ((pinnedReturn: unknown) => pinnedReturn)(`${value.slice(0, 1024)}\n${MARKER}`);
-  return ((pinnedReturn: unknown) => pinnedReturn)(MARKER);
-}
-
-function shrinkHostCalls(value: unknown) {
-  if (!Array.isArray(value)) return ((pinnedReturn: unknown) => pinnedReturn)(markerValue(value));
-  return ((pinnedReturn: unknown) => pinnedReturn)(
-    value.map((call) => {
-      if (!isPlainObject(call)) return call;
-      const next: Record<string, unknown> = { ...call };
-      for (const key of ["input", "output_preview"]) {
-        const field = next[key];
-        if (typeof field === "string" && field.length > 512) {
-          next[key] = `${field.slice(0, 512)}\n${MARKER}`;
-        }
-      }
-      return next;
-    }),
-  );
-}
-
-function truncateChoices(value: unknown) {
-  if (!Array.isArray(value)) return ((pinnedReturn: unknown) => pinnedReturn)(markerValue(value));
-  return ((pinnedReturn: unknown) => pinnedReturn)(value.map((choice) => truncatePart(choice)));
-}
-
-function truncatePart(part: unknown) {
-  if (!isPlainObject(part)) return ((pinnedReturn: unknown) => pinnedReturn)(part);
-  const next: Record<string, unknown> = { ...part };
-  for (const key of ["text", "thinking", "content", "arguments"]) {
-    const field = next[key];
-    if (typeof field === "string" && field.length > 2048) {
-      next[key] = `${field.slice(0, 2048)}\n${MARKER}`;
-    } else if (Array.isArray(field)) {
-      next[key] = field.slice(0, 8).map((item) => truncatePart(item));
-    } else if (field != null && typeof field === "object") {
-      try {
-        const json = JSON.stringify(field);
-        if (json.length > 2048) next[key] = `${json.slice(0, 2048)}\n${MARKER}`;
-      } catch {
-        next[key] = MARKER;
-      }
-    }
-  }
-  if (isPlainObject(next.function)) next.function = truncatePart(next.function);
-  return ((pinnedReturn: unknown) => pinnedReturn)(next);
 }

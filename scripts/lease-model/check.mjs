@@ -226,7 +226,7 @@ function checkAnchors() {
   const body = sliceExport(publish, "async function publishOnceBody");
   requireOrder("publishOnceBody", body, [
     "findInFlightMutatingIntent(",
-    "recoverAfterMutatingWithoutResult(params, inFlight),",
+    "recoverAfterMutatingWithoutResult(params, inFlight)",
     "[OPERATION_INTENT_MUTATING_KEY]: true,",
     "const result = await params.mutate();",
   ]);

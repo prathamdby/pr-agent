@@ -1,5 +1,5 @@
-import { decodeProgressComment } from "../../github/prSurfaceResults.ts";
-import { emitWorkSpan } from "../../agent/runtime/agentEventSink.ts";
+import { decodeProgressComment } from "../../github/prSurfaceMutation.ts";
+import { emitWorkSpan } from "../../agent/runtime/agentEvents.ts";
 import { publishSpanFromContext } from "../../analytics/workSpan.ts";
 import { AppError } from "../../errors/appError.ts";
 import {
@@ -8,7 +8,7 @@ import {
   reviewSummaryOperationKey,
   publishOnce,
 } from "../../agentWork/publishOnce.ts";
-import { loadRenderableHeadCi, requestHeadCiProjection } from "../../agentWork/ciProjection.ts";
+import { loadRenderableHeadCi, requestHeadCiProjection } from "../../agentWork/prHeadCiState.ts";
 import {
   closeOutcomeForCoverage,
   reviewVerdict,
@@ -16,13 +16,11 @@ import {
 } from "../../agentWork/reviewVerdict.ts";
 import { logDebug, logWarn } from "../../evlog.ts";
 import type { PrReviewComment } from "../../github/prSurface.ts";
-import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
-import { publicationAttemptRejected } from "../../github/reviewErrors.ts";
-import { recoverMarkedProgressComment } from "../../github/recoverPrSurfaceMutation.ts";
-import { tryPublishCloseOutcomeReview } from "./publishCloseOutcomeReview.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
+import { recoverMarkedProgressComment } from "../../github/prSurfaceMutation.ts";
+import { tryPublishCloseOutcomeReview } from "./reviewPublish.ts";
 import {
   carriedReaffirmedFindings,
-  createFindingLedger,
   decidingCoverageReason,
   type AcceptedPlacement,
   type FindingLedger,
@@ -35,32 +33,20 @@ import {
   labelsAlreadySynced,
   reviewLabelsFromPayload,
   syncReviewLabels,
-} from "../run/reviewLabels.ts";
+} from "../run/reviewRender.ts";
 import {
   renderReviewSummaryComment,
   type ReviewActionLineCoverage,
   type SummaryPlacement,
 } from "../run/reviewRender.ts";
-import { resolveReviewWallClockMs } from "../run/reviewRunFooter.ts";
+import { resolveReviewWallClockMs } from "../run/reviewRender.ts";
 import { snapshotReviewRunMetrics } from "../run/reviewRunMetrics.ts";
 import { REVIEW_SUMMARY_SENTINEL, type ReviewPayload } from "../reviewSchema.ts";
-import { createReviewSummaryComment } from "./reviewSummaryComment.ts";
-import type { PublishStopReason, ReviewPublishSession } from "./reviewPublishSession.ts";
-import { errorMessage } from "../../errors/errorMessage.ts";
-import {
-  settleRejectedPublication,
-  snapshotFindingLedger,
-  type RecoveryDecision,
-} from "../recovery/reviewRecovery.ts";
-import { getOperationIntent } from "../../agentWork/operationIntentRepository.ts";
-import { reviewArtifactInvalid } from "../recovery/reviewArtifacts.ts";
-import { validateReviewPayload } from "../findings/reviewFindingValidator.ts";
+import { createReviewSummaryComment } from "./reviewPublish.ts";
+import type { PublishStopReason, ReviewPublishSession } from "./reviewPublish.ts";
+import { errorMessage } from "../../errors/appError.ts";
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
-import {
-  buildFindingView,
-  findingCheck,
-  type FindingCheck,
-} from "../findingIdentity/findingLifecycle.ts";
+import { buildFindingView, findingCheck, type FindingCheck } from "../findingLifecycle.ts";
 
 export type PublishSummaryOnlyResult =
   | {
@@ -70,35 +56,20 @@ export type PublishSummaryOnlyResult =
     }
   | { readonly kind: "stopped"; readonly reason: PublishStopReason };
 
-function persistedCoverage(coverage: ReviewCoverage) {
-  const skipped =
-    coverage.kind !== "none" && coverage.skipped != null && coverage.skipped.length > 0
-      ? { skipped: [...coverage.skipped] }
-      : {};
-  if (coverage.kind === "full") return { kind: "full" as const, ...skipped };
-  if (coverage.kind === "none") return { kind: "none" as const, failed: [...coverage.failed] };
-  return {
-    kind: "partial" as const,
-    note: coverage.note,
-    ...(coverage.failed != null ? { failed: [...coverage.failed] } : {}),
-    ...(coverage.paths != null ? { paths: [...coverage.paths] } : {}),
-    ...(coverage.unjudged != null ? { unjudged: [...coverage.unjudged] } : {}),
-    ...skipped,
-  };
-}
-
-function actionLineCoverage(coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>) {
+function actionLineCoverage(
+  coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>,
+): ReviewActionLineCoverage {
   const skipped =
     coverage.skipped != null && coverage.skipped.length > 0
       ? { skipped: [...coverage.skipped] }
       : {};
   if (coverage.kind === "full")
-    return ((pinnedReturn: ReviewActionLineCoverage) => pinnedReturn)({
+    return {
       kind: "full",
       failed: [],
       ...skipped,
-    });
-  return ((pinnedReturn: ReviewActionLineCoverage) => pinnedReturn)({
+    };
+  return {
     kind: "partial",
     failed: coverage.failed ?? [],
     ...((coverage.paths?.length ?? 0) > 0 ? { unread: true as const } : {}),
@@ -106,52 +77,18 @@ function actionLineCoverage(coverage: Exclude<ReviewCoverage, { readonly kind: "
       ? { unjudged: [...coverage.unjudged] }
       : {}),
     ...skipped,
-  });
+  };
 }
 
 export async function publishReviewSummaryOnly(
   session: ReviewPublishSession,
-  requestedInput: {
+  input: {
     readonly payload: ReviewPayload;
     readonly ledger: FindingLedger;
     readonly coverage?: ReviewCoverage;
     readonly staleReview?: boolean;
-    readonly recoveryDecision?: RecoveryDecision;
   },
-) {
-  if (requestedInput.recoveryDecision == null) {
-    session.recovery?.throwIfPublicationUnresolved("publish_summary_failed");
-  } else if (
-    requestedInput.recoveryDecision.settled?.artifact.kind === "publication_settled" &&
-    requestedInput.recoveryDecision.settled.artifact.outcome === "stopped"
-  ) {
-    return ((pinnedReturn: PublishSummaryOnlyResult | Promise<PublishSummaryOnlyResult>) =>
-      pinnedReturn)({ kind: "stopped", reason: "superseded" });
-  }
-  const retained = session.recovery?.canReuseSummary()
-    ? await session.recovery.load("final-summary")
-    : null;
-  const saved =
-    retained?.artifact.kind === "final_summary" && retained.artifact.inputs?.kind === "summary"
-      ? { payload: retained.artifact.payload, inputs: retained.artifact.inputs }
-      : undefined;
-  const input = saved
-    ? {
-        ...requestedInput,
-        payload: saved.payload,
-        ledger: createFindingLedger(saved.inputs.ledger),
-        coverage: saved.inputs.coverage,
-        staleReview: saved.inputs.staleReview,
-      }
-    : requestedInput;
-  if (saved) {
-    const validation = validateReviewPayload({
-      payload: input.payload,
-      cachedDiffIndex: session.cachedDiffIndex,
-      enforceInlineAnchorValidation: false,
-    });
-    if (!validation.ok) reviewArtifactInvalid("saved_summary_validation");
-  }
+): Promise<PublishSummaryOnlyResult> {
   const coverage = input.coverage ?? { kind: "full" };
   if (coverage.kind === "none") {
     throw new AppError({
@@ -182,7 +119,7 @@ export async function publishReviewSummaryOnly(
       pr: session.ctx.prNumber,
     });
   }
-  const finishPublished = (summaryCommentId: number) => {
+  const finishPublished = (summaryCommentId: number): PublishSummaryOnlyResult => {
     if (session.agentEvents) {
       emitWorkSpan(
         session.agentEvents,
@@ -195,11 +132,11 @@ export async function publishReviewSummaryOnly(
         }),
       );
     }
-    return ((pinnedReturn: PublishSummaryOnlyResult) => pinnedReturn)({
+    return {
       kind: "published",
       summaryCommentId,
       check,
-    });
+    };
   };
   const { owner, repo, prNumber, headSha } = session.ctx;
   const mode = session.mode;
@@ -271,9 +208,7 @@ export async function publishReviewSummaryOnly(
   });
 
   const stopReason = await session.stopReason();
-  if (stopReason != null)
-    return ((pinnedReturn: PublishSummaryOnlyResult | Promise<PublishSummaryOnlyResult>) =>
-      pinnedReturn)({ kind: "stopped", reason: stopReason });
+  if (stopReason != null) return { kind: "stopped", reason: stopReason };
 
   let knownSummaryCommentRef: { id: number; url: string } | null = null;
   if (session.shouldLinkToSummary) {
@@ -302,31 +237,6 @@ export async function publishReviewSummaryOnly(
           reviewSummaryOperationKey(coordination.resourceKey, mode),
           coordination.workItemId,
         );
-  const inputs = saved?.inputs ?? {
-    kind: "summary" as const,
-    ledger: snapshotFindingLedger(input.ledger),
-    coverage: persistedCoverage(coverage),
-    staleReview: input.staleReview ?? false,
-    judgmentDegraded: session.recovery?.getJudgmentDegraded() ?? false,
-    briefFallback: session.recovery?.getBriefFallback() ?? false,
-  };
-  await session.recovery?.saveSummary(input.payload, inputs);
-  const recoveryDecision =
-    input.recoveryDecision ??
-    (await session.recovery?.prepare(
-      input.payload,
-      summaryOperationKey ?? `summary:${owner}/${repo}#${prNumber}`,
-      inputs,
-    )) ??
-    null;
-  if (input.recoveryDecision?.settled && summaryCoordination) {
-    const intent = await getOperationIntent(
-      summaryCoordination.pool,
-      summaryCoordination.workItemId,
-      summaryOperationKey ?? reviewSummaryOperationKey(summaryCoordination.resourceKey, mode),
-    );
-    if (!intent) reviewArtifactInvalid("settled_summary_receipt_missing");
-  }
   const summaryBodyForPublish =
     summaryOperationMarker == null ? summaryBody : `${summaryBody}\n${summaryOperationMarker}`;
   const runSummaryUpsert = () =>
@@ -366,18 +276,7 @@ export async function publishReviewSummaryOnly(
           isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
           mutate: runSummaryUpsert,
         });
-  let summary: Awaited<typeof summaryPromise>;
-  let currentLabels: Awaited<typeof labelsPromise>;
-  try {
-    [summary, currentLabels] = await Promise.all([summaryPromise, labelsPromise]);
-  } catch (error) {
-    if (recoveryDecision && publicationAttemptRejected(error)) {
-      await settleRejectedPublication(session.recovery, recoveryDecision, error);
-    } else if (recoveryDecision) {
-      session.recovery?.rememberUnresolvedPublication(error);
-    }
-    throw error;
-  }
+  const [summary, currentLabels] = await Promise.all([summaryPromise, labelsPromise]);
   if (ciPool != null) {
     await requestHeadCiProjection(
       session.boss,
@@ -405,7 +304,6 @@ export async function publishReviewSummaryOnly(
       }),
     },
   });
-  await session.recovery?.settle(recoveryDecision, summary.id);
   logDebug("review_published_summary", {
     mode,
     owner,
@@ -446,9 +344,7 @@ export async function publishReviewSummaryOnly(
     prNumber,
   });
 
-  if (!labelsAvailable)
-    return ((pinnedReturn: PublishSummaryOnlyResult | Promise<PublishSummaryOnlyResult>) =>
-      pinnedReturn)(finishPublished(summary.id));
+  if (!labelsAvailable) return finishPublished(summary.id);
   if (currentLabels instanceof Error) {
     logWarn("review_labels_fetch_failed", {
       mode,
@@ -457,8 +353,7 @@ export async function publishReviewSummaryOnly(
       pr: prNumber,
       message: currentLabels.message,
     });
-    return ((pinnedReturn: PublishSummaryOnlyResult | Promise<PublishSummaryOnlyResult>) =>
-      pinnedReturn)(finishPublished(summary.id));
+    return finishPublished(summary.id);
   }
   if (!Array.isArray(currentLabels)) {
     logWarn("review_labels_fetch_failed", {
@@ -468,8 +363,7 @@ export async function publishReviewSummaryOnly(
       pr: prNumber,
       message: `listPullRequestLabels returned non-array: ${String(currentLabels)}`,
     });
-    return ((pinnedReturn: PublishSummaryOnlyResult | Promise<PublishSummaryOnlyResult>) =>
-      pinnedReturn)(finishPublished(summary.id));
+    return finishPublished(summary.id);
   }
 
   const wantsCategoryLabel = dominantReviewCategory(input.payload.findings) != null;
@@ -532,8 +426,7 @@ export async function publishReviewSummaryOnly(
     }
   }
 
-  return ((pinnedReturn: PublishSummaryOnlyResult | Promise<PublishSummaryOnlyResult>) =>
-    pinnedReturn)(finishPublished(summary.id));
+  return finishPublished(summary.id);
 }
 
 type PublishedReviewComment = {
@@ -545,27 +438,24 @@ type PublishedReviewComment = {
 
 function publishedReviewComments(
   comments: readonly Pick<PrReviewComment, "path" | "line" | "id" | "htmlUrl">[],
-) {
-  return ((pinnedReturn: PublishedReviewComment[]) => pinnedReturn)(
-    comments
-      .flatMap((comment) =>
-        comment.path == null || comment.line == null
-          ? []
-          : [{ path: comment.path, line: comment.line, id: comment.id, url: comment.htmlUrl }],
-      )
-      .toSorted((a, b) => a.id - b.id),
-  );
+): PublishedReviewComment[] {
+  return comments
+    .flatMap((comment) =>
+      comment.path == null || comment.line == null
+        ? []
+        : [{ path: comment.path, line: comment.line, id: comment.id, url: comment.htmlUrl }],
+    )
+    .toSorted((a, b) => a.id - b.id);
 }
 
-function reviewCommentAnchorKey(path: string, line: number) {
-  return ((pinnedReturn: string) => pinnedReturn)(`${path}:${line}`);
+function reviewCommentAnchorKey(path: string, line: number): string {
+  return `${path}:${line}`;
 }
 
-function summaryPlacement(accepted: AcceptedPlacement) {
-  if (accepted.kind !== "summary_only")
-    return ((pinnedReturn: SummaryPlacement) => pinnedReturn)(accepted.placement);
+function summaryPlacement(accepted: AcceptedPlacement): SummaryPlacement {
+  if (accepted.kind !== "summary_only") return accepted.placement;
   const { finding } = accepted.placement;
-  return ((pinnedReturn: SummaryPlacement) => pinnedReturn)({
+  return {
     ...accepted.placement,
     findingRow: {
       id: accepted.findingId,
@@ -576,14 +466,13 @@ function summaryPlacement(accepted: AcceptedPlacement) {
       title: finding.title,
       ...(accepted.reopens != null ? { reopens: accepted.reopens } : {}),
     },
-  });
+  };
 }
 
-function reaffirmedSummaryPlacement(entry: ReaffirmedFinding) {
-  if (entry.heldBy !== "summary")
-    return ((pinnedReturn: SummaryPlacement) => pinnedReturn)(entry.placement);
+function reaffirmedSummaryPlacement(entry: ReaffirmedFinding): SummaryPlacement {
+  if (entry.heldBy !== "summary") return entry.placement;
   const { finding } = entry.placement;
-  return ((pinnedReturn: SummaryPlacement) => pinnedReturn)({
+  return {
     ...entry.placement,
     findingRow: {
       id: entry.id,
@@ -593,13 +482,13 @@ function reaffirmedSummaryPlacement(entry: ReaffirmedFinding) {
       line: finding.startLine,
       title: finding.title,
     },
-  });
+  };
 }
 
 function enrichPlacementsWithInlineCommentUrls(
   placements: readonly SummaryPlacement[],
   comments: readonly PublishedReviewComment[],
-) {
+): SummaryPlacement[] {
   const commentsByAnchor = new Map<string, PublishedReviewComment[]>();
   for (const comment of comments) {
     const key = reviewCommentAnchorKey(comment.path, comment.line);
@@ -610,17 +499,15 @@ function enrichPlacementsWithInlineCommentUrls(
 
   const anchorUseIndex = new Map<string, number>();
 
-  return ((pinnedReturn: SummaryPlacement[]) => pinnedReturn)(
-    placements.map((placement) => {
-      if (!placement.inlinePosted || placement.inlineLine == null) return placement;
-      const key = reviewCommentAnchorKey(placement.finding.file, placement.inlineLine);
-      const bucket = commentsByAnchor.get(key);
-      if (!bucket || bucket.length === 0) return placement;
-      const index = anchorUseIndex.get(key) ?? 0;
-      const comment = bucket[index];
-      if (!comment) return placement;
-      anchorUseIndex.set(key, index + 1);
-      return { ...placement, inlineCommentUrl: comment.url };
-    }),
-  );
+  return placements.map((placement) => {
+    if (!placement.inlinePosted || placement.inlineLine == null) return placement;
+    const key = reviewCommentAnchorKey(placement.finding.file, placement.inlineLine);
+    const bucket = commentsByAnchor.get(key);
+    if (!bucket || bucket.length === 0) return placement;
+    const index = anchorUseIndex.get(key) ?? 0;
+    const comment = bucket[index];
+    if (!comment) return placement;
+    anchorUseIndex.set(key, index + 1);
+    return { ...placement, inlineCommentUrl: comment.url };
+  });
 }

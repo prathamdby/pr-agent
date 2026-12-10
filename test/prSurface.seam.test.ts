@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.unmock("../src/github/ciStatus.ts");
 import { makeTestConfig } from "./helpers/config.ts";
 import type { PrSurface } from "../src/github/prSurface.ts";
-import { createFakePrSurface, createPrSurface } from "../src/github/prSurface.ts";
+import { createPrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { TOKEN_FRESHNESS_BUFFER_MS } from "../src/settings/index.ts";
 import { operationIntentMarker } from "../src/agentWork/publishOnce.ts";
 import {
@@ -15,19 +16,17 @@ const reviewPublishMocks = vi.hoisted(() => ({
   findReviewCheckRunByName: vi.fn(),
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   installationOctokit: vi.fn(),
   getAppBotIdentity: vi.fn(async () => ({ userId: 99, login: "pr-agent[bot]" })),
   mintInstallationAuth: vi.fn(),
 }));
 
-vi.mock("../src/github/installationToken.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/github/installationToken.ts")>();
-  return {
-    ...actual,
-    mintInstallationToken: vi.fn(),
-  };
-});
+vi.mock("../src/github/installationToken.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/installationToken.ts")>()),
+  mintInstallationToken: vi.fn(),
+}));
 
 vi.mock("../src/github/reviewPublish.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/github/reviewPublish.ts")>();
@@ -40,13 +39,12 @@ vi.mock("../src/github/reviewPublish.ts", async (importOriginal) => {
 
 import { installationOctokit } from "../src/github/appAuth.ts";
 
-function pageData(raw: unknown) {
-  if (Array.isArray(raw) || raw == null || typeof raw !== "object")
-    return ((pinnedReturn: unknown) => pinnedReturn)(raw);
-  if ("check_runs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.check_runs);
-  if ("workflow_runs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.workflow_runs);
-  if ("jobs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.jobs);
-  return ((pinnedReturn: unknown) => pinnedReturn)(raw);
+function pageData(raw: unknown): unknown {
+  if (Array.isArray(raw) || raw == null || typeof raw !== "object") return raw;
+  if ("check_runs" in raw) return raw.check_runs;
+  if ("workflow_runs" in raw) return raw.workflow_runs;
+  if ("jobs" in raw) return raw.jobs;
+  return raw;
 }
 
 async function paginateMock(

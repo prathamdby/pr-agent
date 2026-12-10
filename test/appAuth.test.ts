@@ -203,15 +203,13 @@ describe("installationOctokit", () => {
     "retains usable scoped auth with unknown access after metadata failure $status",
     async ({ status, message }) => {
       const cfg = makeTestConfig();
-      const lookupInstallation = vi.fn(async () =>
-        ((pinnedReturn: unknown | Promise<unknown>) => pinnedReturn)({
-          id: 42,
-          app_id: cfg.github.appId,
-          suspended_at: null,
-          repository_selection: "selected",
-          permissions: { contents: "read", pull_requests: "write" },
-        }),
-      );
+      const lookupInstallation = vi.fn(async (): Promise<unknown> => ({
+        id: 42,
+        app_id: cfg.github.appId,
+        suspended_at: null,
+        repository_selection: "selected",
+        permissions: { contents: "read", pull_requests: "write" },
+      }));
       const mintToken = vi.fn(async () => ({
         token: "cached",
         expiresAtTs: Date.now() + 3_600_000,
@@ -244,15 +242,13 @@ describe("installationOctokit", () => {
     { repository_selection: "unexpected" },
   ])("does not turn malformed metadata into denial or mint auth: %j", async (invalid) => {
     const cfg = makeTestConfig();
-    const lookupInstallation = vi.fn(async () =>
-      ((pinnedReturn: unknown | Promise<unknown>) => pinnedReturn)({
-        id: 42,
-        app_id: cfg.github.appId,
-        suspended_at: null,
-        repository_selection: "selected",
-        permissions: { contents: "read", pull_requests: "write" },
-      }),
-    );
+    const lookupInstallation = vi.fn(async (): Promise<unknown> => ({
+      id: 42,
+      app_id: cfg.github.appId,
+      suspended_at: null,
+      repository_selection: "selected",
+      permissions: { contents: "read", pull_requests: "write" },
+    }));
     const mintToken = vi.fn(async () => ({
       token: "cached",
       expiresAtTs: Date.now() + 3_600_000,
@@ -310,15 +306,13 @@ describe("installationOctokit", () => {
 
   it("uses a still-valid near-expiry cached token for unknown-access managed reads without refreshing", async () => {
     const cfg = makeTestConfig();
-    const lookupInstallation = vi.fn(async () =>
-      ((pinnedReturn: unknown | Promise<unknown>) => pinnedReturn)({
-        id: 42,
-        app_id: cfg.github.appId,
-        suspended_at: null,
-        repository_selection: "selected",
-        permissions: { contents: "read", pull_requests: "write" },
-      }),
-    );
+    const lookupInstallation = vi.fn(async (): Promise<unknown> => ({
+      id: 42,
+      app_id: cfg.github.appId,
+      suspended_at: null,
+      repository_selection: "selected",
+      permissions: { contents: "read", pull_requests: "write" },
+    }));
     const mintToken = vi.fn(async () => ({
       token: "cached",
       expiresAtTs: Date.now() + 10_000,

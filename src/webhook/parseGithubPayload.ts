@@ -1,25 +1,26 @@
+import crypto from "node:crypto";
 import * as v from "valibot";
-import { checkRunWebhookSchema, type CheckRunWebhookPayload } from "./payloads/checkRunEvent.ts";
-import {
-  checkSuiteWebhookSchema,
-  type CheckSuiteWebhookPayload,
-} from "./payloads/checkSuiteEvent.ts";
-import { issueCommentWebhookSchema } from "./payloads/issueCommentEvent.ts";
-import { pullRequestReviewCommentWebhookSchema } from "./payloads/pullRequestReviewCommentEvent.ts";
-import {
-  isApprovalReview,
-  pullRequestReviewWebhookSchema,
-} from "./payloads/pullRequestReviewEvent.ts";
-import { pullRequestWebhookSchema } from "./payloads/pullRequestEvent.ts";
-import { statusWebhookSchema, type StatusWebhookPayload } from "./payloads/statusEvent.ts";
-import { workflowRunWebhookSchema } from "./payloads/workflowRunEvent.ts";
-import type { IssueCommentWebhookPayload } from "./payloads/issueCommentEvent.ts";
-import type { PullRequestReviewCommentWebhookPayload } from "./payloads/pullRequestReviewCommentEvent.ts";
-import type { PullRequestReviewWebhookPayload } from "./payloads/pullRequestReviewEvent.ts";
-import type { PullRequestWebhookPayload } from "./payloads/pullRequestEvent.ts";
-import type { WorkflowRunWebhookPayload } from "./payloads/workflowRunEvent.ts";
 import { AppError } from "../errors/appError.ts";
 import { AUTOMATED_PR_ACTIONS } from "../settings/index.ts";
+import {
+  checkRunWebhookSchema,
+  checkSuiteWebhookSchema,
+  isApprovalReview,
+  issueCommentWebhookSchema,
+  pullRequestReviewCommentWebhookSchema,
+  pullRequestReviewWebhookSchema,
+  pullRequestWebhookSchema,
+  statusWebhookSchema,
+  workflowRunWebhookSchema,
+  type CheckRunWebhookPayload,
+  type CheckSuiteWebhookPayload,
+  type IssueCommentWebhookPayload,
+  type PullRequestReviewCommentWebhookPayload,
+  type PullRequestReviewWebhookPayload,
+  type PullRequestWebhookPayload,
+  type StatusWebhookPayload,
+  type WorkflowRunWebhookPayload,
+} from "./payloads.ts";
 
 type WebhookSchemaError = v.ValiError<v.GenericSchema | v.GenericSchemaAsync>;
 
@@ -42,148 +43,105 @@ export class WebhookParseError extends AppError {
 }
 
 export type ParsedGithubEvent =
-  | { name: "pull_request"; data: PullRequestWebhookPayload }
-  | { name: "pull_request_review"; data: PullRequestReviewWebhookPayload }
-  | { name: "issue_comment"; data: IssueCommentWebhookPayload }
+  | { readonly name: "pull_request"; readonly data: PullRequestWebhookPayload }
+  | { readonly name: "pull_request_review"; readonly data: PullRequestReviewWebhookPayload }
+  | { readonly name: "issue_comment"; readonly data: IssueCommentWebhookPayload }
   | {
-      name: "pull_request_review_comment";
-      data: PullRequestReviewCommentWebhookPayload;
+      readonly name: "pull_request_review_comment";
+      readonly data: PullRequestReviewCommentWebhookPayload;
     }
-  | { name: "workflow_run"; data: WorkflowRunWebhookPayload }
-  | { name: "workflow_run_started"; data: WorkflowRunWebhookPayload }
-  | { name: "check_suite"; data: CheckSuiteWebhookPayload }
-  | { name: "check_run"; data: CheckRunWebhookPayload }
-  | { name: "status"; data: StatusWebhookPayload }
-  | { name: "ignored"; data: unknown };
+  | { readonly name: "workflow_run"; readonly data: WorkflowRunWebhookPayload }
+  | { readonly name: "workflow_run_started"; readonly data: WorkflowRunWebhookPayload }
+  | { readonly name: "check_suite"; readonly data: CheckSuiteWebhookPayload }
+  | { readonly name: "check_run"; readonly data: CheckRunWebhookPayload }
+  | { readonly name: "status"; readonly data: StatusWebhookPayload }
+  | { readonly name: "ignored"; readonly data: unknown };
 
 const CHECK_RUN_ACTIONS = new Set(["created", "completed"]);
 
-function parseOrThrow<T>(eventName: string, schema: v.GenericSchema<unknown, T>, payload: unknown) {
+export function verifyGithubWebhookSignature(
+  secret: string,
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
+): boolean {
+  if (!signatureHeader?.startsWith("sha256=")) return false;
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", secret).update(rawBody).digest("hex"),
+    "utf8",
+  );
+  const received = Buffer.from(signatureHeader.slice("sha256=".length), "utf8");
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+}
+
+function parseOrThrow<T>(
+  eventName: string,
+  schema: v.GenericSchema<unknown, T>,
+  payload: unknown,
+): T {
   try {
-    return ((pinnedReturn: T) => pinnedReturn)(v.parse(schema, payload));
+    return v.parse(schema, payload);
   } catch (e) {
-    if (e instanceof v.ValiError) {
-      throw new WebhookParseError(e.message, eventName, e);
-    }
+    if (e instanceof v.ValiError) throw new WebhookParseError(e.message, eventName, e);
     throw e;
   }
 }
 
-function payloadAction(payload: unknown) {
-  if (payload == null || typeof payload !== "object")
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
+function payloadAction(payload: unknown): string | undefined {
+  if (payload == null || typeof payload !== "object") return undefined;
   const action = (payload as { action?: unknown }).action;
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(
-    typeof action === "string" ? action : undefined,
-  );
+  return typeof action === "string" ? action : undefined;
 }
 
-export function parseGithubPayload(eventName: string, payload: unknown) {
+export function parseGithubPayload(eventName: string, payload: unknown): ParsedGithubEvent {
+  const action = payloadAction(payload) ?? "";
   switch (eventName) {
     case "pull_request":
-      if (!AUTOMATED_PR_ACTIONS.has(payloadAction(payload) ?? "")) {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "pull_request",
-        data: parseOrThrow(eventName, pullRequestWebhookSchema, payload),
-      });
+      return AUTOMATED_PR_ACTIONS.has(action)
+        ? { name: "pull_request", data: parseOrThrow(eventName, pullRequestWebhookSchema, payload) }
+        : { name: "ignored", data: payload };
     case "pull_request_review": {
-      if (payloadAction(payload) !== "submitted") {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
+      if (action !== "submitted") return { name: "ignored", data: payload };
       const parsed = parseOrThrow(eventName, pullRequestReviewWebhookSchema, payload);
-      if (!isApprovalReview(parsed)) {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "pull_request_review",
-        data: parsed,
-      });
+      return isApprovalReview(parsed)
+        ? { name: "pull_request_review", data: parsed }
+        : { name: "ignored", data: payload };
     }
     case "issue_comment":
-      if (payloadAction(payload) !== "created") {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "issue_comment",
-        data: parseOrThrow(eventName, issueCommentWebhookSchema, payload),
-      });
+      return action === "created"
+        ? {
+            name: "issue_comment",
+            data: parseOrThrow(eventName, issueCommentWebhookSchema, payload),
+          }
+        : { name: "ignored", data: payload };
     case "pull_request_review_comment":
-      if (payloadAction(payload) !== "created") {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "pull_request_review_comment",
-        data: parseOrThrow(eventName, pullRequestReviewCommentWebhookSchema, payload),
-      });
+      return action === "created"
+        ? {
+            name: "pull_request_review_comment",
+            data: parseOrThrow(eventName, pullRequestReviewCommentWebhookSchema, payload),
+          }
+        : { name: "ignored", data: payload };
     case "workflow_run": {
-      const action = payloadAction(payload);
-      if (action !== "completed" && action !== "in_progress") {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
+      if (action !== "completed" && action !== "in_progress")
+        return { name: "ignored", data: payload };
       const data = parseOrThrow(eventName, workflowRunWebhookSchema, payload);
       if (action === "in_progress") {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)(
-          data.workflow_run.event === "pull_request"
-            ? { name: "workflow_run_started", data }
-            : { name: "ignored", data: payload },
-        );
+        return data.workflow_run.event === "pull_request"
+          ? { name: "workflow_run_started", data }
+          : { name: "ignored", data: payload };
       }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "workflow_run",
-        data,
-      });
+      return { name: "workflow_run", data };
     }
     case "check_suite":
-      if (payloadAction(payload) !== "completed") {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "check_suite",
-        data: parseOrThrow(eventName, checkSuiteWebhookSchema, payload),
-      });
+      return action === "completed"
+        ? { name: "check_suite", data: parseOrThrow(eventName, checkSuiteWebhookSchema, payload) }
+        : { name: "ignored", data: payload };
     case "check_run":
-      if (!CHECK_RUN_ACTIONS.has(payloadAction(payload) ?? "")) {
-        return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-          name: "ignored",
-          data: payload,
-        });
-      }
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "check_run",
-        data: parseOrThrow(eventName, checkRunWebhookSchema, payload),
-      });
+      return CHECK_RUN_ACTIONS.has(action)
+        ? { name: "check_run", data: parseOrThrow(eventName, checkRunWebhookSchema, payload) }
+        : { name: "ignored", data: payload };
     case "status":
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "status",
-        data: parseOrThrow(eventName, statusWebhookSchema, payload),
-      });
+      return { name: "status", data: parseOrThrow(eventName, statusWebhookSchema, payload) };
     default:
-      return ((pinnedReturn: ParsedGithubEvent) => pinnedReturn)({
-        name: "ignored",
-        data: payload,
-      });
+      return { name: "ignored", data: payload };
   }
 }

@@ -55,16 +55,16 @@ export type PullRequestBranchInfo = {
   readonly sameRepo: boolean;
 };
 
-export function pullRequestBranchInfo(pullRequest: PullRequestForFileList) {
-  return ((pinnedReturn: PullRequestBranchInfo) => pinnedReturn)({
+export function pullRequestBranchInfo(pullRequest: PullRequestForFileList): PullRequestBranchInfo {
+  return {
     headRef: pullRequest.head?.ref ?? "",
     sameRepo: pullRequest.head?.repo?.full_name === pullRequest.base?.repo?.full_name,
-  });
+  };
 }
 
-export function isPullRequestOpenAndUnmerged(pullRequest: PullRequestForFileList) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    pullRequest.state === "open" && pullRequest.merged === false && pullRequest.merged_at === null,
+export function isPullRequestOpenAndUnmerged(pullRequest: PullRequestForFileList): boolean {
+  return (
+    pullRequest.state === "open" && pullRequest.merged === false && pullRequest.merged_at === null
   );
 }
 
@@ -90,41 +90,31 @@ function resolvePatchForFile(
   rawPatch: string | undefined,
   state: PatchBudgetState,
   maxPatchBytes: number,
-) {
+): {
+  patch: string | undefined;
+  patchOmitted: true | undefined;
+  state: PatchBudgetState;
+  patchOmittedCountDelta: number;
+} {
   if (rawPatch == null) {
-    return ((pinnedReturn: {
-      patch: string | undefined;
-      patchOmitted: true | undefined;
-      state: PatchBudgetState;
-      patchOmittedCountDelta: number;
-    }) => pinnedReturn)({
+    return {
       patch: undefined,
       patchOmitted: undefined,
       state,
       patchOmittedCountDelta: 0,
-    });
+    };
   }
   if (state.patchCapReached) {
-    return ((pinnedReturn: {
-      patch: string | undefined;
-      patchOmitted: true | undefined;
-      state: PatchBudgetState;
-      patchOmittedCountDelta: number;
-    }) => pinnedReturn)({
+    return {
       patch: undefined,
       patchOmitted: true,
       state,
       patchOmittedCountDelta: 1,
-    });
+    };
   }
   const patchLen = Buffer.byteLength(rawPatch, "utf8");
   if (state.patchBytes + patchLen <= maxPatchBytes) {
-    return ((pinnedReturn: {
-      patch: string | undefined;
-      patchOmitted: true | undefined;
-      state: PatchBudgetState;
-      patchOmittedCountDelta: number;
-    }) => pinnedReturn)({
+    return {
       patch: rawPatch,
       patchOmitted: undefined,
       state: {
@@ -132,19 +122,14 @@ function resolvePatchForFile(
         patchBytes: state.patchBytes + patchLen,
       },
       patchOmittedCountDelta: 0,
-    });
+    };
   }
-  return ((pinnedReturn: {
-    patch: string | undefined;
-    patchOmitted: true | undefined;
-    state: PatchBudgetState;
-    patchOmittedCountDelta: number;
-  }) => pinnedReturn)({
+  return {
     patch: undefined,
     patchOmitted: true,
     state: { ...state, patchCapReached: true },
     patchOmittedCountDelta: 1,
-  });
+  };
 }
 
 export async function listPullRequestFilesPaginated(
@@ -154,7 +139,7 @@ export async function listPullRequestFilesPaginated(
   pullNumber: number,
   limits: ListPullRequestFilesLimits,
   pullRequest?: PullRequestForFileList,
-) {
+): Promise<ListPullRequestFilesResult> {
   const pull =
     pullRequest ??
     (
@@ -242,23 +227,22 @@ export async function listPullRequestFilesPaginated(
   }
   const warning = warnings.length > 0 ? warnings.join(" ") : undefined;
 
-  return ((pinnedReturn: ListPullRequestFilesResult | Promise<ListPullRequestFilesResult>) =>
-    pinnedReturn)({
+  return {
     files,
     truncated,
     omittedCountLowerBound,
     totalChanges,
     headSha,
     warning,
-  });
+  };
 }
 
 function mapGithubFile(
   file: GithubFile,
   patch: string | undefined,
   patchOmitted: true | undefined,
-) {
-  return ((pinnedReturn: PullRequestFileEntry) => pinnedReturn)({
+): PullRequestFileEntry {
+  return {
     filename: file.filename,
     status: file.status,
     additions: file.additions,
@@ -267,7 +251,7 @@ function mapGithubFile(
     ...(file.previous_filename ? { previousFilename: file.previous_filename } : {}),
     patch,
     ...(patchOmitted ? { patchOmitted } : {}),
-  });
+  };
 }
 
 export async function fetchPullRequestFiles(
@@ -278,10 +262,7 @@ export async function fetchPullRequestFiles(
   limits: ListPullRequestFilesLimits,
   pullRequest?: PullRequestForFileList,
   expiresAtTs?: number,
-) {
+): Promise<ListPullRequestFilesResult> {
   const octokit = installationOctokit(token, expiresAtTs);
-  return ((pinnedReturn: ListPullRequestFilesResult | Promise<ListPullRequestFilesResult>) =>
-    pinnedReturn)(
-    listPullRequestFilesPaginated(octokit, owner, repo, pullNumber, limits, pullRequest),
-  );
+  return listPullRequestFilesPaginated(octokit, owner, repo, pullNumber, limits, pullRequest);
 }

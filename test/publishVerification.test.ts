@@ -15,10 +15,12 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         ...actual.postgresPublishRecords,
         write: publicationWrites.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
 const recordPublishStep = publicationWrites.write;
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -37,20 +39,16 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/review/findingIdentity/threadMutationLock.ts", () => ({
-  threadMutationLock: () =>
-    ((
-      pinnedReturn: import("../src/review/findingIdentity/threadMutationLock.ts").ThreadMutationLock,
-    ) => pinnedReturn)((apply) => apply()),
+vi.mock("../src/review/findingMarker.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/findingMarker.ts")>()),
+  threadMutationLock: (): import("../src/review/findingMarker.ts").ThreadMutationLock => (apply) =>
+    apply(),
 }));
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
 import type { ReviewThreadResolution } from "../src/github/reviewThreadResolution.ts";
 import type { VerificationPayload } from "../src/review/triageSchema.ts";
 import {
@@ -62,7 +60,7 @@ import {
   injectVerificationFailureIntoCiCell,
   renderCiSummaryCell,
   renderVerificationFailureBlock,
-} from "../src/review/ci/ciSummaryCell.ts";
+} from "../src/review/ci.ts";
 import {
   publishTestPrSurface,
   resolveThreadIds,
@@ -77,24 +75,23 @@ import {
   operationIntentMarker,
   verificationObjectionAnswerOperationKey,
 } from "../src/agentWork/publishOnce.ts";
-import { renderObjectionAnswerMarker } from "../src/review/findingIdentity/findingMarker.ts";
+import { renderObjectionAnswerMarker } from "../src/review/findingMarker.ts";
 import type { FindingObjection } from "../src/review/run/reviewPriorFeedback.ts";
 import { AppError } from "../src/errors/appError.ts";
-import { findCompletedPublishRecordId } from "../src/agentWork/reconcilePendingIntents.ts";
+import { findCompletedPublishRecordId } from "../src/agentWork/publishRecordRepository.ts";
 
-vi.mock("../src/agentWork/ciProjection.ts", () => ({
-  requestHeadCiProjection: vi.fn().mockResolvedValue("enqueued"),
+vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
+  findCompletedPublishRecordId: vi.fn(async () => null),
 }));
 
-vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>();
-  return {
-    ...actual,
-    advancePrHeadCiRevisionForVerificationSignal: vi
-      .fn()
-      .mockResolvedValue({ version: 1, bumped: true }),
-  };
-});
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>()),
+  requestHeadCiProjection: vi.fn().mockResolvedValue("enqueued"),
+  advancePrHeadCiRevisionForVerificationSignal: vi
+    .fn()
+    .mockResolvedValue({ version: 1, bumped: true }),
+}));
 
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/agentWork/prActorLease.ts")>();
@@ -109,7 +106,7 @@ import { publishVerification } from "../src/agent/verification/publishVerificati
 import {
   clearVerificationFailureSignal,
   publishVerificationFailure,
-} from "../src/agent/verification/publishVerificationFailure.ts";
+} from "../src/agent/verification/publishVerification.ts";
 
 describe("verification failure projection transitions", () => {
   it("does not advance a new head when clearing a failure from an old head", () => {
@@ -131,8 +128,8 @@ describe("verification failure projection transitions", () => {
 const OBJECTION_UPDATED_AT = "2026-01-01T14:32:47Z";
 const ROOT_CREATED_AT = "2026-01-01T14:00:00Z";
 
-function findingObjection(overrides: Partial<FindingObjection> = {}) {
-  return ((pinnedReturn: FindingObjection) => pinnedReturn)({
+function findingObjection(overrides: Partial<FindingObjection> = {}): FindingObjection {
+  return {
     commentId: 50,
     createdAt: OBJECTION_UPDATED_AT,
     updatedAt: OBJECTION_UPDATED_AT,
@@ -141,7 +138,7 @@ function findingObjection(overrides: Partial<FindingObjection> = {}) {
     authorized: false,
     body: "The lock is held outside the write.",
     ...overrides,
-  });
+  };
 }
 
 function seedLiveObjection(updatedAt = OBJECTION_UPDATED_AT, body = findingObjection().body) {
@@ -181,10 +178,8 @@ function seedLiveObjection(updatedAt = OBJECTION_UPDATED_AT, body = findingObjec
   ]);
 }
 
-function objectionIntentMarker(updatedAt = OBJECTION_UPDATED_AT) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    operationIntentMarker(verificationObjectionAnswerOperationKey(1, 50, updatedAt), "wi"),
-  );
+function objectionIntentMarker(updatedAt = OBJECTION_UPDATED_AT): string {
+  return operationIntentMarker(verificationObjectionAnswerOperationKey(1, 50, updatedAt), "wi");
 }
 
 const thread = {
@@ -214,22 +209,24 @@ const thirdThread = {
   titleSnippet: "P1 · Unchanged path",
 } satisfies BotFindingThread;
 
-function pool(detail?: unknown) {
+function pool(detail?: unknown): Pool {
   const client = {
     query: vi.fn(async () => ({ rows: [] })),
     release: vi.fn(),
   };
-  return ((pinnedReturn: Pool) => pinnedReturn)({
+  return {
     query: vi.fn(async () => ({ rows: detail === undefined ? [] : [{ detail }] })),
     connect: vi.fn(async () => client),
-  } as unknown as Pool);
+  } as unknown as Pool;
 }
 
-function resolutionMap(entries: readonly [number, ReviewThreadResolution][]) {
-  return ((pinnedReturn: Map<number, ReviewThreadResolution>) => pinnedReturn)(new Map(entries));
+function resolutionMap(
+  entries: readonly [number, ReviewThreadResolution][],
+): Map<number, ReviewThreadResolution> {
+  return new Map(entries);
 }
 
-let controls: import("../src/github/fakePrSurface.ts").FakePrSurfaceControls;
+let controls: import("./helpers/fakePrSurface.ts").FakePrSurfaceControls;
 
 function baseParams(overrides: {
   readonly payload: VerificationPayload;
@@ -1529,7 +1526,10 @@ describe("publishVerification", () => {
 
 const HEAD_SHA = "a".repeat(40);
 
-function reviewSummaryBody(params: { readonly withCiCell: boolean; readonly headSha?: string }) {
+function reviewSummaryBody(params: {
+  readonly withCiCell: boolean;
+  readonly headSha?: string;
+}): string {
   const ci = params.withCiCell
     ? `<tr><td><strong>CI</strong></td><td>${renderCiSummaryCell({
         status: "passing",
@@ -1537,15 +1537,13 @@ function reviewSummaryBody(params: { readonly withCiCell: boolean; readonly head
         failures: [],
       })}</td></tr>`
     : "";
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [
-      REVIEW_SUMMARY_SENTINEL,
-      "",
-      `<table>${ci}</table>`,
-      "",
-      `<!-- pr-agent:review-meta headSha=${params.headSha ?? HEAD_SHA} lens=review stale=false -->`,
-    ].join("\n"),
-  );
+  return [
+    REVIEW_SUMMARY_SENTINEL,
+    "",
+    `<table>${ci}</table>`,
+    "",
+    `<!-- pr-agent:review-meta headSha=${params.headSha ?? HEAD_SHA} lens=review stale=false -->`,
+  ].join("\n");
 }
 
 type ConversationEdit = {
@@ -1554,7 +1552,7 @@ type ConversationEdit = {
   readonly body?: string;
 };
 
-function conversationEdits() {
+function conversationEdits(): ConversationEdit[] {
   const edits: ConversationEdit[] = [];
   for (const event of controls.events) {
     if (event.kind === "editComment") {
@@ -1563,7 +1561,7 @@ function conversationEdits() {
       edits.push({ kind: event.kind, body: event.body });
     }
   }
-  return ((pinnedReturn: ConversationEdit[]) => pinnedReturn)(edits);
+  return edits;
 }
 
 describe("publishVerificationFailure", () => {

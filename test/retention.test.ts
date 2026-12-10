@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
-import { runRetention } from "../src/agentWork/retention.ts";
+import { runRetention } from "../src/agentWork/workerHealth.ts";
 import { RETENTION_DELETE_BATCH_SIZE } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 

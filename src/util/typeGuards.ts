@@ -2,10 +2,8 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value != null && !Array.isArray(value);
 }
 
-export function nonEmptyString(value: unknown) {
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(
-    typeof value === "string" && value.length > 0 ? value : undefined,
-  );
+export function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {

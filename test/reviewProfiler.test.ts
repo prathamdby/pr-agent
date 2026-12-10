@@ -6,8 +6,8 @@ import {
 } from "../src/analytics/workCompleted.ts";
 import type { ReviewRunMetricsSnapshot } from "../src/review/run/reviewRunMetrics.ts";
 
-function snapshot(overrides: Partial<ReviewRunMetricsSnapshot> = {}) {
-  return ((pinnedReturn: ReviewRunMetricsSnapshot) => pinnedReturn)({
+function snapshot(overrides: Partial<ReviewRunMetricsSnapshot> = {}): ReviewRunMetricsSnapshot {
+  return {
     provider: "openai",
     model: "test",
     mode: "review",
@@ -35,16 +35,6 @@ function snapshot(overrides: Partial<ReviewRunMetricsSnapshot> = {}) {
     toolResultBytes: 0,
     toolResultCharacters: 0,
     modelTurnCount: 0,
-    codeModeCapHits: {
-      workspace_calls: 0,
-      pool_queue: 0,
-      pool_wait: 0,
-      cell_wall: 0,
-      guest_cpu: 0,
-      source_bytes: 0,
-      state_bytes: 0,
-      allocation: 0,
-    },
     promptBytes: 0,
     promptCharacters: 0,
     estimatedInputTokens: 0,
@@ -72,7 +62,7 @@ function snapshot(overrides: Partial<ReviewRunMetricsSnapshot> = {}) {
     generationMs: 0,
     tokenCoverage: "orchestrator_only",
     ...overrides,
-  });
+  };
 }
 
 describe("reviewWorkOutcome", () => {

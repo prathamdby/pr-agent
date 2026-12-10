@@ -18,9 +18,11 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         withoutNewer: mocks.withoutNewer,
         write: mocks.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -39,10 +41,7 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
 import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -90,11 +89,13 @@ const mocks = vi.hoisted(() => ({
   shouldSkipWork: vi.fn(),
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   getAppBotIdentity: mocks.getAppBotIdentity,
 }));
 
-vi.mock("../src/github/reviewThreadResolution.ts", () => ({
+vi.mock("../src/github/reviewThreadResolution.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/reviewThreadResolution.ts")>()),
   warnReviewThreadResolutionDegraded: vi.fn(),
 }));
 
@@ -106,12 +107,13 @@ vi.mock("../src/prWorkspace/writablePrCheckout.ts", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/agent/triage/triageRun.ts", () => ({
+vi.mock("../src/agent/triage/triageRun.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agent/triage/triageRun.ts")>()),
   runFullPrTriage: mocks.runFullPrTriage,
 }));
 
-vi.mock("../src/agent/triage/previewApproval.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/agent/triage/previewApproval.ts")>();
+vi.mock("../src/agent/triage/triageRender.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agent/triage/triageRender.ts")>();
   return { ...actual, replayPreviewHunks: mocks.replayPreviewHunks };
 });
 
@@ -123,7 +125,8 @@ vi.mock("../src/agent/triage/publishTriage.ts", async (importOriginal) => ({
   publishTriageReportOnly: mocks.publishTriageReportOnly,
 }));
 
-vi.mock("../src/agentWork/publishRecordRepository.ts", () => ({
+vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
   listTriageEligibleInlineReviews: mocks.listTriageEligibleInlineReviews,
 }));
 
@@ -136,7 +139,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
   };
 });
 
-import { createWorkDefinitions } from "../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import { makeTriageWorkItem } from "./helpers/agentWorkItems.ts";
 
@@ -1482,6 +1485,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
   ...(await importOriginal<typeof import("../src/agentWork/workItemStateRepository.ts")>()),
   shouldSkipWork: mocks.shouldSkipWork,
 }));
-vi.mock("../src/agentWork/prHeadCiState.ts", () => ({
+vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/agentWork/prHeadCiState.ts")>()),
   loadPrHeadCiState: vi.fn(async () => null),
 }));

@@ -17,7 +17,8 @@ const mocks = vi.hoisted(() => ({
   getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   getAppBotIdentity: mocks.getAppBotIdentity,
   installationOctokit: () => {
     const rest = {
@@ -56,7 +57,8 @@ vi.mock("../src/evlog.ts", async (importOriginal) => {
   return { ...actual, logDebug: mocks.logDebug };
 });
 
-vi.mock("../src/github/httpStatus.ts", () => ({
+vi.mock("../src/github/githubErrors.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/githubErrors.ts")>()),
   httpStatus: mocks.httpStatus,
 }));
 

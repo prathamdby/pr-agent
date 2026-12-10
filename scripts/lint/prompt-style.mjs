@@ -184,8 +184,7 @@ export default {
     const tool =
       file.startsWith("src/") &&
       (file.startsWith("src/agent/tools/") || /(?:Tool|Tools|Toolset|Schema)\.ts$/.test(file));
-    const catalogue = file === "src/agent/codemode/guestCatalogue.ts";
-    if (!prompt && !tool && !catalogue) return {};
+    if (!prompt && !tool) return {};
 
     function definition(identifier) {
       for (
@@ -244,9 +243,6 @@ export default {
             if (keepList.has(root.name)) collect(root.node, frozen, new Set());
           for (const root of roots)
             if (!keepList.has(root.name)) collect(root.node, literals, visited);
-        } else if (catalogue) {
-          for (const root of roots)
-            if (root.name === "renderExecuteDescription") collect(root.node, literals, visited);
         } else {
           const pending = [program];
           while (pending.length > 0) {

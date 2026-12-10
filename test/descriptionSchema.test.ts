@@ -4,7 +4,7 @@ import {
   coerceDescriptionPayloadInput,
   descriptionPayloadSchema,
 } from "../src/agent/description/descriptionSchema.ts";
-import { DESCRIPTION_PAYLOAD_BASE_EXAMPLE } from "../src/prompts/description/prompt.ts";
+import { DESCRIPTION_PAYLOAD_BASE_EXAMPLE } from "../src/prompts/featurePrompts.ts";
 
 describe("descriptionSchema", () => {
   it("accepts minimal valid payload", () => {

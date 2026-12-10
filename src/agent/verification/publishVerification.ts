@@ -1,14 +1,37 @@
+import type { PgBoss } from "pg-boss";
+import { errorMessage } from "../../errors/appError.ts";
+import { logWarn } from "../../evlog.ts";
+import type { PrConversationComment } from "../../github/prSurface.ts";
+import { parseReviewMetaFromCommentBody } from "../../review/run/reviewRender.ts";
+import {
+  LEGACY_REVIEW_SUMMARY_SENTINELS,
+  REVIEW_SUMMARY_SENTINEL,
+  VERIFICATION_FAILURE_END,
+  VERIFICATION_FAILURE_START,
+} from "../../settings/index.ts";
+import {
+  advancePrHeadCiRevisionForVerificationSignal,
+  isEffectiveVerificationSignalTransition,
+  requestHeadCiProjection,
+  type VerificationSignalPrior,
+} from "../../agentWork/prHeadCiState.ts";
+import {
+  clearVerificationFailureSignalFromLedger,
+  upsertVerificationFailureSignal,
+  type VerificationFailureSignal,
+} from "../../agentWork/verificationThreadLedger.ts";
+import { createPublishContext } from "../../agentWork/publishOnce.ts";
 import * as v from "valibot";
 import type { Pool } from "pg";
 import type { PrSurface } from "../../github/prSurface.ts";
-import { findCommentIdByMarker } from "../../github/prSurfaceHelpers.ts";
-import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
+import { findCommentIdByMarker } from "../../github/prSurface.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import type {
   ReviewThreadResolution,
   ReviewThreadSnapshot,
 } from "../../github/reviewThreadResolution.ts";
 import { logInfo } from "../../evlog.ts";
-import { redactReviewText } from "../../review/findings/reviewPublicOutput.ts";
+import { redactReviewText } from "../../review/findingPipeline.ts";
 import {
   renderPolicySuggestionForDismissed,
   type RepoPolicyResult,
@@ -16,15 +39,15 @@ import {
 import {
   appendRootResolutionReceipt,
   unpostedResolutionReceipt,
-} from "../../review/findingIdentity/resolutionReceipt.ts";
-import { threadMutationLock } from "../../review/findingIdentity/threadMutationLock.ts";
+} from "../../review/findingMarker.ts";
+import { threadMutationLock } from "../../review/findingMarker.ts";
 import type { BotFindingThread, FindingObjection } from "../../review/run/reviewPriorFeedback.ts";
 import {
   commentCarriesObjectionAnswer,
   isBotAuthor,
   renderObjectionAnswerMarker,
   withoutObjectionAnswerMarkers,
-} from "../../review/findingIdentity/findingMarker.ts";
+} from "../../review/findingMarker.ts";
 import type {
   VerificationObjectionDecision,
   VerificationPayload,
@@ -55,7 +78,7 @@ import {
 } from "../../agentWork/operationIntentRepository.ts";
 import { AppError, isAppError } from "../../errors/appError.ts";
 import { isRecord } from "../../util/typeGuards.ts";
-import type { VerificationDegradationReason } from "../../agentWork/verificationPublishGate.ts";
+import type { VerificationDegradationReason } from "../../agentWork/verificationThreadLedger.ts";
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
 
 type PublishVerificationParams = {
@@ -78,25 +101,21 @@ type PublishVerificationParams = {
   readonly leaseEpoch: number | null;
 };
 
-function withStubMarker(body: string, operationMarker?: string) {
+function withStubMarker(body: string, operationMarker?: string): string {
   const marked = body.includes(VERIFICATION_STUB_MARKER)
     ? body
     : `${VERIFICATION_STUB_MARKER}\n${body}`;
-  return ((pinnedReturn: string) => pinnedReturn)(
-    operationMarker == null || marked.includes(operationMarker)
-      ? marked
-      : `${marked}\n${operationMarker}`,
-  );
+  return operationMarker == null || marked.includes(operationMarker)
+    ? marked
+    : `${marked}\n${operationMarker}`;
 }
 
 function terminalSuccessStubBody(
   verdict: Extract<VerificationVerdict, { verdict: "fixed" | "already-resolved" }>,
   operationMarker?: string,
-) {
+): string {
   const label = verdict.verdict === "fixed" ? "Fixed" : "Already resolved";
-  return ((pinnedReturn: string) => pinnedReturn)(
-    withStubMarker(redactReviewText(`**Verification**: ${label}`), operationMarker),
-  );
+  return withStubMarker(redactReviewText(`**Verification**: ${label}`), operationMarker);
 }
 
 function dismissedReplyBody(
@@ -104,16 +123,14 @@ function dismissedReplyBody(
   thread: BotFindingThread,
   policyResult: RepoPolicyResult,
   operationMarker?: string,
-) {
+): string {
   const evidence = redactReviewText(`**Verification**: Dismissed - ${verdict.evidence}`);
   const suggestion = renderPolicySuggestionForDismissed({
     filePath: thread.path,
     dismissalEvidence: verdict.evidence,
     policyResult,
   });
-  return ((pinnedReturn: string) => pinnedReturn)(
-    withStubMarker(`${evidence}\n\nSuggested policy entry:\n\n${suggestion}`, operationMarker),
-  );
+  return withStubMarker(`${evidence}\n\nSuggested policy entry:\n\n${suggestion}`, operationMarker);
 }
 
 async function recoverVerificationMutation(params: {
@@ -131,7 +148,7 @@ async function recoverVerificationMutation(params: {
   readonly stubCommentId?: number;
   readonly threadNodeId?: string;
   readonly expectedBody: string;
-}) {
+}): Promise<OperationIntentRecovery<number | undefined>> {
   if (params.publishRecordId != null) {
     const { rows } = await params.pool.query<{ detail: unknown }>(
       `SELECT detail FROM publish_records WHERE id = $1 AND work_item_id = $2
@@ -150,11 +167,7 @@ async function recoverVerificationMutation(params: {
         requiresStub: params.requiresStub,
       })
     ) {
-      return ((
-        pinnedReturn:
-          | OperationIntentRecovery<number | undefined>
-          | Promise<OperationIntentRecovery<number | undefined>>,
-      ) => pinnedReturn)({ kind: "reconciled", value: receipt?.stubCommentId });
+      return { kind: "reconciled", value: receipt?.stubCommentId };
     }
   }
   const childEvidenceMatches =
@@ -249,22 +262,14 @@ async function recoverVerificationMutation(params: {
   if ((!stubProven || !resolved) && rows.length >= 16) {
     throw new Error("Verification child receipt recovery is capped");
   }
-  return ((
-    pinnedReturn:
-      | OperationIntentRecovery<number | undefined>
-      | Promise<OperationIntentRecovery<number | undefined>>,
-  ) => pinnedReturn)(
-    stubProven && resolved ? { kind: "reconciled", value: stubCommentId } : { kind: "absent" },
-  );
+  return stubProven && resolved ? { kind: "reconciled", value: stubCommentId } : { kind: "absent" };
 }
 
 function resolveStubCommentId(
   thread: BotFindingThread,
   state: VerificationThreadState | undefined,
-) {
-  return ((pinnedReturn: number | undefined) => pinnedReturn)(
-    state?.stubCommentId ?? thread.verificationStubCommentId,
-  );
+): number | undefined {
+  return state?.stubCommentId ?? thread.verificationStubCommentId;
 }
 
 async function createStubReply(params: {
@@ -272,7 +277,7 @@ async function createStubReply(params: {
   readonly prNumber: number;
   readonly thread: BotFindingThread;
   readonly body: string;
-}) {
+}): Promise<number> {
   const posted = await params.prSurface.replyAt(
     {
       kind: "inlineReviewThread",
@@ -281,17 +286,15 @@ async function createStubReply(params: {
     },
     params.body,
   );
-  return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(posted.commentId);
+  return posted.commentId;
 }
 
 async function updateStubReply(params: {
   readonly prSurface: PrSurface;
   readonly stubCommentId: number;
   readonly body: string;
-}) {
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(
-    params.prSurface.editReviewComment(params.stubCommentId, params.body),
-  );
+}): Promise<boolean> {
+  return params.prSurface.editReviewComment(params.stubCommentId, params.body);
 }
 
 async function upsertStubComment(params: {
@@ -300,17 +303,16 @@ async function upsertStubComment(params: {
   readonly thread: BotFindingThread;
   readonly stubCommentId: number | undefined;
   readonly body: string;
-}) {
+}): Promise<number> {
   if (params.stubCommentId != null) {
     const updated = await updateStubReply({
       prSurface: params.prSurface,
       stubCommentId: params.stubCommentId,
       body: params.body,
     });
-    if (updated)
-      return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(params.stubCommentId);
+    if (updated) return params.stubCommentId;
   }
-  return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(createStubReply(params));
+  return createStubReply(params);
 }
 
 async function persistThreadState(params: {
@@ -321,7 +323,7 @@ async function persistThreadState(params: {
   readonly rootCommentId: number;
   readonly state: VerificationThreadState;
   readonly leaseEpoch: number | null;
-}) {
+}): Promise<VerificationThreadLedger> {
   const next = upsertVerificationThreadState(params.ledger, params.rootCommentId, params.state);
   await saveVerificationThreadLedger(params.pool, {
     workItemId: params.workItemId,
@@ -329,8 +331,7 @@ async function persistThreadState(params: {
     ledger: next,
     leaseEpoch: params.leaseEpoch,
   });
-  return ((pinnedReturn: VerificationThreadLedger | Promise<VerificationThreadLedger>) =>
-    pinnedReturn)(next);
+  return next;
 }
 
 function terminalThreadState(
@@ -338,14 +339,14 @@ function terminalThreadState(
   lastVerdict: VerificationThreadState["lastVerdict"],
   lastHeadSha: string,
   stubCommentId?: number,
-) {
+): VerificationThreadState {
   const resolvedStubId = stubCommentId ?? prior?.stubCommentId;
-  return ((pinnedReturn: VerificationThreadState) => pinnedReturn)({
+  return {
     ...(resolvedStubId != null ? { stubCommentId: resolvedStubId } : {}),
     lastVerdict,
     lastHeadSha,
     terminal: true,
-  });
+  };
 }
 
 function verificationIntentDetail(
@@ -353,8 +354,8 @@ function verificationIntentDetail(
   threadRootCommentId: number,
   verdict: string,
   operationMarker: string,
-) {
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
+): Record<string, unknown> {
+  return {
     step: "verification_thread_actions",
     resourceKey: params.resourceKey,
     reviewLens: VERIFICATION_PUBLISH_LENS,
@@ -362,7 +363,7 @@ function verificationIntentDetail(
     verdict,
     operationMarker,
     headSha: params.headSha,
-  });
+  };
 }
 
 async function withVerificationThreadOperation(
@@ -376,7 +377,15 @@ async function withVerificationThreadOperation(
     readonly body: (marker: string) => string;
   },
   mutate: (operationMarker: string, accepted: () => void) => Promise<number | undefined>,
-) {
+): Promise<
+  Awaited<
+    | { readonly stubCommentId?: number; readonly completion: VerificationThreadCompletion }
+    | Promise<{
+        readonly stubCommentId?: number;
+        readonly completion: VerificationThreadCompletion;
+      }>
+  >
+> {
   const operationKey = verificationThreadOperationKey(verdict.threadRootCommentId);
   const operationMarker = operationIntentMarker(operationKey, params.workItemId);
   const retained = await getOperationIntent(params.pool, params.workItemId, operationKey);
@@ -459,14 +468,7 @@ async function withVerificationThreadOperation(
         childAccepted = true;
       }),
   });
-  return ((
-    pinnedReturn:
-      | { readonly stubCommentId?: number; readonly completion: VerificationThreadCompletion }
-      | Promise<{
-          readonly stubCommentId?: number;
-          readonly completion: VerificationThreadCompletion;
-        }>,
-  ) => pinnedReturn)({
+  return {
     ...(stubCommentId != null ? { stubCommentId } : {}),
     completion: {
       workItemId: params.workItemId,
@@ -477,7 +479,7 @@ async function withVerificationThreadOperation(
       ...(stubCommentId != null ? { stubCommentId } : {}),
       resolutionOutcome: requiresResolved ? "resolved" : "not_required",
     },
-  });
+  };
 }
 
 const VERIFICATION_REPLY_PREFIX = "**Verification reply**:";
@@ -505,69 +507,64 @@ type ObjectionPostResult = {
   readonly skippedIncomplete: number;
 };
 
-function objectionDecisionsFor(thread: BotFindingThread, payload: VerificationPayload) {
+function objectionDecisionsFor(
+  thread: BotFindingThread,
+  payload: VerificationPayload,
+): readonly VerificationObjectionDecision[] {
   const ids = new Set((thread.objections ?? []).map((objection) => objection.commentId));
-  return ((pinnedReturn: readonly VerificationObjectionDecision[]) => pinnedReturn)(
-    (payload.objectionDecisions ?? []).filter((decision) => ids.has(decision.commentId)),
-  );
+  return (payload.objectionDecisions ?? []).filter((decision) => ids.has(decision.commentId));
 }
 
-function notObjectionEntries(decisions: readonly VerificationObjectionDecision[]) {
-  return ((pinnedReturn: readonly VerificationObjectionJournalEntry[]) => pinnedReturn)(
-    decisions.flatMap((decision) =>
-      decision.decision === "not_objection"
-        ? [
-            {
-              commentId: decision.commentId,
-              updatedAt: decision.updatedAt,
-              decision: decision.decision,
-            },
-          ]
-        : [],
-    ),
+function notObjectionEntries(
+  decisions: readonly VerificationObjectionDecision[],
+): readonly VerificationObjectionJournalEntry[] {
+  return decisions.flatMap((decision) =>
+    decision.decision === "not_objection"
+      ? [
+          {
+            commentId: decision.commentId,
+            updatedAt: decision.updatedAt,
+            decision: decision.decision,
+          },
+        ]
+      : [],
   );
 }
 
 function mergeObjectionJournal(
   prior: readonly VerificationObjectionJournalEntry[] | undefined,
   journal: readonly VerificationObjectionJournalEntry[],
-) {
+): readonly VerificationObjectionJournalEntry[] {
   const byKey = new Map<string, VerificationObjectionJournalEntry>();
   for (const entry of prior ?? []) byKey.set(`${entry.commentId}:${entry.updatedAt}`, entry);
   for (const entry of journal) byKey.set(`${entry.commentId}:${entry.updatedAt}`, entry);
-  return ((pinnedReturn: readonly VerificationObjectionJournalEntry[]) => pinnedReturn)([
-    ...byKey.values(),
-  ]);
+  return [...byKey.values()];
 }
 
 function withObjectionJournal(
   state: VerificationThreadState,
   prior: VerificationThreadState | undefined,
   journal: readonly VerificationObjectionJournalEntry[],
-) {
+): VerificationThreadState {
   const objections = mergeObjectionJournal(prior?.objections, journal);
-  return ((pinnedReturn: VerificationThreadState) => pinnedReturn)(
-    objections.length > 0 ? { ...state, objections } : state,
-  );
+  return objections.length > 0 ? { ...state, objections } : state;
 }
 
 function journalOnlyState(
   prior: VerificationThreadState | undefined,
   verdict: VerificationThreadState["lastVerdict"],
   journal: readonly VerificationObjectionJournalEntry[],
-) {
+): VerificationThreadState {
   const objections = mergeObjectionJournal(prior?.objections, journal);
   const base = prior ?? { lastVerdict: verdict };
-  return ((pinnedReturn: VerificationThreadState) => pinnedReturn)(
-    objections.length > 0 ? { ...base, objections } : base,
-  );
+  return objections.length > 0 ? { ...base, objections } : base;
 }
 
 function objectionAnswerProse(
   decision: Extract<VerificationObjectionDecision, { decision: "concede" | "hold" }>,
   verdict: VerificationVerdict,
   objection: FindingObjection,
-) {
+): string {
   const prose = decision.body.startsWith(VERIFICATION_REPLY_PREFIX)
     ? decision.body
     : `${VERIFICATION_REPLY_PREFIX}\n${decision.body}`;
@@ -580,11 +577,9 @@ function objectionAnswerProse(
     !objection.authorized &&
     !withFix.includes(UNAUTHORIZED_CONCEDE_SENTENCE)
   ) {
-    return ((pinnedReturn: string) => pinnedReturn)(
-      `${withFix}\n\n${UNAUTHORIZED_CONCEDE_SENTENCE}`,
-    );
+    return `${withFix}\n\n${UNAUTHORIZED_CONCEDE_SENTENCE}`;
   }
-  return ((pinnedReturn: string) => pinnedReturn)(withFix);
+  return withFix;
 }
 
 function objectionAnswerBody(
@@ -592,15 +587,13 @@ function objectionAnswerBody(
   verdict: VerificationVerdict,
   objection: FindingObjection,
   operationMarker: string,
-) {
+): string {
   const redacted = withoutObjectionAnswerMarkers(
     redactReviewText(objectionAnswerProse(decision, verdict, objection)),
   ).trimEnd();
   const answerMarker = renderObjectionAnswerMarker(decision.commentId, decision.updatedAt);
   const withAnswer = `${redacted}\n${answerMarker}`;
-  return ((pinnedReturn: string) => pinnedReturn)(
-    withAnswer.includes(operationMarker) ? withAnswer : `${withAnswer}\n${operationMarker}`,
-  );
+  return withAnswer.includes(operationMarker) ? withAnswer : `${withAnswer}\n${operationMarker}`;
 }
 
 function existingAnswerCommentId(
@@ -608,13 +601,13 @@ function existingAnswerCommentId(
   botLogin: string,
   commentId: number,
   updatedAt: string,
-) {
+): number | undefined {
   const match = snapshot.comments.find(
     (comment) =>
       isBotAuthor(comment.authorLogin, botLogin) &&
       commentCarriesObjectionAnswer(comment.body, commentId, updatedAt),
   );
-  return ((pinnedReturn: number | undefined) => pinnedReturn)(match?.databaseId);
+  return match?.databaseId;
 }
 
 function noteObjectionCounts(counts: ObjectionPublishCounts, posted: ObjectionPostResult) {
@@ -633,7 +626,7 @@ async function recoverObjectionAnswer(params: {
   readonly rootCommentId: number;
   readonly objectionCommentId: number;
   readonly updatedAt: string;
-}) {
+}): Promise<OperationIntentRecovery<number>> {
   if (params.publishRecordId != null) {
     const { rows } = await params.pool.query<{ detail: unknown }>(
       `SELECT detail FROM publish_records WHERE id = $1 AND work_item_id = $2
@@ -648,10 +641,7 @@ async function recoverObjectionAnswer(params: {
         objection.updatedAt === params.updatedAt &&
         objection.answerCommentId != null,
     );
-    if (entry?.answerCommentId != null)
-      return ((
-        pinnedReturn: OperationIntentRecovery<number> | Promise<OperationIntentRecovery<number>>,
-      ) => pinnedReturn)({ kind: "reconciled", value: entry.answerCommentId });
+    if (entry?.answerCommentId != null) return { kind: "reconciled", value: entry.answerCommentId };
   }
   const { rows } = await params.pool.query<{
     operation_key: string;
@@ -686,9 +676,7 @@ async function recoverObjectionAnswer(params: {
     ) {
       continue;
     }
-    return ((
-      pinnedReturn: OperationIntentRecovery<number> | Promise<OperationIntentRecovery<number>>,
-    ) => pinnedReturn)({ kind: "reconciled", value: detail.__result.commentId });
+    return { kind: "reconciled", value: detail.__result.commentId };
   }
   const botLogin = await params.prSurface.getBotLogin();
   const listed = await params.prSurface.listReviewComments();
@@ -700,15 +688,10 @@ async function recoverObjectionAnswer(params: {
     renderObjectionAnswerMarker(params.objectionCommentId, params.updatedAt),
     (comment) => isBotAuthor(comment.authorLogin, botLogin),
   );
-  if (commentId != null)
-    return ((
-      pinnedReturn: OperationIntentRecovery<number> | Promise<OperationIntentRecovery<number>>,
-    ) => pinnedReturn)({ kind: "reconciled", value: commentId });
+  if (commentId != null) return { kind: "reconciled", value: commentId };
   if (rows.length >= 16)
     throw new Error("Verification objection answer child receipt recovery is capped");
-  return ((
-    pinnedReturn: OperationIntentRecovery<number> | Promise<OperationIntentRecovery<number>>,
-  ) => pinnedReturn)({ kind: "absent" });
+  return { kind: "absent" };
 }
 
 async function publishObjectionAnswer(params: {
@@ -717,7 +700,7 @@ async function publishObjectionAnswer(params: {
   readonly verdict: VerificationVerdict;
   readonly decision: Extract<VerificationObjectionDecision, { decision: "concede" | "hold" }>;
   readonly objection: FindingObjection;
-}) {
+}): Promise<number> {
   const operationKey = verificationObjectionAnswerOperationKey(
     params.thread.rootCommentId,
     params.decision.commentId,
@@ -797,7 +780,7 @@ async function publishObjectionAnswer(params: {
     objectionCommentId: params.decision.commentId,
     answerCommentId: commentId,
   });
-  return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(commentId);
+  return commentId;
 }
 
 async function postObjectionAnswers(params: {
@@ -805,66 +788,66 @@ async function postObjectionAnswers(params: {
   readonly thread: BotFindingThread;
   readonly verdict: VerificationVerdict;
   readonly decisions: readonly VerificationObjectionDecision[];
-}) {
+}): Promise<ObjectionPostResult> {
   const quiet = notObjectionEntries(params.decisions);
   const answers = params.decisions.flatMap((decision) =>
     decision.decision === "not_objection" ? [] : [decision],
   );
   if (answers.length === 0) {
-    return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+    return {
       journal: quiet,
       revisionMoved: false,
       pageIncomplete: false,
       answered: 0,
       notObjection: quiet.length,
       skippedIncomplete: 0,
-    });
+    };
   }
   const resolution = params.publish.resolutionByRootCommentId.get(params.thread.rootCommentId);
   if (resolution == null) {
-    return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+    return {
       journal: quiet,
       revisionMoved: false,
       pageIncomplete: false,
       answered: 0,
       notObjection: quiet.length,
       skippedIncomplete: 0,
-    });
+    };
   }
   const snapshot = await params.publish.prSurface.getReviewThread(resolution.threadNodeId);
   if (snapshot == null) {
-    return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+    return {
       journal: [],
       revisionMoved: false,
       pageIncomplete: false,
       answered: 0,
       notObjection: 0,
       skippedIncomplete: 0,
-    });
+    };
   }
   const confirmedQuiet = quiet.filter((entry) => {
     const live = snapshot.comments.find((comment) => comment.databaseId === entry.commentId);
     return live != null && live.updatedAt === entry.updatedAt;
   });
   if (!snapshot.commentsComplete) {
-    return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+    return {
       journal: confirmedQuiet,
       revisionMoved: false,
       pageIncomplete: true,
       answered: 0,
       notObjection: confirmedQuiet.length,
       skippedIncomplete: answers.length,
-    });
+    };
   }
   if (snapshot.isResolved) {
-    return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+    return {
       journal: confirmedQuiet,
       revisionMoved: false,
       pageIncomplete: false,
       answered: 0,
       notObjection: confirmedQuiet.length,
       skippedIncomplete: 0,
-    });
+    };
   }
   const objections = new Map(
     (params.thread.objections ?? []).map((objection) => [objection.commentId, objection]),
@@ -872,14 +855,14 @@ async function postObjectionAnswers(params: {
   for (const decision of answers) {
     const live = snapshot.comments.find((comment) => comment.databaseId === decision.commentId);
     if (live != null && live.updatedAt !== decision.updatedAt) {
-      return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+      return {
         journal: [],
         revisionMoved: true,
         pageIncomplete: false,
         answered: 0,
         notObjection: 0,
         skippedIncomplete: 0,
-      });
+      };
     }
   }
   const botLogin = await params.publish.prSurface.getBotLogin();
@@ -919,17 +902,19 @@ async function postObjectionAnswers(params: {
       answerCommentId,
     });
   }
-  return ((pinnedReturn: ObjectionPostResult | Promise<ObjectionPostResult>) => pinnedReturn)({
+  return {
     journal,
     revisionMoved: false,
     pageIncomplete: false,
     answered,
     notObjection: confirmedQuiet.length,
     skippedIncomplete: 0,
-  });
+  };
 }
 
-export async function publishVerification(params: PublishVerificationParams) {
+export async function publishVerification(
+  params: PublishVerificationParams,
+): Promise<VerificationPublishResult> {
   const degradation = new Set<VerificationDegradationReason>();
   if (params.changedFilePathsTruncated === true) degradation.add("compare_files_truncated");
   let ledger = await loadVerificationThreadLedger(params.pool, {
@@ -1250,8 +1235,7 @@ export async function publishVerification(params: PublishVerificationParams) {
     }
   }
 
-  return ((pinnedReturn: VerificationPublishResult | Promise<VerificationPublishResult>) =>
-    pinnedReturn)({
+  return {
     degradation: [...degradation],
     ...(objectionCounts.answered > 0 ? { objectionsAnswered: objectionCounts.answered } : {}),
     ...(objectionCounts.notObjection > 0
@@ -1260,5 +1244,173 @@ export async function publishVerification(params: PublishVerificationParams) {
     ...(objectionCounts.skippedIncomplete > 0
       ? { objectionsSkippedIncomplete: objectionCounts.skippedIncomplete }
       : {}),
+  };
+}
+
+const REVIEW_SUMMARY_SENTINELS = [
+  REVIEW_SUMMARY_SENTINEL,
+  ...LEGACY_REVIEW_SUMMARY_SENTINELS,
+] as const;
+
+type PublishVerificationFailureParams = {
+  readonly pool: Pool;
+  readonly workItemId: string;
+  readonly resourceKey: string;
+  readonly prSurface: PrSurface;
+  readonly headSha: string;
+  readonly leaseEpoch: number | null;
+  readonly boss: PgBoss;
+  readonly installationId: number;
+};
+
+function isReviewSummaryBody(body: string): boolean {
+  return REVIEW_SUMMARY_SENTINELS.some((sentinel) => body.startsWith(sentinel));
+}
+
+function findHeadReviewComment(
+  comments: readonly PrConversationComment[],
+  headSha: string,
+): PrConversationComment | undefined {
+  return comments.findLast(
+    (comment) =>
+      isReviewSummaryBody(comment.body) &&
+      parseReviewMetaFromCommentBody(comment.body)?.headSha === headSha,
+  );
+}
+
+async function botOwnedComments(prSurface: PrSurface): Promise<readonly PrConversationComment[]> {
+  const botLogin = await prSurface.getBotLogin();
+  const comments = (await prSurface.listConversationComments()).comments;
+  return comments.filter((comment) => comment.authorLogin === botLogin);
+}
+
+async function persistLedger(
+  params: PublishVerificationFailureParams,
+  ledger: VerificationThreadLedger,
+) {
+  await saveVerificationThreadLedger(params.pool, {
+    workItemId: params.workItemId,
+    resourceKey: params.resourceKey,
+    ledger,
+    leaseEpoch: params.leaseEpoch,
   });
+}
+
+function priorFromDetail(detail: Record<string, unknown> | null): VerificationSignalPrior | null {
+  if (detail == null) return null;
+  const headSha = typeof detail.headSha === "string" ? detail.headSha : null;
+  return {
+    active: detail.active !== false && headSha != null,
+    headSha,
+  };
+}
+
+async function writeVerificationSignal(params: PublishVerificationFailureParams, active: boolean) {
+  if (params.installationId <= 0) {
+    throw new Error("verification failure projection requires a positive installationId");
+  }
+  const client = await params.pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      `verification-failure:${params.resourceKey}`,
+    ]);
+    const priorDetail = await createPublishContext(client, {
+      resourceKey: params.resourceKey,
+      reviewLens: VERIFICATION_PUBLISH_LENS,
+    }).latest("verification_failure");
+    const effective = isEffectiveVerificationSignalTransition(priorFromDetail(priorDetail), {
+      active,
+      headSha: params.headSha,
+    });
+    await advancePrHeadCiRevisionForVerificationSignal(client, {
+      owner: params.prSurface.owner,
+      repo: params.prSurface.repo,
+      headSha: params.headSha,
+      effective,
+    });
+    await createPublishContext(client, {
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      reviewLens: VERIFICATION_PUBLISH_LENS,
+      step: "verification_failure",
+      leaseEpoch: params.leaseEpoch,
+      detail: { headSha: params.headSha, active },
+    }).record();
+    await requestHeadCiProjection(
+      params.boss,
+      {
+        installationId: params.installationId,
+        owner: params.prSurface.owner,
+        repo: params.prSurface.repo,
+        headSha: params.headSha,
+      },
+      { kind: "intake", client },
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function publishVerificationFailure(
+  params: PublishVerificationFailureParams,
+): Promise<VerificationFailureSignal> {
+  await writeVerificationSignal(params, true);
+
+  const comments = await botOwnedComments(params.prSurface);
+  const headReview = findHeadReviewComment(comments, params.headSha);
+  const signal: VerificationFailureSignal = {
+    headSha: params.headSha,
+    commentId: headReview?.id ?? 0,
+    surface: "ci_cell",
+  };
+  const ledger = await loadVerificationThreadLedger(params.pool, {
+    resourceKey: params.resourceKey,
+  });
+  await persistLedger(params, upsertVerificationFailureSignal(ledger, signal));
+  return signal;
+}
+
+function withoutVerificationFailureBlock(body: string): string | null {
+  const start = body.indexOf(VERIFICATION_FAILURE_START);
+  if (start < 0) return null;
+  const end = body.indexOf(VERIFICATION_FAILURE_END, start + VERIFICATION_FAILURE_START.length);
+  if (end < 0) return null;
+  return body.slice(0, start) + body.slice(end + VERIFICATION_FAILURE_END.length);
+}
+
+async function stripStoredVerificationFailure(
+  params: PublishVerificationFailureParams,
+  commentId: number,
+) {
+  if (commentId <= 0) return;
+  try {
+    const comments = await botOwnedComments(params.prSurface);
+    const comment = comments.find((item) => item.id === commentId);
+    if (comment == null || !isReviewSummaryBody(comment.body)) return;
+    const next = withoutVerificationFailureBlock(comment.body);
+    if (next == null) return;
+    await params.prSurface.editComment(commentId, next);
+  } catch (error) {
+    logWarn("verification_failure_strip_failed", {
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      commentId,
+      message: errorMessage(error),
+    });
+  }
+}
+
+export async function clearVerificationFailureSignal(params: PublishVerificationFailureParams) {
+  await writeVerificationSignal(params, false);
+  const ledger = await loadVerificationThreadLedger(params.pool, {
+    resourceKey: params.resourceKey,
+  });
+  if (ledger.failureSignal == null) return;
+  await stripStoredVerificationFailure(params, ledger.failureSignal.commentId);
+  await persistLedger(params, clearVerificationFailureSignalFromLedger(ledger));
 }

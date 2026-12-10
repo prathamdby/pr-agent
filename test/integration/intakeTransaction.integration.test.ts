@@ -1,4 +1,4 @@
-import { createWorkDefinitions } from "../../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../../src/agentWork/installationSurface.ts";
 import {
   runDelivery,
@@ -9,9 +9,8 @@ import {
 import type { Config } from "../../src/settings/index.ts";
 import type { RequestLogger } from "../../src/evlog.ts";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { Effect, Layer } from "effect";
-import { AgentWorkScheduler, makeAgentWorkScheduler } from "../../src/agentWork/scheduler.ts";
-import { processWebhookPostRequestEffect } from "../../src/effect/programs/processWebhookRequestEffect.ts";
+import { makeAgentWorkScheduler } from "../../src/agentWork/runtime.ts";
+import { processWebhookPostRequest } from "../../src/server.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { PgBoss, SendOptions } from "pg-boss";
@@ -19,14 +18,14 @@ import {
   applySlashCommandIntake as applySlash,
   type SlashCommandInput,
 } from "../../src/agentWork/intake/slashIntake.ts";
-import { promoteAskFromWebhookEvent } from "../../src/agentWork/intake/askIntake.ts";
+import { promoteAskFromWebhookEvent } from "../../src/agentWork/intake/slashIntake.ts";
 import { createAskWorkItem } from "../../src/agentWork/intake/workItemRepository.ts";
 import { defaultAskQuotaConfig } from "../../src/agentWork/askQuota.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
 import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import { acquirePrActorLease } from "../../src/agentWork/prActorLease.ts";
 import { claimWorkForExecution, getWorkItem } from "../../src/agentWork/workItemStateRepository.ts";
-import { saveGithubCapabilityObservation } from "../../src/agentWork/githubCapabilityRepository.ts";
+import { saveGithubCapabilityObservation } from "../../src/agentWork/installationSurface.ts";
 import { availableInstallationCapabilities } from "../../src/github/installationCapabilities.ts";
 import {
   createReviewRescheduleWorkItem,
@@ -51,7 +50,8 @@ import { executeAckJob } from "../../src/agentWork/executors/ackExecutor.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as installationToken from "../../src/github/installationToken.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
-import * as prWorkspace from "../../src/prWorkspace/prRepositoryView.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
+import * as prWorkspace from "../../src/prWorkspace/localPrWorkspace.ts";
 import { mockLocalPrWorkspace } from "../helpers/mockWorkspace.ts";
 
 vi.mock("../../src/agent/ask/askRun.ts", () => ({
@@ -116,30 +116,30 @@ const queueConfig: QueueConfig = makeTestConfig({
   concurrency: { installationGroup: DEFAULT_INSTALLATION_GROUP_CONCURRENCY },
 });
 
-function headers(action: string, delivery: string) {
-  return ((pinnedReturn: WebhookHeaders) => pinnedReturn)({
+function headers(action: string, delivery: string): WebhookHeaders {
+  return {
     event: EVENT,
     delivery,
     rawBody: Buffer.from(JSON.stringify({ action, delivery })),
-  });
+  };
 }
 
-function makePrRef(suffix = "") {
+function makePrRef(suffix = ""): PrRef {
   const id = suffix || randomUUID().slice(0, 8);
-  return ((pinnedReturn: PrRef) => pinnedReturn)({
+  return {
     owner: OWNER,
     repo: `repo-${id}`,
     prNumber: 100 + id.charCodeAt(0),
     installationId: 9001,
     headSha: `sha-${id}`,
-  });
+  };
 }
 
 function intakeLog() {
   return createOperationLogger({ method: "POST", path: "/webhooks" });
 }
 
-function withSendFailOnNth(realBoss: PgBoss, failOnSend: number) {
+function withSendFailOnNth(realBoss: PgBoss, failOnSend: number): { restore: () => void } {
   let sendCount = 0;
   const originalSend = realBoss.send.bind(realBoss);
   realBoss.send = (async (name: string, data?: object | null, options?: SendOptions) => {
@@ -149,11 +149,11 @@ function withSendFailOnNth(realBoss: PgBoss, failOnSend: number) {
     }
     return originalSend(name, data, options);
   }) as PgBoss["send"];
-  return ((pinnedReturn: { restore: () => void }) => pinnedReturn)({
+  return {
     restore: () => {
       realBoss.send = originalSend;
     },
-  });
+  };
 }
 
 async function deleteQueueJobs(boss: PgBoss) {
@@ -662,7 +662,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       (await boss.findJobs<VerificationJobData>(VERIFICATION_QUEUE, {})).filter(
         (job) => job.data.workItemId === workItemId,
       );
-    expect(await jobsFor(rows[0].id)).toHaveLength(1);
+    expect(await jobsFor(rows[0]!.id)).toHaveLength(1);
     await runDelivery(
       pool,
       boss,
@@ -676,9 +676,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         [resourceKey],
       )
     ).rows;
-    expect(afterActive).toEqual([{ id: rows[0].id }]);
-    expect(await jobsFor(rows[0].id)).toHaveLength(1);
-    await pool.query("UPDATE agent_work_items SET status = 'running' WHERE id = $1", [rows[0].id]);
+    expect(afterActive).toEqual([{ id: rows[0]!.id }]);
+    expect(await jobsFor(rows[0]!.id)).toHaveLength(1);
+    await pool.query("UPDATE agent_work_items SET status = 'running' WHERE id = $1", [rows[0]!.id]);
     await runDelivery(
       pool,
       boss,
@@ -695,10 +695,10 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       )
     ).rows;
     expect(afterRunning).toEqual([
-      { id: rows[0].id, status: "running" },
+      { id: rows[0]!.id, status: "running" },
       { id: expect.any(String), status: "queued" },
     ]);
-    expect(await jobsFor(afterRunning[1].id)).toHaveLength(1);
+    expect(await jobsFor(afterRunning[1]!.id)).toHaveLength(1);
     const queuedBehindRunningDelivery = randomUUID();
     await runDelivery(
       pool,
@@ -716,11 +716,11 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       )
     ).rows;
     expect(afterRunningAndQueued).toEqual([
-      { id: rows[0].id, status: "running" },
-      { id: afterRunning[1].id, status: "queued" },
+      { id: rows[0]!.id, status: "running" },
+      { id: afterRunning[1]!.id, status: "queued" },
     ]);
-    expect(await jobsFor(rows[0].id)).toHaveLength(1);
-    expect(await jobsFor(afterRunning[1].id)).toHaveLength(1);
+    expect(await jobsFor(rows[0]!.id)).toHaveLength(1);
+    expect(await jobsFor(afterRunning[1]!.id)).toHaveLength(1);
     expect(
       (await boss.findJobs<VerificationJobData>(VERIFICATION_QUEUE, {})).filter(
         (job) => job.data.delivery === queuedBehindRunningDelivery,
@@ -753,22 +753,19 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       }),
     );
     const log = intakeLog();
-    const result = Effect.runPromise(
-      processWebhookPostRequestEffect({
-        cfg: { ...cfg, webhook: { ...cfg.webhook, timeoutMs: 1 } },
-        request: {
-          rawBody,
-          headers: {
-            "x-github-event": "pull_request",
-            "x-github-delivery": delivery,
-            "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
-          },
+    const result = processWebhookPostRequest({
+      cfg: { ...cfg, webhook: { ...cfg.webhook, timeoutMs: 1 } },
+      scheduler: makeAgentWorkScheduler(pool, boss, cfg),
+      request: {
+        rawBody,
+        headers: {
+          "x-github-event": "pull_request",
+          "x-github-delivery": delivery,
+          "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
         },
-        intakeLog: log,
-      }).pipe(
-        Effect.provide(Layer.succeed(AgentWorkScheduler, makeAgentWorkScheduler(pool, boss, cfg))),
-      ),
-    ).then((value) => {
+      },
+      intakeLog: log,
+    }).then((value) => {
       responded = true;
       return value;
     });
@@ -834,24 +831,19 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
           },
         }),
       );
-      const response = await Effect.runPromise(
-        processWebhookPostRequestEffect({
-          cfg,
-          request: {
-            rawBody,
-            headers: {
-              "x-github-event": "pull_request_review",
-              "x-github-delivery": delivery,
-              "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
-            },
+      const response = await processWebhookPostRequest({
+        cfg,
+        scheduler: makeAgentWorkScheduler(pool, boss, cfg),
+        request: {
+          rawBody,
+          headers: {
+            "x-github-event": "pull_request_review",
+            "x-github-delivery": delivery,
+            "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
           },
-          intakeLog: intakeLog(),
-        }).pipe(
-          Effect.provide(
-            Layer.succeed(AgentWorkScheduler, makeAgentWorkScheduler(pool, boss, cfg)),
-          ),
-        ),
-      );
+        },
+        intakeLog: intakeLog(),
+      });
       expect(response).toEqual({ status: 200, body: "ok" });
       expect(bot).toHaveBeenCalledTimes(authenticates ? 1 : 0);
       expect(
@@ -908,24 +900,19 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                 },
               };
         const rawBody = Buffer.from(JSON.stringify(payload));
-        const response = await Effect.runPromise(
-          processWebhookPostRequestEffect({
-            cfg,
-            request: {
-              rawBody,
-              headers: {
-                "x-github-event": name,
-                "x-github-delivery": delivery,
-                "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
-              },
+        const response = await processWebhookPostRequest({
+          cfg,
+          scheduler: makeAgentWorkScheduler(pool, boss, cfg),
+          request: {
+            rawBody,
+            headers: {
+              "x-github-event": name,
+              "x-github-delivery": delivery,
+              "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
             },
-            intakeLog: intakeLog(),
-          }).pipe(
-            Effect.provide(
-              Layer.succeed(AgentWorkScheduler, makeAgentWorkScheduler(pool, boss, cfg)),
-            ),
-          ),
-        );
+          },
+          intakeLog: intakeLog(),
+        });
         expect(response).toEqual({ status: 200, body: "ok" });
         expect(
           (
@@ -1023,12 +1010,12 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         (job) => job.data.delivery === h.delivery,
       );
       expect(acks).toHaveLength(1);
-      expect(acks[0].data.cancelProgress).toMatchObject({
+      expect(acks[0]!.data.cancelProgress).toMatchObject({
         workItemId: runningId,
         attribution: { kind: state },
       });
-      expect(acks[0].data.cancelProgress?.cancelledWorkItemIds).toHaveLength(2);
-      expect(acks[0].data.cancelTriage).toMatchObject({
+      expect(acks[0]!.data.cancelProgress?.cancelledWorkItemIds).toHaveLength(2);
+      expect(acks[0]!.data.cancelTriage).toMatchObject({
         workItemId: triageId,
         attribution: { kind: state },
         targets: [
@@ -1346,8 +1333,8 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       try {
         await clientA.query("BEGIN");
         await clientB.query("BEGIN");
-        const pid = (await clientB.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]
-          .pid;
+        const pid = (await clientB.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"))
+          .rows[0]!.pid;
         runA = applySlashCommandIntake(boss, clientA, input, intakeCfg.features).then(
           async () => {
             await clientA.query("COMMIT");
@@ -1382,7 +1369,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                   "SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked",
                   [pid],
                 )
-              ).rows[0].blocked,
+              ).rows[0]!.blocked,
             { timeout: 5000 },
           )
           .toBe(true);
@@ -1425,7 +1412,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         userId: 999,
         login: "pr-agent[bot]",
       });
-      const fake = prSurface.createFakePrSurface(ref, { headSha: ref.headSha });
+      const fake = createFakePrSurface(ref, { headSha: ref.headSha });
       vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
       vi.spyOn(prWorkspace, "withPrRepositoryView").mockImplementation(async (_params, run) =>
         run({
@@ -1477,10 +1464,10 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         "SELECT id, status FROM agent_work_items WHERE resource_key = $1",
         [key],
       );
-      expect(final.rows).toEqual([{ id: items.rows[0].id, status: "completed" }]);
+      expect(final.rows).toEqual([{ id: items.rows[0]!.id, status: "completed" }]);
       const intents = await pool.query(
         "SELECT status FROM operation_intents WHERE work_item_id = $1",
-        [items.rows[0].id],
+        [items.rows[0]!.id],
       );
       expect(intents.rows).toEqual([{ status: "reconciled" }]);
       await createWorkDefinitions({
@@ -1489,7 +1476,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         boss: boss,
         installationSurface: openInstallationSurface(),
       }).ask.dispatch({
-        ...jobs[0],
+        ...jobs[0]!,
         signal: new AbortController().signal,
       });
       expect(fake.controls.replies).toHaveLength(1);
@@ -1542,7 +1529,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       userId: 999,
       login: "pr-agent[bot]",
     });
-    const fake = prSurface.createFakePrSurface(ref, { headSha: ref.headSha });
+    const fake = createFakePrSurface(ref, { headSha: ref.headSha });
     vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
     vi.spyOn(prWorkspace, "withPrRepositoryView").mockImplementation(async (_params, run) =>
       run({
@@ -1793,7 +1780,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       userId: 999,
       login: "pr-agent[bot]",
     });
-    const fake = prSurface.createFakePrSurface(ref, { headSha: ref.headSha });
+    const fake = createFakePrSurface(ref, { headSha: ref.headSha });
     vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
     vi.spyOn(prWorkspace, "withPrRepositoryView").mockImplementation(async (_params, run) =>
       run({
@@ -1821,7 +1808,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       boss: boss,
       installationSurface: openInstallationSurface(),
     }).ask.dispatch({
-      ...jobs[0],
+      ...jobs[0]!,
       signal: new AbortController().signal,
     });
     void execution.catch(() => undefined);
@@ -2102,7 +2089,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                 closeOpts,
               ),
         );
-        void runs[0].catch(() => undefined);
+        void runs[0]!.catch(() => undefined);
         await expect.poll(() => paused, { timeout: 5000 }).toBe(true);
         runs.push(
           order === "open-first"
@@ -2118,7 +2105,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
               )
             : applyAutomatedPullRequestIntake(boss, pool, open, ref, "opened", intakeLog(), cfg),
         );
-        void runs[1].catch(() => undefined);
+        void runs[1]!.catch(() => undefined);
         await expect
           .poll(
             async () =>
@@ -2127,7 +2114,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                   "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked",
                   [pid],
                 )
-              ).rows[0].blocked,
+              ).rows[0]!.blocked,
             { timeout: 5000 },
           )
           .toBe(true);
@@ -2149,7 +2136,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       const progress =
         jobs.find((job) => job.data.delivery === open.delivery)?.data ??
         jobs.find((job) => job.data.workItemId === work[0].id)!.data;
-      const fake = prSurface.createFakePrSurface(ref);
+      const fake = createFakePrSurface(ref);
       const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "test-token",
         expiresAtTs: Date.now() + 3_600_000,
@@ -2282,13 +2269,13 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       const acquisition = await acquirePrActorLease(pool, {
         resourceKey: key,
         workType: "review",
-        workItemId: row.id,
+        workItemId: row!.id,
         holderId: "replacement-close-662",
         ttlSeconds: 900,
       });
       if (!acquisition.acquired) throw new Error("expected parent lease");
-      await claimWorkForExecution(pool, row.id, acquisition.leaseEpoch);
-      const parent = await getWorkItem(pool, row.id);
+      await claimWorkForExecution(pool, row!.id, acquisition.leaseEpoch);
+      const parent = await getWorkItem(pool, row!.id);
       if (parent?.type !== "review") throw new Error("expected running parent");
       const progressBefore = (
         await pool.query(
@@ -2356,7 +2343,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                   "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))) AS blocked",
                   [producerPid],
                 )
-              ).rows[0].blocked,
+              ).rows[0]!.blocked,
             { timeout: 5000 },
           )
           .toBe(true);
@@ -2469,7 +2456,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         opts,
       );
       expect(await boss.findJobs(ACK_QUEUE, {})).toEqual([]);
-      const fake = prSurface.createFakePrSurface(ref);
+      const fake = createFakePrSurface(ref);
       const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
         token: "test-token",
         expiresAtTs: Date.now() + 3_600_000,
@@ -2507,14 +2494,14 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
             (job) => job.data.delivery === input.headers.delivery,
           );
           expect(ack).toHaveLength(1);
-          expect(ack[0].data.workItemId).toBeUndefined();
-          expect(ack[0].data.progress).toBeUndefined();
-          expect(ack[0].data.cancelProgress).toBeUndefined();
+          expect(ack[0]!.data.workItemId).toBeUndefined();
+          expect(ack[0]!.data.progress).toBeUndefined();
+          expect(ack[0]!.data.cancelProgress).toBeUndefined();
           const body =
             state === "closed"
               ? "This pull request is closed. Reopen it before running `/review`."
               : "This pull request is merged. Run `/review` on an open pull request.";
-          await executeAckJob(makeTestConfig(), pool, ack[0].data, boss);
+          await executeAckJob(makeTestConfig(), pool, ack[0]!.data, boss);
           expect(fake.controls.replies.at(-1)).toEqual({ target: input.replyTarget, body });
           expect(
             (
@@ -2830,7 +2817,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                 await observer.query("SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked", [
                   waitingPid,
                 ])
-              ).rows[0].blocked,
+              ).rows[0]!.blocked,
             { timeout: 5000 },
           )
           .toBe(true);
@@ -3017,7 +3004,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       try {
         await client.query("BEGIN");
         const forcePid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"))
-          .rows[0].pid;
+          .rows[0]!.pid;
         if (order === "force-first") {
           await applySlashCommandIntake(boss, client, input, cfg.features);
         }
@@ -3043,7 +3030,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                     "SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked",
                     [forcePid],
                   )
-                ).rows[0].blocked,
+                ).rows[0]!.blocked,
               { timeout: 5000 },
             )
             .toBe(true);
@@ -3061,7 +3048,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
                     "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked",
                     [forcePid],
                   )
-                ).rows[0].blocked,
+                ).rows[0]!.blocked,
               { timeout: 5000 },
             )
             .toBe(true);
@@ -3113,37 +3100,31 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     },
   );
 
-  async function countWebhookRows(delivery?: string) {
+  async function countWebhookRows(delivery?: string): Promise<number> {
     const { rows } = await pool.query<{ count: string }>(
       delivery
         ? "SELECT COUNT(*)::text AS count FROM webhook_events WHERE event_name = $1 AND delivery_id = $2"
         : "SELECT COUNT(*)::text AS count FROM webhook_events WHERE event_name = $1",
       delivery ? [EVENT, delivery] : [EVENT],
     );
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(
-      Number(rows[0]?.count ?? "0"),
-    );
+    return Number(rows[0]?.count ?? "0");
   }
 
-  async function countWorkItems() {
+  async function countWorkItems(): Promise<number> {
     const { rows } = await pool.query<{ count: string }>(
       "SELECT COUNT(*)::text AS count FROM agent_work_items WHERE owner = $1",
       [OWNER],
     );
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(
-      Number(rows[0]?.count ?? "0"),
-    );
+    return Number(rows[0]?.count ?? "0");
   }
 
-  async function countReplayRows(rawBody: Buffer) {
+  async function countReplayRows(rawBody: Buffer): Promise<number> {
     const bodySha256 = createHash("sha256").update(rawBody).digest("hex");
     const { rows } = await pool.query<{ count: string }>(
       "SELECT COUNT(*)::text AS count FROM webhook_event_replays WHERE body_sha256 = $1",
       [bodySha256],
     );
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(
-      Number(rows[0]?.count ?? "0"),
-    );
+    return Number(rows[0]?.count ?? "0");
   }
 
   async function reviewJobsFor(ref: PrRef) {
@@ -3440,7 +3421,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     );
     expect(workRows.map((row) => row.status).toSorted()).toEqual(["queued", "superseded"]);
 
-    const firstJob = firstJobId ? await boss.getJobById(REVIEW_QUEUE, firstJobId) : null;
+    const firstJob = firstJobId
+      ? ((await boss.findJobs(REVIEW_QUEUE, { id: firstJobId }))[0] ?? null)
+      : null;
     expect(firstJob?.state).toBe("created");
 
     const createdJobs = (await reviewJobsFor(ref)).filter((job) => job.state === "created");
@@ -3491,7 +3474,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       intakeCfg,
     );
 
-    const failedJob = await boss.getJobById(REVIEW_QUEUE, firstJobId);
+    const [failedJob] = await boss.findJobs(REVIEW_QUEUE, { id: firstJobId! });
     expect(failedJob?.state).toBe("failed");
 
     const { rows: queuedRows } = await pool.query<{ id: string }>(
@@ -3638,8 +3621,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         { features: { ...cfg.features, review: "approval" } },
         { authorTrust: "awaiting_approval" },
       );
-      const scheduler = Layer.succeed(AgentWorkScheduler, makeAgentWorkScheduler(pool, boss, cfg));
-      const runtime = scheduler;
+      const scheduler = makeAgentWorkScheduler(pool, boss, cfg);
       for (const [action, event] of [
         ["completed", "pull_request"],
         ["in_progress", "push"],
@@ -3663,20 +3645,19 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         );
         const delivery = `${OWNER}-approval-${randomUUID()}`;
         const signature = `sha256=${createHmac("sha256", cfg.webhook.secret).update(body).digest("hex")}`;
-        const response = await Effect.runPromise(
-          processWebhookPostRequestEffect({
-            cfg,
-            request: {
-              headers: {
-                "x-github-event": "workflow_run",
-                "x-github-delivery": delivery,
-                "x-hub-signature-256": signature,
-              },
-              rawBody: body,
+        const response = await processWebhookPostRequest({
+          cfg,
+          scheduler,
+          request: {
+            headers: {
+              "x-github-event": "workflow_run",
+              "x-github-delivery": delivery,
+              "x-hub-signature-256": signature,
             },
-            intakeLog: intakeLog(),
-          }).pipe(Effect.provide(runtime)),
-        );
+            rawBody: body,
+          },
+          intakeLog: intakeLog(),
+        });
         expect(response).toEqual({ status: 200, body: "ok" });
         const approved =
           mode === "approval" && action === "in_progress" && event === "pull_request";
@@ -3838,7 +3819,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       ttlMs: 3_600_000,
     });
     vi.spyOn(appAuth, "getAppBotIdentity").mockResolvedValue({ userId: 999, login: "test-bot" });
-    const fake = prSurface.createFakePrSurface(ref, { headSha: ref.headSha });
+    const fake = createFakePrSurface(ref, { headSha: ref.headSha });
     vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
     await executeAckJob(approvalCfg, pool, notice, boss);
     await executeAckJob(approvalCfg, pool, notice, boss);
@@ -4621,7 +4602,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         ttlMs: 3_600_000,
       });
       vi.spyOn(appAuth, "getAppBotIdentity").mockResolvedValue({ userId: 999, login: "test-bot" });
-      const fake = prSurface.createFakePrSurface(next);
+      const fake = createFakePrSurface(next);
       vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
       const waitingAck = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).find(
         (job) => job.data.awaitingApproval,
@@ -5018,7 +4999,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       ttlMs: 3_600_000,
     });
     vi.spyOn(appAuth, "getAppBotIdentity").mockResolvedValue({ userId: 999, login: "test-bot" });
-    const fake = prSurface.createFakePrSurface(ref, { headSha: ref.headSha });
+    const fake = createFakePrSurface(ref, { headSha: ref.headSha });
     vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
     const notice = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).find(
       (job) => job.data.awaitingApproval && job.data.prNumber === ref.prNumber,
@@ -5146,22 +5127,19 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     log: RequestLogger = intakeLog(),
   ) {
     const rawBody = Buffer.from(JSON.stringify(payload));
-    const response = await Effect.runPromise(
-      processWebhookPostRequestEffect({
-        cfg,
-        request: {
-          rawBody,
-          headers: {
-            "x-github-event": event,
-            "x-github-delivery": delivery,
-            "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
-          },
+    const response = await processWebhookPostRequest({
+      cfg,
+      scheduler: makeAgentWorkScheduler(pool, boss, cfg),
+      request: {
+        rawBody,
+        headers: {
+          "x-github-event": event,
+          "x-github-delivery": delivery,
+          "x-hub-signature-256": `sha256=${createHmac("sha256", cfg.webhook.secret).update(rawBody).digest("hex")}`,
         },
-        intakeLog: log,
-      }).pipe(
-        Effect.provide(Layer.succeed(AgentWorkScheduler, makeAgentWorkScheduler(pool, boss, cfg))),
-      ),
-    );
+      },
+      intakeLog: log,
+    });
     return { response, log };
   }
 });

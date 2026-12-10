@@ -7,11 +7,11 @@ import {
 import {
   buildReviewSizeBudget,
   classifyReviewBudgetTier,
-} from "../src/review/run/reviewSizeBudget.ts";
+} from "../src/review/run/reviewRunSetup.ts";
 import {
   formatCheckoutCoverageBlock,
   formatReviewSizeBudgetBlock,
-} from "../src/prompts/orchestrator/context.ts";
+} from "../src/prompts/orchestratorPrompt.ts";
 
 describe("classifyReviewBudgetTier", () => {
   it("classifies small PRs", () => {

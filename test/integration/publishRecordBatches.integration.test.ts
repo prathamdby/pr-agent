@@ -1,6 +1,6 @@
 import { fenceForEpoch, isUnfencedSurface } from "../../src/agentWork/writeFence.ts";
 import { createDurableRuntime } from "../../src/agentWork/durableJob.ts";
-import { createWorkDefinitions } from "../../src/agentWork/workDefinition.ts";
+import { createWorkDefinitions } from "../../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../../src/agentWork/installationSurface.ts";
 import type { PrSurfaceMutation } from "../../src/github/prSurface.ts";
 import {
@@ -9,10 +9,7 @@ import {
   postgresPublishRecords,
   postgresPublishStore,
 } from "../../src/agentWork/publishOnce.ts";
-import {
-  createFakePublishRecords,
-  createFakePublishStore,
-} from "../../src/agentWork/fakePublishStore.ts";
+import { createFakePublishRecords, createFakePublishStore } from "../helpers/fakePublishStore.ts";
 import { isRecord } from "../../src/util/typeGuards.ts";
 import { randomUUID } from "node:crypto";
 import { fork } from "node:child_process";
@@ -23,7 +20,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Pool } from "pg";
 import { PgBoss, type JobWithMetadata } from "pg-boss";
 import * as intentRepository from "../../src/agentWork/operationIntentRepository.ts";
-import * as reconciliation from "../../src/agentWork/reconcilePendingIntents.ts";
+import * as publishRecordRepository from "../../src/agentWork/publishRecordRepository.ts";
 import * as durableJob from "../../src/agentWork/durableJob.ts";
 import type { DurableJobSpec } from "../../src/agentWork/durableJob.ts";
 import { acquirePrActorLease } from "../../src/agentWork/prActorLease.ts";
@@ -58,17 +55,17 @@ import {
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as surfaceFactory from "../../src/github/prSurface.ts";
 import { withPrSurfaceMutationBoundary } from "../../src/github/prSurfaceMutation.ts";
-import { recoverPrSurfaceMutation } from "../../src/github/recoverPrSurfaceMutation.ts";
+import { recoverPrSurfaceMutation } from "../../src/github/prSurfaceMutation.ts";
 import { findReviewCheckRunByName } from "../../src/github/reviewPublish.ts";
 import { CHECK_RUNS_MAX_PAGES, CHECK_RUNS_PAGE_SIZE } from "../../src/settings/index.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../../src/review/reviewSchema.ts";
-import { initialProgressTickState } from "../../src/review/run/progressComment.ts";
+import { initialProgressTickState } from "../../src/review/run/reviewRender.ts";
 import {
   parseProgressRevisionState,
   withProgressRevisionComment,
-} from "../../src/review/run/commentMarkers.ts";
+} from "../../src/review/run/reviewRender.ts";
 import { createReviewWorkExecution } from "../../src/agentWork/executors/reviewExecutor.ts";
-import { tickProgressComment } from "../../src/review/orchestrator/stubTick.ts";
+import { tickProgressComment } from "../../src/review/orchestrator/orchestratorRun.ts";
 import {
   renderReviewPointerLensMarker,
   renderStaleReviewMetadataComment,
@@ -77,8 +74,8 @@ import {
   renderCiRollupMarker,
   renderCiActionPhrase,
   renderCiSummaryCell,
-} from "../../src/review/ci/ciSummaryCell.ts";
-import { wrapDescriptionAgentBlock } from "../../src/agent/description/descriptionBodyMerge.ts";
+} from "../../src/review/ci.ts";
+import { wrapDescriptionAgentBlock } from "../../src/agent/description/descriptionRender.ts";
 import { makeTestConfig } from "../helpers/config.ts";
 import {
   runInOperationIntentFrame,
@@ -99,26 +96,15 @@ import {
   reviewCommitStatusOperationKey,
   reviewLabelsOperationKey,
 } from "../../src/agentWork/publishOnce.ts";
-import { createFakePrSurface } from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import { hasDatabase, integrationPool } from "./db.ts";
 import { publishTriage, recoverTriagePublication } from "../../src/agent/triage/publishTriage.ts";
 import {
-  openReviewArtifactStore,
-  REVIEW_ARTIFACT_BUDGET_BYTES,
-  REVIEW_SETTLEMENT_RESERVE_BYTES,
-} from "../../src/agentWork/reviewArtifactRepository.ts";
-import {
-  createReviewArtifactBinding,
-  createReviewArtifactEnvelope,
-  reviewArtifactHash,
-} from "../../src/review/recovery/reviewArtifacts.ts";
-import { reviewPayloadFromFindings } from "../../src/review/reviewSchema.ts";
-import {
   createEvidenceLedger,
   recordDeliveredFileRead,
   revalidateEvidenceDescriptors,
-} from "../../src/review/findings/evidenceLedger.ts";
+} from "../../src/review/evidenceLedger.ts";
 
 describe("review artifact evidence descriptors", () => {
   it("revalidates fresh governed reads rather than replaying response hashes as range hashes", async () => {
@@ -216,12 +202,13 @@ describe.skipIf(!hasDatabase)("inline review publish batches (integration)", () 
     vi.restoreAllMocks();
   });
 
-  it("recovers a SIGKILLed review in a separate process with exact receipts, a fresh session and the complete summary-only ledger", async () => {
+  it("recovers a SIGKILLed review in a separate process with exact receipts, a fresh session and idempotent publish recovery", async () => {
     const root = fileURLToPath(new URL("../..", import.meta.url));
     const artifactDir = join(root, "verify-artifacts/review-reliability");
     await mkdir(artifactDir, { recursive: true });
     const scriptPath = join(artifactDir, "recovery-child.mjs");
     const sourceUrl = pathToFileURL(join(root, "src/")).href;
+    const testUrl = pathToFileURL(join(root, "test/")).href;
     const sourceEntry = new URL("review/runReviewForWorkItem.ts", sourceUrl).href;
     await writeFile(
       scriptPath,
@@ -231,78 +218,34 @@ import { readFile, writeFile } from "node:fs/promises";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { registerHooks } from "node:module";
 
 const sourceUrl = ${JSON.stringify(sourceUrl)};
+const testUrl = ${JSON.stringify(testUrl)};
 const sourceEntry = ${JSON.stringify(sourceEntry)};
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    const candidate = specifier.startsWith("file:") ? new URL(specifier) :
-      specifier.startsWith(".") && context.parentURL ? new URL(specifier, context.parentURL) : null;
-    if (candidate?.href.startsWith(sourceUrl) && candidate.pathname.endsWith(".js")) {
-      candidate.pathname = candidate.pathname.slice(0, -3) + ".ts";
-      return nextResolve(candidate.href, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
-const load = (path) => import(new URL(path, sourceUrl));
-const { runReviewForWorkItem } = await load("review/runReviewForWorkItem.js");
-const { createFakePrSurface } = await load("github/prSurface.js");
-const { createFeaturePiSession } = await load("agent/runtime/createFeatureSession.js");
-const { createFakePiSession } = await load("agent/runtime/fakePiSession.js");
-const { createPinnedRepositoryReader } = await load("prWorkspace/repositoryReader.js");
-const { createCachedPrDiffIndex, ingestListPullRequestFilesResult } = await load("prWorkspace/reviewDiffIndex.js");
-const { buildReviewPreflightMetadataFromWorkspace } = await load("review/placement/reviewPreflightFiles.js");
-const { acquirePrActorLease, releasePrActorLease, isPrActorLeaseHeld } = await load("agentWork/prActorLease.js");
-const { claimWorkForExecution, beginWorkAttempt, getWorkItem, shouldSkipWork } = await load("agentWork/workItemStateRepository.js");
-const { escalationForAttempt } = await load("agentWork/retryPolicy.js");
-const { publishOnce } = await load("agentWork/publishOnce.js");
-const { fenceForEpoch } = await load("agentWork/writeFence.js");
-const { withPrSurfaceMutationBoundary } = await load("github/prSurfaceMutation.js");
-const { reviewPayloadFromFindings } = await load("review/reviewSchema.js");
-const { candidateFindingId } = await load("review/orchestrator/judgmentDisposition.js");
-const { AppError } = await load("errors/appError.js");
-const { initEvlog } = await load("evlog.js");
+const loadSrc = (path) => import(new URL(path, sourceUrl));
+const loadTest = (path) => import(new URL(path, testUrl));
+const { runReviewForWorkItem } = await loadSrc("review/runReviewForWorkItem.ts");
+const { createFakePrSurface } = await loadTest("helpers/fakePrSurface.ts");
+const { createFeaturePiSession } = await loadSrc("agent/runtime/featureSession.ts");
+const { createFakePiSession } = await loadTest("helpers/fakePiSession.ts");
+const { createPinnedRepositoryReader } = await loadSrc("prWorkspace/repositoryReader.ts");
+const { createCachedPrDiffIndex, ingestListPullRequestFilesResult } = await loadSrc("prWorkspace/reviewDiffIndex.ts");
+const { buildReviewPreflightMetadataFromWorkspace } = await loadSrc("review/placement.ts");
+const { acquirePrActorLease, releasePrActorLease, isPrActorLeaseHeld } = await loadSrc("agentWork/prActorLease.ts");
+const { claimWorkForExecution, beginWorkAttempt, getWorkItem, shouldSkipWork } = await loadSrc("agentWork/workItemStateRepository.ts");
+const { escalationForAttempt } = await loadSrc("agentWork/retryPolicy.ts");
+const { publishOnce } = await loadSrc("agentWork/publishOnce.ts");
+const { fenceForEpoch } = await loadSrc("agentWork/writeFence.ts");
+const { withPrSurfaceMutationBoundary } = await loadSrc("github/prSurfaceMutation.ts");
+const { reviewPayloadFromFindings } = await loadSrc("review/reviewSchema.ts");
+const { candidateFindingId } = await loadSrc("review/orchestrator/orchestratorTools.ts");
+const { AppError } = await loadSrc("errors/appError.ts");
+const { initEvlog } = await loadSrc("evlog.ts");
 initEvlog("error", { silent: true, suppressDrainWarning: true });
 Math.random = () => 0;
 const [dir, stage] = process.argv.slice(2);
 const input = JSON.parse(await readFile(join(dir, "input.json"), "utf8"));
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const hookQuery = (owner) => {
-  if (!owner?.query || owner.query.reportsHooked) return;
-  const original = owner.query.bind(owner);
-  owner.query = (...args) => {
-    const pending = original(...args);
-    const statement = args[0];
-    const text = typeof statement === "string" ? statement : statement?.text ?? "";
-    const values = args[1];
-    if (
-      text.includes("INSERT INTO review_run_artifacts") &&
-      Array.isArray(values) &&
-      values[3] === "report"
-    ) {
-      void Promise.resolve(pending).then(() => process.send?.({ kind: "artifact" }));
-    }
-    return pending;
-  };
-  owner.query.reportsHooked = true;
-};
-hookQuery(pool);
-const connect = pool.connect.bind(pool);
-pool.connect = (...args) => {
-  const callback = args.at(-1);
-  if (typeof callback === "function") {
-    return connect(...args.slice(0, -1), (error, client, release) => {
-      if (client) hookQuery(client);
-      return callback(error, client, release);
-    });
-  }
-  return Promise.resolve(connect(...args)).then((client) => {
-    hookQuery(client);
-    return client;
-  });
-};
 let effects = { inlineCalls: 0, batches: [], comments: [], upserts: [] };
 try { effects = JSON.parse(await readFile(join(dir, "remote.json"), "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
 const persistEffects = () => writeFile(join(dir, "remote.json"), JSON.stringify(effects, null, 2));
@@ -383,7 +326,7 @@ const createSession = (params) => createFeaturePiSession({
   createSession: (sessionParams) => createFakePiSession(sessionParams, async ({ prompt, opts }) => {
     if (sessionParams.role === "specialist") {
       const source = sessionParams.specialistId;
-      await sessionParams.executors.execute({ code: 'await tools.readWorkspaceFile({ path: "src/a.ts", startLine: 1, maxLines: 3 })' });
+      await sessionParams.executors.readWorkspaceFile({ path: "src/a.ts", startLine: 1, maxLines: 3 });
       if (source === "quality") await new Promise((resolve) => setTimeout(resolve, 40));
       await sessionParams.executors.submit_findings_report(
         source === "correctness" || source === "quality" ?
@@ -505,14 +448,6 @@ try {
       child.stderr?.on("data", (data: Buffer) => {
         output += data.toString();
       });
-      let reports = 0;
-      const reportsStored = (() => {
-        let resolve!: () => void;
-        const promise = new Promise<void>((done) => {
-          resolve = done;
-        });
-        return { promise, resolve };
-      })();
       const message = new Promise<Record<string, unknown>>((resolve, reject) => {
         const timer = setTimeout(() => {
           child.kill("SIGKILL");
@@ -520,11 +455,6 @@ try {
         }, 30_000);
         child.on("message", (value: unknown) => {
           if (!isRecord(value)) return;
-          if (value.kind === "artifact") {
-            reports += 1;
-            if (reports >= 4) reportsStored.resolve();
-            return;
-          }
           clearTimeout(timer);
           resolve(value);
         });
@@ -535,7 +465,7 @@ try {
             reject(new Error(`Proof child exited ${code}: ${output}`));
         });
       });
-      return { child, message, output: () => output, reportsStored: reportsStored.promise };
+      return { child, message, output: () => output };
     };
     const stop = (child: ReturnType<typeof fork>) =>
       new Promise<void>((resolve) => {
@@ -588,27 +518,31 @@ try {
         );
         expect(boundary.kind).toBe("boundary");
         expect(boundary.sourceEntry).toBe(sourceEntry);
-        await initial.reportsStored;
-        const before = await pool.query<{
-          logical_key: string;
-          payload_hash: string;
-          envelope: string;
-        }>(
-          "SELECT logical_key, payload_hash, envelope FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY artifact_order",
-          [id],
-        );
-        expect(before.rows.filter((row) => row.logical_key.startsWith("report/"))).toHaveLength(4);
-        expect(before.rows.some((row) => row.logical_key === "decision/0/prepared")).toBe(true);
-        expect(before.rows.some((row) => row.logical_key === "decision/0/settled")).toBe(
-          summaryCrash,
-        );
-        if (summaryCrash) {
-          expect(before.rows.some((row) => row.logical_key === "final-summary")).toBe(true);
-          expect(before.rows.some((row) => row.logical_key === "decision/2/prepared")).toBe(true);
-          expect(before.rows.some((row) => row.logical_key === "decision/2/settled")).toBe(false);
-        }
         await stop(initial.child);
         expect(initial.child.signalCode).toBe("SIGKILL");
+        const artifactsBefore = await pool.query<{ count: string }>(
+          "SELECT count(*)::text AS count FROM review_run_artifacts WHERE work_item_id = $1",
+          [id],
+        );
+        expect(Number(artifactsBefore.rows[0]?.count ?? 0)).toBe(0);
+        const intentsBefore = await pool.query<{ mutation_kind: string; status: string }>(
+          "SELECT mutation_kind, status FROM operation_intents WHERE work_item_id = $1 ORDER BY created_at",
+          [id],
+        );
+        expect(
+          intentsBefore.rows.some(
+            (row) =>
+              row.mutation_kind === "github.inline_review" &&
+              row.status === (summaryCrash ? "reconciled" : "pending"),
+          ),
+        ).toBe(true);
+        if (summaryCrash) {
+          expect(
+            intentsBefore.rows.some(
+              (row) => row.mutation_kind === "github.summary_comment" && row.status === "pending",
+            ),
+          ).toBe(true);
+        }
         await pool.query(
           "UPDATE pr_actor_leases SET expires_at = now() - interval '1 second' WHERE work_item_id = $1",
           [id],
@@ -623,15 +557,6 @@ try {
         });
         const remote = JSON.parse(await readFile(join(dir, "remote.json"), "utf8"));
         expect(remote.inlineCalls).toBe(1);
-        const after = await pool.query<{
-          logical_key: string;
-          payload_hash: string;
-          envelope: string;
-        }>(
-          "SELECT logical_key, payload_hash, envelope FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY artifact_order",
-          [id],
-        );
-        await writeFile(join(dir, "artifacts-after.json"), JSON.stringify(after.rows, null, 2));
         await writeFile(
           join(dir, "resumed-outcome.json"),
           JSON.stringify({ resumedOutcome, output: resumed.output() }, null, 2),
@@ -639,31 +564,11 @@ try {
         expect(resumedOutcome.kind).toBe(atCap ? "failed" : "completed");
         expect(resumedOutcome.admissions).toBe(1);
         expect(resumedOutcome.views).toBe(atCap ? 0 : 1);
-        for (const retained of before.rows)
-          expect(
-            after.rows.find((row) => row.logical_key === retained.logical_key)?.payload_hash,
-          ).toBe(retained.payload_hash);
         if (atCap) {
           expect(resumedOutcome.code).toBe("agent_work.attempts_exhausted");
-          expect(after.rows).toEqual(before.rows);
         } else {
           expect(resumedOutcome.attemptCount).toBe(3);
           expect(resumedOutcome.leaseEpoch).not.toBe(boundary.leaseEpoch);
-          const summary = after.rows.find((row) => row.logical_key === "final-summary");
-          const envelope = summary ? JSON.parse(summary.envelope) : null;
-          expect(envelope?.artifact.inputs.ledger).toMatchObject({
-            postedInlineCount: 1,
-            threadCallCount: 2,
-            threadBudgetExhausted: true,
-            accepted: [
-              expect.objectContaining({ source: "correctness", kind: "posted" }),
-              expect.objectContaining({
-                source: "quality",
-                kind: "summary_only",
-                reason: "budget",
-              }),
-            ],
-          });
           const sessions = (await readFile(join(dir, "sessions.jsonl"), "utf8"))
             .trim()
             .split("\n")
@@ -672,23 +577,14 @@ try {
             sessions.filter((event) => event.pid === boundary.pid).map((event) => event.sessionId),
           );
           const newSessions = sessions.filter((event) => event.pid === resumedOutcome.pid);
-          if (summaryCrash) {
-            expect(newSessions).toEqual([]);
-            expect(
-              remote.upserts.filter((body: string) => body.includes("Mergeability")),
-            ).toHaveLength(1);
-          } else {
-            expect(newSessions.length).toBeGreaterThan(0);
-          }
+          expect(newSessions.length).toBeGreaterThan(0);
           expect(newSessions.every((event) => !originalIds.has(event.sessionId))).toBe(true);
           expect(
-            newSessions.some((event) => event.role === "specialist" || event.phase === "recon"),
-          ).toBe(false);
-          expect(
-            newSessions.filter((event) => event.kind === "turn" && event.phase === "judgment"),
-          ).toHaveLength(summaryCrash ? 0 : 1);
+            remote.upserts.filter((body: string) => body.includes("Mergeability")),
+          ).toHaveLength(1);
           const publish = await loadReviewExecutorPublishContext(pool, id, resourceKey, "review");
           expect(publish.publishState.summaryPublished).toBe(true);
+          expect(publish.publishState.inlineReviewIds).toHaveLength(1);
           await pool.query("UPDATE agent_work_items SET attempt_count = 4 WHERE id = $1", [id]);
           const receipt = start(dir, "receipt");
           const receiptOutcome = await receipt.message;
@@ -708,11 +604,9 @@ try {
             resumedOutcome,
             receiptOutcome,
             id,
-            ledger: envelope.artifact.inputs.ledger,
-            artifactKeys: after.rows.map((row) => row.logical_key),
             independentSessionIds: [...new Set(newSessions.map((event) => event.sessionId))],
             inlineCalls: remote.inlineCalls,
-            summaryRecoveredWithoutModel: summaryCrash,
+            summaryCrash,
           });
         }
         if (atCap)
@@ -721,7 +615,6 @@ try {
             resumedOutcome,
             id,
             inlineCalls: remote.inlineCalls,
-            artifactsUnchanged: true,
           });
       }
       await writeFile(
@@ -733,7 +626,7 @@ try {
             signal: "SIGKILL",
             productionEntry: "runReviewForWorkItem",
             sourceEntry,
-            runtime: "Node native TypeScript with source-only .js import resolution",
+            runtime: "Node native TypeScript",
             outcomes,
           },
           null,
@@ -750,611 +643,6 @@ try {
         await pool.query("DELETE FROM agent_work_items WHERE id = $1", [id]);
       }
     }
-  });
-
-  describe("bounded private review artifacts", () => {
-    const brief = {
-      prIntent: "Review the change",
-      architectureNotes: "",
-      riskAreas: [],
-      fileMap: "",
-      specialistFocus: { correctness: "", security: "", quality: "", tests: "" },
-    };
-    let binding: ReturnType<typeof createReviewArtifactBinding>;
-    let store: ReturnType<typeof openReviewArtifactStore>;
-    beforeEach(async () => {
-      const id = randomUUID();
-      const resourceKey = `artifact-it/r-${id}#1`;
-      binding = createReviewArtifactBinding(
-        {
-          workItemId: id,
-          resourceKey,
-          owner: "artifact-it",
-          repo: `r-${id}`,
-          prNumber: 1,
-          installationId: 42,
-          baseSha: "base",
-          headSha: "head",
-          mode: "review",
-        },
-        "a".repeat(64),
-      );
-      await pool.query(
-        `INSERT INTO agent_work_items
-          (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload, execution_epoch)
-         VALUES ($1, 'review', 'auto', 'running', $2, $3, 1, 42, 'head', 'review', $4, '{}', 7)`,
-        [id, binding.owner, binding.repo, resourceKey],
-      );
-      await pool.query(
-        `INSERT INTO pr_actor_leases (resource_key, work_type, lease_epoch, work_item_id, holder_id, expires_at)
-         VALUES ($1, 'review', 7, $2, 'artifact-it', now() + interval '5 minutes')`,
-        [resourceKey, id],
-      );
-      store = openReviewArtifactStore(pool, binding, 7);
-    });
-    afterEach(async () => {
-      await pool.query("DELETE FROM pr_actor_leases WHERE resource_key = $1", [
-        binding.resourceKey,
-      ]);
-      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [binding.workItemId]);
-    });
-
-    it("validates, redacts, binds immutable identity and handles identical retry", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, {
-        kind: "brief",
-        brief: { ...brief, architectureNotes: "OPENAI_API_KEY=sk-secret-value" },
-      });
-      expect(await store.save(envelope)).toBe("stored");
-      expect(await store.save(envelope)).toBe("existing");
-      expect(await store.load("brief")).toEqual(envelope);
-      expect(JSON.stringify(await store.load("brief"))).not.toContain("sk-secret-value");
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "brief",
-            brief: { ...brief, prIntent: "Changed" },
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "artifact_conflict" },
-      });
-      const { inputFingerprint: _inputFingerprint, ...identity } = binding;
-      const other = createReviewArtifactBinding(
-        { ...identity, headSha: "another" },
-        "a".repeat(64),
-      );
-      expect(await openReviewArtifactStore(pool, other, 7).load("brief")).toBeNull();
-      await expect(
-        store.save(createReviewArtifactEnvelope(other, { kind: "brief", brief })),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const changedInputs = createReviewArtifactBinding(identity, "b".repeat(64));
-      const changedStore = openReviewArtifactStore(pool, changedInputs, 7);
-      expect(await changedStore.load("brief")).toBeNull();
-      expect(
-        await changedStore.save(
-          createReviewArtifactEnvelope(changedInputs, { kind: "brief", brief }),
-        ),
-      ).toBe("incompatible");
-      expect(await store.load("brief")).toEqual(envelope);
-      await expect(
-        store.save({ ...envelope, artifact: { kind: "brief", brief, transcript: "forbidden" } }),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const report = createReviewArtifactEnvelope(binding, {
-        kind: "report",
-        specialist: "correctness",
-        report: { status: "no_findings", findings: [] },
-        evidence: [],
-      });
-      await expect(
-        store.save({
-          ...report,
-          artifact: {
-            ...report.artifact,
-            evidence: [
-              {
-                version: 1,
-                kind: "file_range",
-                path: "src/a.ts",
-                startLine: 1,
-                endLine: 1,
-                contentHash: "a".repeat(64),
-                headSha: "different",
-              },
-            ],
-          },
-        }),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const plan = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "one",
-        sequence: 0,
-        operationKey: "review:batch:one",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [],
-      });
-      await expect(
-        store.save({
-          ...plan,
-          artifact: { ...plan.artifact, operationKey: "token=secret-value" },
-        }),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-    });
-
-    it.each(["stale", "null", "cancelled", "terminal", "wrong_execution"] as const)(
-      "rejects %s write authority",
-      async (state) => {
-        if (state === "cancelled")
-          await pool.query(
-            "UPDATE agent_work_items SET cancel_requested_at = now() WHERE id = $1",
-            [binding.workItemId],
-          );
-        if (state === "terminal")
-          await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [
-            binding.workItemId,
-          ]);
-        if (state === "wrong_execution")
-          await pool.query("UPDATE agent_work_items SET execution_epoch = 8 WHERE id = $1", [
-            binding.workItemId,
-          ]);
-        const epoch = state === "stale" ? 6 : state === "null" ? null : 7;
-        await expect(
-          openReviewArtifactStore(pool, binding, epoch).save(
-            createReviewArtifactEnvelope(binding, { kind: "brief", brief }),
-          ),
-        ).rejects.toMatchObject({
-          code:
-            state === "cancelled" || state === "terminal"
-              ? "agent_work.execution_aborted"
-              : "agent_work.pr_actor_lease_lost",
-        });
-        expect(
-          (
-            await pool.query("SELECT * FROM review_run_artifacts WHERE work_item_id = $1", [
-              binding.workItemId,
-            ])
-          ).rows,
-        ).toEqual([]);
-      },
-    );
-
-    it("treats unknown versions and damaged hashes as cache misses", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, { kind: "brief", brief });
-      await store.save(envelope);
-      const report = createReviewArtifactEnvelope(binding, {
-        kind: "report",
-        specialist: "security",
-        report: { status: "no_findings", findings: [] },
-        evidence: [],
-        openedPaths: ["src/a.ts"],
-      });
-      await store.save(report);
-      expect(await store.load("report/security")).toEqual(await store.load("report/security"));
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({ ...envelope, contractVersion: "future" }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      expect(
-        JSON.parse(
-          (
-            await pool.query<{ envelope: string }>(
-              "SELECT envelope FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = 'brief'",
-              [binding.workItemId],
-            )
-          ).rows[0].envelope,
-        ),
-      ).toMatchObject({ contractVersion: "future" });
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({ ...envelope, schemaVersion: 0 }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({ ...envelope, schemaVersion: 7 }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      await pool.query(
-        "UPDATE review_run_artifacts SET envelope = $2, payload_hash = repeat('0', 64) WHERE work_item_id = $1",
-        [binding.workItemId, JSON.stringify(envelope)],
-      );
-      expect(await store.load("brief")).toBeNull();
-      expect(await store.save(envelope)).toBe("incompatible");
-      expect(
-        (
-          await pool.query<{ payload_hash: string }>(
-            "SELECT payload_hash FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = 'brief'",
-            [binding.workItemId],
-          )
-        ).rows[0].payload_hash,
-      ).toBe("0".repeat(64));
-      await pool.query("UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1", [
-        binding.workItemId,
-        JSON.stringify({
-          ...envelope,
-          artifact: { kind: "brief", brief: { ...brief, prIntent: "token=x ".repeat(249) } },
-        }),
-      ]);
-      expect(await store.load("brief")).toBeNull();
-    });
-
-    it("requires exact ordered dependencies and settles only the corresponding immutable decision", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, { kind: "brief", brief });
-      await store.save(envelope);
-      const prepared = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "decision-one",
-        sequence: 0,
-        operationKey: "review:batch:one",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [{ logicalKey: "brief", payloadHash: reviewArtifactHash(envelope) }],
-      });
-      expect(await store.save(prepared)).toBe("stored");
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "unrelated",
-            sequence: 0,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "accepted",
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "prepared_decision_mismatch" },
-      });
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_prepared",
-            decisionId: "decision-one",
-            sequence: 0,
-            operationKey: "review:batch:one",
-            payload: reviewPayloadFromFindings([]),
-            dependencies: [{ logicalKey: "brief", payloadHash: "0".repeat(64) }],
-          }),
-        ),
-      ).rejects.toMatchObject({ code: "publish_store.invalid_detail" });
-      const settled = createReviewArtifactEnvelope(binding, {
-        kind: "publication_settled",
-        decisionId: "decision-one",
-        sequence: 0,
-        preparedHash: reviewArtifactHash(prepared),
-        outcome: "accepted",
-      });
-      expect(await store.save(settled)).toBe("stored");
-      expect(await store.save(settled)).toBe("existing");
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "decision-one",
-            sequence: 0,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "stopped",
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "artifact_conflict" },
-      });
-      expect(await store.load("decision/0/prepared")).toEqual(prepared);
-      await expect(
-        store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "decision-one",
-            sequence: 1,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "accepted",
-          }),
-        ),
-      ).rejects.toMatchObject({
-        code: "publish_store.invalid_detail",
-        context: { reason: "prepared_decision_missing" },
-      });
-    });
-
-    it.each([
-      "hash",
-      "missing",
-      "version",
-      "identity",
-      "dependency_hash",
-      "duplicate",
-      "cycle",
-      "prepared_hash",
-      "prepared_identity",
-      "missing_prepared",
-      "missing_previous",
-    ] as const)(
-      "misses dependent artifacts after %s corruption without changing rows",
-      async (damage) => {
-        const original = createReviewArtifactEnvelope(binding, { kind: "brief", brief });
-        const first = createReviewArtifactEnvelope(binding, {
-          kind: "publication_prepared",
-          decisionId: "first",
-          sequence: 0,
-          operationKey: "review:batch:first",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [{ logicalKey: "brief", payloadHash: reviewArtifactHash(original) }],
-        });
-        const settled = createReviewArtifactEnvelope(binding, {
-          kind: "publication_settled",
-          decisionId: "first",
-          sequence: 0,
-          preparedHash: reviewArtifactHash(first),
-          outcome: "accepted",
-        });
-        const second = createReviewArtifactEnvelope(binding, {
-          kind: "publication_prepared",
-          decisionId: "second",
-          sequence: 1,
-          operationKey: "review:batch:second",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [],
-        });
-        const summary = createReviewArtifactEnvelope(binding, {
-          kind: "final_summary",
-          payload: reviewPayloadFromFindings([]),
-          dependencies: [
-            { logicalKey: second.logicalKey, payloadHash: reviewArtifactHash(second) },
-          ],
-        });
-        for (const envelope of [original, first, settled, second, summary])
-          expect(await store.save(envelope)).toBe("stored");
-        for (const envelope of [first, settled, second, summary])
-          expect(await store.load(envelope.logicalKey)).toEqual(envelope);
-
-        if (
-          damage === "missing" ||
-          damage === "missing_prepared" ||
-          damage === "missing_previous"
-        ) {
-          await pool.query(
-            "DELETE FROM review_run_artifacts WHERE work_item_id = $1 AND logical_key = $2",
-            [
-              binding.workItemId,
-              damage === "missing"
-                ? "brief"
-                : damage === "missing_prepared"
-                  ? first.logicalKey
-                  : settled.logicalKey,
-            ],
-          );
-        } else if (damage === "hash") {
-          await pool.query(
-            "UPDATE review_run_artifacts SET payload_hash = repeat('0', 64) WHERE work_item_id = $1 AND logical_key = 'brief'",
-            [binding.workItemId],
-          );
-        } else if (damage === "version") {
-          await pool.query(
-            "UPDATE review_run_artifacts SET envelope = $2 WHERE work_item_id = $1 AND logical_key = 'brief'",
-            [binding.workItemId, JSON.stringify({ ...original, contractVersion: "future" })],
-          );
-        } else {
-          const corrupted =
-            damage === "identity"
-              ? { ...original, binding: { ...binding, headSha: "another" } }
-              : damage === "prepared_hash" || damage === "prepared_identity"
-                ? createReviewArtifactEnvelope(binding, {
-                    kind: "publication_settled",
-                    sequence: 0,
-                    outcome: "accepted",
-                    preparedHash:
-                      damage === "prepared_hash" ? "0".repeat(64) : reviewArtifactHash(first),
-                    decisionId: damage === "prepared_identity" ? "another" : "first",
-                  })
-                : createReviewArtifactEnvelope(binding, {
-                    kind: "publication_prepared",
-                    decisionId: "first",
-                    sequence: 0,
-                    operationKey: "review:batch:first",
-                    payload: reviewPayloadFromFindings([]),
-                    dependencies:
-                      damage === "duplicate"
-                        ? [
-                            { logicalKey: "brief", payloadHash: reviewArtifactHash(original) },
-                            { logicalKey: "brief", payloadHash: reviewArtifactHash(original) },
-                          ]
-                        : [
-                            {
-                              logicalKey: damage === "cycle" ? second.logicalKey : "brief",
-                              payloadHash:
-                                damage === "cycle" ? reviewArtifactHash(second) : "0".repeat(64),
-                            },
-                          ],
-                  });
-          await pool.query(
-            "UPDATE review_run_artifacts SET envelope = $3, payload_hash = $4 WHERE work_item_id = $1 AND logical_key = $2",
-            [
-              binding.workItemId,
-              corrupted.logicalKey,
-              JSON.stringify(corrupted),
-              reviewArtifactHash(corrupted),
-            ],
-          );
-        }
-        const before = await pool.query(
-          "SELECT * FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY logical_key",
-          [binding.workItemId],
-        );
-        expect(await store.load(second.logicalKey)).toBeNull();
-        expect(await store.load(summary.logicalKey)).toBeNull();
-        expect(await store.save(second)).toBe("incompatible");
-        expect(await store.save(summary)).toBe("incompatible");
-        if (damage !== "missing_previous") {
-          expect(await store.load(settled.logicalKey)).toBeNull();
-          if (damage !== "prepared_hash" && damage !== "prepared_identity")
-            expect(await store.load(first.logicalKey)).toBeNull();
-        }
-        expect(
-          (
-            await pool.query(
-              "SELECT * FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY logical_key",
-              [binding.workItemId],
-            )
-          ).rows,
-        ).toEqual(before.rows);
-      },
-    );
-
-    it("serializes concurrent budget admission and reserves settlement before a plan", async () => {
-      const prepared = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "last-plan",
-        sequence: 0,
-        operationKey: "review:batch:last",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [],
-      });
-      const envelopeBytes = Buffer.byteLength(JSON.stringify(prepared), "utf8");
-      const fillerBytes =
-        REVIEW_ARTIFACT_BUDGET_BYTES - envelopeBytes - REVIEW_SETTLEMENT_RESERVE_BYTES;
-      await pool.query(
-        `INSERT INTO review_run_artifacts (work_item_id, logical_key, artifact_order, kind, input_fingerprint, payload_hash, envelope)
-         VALUES ($1, 'fixture-filler', 999, 'brief', $2, repeat('f', 64), $3)`,
-        [
-          binding.workItemId,
-          binding.inputFingerprint,
-          `{"padding":"${"x".repeat(fillerBytes - 14)}"}`,
-        ],
-      );
-      expect(await store.save(prepared)).toBe("stored");
-      const reports = ["correctness", "security"] as const;
-      expect(
-        await Promise.all(
-          reports.map((specialist) =>
-            store.save(
-              createReviewArtifactEnvelope(binding, {
-                kind: "report",
-                specialist,
-                report: { status: "no_findings", findings: [] },
-                evidence: [],
-              }),
-            ),
-          ),
-        ),
-      ).toEqual(["capacity", "capacity"]);
-      expect(
-        await store.save(
-          createReviewArtifactEnvelope(binding, {
-            kind: "publication_settled",
-            decisionId: "last-plan",
-            sequence: 0,
-            preparedHash: reviewArtifactHash(prepared),
-            outcome: "recovered",
-          }),
-        ),
-      ).toBe("stored");
-      const usage = await pool.query<{ bytes: string }>(
-        "SELECT SUM(encoded_bytes + reserved_bytes) AS bytes FROM review_run_artifacts WHERE work_item_id = $1",
-        [binding.workItemId],
-      );
-      expect(Number(usage.rows[0]?.bytes)).toBeLessThanOrEqual(REVIEW_ARTIFACT_BUDGET_BYTES);
-    });
-
-    it("allows only one winner when concurrent writes each fit but their sum does not", async () => {
-      const envelope = createReviewArtifactEnvelope(binding, {
-        kind: "report",
-        specialist: "correctness",
-        report: { status: "no_findings", findings: [] },
-        evidence: [],
-      });
-      const bytes = Buffer.byteLength(JSON.stringify(envelope));
-      await pool.query(
-        `INSERT INTO review_run_artifacts (work_item_id, logical_key, artifact_order, kind, input_fingerprint, payload_hash, envelope)
-         VALUES ($1, 'fixture-filler', 999, 'brief', $2, repeat('f', 64), $3)`,
-        [
-          binding.workItemId,
-          binding.inputFingerprint,
-          `{"padding":"${"x".repeat(REVIEW_ARTIFACT_BUDGET_BYTES - bytes - 32 - 14)}"}`,
-        ],
-      );
-      const results = await Promise.all(
-        (["correctness", "security"] as const).map((specialist) =>
-          store.save(
-            createReviewArtifactEnvelope(binding, {
-              kind: "report",
-              specialist,
-              report: { status: "no_findings", findings: [] },
-              evidence: [],
-            }),
-          ),
-        ),
-      );
-      expect(results.toSorted()).toEqual(["capacity", "stored"]);
-      const usage = await pool.query<{ bytes: string }>(
-        "SELECT SUM(encoded_bytes + reserved_bytes) AS bytes FROM review_run_artifacts WHERE work_item_id = $1",
-        [binding.workItemId],
-      );
-      expect(Number(usage.rows[0]?.bytes)).toBeLessThanOrEqual(REVIEW_ARTIFACT_BUDGET_BYTES);
-    });
-
-    it("reports capacity when a fresh artifact's dependency walk exceeds the budget", async () => {
-      const evidence: {
-        version: 1;
-        kind: "file_range";
-        path: string;
-        startLine: number;
-        endLine: number;
-        headSha: string;
-        contentHash: string;
-      }[] = [];
-      const reportWith = () =>
-        createReviewArtifactEnvelope(binding, {
-          kind: "report",
-          specialist: "correctness",
-          report: { status: "no_findings", findings: [] },
-          evidence,
-        });
-      const maxBytes = REVIEW_ARTIFACT_BUDGET_BYTES - 64;
-      let bytes = Buffer.byteLength(JSON.stringify(reportWith()), "utf8");
-      for (let segments = 400; segments > 0;) {
-        const read = {
-          version: 1 as const,
-          kind: "file_range" as const,
-          path: `src/${evidence.length}/${"segment/".repeat(segments)}file.ts`,
-          startLine: 1,
-          endLine: 1,
-          headSha: binding.headSha,
-          contentHash: "a".repeat(64),
-        };
-        const added = Buffer.byteLength(JSON.stringify(read), "utf8") + (evidence.length ? 1 : 0);
-        if (bytes + added <= maxBytes) {
-          evidence.push(read);
-          bytes += added;
-        } else segments = Math.floor(segments / 2);
-      }
-      const report = reportWith();
-      expect(Buffer.byteLength(JSON.stringify(report), "utf8")).toBe(bytes);
-      expect(await store.save(report)).toBe("stored");
-      const prepared = createReviewArtifactEnvelope(binding, {
-        kind: "publication_prepared",
-        decisionId: "over-budget",
-        sequence: 0,
-        operationKey: "review:batch:over-budget",
-        payload: reviewPayloadFromFindings([]),
-        dependencies: [{ logicalKey: report.logicalKey, payloadHash: reviewArtifactHash(report) }],
-      });
-      expect(bytes + Buffer.byteLength(JSON.stringify(prepared), "utf8")).toBeGreaterThan(
-        REVIEW_ARTIFACT_BUDGET_BYTES,
-      );
-      expect(await store.save(prepared)).toBe("capacity");
-      expect(await store.load(report.logicalKey)).toEqual(report);
-      expect(
-        (
-          await pool.query("SELECT logical_key FROM review_run_artifacts WHERE work_item_id = $1", [
-            binding.workItemId,
-          ])
-        ).rows,
-      ).toEqual([{ logical_key: report.logicalKey }]);
-    });
   });
 
   it.each(["postgres", "fake"] as const)(
@@ -3544,12 +2832,10 @@ try {
         });
       }
       const mutate = vi.fn(async () => ({ commentId: 90 }));
-      const recover = vi.fn(async () =>
-        ((
-          pinnedReturn:
-            | ({ kind: "absent" } | { kind: "reconciled"; value: { commentId: number } })
-            | Promise<{ kind: "absent" } | { kind: "reconciled"; value: { commentId: number } }>,
-        ) => pinnedReturn)({ kind: "absent" }),
+      const recover = vi.fn(
+        async (): Promise<
+          { kind: "absent" } | { kind: "reconciled"; value: { commentId: number } }
+        > => ({ kind: "absent" }),
       );
       const params = {
         client: pool,
@@ -3568,7 +2854,7 @@ try {
       ) {
         recover.mockRejectedValueOnce(new Error("temporary observation failure"));
       }
-      const lookup = vi.spyOn(reconciliation, "findCompletedPublishRecordId");
+      const lookup = vi.spyOn(publishRecordRepository, "findCompletedPublishRecordId");
       const reconcile = vi.spyOn(intentRepository, "reconcileOperationIntent");
       if (scenario === "lookup outage")
         lookup.mockRejectedValueOnce(new Error("temporary ledger read failure"));

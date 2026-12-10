@@ -20,7 +20,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => {
   const { createPublishRecordReadMock, createOwnVerdictCloseMock } =
-    await import("./helpers/publishReviewTestSetup.ts");
+    await import("./helpers/publishRecordMocks.ts");
   return {
     ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
     ...createPublishRecordReadMock(),

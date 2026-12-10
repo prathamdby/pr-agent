@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isRecord } from "../../util/typeGuards.ts";
-import { specialistSharedPrefix } from "../../prompts/shared/prefix.ts";
+import { specialistSharedPrefix } from "../../prompts/shared.ts";
 import { SESSION_CACHE_ID_MAX_LENGTH } from "../../settings/index.ts";
 import type { AgentSessionRole, ModelAssignment } from "./types.ts";
 
@@ -23,109 +23,95 @@ export type AgentSessionCacheIdentity = {
   readonly model: string;
 };
 
-export function sessionCacheIdFromIdentity(identity: AgentSessionCacheIdentity) {
+export function sessionCacheIdFromIdentity(identity: AgentSessionCacheIdentity): string {
   const specialist = identity.specialistId?.trim() || undefined;
   const raw = ["pragent", identity.role, specialist ?? "-", identity.provider, identity.model]
     .map(sanitizeSessionCacheIdPart)
     .join(".");
-  if (raw.length <= SESSION_CACHE_ID_MAX_LENGTH)
-    return ((pinnedReturn: string) => pinnedReturn)(raw);
+  if (raw.length <= SESSION_CACHE_ID_MAX_LENGTH) return raw;
   const hash = createHash("sha256").update(raw).digest("hex");
   const digest = hash.slice(0, 8);
   const prefixBudget = SESSION_CACHE_ID_MAX_LENGTH - digest.length - 1;
   const prefix = raw.slice(0, Math.max(prefixBudget, 0)).replace(/[._-]+$/g, "");
   const clamped = prefix.length > 0 ? `${prefix}.${digest}` : digest;
-  return ((pinnedReturn: string) => pinnedReturn)(
-    clamped.slice(0, SESSION_CACHE_ID_MAX_LENGTH) || "pragent",
-  );
+  return clamped.slice(0, SESSION_CACHE_ID_MAX_LENGTH) || "pragent";
 }
 
 export function cacheIdentityFromAssignment(
   role: AgentSessionRole,
   assignment: ModelAssignment,
   specialistId?: string,
-) {
-  return ((pinnedReturn: AgentSessionCacheIdentity) => pinnedReturn)({
+): AgentSessionCacheIdentity {
+  return {
     role,
     ...(specialistId ? { specialistId } : {}),
     provider: assignment.provider,
     model: assignment.model,
-  });
+  };
 }
 
 const ANTHROPIC_CACHE_MARKER_LIMIT = 4;
 const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
 
-export function systemPromptStartsWithSpecialistPrefix(systemPrompt: string) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    specialistSharedPrefix.length > 0 && systemPrompt.startsWith(specialistSharedPrefix),
-  );
+export function systemPromptStartsWithSpecialistPrefix(systemPrompt: string): boolean {
+  return specialistSharedPrefix.length > 0 && systemPrompt.startsWith(specialistSharedPrefix);
 }
 
-export function specialistSharedCacheId(identity: AgentSessionCacheIdentity) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    sessionCacheIdFromIdentity({ ...identity, specialistId: "shared" }),
-  );
+export function specialistSharedCacheId(identity: AgentSessionCacheIdentity): string {
+  return sessionCacheIdFromIdentity({ ...identity, specialistId: "shared" });
 }
 
-function textOf(value: unknown) {
-  if (!isRecord(value) || value.type !== "text" || typeof value.text !== "string")
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(value.text);
+function textOf(value: unknown): string | undefined {
+  if (!isRecord(value) || value.type !== "text" || typeof value.text !== "string") return undefined;
+  return value.text;
 }
 
-function withText(block: Record<string, unknown>, text: string) {
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
+function withText(block: Record<string, unknown>, text: string): Record<string, unknown> {
+  return {
     ...block,
     type: "text",
     text,
-  });
+  };
 }
 
-function withoutCacheControl(block: Record<string, unknown>) {
-  if (!Object.hasOwn(block, "cache_control"))
-    return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(block);
+function withoutCacheControl(block: Record<string, unknown>): Record<string, unknown> {
+  if (!Object.hasOwn(block, "cache_control")) return block;
   const next = { ...block };
   delete next.cache_control;
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)(next);
+  return next;
 }
 
-function cacheMarkerCount(value: unknown) {
+function cacheMarkerCount(value: unknown): number {
   if (Array.isArray(value)) {
     let count = 0;
     for (const item of value) count += cacheMarkerCount(item);
-    return ((pinnedReturn: number) => pinnedReturn)(count);
+    return count;
   }
-  if (!isRecord(value)) return ((pinnedReturn: number) => pinnedReturn)(0);
+  if (!isRecord(value)) return 0;
   let count = value.cache_control == null ? 0 : 1;
   for (const [key, child] of Object.entries(value)) {
     if (key === "cache_control") continue;
     count += cacheMarkerCount(child);
   }
-  return ((pinnedReturn: number) => pinnedReturn)(count);
+  return count;
 }
 
-export function splitAnthropicSystemBlocks(params: unknown, prefix: string) {
-  if (!isRecord(params) || !Array.isArray(params.system))
-    return ((pinnedReturn: unknown) => pinnedReturn)(params);
+export function splitAnthropicSystemBlocks(params: unknown, prefix: string): unknown {
+  if (!isRecord(params) || !Array.isArray(params.system)) return params;
   const system = params.system;
-  if (system.some((block) => textOf(block) === prefix))
-    return ((pinnedReturn: unknown) => pinnedReturn)(params);
+  if (system.some((block) => textOf(block) === prefix)) return params;
   const promptIndex = system.findIndex((block) => {
     const text = textOf(block);
     return text != null && text.startsWith(`${prefix}\n\n`) && text.length > prefix.length + 2;
   });
-  if (promptIndex < 0) return ((pinnedReturn: unknown) => pinnedReturn)(params);
+  if (promptIndex < 0) return params;
   const promptText = textOf(system[promptIndex]);
   const promptBlock = system[promptIndex];
-  if (promptText == null || !isRecord(promptBlock))
-    return ((pinnedReturn: unknown) => pinnedReturn)(params);
-  if (system.some((block) => textOf(block) == null))
-    return ((pinnedReturn: unknown) => pinnedReturn)(params);
-  const extraText = system.filter((block, index) => index !== promptIndex);
-  if (extraText.length > 1) return ((pinnedReturn: unknown) => pinnedReturn)(params);
-  if (extraText.length === 1 && textOf(extraText[0]) !== CLAUDE_CODE_IDENTITY)
-    return ((pinnedReturn: unknown) => pinnedReturn)(params);
+  if (promptText == null || !isRecord(promptBlock)) return params;
+  if (system.some((block) => textOf(block) == null)) return params;
+  const extraText = system.filter((_, index) => index !== promptIndex);
+  if (extraText.length > 1) return params;
+  if (extraText.length === 1 && textOf(extraText[0]) !== CLAUDE_CODE_IDENTITY) return params;
   const body = promptText.slice(prefix.length + 2);
   const prefixBlock = withText(promptBlock, prefix);
   const bodyBlock = withText(promptBlock, body);
@@ -147,7 +133,7 @@ export function splitAnthropicSystemBlocks(params: unknown, prefix: string) {
     );
     next = { ...next, system: nextSystem };
   }
-  return ((pinnedReturn: unknown) => pinnedReturn)(next);
+  return next;
 }
 
 export const PROMPT_CACHE_SECTIONS = [
@@ -170,20 +156,20 @@ export type PromptCacheBreak =
   | { readonly section: "append_only"; readonly byte: null }
   | { readonly section: PromptCacheSectionName; readonly byte: number };
 
-export function sessionRecordsPromptCacheBreak(role: AgentSessionRole) {
+export function sessionRecordsPromptCacheBreak(role: AgentSessionRole): boolean {
   switch (role) {
     case "orchestrator":
     case "specialist":
     case "ci_summary":
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
+      return true;
     case "ask":
     case "description":
     case "triage":
     case "verification":
-      return ((pinnedReturn: boolean) => pinnedReturn)(false);
+      return false;
     default: {
       const exhaustive: never = role;
-      return ((pinnedReturn: boolean) => pinnedReturn)(exhaustive);
+      return exhaustive;
     }
   }
 }
@@ -192,7 +178,7 @@ export function promptCacheSections(input: {
   readonly systemText: string;
   readonly tools: unknown;
   readonly history: unknown;
-}) {
+}): PromptCacheSections {
   const prefix = specialistSharedPrefix;
   const separatorAt = prefix.length;
   const rest = input.systemText.slice(separatorAt);
@@ -201,62 +187,58 @@ export function promptCacheSections(input: {
   const sharedPrefix = splitAtPrefix ? input.systemText.slice(0, prefix.length) : "";
   let roleBody = splitAtPrefix ? rest : input.systemText;
   if (splitAtPrefix && roleBody.startsWith("\n\n")) roleBody = roleBody.slice(2);
-  return ((pinnedReturn: PromptCacheSections) => pinnedReturn)({
+  return {
     shared_prefix: sharedPrefix,
     role_body: roleBody,
     tool_definitions: JSON.stringify(input.tools ?? []),
     history: Array.isArray(input.history)
       ? input.history.map((message) => JSON.stringify(message)).join("\n")
       : JSON.stringify(input.history ?? []),
-  });
+  };
 }
 
-function firstByteDifference(previous: string, next: string) {
+function firstByteDifference(previous: string, next: string): number | null {
   const left = Buffer.from(previous);
   const right = Buffer.from(next);
   const length = Math.min(left.length, right.length);
   for (let index = 0; index < length; index += 1) {
-    if (left[index] !== right[index]) return ((pinnedReturn: number | null) => pinnedReturn)(index);
+    if (left[index] !== right[index]) return index;
   }
-  return ((pinnedReturn: number | null) => pinnedReturn)(
-    left.length === right.length ? null : length,
-  );
+  return left.length === right.length ? null : length;
 }
 
-function isBytePrefix(previous: string, next: string) {
+function isBytePrefix(previous: string, next: string): boolean {
   const left = Buffer.from(previous);
   const right = Buffer.from(next);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    right.length >= left.length && right.subarray(0, left.length).equals(left),
-  );
+  return right.length >= left.length && right.subarray(0, left.length).equals(left);
 }
 
 export function comparePromptCacheSections(
   previous: PromptCacheSections,
   next: PromptCacheSections,
-) {
+): PromptCacheBreak {
   for (const section of PROMPT_CACHE_SECTIONS) {
     if (section === "history") {
       if (isBytePrefix(previous.history, next.history))
-        return ((pinnedReturn: PromptCacheBreak) => pinnedReturn)({
+        return {
           section: "append_only",
           byte: null,
-        });
+        };
       const byte = firstByteDifference(previous.history, next.history);
-      return ((pinnedReturn: PromptCacheBreak) => pinnedReturn)({
+      return {
         section: "history",
         byte: byte ?? 0,
-      });
+      };
     }
     const byte = firstByteDifference(previous[section], next[section]);
-    if (byte != null) return ((pinnedReturn: PromptCacheBreak) => pinnedReturn)({ section, byte });
+    if (byte != null) return { section, byte };
   }
-  return ((pinnedReturn: PromptCacheBreak) => pinnedReturn)({ section: "append_only", byte: null });
+  return { section: "append_only", byte: null };
 }
 
-function sanitizeSessionCacheIdPart(part: string) {
+function sanitizeSessionCacheIdPart(part: string): string {
   const cleaned = part
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
-  return ((pinnedReturn: string) => pinnedReturn)(cleaned.length > 0 ? cleaned : "x");
+  return cleaned.length > 0 ? cleaned : "x";
 }

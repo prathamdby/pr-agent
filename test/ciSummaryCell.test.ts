@@ -13,8 +13,8 @@ import {
   renderCiActionPhrase,
   renderVerificationFailureBlock,
   formatReviewActionLineCiStatus,
-} from "../src/review/ci/ciSummaryCell.ts";
-import type { CiSummary } from "../src/review/ci/ciFacts.ts";
+} from "../src/review/ci.ts";
+import type { CiSummary } from "../src/review/ci.ts";
 import { VERIFICATION_FAILURE_TEXT } from "../src/settings/index.ts";
 
 describe("renderCiSummary", () => {

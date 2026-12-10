@@ -7,13 +7,12 @@ import {
   boundText,
   boundTraceValue,
   findingSnapshots,
+  openTraceSession,
   safeJson,
   sha256Hex,
   toPostHogOutputChoices,
-  TRACE_CONTENT_TRUNCATED,
   TRACE_ERROR_CHARS,
   TRACE_FINDING_LIMIT,
-  TRACE_HASH_PREFIX,
   TRACE_LAST_TURNS,
   TRACE_MESSAGE_CHARS,
   TRACE_SYSTEM_CHARS,
@@ -21,40 +20,19 @@ import {
   type FindingSnapshot,
   type PostHogMessage,
   type PostHogPart,
-} from "../../traces/aiContent.ts";
-import {
-  openTraceSession,
   type TraceDraft,
   type TraceHandle,
   type TraceStatus,
 } from "../../traces/recorder.ts";
+import { exactUsageFromProviderUsage } from "../providers.ts";
 import type { PiSessionCreateParams, PiSessionSendOptions } from "./types.ts";
-import type { AgentLifecycleEvent } from "./lifecycleEvents.ts";
-import { exactUsageFromProviderUsage } from "../providers/usageMetadata.ts";
-import type { HostCallOutcome } from "../providers/interface.ts";
-import { CODE_MODE_MAX_TOOL_CALLS } from "../../settings/index.ts";
-
-const HOST_CALL_INPUT_CHARS = 2_048;
-const HOST_CALL_PREVIEW_CHARS = 4_096;
-const REPEAT_TOP = 3;
-
-type RepeatEntry = { readonly tool: string; readonly hash: string; count: number };
 
 type ToolBody = {
   readonly name: string;
   readonly status: TraceStatus;
   readonly input_sha256: string;
-  readonly code_sha256?: string;
   readonly input: unknown;
   readonly output: unknown;
-};
-
-type HostCallRecord = {
-  readonly tool: string;
-  readonly input: unknown;
-  readonly startedAt: number;
-  outcome?: HostCallOutcome;
-  endedAt?: number;
 };
 
 type OpenGeneration = {
@@ -75,7 +53,6 @@ type OpenTool = {
   readonly name: string;
   readonly args: unknown;
   readonly phase?: string;
-  readonly hostCalls: HostCallRecord[];
   extra: Record<string, string | number | boolean | null>;
 };
 
@@ -116,6 +93,7 @@ function createRecording(
   ];
   const tools = new Map<string, OpenTool>();
   const partialFindings: FindingSnapshot[] = [];
+  const toolCallKeys = new Map<string, number>();
   let generation: OpenGeneration | undefined;
   let lastGenerationId: string | undefined;
   let compaction: OpenCompaction | undefined;
@@ -127,155 +105,53 @@ function createRecording(
   let lastEnd: string | undefined;
   let turns = 0;
   let toolCalls = 0;
-  let hostCallCount = 0;
   let toolMs = 0;
   let modelMs = 0;
   let lastActivity = startedAt;
   let lastTool: string | undefined;
   let lastToolBody: ToolBody | undefined;
-  const hostCallKeys = new Map<string, RepeatEntry>();
-  const toolCallKeys = new Map<string, number>();
-  const codeKeys = new Map<string, number>();
 
-  function redactText(text: string) {
+  function redactText(text: string): string {
     const value = recording.redact(text);
-    return ((pinnedReturn: string) => pinnedReturn)(typeof value === "string" ? value : "");
+    return typeof value === "string" ? value : "";
   }
 
   function errorDetail(code: string, message: string) {
-    return ((pinnedReturn: { readonly code: string; readonly message: string }) => pinnedReturn)({
-      code,
-      message: boundText(redactText(message), TRACE_ERROR_CHARS).text,
-    });
-  }
-
-  function toolCallKey(name: string, input: unknown) {
-    const hash = sha256Hex(safeJson(recording.redact(input)));
-    return ((pinnedReturn: { readonly key: string; readonly hash: string }) => pinnedReturn)({
-      key: `${name}:${hash}`,
-      hash,
-    });
-  }
-
-  function noteCode(args: unknown) {
-    const redacted = recording.redact(args);
-    if (!isPlainObject(redacted) || typeof redacted.code !== "string")
-      return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-    const hash = sha256Hex(redacted.code);
-    codeKeys.set(hash, (codeKeys.get(hash) ?? 0) + 1);
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(hash);
+    return { code, message: boundText(redactText(message), TRACE_ERROR_CHARS).text };
   }
 
   function noteFindings(value: unknown) {
     for (const finding of findingSnapshots(recording.redact(value))) {
       const key = `${finding.file}:${finding.startLine ?? ""}:${finding.title}`;
-      if (
-        partialFindings.some((item) => `${item.file}:${item.startLine ?? ""}:${item.title}` === key)
-      ) {
+      if (partialFindings.some((i) => `${i.file}:${i.startLine ?? ""}:${i.title}` === key))
         continue;
-      }
       if (partialFindings.length >= TRACE_FINDING_LIMIT) return;
       partialFindings.push(finding);
     }
   }
 
-  function toolBody(name: string, status: TraceStatus, args: unknown, output: unknown) {
-    const redactedArgs = recording.redact(args);
-    const code =
-      isPlainObject(redactedArgs) && typeof redactedArgs.code === "string"
-        ? redactedArgs.code
-        : undefined;
-    return ((pinnedReturn: ToolBody) => pinnedReturn)({
-      name,
-      status,
-      input_sha256: sha256Hex(safeJson(redactedArgs)),
-      ...(code != null ? { code_sha256: sha256Hex(code) } : {}),
-      input: boundTraceValue(redactedArgs, TRACE_MESSAGE_CHARS, TRACE_TOOL_STATE_CHARS),
-      output: boundTraceValue(
-        recording.redact(output),
-        TRACE_MESSAGE_CHARS,
-        TRACE_TOOL_STATE_CHARS,
-      ),
-    });
-  }
-
-  function openGeneration() {
+  function openGeneration(): OpenGeneration {
     const turnIndex = turns;
     turns += 1;
-    return ((pinnedReturn: OpenGeneration) => pinnedReturn)({
+    return {
       id: randomUUID(),
       startedAt: Date.now(),
       attemptStart: getAttempts(),
       turnIndex,
       ...(opts?.phase != null ? { phase: opts.phase } : {}),
-    });
+    };
   }
 
-  function loopCounters(now: number) {
-    let repeatHostCalls = 0;
-    for (const entry of hostCallKeys.values()) repeatHostCalls += entry.count - 1;
-    let repeatToolCalls = 0;
-    for (const count of toolCallKeys.values()) repeatToolCalls += count - 1;
-    const repeatTop = [...hostCallKeys.values()]
-      .filter((entry) => entry.count > 1)
-      .toSorted((left, right) => right.count - left.count)
-      .slice(0, REPEAT_TOP)
-      .map((entry) => `${entry.tool}:${entry.hash.slice(0, TRACE_HASH_PREFIX)}:${entry.count}`)
-      .join(",");
-    const repeatCodeTop = [...codeKeys.entries()]
-      .filter((entry) => entry[1] > 1)
-      .toSorted((left, right) => right[1] - left[1])
-      .slice(0, REPEAT_TOP)
-      .map(([hash, count]) => `${hash.slice(0, TRACE_HASH_PREFIX)}:${count}`)
-      .join(",");
-    return ((pinnedReturn: Record<string, string | number | boolean | null>) => pinnedReturn)({
-      turns,
-      tool_calls: toolCalls,
-      host_calls: hostCallCount,
-      repeat_host_calls: repeatHostCalls,
-      repeat_top: repeatTop,
-      repeat_code_top: repeatCodeTop,
-      repeat_tool_calls: repeatToolCalls,
-      tool_ms_total: toolMs,
-      model_ms_total: modelMs,
-      ms_since_last_activity: now - lastActivity,
-      last_tool: lastTool ?? null,
-      last_end: lastEnd ?? null,
-      error_code: sessionError ?? null,
-      ...(sessionErrorDetail != null
-        ? { error_message: boundText(redactText(sessionErrorDetail), 200).text }
-        : {}),
-    });
-  }
-
-  function appendTurn(turn: PostHogMessage) {
-    basis.push(turn);
-  }
-
-  function rememberUserOrSystem(message: Extract<AgentMessage, { role: "user" | "system" }>) {
-    const content = message.content;
-    if (
-      message.role === "system" &&
-      content === params.systemPrompt &&
-      basis[0]?.role === "system"
-    ) {
-      return;
-    }
-    appendTurn(messageFromUserOrSystem(message.role, content));
-  }
-
-  function messageFromUserOrSystem(messageRole: "user" | "system", content: unknown) {
+  function messageFromUserOrSystem(
+    messageRole: "user" | "system",
+    content: unknown,
+  ): PostHogMessage {
     const limit = messageRole === "system" ? TRACE_SYSTEM_CHARS : TRACE_MESSAGE_CHARS;
-    if (typeof content === "string")
-      return ((pinnedReturn: PostHogMessage) => pinnedReturn)({
-        role: messageRole,
-        content: boundText(redactText(content), limit).text,
-      });
+    if (typeof content === "string") {
+      return { role: messageRole, content: boundText(redactText(content), limit).text };
+    }
     if (!Array.isArray(content)) {
-      return ((pinnedReturn: PostHogMessage) => pinnedReturn)({
-        role: messageRole,
-        content: boundText(redactText(safeJson(content)), limit).text,
-      });
+      return { role: messageRole, content: boundText(redactText(safeJson(content)), limit).text };
     }
     const parts: PostHogPart[] = [];
     for (const part of content) {
@@ -285,13 +161,10 @@ function createRecording(
         parts.push({ type: "text", text: "[image]" });
       }
     }
-    return ((pinnedReturn: PostHogMessage) => pinnedReturn)({
-      role: messageRole,
-      content: parts.length > 0 ? parts : "",
-    });
+    return { role: messageRole, content: parts.length > 0 ? parts : "" };
   }
 
-  function assistantParts(message: AssistantMessage) {
+  function assistantParts(message: AssistantMessage): PostHogPart[] {
     const parts: PostHogPart[] = [];
     for (const part of message.content) {
       if (part.type === "text") {
@@ -304,7 +177,7 @@ function createRecording(
           type: "thinking",
           thinking: boundText(redactText(part.thinking), TRACE_MESSAGE_CHARS).text,
         });
-      } else if (part.type === "toolCall") {
+      } else {
         const args = boundTraceValue(
           recording.redact(part.arguments),
           TRACE_MESSAGE_CHARS,
@@ -318,23 +191,18 @@ function createRecording(
         });
       }
     }
-    return ((pinnedReturn: PostHogPart[]) => pinnedReturn)(parts);
+    return parts;
   }
 
-  function turnFromAgentMessage(message: AgentMessage) {
+  function turnFromAgentMessage(message: AgentMessage): PostHogMessage {
     switch (message.role) {
       case "system":
       case "user":
-        return ((pinnedReturn: PostHogMessage) => pinnedReturn)(
-          messageFromUserOrSystem(message.role, message.content),
-        );
+        return messageFromUserOrSystem(message.role, message.content);
       case "assistant":
-        return ((pinnedReturn: PostHogMessage) => pinnedReturn)({
-          role: "assistant",
-          content: assistantParts(message),
-        });
+        return { role: "assistant", content: assistantParts(message) };
       case "toolResult":
-        return ((pinnedReturn: PostHogMessage) => pinnedReturn)({
+        return {
           role: "user",
           content: [
             {
@@ -344,26 +212,25 @@ function createRecording(
                 .text,
             },
           ],
-        });
+        };
       default: {
         const exhaustive: never = message;
-        return ((pinnedReturn: PostHogMessage) => pinnedReturn)(exhaustive);
+        return exhaustive;
       }
     }
   }
 
-  function identity(phase: string | undefined) {
-    return ((pinnedReturn: Pick<TraceDraft, "phase" | "role" | "specialist">) => pinnedReturn)({
+  function identity(phase: string | undefined): Pick<TraceDraft, "phase" | "role" | "specialist"> {
+    return {
       ...(phase != null ? { phase } : {}),
       role,
       ...(specialist != null ? { specialist } : {}),
-    });
+    };
   }
 
   function usageFields(message: AssistantMessage) {
     const exact = exactUsageFromProviderUsage(message.usage);
-    const rates = Object.values(model.cost);
-    const catalogPriced = rates.some((cost) => Number.isFinite(cost) && cost > 0);
+    const catalogPriced = Object.values(model.cost).some((c) => Number.isFinite(c) && c > 0);
     const cost = message.usage.cost.total;
     const status: TraceStatus =
       message.stopReason === "aborted"
@@ -375,41 +242,23 @@ function createRecording(
       isPlainObject(message.usage) && typeof message.usage.reasoning === "number"
         ? message.usage.reasoning
         : undefined;
-    return ((
-      pinnedReturn: Pick<
-        TraceDraft,
-        | "inputTokens"
-        | "outputTokens"
-        | "cacheReadTokens"
-        | "cacheWriteTokens"
-        | "cacheWrite1hTokens"
-        | "totalTokens"
-        | "costUsd"
-        | "status"
-        | "isError"
-        | "error"
-        | "extra"
-      >,
-    ) => pinnedReturn)({
-      ...(exact?.inputTokens != null ? { inputTokens: exact.inputTokens } : {}),
-      ...(exact?.outputTokens != null ? { outputTokens: exact.outputTokens } : {}),
-      ...(exact?.cacheReadTokens != null ? { cacheReadTokens: exact.cacheReadTokens } : {}),
-      ...(exact?.cacheWriteTokens != null ? { cacheWriteTokens: exact.cacheWriteTokens } : {}),
-      ...(exact?.cacheWrite1hTokens != null
-        ? { cacheWrite1hTokens: exact.cacheWrite1hTokens }
-        : {}),
-      ...(exact?.totalTokens != null ? { totalTokens: exact.totalTokens } : {}),
-      ...(catalogPriced && Number.isFinite(cost) && cost > 0 ? { costUsd: cost } : {}),
+    return {
+      tokens: {
+        ...(exact?.inputTokens != null ? { inputTokens: exact.inputTokens } : {}),
+        ...(exact?.outputTokens != null ? { outputTokens: exact.outputTokens } : {}),
+        ...(exact?.cacheReadTokens != null ? { cacheReadTokens: exact.cacheReadTokens } : {}),
+        ...(exact?.cacheWriteTokens != null ? { cacheWriteTokens: exact.cacheWriteTokens } : {}),
+        ...(exact?.cacheWrite1hTokens != null
+          ? { cacheWrite1hTokens: exact.cacheWrite1hTokens }
+          : {}),
+        ...(exact?.totalTokens != null ? { totalTokens: exact.totalTokens } : {}),
+        ...(catalogPriced && Number.isFinite(cost) && cost > 0 ? { costUsd: cost } : {}),
+      },
       status,
-      ...(status === "error"
-        ? {
-            isError: true,
-            error: errorDetail(
-              "provider_error",
-              message.errorMessage?.trim() || message.stopReason,
-            ),
-          }
-        : {}),
+      error:
+        status === "error"
+          ? errorDetail("provider_error", message.errorMessage?.trim() || message.stopReason)
+          : undefined,
       extra: {
         stop_reason: message.stopReason,
         raw_stop_reason: message.rawStopReason ?? null,
@@ -417,7 +266,7 @@ function createRecording(
         empty_final_text: message.stopReason !== "toolUse" && !contentText(message.content).trim(),
         ...(reasoning != null ? { reasoning_tokens: reasoning } : {}),
       },
-    });
+    };
   }
 
   function closeGeneration(status: TraceStatus, error?: string, output?: AssistantMessage) {
@@ -458,17 +307,7 @@ function createRecording(
           }
         : {}),
       ...identity(current.phase),
-      ...(measured?.inputTokens != null ? { inputTokens: measured.inputTokens } : {}),
-      ...(measured?.outputTokens != null ? { outputTokens: measured.outputTokens } : {}),
-      ...(measured?.cacheReadTokens != null ? { cacheReadTokens: measured.cacheReadTokens } : {}),
-      ...(measured?.cacheWriteTokens != null
-        ? { cacheWriteTokens: measured.cacheWriteTokens }
-        : {}),
-      ...(measured?.cacheWrite1hTokens != null
-        ? { cacheWrite1hTokens: measured.cacheWrite1hTokens }
-        : {}),
-      ...(measured?.totalTokens != null ? { totalTokens: measured.totalTokens } : {}),
-      ...(measured?.costUsd != null ? { costUsd: measured.costUsd } : {}),
+      ...measured?.tokens,
       input: basis.map((turn) => ({ role: turn.role, content: turn.content })),
       outputChoices: toPostHogOutputChoices(shown),
       tools: toolDefs,
@@ -482,18 +321,26 @@ function createRecording(
         ...(error != null ? { error_code: error } : {}),
       },
     });
-    if (output) appendTurn({ role: "assistant", content: shown.length > 0 ? shown : choices });
-    else if (partial) appendTurn({ role: "assistant", content: streamed });
+    if (output) basis.push({ role: "assistant", content: shown.length > 0 ? shown : choices });
+    else if (partial) basis.push({ role: "assistant", content: streamed });
   }
 
   function finishTool(tool: OpenTool, status: TraceStatus, result: unknown, error?: string) {
     const now = Date.now();
     toolMs += now - tool.startedAt;
-    const hostCalls = tool.hostCalls.map((call) =>
-      hostCallEntry(call, now, redactText, sha256Hex(safeJson(recording.redact(call.input)))),
-    );
     const output = result === undefined ? { status, ...(error != null ? { error } : {}) } : result;
-    const body = toolBody(tool.name, status, tool.args, output);
+    const redactedArgs = recording.redact(tool.args);
+    const body: ToolBody = {
+      name: tool.name,
+      status,
+      input_sha256: sha256Hex(safeJson(redactedArgs)),
+      input: boundTraceValue(redactedArgs, TRACE_MESSAGE_CHARS, TRACE_TOOL_STATE_CHARS),
+      output: boundTraceValue(
+        recording.redact(output),
+        TRACE_MESSAGE_CHARS,
+        TRACE_TOOL_STATE_CHARS,
+      ),
+    };
     lastToolBody = body;
     recording.emit({
       event: "$ai_span",
@@ -510,12 +357,7 @@ function createRecording(
       ...identity(tool.phase),
       inputState: body.input,
       outputState: body.output,
-      ...(hostCalls.length > 0 ? { hostCalls } : {}),
-      extra: {
-        ...tool.extra,
-        input_sha256: body.input_sha256,
-        ...(body.code_sha256 != null ? { code_sha256: body.code_sha256 } : {}),
-      },
+      extra: { ...tool.extra, input_sha256: body.input_sha256 },
     });
   }
 
@@ -542,17 +384,7 @@ function createRecording(
           }
         : {}),
       ...identity(current.phase),
-      ...(measured?.inputTokens != null ? { inputTokens: measured.inputTokens } : {}),
-      ...(measured?.outputTokens != null ? { outputTokens: measured.outputTokens } : {}),
-      ...(measured?.cacheReadTokens != null ? { cacheReadTokens: measured.cacheReadTokens } : {}),
-      ...(measured?.cacheWriteTokens != null
-        ? { cacheWriteTokens: measured.cacheWriteTokens }
-        : {}),
-      ...(measured?.cacheWrite1hTokens != null
-        ? { cacheWrite1hTokens: measured.cacheWrite1hTokens }
-        : {}),
-      ...(measured?.totalTokens != null ? { totalTokens: measured.totalTokens } : {}),
-      ...(measured?.costUsd != null ? { costUsd: measured.costUsd } : {}),
+      ...measured?.tokens,
       input: [
         { role: "system", content: boundText(redactText(current.system), TRACE_SYSTEM_CHARS).text },
         { role: "user", content: boundText(redactText(current.prompt), TRACE_MESSAGE_CHARS).text },
@@ -567,18 +399,10 @@ function createRecording(
     });
   }
 
-  function finishMessage(message: AgentMessage) {
-    if (message.role === "assistant") {
-      closeGeneration("ok", undefined, message);
-      return;
-    }
-    if (message.role !== "toolResult") return;
-    noteFindings(message.content);
-    appendTurn(turnFromAgentMessage(message));
-  }
-
   return {
-    addSecret: (secret: string | undefined) => recording.addSecret(secret),
+    addSecret: (secret: string | undefined) => {
+      recording.addSecret(secret);
+    },
     beginSend: (send: PiSessionSendOptions) => {
       opts = send;
     },
@@ -587,7 +411,16 @@ function createRecording(
       if (event.type === "turn_start") generation = openGeneration();
       if (event.type === "message_start") {
         const message = event.message;
-        if (message.role === "user" || message.role === "system") rememberUserOrSystem(message);
+        if (
+          (message.role === "user" || message.role === "system") &&
+          !(
+            message.role === "system" &&
+            message.content === params.systemPrompt &&
+            basis[0]?.role === "system"
+          )
+        ) {
+          basis.push(messageFromUserOrSystem(message.role, message.content));
+        }
         if (message.role === "assistant") generation ??= openGeneration();
       }
       if (event.type === "message_update" && generation) {
@@ -603,29 +436,34 @@ function createRecording(
           generation.reasoningMs = now - generation.firstThinking;
         }
       }
-      if (event.type === "message_end") finishMessage(event.message);
+      if (event.type === "message_end") {
+        if (event.message.role === "assistant") {
+          closeGeneration("ok", undefined, event.message);
+        } else if (event.message.role === "toolResult") {
+          noteFindings(event.message.content);
+          basis.push(turnFromAgentMessage(event.message));
+        }
+      }
       if (event.type === "tool_execution_start") {
-        const known = params.tools.find((definition) => definition.name === event.toolName)?.name;
+        const known = params.tools.find((d) => d.name === event.toolName)?.name;
         const tool: OpenTool = {
           id: randomUUID(),
           startedAt: Date.now(),
           name: known ?? "unknown_tool",
           args: event.args,
           ...(opts?.phase != null ? { phase: opts.phase } : {}),
-          hostCalls: [],
           extra: {},
         };
         if (isPlainObject(event.args) && Array.isArray(event.args.findings)) {
           tool.extra.findings_count = event.args.findings.length;
         }
         noteFindings(event.args);
-        noteCode(event.args);
         tools.set(event.toolCallId, tool);
         toolCalls += 1;
         lastTool = tool.name;
         lastActivity = tool.startedAt;
-        const printed = toolCallKey(tool.name, event.args);
-        toolCallKeys.set(printed.key, (toolCallKeys.get(printed.key) ?? 0) + 1);
+        const key = `${tool.name}:${sha256Hex(safeJson(recording.redact(event.args)))}`;
+        toolCallKeys.set(key, (toolCallKeys.get(key) ?? 0) + 1);
       }
       if (event.type === "tool_execution_end") {
         const tool = tools.get(event.toolCallId);
@@ -636,50 +474,7 @@ function createRecording(
         tools.delete(event.toolCallId);
       }
     },
-    toolMetadata: (toolCallId: string, event: AgentLifecycleEvent) => {
-      if (event.kind !== "execution") return;
-      const tool = tools.get(toolCallId);
-      if (!tool) return;
-      tool.extra.admitted_host_calls = event.admittedHostCalls;
-      tool.extra.completed_host_calls = event.completedHostCalls;
-      tool.extra.termination_reason = event.terminationReason;
-      tool.extra.code_mode_budget_hit = event.outcome === "budget";
-    },
-    hostCall: (toolCallId: string, name: string, input: unknown) => {
-      if (disposed)
-        return ((pinnedReturn: ((outcome: HostCallOutcome) => void) | undefined) => pinnedReturn)(
-          undefined,
-        );
-      const tool = tools.get(toolCallId);
-      if (!tool)
-        return ((pinnedReturn: ((outcome: HostCallOutcome) => void) | undefined) => pinnedReturn)(
-          undefined,
-        );
-      hostCallCount += 1;
-      lastActivity = Date.now();
-      const printed = toolCallKey(name, input);
-      const seen = hostCallKeys.get(printed.key);
-      if (seen) seen.count += 1;
-      else hostCallKeys.set(printed.key, { tool: name, hash: printed.hash, count: 1 });
-      if (tool.hostCalls.length >= CODE_MODE_MAX_TOOL_CALLS) {
-        const omitted = tool.extra.host_calls_omitted;
-        tool.extra.host_calls_omitted = (typeof omitted === "number" ? omitted : 0) + 1;
-        return ((pinnedReturn: ((outcome: HostCallOutcome) => void) | undefined) => pinnedReturn)(
-          undefined,
-        );
-      }
-      const record: HostCallRecord = { tool: name, input, startedAt: Date.now() };
-      tool.hostCalls.push(record);
-      return ((pinnedReturn: ((outcome: HostCallOutcome) => void) | undefined) => pinnedReturn)(
-        (outcome) => {
-          if (record.outcome) return;
-          record.outcome = outcome;
-          record.endedAt = Date.now();
-          lastActivity = record.endedAt;
-        },
-      );
-    },
-    endSend: (end: string, errorCode?: string, errorDetailText?: string) => {
+    endSend: (end: string, errorCode?: string, errorDetailText?: string): string | undefined => {
       lastEnd = end;
       if (errorDetailText) sessionErrorDetail = errorDetailText;
       const status: TraceStatus | undefined = errorCode
@@ -693,7 +488,7 @@ function createRecording(
         sessionError = errorCode;
         recording.fail(status, errorCode);
       }
-      return ((pinnedReturn: string | undefined) => pinnedReturn)(lastGenerationId);
+      return lastGenerationId;
     },
     beginCompaction: (system: string, prompt: string) => {
       compaction = {
@@ -720,7 +515,8 @@ function createRecording(
       for (const tool of tools.values()) finishTool(tool, "cancelled", undefined);
       tools.clear();
       const now = Date.now();
-      const failed = sessionStatus !== "ok";
+      let repeatToolCalls = 0;
+      for (const count of toolCallKeys.values()) repeatToolCalls += count - 1;
       recording.emit({
         event: "$ai_span",
         spanId: sessionId,
@@ -740,7 +536,7 @@ function createRecording(
             }
           : {}),
         ...identity(opts?.phase),
-        ...(failed
+        ...(sessionStatus !== "ok"
           ? {
               inputState: {
                 last_turns: basis.slice(-TRACE_LAST_TURNS),
@@ -760,69 +556,24 @@ function createRecording(
               },
             }
           : {}),
-        extra: loopCounters(now),
+        extra: {
+          turns,
+          tool_calls: toolCalls,
+          repeat_tool_calls: repeatToolCalls,
+          tool_ms_total: toolMs,
+          model_ms_total: modelMs,
+          ms_since_last_activity: now - lastActivity,
+          last_tool: lastTool ?? null,
+          last_end: lastEnd ?? null,
+          error_code: sessionError ?? null,
+          ...(sessionErrorDetail != null
+            ? { error_message: boundText(redactText(sessionErrorDetail), 200).text }
+            : {}),
+        },
       });
       recording.closeOwnedExecution();
     },
   };
-}
-
-function boundedText(text: string, limit: number, redact: (text: string) => string) {
-  const redacted = redact(text);
-  if (redacted.length <= limit)
-    return ((pinnedReturn: { readonly text: string; readonly truncated: boolean }) => pinnedReturn)(
-      { text: redacted, truncated: false },
-    );
-  return ((pinnedReturn: { readonly text: string; readonly truncated: boolean }) => pinnedReturn)({
-    text: `${redacted.slice(0, limit)}\n${TRACE_CONTENT_TRUNCATED}`,
-    truncated: true,
-  });
-}
-
-function asText(value: unknown) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    typeof value === "string" ? value : safeJson(value),
-  );
-}
-
-function hostCallEntry(
-  call: HostCallRecord,
-  now: number,
-  redact: (text: string) => string,
-  inputSha: string,
-) {
-  const inputText = asText(call.input);
-  const input =
-    inputText.length <= HOST_CALL_INPUT_CHARS
-      ? call.input
-      : boundedText(inputText, HOST_CALL_INPUT_CHARS, redact).text;
-  const { outcome, endedAt } = call;
-  const hash = { input_sha256: inputSha };
-  if (!outcome || endedAt == null) {
-    return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
-      tool: call.tool,
-      status: "in_flight",
-      input,
-      elapsed_ms: now - call.startedAt,
-      ...hash,
-    });
-  }
-  const base = { tool: call.tool, input, duration_ms: endedAt - call.startedAt, ...hash };
-  if (outcome.status === "error") {
-    return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
-      ...base,
-      status: "error",
-      error_kind: outcome.errorKind,
-    });
-  }
-  const preview = boundedText(asText(outcome.output), HOST_CALL_PREVIEW_CHARS, redact);
-  return ((pinnedReturn: Record<string, unknown>) => pinnedReturn)({
-    ...base,
-    status: "completed",
-    output_bytes: outcome.outputBytes,
-    output_preview: preview.text,
-    ...(preview.truncated ? { preview_truncated: true } : {}),
-  });
 }
 
 function toolFailure(result: unknown, isError: boolean) {
@@ -849,24 +600,21 @@ function toolResultRejection(part: unknown) {
   }
 }
 
-function plainError(result: unknown) {
-  if (!isPlainObject(result))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  if (typeof result.error === "string")
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(result.error);
-  if (typeof result.message === "string")
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(result.message);
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
+function plainError(result: unknown): string | undefined {
+  if (!isPlainObject(result)) return undefined;
+  if (typeof result.error === "string") return result.error;
+  if (typeof result.message === "string") return result.message;
+  return undefined;
 }
 
 export type SessionTrace = NonNullable<ReturnType<typeof createRecording>>;
 
-function observe<T>(run: () => T) {
+function observe<T>(run: () => T): T | undefined {
   try {
-    return ((pinnedReturn: T | undefined) => pinnedReturn)(run());
+    return run();
   } catch {
     logWarn("agent_trace_observer_failed");
-    return ((pinnedReturn: T | undefined) => pinnedReturn)(undefined);
+    return undefined;
   }
 }
 
@@ -878,8 +626,6 @@ const noTrace: SessionTrace = {
   addSecret: () => undefined,
   beginSend: () => undefined,
   event: () => undefined,
-  toolMetadata: () => undefined,
-  hostCall: () => undefined,
   endSend: () => undefined,
   beginCompaction: () => undefined,
   endCompaction: () => undefined,
@@ -892,22 +638,17 @@ export function createSessionTrace(
   model: Model<Api>,
   sessionId: string,
   getAttempts: () => number,
-) {
+): SessionTrace {
   const recording = observe(() => createRecording(params, model, sessionId, getAttempts));
-  if (!recording) return ((pinnedReturn: SessionTrace) => pinnedReturn)(noTrace);
-  return ((pinnedReturn: SessionTrace) => pinnedReturn)({
+  if (!recording) return noTrace;
+  return {
     addSecret: protect(recording.addSecret),
     beginSend: protect(recording.beginSend),
     event: protect(recording.event),
-    toolMetadata: protect(recording.toolMetadata),
-    hostCall: (toolCallId: string, name: string, input: unknown) => {
-      const close = observe(() => recording.hostCall(toolCallId, name, input));
-      return close ? protect(close) : undefined;
-    },
     endSend: protect(recording.endSend),
     beginCompaction: protect(recording.beginCompaction),
     endCompaction: protect(recording.endCompaction),
     compacted: protect(recording.compacted),
     dispose: protect(recording.dispose),
-  });
+  };
 }

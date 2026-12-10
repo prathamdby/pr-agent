@@ -27,13 +27,13 @@ import { AppError, isAppError, serializeAppError } from "../src/errors/appError.
 import { classifyFailure } from "../src/errors/classifiedFailure.ts";
 import { retryDispositionFor } from "../src/agentWork/retryPolicy.ts";
 import { annotateExecution, initTraces, startWorkTrace } from "../src/traces/recorder.ts";
-import { workspaceCheckoutProperties } from "../src/prWorkspace/checkoutTelemetry.ts";
+import { workspaceCheckoutProperties } from "../src/prWorkspace/localPrWorkspace.ts";
 import { runGitProcess } from "../src/prWorkspace/gitProcess.ts";
 import {
   assertObjectStoreWithinCap,
   enforceObjectStoreByteCap,
   objectStoreAllocatedBytes as scanObjectStoreAllocatedBytes,
-} from "../src/prWorkspace/objectStoreBytes.ts";
+} from "../src/prWorkspace/workspaceResource.ts";
 import { readBasePolicySnapshot } from "../src/prWorkspace/policySnapshot.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
@@ -44,8 +44,8 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 
-vi.mock("../src/prWorkspace/gitCredentials.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/prWorkspace/gitCredentials.ts")>();
+vi.mock("../src/prWorkspace/workspaceResource.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/prWorkspace/workspaceResource.ts")>();
   return {
     ...actual,
     async createGitCredentialFiles(rootDir: string, token: string) {
@@ -68,20 +68,20 @@ import {
   workspaceCheckoutTelemetryFromError,
 } from "../src/prWorkspace/localPrWorkspace.ts";
 import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
-import { createEvidenceLedger } from "../src/review/findings/evidenceLedger.ts";
+import { createEvidenceLedger } from "../src/review/evidenceLedger.ts";
 import {
   assertWorkspacePath,
   buildCheckoutCoverage,
   gitGrepWorkspace,
   runWorkspaceGit,
 } from "../src/prWorkspace/repositoryReader.ts";
-import * as symbolIndexModule from "../src/prWorkspace/symbolIndex.ts";
+import * as symbolIndexModule from "../src/prWorkspace/workspaceSearch.ts";
 
 const execFile = promisify(execFileCb);
 
-async function git(cwd: string, args: readonly string[]) {
+async function git(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await execFile("git", args, { cwd });
-  return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(stdout.trim());
+  return stdout.trim();
 }
 
 async function expectAllocatedWorkspaceRootsRemoved() {
@@ -190,7 +190,11 @@ async function makeLargeBlobPrFixture(
   };
 }
 
-async function buildPrFilesFromRepo(repo: string, baseSha: string, headSha: string) {
+async function buildPrFilesFromRepo(
+  repo: string,
+  baseSha: string,
+  headSha: string,
+): Promise<ListPullRequestFilesResult> {
   const nameStatus = await git(repo, [
     "diff",
     "--name-status",
@@ -247,8 +251,7 @@ async function buildPrFilesFromRepo(repo: string, baseSha: string, headSha: stri
     });
   }
 
-  return ((pinnedReturn: ListPullRequestFilesResult | Promise<ListPullRequestFilesResult>) =>
-    pinnedReturn)({ files, truncated: false, omittedCountLowerBound: 0, totalChanges });
+  return { files, truncated: false, omittedCountLowerBound: 0, totalChanges };
 }
 
 describe("local PR workspace", () => {
@@ -760,12 +763,12 @@ describe("local PR workspace", () => {
           profile: "verification",
           reader: workspace.reader,
         });
-        const verificationRead = (await verification.executors.readWorkspaceFile({
+        const verificationRead = (await verification.executors.readWorkspaceFile!({
           path: "back\\slash",
         })) as { path?: string; content?: string };
         expect(verificationRead).toMatchObject({ path: "back\\slash" });
         expect(verificationRead.content).toContain("backslash-needle");
-        const verificationSearch = (await verification.executors.searchWorkspace({
+        const verificationSearch = (await verification.executors.searchWorkspace!({
           query: "backslash-needle",
         })) as { matches: { path: string }[] };
         expect(verificationSearch.matches.map((match) => match.path)).toEqual(["back\\slash"]);
@@ -1445,10 +1448,9 @@ type GitHttpServer = {
   readonly close: () => Promise<void>;
 };
 
-function headerText(value: string | string[] | undefined) {
-  if (Array.isArray(value))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(value.join(","));
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(value);
+function headerText(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value.join(",");
+  return value;
 }
 
 function serveGitHttpBackend(projectRoot: string, req: IncomingMessage, res: ServerResponse) {
@@ -1498,7 +1500,10 @@ function serveGitHttpBackend(projectRoot: string, req: IncomingMessage, res: Ser
   cgi.on("error", () => res.destroy());
 }
 
-async function startGitHttpServer(projectRoot: string, decide: (index: number) => GitHttpDecision) {
+async function startGitHttpServer(
+  projectRoot: string,
+  decide: (index: number) => GitHttpDecision,
+): Promise<GitHttpServer> {
   const requests: GitHttpRequestRecord[] = [];
   const server = createServer((req, res) => {
     const record: GitHttpRequestRecord = {
@@ -1524,17 +1529,20 @@ async function startGitHttpServer(projectRoot: string, decide: (index: number) =
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address == null || typeof address === "string") throw new Error("no listen address");
-  return ((pinnedReturn: GitHttpServer | Promise<GitHttpServer>) => pinnedReturn)({
+  return {
     url: `http://127.0.0.1:${address.port}/remote.git`,
     requests,
     close: async () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
-  });
+  };
 }
 
-async function makeHttpPrRemote(root: string) {
+async function makeHttpPrRemote(root: string): Promise<{
+  readonly headSha: string;
+  readonly prFiles: ListPullRequestFilesResult;
+}> {
   const repo = join(root, "repo");
   const remote = join(root, "remote.git");
   await git(root, ["init", repo]);
@@ -1553,39 +1561,29 @@ async function makeHttpPrRemote(root: string) {
   await git(remote, ["config", "uploadpack.allowFilter", "true"]);
   await git(remote, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
   await git(repo, ["push", remote, "HEAD:refs/pull/1/head"]);
-  return ((
-    pinnedReturn:
-      | {
-          readonly headSha: string;
-          readonly prFiles: ListPullRequestFilesResult;
-        }
-      | Promise<{
-          readonly headSha: string;
-          readonly prFiles: ListPullRequestFilesResult;
-        }>,
-  ) => pinnedReturn)({ headSha, prFiles: await buildPrFilesFromRepo(repo, baseSha, headSha) });
+  return { headSha, prFiles: await buildPrFilesFromRepo(repo, baseSha, headSha) };
 }
 
-function isLiveProcess(pid: number) {
+function isLiveProcess(pid: number): boolean {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
-    return ((pinnedReturn: boolean) => pinnedReturn)(state !== "Z" && state !== "X");
+    return state !== "Z" && state !== "X";
   } catch {
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+    return false;
   }
 }
 
-function appErrorOf(error: unknown) {
+function appErrorOf(error: unknown): AppError {
   if (!isAppError(error)) throw new Error(`expected AppError, got ${String(error)}`);
-  return ((pinnedReturn: AppError) => pinnedReturn)(error);
+  return error;
 }
 
-async function rejectionOf(promise: Promise<unknown>) {
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise;
   } catch (error) {
-    return ((pinnedReturn: unknown | Promise<unknown>) => pinnedReturn)(error);
+    return error;
   }
   throw new Error("expected rejection");
 }
@@ -1617,12 +1615,10 @@ describe("workspace git fetch over HTTP", () => {
     rmSync(shimRoot, { recursive: true, force: true });
   });
 
-  function fetchInvocations() {
-    return ((pinnedReturn: string[]) => pinnedReturn)(
-      readFileSync(shimLog, "utf8")
-        .split("\n")
-        .filter((line) => line.startsWith("-c core.hooksPath=/dev/null") && / fetch /.test(line)),
-    );
+  function fetchInvocations(): string[] {
+    return readFileSync(shimLog, "utf8")
+      .split("\n")
+      .filter((line) => line.startsWith("-c core.hooksPath=/dev/null") && / fetch /.test(line));
   }
 
   it("falls back to sparse in the same attempt after a silent full fetch times out", async () => {
@@ -1871,18 +1867,17 @@ describe("workspace git fetch over HTTP", () => {
     {
       name: "auth denial",
       prNumber: 1,
-      decide: () =>
-        ((pinnedReturn: GitHttpDecision) => pinnedReturn)({
-          status: 401,
-          headers: { "WWW-Authenticate": 'Basic realm="git"' },
-        }),
+      decide: (): GitHttpDecision => ({
+        status: 401,
+        headers: { "WWW-Authenticate": 'Basic realm="git"' },
+      }),
       failureKind: "auth",
       errorKind: "auth",
     },
     {
       name: "missing ref",
       prNumber: 2,
-      decide: () => ((pinnedReturn: GitHttpDecision) => pinnedReturn)("serve"),
+      decide: (): GitHttpDecision => "serve",
       failureKind: "missing_ref",
       errorKind: "not_found",
     },

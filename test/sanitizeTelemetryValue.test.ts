@@ -3,7 +3,7 @@ import {
   sanitizeTelemetryRecord,
   sanitizeTelemetryString,
   sanitizeTelemetryValue,
-} from "../src/security/sanitizeTelemetryValue.ts";
+} from "../src/security/redact.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
 
@@ -47,7 +47,7 @@ describe("sanitizeTelemetryValue", () => {
       string,
       unknown
     >;
-    const sanitizedCircular = (sanitized.values as Array<Record<string, unknown>>)[0];
+    const sanitizedCircular = (sanitized.values as Array<Record<string, unknown>>)[0]!;
     expect(sanitizedCircular.self).toBe("[circular]");
     expect(sanitizedCircular.safeId).toBe("work-1");
 

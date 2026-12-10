@@ -5,21 +5,21 @@ import {
   renderTriagePreview,
   renderTriageReport,
 } from "../src/agent/triage/triageRender.ts";
-import { previewApprovalSets, remapBulkPayload } from "../src/agent/triage/previewApproval.ts";
-import { pathsFromUnifiedDiff } from "../src/agent/triage/diffPaths.ts";
+import { previewApprovalSets, remapBulkPayload } from "../src/agent/triage/triageRender.ts";
+import { pathsFromUnifiedDiff } from "../src/agent/triage/triagePolicy.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 import {
   TRIAGE_PREVIEW_SENTINEL,
   TRIAGE_STALE_HEAD_NOTICE,
   TRIAGE_THREAD_RESOLUTION_NOTICE,
 } from "../src/settings/index.ts";
-import {
-  renderCiRollupMarker,
-  replaceCiRollupMarkerIfNewer,
-} from "../src/review/ci/ciSummaryCell.ts";
+import { renderCiRollupMarker, replaceCiRollupMarkerIfNewer } from "../src/review/ci.ts";
 
-function thread(rootCommentId: number, overrides: Partial<BotFindingThread> = {}) {
-  return ((pinnedReturn: BotFindingThread) => pinnedReturn)({
+function thread(
+  rootCommentId: number,
+  overrides: Partial<BotFindingThread> = {},
+): BotFindingThread {
+  return {
     rootCommentId,
     lens: "review",
     path: "src/app.ts",
@@ -29,7 +29,7 @@ function thread(rootCommentId: number, overrides: Partial<BotFindingThread> = {}
     humanReplies: [],
     threadUrl: "https://github.test/thread",
     ...overrides,
-  });
+  };
 }
 
 describe("renderTriageReport policy suggestion footer", () => {

@@ -23,7 +23,8 @@ const state = vi.hoisted(() => ({
   deletions: 0,
 }));
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   installationOctokit: () => ({
     paginate: async (
       route: (params: unknown) => Promise<{ data?: unknown }>,
@@ -66,7 +67,8 @@ vi.mock("../src/github/listPullRequestFiles.ts", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/prWorkspace/localPrWorkspace.ts", () => ({
+vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/prWorkspace/localPrWorkspace.ts")>()),
   selectLocalPrWorkspaceCheckoutMode: (repositorySizeKb?: number) =>
     repositorySizeKb != null && repositorySizeKb > LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB
       ? "sparse"
@@ -127,7 +129,10 @@ vi.mock("../src/prWorkspace/localPrWorkspace.ts", () => ({
   },
 }));
 
-import { withPrRepositoryView } from "../src/prWorkspace/prRepositoryView.ts";
+import {
+  prepareLocalPrWorkspace,
+  withPrRepositoryView,
+} from "../src/prWorkspace/localPrWorkspace.ts";
 import * as listPullRequestFiles from "../src/github/listPullRequestFiles.ts";
 import {
   LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB,
@@ -140,17 +145,18 @@ const params = {
   prNumber: 1,
   headSha: HEAD_SHA,
   gitCredentialAuth: async () => ({ token: "t", expiresAtTs: Date.now() + 3_600_000 }),
+  prepareWorkspace: prepareLocalPrWorkspace,
 };
 
-function githubFile(filename: string) {
-  return ((pinnedReturn: ListedFile) => pinnedReturn)({
+function githubFile(filename: string): ListedFile {
+  return {
     filename,
     status: "modified",
     additions: 1,
     deletions: 0,
     changes: 1,
     patch: `@@ ${filename}`,
-  });
+  };
 }
 
 function setCanonicalGithubFiles(filenames: readonly string[]) {
@@ -168,15 +174,15 @@ function fileListResult(
     warning?: string;
     headSha?: string;
   },
-) {
-  return ((pinnedReturn: ListPullRequestFilesResult) => pinnedReturn)({
+): ListPullRequestFilesResult {
+  return {
     files: filenames.map(githubFile),
     truncated: opts?.truncated ?? false,
     omittedCountLowerBound: opts?.omittedCountLowerBound ?? 0,
     totalChanges: filenames.length,
     headSha: opts?.headSha ?? HEAD_SHA,
     warning: opts?.warning,
-  });
+  };
 }
 
 const completePaths = ["src/a.ts", "src/b.ts"] as const;

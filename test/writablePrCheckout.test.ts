@@ -19,8 +19,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const credentialHooks = { failAfterWrite: false };
 const allocatedWorkspaceRoots: string[] = [];
-vi.mock("../src/prWorkspace/gitCredentials.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/prWorkspace/gitCredentials.ts")>();
+vi.mock("../src/prWorkspace/workspaceResource.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/prWorkspace/workspaceResource.ts")>();
   return {
     ...actual,
     async createGitCredentialFiles(rootDir: string, token: string) {
@@ -45,16 +45,16 @@ import {
   formatCoAuthoredByTrailer,
   gitPersonFromGithubUser,
   githubNoreplyEmail,
-} from "../src/agent/triage/commitAttribution.ts";
+} from "../src/agent/triage/triagePolicy.ts";
 import { spillTextToSessionFile } from "../src/agent/tools/readWorkspaceTextFile.ts";
-import { replayPreviewHunks } from "../src/agent/triage/previewApproval.ts";
+import { replayPreviewHunks } from "../src/agent/triage/triageRender.ts";
 import { cleanupStaleLocalPrWorkspaces } from "../src/prWorkspace/localPrWorkspace.ts";
 import { createWritableRepositoryReader } from "../src/prWorkspace/repositoryReader.ts";
 
 const execFile = promisify(execFileCb);
-async function git(cwd: string, args: readonly string[]) {
+async function git(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await execFile("git", args, { cwd });
-  return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(stdout.trim());
+  return stdout.trim();
 }
 
 async function makeRemote() {

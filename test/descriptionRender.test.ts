@@ -3,7 +3,7 @@ import {
   prBodyHasDescriptionReviewMap,
   renderDescriptionAgentBlock,
 } from "../src/agent/description/descriptionRender.ts";
-import { sanitizeMermaidDiagram } from "../src/agent/description/mermaidDiagram.ts";
+import { sanitizeMermaidDiagram } from "../src/agent/description/descriptionRender.ts";
 import { DESCRIPTION_AGENT_HEADER, DESCRIPTION_REVIEW_MAP_HEADING } from "../src/settings/index.ts";
 
 const RENDER_CTX = { owner: "acme", repo: "widgets", prNumber: 42 };

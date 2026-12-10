@@ -12,7 +12,7 @@ import {
   type PriorInlineFeedbackThread,
   type ReviewThreadComment,
 } from "../src/review/run/reviewPriorFeedback.ts";
-import { formatPriorInlineFeedbackBlock } from "../src/prompts/orchestrator/context.ts";
+import { formatPriorInlineFeedbackBlock } from "../src/prompts/orchestratorPrompt.ts";
 import { createPrSurface } from "../src/github/prSurface.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import {
@@ -22,21 +22,24 @@ import {
   REVIEW_POINTER_NOTE_LEAD,
   VERIFICATION_STUB_MARKER,
 } from "../src/settings/index.ts";
-import { renderObjectionAnswerMarker } from "../src/review/findingIdentity/findingMarker.ts";
-import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/legacyReviewLenses.ts";
+import { renderObjectionAnswerMarker } from "../src/review/findingMarker.ts";
+import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/index.ts";
 
 const [SECURITY_REVIEW_POINTER_BODY, QUALITY_REVIEW_POINTER_BODY, TESTS_REVIEW_POINTER_BODY] =
   LEGACY_REVIEW_POINTER_BODIES;
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   installationOctokit: vi.fn(),
 }));
 
 import { installationOctokit } from "../src/github/appAuth.ts";
 import { unfencedSurface } from "../src/agentWork/writeFence.ts";
 
-function comment(partial: Partial<ReviewThreadComment> & Pick<ReviewThreadComment, "id">) {
-  return ((pinnedReturn: ReviewThreadComment) => pinnedReturn)({
+function comment(
+  partial: Partial<ReviewThreadComment> & Pick<ReviewThreadComment, "id">,
+): ReviewThreadComment {
+  return {
     inReplyToId: null,
     pullRequestReviewId: 100,
     userId: 1,
@@ -47,7 +50,7 @@ function comment(partial: Partial<ReviewThreadComment> & Pick<ReviewThreadCommen
     htmlUrl: `https://github.com/o/r/pull/1#discussion_r${partial.id}`,
     authorType: "User",
     ...partial,
-  });
+  };
 }
 
 function fetchPriorInlineReviewFeedback(

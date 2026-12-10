@@ -5,55 +5,44 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import { runMigrations } from "../../src/db/migrations.ts";
-import { openReviewArtifactStore } from "../../src/agentWork/reviewArtifactRepository.ts";
 import { createLeaseMutationBoundary } from "../../src/agentWork/leasedExecution.ts";
 import { getOperationIntent } from "../../src/agentWork/operationIntentRepository.ts";
 import { releasePrActorLease } from "../../src/agentWork/prActorLease.ts";
-import {
-  deterministicInlineBatchId,
-  reviewDuplicateOperationKey,
-  reviewInlineBatchOperationKey,
-} from "../../src/agentWork/publishOnce.ts";
-import { renderObjectionAnswerMarker } from "../../src/review/findingIdentity/findingMarker.ts";
-import {
-  createFakePrSurface,
-  withPrSurfaceMutationBoundary,
-  type FakePrSurfaceControls,
-  type PrSurface,
-} from "../../src/github/prSurface.ts";
+import { reviewDuplicateOperationKey } from "../../src/agentWork/publishOnce.ts";
+import { renderObjectionAnswerMarker } from "../../src/review/findingMarker.ts";
+import { withPrSurfaceMutationBoundary, type PrSurface } from "../../src/github/prSurface.ts";
+import { createFakePrSurface, type FakePrSurfaceControls } from "../helpers/fakePrSurface.ts";
 import { reviewVerdict } from "../../src/agentWork/reviewVerdict.ts";
 import { publishVerification } from "../../src/agent/verification/publishVerification.ts";
 import {
   loadFindingInventory,
   loadFindingInventoryFromThreads,
   type FindingInventory,
-} from "../../src/review/findingIdentity/findingInventory.ts";
+} from "../../src/review/findingMarker.ts";
 import {
   parseOwnedFindingMarker,
   parseOwnedReceipts,
   renderReceipt,
   type FindingId,
-} from "../../src/review/findingIdentity/findingMarker.ts";
+} from "../../src/review/findingMarker.ts";
 import { AppError } from "../../src/errors/appError.ts";
-import { createOrchestratorPhaseRef } from "../../src/review/orchestrator/phaseToolPolicy.ts";
-import { buildPublishThreadTool } from "../../src/review/orchestrator/publishThreadTool.ts";
-import { candidateFindingId } from "../../src/review/orchestrator/judgmentDisposition.ts";
-import type { SpecialistReport } from "../../src/review/orchestrator/specialistReport.ts";
-import { buildDeclareDuplicateTool } from "../../src/review/orchestrator/declareDuplicateTool.ts";
+import { createOrchestratorPhaseRef } from "../../src/review/orchestrator/orchestratorTypes.ts";
+import { buildPublishThreadTool } from "../../src/review/orchestrator/orchestratorTools.ts";
+import { candidateFindingId } from "../../src/review/orchestrator/orchestratorTools.ts";
+import type { SpecialistReport } from "../../src/review/orchestrator/orchestratorTypes.ts";
+import { buildDeclareDuplicateTool } from "../../src/review/orchestrator/orchestratorTools.ts";
 import { fetchBotFindingThreads } from "../../src/review/run/reviewPriorFeedback.ts";
-import { recordDeliveredFileRead } from "../../src/review/findings/evidenceLedger.ts";
+import { recordDeliveredFileRead } from "../../src/review/evidenceLedger.ts";
 import {
   createFindingLedger,
   type FindingLedger,
 } from "../../src/review/orchestrator/orchestratorTypes.ts";
-import { publishFindingBatch } from "../../src/review/publish/publishFindingBatch.ts";
-import { createReviewPublishSession } from "../../src/review/publish/reviewPublishSession.ts";
+import { publishFindingBatch } from "../../src/review/publish/reviewPublish.ts";
+import { createReviewPublishSession } from "../../src/review/publish/reviewPublish.ts";
 import { publishReviewSummaryOnly } from "../../src/review/publish/publishSummaryOnly.ts";
-import { createReviewArtifactBinding } from "../../src/review/recovery/reviewArtifacts.ts";
-import { openReviewRecovery } from "../../src/review/recovery/reviewRecovery.ts";
 import { reviewPayloadFromFindings, type ReviewFinding } from "../../src/review/reviewSchema.ts";
-import type { ReviewPublishSession } from "../../src/review/publish/reviewPublishSession.ts";
-import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../../src/review/statusCopy.ts";
+import type { ReviewPublishSession } from "../../src/review/publish/reviewPublish.ts";
+import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../../src/review/reviewSchema.ts";
 import { makeTestConfig } from "../helpers/config.ts";
 import {
   createTestEvidenceLedger,
@@ -114,20 +103,6 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
        VALUES ($1, 'review', $2, $3, 'finding-identity-it', now() + interval '5 minutes')`,
       [resourceKey, LEASE_EPOCH, workItemId],
     );
-    const binding = createReviewArtifactBinding(
-      {
-        workItemId,
-        resourceKey,
-        owner: "finding-identity-it",
-        repo,
-        prNumber: 1,
-        installationId: 42,
-        baseSha: "base",
-        headSha: HEAD_SHA,
-        mode: "review",
-      },
-      "a".repeat(64),
-    );
     const { surface, controls } = createFakePrSurface({
       owner: "finding-identity-it",
       repo,
@@ -174,10 +149,6 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
           content: read.content,
         });
       }
-      const recovery = openReviewRecovery(
-        binding,
-        openReviewArtifactStore(client, binding, LEASE_EPOCH),
-      );
       const session = createReviewPublishSession({
         cfg,
         ctx: {
@@ -188,7 +159,6 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
           hasDescriptionReviewMap: false,
         },
         workItemId,
-        recovery,
         prSurface,
         findingInventory,
         cachedDiffIndex: extra?.diff ?? cachedDiffForLines("src/a.ts", [10, 11]),
@@ -198,7 +168,6 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       });
       return {
         session,
-        recovery,
         input: { source: "correctness" as const, ledger: createFindingLedger(), evidenceLedger },
       };
     };
@@ -253,11 +222,11 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
     );
   }
 
-  function lastSummaryBody(controls: FakePrSurfaceControls) {
+  function lastSummaryBody(controls: FakePrSurfaceControls): string {
     const upserts = controls.events.flatMap((event) =>
       event.kind === "upsertProgressComment" ? [event.body] : [],
     );
-    return ((pinnedReturn: string) => pinnedReturn)(upserts.at(-1) ?? "");
+    return upserts.at(-1) ?? "";
   }
 
   function checkConclusions(controls: FakePrSurfaceControls) {
@@ -280,12 +249,12 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
     return tool;
   }
 
-  function openIdAt(inventory: FindingInventory, line: number) {
+  function openIdAt(inventory: FindingInventory, line: number): FindingId {
     const match = [...inventory.findings.values()].find(
       (entry) => entry.state === "open" && entry.line === line,
     );
     if (match == null) throw new Error(`expected an open finding at line ${line}`);
-    return ((pinnedReturn: FindingId) => pinnedReturn)(match.id);
+    return match.id;
   }
 
   function judgmentPayload(source: "correctness" | "security", rows: readonly ReviewFinding[]) {
@@ -324,8 +293,8 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
     });
   }
 
-  function observed(line: number, extras: Partial<ReviewFinding> = {}) {
-    return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+  function observed(line: number, extras: Partial<ReviewFinding> = {}): ReviewFinding {
+    return {
       severity: "P1",
       severityRationale: "The null read is reachable on this path.",
       file: "src/a.ts",
@@ -335,16 +304,18 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       detail: `A null payload reaches the dereference near line ${line}.`,
       fixPrompt: "Check the payload for null first.",
       ...extras,
-    });
+    };
   }
 
-  async function publishFirstRound(seeded: Awaited<ReturnType<typeof seedReviewPublication>>) {
+  async function publishFirstRound(
+    seeded: Awaited<ReturnType<typeof seedReviewPublication>>,
+  ): Promise<number> {
     const first = seeded.attempt(pool, seeded.surface);
     const published = await publishFindingBatch(findings, first.session, first.input);
     if (published.kind !== "published") throw new Error("expected the first round to publish");
     const [reviewId] = published.delta.inlineReviewIds;
     if (reviewId == null) throw new Error("expected an inline review");
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(reviewId);
+    return reviewId;
   }
 
   const noPathChanges = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
@@ -358,7 +329,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
   async function publishCopies(
     seeded: Awaited<ReturnType<typeof seedReviewPublication>>,
     copies: readonly ReviewFinding[],
-  ) {
+  ): Promise<{ readonly reviewId: number; readonly ids: readonly FindingId[] }> {
     const first = seeded.attempt(pool, seeded.surface, copies);
     const published = await publishFindingBatch(copies, first.session, first.input);
     if (published.kind !== "published") throw new Error("expected the copies to publish");
@@ -369,11 +340,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       .filter((entry) => entry.state === "open" && entry.line === 10)
       .map((entry) => entry.id);
     if (ids.length !== copies.length) throw new Error("expected one open thread per copy");
-    return ((
-      pinnedReturn:
-        | { readonly reviewId: number; readonly ids: readonly FindingId[] }
-        | Promise<{ readonly reviewId: number; readonly ids: readonly FindingId[] }>,
-    ) => pinnedReturn)({ reviewId, ids });
+    return { reviewId, ids };
   }
 
   async function addHumanReply(
@@ -420,87 +387,6 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       session,
     });
   }
-
-  it("recovers a batch killed after GitHub accepted it by the finding markers GitHub returns", async () => {
-    const { workItemId, surface, controls, attempt, cleanup } = await seedReviewPublication();
-
-    try {
-      const killedPool = integrationPool();
-      const acceptPublish = surface.publishThreadBatch.bind(surface);
-      let markAccepted: () => void = () => undefined;
-      const accepted = new Promise<void>((resolve) => {
-        markAccepted = resolve;
-      });
-      vi.spyOn(surface, "publishThreadBatch").mockImplementationOnce(async (review) => {
-        await acceptPublish(review);
-        markAccepted();
-        return new Promise<never>(() => undefined);
-      });
-      const killed = attempt(killedPool, surface);
-      void publishFindingBatch(findings, killed.session, killed.input);
-      await accepted;
-      await killedPool.end();
-      vi.restoreAllMocks();
-
-      const reviewsBefore = await surface.listPullRequestReviews();
-      const threadsBefore = await surface.listInlineReviewThreads();
-      expect(controls.threadBatches).toHaveLength(1);
-      expect(reviewsBefore).toHaveLength(1);
-      const acceptedReviewId = reviewsBefore[0]?.id;
-
-      const retry = attempt(pool, surface);
-      const decisions = await retry.recovery.decisions();
-      expect(decisions).toHaveLength(1);
-      const [decision] = decisions;
-      const journaled =
-        decision?.prepared.artifact.canonical.kind === "threads"
-          ? decision.prepared.artifact.canonical.inline.map((placement) => placement.findingId)
-          : [];
-      expect(journaled).toHaveLength(2);
-      const operationKey = reviewInlineBatchOperationKey(
-        deterministicInlineBatchId({ workItemId, headSha: HEAD_SHA, findingIds: journaled }),
-      );
-      expect(decision?.prepared.artifact.operationKey).toBe(operationKey);
-      const pending = await getOperationIntent(pool, workItemId, operationKey);
-      expect(pending?.status).toBe("pending");
-
-      const recovered = await publishFindingBatch([], retry.session, {
-        ...retry.input,
-        recoveryDecision: decision,
-      });
-
-      expect(controls.threadBatches).toHaveLength(1);
-      expect(await surface.listPullRequestReviews()).toEqual(reviewsBefore);
-      expect((await surface.listInlineReviewThreads()).threads).toHaveLength(
-        threadsBefore.threads.length,
-      );
-      expect(recovered.kind).toBe("published");
-      if (recovered.kind !== "published") return;
-      const posted = recovered.delta.accepted.flatMap((entry) =>
-        entry.kind === "posted" ? [entry] : [],
-      );
-      expect(posted.map((entry) => entry.reviewId)).toEqual([acceptedReviewId, acceptedReviewId]);
-      expect(recovered.delta.inlineReviewIds).toEqual([acceptedReviewId]);
-
-      const botLogin = await surface.getBotLogin();
-      const markerIds = (await surface.listReviewComments()).comments
-        .filter((comment) => comment.pullRequestReviewId === acceptedReviewId)
-        .map(
-          (comment) =>
-            parseOwnedFindingMarker(
-              { body: comment.body, authorLogin: comment.authorLogin, isRoot: true },
-              botLogin,
-            )?.id,
-        );
-      expect(markerIds).toHaveLength(journaled.length);
-      expect(new Set(markerIds)).toEqual(new Set(journaled));
-      expect(posted.map((entry) => entry.findingId)).toHaveLength(markerIds.length);
-      expect(new Set(posted.map((entry) => entry.findingId))).toEqual(new Set(markerIds));
-      expect((await getOperationIntent(pool, workItemId, operationKey))?.status).toBe("reconciled");
-    } finally {
-      await cleanup();
-    }
-  });
 
   it("rebuilds the same finding ids from GitHub after database loss and posts no duplicate", async () => {
     const { workItemId, surface, controls, attempt, cleanup } = await seedReviewPublication();
@@ -1575,20 +1461,20 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
   it("degrades a path-only rejection and keeps the usable finding", async () => {
     const seeded = await seedReviewPublication();
     const lineRejected: ReviewFinding = {
-      ...findings[1],
+      ...findings[1]!,
       file: "src/c.ts",
       startLine: 2,
       endLine: 2,
       title: "Null dereference at line 2",
     };
     const pathRejected: ReviewFinding = {
-      ...findings[1],
+      ...findings[1]!,
       file: "src/b.ts",
       startLine: 4,
       endLine: 4,
       title: "Null dereference at line 4",
     };
-    const usable = findings[0];
+    const usable = findings[0]!;
     const batch = [lineRejected, pathRejected, usable];
     const responses: string[] = [];
     try {
@@ -1780,7 +1666,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         });
         const wrapped = withPrSurfaceMutationBoundary(seeded.surface, boundary);
         const run = seeded.attempt(pool, wrapped);
-        const error = await publishFindingBatch([findings[0]], run.session, run.input).then(
+        const error = await publishFindingBatch([findings[0]!], run.session, run.input).then(
           () => null,
           (caught: unknown) => caught,
         );
@@ -1799,7 +1685,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
   it("replays one accepted review when the degraded publish dies before the result is stored", async () => {
     const seeded = await seedReviewPublication();
     const rejected: ReviewFinding = {
-      ...findings[1],
+      ...findings[1]!,
       file: "src/b.ts",
       startLine: 4,
       endLine: 4,
@@ -1840,7 +1726,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         evidence: [rejected],
         reads: [{ path: "src/b.ts", startLine: 4, endLine: 4, content: "bad path" }],
       });
-      void publishFindingBatch([rejected, findings[0]], killed.session, killed.input);
+      void publishFindingBatch([rejected, findings[0]!], killed.session, killed.input);
       await accepted;
       await killedPool.end();
       vi.restoreAllMocks();
@@ -1862,7 +1748,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         evidence: [rejected],
         reads: [{ path: "src/b.ts", startLine: 4, endLine: 4, content: "bad path" }],
       });
-      const recovered = await publishFindingBatch([rejected, findings[0]], retry.session, {
+      const recovered = await publishFindingBatch([rejected, findings[0]!], retry.session, {
         ...retry.input,
         ledger: createFindingLedger(),
       });

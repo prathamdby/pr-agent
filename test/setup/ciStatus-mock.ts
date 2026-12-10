@@ -1,6 +1,7 @@
 import { vi } from "vitest";
 
-vi.mock("../../src/github/ciStatus.ts", () => ({
+vi.mock("../../src/github/ciStatus.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/github/ciStatus.ts")>()),
   listLegacyCommitStatusesForHeadDetailed: vi.fn(async () => ({
     legacyStatuses: [],
     truncated: false,

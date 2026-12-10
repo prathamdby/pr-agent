@@ -1,5 +1,5 @@
 import { AppError } from "../errors/appError.ts";
-import { httpStatus } from "./httpStatus.ts";
+import { httpStatus } from "./githubErrors.ts";
 
 export const installationOperations = [
   "pullRequestsRead",
@@ -18,9 +18,8 @@ export const installationOperations = [
 export type InstallationOperation = (typeof installationOperations)[number];
 export type CapabilityAvailability = "available" | "denied" | "unknown";
 export type InstallationPermissions = Readonly<Record<string, string>>;
-export function parseInstallationPermissions(value: unknown) {
-  if (typeof value !== "object" || value == null || Array.isArray(value))
-    return ((pinnedReturn: InstallationPermissions | undefined) => pinnedReturn)(undefined);
+export function parseInstallationPermissions(value: unknown): InstallationPermissions | undefined {
+  if (typeof value !== "object" || value == null || Array.isArray(value)) return undefined;
   const permissions: Record<string, string> = {};
   for (const [key, grant] of Object.entries(value)) {
     if (
@@ -29,17 +28,17 @@ export function parseInstallationPermissions(value: unknown) {
       key === "prototype" ||
       (grant !== "read" && grant !== "write" && grant !== "admin")
     )
-      return ((pinnedReturn: InstallationPermissions | undefined) => pinnedReturn)(undefined);
+      return undefined;
     if (
       grant === "admin" &&
       Object.values(permissionAlternatives).some((alternatives) =>
         alternatives.some(([permission]) => permission === key),
       )
     )
-      return ((pinnedReturn: InstallationPermissions | undefined) => pinnedReturn)(undefined);
+      return undefined;
     permissions[key] = grant;
   }
-  return ((pinnedReturn: InstallationPermissions | undefined) => pinnedReturn)(permissions);
+  return permissions;
 }
 export type InstallationCapabilityScope = {
   readonly appId: string | number;
@@ -92,18 +91,18 @@ function uniformCapabilities(
   scope: InstallationCapabilityScope,
   generation: string,
   value: CapabilityAvailability,
-) {
-  return ((pinnedReturn: InstallationCapabilities) => pinnedReturn)({
+): InstallationCapabilities {
+  return {
     scope,
     generation,
     availability: operationAvailability(() => value),
-  });
+  };
 }
 
 function operationAvailability(
   access: (operation: InstallationOperation) => CapabilityAvailability,
-) {
-  return ((pinnedReturn: Record<InstallationOperation, CapabilityAvailability>) => pinnedReturn)({
+): Record<InstallationOperation, CapabilityAvailability> {
+  return {
     pullRequestsRead: access("pullRequestsRead"),
     contentsRead: access("contentsRead"),
     reviewWrite: access("reviewWrite"),
@@ -116,37 +115,31 @@ function operationAvailability(
     labelsRead: access("labelsRead"),
     labelsWrite: access("labelsWrite"),
     reactionsWrite: access("reactionsWrite"),
-  });
+  };
 }
 export function availableInstallationCapabilities(
   scope: InstallationCapabilityScope,
   generation = "0",
-) {
-  return ((pinnedReturn: InstallationCapabilities) => pinnedReturn)(
-    uniformCapabilities(scope, generation, "available"),
-  );
+): InstallationCapabilities {
+  return uniformCapabilities(scope, generation, "available");
 }
 export function deniedInstallationCapabilities(
   scope: InstallationCapabilityScope,
   generation: string,
-) {
-  return ((pinnedReturn: InstallationCapabilities) => pinnedReturn)(
-    uniformCapabilities(scope, generation, "denied"),
-  );
+): InstallationCapabilities {
+  return uniformCapabilities(scope, generation, "denied");
 }
 export function unknownInstallationCapabilities(
   scope: InstallationCapabilityScope,
   generation: string,
-) {
-  return ((pinnedReturn: InstallationCapabilities) => pinnedReturn)(
-    uniformCapabilities(scope, generation, "unknown"),
-  );
+): InstallationCapabilities {
+  return uniformCapabilities(scope, generation, "unknown");
 }
 export function installationCapabilitiesFromPermissions(params: {
   readonly scope: InstallationCapabilityScope;
   readonly generation: string;
   readonly permissions: InstallationPermissions;
-}) {
+}): InstallationCapabilities {
   const availability = operationAvailability((operation) =>
     permissionAlternatives[operation].some(([permission, required]) => {
       const grant = params.permissions[permission];
@@ -155,12 +148,12 @@ export function installationCapabilitiesFromPermissions(params: {
       ? "available"
       : "denied",
   );
-  return ((pinnedReturn: InstallationCapabilities) => pinnedReturn)({ ...params, availability });
+  return { ...params, availability };
 }
 export function capabilityObservationUnconfirmed(
   availability: Partial<Record<InstallationOperation, CapabilityAvailability>>,
-) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(Object.values(availability).includes("unknown"));
+): boolean {
+  return Object.values(availability).includes("unknown");
 }
 export function essentialCapabilitiesDenied(observation: InstallationCapabilities) {
   return essentialInstallationOperations.filter(
@@ -193,9 +186,9 @@ export type ReviewCapabilityPolicy = {
 export function createReviewCapabilityPolicy(
   observation: InstallationCapabilities,
   onDenied?: (operation: InstallationOperation) => Promise<void>,
-) {
+): ReviewCapabilityPolicy {
   const denied = new Set<InstallationOperation>();
-  return ((pinnedReturn: ReviewCapabilityPolicy) => pinnedReturn)({
+  return {
     observation,
     access: (operation) => (denied.has(operation) ? "denied" : observation.availability[operation]),
     async deny(operation) {
@@ -203,15 +196,12 @@ export function createReviewCapabilityPolicy(
       denied.add(operation);
       await onDenied?.(operation);
     },
-  });
+  };
 }
 
-export function isConfirmedCapabilityDenial(error: unknown) {
-  if (httpStatus(error) !== 403 || !(error instanceof Error))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    /resource not accessible by integration|resource not accessible by personal access token|insufficient permissions/i.test(
-      error.message,
-    ),
+export function isConfirmedCapabilityDenial(error: unknown): boolean {
+  if (httpStatus(error) !== 403 || !(error instanceof Error)) return false;
+  return /resource not accessible by integration|resource not accessible by personal access token|insufficient permissions/i.test(
+    error.message,
   );
 }

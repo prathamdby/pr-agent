@@ -1,9 +1,9 @@
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { publishReviewForTest } from "./helpers/reviewPublishTestHelpers.ts";
 import type { ReviewFinding, ReviewPayload } from "../src/review/reviewSchema.ts";
-import type { ReconcileOutcome } from "../src/review/findingIdentity/findingReconcile.ts";
-import { reconciledFindingKey } from "../src/review/publish/publishFindingBatch.ts";
+import type { ReconcileOutcome } from "../src/review/findingLifecycle.ts";
+import { reconciledFindingKey } from "../src/review/publish/reviewPublish.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
 import { REVIEW_POINTER_BODY } from "../src/settings/index.ts";
 import {
@@ -30,7 +30,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => {
   const { createPublishRecordReadMock, createOwnVerdictCloseMock } =
-    await import("./helpers/publishReviewTestSetup.ts");
+    await import("./helpers/publishRecordMocks.ts");
   return {
     ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
     ...createPublishRecordReadMock(),
@@ -121,7 +121,7 @@ describe("publishReview core", () => {
       ...baseParams,
       publishState: testPublishState(),
       cachedDiffIndex: cachedDiffForLines("src/x.ts", [4]),
-      reconciled: reconciledAs(finding, {
+      reconciled: reconciledAs(finding!, {
         kind: "suppressed_dismissed",
         id: legacyFindingId("dismissed-thread"),
       }),
@@ -264,7 +264,7 @@ describe("publishReview core", () => {
       cachedDiffIndex: cachedDiffForLines("src/x.ts", [4]),
       payload: {
         ...payload,
-        findings: [{ ...payload.findings[0], severity: "P2" }],
+        findings: [{ ...payload.findings[0]!, severity: "P2" }],
       },
     });
 
@@ -283,17 +283,17 @@ describe("publishReview core", () => {
       ...baseParams,
       publishState,
       cachedDiffIndex: cachedDiffForLines("src/x.ts", [4]),
-      reconciled: reconciledAs(payload.findings[0], {
+      reconciled: reconciledAs(payload.findings[0]!, {
         kind: "reaffirm",
         id: findingId,
-        severity: payload.findings[0].severity,
+        severity: payload.findings[0]!.severity,
       }),
       resumedPlacements: [
         {
           kind: "resumed",
           source: "review",
           placement: {
-            finding: payload.findings[0],
+            finding: payload.findings[0]!,
             inlineLine: 4,
             inlinePosted: true,
           },

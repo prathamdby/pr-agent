@@ -20,17 +20,24 @@ import {
   durationMsFromClaim,
   workFailureReasonFromClassified,
 } from "../analytics/workCompleted.ts";
-import { loadCiWorkTelemetry } from "./ciWorkTelemetry.ts";
-import { AppError, errorLogFields, isAppError } from "../errors/appError.ts";
+import { loadCiWorkTelemetry } from "./prHeadCiState.ts";
+import { AppError, errorLogFields, errorMessage, isAppError } from "../errors/appError.ts";
 import { logError, logInfo, logWarn } from "../evlog.ts";
-import type { InstallationToken } from "../github/appAuth.ts";
-import { productionInstallationSurface, type InstallationSurface } from "./installationSurface.ts";
-import { sanitizeLogMessage } from "../security/sanitizeLogMessage.ts";
-import { isCancelAbortError } from "../agent/providers/providerErrors.ts";
+import type { InstallationToken } from "../github/installationToken.ts";
+import type { createFeaturePiSession } from "../agent/runtime/featureSession.ts";
+import {
+  changeGithubPreflightFailureCount,
+  productionInstallationSurface,
+  resolveInstallationPolicy,
+  type InstallationSurface,
+} from "./installationSurface.ts";
+import { sanitizeLogMessage } from "../security/redact.ts";
+import { isCancelAbortError } from "../agent/providers.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../errors/classifiedFailure.ts";
 import type { PullRequestForFileList } from "../github/listPullRequestFiles.ts";
-import type { PrSurfaceMutationBoundary } from "../github/prSurfaceTypes.ts";
+import type { PrSurface, PrSurfaceMutationBoundary } from "../github/prSurface.ts";
 import {
+  attachWorkItemPayload,
   getWorkItem,
   getWorkItemCore,
   getWorkItemPayload,
@@ -46,8 +53,6 @@ import {
   type LeasedExecution,
   type LeasedExecutionRuntime,
 } from "./leasedExecution.ts";
-import { type PrSurface } from "../github/prSurface.ts";
-import { reactionTargetsForWorkItem } from "./reactionTargets.ts";
 import {
   escalationForAttempt,
   maxAttempts,
@@ -55,40 +60,30 @@ import {
   type EscalationPlan,
   type RetryDisposition,
 } from "./retryPolicy.ts";
-import type { AgentWorkItem, AgentWorkItemCore, WorkType } from "./types.ts";
+import {
+  installationGroupId,
+  isWorkItemType,
+  type AckTarget,
+  type AgentWorkItem,
+  type AgentWorkItemCore,
+  type WorkType,
+} from "./types.ts";
 import { inTransaction, queryOne } from "../db/postgres.ts";
-import { isWorkItemType } from "./types.ts";
-import { attachWorkItemPayload } from "./workItemPayloadSchema.ts";
-import { reconcilePendingIntents } from "./reconcilePendingIntents.ts";
+import { reconcilePendingIntents } from "./publishOnce.ts";
 import {
   withPrRepositoryView,
+  workspaceCheckoutProperties,
+  workspaceCheckoutTelemetryFromError,
   type PreparePrRepositoryViewParams,
   type PrRepositoryView,
-} from "../prWorkspace/prRepositoryView.ts";
-import { workspaceCheckoutTelemetryFromError } from "../prWorkspace/localPrWorkspace.ts";
-import {
-  workspaceCheckoutProperties,
   type WorkspaceCheckoutProperties,
-} from "../prWorkspace/checkoutTelemetry.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
+} from "../prWorkspace/localPrWorkspace.ts";
 import {
   assertEssentialInstallationCapabilities,
-  capabilityObservationUnconfirmed,
-  createReviewCapabilityPolicy,
   essentialInstallationOperations,
-  unknownInstallationCapabilities,
-  type InstallationCapabilities,
   type ReviewCapabilityPolicy,
 } from "../github/installationCapabilities.ts";
-import {
-  changeGithubPreflightFailureCount,
-  loadGithubCapabilityObservation,
-  nextGithubCapabilityObservationGeneration,
-  recordGithubCapabilityDenial,
-  saveGithubCapabilityObservation,
-} from "./githubCapabilityRepository.ts";
-import { getSharedRateLimitCircuit } from "../github/sharedRateLimitCircuit.ts";
-import { installationGroupId } from "./types.ts";
+import { getSharedRateLimitCircuit } from "../github/rateLimitCircuit.ts";
 
 export type DurableExecutionContext = {
   readonly job: JobWithMetadata<{ workItemId: string }>;
@@ -145,7 +140,7 @@ export function createDurableExecutionContext(
     readonly executionId?: string;
     readonly recordWorkspaceCheckout?: (properties: WorkspaceCheckoutProperties) => void;
   },
-) {
+): DurableExecutionContext {
   const {
     pool,
     item,
@@ -159,7 +154,7 @@ export function createDurableExecutionContext(
   const runtimeExecutionId = executionId ?? randomUUID();
   let admission: Promise<WorkClaim> | undefined;
   const admit = () => (admission ??= beginAttempt());
-  return ((pinnedReturn: DurableExecutionContext) => pinnedReturn)({
+  return {
     ...context,
     beginAttempt: admit,
     withAdmittedRepositoryView: async (options, run) => {
@@ -221,21 +216,21 @@ export function createDurableExecutionContext(
     get escalation() {
       return getEscalation();
     },
-  });
+  };
 }
 
 export type DurableRuntime = LeasedExecutionRuntime & {
   readonly installationSurface: InstallationSurface;
 };
 
-export function createDurableRuntime(dependencies: Partial<DurableRuntime> = {}) {
-  return ((pinnedReturn: DurableRuntime) => pinnedReturn)({
+export function createDurableRuntime(dependencies: Partial<DurableRuntime> = {}): DurableRuntime {
+  return {
     installationSurface: productionInstallationSurface,
     transaction: inTransaction,
     startLeaseRenewal,
     startCancelObserve,
     ...dependencies,
-  });
+  };
 }
 
 export type DurableExecutionResult =
@@ -289,21 +284,21 @@ export type DurableJobSpec<T extends WorkType = WorkType> = {
   ) => Promise<void>;
 };
 
-export async function resolveWorkItemHead(prSurface: PrSurface, item: AgentWorkItemCore) {
-  return ((pinnedReturn: DurableHeadResolution | Promise<DurableHeadResolution>) => pinnedReturn)(
-    item.headSha === DEFERRED_HEAD_SHA ? prSurface.getHead() : { headSha: item.headSha },
-  );
+export async function resolveWorkItemHead(
+  prSurface: PrSurface,
+  item: AgentWorkItemCore,
+): Promise<DurableHeadResolution> {
+  return item.headSha === DEFERRED_HEAD_SHA ? prSurface.getHead() : { headSha: item.headSha };
 }
 
 async function isBotCommenter(
   installationSurface: InstallationSurface,
   cfg: Config,
   commenterId?: number,
-) {
-  if (commenterId == null)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+): Promise<boolean> {
+  if (commenterId == null) return false;
   const bot = await installationSurface.botIdentity(cfg);
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(bot.userId === commenterId);
+  return bot.userId === commenterId;
 }
 
 async function recordRescheduledParentCompleted(
@@ -363,16 +358,16 @@ function enterExecutingPhase(state: WorkItemPhaseState) {
   state.phase = "executing";
 }
 
-function isSkipCheckSuppressed(state: WorkItemPhaseState) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(state.phase === "executing");
+function isSkipCheckSuppressed(state: WorkItemPhaseState): boolean {
+  return state.phase === "executing";
 }
 
-function passthroughMutationBoundary() {
-  return ((pinnedReturn: PrSurfaceMutationBoundary) => pinnedReturn)({
+function passthroughMutationBoundary(): PrSurfaceMutationBoundary {
+  return {
     signal: new AbortController().signal,
     confirmLeaseHeld: () => Promise.resolve(),
     run: (_mutation, mutate) => mutate(),
-  });
+  };
 }
 
 export async function recordLostRunningTerminal(
@@ -428,7 +423,10 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     annotateExecution({ extra: properties });
   };
 
-  async function prSurfaceForHooks(workItemCore: TypedCore, installation?: InstallationToken) {
+  async function prSurfaceForHooks(
+    workItemCore: TypedCore,
+    installation?: InstallationToken,
+  ): Promise<PrSurface> {
     if (reviewCapabilities && !installation && !seededInstallation) {
       assertEssentialInstallationCapabilities(reviewCapabilities.observation);
     }
@@ -436,20 +434,18 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       installation ??
       seededInstallation ??
       (await runtime.installationSurface.token(spec.cfg, workItemCore.installationId));
-    return ((pinnedReturn: PrSurface | Promise<PrSurface>) => pinnedReturn)(
-      runtime.installationSurface.create({
-        cfg: spec.cfg,
-        installationId: workItemCore.installationId,
-        owner: workItemCore.owner,
-        repo: workItemCore.repo,
-        prNumber: workItemCore.prNumber,
-        installation: token,
-        capabilities: reviewCapabilities,
-        mutationBoundary:
-          lease?.mutationBoundary(workItemCore, { checkCancellation: false }) ??
-          passthroughMutationBoundary(),
-      }),
-    );
+    return runtime.installationSurface.create({
+      cfg: spec.cfg,
+      installationId: workItemCore.installationId,
+      owner: workItemCore.owner,
+      repo: workItemCore.repo,
+      prNumber: workItemCore.prNumber,
+      installation: token,
+      capabilities: reviewCapabilities,
+      mutationBoundary:
+        lease?.mutationBoundary(workItemCore, { checkCancellation: false }) ??
+        passthroughMutationBoundary(),
+    });
   }
 
   async function invokeCancelledHook(
@@ -554,59 +550,36 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       spec.type !== "review"
     )
       return;
-    const scope = {
-      installationId: itemCore.installationId,
-      owner: itemCore.owner,
-      repo: itemCore.repo,
-    };
-    const stored = await loadGithubCapabilityObservation(spec.pool, scope);
-    let observation: InstallationCapabilities;
-    let installation: InstallationToken | undefined;
-    if (stored != null && !capabilityObservationUnconfirmed(stored.capabilities)) {
-      const unknown = unknownInstallationCapabilities(
-        { ...scope, appId: spec.cfg.github.appId },
-        String(stored.generation),
-      );
-      observation = {
-        ...unknown,
-        availability: { ...unknown.availability, ...stored.capabilities },
-      };
-      installation = await runtime.installationSurface.token(spec.cfg, itemCore.installationId);
-    } else {
-      const preflight = await runtime.installationSurface.preflight({
-        cfg: spec.cfg,
-        ...scope,
-        signal,
-        generation: await nextGithubCapabilityObservationGeneration(spec.pool),
-      });
-      observation = preflight.observation;
-      installation = preflight.installation;
-      await saveGithubCapabilityObservation(spec.pool, { ...scope, observation });
-    }
-    reviewCapabilities = createReviewCapabilityPolicy(observation, async (operation) => {
-      await recordGithubCapabilityDenial(spec.pool, {
-        ...scope,
-        generation: Number(observation.generation),
-        operation,
-      });
+    const resolved = await resolveInstallationPolicy({
+      cfg: spec.cfg,
+      pool: spec.pool,
+      installationSurface: runtime.installationSurface,
+      scope: {
+        installationId: itemCore.installationId,
+        owner: itemCore.owner,
+        repo: itemCore.repo,
+      },
+      signal,
+      fetchTokenWhenStored: true,
     });
-    if (installation) seededInstallation = installation;
+    reviewCapabilities = resolved.policy;
+    if (resolved.installation) seededInstallation = resolved.installation;
   }
 
   async function assignInstallationPolicyForCancel(
     itemCore: Pick<TypedCore, "id" | "installationId" | "owner" | "repo">,
     signal: AbortSignal,
-  ) {
+  ): Promise<boolean> {
     try {
       await assignInstallationPolicy(itemCore, signal);
-      return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(true);
+      return true;
     } catch (error) {
       logWarn("agent_work_capability_policy_failed", {
         type: spec.type,
         workItemId: itemCore.id,
         message: errorMessage(error),
       });
-      return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
+      return false;
     }
   }
 
@@ -653,10 +626,11 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       leaseEpoch,
     });
   };
-  const onExecutionAbort = () =>
+  const onExecutionAbort = () => {
     recordExecutionStopped(
       jobSignal.aborted ? "job_aborted" : (opened.stopReason ?? "execution_aborted"),
     );
+  };
   executionSignal.addEventListener("abort", onExecutionAbort, { once: true });
   if (executionSignal.aborted) onExecutionAbort();
 
@@ -696,7 +670,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     const item = workItem;
     let workAdmissionAcknowledged = false;
 
-    async function admitWork() {
+    async function admitWork(): Promise<WorkClaim> {
       if (executionSignal.aborted) {
         throw (
           executionSignal.reason ??
@@ -740,7 +714,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       }
       workClaim = { ...result.claim, resumed };
       workAdmissionAcknowledged = true;
-      if (executionSignal.aborted) {
+      if ((executionSignal as { readonly aborted: boolean }).aborted) {
         throw (
           executionSignal.reason ??
           new AppError({
@@ -751,7 +725,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
           })
         );
       }
-      return ((pinnedReturn: WorkClaim | Promise<WorkClaim>) => pinnedReturn)(workClaim);
+      return workClaim;
     }
 
     function ensureReviewAccess() {
@@ -794,7 +768,9 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       return cancelIfSkippable(reason, notifyHook);
     };
 
-    async function prepareDurableExecution(installationToken: InstallationToken) {
+    async function prepareDurableExecution(
+      installationToken: InstallationToken,
+    ): Promise<DurableExecutionContext | undefined> {
       if (
         await isBotCommenter(
           runtime.installationSurface,
@@ -803,11 +779,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         )
       ) {
         await markCancelledAndInvokeHook(item, "bot_commenter", installationToken);
-        return ((
-          pinnedReturn:
-            | (DurableExecutionContext | undefined)
-            | Promise<DurableExecutionContext | undefined>,
-        ) => pinnedReturn)(undefined);
+        return undefined;
       }
 
       const prSurface = await runtime.installationSurface.create({
@@ -825,40 +797,34 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       if (await opened.mark.headSha(item.id, headSha)) {
         boundHeadSha = headSha;
         executionPrSurface = prSurface;
-        return ((
-          pinnedReturn:
-            | (DurableExecutionContext | undefined)
-            | Promise<DurableExecutionContext | undefined>,
-        ) => pinnedReturn)(
-          createDurableExecutionContext({
-            pool: spec.pool,
-            item,
-            job: spec.job,
-            prSurface,
-            headSha,
-            pullRequest: resolvedHead.pullRequest,
-            leaseEpoch,
-            signal: executionSignal,
-            beginAttempt: admitWork,
-            ensureReviewAccess:
-              spec.type === "review" ? async () => ensureReviewAccess() : undefined,
-            getClaim: () => workClaim,
-            executionId,
-            recordWorkspaceCheckout,
-            getEscalation: () =>
-              workAdmissionAcknowledged && workClaim
-                ? escalationForAttempt(workClaim.attemptCount, spec.cfg)
-                : undefined,
-          }),
-        );
+        return createDurableExecutionContext({
+          pool: spec.pool,
+          item,
+          job: spec.job,
+          prSurface,
+          headSha,
+          pullRequest: resolvedHead.pullRequest,
+          leaseEpoch,
+          signal: executionSignal,
+          beginAttempt: admitWork,
+          ensureReviewAccess:
+            spec.type === "review"
+              ? async () => {
+                  ensureReviewAccess();
+                }
+              : undefined,
+          getClaim: () => workClaim,
+          executionId,
+          recordWorkspaceCheckout,
+          getEscalation: () =>
+            workAdmissionAcknowledged && workClaim
+              ? escalationForAttempt(workClaim.attemptCount, spec.cfg)
+              : undefined,
+        });
       }
 
       await recheckSkippableAndCancel("head_update_rejected");
-      return ((
-        pinnedReturn:
-          | (DurableExecutionContext | undefined)
-          | Promise<DurableExecutionContext | undefined>,
-      ) => pinnedReturn)(undefined);
+      return undefined;
     }
 
     async function completeRescheduledResult(
@@ -918,11 +884,6 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         return;
       }
 
-      if (result.kind !== "completed") {
-        result satisfies never;
-        return;
-      }
-
       if (await recheckSkippableAndCancel("skipped_after_execute", false)) return;
       const degradation = result.degradation ?? [];
       if (degradation.length) await opened.mark.degraded(item.id);
@@ -978,10 +939,9 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       await recheckSkippableAndCancel("retry_claim_rejected");
     }
 
-    function itemForHooks() {
-      if (boundHeadSha == null || boundHeadSha === item.headSha)
-        return ((pinnedReturn: TypedItem) => pinnedReturn)(item);
-      return ((pinnedReturn: TypedItem) => pinnedReturn)({ ...item, headSha: boundHeadSha });
+    function itemForHooks(): TypedItem {
+      if (boundHeadSha == null || boundHeadSha === item.headSha) return item;
+      return { ...item, headSha: boundHeadSha };
     }
 
     async function invokeTerminalFailureHook(error: unknown) {
@@ -1034,7 +994,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         });
         return;
       }
-      if (jobSignal.aborted) {
+      if ((jobSignal as { readonly aborted: boolean }).aborted) {
         await recheckSkippableAndCancel("job_aborted");
         return;
       }
@@ -1117,7 +1077,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     }
 
     try {
-      if (jobSignal.aborted) {
+      if ((jobSignal as { readonly aborted: boolean }).aborted) {
         const policyReady = await assignInstallationPolicyForCancel(item, executionSignal);
         await markCancelledAndInvokeHook(item, "job_aborted", seededInstallation, policyReady);
         return;
@@ -1203,7 +1163,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         });
         return;
       }
-      if (jobSignal.aborted) {
+      if ((jobSignal as { readonly aborted: boolean }).aborted) {
         await recheckSkippableAndCancel("job_aborted");
         return;
       }
@@ -1233,4 +1193,45 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     executionSignal.removeEventListener("abort", onExecutionAbort);
     await opened.release();
   }
+}
+
+export type WorkExecution<T extends WorkType> = Pick<
+  DurableJobSpec<T>,
+  "execute" | "onTerminalFailure" | "onCancelled"
+>;
+
+export type WorkExecutionDependencies = {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly boss: PgBoss;
+  readonly installationSurface?: InstallationSurface;
+  readonly createSession?: typeof createFeaturePiSession;
+};
+
+export function reactionTargetsForWorkItem(item: AgentWorkItem): readonly AckTarget[] {
+  const stored = item.payload.ackTargets;
+  if (stored != null && stored.length > 0) return stored;
+
+  const targets: AckTarget[] = [{ kind: "pr", prNumber: item.prNumber }];
+  switch (item.type) {
+    case "ask":
+    case "triage": {
+      const commentId = item.payload.commentId;
+      if (item.payload.replyTarget.kind === "inlineReviewThread") {
+        targets.push({ kind: "reviewComment", commentId });
+      } else {
+        targets.push({ kind: "issueComment", commentId });
+      }
+      break;
+    }
+    case "review":
+    case "description":
+    case "verification":
+      break;
+    default: {
+      const exhaustive: never = item;
+      return exhaustive;
+    }
+  }
+  return targets;
 }

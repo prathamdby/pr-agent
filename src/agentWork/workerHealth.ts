@@ -2,13 +2,18 @@ import { createServer, type Server } from "node:http";
 import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
 import { logDebug, logWarn } from "../evlog.ts";
+import { errorMessage } from "../errors/appError.ts";
 import {
+  type Config,
   ACK_QUEUE,
   ASK_QUEUE,
   CI_PROJECTION_QUEUE,
   DEFAULT_PR_ACTOR_LEASE_TTL_SECONDS,
+  DEFERRED_HEAD_SHA,
   DESCRIPTION_QUEUE,
   HEALTH_DB_PING_TIMEOUT_MS,
+  isAnyReviewLens,
+  RETENTION_DELETE_BATCH_SIZE,
   RETENTION_QUEUE,
   REVIEW_QUEUE,
   STALE_QUEUED_WORK_BATCH_SIZE,
@@ -16,9 +21,46 @@ import {
   TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
 } from "../settings/index.ts";
+import {
+  availableInstallationCapabilities,
+  createReviewCapabilityPolicy,
+  unknownInstallationCapabilities,
+} from "../github/installationCapabilities.ts";
 import { AGENT_DEAD_LETTER_QUEUES } from "./boss.ts";
-import { lostRunningWorkLivenessSql, staleQueuedWorkLivenessSql } from "./workItemTransitions.ts";
-import { errorMessage } from "../errors/errorMessage.ts";
+import { deleteExpiredAskQuotaState } from "./askQuota.ts";
+import { deleteExpiredPrHeadCiState } from "./prHeadCiState.ts";
+import { deleteExpiredReviewApprovals } from "./intake/workItemRepository.ts";
+import {
+  deleteExpiredGithubCapabilities,
+  loadGithubCapabilityObservation,
+  productionInstallationSurface,
+  recordGithubCapabilityDenial,
+} from "./installationSurface.ts";
+import { unfencedSurface } from "./writeFence.ts";
+import { createPublishContext } from "./publishOnce.ts";
+import { recordLostRunningTerminal } from "./durableJob.ts";
+import {
+  asTerminalOwnCheckStatus,
+  isOwnCheckOpen,
+  ownCheckCloseIntents,
+  reviewVerdict,
+} from "./reviewVerdict.ts";
+import {
+  getOwnVerdictCloseRecord,
+  hasOwnVerdictSurfaceAcceptance,
+  ownVerdictStatusApplicable,
+} from "./publishRecordRepository.ts";
+import {
+  getWorkItemCore,
+  liveQueueJobSql,
+  lostRunningWorkLivenessSql,
+  markLostRunningWorkFailed,
+  markStaleQueuedWorkFailed,
+  staleQueuedWorkLivenessSql,
+  transitionCancelRequestedLostRunning,
+  transitionCancelRequestedStaleQueued,
+} from "./workItemStateRepository.ts";
+import type { WorkType } from "./types.ts";
 
 export const WORKER_CONSUMER_QUEUES = [
   ACK_QUEUE,
@@ -59,18 +101,18 @@ export type WorkerReadinessSnapshot = {
   readonly missingQueues: readonly string[];
 };
 
-export function evaluateWorkerReadiness(input: WorkerReadinessInput) {
+export function evaluateWorkerReadiness(input: WorkerReadinessInput): WorkerReadinessSnapshot {
   const required = input.requiredQueues ?? WORKER_CONSUMER_QUEUES;
   const missingQueues = required.filter((queue) => !input.registeredQueues.has(queue));
   const reasons: string[] = [];
   if (!input.postgresOk) reasons.push("postgres_unreachable");
   if (!input.pgBossInstalled) reasons.push("pg_boss_not_installed");
   if (missingQueues.length > 0) reasons.push("consumers_not_registered");
-  return ((pinnedReturn: WorkerReadinessSnapshot) => pinnedReturn)({
+  return {
     ready: reasons.length === 0,
     reasons,
     missingQueues,
-  });
+  };
 }
 
 export async function probeWorkerDependencies(
@@ -81,7 +123,7 @@ export async function probeWorkerDependencies(
     readonly setTimeoutFn?: typeof setTimeout;
     readonly clearTimeoutFn?: typeof clearTimeout;
   },
-) {
+): Promise<{ readonly postgresOk: boolean; readonly pgBossInstalled: boolean }> {
   const pingTimeoutMs = options?.pingTimeoutMs ?? HEALTH_DB_PING_TIMEOUT_MS;
   const setTimeoutFn = options?.setTimeoutFn ?? setTimeout;
   const clearTimeoutFn = options?.clearTimeoutFn ?? clearTimeout;
@@ -115,11 +157,7 @@ export async function probeWorkerDependencies(
   } catch {
     pgBossInstalled = false;
   }
-  return ((
-    pinnedReturn:
-      | { readonly postgresOk: boolean; readonly pgBossInstalled: boolean }
-      | Promise<{ readonly postgresOk: boolean; readonly pgBossInstalled: boolean }>,
-  ) => pinnedReturn)({ postgresOk, pgBossInstalled });
+  return { postgresOk, pgBossInstalled };
 }
 
 export type QueueLaneDiagnostic = {
@@ -162,16 +200,16 @@ export type QueueDiagnosticsReport = {
 
 type DiagnosticsBoss = Pick<PgBoss, "getQueueStats">;
 
-async function laneStats(boss: DiagnosticsBoss, queue: string) {
+async function laneStats(boss: DiagnosticsBoss, queue: string): Promise<QueueLaneDiagnostic> {
   const [stats] = await boss.getQueueStats(queue);
-  return ((pinnedReturn: QueueLaneDiagnostic | Promise<QueueLaneDiagnostic>) => pinnedReturn)({
+  return {
     queue,
     queued: stats?.queuedCount ?? 0,
     active: stats?.activeCount ?? 0,
     total: stats?.totalCount ?? 0,
     deferred: stats?.deferredCount ?? 0,
     failed: stats?.failedCount ?? 0,
-  });
+  };
 }
 
 export async function collectQueueDiagnostics(params: {
@@ -181,7 +219,7 @@ export async function collectQueueDiagnostics(params: {
   readonly diagnosticQueues?: readonly string[];
   readonly dlqQueues?: readonly string[];
   readonly lostRunningMinAgeSeconds?: number;
-}) {
+}): Promise<QueueDiagnosticsReport> {
   const diagnosticQueues = params.diagnosticQueues ?? WORKER_DIAGNOSTIC_QUEUES;
   const dlqQueues = params.dlqQueues ?? WORKER_DLQ_QUEUES;
 
@@ -286,16 +324,14 @@ export async function collectQueueDiagnostics(params: {
   ]);
   const { oldestRunningWorkItemAgeMs, staleQueuedWorkItems, lostRunningWorkItems } = dbStats;
 
-  return ((pinnedReturn: QueueDiagnosticsReport | Promise<QueueDiagnosticsReport>) => pinnedReturn)(
-    {
-      at: params.now.toISOString(),
-      queues,
-      deadLetters,
-      oldestRunningWorkItemAgeMs,
-      staleQueuedWorkItems,
-      lostRunningWorkItems,
-    },
-  );
+  return {
+    at: params.now.toISOString(),
+    queues,
+    deadLetters,
+    oldestRunningWorkItemAgeMs,
+    staleQueuedWorkItems,
+    lostRunningWorkItems,
+  };
 }
 
 export function logQueueDiagnosticsReport(report: QueueDiagnosticsReport) {
@@ -347,7 +383,7 @@ export function startPeriodicQueueDiagnostics(params: {
   readonly tick: (now: Date) => Promise<void>;
   readonly setIntervalFn?: typeof setInterval;
   readonly clearIntervalFn?: typeof clearInterval;
-}) {
+}): { readonly stop: () => void } {
   const setIntervalFn = params.setIntervalFn ?? setInterval;
   const clearIntervalFn = params.clearIntervalFn ?? clearInterval;
   let inFlight = false;
@@ -365,17 +401,17 @@ export function startPeriodicQueueDiagnostics(params: {
         inFlight = false;
       });
   }, params.intervalMs);
-  return ((pinnedReturn: { readonly stop: () => void }) => pinnedReturn)({
+  return {
     stop: () => {
       clearIntervalFn(handle);
     },
-  });
+  };
 }
 
 export function startWorkerHealthServer(params: {
   readonly port: number;
   readonly getReadiness: () => Promise<WorkerReadinessSnapshot>;
-}) {
+}): { readonly server: Server; readonly close: () => Promise<void> } {
   const server = createServer((req, res) => {
     const path = req.url?.split("?")[0] ?? "/";
     if (req.method === "GET" && path === "/health") {
@@ -404,8 +440,7 @@ export function startWorkerHealthServer(params: {
 
   server.listen(params.port);
 
-  return ((pinnedReturn: { readonly server: Server; readonly close: () => Promise<void> }) =>
-    pinnedReturn)({
+  return {
     server,
     close: () =>
       new Promise((resolve, reject) => {
@@ -414,5 +449,503 @@ export function startWorkerHealthServer(params: {
           else resolve();
         });
       }),
+  };
+}
+
+export async function listTerminalReviewsWithOpenOwnChecks(
+  pool: Pool,
+  limit = STALE_QUEUED_WORK_BATCH_SIZE,
+): Promise<readonly LostRunningWorkItem[]> {
+  const result = await pool.query<{
+    id: string;
+    resource_key: string;
+    work_type: string;
+  }>(
+    `SELECT w.id::text AS id,
+            w.resource_key,
+            w.type AS work_type
+       FROM agent_work_items w
+       LEFT JOIN publish_records p
+         ON p.work_item_id = w.id
+        AND p.step = 'check_run'
+       LEFT JOIN github_repository_capabilities g
+         ON g.installation_id = w.installation_id
+        AND g.owner = w.owner
+        AND g.repo = w.repo
+      CROSS JOIN LATERAL (
+        -- Blocked candidates would refill the bounded batch. As in closeOpenOwnVerdict,
+        -- no saved record allows repair and a missing key is unknown.
+        SELECT g.installation_id IS NULL OR g.capabilities->>'checksWrite' = 'available' AS checks,
+               g.installation_id IS NULL OR g.capabilities->>'statusesWrite' = 'available' AS statuses
+      ) writable
+      WHERE w.type = 'review'
+        AND w.status IN ('completed', 'failed', 'cancelled', 'superseded')
+        AND (
+          (p.detail ? 'selectedOwnVerdict' AND (
+            (writable.checks
+              AND COALESCE(p.detail->>'ownCheckApplied', '') <> 'true'
+              AND COALESCE(p.detail->>'ownCheckState', '') <> 'skipped-for-this-run'
+              AND NOT EXISTS (
+                SELECT 1 FROM operation_intents i
+                WHERE i.work_item_id = w.id
+                  AND i.status = 'outcome_unknown'
+                  AND i.detail->>'unknownResolution' = 'terminal'
+                  AND (
+                    i.operation_key = 'review:check_run_close:' || w.id::text || ':' || w.review_lens
+                    OR (
+                      i.mutation_kind = 'github.pr_surface.finishReviewCheck'
+                      AND i.detail->>'parentOperationKey' =
+                        'review:check_run_close:' || w.id::text || ':' || w.review_lens
+                    )
+                  )
+              ))
+            OR (writable.statuses
+              AND p.detail->'selectedOwnVerdict'->'status'->>'enabled' = 'true'
+              AND COALESCE(p.detail->'selectedOwnVerdict'->'status'->>'headSha', '')
+                  NOT IN ('', 'deferred-to-worker')
+              AND COALESCE(p.detail->>'ownStatusApplied', '') <> 'true'
+              AND COALESCE(p.detail->>'ownStatusState', '') <> 'skipped-for-this-run')
+          ))
+          OR (NOT (p.detail ? 'selectedOwnVerdict') AND p.status = 'completed'
+            AND (writable.checks OR writable.statuses) AND (
+            COALESCE(p.detail->>'status', '') = 'in_progress'
+            OR COALESCE(p.detail->>'conclusion', '') = ''
+          ))
+          OR (p.id IS NULL AND (writable.checks OR writable.statuses) AND EXISTS (
+            SELECT 1 FROM operation_intents i WHERE i.work_item_id = w.id
+              AND i.mutation_kind = 'github.review_commit_status'
+              AND (i.detail->>'state' = 'pending'
+                   OR i.operation_key LIKE 'review:commit_status:%:pending')
+              AND (i.status IN ('reconciled', 'outcome_unknown') OR i.detail ? '__result'
+                   OR (i.status <> 'failed' AND i.detail->'__mutating' = 'true'::jsonb))
+          ))
+        )
+      ORDER BY w.updated_at ASC
+      LIMIT $1::int`,
+    [limit],
+  );
+  return result.rows.map((row) => ({
+    workItemId: row.id,
+    resourceKey: row.resource_key,
+    workType: row.work_type,
+    ageSeconds: null,
+  }));
+}
+
+async function closeOpenOwnVerdict(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly workItemId: string;
+}) {
+  const core = await getWorkItemCore(params.pool, params.workItemId);
+  if (core == null || asTerminalOwnCheckStatus(core.status) == null) return;
+  if (core.type !== "review" || !isAnyReviewLens(core.reviewLens)) {
+    return;
+  }
+  if (core.headSha === DEFERRED_HEAD_SHA) return;
+  const identity = {
+    workItemId: core.id,
+    resourceKey: core.resourceKey,
+    reviewLens: core.reviewLens,
+  };
+  const record = await getOwnVerdictCloseRecord(params.pool, identity);
+  const checkDetail = await createPublishContext(params.pool, {
+    workItemId: core.id,
+    resourceKey: core.resourceKey,
+    reviewLens: core.reviewLens,
+  }).completed("check_run");
+  const closeIntents = await ownCheckCloseIntents(params.pool, identity);
+  if (
+    record?.legacyClosed ||
+    (record?.selected == null && !isOwnCheckOpen(checkDetail, closeIntents))
+  )
+    return;
+  const saved = await loadGithubCapabilityObservation(params.pool, core);
+  const available = availableInstallationCapabilities({
+    appId: params.cfg.github.appId,
+    installationId: core.installationId,
+    owner: core.owner,
+    repo: core.repo,
   });
+  const unknown = unknownInstallationCapabilities(available.scope, String(saved?.generation ?? 0));
+  const capabilities = createReviewCapabilityPolicy(
+    saved == null
+      ? available
+      : {
+          ...available,
+          generation: String(saved.generation),
+          availability: { ...unknown.availability, ...saved.capabilities },
+        },
+    saved == null
+      ? undefined
+      : async (operation) => {
+          await recordGithubCapabilityDenial(params.pool, {
+            installationId: core.installationId,
+            owner: core.owner,
+            repo: core.repo,
+            generation: saved.generation,
+            operation,
+          });
+        },
+  );
+  const checkNeedsRepair = !record?.checkApplied && record?.checkState !== "skipped-for-this-run";
+  const statusNeedsRepair =
+    record?.selected == null
+      ? params.cfg.features.commitStatus ||
+        (await hasOwnVerdictSurfaceAcceptance(params.pool, identity, "status"))
+      : ownVerdictStatusApplicable(record.selected) &&
+        !record.statusApplied &&
+        record.statusState !== "skipped-for-this-run";
+  if (
+    (!checkNeedsRepair || capabilities.access("checksWrite") !== "available") &&
+    (!statusNeedsRepair || capabilities.access("statusesWrite") !== "available")
+  )
+    return;
+  const installation = await productionInstallationSurface.token(params.cfg, core.installationId);
+  const prSurface = await productionInstallationSurface.create({
+    cfg: params.cfg,
+    installationId: core.installationId,
+    owner: core.owner,
+    repo: core.repo,
+    prNumber: core.prNumber,
+    installation,
+    capabilities,
+    mutationBoundary: unfencedSurface(),
+  });
+  await reviewVerdict({
+    pool: params.pool,
+    prSurface,
+    owner: core.owner,
+    repo: core.repo,
+    prNumber: core.prNumber,
+    workItemId: core.id,
+    resourceKey: core.resourceKey,
+    reviewLens: core.reviewLens,
+    headSha: core.headSha,
+    leaseEpoch: null,
+    commitStatusEnabled: params.cfg.features.commitStatus,
+    summaryCommentId: null,
+  }).repairIfOpen();
+}
+
+async function finishCancelRequestedRunningWork(pool: Pool) {
+  const rows = await pool.query<{ id: string; linked: boolean }>(
+    `SELECT w.id::text AS id, (w.superseded_by IS NOT NULL) AS linked
+       FROM agent_work_items w
+      WHERE w.status = 'running'
+        AND w.cancel_requested_at IS NOT NULL
+        ${lostRunningWorkLivenessSql("statement_timestamp()")}
+      ORDER BY w.started_at ASC NULLS LAST
+      LIMIT $1`,
+    [STALE_QUEUED_WORK_BATCH_SIZE],
+  );
+  for (const row of rows.rows) {
+    if (!(await transitionCancelRequestedLostRunning(pool, row))) continue;
+    const core = await getWorkItemCore(pool, row.id);
+    if (core == null) continue;
+    await recordLostRunningTerminal(
+      pool,
+      core,
+      row.linked
+        ? { kind: "superseded", reason: "cancel_requested" }
+        : { kind: "cancelled", reason: "cancel_requested" },
+    );
+  }
+}
+
+export async function reconcileLostRunningWork(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly items: readonly LostRunningWorkItem[];
+}) {
+  await finishCancelRequestedRunningWork(params.pool);
+  const seen = new Set<string>();
+  for (const item of params.items) {
+    seen.add(item.workItemId);
+    try {
+      const core = await getWorkItemCore(params.pool, item.workItemId);
+      if (core == null || core.status !== "running") continue;
+      const marked = await markLostRunningWorkFailed(
+        params.pool,
+        item.workItemId,
+        params.cfg.queue.prActorLeaseTtlSeconds + STALE_QUEUED_WORK_GRACE_SECONDS,
+      );
+      if (!marked) continue;
+      await recordLostRunningTerminal(params.pool, core, {
+        kind: "failure",
+        failure: {
+          failureDomain: "internal",
+          errorKind: "unknown",
+          errorMessage: "worker_lost",
+        },
+      });
+      if (core.type !== "review") continue;
+      await closeOpenOwnVerdict({
+        cfg: params.cfg,
+        pool: params.pool,
+        workItemId: item.workItemId,
+      });
+    } catch (error) {
+      logWarn("lost_running_work_reconcile_failed", {
+        workItemId: item.workItemId,
+        resourceKey: item.resourceKey,
+        workType: item.workType,
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  let extra: readonly LostRunningWorkItem[] = [];
+  try {
+    extra = await listTerminalReviewsWithOpenOwnChecks(params.pool);
+  } catch (error) {
+    logWarn("lost_running_work_open_check_list_failed", {
+      message: errorMessage(error),
+    });
+    return;
+  }
+
+  for (const item of extra) {
+    if (seen.has(item.workItemId)) continue;
+    try {
+      await closeOpenOwnVerdict({
+        cfg: params.cfg,
+        pool: params.pool,
+        workItemId: item.workItemId,
+      });
+    } catch (error) {
+      logWarn("lost_running_work_reconcile_failed", {
+        workItemId: item.workItemId,
+        resourceKey: item.resourceKey,
+        workType: item.workType,
+        message: errorMessage(error),
+      });
+    }
+  }
+}
+
+async function finishCancelRequestedQueuedWork(pool: Pool) {
+  const rows = await pool.query<{ id: string; linked: boolean; type: WorkType }>(
+    `SELECT w.id::text AS id, (w.superseded_by IS NOT NULL) AS linked, w.type
+       FROM agent_work_items w
+      WHERE w.status = 'queued'
+        AND w.cancel_requested_at IS NOT NULL
+        AND (
+          (w.type = 'ask' ${liveQueueJobSql()})
+          OR (w.type <> 'ask' ${staleQueuedWorkLivenessSql("statement_timestamp()")})
+        )
+      ORDER BY w.created_at ASC
+      LIMIT $1`,
+    [STALE_QUEUED_WORK_BATCH_SIZE],
+  );
+  for (const row of rows.rows) {
+    try {
+      await transitionCancelRequestedStaleQueued(pool, row);
+    } catch (error) {
+      logWarn("stale_queued_work_reconcile_failed", {
+        workItemId: row.id,
+        workType: row.type,
+        message: errorMessage(error),
+      });
+    }
+  }
+}
+
+export async function reconcileStaleQueuedWork(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly items: readonly StaleQueuedWorkItem[];
+}) {
+  await finishCancelRequestedQueuedWork(params.pool);
+  for (const item of params.items) {
+    try {
+      const core = await getWorkItemCore(params.pool, item.workItemId);
+      if (core == null || core.status !== "queued") continue;
+      const marked = await markStaleQueuedWorkFailed(params.pool, item.workItemId);
+      if (!marked) continue;
+      if (core.type !== "review") continue;
+      await closeOpenOwnVerdict({
+        cfg: params.cfg,
+        pool: params.pool,
+        workItemId: item.workItemId,
+      });
+    } catch (error) {
+      logWarn("stale_queued_work_reconcile_failed", {
+        workItemId: item.workItemId,
+        resourceKey: item.resourceKey,
+        workType: item.workType,
+        message: errorMessage(error),
+      });
+    }
+  }
+}
+
+const TERMINAL_STATUSES = ["completed", "failed", "cancelled", "superseded"];
+
+export type RetentionResult = {
+  readonly workItemsDeleted: number;
+  readonly webhookEventsDeleted: number;
+  readonly webhookDuplicatesDeleted: number;
+  readonly agentEventsDeleted: number;
+  readonly agentFeedbackDeleted: number;
+  readonly askQuotaBucketsDeleted: number;
+  readonly prHeadCiStateDeleted: number;
+  readonly reviewApprovalsDeleted: number;
+};
+
+const RETENTION_MAX_CONCURRENCY = 2;
+
+async function runBounded<T>(tasks: readonly (() => Promise<T>)[], concurrency: number) {
+  const results: T[] = [];
+  const failures = new Map<number, unknown>();
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+    while (nextIndex < tasks.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      const task = tasks[idx];
+      if (!task) continue;
+      try {
+        results[idx] = await task();
+      } catch (error) {
+        failures.set(idx, error);
+      }
+    }
+  });
+  await Promise.all(workers);
+  for (let idx = 0; idx < tasks.length; idx += 1) {
+    if (failures.has(idx)) throw failures.get(idx);
+  }
+  return results;
+}
+
+async function deleteInBatches(pool: Pool, sql: string, values: unknown[]) {
+  let deleted = 0;
+  for (;;) {
+    const result = await pool.query(sql, values);
+    const batch = result.rowCount ?? 0;
+    deleted += batch;
+    if (batch < RETENTION_DELETE_BATCH_SIZE) return deleted;
+  }
+}
+
+export async function runRetention(
+  pool: Pool,
+  cfg: Pick<Config, "retention" | "agentEvents">,
+): Promise<RetentionResult> {
+  const [
+    workItemsDeleted = 0,
+    webhookEventsDeleted = 0,
+    webhookDuplicatesDeleted = 0,
+    agentEventsDeleted = 0,
+    agentFeedbackDeleted = 0,
+    askQuotaBucketsDeleted = 0,
+    prHeadCiStateDeleted = 0,
+    reviewApprovalsDeleted = 0,
+  ] = await runBounded<number>(
+    [
+      () =>
+        deleteInBatches(
+          pool,
+          `DELETE FROM agent_work_items
+              WHERE id IN (
+                SELECT id FROM agent_work_items
+                 WHERE status = ANY($1::text[])
+                   AND COALESCE(completed_at, updated_at) < now() - ($2::bigint * interval '1 second')
+                 LIMIT $3::int
+              )`,
+          [TERMINAL_STATUSES, cfg.retention.agentWorkSeconds, RETENTION_DELETE_BATCH_SIZE],
+        ),
+      () =>
+        deleteInBatches(
+          pool,
+          `DELETE FROM webhook_events
+              WHERE id IN (
+                SELECT id FROM webhook_events
+                 WHERE received_at < now() - ($1::bigint * interval '1 second')
+                 LIMIT $2::int
+              )`,
+          [cfg.retention.webhookEventsSeconds, RETENTION_DELETE_BATCH_SIZE],
+        ),
+      () =>
+        deleteInBatches(
+          pool,
+          `DELETE FROM webhook_delivery_duplicates
+              WHERE id IN (
+                SELECT id FROM webhook_delivery_duplicates
+                 WHERE received_at < now() - ($1::bigint * interval '1 second')
+                 LIMIT $2::int
+              )`,
+          [cfg.retention.webhookEventsSeconds, RETENTION_DELETE_BATCH_SIZE],
+        ),
+      async () => {
+        if (cfg.agentEvents.retentionSeconds <= 0) return 0;
+        return deleteInBatches(
+          pool,
+          `DELETE FROM agent_events
+              WHERE id IN (
+                SELECT id FROM agent_events
+                 WHERE recorded_at < now() - ($1::bigint * interval '1 second')
+                 LIMIT $2::int
+              )`,
+          [cfg.agentEvents.retentionSeconds, RETENTION_DELETE_BATCH_SIZE],
+        );
+      },
+      async () => {
+        if (cfg.agentEvents.retentionSeconds <= 0) return 0;
+        return deleteInBatches(
+          pool,
+          `DELETE FROM agent_feedback
+              WHERE id IN (
+                SELECT id FROM agent_feedback
+                 WHERE recorded_at < now() - ($1::bigint * interval '1 second')
+                 LIMIT $2::int
+              )`,
+          [cfg.agentEvents.retentionSeconds, RETENTION_DELETE_BATCH_SIZE],
+        );
+      },
+      () =>
+        deleteExpiredAskQuotaState(
+          pool,
+          cfg.retention.agentWorkSeconds,
+          RETENTION_DELETE_BATCH_SIZE,
+        ),
+      () => deleteExpiredPrHeadCiState(pool, cfg.retention.agentWorkSeconds),
+      () => deleteExpiredReviewApprovals(pool, cfg.retention.agentWorkSeconds),
+    ],
+    RETENTION_MAX_CONCURRENCY,
+  );
+  await deleteExpiredGithubCapabilities(pool, cfg.retention.agentWorkSeconds);
+  return {
+    workItemsDeleted,
+    webhookEventsDeleted,
+    webhookDuplicatesDeleted,
+    agentEventsDeleted,
+    agentFeedbackDeleted,
+    askQuotaBucketsDeleted,
+    prHeadCiStateDeleted,
+    reviewApprovalsDeleted,
+  };
+}
+
+let warnedAgentEventsRetentionDisabled = false;
+
+export async function ensureRetentionSchedule(
+  boss: PgBoss,
+  cfg: Pick<Config, "retention" | "agentEvents">,
+) {
+  if (
+    cfg.agentEvents.enabled &&
+    cfg.agentEvents.retentionSeconds <= 0 &&
+    !warnedAgentEventsRetentionDisabled
+  ) {
+    warnedAgentEventsRetentionDisabled = true;
+    logWarn("agent_events_retention_disabled");
+  }
+  await boss.createQueue(RETENTION_QUEUE, { policy: "standard" });
+  if (cfg.retention.enabled) {
+    await boss.schedule(RETENTION_QUEUE, cfg.retention.cron);
+  } else {
+    await boss.unschedule(RETENTION_QUEUE);
+  }
 }

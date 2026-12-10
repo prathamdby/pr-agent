@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
-import { openRunRateLimitCircuit } from "../src/agent/runtime/rateLimitCircuit.ts";
+import { openRunRateLimitCircuit } from "../src/agent/runtime/featureSession.ts";
 import {
   createRateLimitCircuit,
   RATE_LIMIT_CIRCUIT_THRESHOLD,
@@ -13,7 +13,7 @@ import {
   openSharedRateLimitCircuit,
   openSharedRateLimitCircuitBestEffort,
   upsertSharedRateLimitCircuit,
-} from "../src/github/sharedRateLimitCircuit.ts";
+} from "../src/github/rateLimitCircuit.ts";
 import * as evlog from "../src/evlog.ts";
 import { SHARED_RATE_LIMIT_CIRCUIT_COOLDOWN_MS } from "../src/settings/index.ts";
 
@@ -23,11 +23,11 @@ type CircuitRow = {
   last_error_kind: string;
 };
 
-function createMemorySharedCircuitStore() {
+function createMemorySharedCircuitStore(): { poolA: Pool; poolB: Pool } {
   const rows = new Map<number, CircuitRow>();
 
-  function makePool() {
-    return ((pinnedReturn: Pool) => pinnedReturn)({
+  function makePool(): Pool {
+    return {
       query: async (text: string, values: unknown[] = []) => {
         if (text.includes("INSERT INTO github_installation_rate_limit_circuits")) {
           const installationId = Number(values[0]);
@@ -55,13 +55,13 @@ function createMemorySharedCircuitStore() {
         }
         throw new Error(`unexpected SQL in memory store: ${text.slice(0, 80)}`);
       },
-    } as unknown as Pool);
+    } as unknown as Pool;
   }
 
-  return ((pinnedReturn: { poolA: Pool; poolB: Pool }) => pinnedReturn)({
+  return {
     poolA: makePool(),
     poolB: makePool(),
-  });
+  };
 }
 
 describe("sharedRateLimitCircuit (cross-client MVP)", () => {

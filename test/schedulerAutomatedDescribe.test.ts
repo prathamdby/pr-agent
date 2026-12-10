@@ -1,9 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { Effect } from "effect";
 import type { Pool, PoolClient } from "pg";
 import type { PgBoss } from "pg-boss";
 import { createOperationLogger } from "../src/evlog.ts";
-import { makeAgentWorkScheduler } from "../src/agentWork/scheduler.ts";
+import { makeAgentWorkScheduler } from "../src/agentWork/runtime.ts";
 import {
   ACK_QUEUE,
   CI_PROJECTION_QUEUE,
@@ -35,11 +34,11 @@ function makePrRef() {
   };
 }
 
-function headCiStateSelect(sql: string) {
+function headCiStateSelect(sql: string): { rows: unknown[] } | null {
   if (sql.includes("FROM pr_head_ci_state") || sql.includes("FROM pr_review_lifecycle")) {
-    return ((pinnedReturn: { rows: unknown[] } | null) => pinnedReturn)({ rows: [] });
+    return { rows: [] };
   }
-  return ((pinnedReturn: { rows: unknown[] } | null) => pinnedReturn)(null);
+  return null;
 }
 
 function mockAutomatedClient() {
@@ -70,8 +69,8 @@ function mockAutomatedClient() {
   } as unknown as PoolClient;
 }
 
-function makeBoss(sentQueues: string[]) {
-  return ((pinnedReturn: PgBoss) => pinnedReturn)({
+function makeBoss(sentQueues: string[]): PgBoss {
+  return {
     send: vi.fn(async (queue: string) => {
       sentQueues.push(queue);
       return "job-1";
@@ -83,7 +82,7 @@ function makeBoss(sentQueues: string[]) {
     findJobs: vi.fn(async () => []),
     deleteJob: vi.fn(async () => ({ rows: [] })),
     cancel: vi.fn(async () => ({ rows: [] })),
-  } as unknown as PgBoss);
+  } as unknown as PgBoss;
 }
 
 describe("makeAgentWorkScheduler automated describe", () => {
@@ -101,16 +100,14 @@ describe("makeAgentWorkScheduler automated describe", () => {
       path: "/webhooks",
     });
 
-    await Effect.runPromise(
-      scheduler.submit(
-        {
-          kind: "pull_request",
-          headers: makeAutomatedHeaders(),
-          ref: makePrRef(),
-          action: "opened",
-        },
-        intakeLog,
-      ),
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "opened",
+      },
+      intakeLog,
     );
 
     expect(sentQueues).toContain(REVIEW_QUEUE);
@@ -161,16 +158,14 @@ describe("makeAgentWorkScheduler automated describe", () => {
     });
 
     try {
-      await Effect.runPromise(
-        scheduler.submit(
-          {
-            kind: "pull_request",
-            headers: makeAutomatedHeaders(),
-            ref: makePrRef(),
-            action: "synchronize",
-          },
-          intakeLog,
-        ),
+      await scheduler.submit(
+        {
+          kind: "pull_request",
+          headers: makeAutomatedHeaders(),
+          ref: makePrRef(),
+          action: "synchronize",
+        },
+        intakeLog,
       );
 
       expect(txSpy).toHaveBeenCalledOnce();
@@ -227,16 +222,14 @@ describe("makeAgentWorkScheduler automated describe", () => {
       path: "/webhooks",
     });
 
-    await Effect.runPromise(
-      scheduler.submit(
-        {
-          kind: "pull_request",
-          headers: makeAutomatedHeaders(),
-          ref: makePrRef(),
-          action: "synchronize",
-        },
-        intakeLog,
-      ),
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "synchronize",
+      },
+      intakeLog,
     );
 
     expect(sentQueues).toContain(REVIEW_QUEUE);
@@ -261,16 +254,14 @@ describe("makeAgentWorkScheduler automated describe", () => {
       path: "/webhooks",
     });
 
-    await Effect.runPromise(
-      scheduler.submit(
-        {
-          kind: "pull_request",
-          headers: makeAutomatedHeaders(),
-          ref: makePrRef(),
-          action: "synchronize",
-        },
-        intakeLog,
-      ),
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "synchronize",
+      },
+      intakeLog,
     );
 
     expect(sentQueues).toContain(VERIFICATION_QUEUE);
@@ -295,16 +286,14 @@ describe("makeAgentWorkScheduler automated describe", () => {
       path: "/webhooks",
     });
 
-    await Effect.runPromise(
-      scheduler.submit(
-        {
-          kind: "pull_request",
-          headers: makeAutomatedHeaders(),
-          ref: makePrRef(),
-          action: "opened",
-        },
-        intakeLog,
-      ),
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "opened",
+      },
+      intakeLog,
     );
 
     expect(sentQueues).toContain(REVIEW_QUEUE);

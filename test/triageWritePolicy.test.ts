@@ -8,13 +8,11 @@ import {
   isTriageControlPath,
   isTriageSafeNewFilePath,
   normalizeRepoRelativePath,
-} from "../src/agent/triage/triageWritePolicy.ts";
+} from "../src/agent/triage/triagePolicy.ts";
 
 describe("triageWritePolicy", () => {
-  async function tempRoot() {
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(
-      mkdtemp(join(tmpdir(), "triage-write-policy-")),
-    );
+  async function tempRoot(): Promise<string> {
+    return mkdtemp(join(tmpdir(), "triage-write-policy-"));
   }
 
   it("normalizes repo-relative paths", () => {

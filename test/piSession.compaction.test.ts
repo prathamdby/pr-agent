@@ -20,34 +20,34 @@ import {
   type StopReason,
   type Usage,
 } from "@earendil-works/pi-ai";
-import { createFeaturePiSession } from "../src/agent/runtime/createFeatureSession.ts";
-import { compactionPolicyForRole } from "../src/agent/runtime/compactionPolicy.ts";
+import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
+import { compactionPolicyForRole } from "../src/agent/runtime/types.ts";
 import {
   COMPACTION_SUMMARY_PREFIX,
   COMPACTION_SUMMARY_SUFFIX,
-} from "../src/prompts/compaction/prompt.ts";
+} from "../src/prompts/featurePrompts.ts";
 import {
   compactAgentMessages,
   compactIfNeeded,
   findSafeCutIndex,
-} from "../src/agent/runtime/transcriptCompaction.ts";
+} from "../src/agent/runtime/compaction.ts";
 import type { AgentSessionRole } from "../src/agent/runtime/types.ts";
 
 const ZERO_RATES = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-function reportedUsage(totalTokens: number, input = totalTokens) {
-  return ((pinnedReturn: Usage) => pinnedReturn)({
+function reportedUsage(totalTokens: number, input = totalTokens): Usage {
+  return {
     totalTokens,
     input,
     output: 0,
     cacheRead: 0,
     cacheWrite: 0,
     cost: { ...ZERO_RATES, total: 0 },
-  });
+  };
 }
 
-function openAiModel(contextWindow: number) {
-  return ((pinnedReturn: Model<"openai-completions">) => pinnedReturn)({
+function openAiModel(contextWindow: number): Model<"openai-completions"> {
+  return {
     id: "test",
     name: "test",
     api: "openai-completions",
@@ -58,11 +58,11 @@ function openAiModel(contextWindow: number) {
     reasoning: false,
     contextWindow,
     maxTokens: 100_000,
-  });
+  };
 }
 
-function adaptiveModel() {
-  return ((pinnedReturn: Model<"anthropic-messages">) => pinnedReturn)({
+function adaptiveModel(): Model<"anthropic-messages"> {
+  return {
     id: "test",
     name: "test",
     api: "anthropic-messages",
@@ -74,23 +74,25 @@ function adaptiveModel() {
     contextWindow: 200_000,
     maxTokens: 100_000,
     compat: { forceAdaptiveThinking: true },
-  });
+  };
 }
 
-function userMessage(content: string | [{ type: "image"; data: string; mimeType: string }]) {
-  return ((pinnedReturn: AgentMessage) => pinnedReturn)({ role: "user", content, timestamp: 1 });
+function userMessage(
+  content: string | [{ type: "image"; data: string; mimeType: string }],
+): AgentMessage {
+  return { role: "user", content, timestamp: 1 };
 }
 
-function systemMessage(content: string) {
-  return ((pinnedReturn: AgentMessage) => pinnedReturn)({ role: "system", content, timestamp: 1 });
+function systemMessage(content: string): AgentMessage {
+  return { role: "system", content, timestamp: 1 };
 }
 
 function assistantMessage(
   content: AssistantMessage["content"],
   stopReason: StopReason,
   usage: Usage = reportedUsage(0),
-) {
-  return ((pinnedReturn: AssistantMessage) => pinnedReturn)({
+): AssistantMessage {
+  return {
     role: "assistant",
     content,
     api: "openai-completions",
@@ -99,18 +101,18 @@ function assistantMessage(
     usage,
     stopReason,
     timestamp: 1,
-  });
+  };
 }
 
-function toolResult(text: string) {
-  return ((pinnedReturn: AgentMessage) => pinnedReturn)({
+function toolResult(text: string): AgentMessage {
+  return {
     role: "toolResult",
     toolCallId: "c",
     toolName: "execute",
     content: [{ type: "text", text }],
     isError: false,
     timestamp: 1,
-  });
+  };
 }
 
 function summaryStream(text: string, stopReason: StopReason = "stop") {

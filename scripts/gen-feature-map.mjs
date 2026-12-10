@@ -6,16 +6,16 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const WORKER = path.join(ROOT, "src", "agentWork", "worker.ts");
-const DEFINITIONS = path.join(ROOT, "src", "agentWork", "workDefinition.ts");
+const DEFINITIONS = WORKER;
 const TYPES = path.join(ROOT, "src", "agentWork", "types.ts");
 const WRITE_FENCE = path.join(ROOT, "src", "agentWork", "writeFence.ts");
 
 const workerSrc = fs.readFileSync(WORKER, "utf8");
-const definitionsSrc = fs.readFileSync(DEFINITIONS, "utf8");
+const definitionsSrc = workerSrc;
 const typesSrc = fs.readFileSync(TYPES, "utf8");
 const fenceSrc = fs.readFileSync(WRITE_FENCE, "utf8");
 
-const QUEUE_FILES = [path.join(ROOT, "src", "settings", "queueConstants.ts")];
+const QUEUE_FILES = [path.join(ROOT, "src", "settings", "index.ts")];
 
 const queueValues = Object.fromEntries(
   QUEUE_FILES.flatMap((file) => {
@@ -42,7 +42,7 @@ const retention = retentionRegistered
 const executorFiles = {
   executeAckJob: "src/agentWork/executors/ackExecutor.ts",
   executeCiProjectionJob: "src/agentWork/executors/ciProjectionExecutor.ts",
-  runRetention: "src/agentWork/retention.ts",
+  runRetention: "src/agentWork/workerHealth.ts",
 };
 
 for (const match of definitionsSrc.matchAll(

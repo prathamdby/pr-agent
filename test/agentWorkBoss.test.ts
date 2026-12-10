@@ -11,11 +11,11 @@ const pgBossHarness = vi.hoisted(() => ({
 vi.mock("pg-boss", () => ({
   PgBoss: class {
     on() {}
-    start() {
-      return ((pinnedReturn: Promise<void>) => pinnedReturn)(pgBossHarness.start());
+    start(): Promise<void> {
+      return pgBossHarness.start();
     }
-    stop(options?: { close?: boolean; graceful?: boolean; timeout?: number }) {
-      return ((pinnedReturn: Promise<void>) => pinnedReturn)(pgBossHarness.stop(options));
+    stop(options?: { close?: boolean; graceful?: boolean; timeout?: number }): Promise<void> {
+      return pgBossHarness.stop(options);
     }
   },
 }));
@@ -27,7 +27,7 @@ vi.mock("../src/evlog.ts", () => ({
 }));
 
 import { logError, logWarn } from "../src/evlog.ts";
-import { errorCode } from "../src/errors/errorMessage.ts";
+import { errorCode } from "../src/errors/appError.ts";
 import {
   bossConstructorOptions,
   createPgBossEventGate,
@@ -222,15 +222,15 @@ describe("ensureAgentQueues", () => {
     });
   });
 
-  function bossWithJobIndex(executeSql: (sql: string) => Promise<{ rows: [] }>) {
-    return ((pinnedReturn: PgBoss) => pinnedReturn)({
+  function bossWithJobIndex(executeSql: (sql: string) => Promise<{ rows: [] }>): PgBoss {
+    return {
       createQueue: vi.fn(async () => undefined),
       updateQueue: vi.fn(async () => undefined),
       getQueue: vi.fn(async () => ({ policy: "standard", notify: true })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
       getDb: () => ({ executeSql }),
-    } as unknown as PgBoss);
+    } as unknown as PgBoss;
   }
 
   it("rejects queue startup when job index creation is denied", async () => {

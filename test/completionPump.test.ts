@@ -4,7 +4,7 @@ import type {
   SpecialistId,
   SpecialistOutcome,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
-import { pumpSpecialistCompletions } from "../src/review/orchestrator/completionPump.ts";
+import { pumpSpecialistCompletions } from "../src/review/orchestrator/orchestratorRun.ts";
 import { createAsyncMutex } from "../src/util/asyncMutex.ts";
 
 type Deferred<T> = {
@@ -12,20 +12,20 @@ type Deferred<T> = {
   readonly resolve: (value: T) => void;
 };
 
-function deferred<T>() {
+function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((resolvePromise) => {
     resolve = resolvePromise;
   });
-  return ((pinnedReturn: Deferred<T>) => pinnedReturn)({ promise, resolve });
+  return { promise, resolve };
 }
 
-function emptyOutcome(specialist: SpecialistId) {
-  return ((pinnedReturn: SpecialistOutcome) => pinnedReturn)({
+function emptyOutcome(specialist: SpecialistId): SpecialistOutcome {
+  return {
     kind: "empty",
     specialist,
     durationMs: 1,
-  });
+  };
 }
 
 describe("pumpSpecialistCompletions", () => {

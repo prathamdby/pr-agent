@@ -1,7 +1,7 @@
 import type { Config } from "../../src/settings/index.ts";
 import { makeTestConfig } from "./config.ts";
 import { reviewCheckDetailsUrl } from "../../src/agentWork/reviewVerdict.ts";
-import type { AnyReviewLens } from "../../src/settings/legacyReviewLenses.ts";
+import type { AnyReviewLens } from "../../src/settings/index.ts";
 import type { PrSurface } from "../../src/github/prSurface.ts";
 import {
   createCachedPrDiffIndex,
@@ -15,38 +15,33 @@ import {
 } from "../../src/review/orchestrator/orchestratorTypes.ts";
 import type { ReviewPayload, ReviewPublishContext } from "../../src/review/reviewSchema.ts";
 import type { RepoPolicyResult } from "../../src/review/repoPolicy.ts";
-import type { BoundPolicyJudge } from "../../src/review/publish/boundPolicyJudge.ts";
+import type { BoundPolicyJudge } from "../../src/review/publish/reviewPublish.ts";
 import {
   publishFindingBatch,
   type ReconciledFindings,
-} from "../../src/review/publish/publishFindingBatch.ts";
+} from "../../src/review/publish/reviewPublish.ts";
 import {
   createReviewPublishSession,
   type ReviewPublishSessionInput,
-} from "../../src/review/publish/reviewPublishSession.ts";
+} from "../../src/review/publish/reviewPublish.ts";
 import { publishReviewSummaryOnly } from "../../src/review/publish/publishSummaryOnly.ts";
-import type { RecordPublishStepWithCoordination } from "../../src/review/publish/reviewSummaryComment.ts";
-import { prepareReviewPayloadForPublish } from "../../src/review/findings/findingPipeline.ts";
-import type { EvidenceLedger } from "../../src/review/findings/evidenceLedger.ts";
-import type { InlinePlacement } from "../../src/review/placement/reviewDiffPlacement.ts";
+import type { RecordPublishStepWithCoordination } from "../../src/review/publish/reviewPublish.ts";
+import { prepareReviewPayloadForPublish } from "../../src/review/findingPipeline.ts";
+import type { EvidenceLedger } from "../../src/review/evidenceLedger.ts";
+import type { InlinePlacement } from "../../src/review/placement.ts";
 import type { ReviewFinding } from "../../src/review/reviewSchema.ts";
 import { createTestEvidenceLedger, seedEvidenceForFindings } from "./evidenceTestHelpers.ts";
-import {
-  buildFindingInventory,
-  type FindingInventory,
-} from "../../src/review/findingIdentity/findingInventory.ts";
+import { buildFindingInventory, type FindingInventory } from "../../src/review/findingMarker.ts";
 
-export function completeFindingInventory() {
-  return ((pinnedReturn: FindingInventory) => pinnedReturn)(
-    buildFindingInventory({
-      threads: { status: "ok", threads: [] },
-      summary: null,
-      summaryComplete: true,
-      botLogin: "",
-      renames: new Map(),
-      deletedPaths: new Set(),
-    }),
-  );
+export function completeFindingInventory(): FindingInventory {
+  return buildFindingInventory({
+    threads: { status: "ok", threads: [] },
+    summary: null,
+    summaryComplete: true,
+    botLogin: "",
+    renames: new Map(),
+    deletedPaths: new Set(),
+  });
 }
 
 export type PublishTestState = {
@@ -58,12 +53,12 @@ export type PublishTestState = {
 export function createPublishTestState(initial?: {
   readonly inlineReviewIds?: readonly number[];
   readonly threadCallCount?: number;
-}) {
-  return ((pinnedReturn: PublishTestState) => pinnedReturn)({
+}): PublishTestState {
+  return {
     inlineReviewIds: [...(initial?.inlineReviewIds ?? [])],
     threadCallCount: initial?.threadCallCount ?? 0,
     publishSuperseded: false,
-  });
+  };
 }
 
 export async function runTestPublishFlow(
@@ -211,49 +206,52 @@ export function testPublishState(
 export function testPlacements(
   findings: ReviewFinding[],
   opts: { inlinePosted?: boolean; inlineLine?: number | null } = {},
-) {
+): InlinePlacement[] {
   const inlinePosted = opts.inlinePosted ?? true;
-  return ((pinnedReturn: InlinePlacement[]) => pinnedReturn)(
-    findings.map((finding) => ({
-      finding,
-      inlineLine: inlinePosted ? (opts.inlineLine ?? finding.startLine) : null,
-      inlinePosted,
-    })),
-  );
+  return findings.map((finding) => ({
+    finding,
+    inlineLine: inlinePosted ? (opts.inlineLine ?? finding.startLine) : null,
+    inlinePosted,
+  }));
 }
 
 export function cachedDiffForLines(
   file: string,
   lines: number[],
   patch = buildPatchForRightLines(lines),
-) {
+): CachedPrDiffIndex {
   const index = createCachedPrDiffIndex();
   ingestListPullRequestFilesResult(index, {
     files: [{ filename: file, patch }],
   });
-  return ((pinnedReturn: CachedPrDiffIndex) => pinnedReturn)(index);
+  return index;
 }
 
-export function cachedDiffForFiles(entries: Array<{ file: string; lines: number[] }>) {
+export function cachedDiffForFiles(
+  entries: Array<{ file: string; lines: number[] }>,
+): CachedPrDiffIndex {
   const index = createCachedPrDiffIndex();
   for (const entry of entries) {
     ingestListPullRequestFilesResult(index, {
       files: [{ filename: entry.file, patch: buildPatchForRightLines(entry.lines) }],
     });
   }
-  return ((pinnedReturn: CachedPrDiffIndex) => pinnedReturn)(index);
+  return index;
 }
 
-function buildPatchForRightLines(lines: number[]) {
+function buildPatchForRightLines(lines: number[]): string {
   if (lines.length === 0) {
-    return ((pinnedReturn: string) => pinnedReturn)("@@ -1,0 +1,0 @@");
+    return "@@ -1,0 +1,0 @@";
   }
 
   const sorted = [...new Set(lines)].toSorted((a, b) => a - b);
   const runs: number[][] = [];
-  let run = [sorted[0]];
+  const first = sorted[0];
+  if (first === undefined) return "";
+  let run: number[] = [first];
   for (let i = 1; i < sorted.length; i++) {
     const line = sorted[i];
+    if (line === undefined) continue;
     const runEnd = run[run.length - 1];
     if (runEnd != null && line === runEnd + 1) {
       run.push(line);
@@ -264,13 +262,11 @@ function buildPatchForRightLines(lines: number[]) {
   }
   runs.push(run);
 
-  return ((pinnedReturn: string) => pinnedReturn)(
-    runs
-      .map((runLines) => {
-        const start = runLines[0];
-        const hunkLines = runLines.map((line) => `+code at line ${line}`);
-        return `@@ -${start},${runLines.length} +${start},${runLines.length} @@\n${hunkLines.join("\n")}`;
-      })
-      .join("\n"),
-  );
+  return runs
+    .map((runLines) => {
+      const start = runLines[0];
+      const hunkLines = runLines.map((line) => `+code at line ${line}`);
+      return `@@ -${start},${runLines.length} +${start},${runLines.length} @@\n${hunkLines.join("\n")}`;
+    })
+    .join("\n");
 }

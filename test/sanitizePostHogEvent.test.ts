@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  sanitizePostHogEvent,
-  type PostHogEventMessage,
-} from "../src/security/sanitizePostHogEvent.ts";
+import { sanitizePostHogEvent, type PostHogEventMessage } from "../src/security/redact.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
 
@@ -75,7 +72,7 @@ describe("sanitizePostHogEvent", () => {
     expect(String(entry.value)).toContain("[redacted]");
     expect(String(entry.value)).not.toContain("sk-");
 
-    const frame = (entry.stacktrace as { frames: Array<Record<string, unknown>> }).frames[0];
+    const frame = (entry.stacktrace as { frames: Array<Record<string, unknown>> }).frames[0]!;
     expect(frame.filename).toBe("/tmp/app.ts");
     expect(frame.function).toBe("run");
     expect(frame.lineno).toBe(12);
@@ -149,7 +146,7 @@ describe("sanitizePostHogEvent", () => {
         (sanitized?.properties?.$exception_list as unknown[])[0] as {
           stacktrace: { frames: Array<{ pre_context: unknown }> };
         }
-      ).stacktrace.frames[0].pre_context,
+      ).stacktrace.frames[0]!.pre_context,
     ).not.toBe(preContext);
 
     expect(event.properties).toBe(properties);

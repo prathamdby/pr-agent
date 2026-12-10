@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createPublishContext } from "../../src/agentWork/publishOnce.ts";
 import * as evlog from "../../src/evlog.ts";
-import { listTerminalReviewsWithOpenOwnChecks } from "../../src/agentWork/lostRunningWork.ts";
+import { listTerminalReviewsWithOpenOwnChecks } from "../../src/agentWork/workerHealth.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
-import { createFakePrSurface } from "../../src/github/prSurface.ts";
+import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import * as closeRepository from "../../src/agentWork/publishRecordRepository.ts";
 import {
   reviewVerdict,
@@ -64,7 +64,7 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
     await pool.query("DELETE FROM agent_work_items WHERE owner = $1", [OWNER]);
   });
 
-  async function insertWorkItem(input: InsertWorkItemInput = {}) {
+  async function insertWorkItem(input: InsertWorkItemInput = {}): Promise<string> {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -82,10 +82,10 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
         JSON.stringify(input.payload ?? {}),
       ],
     );
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
-  async function insertAskWorkItem(resourceKey: string) {
+  async function insertAskWorkItem(resourceKey: string): Promise<string> {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items (
@@ -105,10 +105,10 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
         }),
       ],
     );
-    return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(id);
+    return id;
   }
 
-  async function acquireReviewLease(id: string, resourceKey: string) {
+  async function acquireReviewLease(id: string, resourceKey: string): Promise<number> {
     const acquisition = await acquirePrActorLease(pool, {
       resourceKey,
       workType: "review",
@@ -117,10 +117,10 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
       ttlSeconds: 900,
     });
     if (!acquisition.acquired) throw new Error(`expected lease acquisition for ${id}`);
-    return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(acquisition.leaseEpoch);
+    return acquisition.leaseEpoch;
   }
 
-  async function getWorkRow(id: string) {
+  async function getWorkRow(id: string): Promise<WorkRow> {
     const { rows } = await pool.query<WorkRow>(
       `SELECT status, attempt_count, started_at, completed_at, cancel_requested_at, last_error
          FROM agent_work_items
@@ -129,7 +129,7 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
     );
     const row = rows[0];
     if (!row) throw new Error(`missing work item ${id}`);
-    return ((pinnedReturn: WorkRow | Promise<WorkRow>) => pinnedReturn)(row);
+    return row;
   }
 
   it("returns claim timestamps that preserve queue wait", async () => {
@@ -1387,7 +1387,7 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
           async () => {
             const result = await pool.query(
               "SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1",
-              [pids[0].pid],
+              [pids[0]!.pid],
             );
             return result.rows[0]?.wait_event_type;
           },
@@ -1819,8 +1819,8 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
             "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
             [`own-verdict:${id}:review`],
           );
-          expect(unlocked.rows[0].unlocked).toBe(true);
-          return rows[0].pid;
+          expect(unlocked.rows[0]!.unlocked).toBe(true);
+          return rows[0]!.pid;
         },
       );
       expect(released).toHaveBeenCalledExactlyOnceWith(true);
@@ -1829,7 +1829,7 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
         identity,
         async (client) => {
           const { rows } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-          return rows[0].pid;
+          return rows[0]!.pid;
         },
       );
       expect(firstPid).toEqual(expect.any(Number));

@@ -1,7 +1,6 @@
-import { Layer } from "effect";
 import type { Config } from "./settings/index.ts";
-import { agentWorkWorkerLive } from "./agentWork/worker.ts";
+import { startAgentWorkWorker, type WorkerHandle } from "./agentWork/worker.ts";
 
-export function startAgentWorker(cfg: Config) {
-  return Layer.launch(agentWorkWorkerLive(cfg));
+export function startAgentWorker(cfg: Config): Promise<WorkerHandle> {
+  return startAgentWorkWorker(cfg);
 }

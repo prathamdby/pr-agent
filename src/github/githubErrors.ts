@@ -1,116 +1,7 @@
 import { isAppError } from "../errors/appError.ts";
-import { httpStatus } from "./httpStatus.ts";
 
 type RecordLike = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RecordLike {
-  return typeof value === "object" && value !== null;
-}
-
-function validationErrors(error: unknown) {
-  if (!isRecord(error)) return ((pinnedReturn: readonly RecordLike[]) => pinnedReturn)([]);
-
-  const response = isRecord(error.response) ? error.response : undefined;
-  const responseData =
-    response !== undefined && isRecord(response.data) ? response.data : undefined;
-  const data = responseData ?? (isRecord(error.data) ? error.data : error);
-  const errors = data.errors;
-  if (!Array.isArray(errors)) return ((pinnedReturn: readonly RecordLike[]) => pinnedReturn)([]);
-  return ((pinnedReturn: readonly RecordLike[]) => pinnedReturn)(errors.filter(isRecord));
-}
-
-function errorCause(error: unknown) {
-  if (error instanceof Error) return ((pinnedReturn: unknown) => pinnedReturn)(error.cause);
-  if (!isRecord(error) || !Object.hasOwn(error, "cause"))
-    return ((pinnedReturn: unknown) => pinnedReturn)(undefined);
-  return ((pinnedReturn: unknown) => pinnedReturn)(error.cause);
-}
-
-function errorChain(error: unknown) {
-  const chain: unknown[] = [];
-  const seen = new Set<object>();
-  let current: unknown = error;
-  for (let depth = 0; depth < 5 && current != null; depth += 1) {
-    if (typeof current === "object") {
-      if (seen.has(current)) break;
-      seen.add(current);
-    }
-    chain.push(current);
-    current = errorCause(current);
-  }
-  return ((pinnedReturn: readonly unknown[]) => pinnedReturn)(chain);
-}
-
-function hasAcceptanceMarker(value: Record<string, unknown>) {
-  return value.accepted === true || value.mutationAccepted === true;
-}
-
-function markedAccepted(error: unknown) {
-  if (!isRecord(error)) return false;
-  if (hasAcceptanceMarker(error)) return true;
-
-  const response = isRecord(error.response) ? error.response : undefined;
-  if (!response) return false;
-  if (hasAcceptanceMarker(response)) return true;
-
-  const data = isRecord(response.data) ? response.data : undefined;
-  return data != null && hasAcceptanceMarker(data);
-}
-
-function anchorValidationMessage(message: string) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    /line could not be resolved/i.test(message) ||
-      /path could not be resolved/i.test(message) ||
-      /pull request review thread line.*invalid/i.test(message) ||
-      /must be part of the diff/i.test(message),
-  );
-}
-
-function anchorValidationEntry(entry: RecordLike) {
-  const resource = entry.resource;
-  if (resource !== undefined && resource !== "PullRequestReview")
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  if (entry.code === "already_exists" || entry.code === "duplicate")
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    typeof entry.message === "string" && anchorValidationMessage(entry.message),
-  );
-}
-
-function levelProvesInlineAnchorRejection(error: unknown) {
-  if (httpStatus(error) !== 422) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  const errors = validationErrors(error);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    errors.length > 0 && errors.every(anchorValidationEntry),
-  );
-}
-
-export function isProvenInlineAnchorRejection(error: unknown) {
-  const chain = errorChain(error);
-  if (chain.some(markedAccepted)) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean) => pinnedReturn)(chain.some(levelProvesInlineAnchorRejection));
-}
-
-export function isDuplicateCheckRunCreationError(error: unknown) {
-  if (httpStatus(error) !== 422) return ((pinnedReturn: boolean) => pinnedReturn)(false);
-
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    validationErrors(error).some((validationError) => {
-      const resource = validationError.resource;
-      if (resource !== undefined && resource !== "CheckRun") return false;
-
-      if (validationError.code === "already_exists" || validationError.code === "duplicate") {
-        return true;
-      }
-
-      return (
-        validationError.code === "custom" &&
-        typeof validationError.message === "string" &&
-        /\b(?:already exists|duplicate)\b/i.test(validationError.message)
-      );
-    }),
-  );
-}
+const isObj = (v: unknown): v is RecordLike => typeof v === "object" && v !== null;
 
 export type GithubErrorKind =
   | "auth"
@@ -120,92 +11,154 @@ export type GithubErrorKind =
   | "rate_limit"
   | "unknown";
 
-const MAX_GITHUB_REQUEST_PATH_LEN = 200;
+export type LineResolutionPublishErrorHint = { path?: string; line?: number };
 
-export function githubRequestPath(error: unknown) {
-  if (!isRecord(error)) return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  const request = isRecord(error.request) ? error.request : undefined;
-  const fromRequestUrl = pathnameFromKnownUrl(request?.url);
-  if (fromRequestUrl != null)
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(fromRequestUrl);
-  const fromRequestPath = allowlistedRequestPath(request?.path);
-  if (fromRequestPath != null)
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(fromRequestPath);
-  const response = isRecord(error.response) ? error.response : undefined;
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(pathnameFromKnownUrl(response?.url));
+export function httpStatus(error: unknown): number | undefined {
+  if (!isObj(error)) return undefined;
+  if (typeof error.status === "number") return error.status;
+  const response = isObj(error.response) ? error.response : undefined;
+  return typeof response?.status === "number" ? response.status : undefined;
 }
 
-function pathnameFromKnownUrl(value: unknown) {
-  if (typeof value !== "string" || value.length === 0)
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  try {
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(
-      allowlistedRequestPath(new URL(value).pathname),
+export function allowlistedHttpStatus(status: number | undefined): number | undefined {
+  return status != null && Number.isInteger(status) && status >= 100 && status <= 599
+    ? status
+    : undefined;
+}
+
+function errorChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<object>();
+  let cur: unknown = error;
+  for (let i = 0; i < 5 && cur != null; i += 1) {
+    if (typeof cur === "object") {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+    }
+    chain.push(cur);
+    cur = cur instanceof Error ? cur.cause : isObj(cur) ? cur.cause : undefined;
+  }
+  return chain;
+}
+
+function validationErrors(error: unknown): RecordLike[] {
+  if (!isObj(error)) return [];
+  const resp = isObj(error.response) ? error.response : undefined;
+  const data =
+    (resp && isObj(resp.data) ? resp.data : undefined) ?? (isObj(error.data) ? error.data : error);
+  return Array.isArray(data.errors) ? data.errors.filter(isObj) : [];
+}
+
+function hasFlag(error: unknown, expected: boolean): boolean {
+  if (!isObj(error)) return false;
+  const check = (o: RecordLike) => o.accepted === expected || o.mutationAccepted === expected;
+  if (check(error)) return true;
+  const resp = isObj(error.response) ? error.response : undefined;
+  if (!resp) return false;
+  if (check(resp)) return true;
+  return isObj(resp.data) && check(resp.data);
+}
+
+const ANCHOR_MSG_RE =
+  /line could not be resolved|path could not be resolved|pull request review thread line.*invalid|must be part of the diff/i;
+
+export function isProvenInlineAnchorRejection(error: unknown): boolean {
+  const chain = errorChain(error);
+  if (chain.some((node) => hasFlag(node, true))) return false;
+  return chain.some((node) => {
+    if (httpStatus(node) !== 422) return false;
+    const errs = validationErrors(node);
+    return (
+      errs.length > 0 &&
+      errs.every(
+        (e) =>
+          (e.resource === undefined || e.resource === "PullRequestReview") &&
+          e.code !== "already_exists" &&
+          e.code !== "duplicate" &&
+          typeof e.message === "string" &&
+          ANCHOR_MSG_RE.test(e.message),
+      )
     );
-  } catch {
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(allowlistedRequestPath(value));
-  }
+  });
 }
 
-function allowlistedRequestPath(value: unknown) {
-  if (typeof value !== "string")
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  const path = value.split("?")[0] ?? "";
-  if (!path.startsWith("/") || path.startsWith("//"))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  if (!/^\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$/.test(path))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  if (path.length > MAX_GITHUB_REQUEST_PATH_LEN) {
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(
-      path.slice(0, MAX_GITHUB_REQUEST_PATH_LEN),
-    );
-  }
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(path);
-}
-
-export function githubErrorMessage(error: unknown) {
-  if (error instanceof Error) return ((pinnedReturn: string) => pinnedReturn)(error.message);
-  if (typeof error === "object" && error != null && "message" in error) {
-    return ((pinnedReturn: string) => pinnedReturn)(String(error.message));
-  }
-  return ((pinnedReturn: string) => pinnedReturn)(String(error));
-}
-
-export function isSelfPullRequestReviewEventRejection(error: unknown) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    errorChain(error).some((level) => {
-      if (httpStatus(level) !== 422) return false;
-      const response = isRecord(level) && isRecord(level.response) ? level.response : undefined;
-      const data = response != null && isRecord(response.data) ? response.data : undefined;
-      const responseMessage = typeof data?.message === "string" ? data.message : "";
-      const text = `${githubErrorMessage(level)} ${responseMessage}`.toLowerCase();
-      return (
-        text.includes("can not approve your own pull request") ||
-        text.includes("can not request changes on your own pull request")
-      );
-    }),
+export function isDuplicateCheckRunCreationError(error: unknown): boolean {
+  if (httpStatus(error) !== 422) return false;
+  return validationErrors(error).some(
+    (e) =>
+      (e.resource === undefined || e.resource === "CheckRun") &&
+      (e.code === "already_exists" ||
+        e.code === "duplicate" ||
+        (e.code === "custom" &&
+          typeof e.message === "string" &&
+          /\b(?:already exists|duplicate)\b/i.test(e.message))),
   );
 }
 
-function githubErrorText(error: unknown) {
-  if (error instanceof Error)
-    return ((pinnedReturn: string) => pinnedReturn)(`${error.name} ${error.message}`.toLowerCase());
-  return ((pinnedReturn: string) => pinnedReturn)(githubErrorMessage(error).toLowerCase());
+function allowlistedRequestPath(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const path = value.split("?")[0] ?? "";
+  if (!path.startsWith("/") || path.startsWith("//")) return undefined;
+  if (!/^\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$/.test(path)) return undefined;
+  return path.length > 200 ? path.slice(0, 200) : path;
 }
 
-export function classifyGithubError(error: unknown) {
+function pathnameFromUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    return allowlistedRequestPath(new URL(value).pathname);
+  } catch {
+    return allowlistedRequestPath(value);
+  }
+}
+
+export function githubRequestPath(error: unknown): string | undefined {
+  if (!isObj(error)) return undefined;
+  const req = isObj(error.request) ? error.request : undefined;
+  const resp = isObj(error.response) ? error.response : undefined;
+  return (
+    pathnameFromUrl(req?.url) ?? allowlistedRequestPath(req?.path) ?? pathnameFromUrl(resp?.url)
+  );
+}
+
+export function githubErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (isObj(error) && "message" in error) return String(error.message);
+  return String(error);
+}
+
+export function isSelfPullRequestReviewEventRejection(error: unknown): boolean {
+  return errorChain(error).some((level) => {
+    if (httpStatus(level) !== 422) return false;
+    const resp = isObj(level) && isObj(level.response) ? level.response : undefined;
+    const data = resp && isObj(resp.data) ? resp.data : undefined;
+    const text =
+      `${githubErrorMessage(level)} ${typeof data?.message === "string" ? data.message : ""}`.toLowerCase();
+    return (
+      text.includes("can not approve your own pull request") ||
+      text.includes("can not request changes on your own pull request")
+    );
+  });
+}
+
+function errorText(error: unknown): string {
+  return (
+    error instanceof Error ? `${error.name} ${error.message}` : githubErrorMessage(error)
+  ).toLowerCase();
+}
+
+export function classifyGithubError(error: unknown): GithubErrorKind {
   if (
     isAppError(error) &&
     (error.code === "github.review_thread_resolution_denied" ||
       error.code === "github.essential_access_denied")
   ) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("forbidden");
+    return "forbidden";
   }
-  const text = githubErrorText(error);
+  const text = errorText(error);
   const status = httpStatus(error);
-
   if (/api rate limit|secondary rate|abuse detection|\b429\b/.test(text) || status === 429) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("rate_limit");
+    return "rate_limit";
   }
   if (
     /resource not accessible by integration|insufficient.?scopes|requires.?authentication/.test(
@@ -213,44 +166,82 @@ export function classifyGithubError(error: unknown) {
     ) ||
     (status === 403 && /not accessible|forbidden/.test(text))
   ) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("forbidden");
+    return "forbidden";
   }
-  if (status === 401 || /\b401\b|unauthorized|bad credentials|authentication/.test(text)) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("auth");
-  }
-  if (status === 403 || /\b403\b|forbidden/.test(text)) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("forbidden");
-  }
-  if (status === 404 || /\b404\b|not found/.test(text)) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("not_found");
-  }
-  if (status === 422 || /validation failed|unprocessable entity|\b422\b/.test(text)) {
-    return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("validation");
-  }
-  return ((pinnedReturn: GithubErrorKind) => pinnedReturn)("unknown");
+  if (status === 401 || /\b401\b|unauthorized|bad credentials|authentication/.test(text))
+    return "auth";
+  if (status === 403 || /\b403\b|forbidden/.test(text)) return "forbidden";
+  if (status === 404 || /\b404\b|not found/.test(text)) return "not_found";
+  if (status === 422 || /validation failed|unprocessable entity|\b422\b/.test(text))
+    return "validation";
+  return "unknown";
 }
 
-export function looksLikeGithubError(error: unknown) {
-  if (isAppError(error))
-    return ((pinnedReturn: boolean) => pinnedReturn)(error.domain === "github");
-  if (isRecord(error)) {
-    const request = isRecord(error.request) ? error.request : undefined;
-    const response = isRecord(error.response) ? error.response : undefined;
-    const headers = isRecord(response?.headers) ? response.headers : undefined;
-    if (typeof headers?.["x-github-request-id"] === "string")
-      return ((pinnedReturn: boolean) => pinnedReturn)(true);
-    for (const url of [request?.url, response?.url]) {
+export function looksLikeGithubError(error: unknown): boolean {
+  if (isAppError(error)) return error.domain === "github";
+  if (isObj(error)) {
+    const req = isObj(error.request) ? error.request : undefined;
+    const resp = isObj(error.response) ? error.response : undefined;
+    const headers = isObj(resp?.headers) ? resp.headers : undefined;
+    if (typeof headers?.["x-github-request-id"] === "string") return true;
+    for (const url of [req?.url, resp?.url]) {
       if (typeof url !== "string") continue;
       try {
-        if (new URL(url).hostname === "api.github.com")
-          return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (new URL(url).hostname === "api.github.com") return true;
       } catch {}
     }
   }
-  const text = githubErrorText(error);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    /resource not accessible by integration|graphqlresponseerror|octokit|github api|secondary rate|api rate limit exceeded/.test(
-      text,
-    ),
+  return /resource not accessible by integration|graphqlresponseerror|octokit|github api|secondary rate|api rate limit exceeded/.test(
+    errorText(error),
   );
+}
+
+export function isKnownNoAcceptanceMutationError(error: unknown): boolean {
+  if (isProvenInlineAnchorRejection(error)) return true;
+  if (
+    isAppError(error) &&
+    (error.code === "github.review_thread_resolution_denied" ||
+      error.code === "agent_work.execution_aborted") &&
+    error.context.mutationAccepted === false
+  ) {
+    return true;
+  }
+  if (hasFlag(error, false)) return true;
+  const status = httpStatus(error);
+  return status === 400 || status === 401 || status === 403 || status === 404;
+}
+
+export function lineResolutionPublishErrorHint(
+  error: unknown,
+): LineResolutionPublishErrorHint | null {
+  for (const node of errorChain(error)) {
+    for (const detail of validationErrors(node)) {
+      const hint: LineResolutionPublishErrorHint = {};
+      if (typeof detail.path === "string" && detail.path.length > 0) hint.path = detail.path;
+      const rawLine = detail.line ?? detail.original_line;
+      const line =
+        typeof rawLine === "number" && Number.isFinite(rawLine)
+          ? rawLine
+          : typeof rawLine === "string" && Number.isFinite(Number(rawLine))
+            ? Number(rawLine)
+            : null;
+      if (line != null) hint.line = line;
+      if (hint.path != null || hint.line != null) return hint;
+    }
+  }
+  return null;
+}
+
+export function isLineResolutionPublishError(error: unknown): boolean {
+  return /line could not be resolved|pull request review thread line.*invalid|must be part of the diff/i.test(
+    githubErrorMessage(error),
+  );
+}
+
+export function isInlineAnchorPublishError(error: unknown): boolean {
+  return isLineResolutionPublishError(error) || isProvenInlineAnchorRejection(error);
+}
+
+export function isDefinitelyNoAcceptanceReviewError(error: unknown): boolean {
+  return isKnownNoAcceptanceMutationError(error) || isLineResolutionPublishError(error);
 }

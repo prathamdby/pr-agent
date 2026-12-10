@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { reviewFindingPlacementKey } from "../src/review/placement/reviewDiffPlacement.ts";
+import { reviewFindingPlacementKey } from "../src/review/placement.ts";
 import {
   attachJudgedBoundPaths,
   citedSnippetForFinding,
@@ -7,11 +7,11 @@ import {
   parseBoundPolicyYesIds,
   resolveBoundPolicyFooters,
   type BoundPolicyJudgePair,
-} from "../src/review/publish/boundPolicyJudge.ts";
+} from "../src/review/publish/reviewPublish.ts";
 import {
   BOUND_POLICY_JUDGE_SYSTEM_PROMPT,
   buildBoundPolicyJudgeUserMessage,
-} from "../src/prompts/judge/prompt.ts";
+} from "../src/prompts/orchestratorPrompt.ts";
 import { candidatePolicyPairs, type RepoPolicyRule } from "../src/review/repoPolicy.ts";
 import type { ReviewFinding } from "../src/review/reviewSchema.ts";
 import { createTestEvidenceLedger, seedEvidenceForFinding } from "./helpers/evidenceTestHelpers.ts";
@@ -40,8 +40,8 @@ const layoutRule: RepoPolicyRule = {
   body: "Layout.",
 };
 
-function findingAt(file: string, line: number, title = `Finding ${line}`) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function findingAt(file: string, line: number, title = `Finding ${line}`): ReviewFinding {
+  return {
     severity: "P1",
     file,
     startLine: line,
@@ -50,7 +50,7 @@ function findingAt(file: string, line: number, title = `Finding ${line}`) {
     detail: `Detail at ${file}:${line}.`,
     fixPrompt: "Do not send this to the judge.",
     suggestedCode: "secret-suggested",
-  });
+  };
 }
 
 function loadedPolicy(rules: readonly RepoPolicyRule[]) {
@@ -251,8 +251,8 @@ describe("resolveBoundPolicyFooters", () => {
       judge,
     });
     expect(judge).toHaveBeenCalledTimes(1);
-    expect(bound.get(reviewFindingPlacementKey(findings[1]))).toEqual([".pr-agent/always.mdc"]);
-    expect(bound.get(reviewFindingPlacementKey(findings[4]))).toEqual([".pr-agent/always.mdc"]);
+    expect(bound.get(reviewFindingPlacementKey(findings[1]!))).toEqual([".pr-agent/always.mdc"]);
+    expect(bound.get(reviewFindingPlacementKey(findings[4]!))).toEqual([".pr-agent/always.mdc"]);
     expect(bound.size).toBe(2);
   });
 

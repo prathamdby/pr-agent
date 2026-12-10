@@ -108,7 +108,6 @@ jobs:
         if: matrix.node != 'pinned'
         run: echo "$RUNNER_TEMP/pr-agent-npm/bin" >> "$GITHUB_PATH"
       - run: npm ci
-      - run: npm run check:effect-versions
       - run: npm run check:prod-deps
       - run: npm run check:code
       - run: npm run check:guards

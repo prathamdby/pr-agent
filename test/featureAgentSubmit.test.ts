@@ -1,19 +1,16 @@
-import { runFeatureAgent } from "../src/agent/runtime/featureAgent.ts";
-import { createFeaturePiSession } from "../src/agent/runtime/createFeatureSession.ts";
-import { createFakePiSession } from "../src/agent/runtime/fakePiSession.ts";
+import { runFeatureAgent } from "../src/agent/runtime/featureSession.ts";
+import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
+import { createFakePiSession } from "./helpers/fakePiSession.ts";
 import { makeTestConfig } from "./helpers/config.ts";
-import { runValidationRepairLoop } from "../src/agent/runtime/featureAgent.ts";
+import { runValidationRepairLoop } from "../src/agent/runtime/featureSession.ts";
 import { describe, expect, it } from "vitest";
-import {
-  buildSubmitTriageTool,
-  createSubmitTriageState,
-} from "../src/agent/triage/submitTriageTool.ts";
-import type { TriageWorkspaceToolState } from "../src/agent/triage/triageWorkspaceTools.ts";
+import { buildSubmitTriageTool, createSubmitTriageState } from "../src/agent/triage/triageRun.ts";
+import type { TriageWorkspaceToolState } from "../src/agent/triage/triageRun.ts";
 import type { WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 
-function inventoryThread() {
-  return ((pinnedReturn: BotFindingThread) => pinnedReturn)({
+function inventoryThread(): BotFindingThread {
+  return {
     rootCommentId: 1,
     lens: "review",
     path: "src/a.ts",
@@ -22,7 +19,7 @@ function inventoryThread() {
     titleSnippet: "Guard the missing value",
     humanReplies: [],
     threadUrl: "https://example.com/threads/1",
-  });
+  };
 }
 
 function buildTool(thread: BotFindingThread = inventoryThread()) {
@@ -131,10 +128,10 @@ describe("feature submit repair", () => {
 import {
   buildSubmitVerificationTool,
   createSubmitVerificationState,
-} from "../src/agent/verification/submitVerificationTool.ts";
+} from "../src/agent/verification/verificationRun.ts";
 
-function verificationInventoryThread() {
-  return ((pinnedReturn: BotFindingThread) => pinnedReturn)({
+function verificationInventoryThread(): BotFindingThread {
+  return {
     rootCommentId: 1,
     lens: "review",
     path: "src/a.ts",
@@ -143,7 +140,7 @@ function verificationInventoryThread() {
     titleSnippet: "Guard the missing value",
     humanReplies: [],
     threadUrl: "https://example.com/threads/1",
-  });
+  };
 }
 
 function buildVerificationFixture(thread: BotFindingThread = verificationInventoryThread()) {

@@ -1,40 +1,33 @@
+import { realpath } from "node:fs/promises";
+import { relative, sep } from "node:path";
+import type { Tool as PiTool } from "@earendil-works/pi-ai";
+import * as v from "valibot";
+import { AppError } from "../../errors/appError.ts";
 import { logDebug } from "../../evlog.ts";
-import { createPathPolicy } from "./pathPolicy.ts";
+import {
+  neutralizeEvidenceDelimiters,
+  neutralizeForgedTrustHeaders,
+} from "../../prompts/shared.ts";
 import {
   assertContainedWorkspacePath,
+  assertWorkspacePath,
   type CheckoutCoverage,
   type PathPolicy,
   type PinnedRepositoryReader,
   type RepositoryReader,
   type WorkspacePathDiff,
 } from "../../prWorkspace/repositoryReader.ts";
-import { normalizeRepoRelativePath } from "../triage/triageWritePolicy.ts";
-import type { Tool as PiTool } from "@earendil-works/pi-ai";
-import * as v from "valibot";
+import { parseCommentableRightLineRanges } from "../../prWorkspace/reviewDiffIndex.ts";
+import type { OpenReviewThread } from "../../review/findingMarker.ts";
+import { neutralizeMarkerEcho } from "../../review/findingMarker.ts";
 import {
-  createAskPathGate,
-  redactPorcelainBlame,
-  sanitizeToolResultForAsk,
-  type AskPathGate,
-} from "../ask/askSafety.ts";
-import { pageChangedFiles } from "./changedFilePage.ts";
-import { defineLocalTool, type LocalTool, toExecutor, toPiTool } from "./defineWorkspaceTool.ts";
-import type { AgentRunnerToolExecutor } from "../providers/interface.ts";
-import {
-  MISSING_FROM_CHECKOUT_REASON,
-  disposeSpillFile,
-  type BudgetedWorkspaceTextFileRead,
-  type SpilledWorkspaceTextFileRead,
-  type TextSpillScope,
-} from "./readWorkspaceTextFile.ts";
-import { capTextOutput } from "./toolOutputBudget.ts";
-import {
-  literalQueryParam,
-  maxLinesParam,
-  maxResultsParam,
-  repoPathParam,
-  startLineParam,
-} from "./toolParams.ts";
+  hashNormalizedLineText,
+  normalizeEvidencePath,
+  recordDeliveredFileRead,
+  type DeliveredFileRead,
+  type EvidenceDescriptor,
+  type EvidenceLedger,
+} from "../../review/evidenceLedger.ts";
 import {
   LOCAL_WORKSPACE_DIFF_RESPONSE_BYTES,
   LOCAL_WORKSPACE_MAX_FILE_BYTES,
@@ -42,28 +35,233 @@ import {
   LOCAL_WORKSPACE_READ_MAX_PATH_SUGGESTIONS,
   LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
   LOCAL_WORKSPACE_SEARCH_MAX_FILES,
+  LOCAL_WORKSPACE_SEARCH_MAX_MATCHES,
   LOCAL_WORKSPACE_SEARCH_MAX_TERMS,
   LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
-  LOCAL_WORKSPACE_SEARCH_MAX_MATCHES,
   LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS,
+  MAX_TOOL_ROUNDS,
 } from "../../settings/index.ts";
+import { isRecord } from "../../util/typeGuards.ts";
 import {
-  hashNormalizedLineText,
-  normalizeEvidencePath,
-  recordDeliveredFileRead,
-  type EvidenceLedger,
-  type EvidenceDescriptor,
-  type DeliveredFileRead,
-} from "../../review/findings/evidenceLedger.ts";
-import type { OpenReviewThread } from "../../review/findingIdentity/findingInventory.ts";
-import { neutralizeMarkerEcho } from "../../review/findingIdentity/findingMarker.ts";
+  assertPathAllowedForAsk,
+  createAskPathGate,
+  pathAllowedForAsk,
+  redactPorcelainBlame,
+  sanitizeToolResultForAsk,
+  type AskPathGate,
+} from "../ask/askSafety.ts";
+import type { AgentRunnerToolExecutor } from "../providers.ts";
+import { isTriageControlPath, normalizeRepoRelativePath } from "../triage/triagePolicy.ts";
 import {
-  neutralizeEvidenceDelimiters,
-  neutralizeForgedTrustHeaders,
-} from "../../prompts/shared/safety.ts";
-import { AppError } from "../../errors/appError.ts";
-import { MAX_TOOL_ROUNDS } from "../../settings/index.ts";
-import { parseCommentableRightLineRanges } from "../../prWorkspace/reviewDiffIndex.ts";
+  capTextOutput,
+  disposeSpillFile,
+  MISSING_FROM_CHECKOUT_REASON,
+  type BudgetedWorkspaceTextFileRead,
+  type SpilledWorkspaceTextFileRead,
+  type TextSpillScope,
+} from "./readWorkspaceTextFile.ts";
+import {
+  defineLocalTool,
+  literalQueryParam,
+  maxLinesParam,
+  maxResultsParam,
+  repoPathParam,
+  startLineParam,
+  toExecutor,
+  toPiTool,
+  type LocalTool,
+} from "./toolHelpers.ts";
+
+const CHANGED_FILE_PAGE_MAX_ITEMS = 100;
+const CHANGED_FILE_PAGE_MAX_BYTES = 24_000;
+
+export type ChangedFileRecord = {
+  readonly path: string;
+  readonly oldPath?: string;
+  readonly status: string;
+  readonly presentInCheckout: boolean;
+};
+
+export type ChangedFilePage = {
+  readonly files: readonly ChangedFileRecord[];
+  readonly total: number;
+  readonly truncated: boolean;
+  readonly headSha: string;
+  readonly continuation: string | null;
+  readonly warning?: string;
+};
+
+export type ChangedFilePageFailure = "malformed" | "head_mismatch" | "offset" | "undeliverable";
+
+export type ChangedFilePageResult =
+  | { readonly ok: true; readonly page: ChangedFilePage }
+  | { readonly ok: false; readonly reason: ChangedFilePageFailure };
+
+function encodeContinuation(head: string, offset: number): string {
+  return `cf1.${Buffer.from(JSON.stringify({ v: 1, head: head.toLowerCase(), offset }), "utf8").toString("base64url")}`;
+}
+
+function decodeContinuation(
+  token: string,
+): { readonly head: string; readonly offset: number } | null {
+  if (!token.startsWith("cf1.")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(token.slice(4), "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const keys = Object.keys(parsed);
+  if (
+    keys.length !== 3 ||
+    parsed.v !== 1 ||
+    !keys.every((k) => k === "v" || k === "head" || k === "offset")
+  ) {
+    return null;
+  }
+  if (
+    typeof parsed.head !== "string" ||
+    parsed.head.length === 0 ||
+    typeof parsed.offset !== "number" ||
+    !Number.isInteger(parsed.offset) ||
+    parsed.offset < 0
+  ) {
+    return null;
+  }
+  return { head: parsed.head, offset: parsed.offset };
+}
+
+function pageFits(page: ChangedFilePage): boolean {
+  return Buffer.byteLength(JSON.stringify(page), "utf8") <= CHANGED_FILE_PAGE_MAX_BYTES;
+}
+
+function payloadFor(
+  input: {
+    readonly files: readonly ChangedFileRecord[];
+    readonly headSha: string;
+    readonly truncated: boolean;
+    readonly warning?: string;
+  },
+  start: number,
+  count: number,
+): ChangedFilePage {
+  return {
+    files: input.files.slice(start, start + count),
+    total: input.files.length,
+    truncated: input.truncated,
+    headSha: input.headSha,
+    continuation:
+      start + count < input.files.length ? encodeContinuation(input.headSha, start + count) : null,
+    ...(input.warning !== undefined ? { warning: input.warning } : {}),
+  };
+}
+
+export function pageChangedFiles(input: {
+  readonly files: readonly ChangedFileRecord[];
+  readonly headSha: string;
+  readonly truncated: boolean;
+  readonly warning?: string;
+  readonly continuation?: string;
+}): ChangedFilePageResult {
+  let start = 0;
+  if (input.continuation !== undefined) {
+    const token = decodeContinuation(input.continuation);
+    if (!token) return { ok: false, reason: "malformed" };
+    if (token.head !== input.headSha.toLowerCase()) return { ok: false, reason: "head_mismatch" };
+    if (
+      token.offset > input.files.length ||
+      (token.offset === input.files.length && token.offset > 0)
+    ) {
+      return { ok: false, reason: "offset" };
+    }
+    start = token.offset;
+  }
+  if (start === input.files.length) return { ok: true, page: payloadFor(input, start, 0) };
+
+  const limit = Math.min(CHANGED_FILE_PAGE_MAX_ITEMS, input.files.length - start);
+  const fullCandidate = payloadFor(input, start, limit);
+  if (pageFits(fullCandidate)) return { ok: true, page: fullCandidate };
+  let low = 1;
+  let high = limit - 1;
+  let fitted: ChangedFilePage | null = null;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = payloadFor(input, start, mid);
+    if (pageFits(candidate)) {
+      fitted = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return fitted ? { ok: true, page: fitted } : { ok: false, reason: "undeliverable" };
+}
+
+async function isAllowedTriageSearchPath(
+  root: string,
+  realRoot: string,
+  path: string,
+): Promise<boolean> {
+  const normalized = normalizeRepoRelativePath(path);
+  if (!normalized || isTriageControlPath(normalized)) return false;
+  try {
+    const realCandidate = await realpath(assertWorkspacePath(root, path));
+    if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
+    return !isTriageControlPath(relative(realRoot, realCandidate));
+  } catch {
+    return false;
+  }
+}
+
+export async function isTriageSearchPathAllowed(root: string, path: string): Promise<boolean> {
+  return isAllowedTriageSearchPath(root, await realpath(root), path);
+}
+
+export function createPathPolicy(
+  root: string,
+  profile:
+    | { readonly kind: "investigation"; readonly gate: AskPathGate }
+    | { readonly kind: "verification" | "triage" },
+): PathPolicy {
+  let realRootPromise: Promise<string> | undefined;
+  const resolveRealRoot = () => {
+    realRootPromise ??= realpath(root).catch((error: unknown) => {
+      realRootPromise = undefined;
+      throw error;
+    });
+    return realRootPromise;
+  };
+  const normalize = (path: string) =>
+    profile.kind === "triage" ? normalizeRepoRelativePath(path) : normalizeEvidencePath(path);
+  const allows = (path: string) => {
+    if (profile.kind === "investigation") return pathAllowedForAsk(path, profile.gate);
+    return !isTriageControlPath(normalize(path));
+  };
+  const assertDiff = (path: string) => {
+    const normalized = normalize(path);
+    if (profile.kind === "investigation") assertPathAllowedForAsk(normalized, profile.gate);
+    else if (!allows(normalized)) {
+      throw new AppError({
+        domain: profile.kind,
+        kind: "sensitive_path_blocked",
+        message: `Blocked sensitive path "${normalized}"`,
+        context: { path: normalized },
+      });
+    }
+    assertWorkspacePath(root, normalized);
+    return normalized;
+  };
+  return {
+    allows,
+    assertDiff,
+    resolveRead: async (path) => assertContainedWorkspacePath(root, assertDiff(path)),
+    allowsSearch: (path) =>
+      profile.kind === "investigation"
+        ? Promise.resolve(allows(path))
+        : resolveRealRoot().then((realRoot) => isAllowedTriageSearchPath(root, realRoot, path)),
+  };
+}
 
 export type LocalWorkspaceToolLimits = {
   readonly maxFileBytes: number;
@@ -71,6 +269,14 @@ export type LocalWorkspaceToolLimits = {
   readonly diffResponseBytes: number;
   readonly searchMaxFiles: number;
   readonly searchMaxTotalBytes: number;
+};
+
+const DEFAULT_LOCAL_WORKSPACE_TOOL_LIMITS: LocalWorkspaceToolLimits = {
+  maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
+  readResponseBytes: LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
+  diffResponseBytes: LOCAL_WORKSPACE_DIFF_RESPONSE_BYTES,
+  searchMaxFiles: LOCAL_WORKSPACE_SEARCH_MAX_FILES,
+  searchMaxTotalBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
 };
 
 const REVIEW_THREAD_LIMIT = 5;
@@ -92,107 +298,74 @@ type ReviewThreadFieldEntry = {
 function reviewThreadGap(
   window: { readonly start: number; readonly end: number },
   thread: OpenReviewThread,
-) {
-  if (thread.startLine == null || thread.endLine == null)
-    return ((pinnedReturn: number) => pinnedReturn)(Number.MAX_SAFE_INTEGER);
+): number {
+  if (thread.startLine == null || thread.endLine == null) return Number.MAX_SAFE_INTEGER;
   const start = Math.min(thread.startLine, thread.endLine);
   const end = Math.max(thread.startLine, thread.endLine);
-  if (window.end < start) return ((pinnedReturn: number) => pinnedReturn)(start - window.end);
-  if (end < window.start) return ((pinnedReturn: number) => pinnedReturn)(window.start - end);
-  return ((pinnedReturn: number) => pinnedReturn)(0);
-}
-
-function resultSpan(result: object | undefined) {
-  if (result == null || !("startLine" in result) || !("endLine" in result))
-    return ((pinnedReturn: { startLine?: number; endLine?: number }) => pinnedReturn)({});
-  const startLine = result.startLine;
-  const endLine = result.endLine;
-  return ((pinnedReturn: { startLine?: number; endLine?: number }) => pinnedReturn)({
-    ...(typeof startLine === "number" ? { startLine } : {}),
-    ...(typeof endLine === "number" ? { endLine } : {}),
-  });
+  if (window.end < start) return start - window.end;
+  if (end < window.start) return window.start - end;
+  return 0;
 }
 
 function annotationWindow(
   requested: { readonly startLine?: number; readonly maxLines?: number },
   result?: object,
-) {
-  const span = resultSpan(result);
+): { start: number; end: number } {
+  const startLine =
+    result != null && "startLine" in result && typeof result.startLine === "number"
+      ? result.startLine
+      : undefined;
+  const endLine =
+    result != null && "endLine" in result && typeof result.endLine === "number"
+      ? result.endLine
+      : undefined;
   if (requested.startLine != null || requested.maxLines != null) {
     const start = requested.startLine ?? 1;
     const end =
       requested.maxLines != null
         ? start + requested.maxLines - 1
-        : span.endLine != null && span.endLine > 0
-          ? span.endLine
+        : endLine != null && endLine > 0
+          ? endLine
           : start;
-    return ((pinnedReturn: { start: number; end: number }) => pinnedReturn)({
-      start,
-      end: Math.max(start, end),
-    });
+    return { start, end: Math.max(start, end) };
   }
-  if (span.startLine != null && span.startLine > 0 && span.endLine != null && span.endLine > 0) {
-    return ((pinnedReturn: { start: number; end: number }) => pinnedReturn)({
-      start: span.startLine,
-      end: span.endLine,
-    });
+  if (startLine != null && startLine > 0 && endLine != null && endLine > 0) {
+    return { start: startLine, end: endLine };
   }
-  return ((pinnedReturn: { start: number; end: number }) => pinnedReturn)({
-    start: 1,
-    end: Number.MAX_SAFE_INTEGER,
-  });
+  return { start: 1, end: Number.MAX_SAFE_INTEGER };
 }
 
-function diffAnnotationWindow(diff: string) {
+function diffAnnotationWindow(diff: string): { start: number; end: number } {
   const ranges = parseCommentableRightLineRanges(diff);
-  if (ranges.length === 0)
-    return ((pinnedReturn: { start: number; end: number }) => pinnedReturn)({
-      start: 1,
-      end: Number.MAX_SAFE_INTEGER,
-    });
-  return ((pinnedReturn: { start: number; end: number }) => pinnedReturn)({
-    start: Math.min(...ranges.map((range) => range[0])),
-    end: Math.max(...ranges.map((range) => range[1])),
-  });
+  if (ranges.length === 0) return { start: 1, end: Number.MAX_SAFE_INTEGER };
+  return {
+    start: Math.min(...ranges.map((r) => r[0])),
+    end: Math.max(...ranges.map((r) => r[1])),
+  };
 }
 
-function boundedThreadTitle(title: string) {
-  const text = neutralizeForgedTrustHeaders(
-    neutralizeEvidenceDelimiters(neutralizeMarkerEcho(title)),
-  )
-    .replace(/\s+/g, " ")
-    .trim();
-  if (text.length <= REVIEW_THREAD_TITLE_CAP) return ((pinnedReturn: string) => pinnedReturn)(text);
-  return ((pinnedReturn: string) => pinnedReturn)(`${text.slice(0, REVIEW_THREAD_TITLE_CAP - 1)}…`);
+function neutralizeThreadText(text: string): string {
+  return neutralizeForgedTrustHeaders(neutralizeEvidenceDelimiters(neutralizeMarkerEcho(text)));
 }
 
-function withoutDetail(entry: ReviewThreadFieldEntry) {
-  const { detail: _detail, ...rest } = entry;
-  return ((pinnedReturn: ReviewThreadFieldEntry) => pinnedReturn)(rest);
-}
-
-function withoutText(entry: ReviewThreadFieldEntry) {
-  const { detail: _detail, title: _title, ...rest } = entry;
-  return ((pinnedReturn: ReviewThreadFieldEntry) => pinnedReturn)(rest);
-}
-
-function reviewThreadFieldBytes(entries: readonly ReviewThreadFieldEntry[]) {
-  return ((pinnedReturn: number) => pinnedReturn)(
-    Buffer.byteLength(JSON.stringify(entries), "utf8"),
-  );
-}
-
-function fitReviewThreadField(entries: ReviewThreadFieldEntry[]) {
+function fitReviewThreadField(entries: ReviewThreadFieldEntry[]): ReviewThreadFieldEntry[] {
   const fitted = [...entries];
-  const over = () => reviewThreadFieldBytes(fitted) > REVIEW_THREAD_FIELD_MAX_BYTES;
-  for (let index = fitted.length - 1; index >= 0 && over(); index -= 1) {
-    const entry = fitted[index];
-    if (entry?.detail != null) fitted[index] = withoutDetail(entry);
+  const over = () =>
+    Buffer.byteLength(JSON.stringify(fitted), "utf8") > REVIEW_THREAD_FIELD_MAX_BYTES;
+  for (let i = fitted.length - 1; i >= 0 && over(); i -= 1) {
+    const entry = fitted[i];
+    if (entry?.detail != null) {
+      const { detail: _d, ...rest } = entry;
+      fitted[i] = rest;
+    }
   }
   while (fitted.length > 1 && over()) fitted.pop();
   const last = fitted[0];
-  if (last != null && over()) fitted[0] = withoutText(last);
-  return ((pinnedReturn: ReviewThreadFieldEntry[]) => pinnedReturn)(fitted);
+  if (last != null && over()) {
+    const { detail: _d, title: _t, ...rest } = last;
+    fitted[0] = rest;
+  }
+  return fitted;
 }
 
 function reviewThreadField(
@@ -200,63 +373,51 @@ function reviewThreadField(
   path: string,
   window: { readonly start: number; readonly end: number },
   seen: Set<string>,
-) {
-  const matches = threads.filter((thread) => thread.path === path || thread.previousPath === path);
-  if (matches.length === 0)
-    return ((pinnedReturn: readonly ReviewThreadFieldEntry[] | undefined) => pinnedReturn)(
-      undefined,
-    );
+): readonly ReviewThreadFieldEntry[] | undefined {
+  const matches = threads.filter((t) => t.path === path || t.previousPath === path);
+  if (matches.length === 0) return undefined;
   const ranked = matches.toSorted(
-    (left, right) =>
-      reviewThreadGap(window, left) - reviewThreadGap(window, right) ||
-      (left.startLine ?? Number.MAX_SAFE_INTEGER) - (right.startLine ?? Number.MAX_SAFE_INTEGER) ||
-      left.findingId.localeCompare(right.findingId),
+    (l, r) =>
+      reviewThreadGap(window, l) - reviewThreadGap(window, r) ||
+      (l.startLine ?? Number.MAX_SAFE_INTEGER) - (r.startLine ?? Number.MAX_SAFE_INTEGER) ||
+      l.findingId.localeCompare(r.findingId),
   );
   const includeDetail = !seen.has(path);
-  const entries = ranked.slice(0, REVIEW_THREAD_LIMIT).map((thread) => {
-    const detail =
-      thread.detail == null
-        ? undefined
-        : neutralizeForgedTrustHeaders(
-            neutralizeEvidenceDelimiters(neutralizeMarkerEcho(thread.detail)),
-          ).trim();
-    return ((pinnedReturn: ReviewThreadFieldEntry) => pinnedReturn)({
+  const entries = ranked.slice(0, REVIEW_THREAD_LIMIT).map((thread): ReviewThreadFieldEntry => {
+    const titleRaw = neutralizeThreadText(thread.title).replace(/\s+/g, " ").trim();
+    const title =
+      titleRaw.length <= REVIEW_THREAD_TITLE_CAP
+        ? titleRaw
+        : `${titleRaw.slice(0, REVIEW_THREAD_TITLE_CAP - 1)}…`;
+    const detail = thread.detail == null ? undefined : neutralizeThreadText(thread.detail).trim();
+    return {
       findingId: thread.findingId,
       severity: thread.severity,
       lens: thread.lens,
       startLine: thread.startLine,
       endLine: thread.endLine,
-      ...(includeDetail
-        ? {
-            title: boundedThreadTitle(thread.title),
-            ...(detail != null && detail.length > 0 ? { detail } : {}),
-          }
-        : {}),
-    });
+      ...(includeDetail ? { title, ...(detail ? { detail } : {}) } : {}),
+    };
   });
   const fitted = fitReviewThreadField(entries);
-  if (fitted.length === 0)
-    return ((pinnedReturn: readonly ReviewThreadFieldEntry[] | undefined) => pinnedReturn)(
-      undefined,
-    );
+  if (fitted.length === 0) return undefined;
   if (includeDetail) seen.add(path);
-  return ((pinnedReturn: readonly ReviewThreadFieldEntry[] | undefined) => pinnedReturn)(fitted);
+  return fitted;
 }
-
-const DEFAULT_LOCAL_WORKSPACE_TOOL_LIMITS: LocalWorkspaceToolLimits = {
-  maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
-  readResponseBytes: LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
-  diffResponseBytes: LOCAL_WORKSPACE_DIFF_RESPONSE_BYTES,
-  searchMaxFiles: LOCAL_WORKSPACE_SEARCH_MAX_FILES,
-  searchMaxTotalBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
-};
 
 export type GovernedReadWindow = Pick<
   EvidenceDescriptor,
   "path" | "startLine" | "endLine" | "headSha"
-> & {
-  readonly allowLineWindowTruncation?: boolean;
-};
+> & { readonly allowLineWindowTruncation?: boolean };
+
+function primePathGate(
+  workspace: PinnedRepositoryReader,
+  pathGate: AskPathGate,
+  extraAllowedPaths?: readonly string[],
+) {
+  pathGate.addPaths(workspace.changedFiles.map((file) => file.path));
+  if (extraAllowedPaths?.length) pathGate.addPaths(extraAllowedPaths);
+}
 
 export function createGovernedReviewEvidenceReader(
   workspace: PinnedRepositoryReader,
@@ -267,16 +428,16 @@ export function createGovernedReviewEvidenceReader(
   const policy = createPathPolicy(workspace.agentCwd, { kind: "investigation", gate });
   let remainingReads = MAX_TOOL_ROUNDS;
   let remainingBytes = LOCAL_WORKSPACE_READ_RESPONSE_BYTES * MAX_TOOL_ROUNDS;
-  return async (readWindow: GovernedReadWindow) => {
+  return async (readWindow: GovernedReadWindow): Promise<DeliveredFileRead | null> => {
     if (
       remainingReads <= 0 ||
       remainingBytes <= 0 ||
       readWindow.headSha !== headSha ||
       !policy.allows(readWindow.path) ||
       !workspace.isPathInCheckout(readWindow.path)
-    )
-      return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
-        pinnedReturn)(null);
+    ) {
+      return null;
+    }
     remainingReads -= 1;
     try {
       await assertContainedWorkspacePath(workspace.agentCwd, readWindow.path);
@@ -288,104 +449,47 @@ export function createGovernedReviewEvidenceReader(
           maxLines: readWindow.endLine - readWindow.startLine + 1,
         },
       });
-      if (result.refused || "spilled" in result)
-        return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
-          pinnedReturn)(null);
+      if (result.refused || "spilled" in result) return null;
       const truncatedBeyondWindow =
         result.truncated &&
         !(
           readWindow.allowLineWindowTruncation === true &&
           result.truncationReason === "line window limit exceeded"
         );
-      if (truncatedBeyondWindow)
-        return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
-          pinnedReturn)(null);
+      if (truncatedBeyondWindow) return null;
       remainingBytes -= Buffer.byteLength(result.content, "utf8");
-      const deliveredLineCount =
+      const lineCount =
         result.content.length === 0 ? 0 : result.content.replace(/\r\n/g, "\n").split("\n").length;
-      const endLine =
-        deliveredLineCount === 0 ? result.endLine : result.startLine + deliveredLineCount - 1;
-      return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
-        pinnedReturn)({
+      return {
         path: readWindow.path,
         headSha,
         tool: "readWorkspaceFile",
         content: result.content,
         startLine: result.startLine,
-        endLine,
+        endLine: lineCount === 0 ? result.endLine : result.startLine + lineCount - 1,
         clampedLines: result.clampedLines,
-      });
+      };
     } catch (error) {
       if (
         error instanceof AppError &&
         (error.code === "pr_workspace.symlink_escape" ||
           error.code === "pr_workspace.path_traversal")
-      )
-        return ((pinnedReturn: (DeliveredFileRead | null) | Promise<DeliveredFileRead | null>) =>
-          pinnedReturn)(null);
+      ) {
+        return null;
+      }
       throw error;
     }
   };
 }
 
-function primePathGate(
-  workspace: PinnedRepositoryReader,
-  pathGate: AskPathGate,
-  extraAllowedPaths?: readonly string[],
-) {
-  pathGate.addPaths(workspace.changedFiles.map((file) => file.path));
-  if (extraAllowedPaths?.length) {
-    pathGate.addPaths(extraAllowedPaths);
-  }
-}
-
-function coverageWarning(coverage: CheckoutCoverage) {
+function coverageWarning(coverage: CheckoutCoverage): string | undefined {
   const parts: string[] = [];
-  if (coverage.mode === "sparse") {
+  if (coverage.mode === "sparse")
     parts.push("sparse checkout — search and reads only see paths on disk");
-  }
-  if (coverage.changeSetTruncated) {
-    parts.push("change set truncated");
-  }
-  if (coverage.searchTruncated) {
-    parts.push("search truncated");
-  }
-  if (coverage.warning) {
-    parts.push(coverage.warning);
-  }
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(
-    parts.length > 0 ? parts.join("; ") : undefined,
-  );
-}
-
-function changedFileForPath(workspace: PinnedRepositoryReader, path: string) {
-  return workspace.changedFileByPath.get(normalizeEvidencePath(path));
-}
-
-function recordDiffEvidence(
-  ledger: EvidenceLedger,
-  params: {
-    readonly path: string;
-    readonly headSha: string;
-    readonly tool: string;
-    readonly diff: string;
-  },
-) {
-  const contentHash = hashNormalizedLineText(params.diff);
-  for (const [startLine, endLine] of parseCommentableRightLineRanges(params.diff)) {
-    ledger.record({
-      path: params.path,
-      startLine,
-      endLine,
-      contentHash,
-      headSha: params.headSha,
-      tool: params.tool,
-    });
-  }
-}
-
-function basenameOf(path: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(path.slice(path.lastIndexOf("/") + 1));
+  if (coverage.changeSetTruncated) parts.push("change set truncated");
+  if (coverage.searchTruncated) parts.push("search truncated");
+  if (coverage.warning) parts.push(coverage.warning);
+  return parts.length > 0 ? parts.join("; ") : undefined;
 }
 
 function sameDirEntries(normalized: string, checkoutPaths: readonly string[]) {
@@ -397,71 +501,75 @@ function sameDirEntries(normalized: string, checkoutPaths: readonly string[]) {
     const rest = entry.slice(dir.length);
     return rest.length > 0 && !rest.includes("/");
   });
-  return ((pinnedReturn: { readonly filename: string; readonly entries: string[] }) =>
-    pinnedReturn)({ filename, entries });
+  return { filename, entries };
 }
 
-function canonicalizeFilename(name: string) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    name
-      .normalize("NFC")
-      .replace(/[\u202f\u00a0]/g, " ")
-      .replace(/[\u2019\u2018]/g, "'"),
-  );
+function canonicalizeFilename(name: string): string {
+  return name
+    .normalize("NFC")
+    .replace(/[\u202f\u00a0]/g, " ")
+    .replace(/[\u2019\u2018]/g, "'");
 }
 
 function findUnicodeEquivalentPath(normalized: string, checkoutPaths: readonly string[]) {
   const { filename, entries } = sameDirEntries(normalized, checkoutPaths);
-  if (filename.length === 0) return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
+  if (!filename) return undefined;
   const target = canonicalizeFilename(filename);
   const matches = entries.filter(
-    (entry) => entry !== normalized && canonicalizeFilename(basenameOf(entry)) === target,
+    (entry) =>
+      entry !== normalized &&
+      canonicalizeFilename(entry.slice(entry.lastIndexOf("/") + 1)) === target,
   );
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(
-    matches.length === 1 ? matches[0] : undefined,
-  );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
-function bigramDiceSimilarity(a: string, b: string) {
-  if (a === b) return ((pinnedReturn: number) => pinnedReturn)(1);
-  if (a.length < 2 || b.length < 2) return ((pinnedReturn: number) => pinnedReturn)(0);
+function bigramDiceSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
   const bigrams = new Map<string, number>();
   for (let i = 0; i < a.length - 1; i += 1) {
-    const bigram = a.slice(i, i + 2);
-    bigrams.set(bigram, (bigrams.get(bigram) ?? 0) + 1);
+    const bg = a.slice(i, i + 2);
+    bigrams.set(bg, (bigrams.get(bg) ?? 0) + 1);
   }
   let common = 0;
   for (let i = 0; i < b.length - 1; i += 1) {
-    const bigram = b.slice(i, i + 2);
-    const count = bigrams.get(bigram) ?? 0;
+    const bg = b.slice(i, i + 2);
+    const count = bigrams.get(bg) ?? 0;
     if (count > 0) {
       common += 1;
-      bigrams.set(bigram, count - 1);
+      bigrams.set(bg, count - 1);
     }
   }
-  return ((pinnedReturn: number) => pinnedReturn)((2 * common) / (a.length - 1 + (b.length - 1)));
+  return (2 * common) / (a.length - 1 + (b.length - 1));
 }
 
 function suggestSimilarPaths(
   normalized: string,
   checkoutPaths: readonly string[],
   policy: PathPolicy,
-) {
+): string[] {
   const { filename, entries } = sameDirEntries(normalized, checkoutPaths);
   const target = filename.toLowerCase();
-  if (target.length === 0) return ((pinnedReturn: string[]) => pinnedReturn)([]);
-  const scored: Array<{ path: string; score: number }> = [];
-  for (const entry of entries) {
-    if (entry === normalized) continue;
-    const score = bigramDiceSimilarity(target, basenameOf(entry).toLowerCase());
-    if (score >= LOCAL_WORKSPACE_PATH_SUGGESTION_MIN_SIMILARITY && policy.allows(entry)) {
-      scored.push({ path: entry, score });
-    }
-  }
-  scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
-  return ((pinnedReturn: string[]) => pinnedReturn)(
-    scored.slice(0, LOCAL_WORKSPACE_READ_MAX_PATH_SUGGESTIONS).map((entry) => entry.path),
-  );
+  if (!target) return [];
+  return entries
+    .filter((entry) => entry !== normalized && policy.allows(entry))
+    .map((entry) => ({
+      path: entry,
+      score: bigramDiceSimilarity(target, entry.slice(entry.lastIndexOf("/") + 1).toLowerCase()),
+    }))
+    .filter((e) => e.score >= LOCAL_WORKSPACE_PATH_SUGGESTION_MIN_SIMILARITY)
+    .toSorted((a, b) => b.score - a.score || a.path.localeCompare(b.path))
+    .slice(0, LOCAL_WORKSPACE_READ_MAX_PATH_SUGGESTIONS)
+    .map((e) => e.path);
+}
+
+function diffEvidenceFields(evidence: WorkspacePathDiff, diff: string) {
+  return {
+    diff,
+    availability: evidence.availability,
+    reason: evidence.reason,
+    ...(evidence.reason === "rename_previous_path" ? { currentPath: evidence.currentPath } : {}),
+  };
 }
 
 async function searchRankedTerms(
@@ -535,15 +643,6 @@ async function searchRankedTerms(
   };
 }
 
-function diffEvidenceFields(evidence: WorkspacePathDiff, diff: string) {
-  return {
-    diff,
-    availability: evidence.availability,
-    reason: evidence.reason,
-    ...(evidence.reason === "rename_previous_path" ? { currentPath: evidence.currentPath } : {}),
-  };
-}
-
 function buildInvestigationTools(
   workspace: PinnedRepositoryReader,
   opts?: {
@@ -560,17 +659,11 @@ function buildInvestigationTools(
   const pathGate = opts?.pathGate ?? createAskPathGate();
   const evidenceLedger = opts?.evidenceLedger;
   const headSha = opts?.headSha ?? evidenceLedger?.headSha;
-  const readReviewThreads = opts?.reviewThreads;
   const seenReviewThreadPaths = new Set<string>();
   let searchTruncated = false;
-  const recordSearchTruncated = () => {
-    searchTruncated = true;
-  };
-  const checkoutCoverage = () => {
+  const checkoutCoverage = (): CheckoutCoverage => {
     const coverage = workspace.getCoverage();
-    return ((pinnedReturn: CheckoutCoverage) => pinnedReturn)(
-      searchTruncated ? { ...coverage, searchTruncated: true } : coverage,
-    );
+    return searchTruncated ? { ...coverage, searchTruncated: true } : coverage;
   };
   const spillPaths: string[] = [];
   const withReviewThreads = <T extends Record<string, unknown>>(
@@ -578,9 +671,9 @@ function buildInvestigationTools(
     path: string,
     window: { readonly start: number; readonly end: number },
   ) => {
-    if (readReviewThreads == null) return payload;
+    if (opts?.reviewThreads == null) return payload;
     const reviewThreads = reviewThreadField(
-      readReviewThreads(),
+      opts.reviewThreads(),
       path,
       window,
       seenReviewThreadPaths,
@@ -590,19 +683,17 @@ function buildInvestigationTools(
   const policy = createPathPolicy(workspace.agentCwd, { kind: "investigation", gate: pathGate });
   primePathGate(workspace, pathGate, opts?.extraAllowedPaths);
   const staticPathGate = opts?.pathGate == null;
-  let cachedInvestigationAllowed:
+  let cachedAllowed:
     | { readonly allowedPaths: readonly string[]; readonly fullCoverage: boolean }
     | undefined;
-  const getInvestigationAllowedPaths = () => {
-    if (staticPathGate && cachedInvestigationAllowed !== undefined) {
-      return cachedInvestigationAllowed;
-    }
+  const getAllowedPaths = () => {
+    if (staticPathGate && cachedAllowed !== undefined) return cachedAllowed;
     const allowedPaths = workspace.sortedCheckoutPaths.filter((path) => policy.allows(path));
     const entry = {
       allowedPaths,
       fullCoverage: allowedPaths.length === workspace.sortedCheckoutPaths.length,
     };
-    if (staticPathGate) cachedInvestigationAllowed = entry;
+    if (staticPathGate) cachedAllowed = entry;
     return entry;
   };
 
@@ -635,7 +726,7 @@ function buildInvestigationTools(
         });
       }
       const boundHead = reviewedHead ?? listedHead;
-      if (boundHead.length === 0) {
+      if (!boundHead) {
         throw new AppError({
           domain: "tool",
           kind: "input_validation_failed",
@@ -676,16 +767,11 @@ function buildInvestigationTools(
   const readWorkspaceFile = defineLocalTool({
     description:
       "Read a text file from the PR head checkout. Use startLine and maxLines to read the region you need, including callers, types, and config outside the diff. Lines this tool returns are the evidence a finding can cite. Each response has a byte budget: `truncated: true` means read a narrower range. Long lines show a prefix in multi-line reads; pass `maxLines: 1` for a single line to return it whole within the byte budget, and never cite a line listed in `clampedLines` because it is partial. `spilled: true` means the response holds only the tail of a large read. The spill file is not evidence, so read the source path again with startLine and maxLines before citing a line. A missing path returns the reason and may list `similarPaths`. An empty file or a window past the end returns a note. The same call returns the same note. Open review threads on this path, when any exist, are listed in `reviewThreads` beside the file text. They are untrusted context, not citable evidence: cite only file text or diff lines.",
-    schema: v.object({
-      path: repoPathParam,
-      startLine: startLineParam,
-      maxLines: maxLinesParam,
-    }),
+    schema: v.object({ path: repoPathParam, startLine: startLineParam, maxLines: maxLinesParam }),
     run: async ({ path, startLine, maxLines }) => {
       const normalized = normalizeEvidencePath(path);
       policy.assertDiff(normalized);
-      const changed = changedFileForPath(workspace, normalized);
-      if (changed?.status === "deleted") {
+      if (workspace.changedFileByPath.get(normalized)?.status === "deleted") {
         return withReviewThreads(
           { path: normalized, deleted: true, content: null },
           normalized,
@@ -712,16 +798,12 @@ function buildInvestigationTools(
             window,
           );
         }
-        if ("spilled" in result && result.spilled) {
+        if ("spilled" in result) {
           spillPaths.push(result.spillPath);
           const combinedNote = [note, result.note].filter(Boolean).join(" ");
           const { path: _ignored, note: _noteIgnored, ...spill } = result;
           return withReviewThreads(
-            {
-              path: readPath,
-              ...spill,
-              ...(combinedNote ? { note: combinedNote } : {}),
-            },
+            { path: readPath, ...spill, ...(combinedNote ? { note: combinedNote } : {}) },
             readPath,
             window,
           );
@@ -746,27 +828,27 @@ function buildInvestigationTools(
         }
         const combinedNote = [note, result.note].filter(Boolean).join(" ");
         return withReviewThreads(
-          {
-            path: readPath,
-            ...result,
-            ...(combinedNote ? { note: combinedNote } : {}),
-          },
+          { path: readPath, ...result, ...(combinedNote ? { note: combinedNote } : {}) },
           readPath,
           window,
         );
       };
 
+      const readOpts = {
+        maxFileBytes: limits.maxFileBytes,
+        maxResponseBytes: limits.readResponseBytes,
+        window: { startLine, maxLines },
+        ...(opts?.spillScope != null ? { spillScope: opts.spillScope } : {}),
+      };
+
       const respondToMissing = async () => {
         const resolved = findUnicodeEquivalentPath(normalized, workspace.sortedCheckoutPaths);
         if (resolved !== undefined && policy.allows(resolved)) {
-          const repairNote = `requested '${normalized}' not found byte-for-byte; resolved to unicode-equivalent '${resolved}'`;
-          const resolvedResult = await workspace.readFile(resolved, policy, {
-            maxFileBytes: limits.maxFileBytes,
-            maxResponseBytes: limits.readResponseBytes,
-            window: { startLine, maxLines },
-            ...(opts?.spillScope != null ? { spillScope: opts.spillScope } : {}),
-          });
-          return respondWithRead(resolved, resolvedResult, repairNote);
+          return respondWithRead(
+            resolved,
+            await workspace.readFile(resolved, policy, readOpts),
+            `requested '${normalized}' not found byte-for-byte; resolved to unicode-equivalent '${resolved}'`,
+          );
         }
         const similarPaths = suggestSimilarPaths(normalized, workspace.sortedCheckoutPaths, policy);
         return withReviewThreads(
@@ -782,18 +864,9 @@ function buildInvestigationTools(
         );
       };
 
-      if (!workspace.isPathInCheckout(normalized)) {
-        return respondToMissing();
-      }
-      const result = await workspace.readFile(normalized, policy, {
-        maxFileBytes: limits.maxFileBytes,
-        maxResponseBytes: limits.readResponseBytes,
-        window: { startLine, maxLines },
-        ...(opts?.spillScope != null ? { spillScope: opts.spillScope } : {}),
-      });
-      if (result.refused && result.refusalKind === "missing") {
-        return respondToMissing();
-      }
+      if (!workspace.isPathInCheckout(normalized)) return respondToMissing();
+      const result = await workspace.readFile(normalized, policy, readOpts);
+      if (result.refused && result.refusalKind === "missing") return respondToMissing();
       return respondWithRead(normalized, result);
     },
   });
@@ -816,8 +889,7 @@ function buildInvestigationTools(
     }),
     run: async ({ query, terms, maxResults: requestedMaxResults }) => {
       const maxResults = Math.min(requestedMaxResults, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
-      const { allowedPaths, fullCoverage } = getInvestigationAllowedPaths();
-      const pathsSearched = allowedPaths.length;
+      const { allowedPaths, fullCoverage } = getAllowedPaths();
       if (allowedPaths.length === 0) {
         return { matches: [], truncated: false, pathsSearched: 0, filesScanned: 0 };
       }
@@ -830,31 +902,29 @@ function buildInvestigationTools(
             maxOutputBytes: limits.searchMaxTotalBytes,
             allowedPaths,
           },
-          { recordSearchTruncated, checkoutCoverage },
+          {
+            recordSearchTruncated: () => {
+              searchTruncated = true;
+            },
+            checkoutCoverage,
+          },
         );
       }
-      const result = fullCoverage
-        ? await workspace.grepLiteral({
-            query,
-            maxResults,
-            maxOutputBytes: limits.searchMaxTotalBytes,
-          })
-        : await workspace.grepLiteral({
-            query,
-            maxResults,
-            maxOutputBytes: limits.searchMaxTotalBytes,
-            paths: allowedPaths,
-          });
+      const result = await workspace.grepLiteral({
+        query,
+        maxResults,
+        maxOutputBytes: limits.searchMaxTotalBytes,
+        ...(fullCoverage ? {} : { paths: allowedPaths }),
+      });
       const truncated = result.truncated || result.matches.length > maxResults;
-      if (truncated) recordSearchTruncated();
-      const matchedFiles = new Set(result.matches.map((match) => match.path));
+      if (truncated) searchTruncated = true;
       const coverage = checkoutCoverage();
       const warning = truncated ? coverageWarning(coverage) : undefined;
       return {
         matches: result.matches.slice(0, maxResults),
         truncated,
-        pathsSearched,
-        filesScanned: matchedFiles.size,
+        pathsSearched: allowedPaths.length,
+        filesScanned: new Set(result.matches.map((m) => m.path)).size,
         ...(truncated ? { coverage, ...(warning ? { warning } : {}) } : {}),
       };
     },
@@ -874,12 +944,17 @@ function buildInvestigationTools(
         "response byte budget exceeded",
       );
       if (evidenceLedger && headSha && capped.content.length > 0) {
-        recordDiffEvidence(evidenceLedger, {
-          path: normalized,
-          headSha,
-          tool: "getWorkspaceDiff",
-          diff: capped.content,
-        });
+        const contentHash = hashNormalizedLineText(capped.content);
+        for (const [startLine, endLine] of parseCommentableRightLineRanges(capped.content)) {
+          evidenceLedger.record({
+            path: normalized,
+            startLine,
+            endLine,
+            contentHash,
+            headSha,
+            tool: "getWorkspaceDiff",
+          });
+        }
       }
       return withReviewThreads(
         {
@@ -902,8 +977,7 @@ function buildInvestigationTools(
     run: async ({ path }) => {
       const normalized = normalizeEvidencePath(path);
       policy.assertDiff(normalized);
-      const changed = changedFileForPath(workspace, normalized);
-      if (changed?.status === "deleted") {
+      if (workspace.changedFileByPath.get(normalized)?.status === "deleted") {
         return { path: normalized, deleted: true, blame: null };
       }
       if (!workspace.isPathInCheckout(normalized)) {
@@ -925,9 +999,8 @@ function buildInvestigationTools(
           blame: null,
         };
       }
-      const blame = redactPorcelainBlame(await workspace.getBlameForPath(normalized));
       const capped = capTextOutput(
-        blame,
+        redactPorcelainBlame(await workspace.getBlameForPath(normalized)),
         limits.diffResponseBytes,
         "response byte budget exceeded",
       );
@@ -954,11 +1027,10 @@ function buildInvestigationTools(
     }),
     run: async ({ name, maxResults }) => {
       const status = workspace.getSymbolIndexStatus();
-      const matches = workspace.lookupSymbol(name, maxResults);
       return {
         name,
         available: status.available,
-        matches,
+        matches: workspace.lookupSymbol(name, maxResults),
         ...(status.available ? {} : { reason: "Symbol index unavailable for this workspace." }),
         reminder: "Call readWorkspaceFile before citing any match.",
       };
@@ -977,7 +1049,7 @@ function buildInvestigationTools(
       maxResults: v.optional(maxResultsParam, 20),
     }),
     run: async ({ query, maxResults }) => {
-      const { allowedPaths, fullCoverage } = getInvestigationAllowedPaths();
+      const { allowedPaths, fullCoverage } = getAllowedPaths();
       return workspace.findFiles({
         query,
         maxResults,
@@ -986,73 +1058,92 @@ function buildInvestigationTools(
     },
   });
 
-  const tools: Record<string, LocalTool> = {
-    listChangedFiles,
-    readWorkspaceFile,
-    searchWorkspace,
-    findFiles,
-    getWorkspaceDiff,
-    getWorkspaceBlame,
-    resolveSymbol,
-  };
-  return ((pinnedReturn: {
-    piTools: PiTool[];
-    executors: Record<string, AgentRunnerToolExecutor>;
-    disposeSpillFiles: () => Promise<readonly string[]>;
-    checkoutCoverage: () => CheckoutCoverage;
-  }) => pinnedReturn)({
-    ...defineToolset(tools),
+  return {
+    ...defineToolset({
+      listChangedFiles,
+      readWorkspaceFile,
+      searchWorkspace,
+      findFiles,
+      getWorkspaceDiff,
+      getWorkspaceBlame,
+      resolveSymbol,
+    }),
     checkoutCoverage,
     disposeSpillFiles: async () => {
       const paths = spillPaths.splice(0, spillPaths.length);
-      const outcomes = await Promise.allSettled(
-        paths.map((spillPath) => disposeSpillFile(spillPath)),
-      );
-      return paths.filter((_, index) => outcomes[index]?.status === "rejected");
+      const outcomes = await Promise.allSettled(paths.map((p) => disposeSpillFile(p)));
+      return paths.filter((_, i) => outcomes[i]?.status === "rejected");
     },
-  });
-}
-
-const workspaceExecutionModes = new Map<string, "sequential">();
-export function workspaceToolExecutionMode(name: string) {
-  return ((pinnedReturn: "sequential" | undefined) => pinnedReturn)(
-    workspaceExecutionModes.get(name),
-  );
-}
-
-export function defineToolset(tools: Record<string, LocalTool>, mode?: "sequential") {
-  if (mode) for (const name of Object.keys(tools)) workspaceExecutionModes.set(name, mode);
-  return {
-    piTools: Object.entries(tools).map(([name, tool]) => toPiTool(name, tool)),
-    executors: Object.fromEntries(
-      Object.entries(tools).map(([name, tool]) => [name, toExecutor(name, tool)]),
-    ),
   };
 }
 
-const VERIFICATION_SEARCH_CHECK_CONCURRENCY = 64;
+const workspaceExecutionModes = new Map<string, "sequential">();
+
+export function workspaceToolExecutionMode(name: string): "sequential" | undefined {
+  return workspaceExecutionModes.get(name);
+}
+
+export function defineToolset<K extends string>(
+  tools: Record<K, LocalTool>,
+  mode?: "sequential",
+): { readonly piTools: PiTool[]; readonly executors: Record<K, AgentRunnerToolExecutor> } {
+  if (mode) for (const name of Object.keys(tools)) workspaceExecutionModes.set(name, mode);
+  const entries = Object.entries(tools) as [K, LocalTool][];
+  return {
+    piTools: entries.map(([name, tool]) => toPiTool(name, tool)),
+    executors: Object.fromEntries(
+      entries.map(([name, tool]) => [name, toExecutor(name, tool)]),
+    ) as Record<K, AgentRunnerToolExecutor>,
+  };
+}
+
+function buildSimpleReadAndDiffTools(
+  workspace: RepositoryReader,
+  policy: PathPolicy,
+  descriptions: { readonly read: string; readonly diff: string },
+) {
+  const readWorkspaceFile = defineLocalTool({
+    description: descriptions.read,
+    schema: v.object({ path: repoPathParam, startLine: startLineParam, maxLines: maxLinesParam }),
+    run: async ({ path, startLine, maxLines }) => {
+      const result = await workspace.readFile(path, policy, {
+        maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
+        maxResponseBytes: LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
+        window: { startLine, maxLines },
+      });
+      return result.refused ? { path, refused: true, reason: result.reason } : { path, ...result };
+    },
+  });
+  const getWorkspaceDiff = defineLocalTool({
+    description: descriptions.diff,
+    schema: v.object({ path: repoPathParam }),
+    run: async ({ path }) => {
+      const rel = policy.assertDiff(path);
+      const evidence = await workspace.getDiffForPath(rel);
+      return { path: rel, ...diffEvidenceFields(evidence, evidence.diff) };
+    },
+  });
+  return { readWorkspaceFile, getWorkspaceDiff };
+}
 
 function buildVerificationTools(workspace: PinnedRepositoryReader) {
-  const root = workspace.agentCwd;
-  const policy = createPathPolicy(root, { kind: "verification" });
+  const policy = createPathPolicy(workspace.agentCwd, { kind: "verification" });
   let cachedSearchPaths:
     | Promise<{ readonly allowedPaths: readonly string[]; readonly filteredCount: number }>
     | undefined;
-  const getVerificationSearchPaths = async () => {
+  const getSearchPaths = async () => {
     if (cachedSearchPaths) return cachedSearchPaths;
     const pending = (async () => {
       const all = workspace.sortedCheckoutPaths;
       const allowedPaths: string[] = [];
       let filteredCount = 0;
-      for (let offset = 0; offset < all.length; offset += VERIFICATION_SEARCH_CHECK_CONCURRENCY) {
-        const chunk = all.slice(offset, offset + VERIFICATION_SEARCH_CHECK_CONCURRENCY);
-        const results = await Promise.all(chunk.map((path) => policy.allowsSearch(path)));
-        for (let i = 0; i < chunk.length; i += 1) {
-          const entry = chunk[i];
-          if (entry === undefined) continue;
+      for (let offset = 0; offset < all.length; offset += 64) {
+        const chunk = all.slice(offset, offset + 64);
+        const results = await Promise.all(chunk.map((p) => policy.allowsSearch(p)));
+        chunk.forEach((entry, i) => {
           if (results[i]) allowedPaths.push(entry);
           else filteredCount += 1;
-        }
+        });
       }
       return { allowedPaths, filteredCount };
     })();
@@ -1064,53 +1155,27 @@ function buildVerificationTools(workspace: PinnedRepositoryReader) {
       throw error;
     }
   };
-  const readWorkspaceFile = defineLocalTool({
-    description:
-      "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive and control paths return `refused` with a reason.",
-    schema: v.object({
-      path: repoPathParam,
-      startLine: startLineParam,
-      maxLines: maxLinesParam,
-    }),
-    run: async ({ path, startLine, maxLines }) => {
-      const result = await workspace.readFile(path, policy, {
-        maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
-        maxResponseBytes: LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
-        window: { startLine, maxLines },
-      });
-      if (result.refused) {
-        return { path, refused: true, reason: result.reason };
-      }
-      return { path, ...result };
-    },
+  const { readWorkspaceFile, getWorkspaceDiff } = buildSimpleReadAndDiffTools(workspace, policy, {
+    read: "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive and control paths return `refused` with a reason.",
+    diff: "Return the pull request's base-to-head unified diff for one path, as GitHub reports it. `availability` is `available`, `unchanged`, or `unavailable`, and `reason` says why the diff is missing or partial. An empty `diff` does not prove the path is unchanged. `unchanged` means the changed-file list is complete and does not include the path.",
   });
-
   const searchWorkspace = defineLocalTool({
     description:
       "Search the pull request's repository view for literal text, matched case-sensitively. Sensitive and control paths are left out, and `filtered: true` says some matches were removed. `truncated: true` means more matches exist, so search for more specific text.",
-    schema: v.object({
-      query: literalQueryParam,
-      maxResults: v.optional(maxResultsParam, 20),
-    }),
-    run: async ({ query, maxResults: requestedMaxResults }) => {
-      const maxResults = Math.min(requestedMaxResults, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
-      const { allowedPaths, filteredCount } = await getVerificationSearchPaths();
+    schema: v.object({ query: literalQueryParam, maxResults: v.optional(maxResultsParam, 20) }),
+    run: async ({ query, maxResults: requested }) => {
+      const maxResults = Math.min(requested, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
+      const { allowedPaths, filteredCount } = await getSearchPaths();
       const fullCoverage = allowedPaths.length === workspace.sortedCheckoutPaths.length;
       const result =
         allowedPaths.length === 0
           ? { matches: [], truncated: false }
-          : fullCoverage
-            ? await workspace.grepLiteral({
-                query,
-                maxResults,
-                maxOutputBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
-              })
-            : await workspace.grepLiteral({
-                query,
-                maxResults,
-                maxOutputBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
-                paths: allowedPaths,
-              });
+          : await workspace.grepLiteral({
+              query,
+              maxResults,
+              maxOutputBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
+              ...(fullCoverage ? {} : { paths: allowedPaths }),
+            });
       if (filteredCount > 0) {
         logDebug("verification_search_matches_filtered", {
           filteredCount,
@@ -1124,80 +1189,42 @@ function buildVerificationTools(workspace: PinnedRepositoryReader) {
       };
     },
   });
-
-  const getWorkspaceDiff = defineLocalTool({
-    description:
-      "Return the pull request's base-to-head unified diff for one path, as GitHub reports it. `availability` is `available`, `unchanged`, or `unavailable`, and `reason` says why the diff is missing or partial. An empty `diff` does not prove the path is unchanged. `unchanged` means the changed-file list is complete and does not include the path.",
-    schema: v.object({ path: repoPathParam }),
-    run: async ({ path }) => {
-      const rel = policy.assertDiff(path);
-      const evidence = await workspace.getDiffForPath(rel);
-      return { path: rel, ...diffEvidenceFields(evidence, evidence.diff) };
-    },
-  });
-
   return defineToolset({ readWorkspaceFile, searchWorkspace, getWorkspaceDiff });
 }
 
 function buildTriageReadTools(workspace: RepositoryReader) {
-  const root = workspace.agentCwd;
-  const policy = createPathPolicy(root, { kind: "triage" });
-  const readWorkspaceFile = defineLocalTool({
-    description:
-      "Read a text file from the writable PR checkout, including edits made earlier in this run. Use startLine and maxLines for long files. Sensitive and control paths return `refused` with a reason.",
-    schema: v.object({
-      path: repoPathParam,
-      startLine: startLineParam,
-      maxLines: maxLinesParam,
-    }),
-    run: async ({ path, startLine, maxLines }) => {
-      const result = await workspace.readFile(path, policy, {
-        maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
-        maxResponseBytes: LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
-        window: { startLine, maxLines },
-      });
-      if (result.refused) {
-        return { path, refused: true, reason: result.reason };
-      }
-      return { path, ...result };
-    },
+  const policy = createPathPolicy(workspace.agentCwd, { kind: "triage" });
+  const { readWorkspaceFile, getWorkspaceDiff } = buildSimpleReadAndDiffTools(workspace, policy, {
+    read: "Read a text file from the writable PR checkout, including edits made earlier in this run. Use startLine and maxLines for long files. Sensitive and control paths return `refused` with a reason.",
+    diff: 'Return uncommitted changes for one file in the writable checkout. Tracked edits use `git diff HEAD`. A new untracked file is an available diff of that file. `availability: "unchanged"` means the tracked file matches the PR head.',
   });
-
   const searchWorkspace = defineLocalTool({
     description:
       "Search the writable PR checkout for literal text with git grep. Sensitive and control paths are left out, and `filtered: true` says some matches were removed. `truncated: true` means more matches exist, so search for more specific text.",
-    schema: v.object({
-      query: literalQueryParam,
-      maxResults: v.optional(maxResultsParam, 20),
-    }),
+    schema: v.object({ query: literalQueryParam, maxResults: v.optional(maxResultsParam, 20) }),
     run: async ({ query, maxResults }) => {
       const result = await workspace.grepLiteral({
         query,
         maxResults: Number.MAX_SAFE_INTEGER,
         maxOutputBytes: LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
       });
-      const allowedPathCache = new Map<string, Promise<boolean>>();
+      const allowedCache = new Map<string, Promise<boolean>>();
       const matches: Array<{ path: string; line: number; text: string }> = [];
       let filteredCount = 0;
       for (const match of result.matches) {
-        const rawPath = match.path;
-        const normalizedPath = normalizeRepoRelativePath(rawPath);
-        let allowed = allowedPathCache.get(normalizedPath);
+        const normalizedPath = normalizeRepoRelativePath(match.path);
+        let allowed = allowedCache.get(normalizedPath);
         if (!allowed) {
           allowed = policy.allowsSearch(normalizedPath);
-          allowedPathCache.set(normalizedPath, allowed);
+          allowedCache.set(normalizedPath, allowed);
         }
         if (!(await allowed)) {
           filteredCount += 1;
           continue;
         }
-        const lineNumber = match.line;
-        if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-        matches.push({
-          path: normalizedPath,
-          line: lineNumber,
-          text: match.text,
-        });
+        if (Number.isInteger(match.line) && match.line >= 1) {
+          matches.push({ path: normalizedPath, line: match.line, text: match.text });
+        }
       }
       if (filteredCount > 0) {
         logDebug("triage_search_matches_filtered", {
@@ -1212,18 +1239,6 @@ function buildTriageReadTools(workspace: RepositoryReader) {
       };
     },
   });
-
-  const getWorkspaceDiff = defineLocalTool({
-    description:
-      'Return uncommitted changes for one file in the writable checkout. Tracked edits use `git diff HEAD`. A new untracked file is an available diff of that file. `availability: "unchanged"` means the tracked file matches the PR head.',
-    schema: v.object({ path: repoPathParam }),
-    run: async ({ path }) => {
-      const rel = policy.assertDiff(path);
-      const evidence = await workspace.getDiffForPath(rel);
-      return { path: rel, ...diffEvidenceFields(evidence, evidence.diff) };
-    },
-  });
-
   return defineToolset({ readWorkspaceFile, searchWorkspace, getWorkspaceDiff });
 }
 
@@ -1235,7 +1250,7 @@ export function buildWorkspaceTools(
   params:
     | { readonly profile: "verification"; readonly reader: PinnedRepositoryReader }
     | { readonly profile: "triage"; readonly reader: RepositoryReader },
-): ReturnType<typeof defineToolset>;
+): ReturnType<typeof buildVerificationTools>;
 export function buildWorkspaceTools(
   workspace:
     | PinnedRepositoryReader
@@ -1243,9 +1258,10 @@ export function buildWorkspaceTools(
     | { readonly profile: "triage"; readonly reader: RepositoryReader },
   opts?: Parameters<typeof buildInvestigationTools>[1],
 ) {
-  if ("profile" in workspace)
+  if ("profile" in workspace) {
     return workspace.profile === "verification"
       ? buildVerificationTools(workspace.reader)
       : buildTriageReadTools(workspace.reader);
+  }
   return buildInvestigationTools(workspace, opts);
 }

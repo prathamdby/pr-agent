@@ -1,45 +1,43 @@
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative, resolve, sep } from "node:path";
 import {
   botGitPerson,
   buildTriageCommitAttribution,
   formatCoAuthoredByTrailer,
   type GitPerson,
   type TriageCommitAttribution,
-} from "../agent/triage/commitAttribution.ts";
-import {
-  createWritableRepositoryReader,
-  runWorkspaceGit,
-  assertWorkspacePath,
-  type RepositoryReader,
-} from "./repositoryReader.ts";
-import { lstat, mkdir, realpath } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
-import type { BotIdentity } from "../github/appAuth.ts";
+} from "../agent/triage/triagePolicy.ts";
+import { isTriageControlPath, normalizeRepoRelativePath } from "../agent/triage/triagePolicy.ts";
 import { AppError, isAppError } from "../errors/appError.ts";
+import type { BotIdentity } from "../github/appAuth.ts";
 import {
+  LOCAL_WORKSPACE_CLONE_TIMEOUT_MS,
+  LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
+  LOCAL_WORKSPACE_MAX_FETCH_BYTES,
+  LOCAL_WORKSPACE_MIN_FREE_SPACE_BYTES,
   SENSITIVE_PATH_PATTERNS,
   TRIAGE_COMMIT_BODY_MAX_BULLETS,
   TRIAGE_COMMIT_MAX_FILES,
   TRIAGE_COMMIT_SUBJECT_MAX_CHARS,
   TRIAGE_COMMIT_TYPES,
   TRIAGE_MAX_COMMIT_DIFF_LINES,
-  LOCAL_WORKSPACE_CLONE_TIMEOUT_MS,
-  LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
-  LOCAL_WORKSPACE_MAX_FETCH_BYTES,
-  LOCAL_WORKSPACE_MIN_FREE_SPACE_BYTES,
 } from "../settings/index.ts";
-import {
-  isTriageControlPath,
-  normalizeRepoRelativePath,
-} from "../agent/triage/triageWritePolicy.ts";
 import { cleanupStaleLocalPrWorkspaces, stripWorkspaceSymlinks } from "./localPrWorkspace.ts";
-import { enforceObjectStoreByteCap } from "./objectStoreBytes.ts";
+import {
+  assertWorkspacePath,
+  createWritableRepositoryReader,
+  runWorkspaceGit,
+  type RepositoryReader,
+} from "./repositoryReader.ts";
 import {
   allocateWorkspaceResource,
-  WRITABLE_WORKSPACE_ROOT_PREFIX,
-  assertGitSha,
   assertGitRepoPart,
+  createGitCredentialFiles,
+  assertGitSha,
+  enforceObjectStoreByteCap,
   ensureWorkspaceFreeSpaceAfterSweep,
+  WRITABLE_WORKSPACE_ROOT_PREFIX,
 } from "./workspaceResource.ts";
 
 export type CommitArgs = {
@@ -86,16 +84,14 @@ type WritablePrCheckoutParams = {
   readonly maxFetchBytes?: number;
 };
 
-function gitPersonHasForbiddenChars(value: string) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    value.includes("\r") || value.includes("\n") || value.includes("\0"),
-  );
-}
+const COMMIT_SUBJECT_RE = new RegExp(`^(${TRIAGE_COMMIT_TYPES.join("|")}): ([^A-Z].*)$`);
+
+const hasBadPersonChars = (s: string) => s.includes("<") || s.includes(">") || /[\r\n\0]/.test(s);
 
 function validateGitPerson(person: GitPerson, field: string) {
   const name = person.name.trim();
   const email = person.email.trim();
-  if (!name || name.includes("<") || name.includes(">") || gitPersonHasForbiddenChars(name)) {
+  if (!name || hasBadPersonChars(name)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "commit_identity_invalid",
@@ -103,12 +99,7 @@ function validateGitPerson(person: GitPerson, field: string) {
       context: { field },
     });
   }
-  if (
-    !email.includes("@") ||
-    email.includes("<") ||
-    email.includes(">") ||
-    gitPersonHasForbiddenChars(email)
-  ) {
+  if (!email.includes("@") || hasBadPersonChars(email)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "commit_identity_invalid",
@@ -140,8 +131,8 @@ function assertHeadRef(value: string) {
   }
 }
 
-function validateSubject(subject: string) {
-  if (subject.length > TRIAGE_COMMIT_SUBJECT_MAX_CHARS) {
+export function buildCommitCommandArgs(args: CommitArgs): readonly string[] {
+  if (args.subject.length > TRIAGE_COMMIT_SUBJECT_MAX_CHARS) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "commit_subject_too_long",
@@ -149,123 +140,90 @@ function validateSubject(subject: string) {
       context: { maxChars: TRIAGE_COMMIT_SUBJECT_MAX_CHARS },
     });
   }
-  if (subject.endsWith(".")) {
+  if (args.subject.endsWith(".")) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "commit_subject_trailing_period",
       message: "Commit subject must not end with a period",
     });
   }
-  const types = TRIAGE_COMMIT_TYPES.join("|");
-  const match = new RegExp(`^(${types}): ([^A-Z].*)$`).exec(subject);
-  if (!match) {
+  if (!COMMIT_SUBJECT_RE.test(args.subject)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "commit_subject_invalid",
       message: "Commit subject does not match the triage commit contract",
     });
   }
-}
-
-function validateBody(body: readonly string[] | undefined) {
-  if (!body || body.length === 0)
-    return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
-  if (body.length > TRIAGE_COMMIT_BODY_MAX_BULLETS) {
-    throw new AppError({
-      domain: "pr_workspace",
-      kind: "commit_body_too_many_bullets",
-      message: `Commit body accepts at most ${TRIAGE_COMMIT_BODY_MAX_BULLETS} bullets`,
-      context: { maxBullets: TRIAGE_COMMIT_BODY_MAX_BULLETS },
-    });
+  let body: string | undefined;
+  if (args.body && args.body.length > 0) {
+    if (args.body.length > TRIAGE_COMMIT_BODY_MAX_BULLETS) {
+      throw new AppError({
+        domain: "pr_workspace",
+        kind: "commit_body_too_many_bullets",
+        message: `Commit body accepts at most ${TRIAGE_COMMIT_BODY_MAX_BULLETS} bullets`,
+        context: { maxBullets: TRIAGE_COMMIT_BODY_MAX_BULLETS },
+      });
+    }
+    for (const line of args.body) {
+      if (!line.startsWith("- ")) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "commit_body_invalid_prefix",
+          message: "Commit body lines must start with '- '",
+        });
+      }
+      if (line.endsWith(".")) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "commit_body_trailing_period",
+          message: "Commit body bullets must not end with a period",
+        });
+      }
+      if (!/^[A-Z]/.test(line.slice(2).trim().split(/\s+/, 1)[0] ?? "")) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "commit_body_capitalization",
+          message: "Commit body bullet first word must be capitalized",
+        });
+      }
+    }
+    body = args.body.join("\n");
   }
-  for (const line of body) {
-    if (!line.startsWith("- ")) {
-      throw new AppError({
-        domain: "pr_workspace",
-        kind: "commit_body_invalid_prefix",
-        message: "Commit body lines must start with '- '",
-      });
-    }
-    if (line.endsWith(".")) {
-      throw new AppError({
-        domain: "pr_workspace",
-        kind: "commit_body_trailing_period",
-        message: "Commit body bullets must not end with a period",
-      });
-    }
-    const firstWord = line.slice(2).trim().split(/\s+/, 1)[0] ?? "";
-    if (!/^[A-Z]/.test(firstWord)) {
-      throw new AppError({
-        domain: "pr_workspace",
-        kind: "commit_body_capitalization",
-        message: "Commit body bullet first word must be capitalized",
-      });
-    }
-  }
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(body.join("\n"));
-}
-
-export function buildCommitCommandArgs(args: CommitArgs) {
-  validateSubject(args.subject);
-  const body = validateBody(args.body);
   const coAuthors = args.coAuthoredBy ?? [];
-  for (const person of coAuthors) {
-    validateGitPerson(person, "coAuthoredBy");
-  }
-  const trailerBlock =
-    coAuthors.length === 0
-      ? undefined
-      : coAuthors.map((person) => formatCoAuthoredByTrailer(person)).join("\n");
-  let messageBody: string | undefined;
-  if (body != null && trailerBlock != null) {
-    messageBody = `${body}\n\n${trailerBlock}`;
-  } else if (body != null) {
-    messageBody = body;
-  } else if (trailerBlock != null) {
-    messageBody = trailerBlock;
-  }
-  return ((pinnedReturn: readonly string[]) => pinnedReturn)(
-    messageBody == null
-      ? ["commit", "-n", "-m", args.subject]
-      : ["commit", "-n", "-m", args.subject, "-m", messageBody],
-  );
+  for (const person of coAuthors) validateGitPerson(person, "coAuthoredBy");
+  const trailers =
+    coAuthors.length > 0 ? coAuthors.map(formatCoAuthoredByTrailer).join("\n") : undefined;
+  const messageBody =
+    [body, trailers].filter((part): part is string => part != null).join("\n\n") || undefined;
+  return messageBody == null
+    ? ["commit", "-n", "-m", args.subject]
+    : ["commit", "-n", "-m", args.subject, "-m", messageBody];
 }
 
-export function gitIdentityEnv(person: GitPerson) {
+export function gitIdentityEnv(person: GitPerson): Record<string, string> {
   validateGitPerson(person, "person");
-  return ((pinnedReturn: Record<string, string>) => pinnedReturn)({
+  return {
     GIT_AUTHOR_NAME: person.name,
     GIT_AUTHOR_EMAIL: person.email,
     GIT_COMMITTER_NAME: person.name,
     GIT_COMMITTER_EMAIL: person.email,
-  });
+  };
 }
 
-function isBlockedCommitPath(canonicalPath: string) {
+function isBlockedCommitPath(canonicalPath: string): boolean {
   const normalized = normalizeRepoRelativePath(canonicalPath);
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    normalized.split("/").some((segment) => segment.toLowerCase() === ".git") ||
-      SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(normalized)) ||
-      isTriageControlPath(normalized),
+  return (
+    normalized.split("/").some((s) => s.toLowerCase() === ".git") ||
+    SENSITIVE_PATH_PATTERNS.some((p) => p.test(normalized)) ||
+    isTriageControlPath(normalized)
   );
 }
 
-async function lstatOrNull(candidatePath: string) {
-  return ((pinnedReturn: Awaited<ReturnType<typeof lstat>> | null) => pinnedReturn)(
-    await lstat(candidatePath).catch((error: unknown) => {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        (error.code === "ENOENT" || error.code === "ENOTDIR")
-      ) {
-        return null;
-      }
-      throw error;
-    }),
-  );
-}
-
-async function validateCommitFile(root: string, realRoot: string, requestedPath: string) {
+async function validateCommitFile(
+  root: string,
+  realRoot: string,
+  requestedPath: string,
+): Promise<{ path: string; missing: boolean }> {
   if (requestedPath.includes("\0")) {
     throw new AppError({
       domain: "pr_workspace",
@@ -276,7 +234,7 @@ async function validateCommitFile(root: string, realRoot: string, requestedPath:
   }
   const fullPath = assertWorkspacePath(root, requestedPath);
   const canonicalPath = relative(root, fullPath).replace(/\\/g, "/");
-  if (canonicalPath.length === 0 || canonicalPath === ".") {
+  if (!canonicalPath || canonicalPath === ".") {
     throw new AppError({
       domain: "pr_workspace",
       kind: "path_traversal",
@@ -297,11 +255,19 @@ async function validateCommitFile(root: string, realRoot: string, requestedPath:
   let deepestExistingPath = root;
   let deepestExistingDepth = 0;
   let leafEntry: Awaited<ReturnType<typeof lstat>> | null = null;
-
-  for (let index = 0; index < segments.length; index += 1) {
-    const segmentPath = resolve(root, ...segments.slice(0, index + 1));
-    const entry = await lstatOrNull(segmentPath);
-    if (entry == null) break;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segPath = resolve(root, ...segments.slice(0, i + 1));
+    const entry = await lstat(segPath).catch((error: unknown) => {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "ENOENT" || error.code === "ENOTDIR")
+      ) {
+        return null;
+      }
+      throw error;
+    });
+    if (!entry) break;
     if (entry.isSymbolicLink()) {
       throw new AppError({
         domain: "pr_workspace",
@@ -310,24 +276,19 @@ async function validateCommitFile(root: string, realRoot: string, requestedPath:
         context: { path: canonicalPath },
       });
     }
-    deepestExistingPath = segmentPath;
-    deepestExistingDepth = index + 1;
-    if (index === segments.length - 1) {
-      leafEntry = entry;
-    }
+    deepestExistingPath = segPath;
+    deepestExistingDepth = i + 1;
+    if (i === segments.length - 1) leafEntry = entry;
   }
 
-  if (leafEntry != null) {
-    if (!leafEntry.isFile()) {
-      throw new AppError({
-        domain: "pr_workspace",
-        kind: "path_traversal",
-        message: `commitFix only accepts regular file paths: ${canonicalPath}`,
-        context: { path: canonicalPath },
-      });
-    }
+  if (leafEntry && !leafEntry.isFile()) {
+    throw new AppError({
+      domain: "pr_workspace",
+      kind: "path_traversal",
+      message: `commitFix only accepts regular file paths: ${canonicalPath}`,
+      context: { path: canonicalPath },
+    });
   }
-
   const realDeepest = await realpath(deepestExistingPath);
   if (realDeepest !== realRoot && !realDeepest.startsWith(realRoot + sep)) {
     throw new AppError({
@@ -337,34 +298,27 @@ async function validateCommitFile(root: string, realRoot: string, requestedPath:
       context: { path: canonicalPath },
     });
   }
-
-  const realRelativeBase = relative(realRoot, realDeepest).replace(/\\/g, "/");
-  const missingSuffix = segments.slice(deepestExistingDepth);
-  const resolvedCanonicalPath = [
-    ...(realRelativeBase.length > 0 ? [realRelativeBase] : []),
-    ...missingSuffix,
+  const realRel = relative(realRoot, realDeepest).replace(/\\/g, "/");
+  const resolvedCanonical = [
+    ...(realRel ? [realRel] : []),
+    ...segments.slice(deepestExistingDepth),
   ].join("/");
-
-  if (isBlockedCommitPath(resolvedCanonicalPath)) {
+  if (isBlockedCommitPath(resolvedCanonical)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "sensitive_path",
-      message: `commitFix blocked sensitive path "${resolvedCanonicalPath}"`,
-      context: { path: resolvedCanonicalPath },
+      message: `commitFix blocked sensitive path "${resolvedCanonical}"`,
+      context: { path: resolvedCanonical },
     });
   }
-
-  return ((pinnedReturn: { path: string; missing: boolean }) => pinnedReturn)({
-    path: resolvedCanonicalPath,
-    missing: leafEntry == null,
-  });
+  return { path: resolvedCanonical, missing: leafEntry == null };
 }
 
 async function validateFiles(
   root: string,
   files: readonly string[],
   git: (args: readonly string[]) => Promise<{ stdout: string }>,
-) {
+): Promise<readonly string[]> {
   if (files.length === 0) {
     throw new AppError({
       domain: "pr_workspace",
@@ -403,33 +357,13 @@ async function validateFiles(
       }
     }
   }
-  return ((pinnedReturn: readonly string[]) => pinnedReturn)(validated);
-}
-
-function changedLineCount(diff: string) {
-  return ((pinnedReturn: number) => pinnedReturn)(
-    diff
-      .split("\n")
-      .filter((line) => /^[+-]/.test(line) && !line.startsWith("+++") && !line.startsWith("---"))
-      .length,
-  );
-}
-
-function classifyPushError(error: unknown): never {
-  const stderr = isAppError(error) ? error.context.stderr : undefined;
-  if (
-    typeof stderr === "string" &&
-    /non-fast-forward|fetch first|stale info|rejected/i.test(stderr)
-  ) {
-    throw new StaleHeadPushError();
-  }
-  throw error;
+  return validated;
 }
 
 export async function withWritablePrCheckout<T>(
   params: WritablePrCheckoutParams,
   fn: (checkout: WritablePrCheckout) => Promise<T>,
-) {
+): Promise<T> {
   const { owner, repo, headRef, headSha, installationToken, botIdentity } = params;
   assertGitRepoPart(owner, "owner");
   assertGitRepoPart(repo, "repo");
@@ -445,13 +379,13 @@ export async function withWritablePrCheckout<T>(
   const resource = await allocateWorkspaceResource({
     prefix: WRITABLE_WORKSPACE_ROOT_PREFIX,
     installationToken,
+    createCredentials: createGitCredentialFiles,
   });
   try {
-    const rootDir = resource.rootDir;
-    const credentials = resource.credentials;
-    const dir = join(rootDir, "checkout");
+    const dir = join(resource.rootDir, "checkout");
     const remoteUrl = params.remoteUrlOverride ?? `https://github.com/${owner}/${repo}.git`;
     const maxFetchBytes = params.maxFetchBytes ?? LOCAL_WORKSPACE_MAX_FETCH_BYTES;
+    const objectsDir = join(dir, ".git", "objects");
     const committed: { sha: string; subject: string; diff: string }[] = [];
     const defaultAttribution =
       params.commitAttribution ?? buildTriageCommitAttribution({ botIdentity, triggerer: null });
@@ -465,13 +399,10 @@ export async function withWritablePrCheckout<T>(
       runWorkspaceGit(args, {
         cwd: dir,
         timeoutMs,
-        askpass: credentials.askpass,
-        tokenFile: credentials.tokenFile,
+        askpass: resource.credentials.askpass,
+        tokenFile: resource.credentials.tokenFile,
         extraEnv,
-        objectStoreByteLimit: {
-          objectsDir: join(dir, ".git", "objects"),
-          maxBytes: maxFetchBytes,
-        },
+        objectStoreByteLimit: { objectsDir, maxBytes: maxFetchBytes },
         redactSecrets: [installationToken],
       });
 
@@ -489,9 +420,9 @@ export async function withWritablePrCheckout<T>(
       ],
       LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
     );
-    await enforceObjectStoreByteCap(join(dir, ".git", "objects"), maxFetchBytes);
+    await enforceObjectStoreByteCap(objectsDir, maxFetchBytes);
     await git(["checkout", "-f", "FETCH_HEAD"], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
-    await enforceObjectStoreByteCap(join(dir, ".git", "objects"), maxFetchBytes);
+    await enforceObjectStoreByteCap(objectsDir, maxFetchBytes);
     const { stdout: fetchedHead } = await git(["rev-parse", "HEAD"]);
     if (fetchedHead.trim().toLowerCase() !== headSha.toLowerCase()) {
       throw new AppError({
@@ -504,33 +435,29 @@ export async function withWritablePrCheckout<T>(
     await stripWorkspaceSymlinks(dir);
     await git(["config", "user.name", botPerson.name], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
     await git(["config", "user.email", botPerson.email], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
-    const checkout: WritablePrCheckout = {
+
+    return await fn({
       dir,
-      reader: createWritableRepositoryReader(dir, {
-        objectsDir: join(dir, ".git", "objects"),
-        maxBytes: maxFetchBytes,
-      }),
+      reader: createWritableRepositoryReader(dir, { objectsDir, maxBytes: maxFetchBytes }),
       headRef,
       baseSha: headSha,
       commit: async (args) => {
         const files = await validateFiles(dir, args.files, git);
-        const person = args.person ?? defaultAttribution.person;
-        const coAuthoredBy = args.coAuthoredBy ?? defaultAttribution.coAuthoredBy;
         const commitArgs = buildCommitCommandArgs({
           files,
           subject: args.subject,
           body: args.body,
-          coAuthoredBy,
+          coAuthoredBy: args.coAuthoredBy ?? defaultAttribution.coAuthoredBy,
         });
-        const pathspecs = files.map((file) => `:(literal)${file}`);
-        await git(["reset"], LOCAL_WORKSPACE_FETCH_TIMEOUT_MS);
-        await git(["add", "--", ...pathspecs], LOCAL_WORKSPACE_FETCH_TIMEOUT_MS);
-        const { stdout: diff } = await git(
-          ["diff", "--cached", "--", ...pathspecs],
-          LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
-        );
-        if (changedLineCount(diff) > TRIAGE_MAX_COMMIT_DIFF_LINES) {
-          await git(["reset"], LOCAL_WORKSPACE_FETCH_TIMEOUT_MS);
+        const pathspecs = files.map((f) => `:(literal)${f}`);
+        await git(["reset"]);
+        await git(["add", "--", ...pathspecs]);
+        const { stdout: diff } = await git(["diff", "--cached", "--", ...pathspecs]);
+        const changedLines = diff
+          .split("\n")
+          .filter((l) => /^[+-]/.test(l) && !l.startsWith("+++") && !l.startsWith("---")).length;
+        if (changedLines > TRIAGE_MAX_COMMIT_DIFF_LINES) {
+          await git(["reset"]);
           throw new AppError({
             domain: "pr_workspace",
             kind: "commit_diff_not_minimal",
@@ -538,28 +465,33 @@ export async function withWritablePrCheckout<T>(
           });
         }
         await params.beforeCommit?.();
-        await git(commitArgs, LOCAL_WORKSPACE_FETCH_TIMEOUT_MS, gitIdentityEnv(person));
-        const { stdout: sha } = await git(["rev-parse", "HEAD"], LOCAL_WORKSPACE_FETCH_TIMEOUT_MS);
-        const committedSha = sha.trim();
+        await git(
+          commitArgs,
+          LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
+          gitIdentityEnv(args.person ?? defaultAttribution.person),
+        );
+        const committedSha = (await git(["rev-parse", "HEAD"])).stdout.trim();
         committed.push({ sha: committedSha, subject: args.subject, diff });
         return { sha: committedSha, diff };
       },
       push: async () => {
         await params.beforePush?.();
         try {
-          await git(
-            ["push", "origin", `HEAD:refs/heads/${headRef}`],
-            LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
-          );
+          await git(["push", "origin", `HEAD:refs/heads/${headRef}`]);
         } catch (error) {
-          classifyPushError(error);
+          const stderr = isAppError(error) ? error.context.stderr : undefined;
+          if (
+            typeof stderr === "string" &&
+            /non-fast-forward|fetch first|stale info|rejected/i.test(stderr)
+          ) {
+            throw new StaleHeadPushError();
+          }
+          throw error;
         }
       },
       listCommittedShas: () => committed.map((item) => item.sha),
       listCommittedDetails: () => [...committed],
-    };
-
-    return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(await fn(checkout));
+    });
   } finally {
     await resource.release();
   }

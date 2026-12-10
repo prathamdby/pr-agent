@@ -1,8 +1,8 @@
 import * as ts from "tsrs/unstable/ast";
 import type { Node } from "tsrs/unstable/ast";
-import { API } from "tsrs/unstable/sync";
+import type { API } from "tsrs/unstable/sync";
 
-export function sourceModuleSpecifiers(api: API, fileName: string, text: string) {
+export function sourceModuleSpecifiers(api: API, fileName: string, text: string): string[] {
   const retained = api.createSourceFile(fileName, text);
   try {
     const specifiers: string[] = [];
@@ -26,7 +26,7 @@ export function sourceModuleSpecifiers(api: API, fileName: string, text: string)
       node.forEachChild(visit);
     };
     visit(retained.sourceFile);
-    return ((pinnedReturn: string[]) => pinnedReturn)(specifiers);
+    return specifiers;
   } finally {
     retained.dispose();
   }
@@ -60,10 +60,10 @@ export type CodeRow = {
   mustCatch: string[];
 };
 
-function specifierMatches(row: CodeRow, specifier: string) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
+function specifierMatches(row: CodeRow, specifier: string): boolean {
+  return (
     row.specifierPrefix != null &&
-      (specifier === row.specifierPrefix || specifier.startsWith(row.specifierPrefix)),
+    (specifier === row.specifierPrefix || specifier.startsWith(row.specifierPrefix))
   );
 }
 
@@ -97,20 +97,19 @@ function mayMatchCodeRow(row: CodeRow, text: string) {
   }
 }
 
-function assignsWorkItemStatus(text: string) {
-  if (!/update\s+agent_work_items/i.test(text))
-    return ((pinnedReturn: boolean) => pinnedReturn)(false);
+function assignsWorkItemStatus(text: string): boolean {
+  if (!/update\s+agent_work_items/i.test(text)) return false;
   const setAt = text.search(/\bset\b/i);
-  if (setAt < 0) return ((pinnedReturn: boolean) => pinnedReturn)(false);
+  if (setAt < 0) return false;
   const afterSet = text.slice(setAt);
   const whereAt = afterSet.search(/\bwhere\b/i);
   const clause = whereAt < 0 ? afterSet : afterSet.slice(0, whereAt);
-  return ((pinnedReturn: boolean) => pinnedReturn)(/\bstatus\s*=/.test(clause));
+  return /\bstatus\s*=/.test(clause);
 }
 
-export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: string) {
+export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: string): boolean {
   void fileName;
-  if (!mayMatchCodeRow(row, text)) return ((pinnedReturn: boolean) => pinnedReturn)(false);
+  if (!mayMatchCodeRow(row, text)) return false;
   let typeOnlyStatement = false;
   let lastWord = "";
   let pendingSpecifier = false;
@@ -118,11 +117,10 @@ export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: strin
   let sawDot = false;
   let i = 0;
 
-  const hitSpecifier = (specifier: string) => {
-    if (row.kind !== "module") return ((pinnedReturn: boolean) => pinnedReturn)(false);
-    if (row.skipTypeOnly && typeOnlyStatement)
-      return ((pinnedReturn: boolean) => pinnedReturn)(false);
-    return ((pinnedReturn: boolean) => pinnedReturn)(specifierMatches(row, specifier));
+  const hitSpecifier = (specifier: string): boolean => {
+    if (row.kind !== "module") return false;
+    if (row.skipTypeOnly && typeOnlyStatement) return false;
+    return specifierMatches(row, specifier);
   };
 
   while (i < text.length) {
@@ -179,23 +177,20 @@ export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: strin
             else if (current === "}") depth -= 1;
             if (depth > 0) i += 1;
           }
-          if (sourceMatchesCodeRow(row, fileName, text.slice(start, i)))
-            return ((pinnedReturn: boolean) => pinnedReturn)(true);
+          if (sourceMatchesCodeRow(row, fileName, text.slice(start, i))) return true;
           i += 1;
           continue;
         }
         body += c;
         i += 1;
       }
-      if (pendingSpecifier && hitSpecifier(body))
-        return ((pinnedReturn: boolean) => pinnedReturn)(true);
-      if (row.kind === "sql-status" && assignsWorkItemStatus(body))
-        return ((pinnedReturn: boolean) => pinnedReturn)(true);
+      if (pendingSpecifier && hitSpecifier(body)) return true;
+      if (row.kind === "sql-status" && assignsWorkItemStatus(body)) return true;
       pendingSpecifier = false;
       lastWord = "";
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (ch === undefined || /\s/.test(ch)) {
       i += 1;
       continue;
     }
@@ -209,40 +204,35 @@ export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: strin
     if (/[A-Za-z_$]/.test(ch)) {
       const start = i;
       i += 1;
-      while (i < text.length && /[A-Za-z0-9_$]/.test(text[i])) i += 1;
+      while (i < text.length && /[A-Za-z0-9_$]/.test(text[i] ?? "")) i += 1;
       const word = text.slice(start, i);
       if (word === "import" || word === "export") {
         typeOnlyStatement = /^\s+type\b/.test(text.slice(i));
       }
       if (word === "from" || word === "require") pendingSpecifier = true;
       if (word === "import") pendingSpecifier = true;
-      if (row.kind === "identifier" && word === row.identifier)
-        return ((pinnedReturn: boolean) => pinnedReturn)(true);
+      if (row.kind === "identifier" && word === row.identifier) return true;
       if (row.kind === "process-env" && word === "process") {
         const rest = text.slice(i);
-        if (/^\s*\.\s*env\b/.test(rest) || /^\s*\[\s*["']env["']\s*\]/.test(rest))
-          return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*\.\s*env\b/.test(rest) || /^\s*\[\s*["']env["']\s*\]/.test(rest)) return true;
       }
       if (row.kind === "escape-call" && word === "escape" && lastWord !== "function") {
-        if (/^\s*(?:<[^;\n]*>)?\s*\(/.test(text.slice(i)))
-          return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*(?:<[^;\n]*>)?\s*\(/.test(text.slice(i))) return true;
       }
       if (row.kind === "console-call" && word === "console") {
-        if (/^\s*\.\s*(?:log|error|warn|info|debug|trace)\s*\(/.test(text.slice(i)))
-          return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*\.\s*(?:log|error|warn|info|debug|trace)\s*\(/.test(text.slice(i))) return true;
       }
       if (row.kind === "call" && word === row.identifier && lastWord !== "function") {
-        if (/^\s*\(/.test(text.slice(i))) return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*\(/.test(text.slice(i))) return true;
       }
       if (row.kind === "member-call" && word === row.method && lastWord === row.receiver) {
-        if (/^\s*\(/.test(text.slice(i))) return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*\(/.test(text.slice(i))) return true;
       }
       if (row.kind === "optional-field" && (row.identifiers ?? []).includes(word)) {
-        if (/^\s*\?/.test(text.slice(i))) return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*\?/.test(text.slice(i))) return true;
       }
       if (row.kind === "fence-literal" && word === "kind") {
-        if (/^\s*:\s*["'](?:unleased|unfenced)["']/.test(text.slice(i)))
-          return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        if (/^\s*:\s*["'](?:unleased|unfenced)["']/.test(text.slice(i))) return true;
       }
       if (
         row.kind === "github-list" &&
@@ -250,7 +240,7 @@ export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: strin
         word.startsWith("list") &&
         /^\s*\(/.test(text.slice(i))
       ) {
-        return ((pinnedReturn: boolean) => pinnedReturn)(true);
+        return true;
       }
       if (sawDot && word === "rest") restChain = true;
       else if (!/^\s*\./.test(text.slice(i))) restChain = false;
@@ -263,16 +253,16 @@ export function sourceMatchesCodeRow(row: CodeRow, fileName: string, text: strin
     else if (!/\s/.test(ch)) sawDot = false;
     i += 1;
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(false);
+  return false;
 }
 
-export function isCodeRowAllowed(rel: string, allow: readonly string[]) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    allow.some((pattern) => (pattern.endsWith("/") ? rel.startsWith(pattern) : rel === pattern)),
+export function isCodeRowAllowed(rel: string, allow: readonly string[]): boolean {
+  return allow.some((pattern) =>
+    pattern.endsWith("/") ? rel.startsWith(pattern) : rel === pattern,
   );
 }
 
-export function exportedSignatureTexts(text: string) {
+export function exportedSignatureTexts(text: string): string[] {
   const lines = text.split("\n");
   const signatures: string[] = [];
   let collecting = false;
@@ -312,33 +302,29 @@ export function exportedSignatureTexts(text: string) {
     }
   }
 
-  return ((pinnedReturn: string[]) => pinnedReturn)(signatures);
+  return signatures;
 }
 
-function functionParameterList(signature: string) {
+function functionParameterList(signature: string): string | null {
   const open = signature.indexOf("(");
-  if (open < 0) return ((pinnedReturn: string | null) => pinnedReturn)(null);
+  if (open < 0) return null;
   let depth = 0;
   for (let i = open; i < signature.length; i++) {
     const ch = signature[i];
     if (ch === "(") depth += 1;
     if (ch === ")") {
       depth -= 1;
-      if (depth === 0)
-        return ((pinnedReturn: string | null) => pinnedReturn)(signature.slice(open + 1, i));
+      if (depth === 0) return signature.slice(open + 1, i);
     }
   }
-  return ((pinnedReturn: string | null) => pinnedReturn)(null);
+  return null;
 }
 
-export function forbiddenExportedParam(text: string) {
+export function forbiddenExportedParam(text: string): string | undefined {
   const params = functionParameterList(text);
   const scope = params ?? text;
-  if (/\btoken:\s*string\b/.test(scope))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)("token: string");
-  if (/\bexpiresAtTs\b/.test(scope))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)("expiresAtTs");
-  if (/\btokenExpiresAtTs\b/.test(scope))
-    return ((pinnedReturn: string | undefined) => pinnedReturn)("tokenExpiresAtTs");
-  return ((pinnedReturn: string | undefined) => pinnedReturn)(undefined);
+  if (/\btoken:\s*string\b/.test(scope)) return "token: string";
+  if (/\bexpiresAtTs\b/.test(scope)) return "expiresAtTs";
+  if (/\btokenExpiresAtTs\b/.test(scope)) return "tokenExpiresAtTs";
+  return undefined;
 }

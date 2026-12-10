@@ -1,8 +1,8 @@
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import {
   createGovernedReviewEvidenceReader,
   type GovernedReadWindow,
@@ -15,7 +15,7 @@ import {
   type PinnedRepositoryReader,
 } from "../src/prWorkspace/repositoryReader.ts";
 import { SPECIALIST_IDS } from "../src/review/orchestrator/orchestratorTypes.ts";
-import { buildChangedFileSeed, isEmptyChangedFileSeed } from "../src/review/run/changedFileSeed.ts";
+import { buildChangedFileSeed, isEmptyChangedFileSeed } from "../src/review/run/reviewRunSetup.ts";
 import { buildReviewRunSetup, ledgerForFindingSource } from "../src/review/run/reviewRunSetup.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
@@ -71,27 +71,22 @@ describe("buildReviewRunSetup", () => {
       workspace,
     });
 
-    expect(setup.workspaceTools.piTools.map((tool) => tool.name)).not.toContain("submitReview");
-    expect(setup.workspaceTools.piTools.map((tool) => tool.name)).toContain("execute");
-    expect(setup.workspaceTools.piTools.map((tool) => tool.name)).not.toContain("listChangedFiles");
-    expect(setup.workspaceTools.piTools.map((tool) => tool.name)).not.toContain(
-      "readWorkspaceFile",
-    );
+    const toolNames = setup.workspaceTools.piTools.map((tool) => tool.name);
+    expect(toolNames).not.toContain("submitReview");
+    expect(toolNames).not.toContain("execute");
+    expect(toolNames).toContain("listChangedFiles");
+    expect(toolNames).toContain("readWorkspaceFile");
+    expect(toolNames).toContain("getWorkspaceDiff");
     expect(setup.orchestratorUserContent).not.toContain("submitReview");
     expect(setup.prSurface).toBe(prSurface);
     const security = setup.createSpecialistWorkspaceTools("security", () => []);
     const quality = setup.createSpecialistWorkspaceTools("quality", () => []);
-    expect(security.piTools.map((tool) => tool.name)).toContain("execute");
-    expect(quality.piTools.map((tool) => tool.name)).toContain("execute");
-    const securityState = await security.executors.execute?.({
-      code: 'state.owner = "security"; state.owner',
-    });
-    const qualityState = await quality.executors.execute?.({ code: "state.owner" });
-    expect(String(securityState)).toContain("security");
-    expect(String(qualityState)).not.toContain("security");
+    expect(security.piTools.map((tool) => tool.name)).toContain("readWorkspaceFile");
+    expect(quality.piTools.map((tool) => tool.name)).toContain("readWorkspaceFile");
+    expect(security.executors.readWorkspaceFile).not.toBe(quality.executors.readWorkspaceFile);
   });
 
-  it("returns execute, omits library-doc tools, and does not call fetch", () => {
+  it("returns direct workspace tools, omits library-doc tools, and does not call fetch", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const prSurface = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 }).surface;
     const setup = buildReviewRunSetup({
@@ -106,7 +101,9 @@ describe("buildReviewRunSetup", () => {
     const names = setup.workspaceTools.piTools.map((tool) => tool.name);
 
     try {
-      expect(names).toContain("execute");
+      expect(names).toContain("readWorkspaceFile");
+      expect(names).toContain("searchWorkspace");
+      expect(names).not.toContain("execute");
       expect(names).not.toContain("resolveLibraryId");
       expect(names).not.toContain("getLibraryDocs");
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -231,17 +228,18 @@ describe("buildReviewRunSetup", () => {
       seen.add(ledger);
     }
     const security = setup.createSpecialistWorkspaceTools("security", () => []);
-    await security.executors.execute?.({
-      code: 'await tools.readWorkspaceFile({ path: "src/secure.ts", startLine: 1, maxLines: 5 })',
+    await security.executors.readWorkspaceFile?.({
+      path: "src/secure.ts",
+      startLine: 1,
+      maxLines: 5,
     });
     expect(setup.specialistLedgers.security.covers("src/secure.ts", 1, 1)).toBe(true);
     expect(setup.specialistLedgers.tests.covers("src/secure.ts", 1, 1)).toBe(false);
   });
 
-  it("records judgment reads on the orchestrator ledger and disposes their spill files", async () => {
+  it("records judgment reads on the orchestrator ledger", async () => {
     const { root, reader } = await materializeChangedFiles([
       { path: "src/judged.ts", status: "modified", content: "const token = secret;\n" },
-      { path: "src/spill.ts", status: "modified", content: `${"x".repeat(80)}\n`.repeat(4000) },
     ]);
     try {
       const setup = buildReviewRunSetup({
@@ -263,21 +261,14 @@ describe("buildReviewRunSetup", () => {
       const createJudgment = setup.createJudgmentWorkspaceTools;
       if (createJudgment == null) throw new Error("missing judgment workspace tools");
       const judgment = createJudgment("lane-0", () => []);
-      await judgment.executors.execute?.({
-        code: 'await tools.readWorkspaceFile({ path: "src/judged.ts", startLine: 1, maxLines: 5 })',
+      await judgment.executors.readWorkspaceFile?.({
+        path: "src/judged.ts",
+        startLine: 1,
+        maxLines: 5,
       });
       expect(setup.evidenceLedger.covers("src/judged.ts", 1, 1)).toBe(true);
       expect(setup.specialistLedgers.security.covers("src/judged.ts", 1, 1)).toBe(false);
-      const spilled = await judgment.executors.execute?.({
-        code: 'await tools.readWorkspaceFile({ path: "src/spill.ts" })',
-      });
-      const spilledText = String(spilled);
-      const spillPath = spilledText.match(/([^\s"]*pr-agent-read-spill[^\s"]*\.txt)/)?.[1];
-      if (spillPath == null)
-        throw new Error("expected a judgment spill file: " + spilledText.slice(0, 800));
-      await expect(access(spillPath)).resolves.toBeUndefined();
       expect(await setup.disposeSpillFiles()).toEqual([]);
-      await expect(access(spillPath)).rejects.toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

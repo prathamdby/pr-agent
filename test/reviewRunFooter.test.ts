@@ -4,7 +4,7 @@ import {
   renderReviewRunFooter,
   resolveReviewWallClockMs,
   shortHeadSha,
-} from "../src/review/run/reviewRunFooter.ts";
+} from "../src/review/run/reviewRender.ts";
 
 describe("formatReviewDuration", () => {
   it("formats seconds, minutes, and hours compactly", () => {

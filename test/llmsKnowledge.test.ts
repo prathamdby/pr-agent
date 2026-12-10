@@ -353,15 +353,15 @@ describe("offering layer documents", () => {
   });
 });
 
-function recordedHash(value: unknown, id: string) {
+function recordedHash(value: unknown, id: string): unknown {
   if (!isRecord(value)) {
-    return ((pinnedReturn: unknown) => pinnedReturn)(undefined);
+    return undefined;
   }
   const entry = value[id];
   if (!isRecord(entry)) {
-    return ((pinnedReturn: unknown) => pinnedReturn)(undefined);
+    return undefined;
   }
-  return ((pinnedReturn: unknown) => pinnedReturn)(entry.hash);
+  return entry.hash;
 }
 
 describe("content revision stamp", () => {

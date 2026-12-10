@@ -58,7 +58,6 @@ const baseTestConfig: Config = {
   },
   provider: { promptTimeoutMs: 300_000, retryMax: 2, maxRetryDelayMs: 60_000 },
   agentEvents: { enabled: true, retentionSeconds: 0 },
-  codeMode: { executorKind: "in_process" },
   review: {
     specialistTimeoutMs: 900_000,
     testsEvidence: false,
@@ -112,9 +111,9 @@ const baseTestConfig: Config = {
   logging: { level: "error", pretty: false, redact: true },
 };
 
-export function makeTestConfig(overrides: TestConfigOverrides = {}) {
+export function makeTestConfig(overrides: TestConfigOverrides = {}): Config {
   const base = baseTestConfig;
-  return ((pinnedReturn: Config) => pinnedReturn)({
+  return {
     runtime: { ...base.runtime, ...overrides.runtime },
     github: { ...base.github, ...overrides.github },
     webhook: { ...base.webhook, ...overrides.webhook },
@@ -127,7 +126,6 @@ export function makeTestConfig(overrides: TestConfigOverrides = {}) {
     },
     provider: { ...base.provider, ...overrides.provider },
     agentEvents: { ...base.agentEvents, ...overrides.agentEvents },
-    codeMode: { ...base.codeMode, ...overrides.codeMode },
     review: { ...base.review, ...overrides.review },
     concurrency: { ...base.concurrency, ...overrides.concurrency },
     ask: { ...base.ask, ...overrides.ask },
@@ -135,5 +133,5 @@ export function makeTestConfig(overrides: TestConfigOverrides = {}) {
     retention: { ...base.retention, ...overrides.retention },
     posthog: { ...base.posthog, ...overrides.posthog },
     logging: { ...base.logging, ...overrides.logging },
-  });
+  };
 }

@@ -2,9 +2,9 @@ export type AsyncMutex = {
   readonly run: <T>(fn: () => Promise<T>) => Promise<T>;
 };
 
-export function createAsyncMutex() {
+export function createAsyncMutex(): AsyncMutex {
   let tail = Promise.resolve();
-  return ((pinnedReturn: AsyncMutex) => pinnedReturn)({
+  return {
     run: <T>(fn: () => Promise<T>) => {
       const previous = tail;
       let release: (() => void) | undefined;
@@ -15,5 +15,5 @@ export function createAsyncMutex() {
         release?.();
       });
     },
-  });
+  };
 }

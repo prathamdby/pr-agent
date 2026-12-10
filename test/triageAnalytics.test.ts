@@ -11,7 +11,7 @@ vi.mock("../src/analytics/index.ts", () => ({
 }));
 
 import { captureCiStateChanged } from "../src/analytics/workCompleted.ts";
-import { ciWorkTelemetryFromRow } from "../src/agentWork/ciWorkTelemetry.ts";
+import { ciWorkTelemetryFromRow } from "../src/agentWork/prHeadCiState.ts";
 
 describe("CI state telemetry", () => {
   beforeEach(() => {

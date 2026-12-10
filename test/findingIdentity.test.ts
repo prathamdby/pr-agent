@@ -10,22 +10,22 @@ import {
   renderFindingRowMarker,
   renderReceipt,
   type FindingId,
-} from "../src/review/findingIdentity/findingMarker.ts";
-import { buildFindingInventory } from "../src/review/findingIdentity/findingInventory.ts";
-import { judgmentInventory } from "../src/review/orchestrator/judgmentInventory.ts";
+} from "../src/review/findingMarker.ts";
+import { buildFindingInventory } from "../src/review/findingMarker.ts";
+import { judgmentInventory } from "../src/review/orchestrator/orchestratorTools.ts";
 import {
   OVERLAP_WINDOW_LINES,
   overlaps,
   reconcileObservation,
   type ObservationRelation,
-} from "../src/review/findingIdentity/findingReconcile.ts";
+} from "../src/review/findingLifecycle.ts";
 import {
   executeDuplicateCleanup,
   planDuplicateCleanup,
   planSameIdCleanup,
   selectCanonical,
   type DuplicateCleanupStep,
-} from "../src/review/findingIdentity/duplicateCleanup.ts";
+} from "../src/review/findingLifecycle.ts";
 import {
   buildFindingView as buildFindingViewWithThreshold,
   cappedReaffirmedSeverity,
@@ -34,7 +34,7 @@ import {
   renderResolvedThisRun,
   truncateWithEllipsis,
   type FindingRunOutcomes,
-} from "../src/review/findingIdentity/findingLifecycle.ts";
+} from "../src/review/findingLifecycle.ts";
 import type {
   ReviewThreadResolutionStatus,
   ReviewThreadSnapshot,
@@ -55,9 +55,9 @@ function buildFindingView(
 
 const BOT = "pr-agent[bot]";
 
-function id(value: string) {
+function id(value: string): FindingId {
   if (!isFindingId(value)) throw new Error(`not a finding id: ${value}`);
-  return ((pinnedReturn: FindingId) => pinnedReturn)(value);
+  return value;
 }
 
 const A = id("f_0000000000000000000000000A");
@@ -183,13 +183,13 @@ function thread(
     readonly rootAuthor?: string | null;
     readonly replies?: readonly { readonly body: string; readonly authorLogin: string | null }[];
   },
-) {
+): ReviewThreadSnapshot {
   const rootCommentId = overrides.rootCommentId ?? nextRoot++;
   const { rootBody, rootAuthor, replies, ...rest } = overrides;
   const createdAt =
     rest.comments?.[0]?.createdAt ??
     `2026-01-01T00:00:${String(rootCommentId % 60).padStart(2, "0")}Z`;
-  return ((pinnedReturn: ReviewThreadSnapshot) => pinnedReturn)({
+  return {
     threadNodeId: `PRRT_${rootCommentId}`,
     isResolved: false,
     rootCommentId,
@@ -220,13 +220,11 @@ function thread(
       })),
     ],
     ...rest,
-  });
+  };
 }
 
-function markedBody(findingId: FindingId, severity: "P0" | "P1" | "P2" | "P3" = "P1") {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    `**${severity}** · **Title ${findingId}**\n\ndetail\n\n${renderFindingMarker({ id: findingId, lens: "correctness", severity })}`,
-  );
+function markedBody(findingId: FindingId, severity: "P0" | "P1" | "P2" | "P3" = "P1"): string {
+  return `**${severity}** · **Title ${findingId}**\n\ndetail\n\n${renderFindingMarker({ id: findingId, lens: "correctness", severity })}`;
 }
 
 function inventoryOf(
@@ -863,8 +861,8 @@ describe("observation reconciliation", () => {
 
 const D = id("f_0000000000000000000000000D");
 
-function runFinding(severity: ReviewFinding["severity"]) {
-  return ((pinnedReturn: ReviewFinding) => pinnedReturn)({
+function runFinding(severity: ReviewFinding["severity"]): ReviewFinding {
+  return {
     severity,
     file: "src/run.ts",
     startLine: 5,
@@ -872,35 +870,38 @@ function runFinding(severity: ReviewFinding["severity"]) {
     title: "Run finding",
     detail: "detail",
     fixPrompt: "fix",
-  });
+  };
 }
 
-function postedThisRun(findingId: FindingId, severity: ReviewFinding["severity"]) {
-  return ((pinnedReturn: AcceptedPlacement) => pinnedReturn)({
+function postedThisRun(
+  findingId: FindingId,
+  severity: ReviewFinding["severity"],
+): AcceptedPlacement {
+  return {
     kind: "posted",
     source: "correctness",
     placement: { finding: runFinding(severity), inlineLine: 5, inlinePosted: true },
     findingId,
     reviewId: 1,
-  });
+  };
 }
 
-function heldThisRun(findingId: FindingId, severity: ReviewFinding["severity"]) {
-  return ((pinnedReturn: AcceptedPlacement) => pinnedReturn)({
+function heldThisRun(findingId: FindingId, severity: ReviewFinding["severity"]): AcceptedPlacement {
+  return {
     kind: "summary_only",
     source: "correctness",
     placement: { finding: runFinding(severity), inlineLine: null, inlinePosted: false },
     findingId,
     reason: "cap",
-  });
+  };
 }
 
 function reaffirmedThisRun(
   findingId: FindingId,
   severity: ReviewFinding["severity"],
   heldBy: ReaffirmedFinding["heldBy"],
-) {
-  return ((pinnedReturn: ReaffirmedFinding) => pinnedReturn)({
+): ReaffirmedFinding {
+  return {
     id: findingId,
     source: "correctness",
     severity,
@@ -910,7 +911,7 @@ function reaffirmedThisRun(
       inlineLine: null,
       inlinePosted: heldBy === "thread",
     },
-  });
+  };
 }
 
 function reviewed(
@@ -920,8 +921,8 @@ function reviewed(
     readonly suppressedDismissedCount?: number;
     readonly duplicates?: Extract<FindingRunOutcomes, { kind: "reviewed" }>["duplicates"];
   } = {},
-) {
-  return ((pinnedReturn: FindingRunOutcomes) => pinnedReturn)({
+): FindingRunOutcomes {
+  return {
     kind: "reviewed",
     ledger: {
       accepted: ledger.accepted ?? [],
@@ -929,7 +930,7 @@ function reviewed(
       suppressedDismissedCount: ledger.suppressedDismissedCount ?? 0,
     },
     duplicates: ledger.duplicates ?? [],
-  });
+  };
 }
 
 function summaryWithRows(
@@ -1878,7 +1879,10 @@ function cleanupHarness(initial: readonly ReviewThreadSnapshot[]) {
       events.push(`read:${threadNodeId}`);
       return threads.get(threadNodeId)?.snapshot ?? null;
     },
-    replyAt: async (target: { readonly inReplyToCommentId: number }, body: string) => {
+    replyAt: async (
+      target: { readonly inReplyToCommentId: number },
+      body: string,
+    ): Promise<{ readonly id: number; readonly url: string }> => {
       if (lockDepth === 0) throw new Error("reply outside the thread lock");
       const state = [...threads.values()].find(
         (entry) => entry.snapshot?.rootCommentId === target.inReplyToCommentId,
@@ -1899,11 +1903,7 @@ function cleanupHarness(initial: readonly ReviewThreadSnapshot[]) {
           },
         ],
       };
-      return ((
-        pinnedReturn:
-          | { readonly id: number; readonly url: string }
-          | Promise<{ readonly id: number; readonly url: string }>,
-      ) => pinnedReturn)({ id: 9000 + events.length, url: "" });
+      return { id: 9000 + events.length, url: "" };
     },
     resolveInlineReviewThread: async (threadNodeId: string) => {
       if (lockDepth === 0) throw new Error("resolve outside the thread lock");
@@ -1919,10 +1919,10 @@ function cleanupHarness(initial: readonly ReviewThreadSnapshot[]) {
     steps,
     deps: {
       surface,
-      withThreadLock: async <T>(apply: () => Promise<T>) => {
+      withThreadLock: async <T>(apply: () => Promise<T>): Promise<T> => {
         lockDepth += 1;
         try {
-          return ((pinnedReturn: T | Promise<T>) => pinnedReturn)(await apply());
+          return await apply();
         } finally {
           lockDepth -= 1;
         }

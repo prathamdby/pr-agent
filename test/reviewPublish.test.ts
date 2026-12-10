@@ -33,14 +33,12 @@ const {
       params: unknown,
       map?: (response: { data: unknown }, done: () => void) => unknown,
     ) => {
-      const read = (raw: unknown) => {
-        if (Array.isArray(raw) || raw == null || typeof raw !== "object")
-          return ((pinnedReturn: unknown) => pinnedReturn)(raw);
-        if ("check_runs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.check_runs);
-        if ("workflow_runs" in raw)
-          return ((pinnedReturn: unknown) => pinnedReturn)(raw.workflow_runs);
-        if ("jobs" in raw) return ((pinnedReturn: unknown) => pinnedReturn)(raw.jobs);
-        return ((pinnedReturn: unknown) => pinnedReturn)(raw);
+      const read = (raw: unknown): unknown => {
+        if (Array.isArray(raw) || raw == null || typeof raw !== "object") return raw;
+        if ("check_runs" in raw) return raw.check_runs;
+        if ("workflow_runs" in raw) return raw.workflow_runs;
+        if ("jobs" in raw) return raw.jobs;
+        return raw;
       };
       if (!map) return read((await route(params))?.data);
       const base = params != null && typeof params === "object" ? params : {};
@@ -91,7 +89,8 @@ const {
   };
 });
 
-vi.mock("../src/github/appAuth.ts", () => ({
+vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   installationOctokit,
 }));
 
@@ -105,8 +104,8 @@ import {
   updateReviewCheckRun,
   upsertReviewSummaryComment,
 } from "../src/github/reviewPublish.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
-import { findPublishedThreadBatch } from "../src/github/prSurfaceHelpers.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
+import { findPublishedThreadBatch } from "../src/github/prSurface.ts";
 
 describe("findIssueCommentBySentinel", () => {
   beforeEach(() => {

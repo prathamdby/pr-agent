@@ -25,6 +25,29 @@ const BANNED_PACKAGES = [
     reason:
       "Agent sessions run on @earendil-works/pi-agent-core and @earendil-works/pi-ai without coding-agent.",
   },
+  {
+    name: "effect",
+    reason: "Web and worker run directly on node:http and plain async/await.",
+  },
+  {
+    name: "@effect/platform-node",
+    reason: "Web and worker run directly on node:http and plain async/await.",
+  },
+  {
+    name: "quickjs-emscripten",
+    reason:
+      "Workspace tools run directly with native parallel executionMode, without QuickJS Code Mode.",
+  },
+  {
+    name: "@jitl/quickjs-wasmfile-release-sync",
+    reason:
+      "Workspace tools run directly with native parallel executionMode, without QuickJS Code Mode.",
+  },
+  {
+    name: "@ff-labs/fff-node",
+    reason:
+      "Workspace search runs in-process on git grep and git path ranking without an fff daemon.",
+  },
 ];
 
 const DISABLED_OXLINT_RULES = [

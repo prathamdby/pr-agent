@@ -15,10 +15,12 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => {
         ...actual.postgresPublishRecords,
         write: publicationWrites.write,
       }),
+    reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
+    findCompletedPublishRecordId: vi.fn(async () => null),
   };
 });
 const recordPublishStep = publicationWrites.write;
-import { createFakePublishStore } from "../src/agentWork/fakePublishStore.ts";
+import { createFakePublishStore } from "./helpers/fakePublishStore.ts";
 const publishStoreState = vi.hoisted(() => {
   let store: import("../src/agentWork/publishOnce.ts").PublishIntentStore;
   return {
@@ -37,16 +39,12 @@ vi.mock("../src/agentWork/operationIntentRepository.ts", async () => {
 beforeEach(() => {
   publishStoreState.store = createFakePublishStore();
 });
-vi.mock("../src/review/findingIdentity/threadMutationLock.ts", () => ({
-  threadMutationLock: () =>
-    ((
-      pinnedReturn: import("../src/review/findingIdentity/threadMutationLock.ts").ThreadMutationLock,
-    ) => pinnedReturn)((apply) => apply()),
+vi.mock("../src/review/findingMarker.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/review/findingMarker.ts")>()),
+  threadMutationLock: (): import("../src/review/findingMarker.ts").ThreadMutationLock => (apply) =>
+    apply(),
 }));
-vi.mock("../src/agentWork/reconcilePendingIntents.ts", () => ({
-  reconcilePendingIntents: vi.fn(async () => ({ reconciled: 0, stillPending: 0 })),
-  findCompletedPublishRecordId: vi.fn(async () => null),
-}));
+
 import { createWritableRepositoryReader } from "../src/prWorkspace/repositoryReader.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
@@ -54,7 +52,7 @@ import {
   StaleHeadPushError,
   type WritablePrCheckout,
 } from "../src/prWorkspace/writablePrCheckout.ts";
-import { TriageClosedPullRequestError } from "../src/agent/triage/triageErrors.ts";
+import { TriageClosedPullRequestError } from "../src/agent/triage/triagePolicy.ts";
 import { isPullRequestOpenAndUnmerged } from "../src/github/listPullRequestFiles.ts";
 
 import {
@@ -78,7 +76,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
 });
 
 import { triagePushOperationKey } from "../src/agentWork/publishOnce.ts";
-import { legacyFindingId } from "../src/review/findingIdentity/findingMarker.ts";
+import { legacyFindingId } from "../src/review/findingMarker.ts";
 import {
   isTriagePushOutcome,
   parseStoredTriagePreviewDetail,
@@ -115,8 +113,8 @@ const secondThread = {
   titleSnippet: "P2 · Already fixed",
 };
 
-function checkout(push: () => Promise<void>) {
-  return ((pinnedReturn: WritablePrCheckout) => pinnedReturn)({
+function checkout(push: () => Promise<void>): WritablePrCheckout {
+  return {
     dir: "/tmp/checkout",
     reader: createWritableRepositoryReader("/tmp/checkout"),
     headRef: "main",
@@ -127,11 +125,11 @@ function checkout(push: () => Promise<void>) {
     listCommittedDetails: () => [
       { sha: "abcdef123456", subject: "fix: guard user", diff: "+ok\n" },
     ],
-  });
+  };
 }
 
-function emptyCheckout(push: () => Promise<void>) {
-  return ((pinnedReturn: WritablePrCheckout) => pinnedReturn)({
+function emptyCheckout(push: () => Promise<void>): WritablePrCheckout {
+  return {
     dir: "/tmp/checkout",
     reader: createWritableRepositoryReader("/tmp/checkout"),
     headRef: "main",
@@ -140,29 +138,27 @@ function emptyCheckout(push: () => Promise<void>) {
     push,
     listCommittedShas: () => [],
     listCommittedDetails: () => [],
-  });
+  };
 }
 
-function pool(detail?: unknown) {
-  return ((pinnedReturn: Pool) => pinnedReturn)({
+function pool(detail?: unknown): Pool {
+  return {
     query: vi.fn(async () => ({ rows: detail === undefined ? [] : [{ detail }] })),
-  } as unknown as Pool);
+  } as unknown as Pool;
 }
 
-function poolWithPriorRunActedIds() {
-  return ((pinnedReturn: Pool) => pinnedReturn)({
+function poolWithPriorRunActedIds(): Pool {
+  return {
     query: vi.fn(async (_sql, args: readonly unknown[]) => ({
       rows: args[0] === "wi" ? [] : [{ detail: { actedThreadIds: [1] } }],
     })),
-  } as unknown as Pool);
+  } as unknown as Pool;
 }
 
-function triagePushRecords() {
-  return ((pinnedReturn: Array<Record<string, unknown> | undefined>) => pinnedReturn)(
-    vi
-      .mocked(recordPublishStep)
-      .mock.calls.flatMap(([, params]) => (params.step === "triage_push" ? [params.detail] : [])),
-  );
+function triagePushRecords(): Array<Record<string, unknown> | undefined> {
+  return vi
+    .mocked(recordPublishStep)
+    .mock.calls.flatMap(([, params]) => (params.step === "triage_push" ? [params.detail] : []));
 }
 
 const closedLifecycles = [
@@ -171,7 +167,7 @@ const closedLifecycles = [
 ] as const;
 
 describe("publishTriage", () => {
-  let controls: import("../src/github/fakePrSurface.ts").FakePrSurfaceControls;
+  let controls: import("./helpers/fakePrSurface.ts").FakePrSurfaceControls;
 
   beforeEach(() => {
     vi.clearAllMocks();

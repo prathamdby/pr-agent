@@ -44,28 +44,23 @@ const CODE_KINDS = new Set([
   "github-list",
 ]);
 
-function loadCodeRows() {
+function loadCodeRows(): CodeRow[] {
   const dir = join(process.cwd(), "scripts", "guards");
-  return ((pinnedReturn: CodeRow[]) => pinnedReturn)(
-    readdirSync(dir)
-      .filter((name) => name.endsWith(".json"))
-      .map((name) => JSON.parse(readFileSync(join(dir, name), "utf8")) as CodeRow)
-      .filter((row) => CODE_KINDS.has(row.kind)),
-  );
+  return readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => JSON.parse(readFileSync(join(dir, name), "utf8")) as CodeRow)
+    .filter((row) => CODE_KINDS.has(row.kind));
 }
 
 const SOURCE_RULES: SourceRule[] = [
   {
     id: "review-summary-comment-single-writer",
     pattern: /\.upsertProgressComment\(/,
-    allowedPaths: [
-      "src/review/publish/reviewSummaryComment.ts",
-      "src/agent/triage/publishTriage.ts",
-    ],
+    allowedPaths: ["src/review/publish/reviewPublish.ts", "src/agent/triage/publishTriage.ts"],
   },
 ];
 
-function walkTsFiles(dir: string) {
+function walkTsFiles(dir: string): string[] {
   const entries = readdirSync(dir, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
@@ -76,10 +71,10 @@ function walkTsFiles(dir: string) {
     }
     if (entry.isFile() && entry.name.endsWith(".ts")) files.push(full);
   }
-  return ((pinnedReturn: string[]) => pinnedReturn)(files);
+  return files;
 }
 
-function codeRowViolations(rows: CodeRow[]) {
+function codeRowViolations(rows: CodeRow[]): string[] {
   const files = walkTsFiles(SRC_ROOT).map((file) => ({
     file,
     rel: relative(process.cwd(), file),
@@ -93,17 +88,15 @@ function codeRowViolations(rows: CodeRow[]) {
         violations.push(`${row.id}: ${rel}${row.fix == null ? "" : `: ${row.fix}`}`);
     }
   }
-  return ((pinnedReturn: string[]) => pinnedReturn)(violations);
+  return violations;
 }
 
-function legacyOctokit(text: string) {
+function legacyOctokit(text: string): boolean {
   const cleaned = text.replace(/\/\*[\s\S]*?\*\//g, "");
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    /\bfrom\s+["']@octokit\//.test(cleaned) || /\bimport\s+["']@octokit\//.test(cleaned),
-  );
+  return /\bfrom\s+["']@octokit\//.test(cleaned) || /\bimport\s+["']@octokit\//.test(cleaned);
 }
 
-function legacyValueImport(text: string, specifier: "pg" | "pg-boss") {
+function legacyValueImport(text: string, specifier: "pg" | "pg-boss"): boolean {
   const cleaned = text.replace(/\/\*[\s\S]*?\*\//g, "");
   const quoted = `["']${specifier}["']`;
   const clauses = cleaned.split(new RegExp(`\\bfrom\\s*${quoted}`));
@@ -111,21 +104,17 @@ function legacyValueImport(text: string, specifier: "pg" | "pg-boss") {
     const before = clauses.slice(0, i + 1).join(`from "${specifier}"`);
     const head = before.match(/[\s\S]*\b(import|export)\b([\s\S]*)$/);
     if (head == null) continue;
-    if (!/^\s*type\b/.test(head[2])) return ((pinnedReturn: boolean) => pinnedReturn)(true);
+    if (!/^\s*type\b/.test(head[2] ?? "")) return true;
   }
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    new RegExp(`\\bimport\\s*\\(\\s*${quoted}\\s*\\)`).test(cleaned),
-  );
+  return new RegExp(`\\bimport\\s*\\(\\s*${quoted}\\s*\\)`).test(cleaned);
 }
 
-function legacyPi(text: string) {
+function legacyPi(text: string): boolean {
   const stripped = text.replace(/^import\s+type\b[^;]*;/gm, "");
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    /\b(?:from|import)\s*(?:\(\s*)?["']@earendil-works\//.test(stripped),
-  );
+  return /\b(?:from|import)\s*(?:\(\s*)?["']@earendil-works\//.test(stripped);
 }
 
-function checkSourceRule(rule: SourceRule) {
+function checkSourceRule(rule: SourceRule): string[] {
   const allowed = new Set(rule.allowedPaths);
   const violations: string[] = [];
   for (const file of walkTsFiles(SRC_ROOT)) {
@@ -134,10 +123,10 @@ function checkSourceRule(rule: SourceRule) {
     const text = readFileSync(file, "utf8");
     if (rule.pattern.test(text)) violations.push(`${rule.id}: ${rel}`);
   }
-  return ((pinnedReturn: string[]) => pinnedReturn)(violations);
+  return violations;
 }
 
-function runtimeImportGraph(entry: string, options: { staticOnly?: boolean } = {}) {
+function runtimeImportGraph(entry: string, options: { staticOnly?: boolean } = {}): Set<string> {
   const seen = new Set<string>();
   const queue = [entry];
   while (queue.length > 0) {
@@ -153,6 +142,7 @@ function runtimeImportGraph(entry: string, options: { staticOnly?: boolean } = {
     )) {
       if (options.staticOnly && match[1] == null) continue;
       let spec = match[1] ?? match[2];
+      if (spec == null) continue;
       if (spec.endsWith(".js")) spec = `${spec.slice(0, -3)}.ts`;
       else if (!spec.endsWith(".ts")) spec = `${spec}.ts`;
       const resolved = relative(process.cwd(), join(file, "..", spec)).replace(/\\/g, "/");
@@ -163,7 +153,7 @@ function runtimeImportGraph(entry: string, options: { staticOnly?: boolean } = {
         queue.push(normalized);
     }
   }
-  return ((pinnedReturn: Set<string>) => pinnedReturn)(seen);
+  return seen;
 }
 
 type CommentLint = { lines: Record<string, number[]>; fixed: Record<string, string> };
@@ -182,11 +172,11 @@ type PluginLint = {
   fixed: Record<string, string>;
 };
 
-function repoPluginRules() {
+function repoPluginRules(): PluginRuleConfig {
   const repoConfig: PluginRuleConfig = JSON.parse(
     readFileSync(join(process.cwd(), ".oxlintrc.json"), "utf8"),
   );
-  return ((pinnedReturn: PluginRuleConfig) => pinnedReturn)({
+  return {
     rules: Object.fromEntries(
       Object.entries(repoConfig.rules ?? {}).filter(([name]) => name.startsWith("pr-agent/")),
     ),
@@ -198,13 +188,13 @@ function repoPluginRules() {
         ),
       }))
       .filter((override) => Object.keys(override.rules).length > 0),
-  });
+  };
 }
 
 function lintWithPlugin(
   files: Record<string, string>,
   options: { fix?: boolean; config?: PluginRuleConfig } = {},
-) {
+): PluginLint {
   const repoConfig: { jsPlugins?: Array<string | { name: string; specifier: string }> } =
     JSON.parse(readFileSync(join(process.cwd(), ".oxlintrc.json"), "utf8"));
   const dir = mkdtempSync(join(tmpdir(), "pr-agent-lint-"));
@@ -251,13 +241,13 @@ function lintWithPlugin(
       for (const list of Object.values(found)) list.sort((a, b) => a - b);
       return found;
     };
-    return ((pinnedReturn: PluginLint) => pinnedReturn)({ lines, fixed });
+    return { lines, fixed };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-function lintComments(files: Record<string, string>, fix: boolean) {
+function lintComments(files: Record<string, string>, fix: boolean): CommentLint {
   const nested = Object.fromEntries(
     Object.entries(files).map(([name, text]) => [`src/${name}`, text]),
   );
@@ -266,10 +256,10 @@ function lintComments(files: Record<string, string>, fix: boolean) {
     Object.fromEntries(
       Object.entries(record).map(([name, value]) => [name.slice("src/".length), value]),
     );
-  return ((pinnedReturn: CommentLint) => pinnedReturn)({
+  return {
     lines: flat(run.lines("no-comments")),
     fixed: flat(run.fixed),
-  });
+  };
 }
 
 const suppression = (tool: "oxlint" | "eslint", rest: string) => `${tool}-disable${rest}`;
@@ -304,10 +294,10 @@ const PROMPT_LAYOUT_PROBE: Record<string, string> = {
   "src/prompts/ask/prompt.tsx": "export const a = 1;\n",
   "src/prompts/ask/extra/prompt.ts": "export const a = 1;\n",
   "src/prompts/index.ts": "export const a = 1;\n",
-  "src/prompts/shared/prompt.ts": "export const a = 1;\n",
-  "src/prompts/ask/prompt.ts": "export const a = 1;\n",
-  "src/prompts/security/examples.ts": "export const a = 1;\n",
-  "src/prompts/shared/safety.ts": "export const a = 1;\n",
+  "src/prompts/featurePrompts.ts": "export const a = 1;\n",
+  "src/prompts/orchestratorPrompt.ts": "export const a = 1;\n",
+  "src/prompts/specialistPrompts.ts": "export const a = 1;\n",
+  "src/prompts/shared.ts": "export const a = 1;\n",
   "src/agent/rules.ts": "export const a = 1;\n",
 };
 
@@ -316,40 +306,37 @@ const PROMPT_IMPORTS_PROBE: Record<string, string> = {
     'import { a } from "../prompts/ask/behavior.ts";',
     'export { b } from "../prompts/shared/context.ts";',
     'export const c = () => import("../prompts/triage/output.ts");',
-    'import type { D } from "../prompts/shared/tools.ts";',
+    'import type { D } from "../prompts/other.ts";',
     "export const e = [a];",
     "",
   ].join("\n"),
   "src/agent/entryImports.ts": [
-    'import { askSystemPrompt } from "../prompts/ask/prompt.ts";',
-    'import { envelope } from "../prompts/shared/safety.ts";',
-    'import { specialistSharedPrefix } from "../prompts/shared/prefix.ts";',
+    'import { askSystemPrompt } from "../prompts/featurePrompts.ts";',
+    'import { envelope } from "../prompts/shared.ts";',
+    'import { specialistSharedPrefix } from "../prompts/specialistPrompts.ts";',
     'import { a } from "./prompts/ask/behavior.ts";',
     "export const e = [askSystemPrompt, envelope, specialistSharedPrefix, a];",
     "",
   ].join("\n"),
   "src/review/repairImports.ts":
-    'import { repair } from "../prompts/shared/repair.ts";\nexport const e = repair;\n',
-  "src/prompts/ask/prompt.ts": [
-    'import { loadRepoPolicy } from "../../review/repoPolicy.ts";',
+    'import { repair } from "../prompts/shared.ts";\nexport const e = repair;\n',
+  "src/prompts/featurePrompts.ts": [
+    'import { loadRepoPolicy } from "../review/repoPolicy.ts";',
     'import { readFileSync } from "node:fs";',
-    'import type { Config } from "../../settings/config.ts";',
-    'import { ASK_FAILURE_MESSAGE } from "../../settings/askConstants.ts";',
-    'import { MAX_TOOL_ROUNDS } from "../../settings/index.ts";',
-    'import { escape } from "../../util/escape.ts";',
-    'import { renderGuestCatalogue } from "../../agent/codemode/guestCatalogue.ts";',
-    'import { envelope } from "../shared/safety.ts";',
-    'import { askOutput } from "./output.ts";',
-    "export const e = [loadRepoPolicy, readFileSync, ASK_FAILURE_MESSAGE, MAX_TOOL_ROUNDS];",
-    "export const f = [escape, renderGuestCatalogue, envelope, askOutput];",
+    'import type { Config } from "../settings/index.ts";',
+    'import { MAX_TOOL_ROUNDS } from "../settings/index.ts";',
+    'import { escape } from "../util/escape.ts";',
+    'import { envelope } from "./shared.ts";',
+    "export const e = [loadRepoPolicy, readFileSync, MAX_TOOL_ROUNDS];",
+    "export const f = [escape, envelope];",
     "export type G = Config;",
     "",
   ].join("\n"),
-  "src/prompts/shared/context.ts": [
-    'import { triageSystemPrompt } from "../triage/prompt.ts";',
-    'import type { AskInput } from "../ask/context.ts";',
-    'import { envelope } from "./safety.ts";',
-    "export const e = [triageSystemPrompt, envelope];",
+  "src/prompts/shared.ts": [
+    'import { triageSystemPrompt } from "./featurePrompts.ts";',
+    'import type { AskInput } from "./orchestratorPrompt.ts";',
+    'import { escape } from "../util/escape.ts";',
+    "export const e = [triageSystemPrompt, escape];",
     "export type F = AskInput;",
     "",
   ].join("\n"),
@@ -564,8 +551,7 @@ const PROMPT_STYLE_PROBE: Record<string, string> = {
     'const paramText = "Read DEEPLY."; export const alias = v.description(paramText);',
     "",
   ].join("\n"),
-  "src/agent/codemode/guestCatalogue.ts":
-    'export function renderExecuteDescription() { return "Run QUIETLY!"; }\n',
+
   "src/agent/description/fooSchema.ts": [
     'export const tool = { description: "Read SHOUT." };',
     'export const param = v.description("Read QUIETLY.");',
@@ -579,28 +565,26 @@ describe("architecture rules", () => {
   let moduleParser: API | undefined;
   afterAll(() => moduleParser?.close());
 
-  function moduleSpecifiers(fileName: string, text: string) {
+  function moduleSpecifiers(fileName: string, text: string): string[] {
     moduleParser ??= new API();
-    return ((pinnedReturn: string[]) => pinnedReturn)(
-      sourceModuleSpecifiers(moduleParser, fileName, text),
-    );
+    return sourceModuleSpecifiers(moduleParser, fileName, text);
   }
 
-  function settingsBarrelViolations(fileName: string, text: string) {
+  function settingsBarrelViolations(fileName: string, text: string): string[] {
     const violations = moduleSpecifiers(fileName, text)
       .filter((specifier) => {
         const settings = specifier.match(/(?:^|\/)settings(?:\/(.*))?$/);
         return settings != null && settings[1] !== "index.ts";
       })
       .map((specifier) => `${fileName}: ${specifier}`);
-    return ((pinnedReturn: string[]) => pinnedReturn)(violations);
+    return violations;
   }
 
-  function relativeImportViolations(fileName: string, text: string) {
+  function relativeImportViolations(fileName: string, text: string): string[] {
     const violations = moduleSpecifiers(fileName, text)
       .filter((specifier) => specifier.startsWith(".") && !specifier.endsWith(".ts"))
       .map((specifier) => `${fileName}: ${specifier}`);
-    return ((pinnedReturn: string[]) => pinnedReturn)(violations);
+    return violations;
   }
 
   it("locks prompt wording while preserving contracts, identifiers, and frozen exports", () => {
@@ -616,7 +600,6 @@ describe("architecture rules", () => {
       "src/prompts/ask/context.ts": [],
       "src/prompts/shared/safety.ts": [5],
       "src/agent/tools/workspaceToolset.ts": [1, 3, 3, 4, 8, 9, 10],
-      "src/agent/codemode/guestCatalogue.ts": [1, 1],
       "src/agent/description/fooSchema.ts": [1, 2],
       "src/other.ts": [],
       "test/promptStyle.ts": [],
@@ -627,7 +610,6 @@ describe("architecture rules", () => {
     expect(lintWithPlugin(ratchet).lines("prompt-style")).toEqual({
       "src/prompts/shared/safety.ts": [5],
       "src/agent/tools/workspaceToolset.ts": [1, 3, 3, 4, 8, 9, 10],
-      "src/agent/codemode/guestCatalogue.ts": [1, 1],
       "src/agent/description/fooSchema.ts": [1, 2],
       "src/other.ts": [],
       "test/promptStyle.ts": [],
@@ -639,17 +621,17 @@ describe("architecture rules", () => {
     ).toEqual([["src/**"]]);
   });
 
-  it("keeps prompt modules at src/prompts/<shared|role>/<section|prompt>.ts", () => {
+  it("keeps prompt modules at flat src/prompts/<file>.ts", () => {
     expect(lintWithPlugin(PROMPT_LAYOUT_PROBE).lines("prompt-layout")).toEqual({
       "src/prompts/policy/prompt.ts": [1],
       "src/prompts/ask/rules.ts": [1],
       "src/prompts/ask/prompt.tsx": [1],
       "src/prompts/ask/extra/prompt.ts": [1],
       "src/prompts/index.ts": [1],
-      "src/prompts/shared/prompt.ts": [1],
-      "src/prompts/ask/prompt.ts": [],
-      "src/prompts/security/examples.ts": [],
-      "src/prompts/shared/safety.ts": [],
+      "src/prompts/featurePrompts.ts": [],
+      "src/prompts/orchestratorPrompt.ts": [],
+      "src/prompts/specialistPrompts.ts": [],
+      "src/prompts/shared.ts": [],
       "src/agent/rules.ts": [],
     });
   });
@@ -659,8 +641,8 @@ describe("architecture rules", () => {
       "src/review/sectionImports.ts": [1, 2, 3, 4],
       "src/agent/entryImports.ts": [],
       "src/review/repairImports.ts": [],
-      "src/prompts/ask/prompt.ts": [1, 2],
-      "src/prompts/shared/context.ts": [1, 2],
+      "src/prompts/featurePrompts.ts": [1, 2],
+      "src/prompts/shared.ts": [1, 2],
       "test/promptImports.ts": [],
     });
   });
@@ -672,7 +654,7 @@ describe("architecture rules", () => {
     );
     expect(Object.values(run.lines("prompt-layout")).flat()).toEqual([]);
     expect(Object.values(run.lines("prompt-sinks")).flat()).toEqual([]);
-    expect(run.lines("prompt-imports")["src/prompts/shared/context.ts"]).toEqual([1, 2]);
+    expect(run.lines("prompt-imports")["src/prompts/shared.ts"]).toEqual([1, 2]);
   });
 
   it("locks prompt arguments without treating runtime options or other sends as prompts", () => {
@@ -781,7 +763,7 @@ export function buildThing(
 `;
     const signatures = exportedSignatureTexts(fixture);
     expect(signatures).toHaveLength(1);
-    expect(forbiddenExportedParam(signatures[0])).toBe("token: string");
+    expect(forbiddenExportedParam(signatures[0] ?? "")).toBe("token: string");
   });
 
   it("does not export installation-token parameters outside src/github/", () => {
@@ -940,18 +922,23 @@ import { foo } from "../agent/foo.ts";
   });
 
   it("keeps webhook server free of worker executors and orchestrator", () => {
-    const graph = runtimeImportGraph("src/effect/server.ts");
+    const graph = runtimeImportGraph("src/server.ts");
     expect(graph.size).toBeLessThan(120);
     expect(graph.has("src/agentWork/runtime.ts")).toBe(true);
     expect(graph.has("src/agentWork/intake/delivery.ts")).toBe(true);
     expect(graph.has("src/webhook/intakeCommand.ts")).toBe(true);
-    expect(graph.has("src/effect/services/webhookHandlers.ts")).toBe(false);
     expect(graph.has("src/agentWork/worker.ts")).toBe(false);
     expect(graph.has("src/agentWork/executors/reviewExecutor.ts")).toBe(false);
     expect(graph.has("src/review/orchestrator/orchestratorRun.ts")).toBe(false);
     expect(graph.has("src/agent/runtime/piSession.ts")).toBe(false);
-    expect(runtimeImportGraph("src/effect/server.ts", { staticOnly: true })).not.toContain(
-      "src/agent/runtime/modelsJson.ts",
+    expect(runtimeImportGraph("src/server.ts", { staticOnly: true })).not.toContain(
+      "src/agent/runtime/modelsCatalog.ts",
     );
+  });
+
+  it("keeps worker cold boot free of static piSession and modelsCatalog imports", () => {
+    const workerStatic = runtimeImportGraph("src/worker.ts", { staticOnly: true });
+    expect(workerStatic.has("src/agent/runtime/piSession.ts")).toBe(false);
+    expect(workerStatic.has("src/agent/runtime/modelsCatalog.ts")).toBe(false);
   });
 });

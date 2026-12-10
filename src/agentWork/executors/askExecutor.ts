@@ -1,6 +1,6 @@
-import { decodePostedReply } from "../../github/prSurfaceResults.ts";
+import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
 import type { BotIdentity } from "../../github/appAuth.ts";
-import type { WorkExecution, WorkExecutionDependencies } from "../workDefinition.ts";
+import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
 import { createPublishContext } from "../publishOnce.ts";
 import type { Pool } from "pg";
@@ -8,14 +8,14 @@ import type { Pool } from "pg";
 import type { PrSurface } from "../../github/prSurface.ts";
 import { runAskRun } from "../../agent/ask/askRun.ts";
 import { loadPullRequestDiscussion } from "../../agent/discussion/pullRequestDiscussion.ts";
-import { formatAskReply, sanitizeAskAnswerText } from "../../agent/ask/formatAskReply.ts";
+import { formatAskReply, sanitizeAskAnswerText } from "../../agent/ask/askSafety.ts";
 import {
   askReplyBodyWithOperationMarker,
   askReplyCommentIdFromIntentDetail,
   findExistingAskReplyComment,
-} from "../../agent/ask/recoverAskReply.ts";
+} from "../../agent/ask/askSafety.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
-import { isKnownNoAcceptanceMutationError } from "../../github/mutationErrorContract.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import { logWarn } from "../../evlog.ts";
 import { ASK_PUBLISH_LENS } from "../../settings/index.ts";
 import { getOperationIntent } from "../operationIntentRepository.ts";
@@ -24,25 +24,22 @@ import { fenceForEpoch } from "../writeFence.ts";
 import { createAskExecutionId, recordAskProviderUsage } from "../askQuota.ts";
 import type { AskWorkItem } from "../types.ts";
 import type { DurableExecutionResult } from "../durableJob.ts";
-import { errorMessage } from "../../errors/errorMessage.ts";
+import { errorMessage } from "../../errors/appError.ts";
 
 function replyTargetKindFromIntentDetail(
   value: unknown,
   fallback: AskWorkItem["payload"]["replyTarget"]["kind"],
-) {
-  return ((pinnedReturn: AskWorkItem["payload"]["replyTarget"]["kind"]) => pinnedReturn)(
-    value === "inlineReviewThread" || value === "prConversation" ? value : fallback,
-  );
+): AskWorkItem["payload"]["replyTarget"]["kind"] {
+  return value === "inlineReviewThread" || value === "prConversation" ? value : fallback;
 }
 
-function askReplyLookupKeys(resourceKey: string, operationKey: string) {
+function askReplyLookupKeys(resourceKey: string, operationKey: string): readonly string[] {
   const scopedKey = askReplyOperationKey(resourceKey);
-  if (operationKey === scopedKey)
-    return ((pinnedReturn: readonly string[]) => pinnedReturn)([operationKey]);
+  if (operationKey === scopedKey) return [operationKey];
   if (operationKey.startsWith(`ask:reply:${resourceKey}`)) {
-    return ((pinnedReturn: readonly string[]) => pinnedReturn)([operationKey, scopedKey]);
+    return [operationKey, scopedKey];
   }
-  return ((pinnedReturn: readonly string[]) => pinnedReturn)([operationKey]);
+  return [operationKey];
 }
 
 async function findAskReplyOnAnyTarget(params: {
@@ -62,7 +59,7 @@ async function findAskReplyOnAnyTarget(params: {
       operationKey: key,
       operationInstance,
     });
-    if (primary != null) return primary;
+    if (primary != null) return { ...primary, targetKind: item.payload.replyTarget.kind };
     if (item.payload.replyTarget.kind === "prConversation") continue;
     const conversation = await findExistingAskReplyComment({
       prSurface,
@@ -72,7 +69,7 @@ async function findAskReplyOnAnyTarget(params: {
       operationKey: key,
       operationInstance,
     });
-    if (conversation != null) return conversation;
+    if (conversation != null) return { ...conversation, targetKind: "prConversation" as const };
   }
   return null;
 }
@@ -84,17 +81,21 @@ async function publishAskAnswer(
   answer: string,
   operationKey: string,
   alreadySanitized = false,
-) {
+): Promise<
+  Awaited<
+    | { commentId: number; targetKind: AskWorkItem["payload"]["replyTarget"]["kind"] }
+    | Promise<{
+        commentId: number;
+        targetKind: AskWorkItem["payload"]["replyTarget"]["kind"];
+      }>
+  >
+> {
   const body = alreadySanitized ? answer : sanitizeAskAnswerText(answer);
   const replyTarget = item.payload.replyTarget;
   const markedBody = askReplyBodyWithOperationMarker(body, operationKey, item.id);
   try {
     const posted = await prSurface.replyAt(replyTarget, markedBody);
-    return ((
-      pinnedReturn:
-        | { commentId: number; targetKind: AskWorkItem["payload"]["replyTarget"]["kind"] }
-        | Promise<{ commentId: number; targetKind: AskWorkItem["payload"]["replyTarget"]["kind"] }>,
-    ) => pinnedReturn)({ ...posted, targetKind: replyTarget.kind });
+    return { ...posted, targetKind: replyTarget.kind };
   } catch (e) {
     if (replyTarget.kind !== "inlineReviewThread") throw e;
     const bot = await getBotIdentity();
@@ -111,14 +112,7 @@ async function publishAskAnswer(
       if (recovered != null) break;
     }
     if (recovered != null) {
-      return ((
-        pinnedReturn:
-          | { commentId: number; targetKind: AskWorkItem["payload"]["replyTarget"]["kind"] }
-          | Promise<{
-              commentId: number;
-              targetKind: AskWorkItem["payload"]["replyTarget"]["kind"];
-            }>,
-      ) => pinnedReturn)({ commentId: recovered.commentId, targetKind: recovered.targetKind });
+      return { commentId: recovered.commentId, targetKind: recovered.targetKind };
     }
     const failure = classifyFailure(e, { phase: "publish", toolName: "ask_inline_reply" });
     logWarn("ask_inline_reply_failed", {
@@ -138,11 +132,7 @@ async function publishAskAnswer(
         item.id,
       ),
     );
-    return ((
-      pinnedReturn:
-        | { commentId: number; targetKind: AskWorkItem["payload"]["replyTarget"]["kind"] }
-        | Promise<{ commentId: number; targetKind: AskWorkItem["payload"]["replyTarget"]["kind"] }>,
-    ) => pinnedReturn)({ ...fallback, targetKind: "prConversation" });
+    return { ...fallback, targetKind: "prConversation" };
   }
 }
 
@@ -165,24 +155,24 @@ async function recoverDeliveredAskReplyCommentId(params: {
   readonly pool: Pool;
   readonly prSurface: PrSurface;
   readonly item: AskWorkItem;
-}) {
+}): Promise<AskReplyRecovery> {
   const { pool, prSurface, item } = params;
   const operationKey = askReplyOperationKey(item.resourceKey, item.payload.commentId);
   const intent = await getOperationIntent(pool, item.id, operationKey);
   const stashed = askReplyCommentIdFromIntentDetail(intent?.detail);
   if (stashed != null) {
-    return ((pinnedReturn: AskReplyRecovery | Promise<AskReplyRecovery>) => pinnedReturn)({
+    return {
       kind: "recovered",
       commentId: stashed,
       targetKind: replyTargetKindFromIntentDetail(
         intent?.detail.replyTargetKind,
         item.payload.replyTarget.kind,
       ),
-    });
+    };
   }
 
   if (intent == null || (intent.status !== "pending" && intent.status !== "outcome_unknown")) {
-    return ((pinnedReturn: AskReplyRecovery | Promise<AskReplyRecovery>) => pinnedReturn)(null);
+    return null;
   }
 
   const bot = await params.getBotIdentity();
@@ -194,11 +184,9 @@ async function recoverDeliveredAskReplyCommentId(params: {
     operationInstance: item.id,
   });
   if (recovered == null) {
-    return ((pinnedReturn: AskReplyRecovery | Promise<AskReplyRecovery>) => pinnedReturn)(
-      intent.status === "outcome_unknown" || intent.detail.__mutating === true
-        ? { kind: "outcome_unknown" }
-        : null,
-    );
+    return intent.status === "outcome_unknown" || intent.detail.__mutating === true
+      ? { kind: "outcome_unknown" }
+      : null;
   }
 
   await createPublishContext(pool, {
@@ -210,14 +198,14 @@ async function recoverDeliveredAskReplyCommentId(params: {
     operationKey,
     mutationKind: "github.ask_reply",
     result: { commentId: recovered.commentId },
-    detail: { replyTargetKind: recovered.targetKind ?? item.payload.replyTarget.kind },
+    detail: { replyTargetKind: recovered.targetKind },
     hasUsableResult: (detail) => askReplyCommentIdFromIntentDetail(detail) != null,
   });
-  return ((pinnedReturn: AskReplyRecovery | Promise<AskReplyRecovery>) => pinnedReturn)({
+  return {
     kind: "recovered",
     commentId: recovered.commentId,
-    targetKind: recovered.targetKind ?? item.payload.replyTarget.kind,
-  });
+    targetKind: recovered.targetKind,
+  };
 }
 
 type AskFailureReplyDecision = "skip" | "publish";
@@ -227,7 +215,7 @@ async function decideAskFailureReply(params: {
   readonly pool: Pool;
   readonly prSurface: PrSurface;
   readonly item: AskWorkItem;
-}) {
+}): Promise<AskFailureReplyDecision> {
   const { pool, prSurface, item } = params;
   if (
     await createPublishContext(pool, {
@@ -236,8 +224,7 @@ async function decideAskFailureReply(params: {
       reviewLens: ASK_PUBLISH_LENS,
     }).completed("ask_reply")
   ) {
-    return ((pinnedReturn: AskFailureReplyDecision | Promise<AskFailureReplyDecision>) =>
-      pinnedReturn)("skip");
+    return "skip";
   }
   const recovered = await recoverDeliveredAskReplyCommentId({
     getBotIdentity: params.getBotIdentity,
@@ -245,8 +232,7 @@ async function decideAskFailureReply(params: {
     prSurface,
     item,
   });
-  return ((pinnedReturn: AskFailureReplyDecision | Promise<AskFailureReplyDecision>) =>
-    pinnedReturn)(recovered?.kind === "recovered" ? "skip" : "publish");
+  return recovered?.kind === "recovered" ? "skip" : "publish";
 }
 
 async function finalizeAskReplyPublish(params: {
@@ -255,7 +241,7 @@ async function finalizeAskReplyPublish(params: {
   readonly commentId: number;
   readonly targetKind: AskWorkItem["payload"]["replyTarget"]["kind"];
   readonly leaseEpoch: number | null;
-}) {
+}): Promise<"ok" | "degraded"> {
   const { pool, item, commentId, targetKind, leaseEpoch } = params;
   await publishOnce({
     client: pool,
@@ -284,7 +270,7 @@ async function finalizeAskReplyPublish(params: {
       leaseEpoch,
       reviewLens: "ask",
     }).record();
-    return ((pinnedReturn: ("ok" | "degraded") | Promise<"ok" | "degraded">) => pinnedReturn)("ok");
+    return "ok";
   } catch (e) {
     const failure = classifyFailure(e, { phase: "publish" });
     logWarn("ask_publish_record_failed", {
@@ -295,9 +281,7 @@ async function finalizeAskReplyPublish(params: {
       message: errorMessage(e),
       ...classifiedFailureLogFields(failure),
     });
-    return ((pinnedReturn: ("ok" | "degraded") | Promise<"ok" | "degraded">) => pinnedReturn)(
-      "degraded",
-    );
+    return "degraded";
   }
 }
 
@@ -408,9 +392,9 @@ export function createAskWorkExecution({
   cfg,
   pool,
   installationSurface = productionInstallationSurface,
-}: WorkExecutionDependencies) {
+}: WorkExecutionDependencies): WorkExecution<"ask"> {
   const getBotIdentity = () => installationSurface.botIdentity(cfg);
-  return ((pinnedReturn: WorkExecution<"ask">) => pinnedReturn)({
+  return {
     execute: async (item, env) => {
       const { prSurface } = env;
       const headSha = env.headSha;
@@ -580,5 +564,5 @@ export function createAskWorkExecution({
         },
       });
     },
-  });
+  };
 }

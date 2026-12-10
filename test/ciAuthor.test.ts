@@ -13,9 +13,9 @@ import {
   ciSummaryLlmSchema,
   fetchCiAuthorContext,
   ciAuthorInputFromFacts,
-} from "../src/review/ci/ciAuthor.ts";
-import { buildCiContextUserMessage, ciGateRowContract } from "../src/prompts/ci/prompt.ts";
-import { createFakePrSurface } from "../src/github/prSurface.ts";
+} from "../src/review/ci.ts";
+import { buildCiContextUserMessage, ciGateRowContract } from "../src/prompts/featurePrompts.ts";
+import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 
 describe("condenseCiLogs", () => {
   it("detects Node 20 deprecation as noise", () => {

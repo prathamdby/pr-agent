@@ -1,1 +1,0 @@
-export const SESSION_CACHE_ID_MAX_LENGTH = 64;

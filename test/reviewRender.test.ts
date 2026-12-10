@@ -3,7 +3,7 @@ import {
   parseOwnedFindingMarker,
   parseOwnedFindingRows,
   renderFindingMarker,
-} from "../src/review/findingIdentity/findingMarker.ts";
+} from "../src/review/findingMarker.ts";
 import { describe, expect, it } from "vitest";
 import {
   formatReviewCoverageStatus,
@@ -32,9 +32,9 @@ import {
 } from "../src/settings/index.ts";
 import type { ReviewPayload } from "../src/review/reviewSchema.ts";
 import { makeReviewPayload } from "./helpers/reviewPayloadFactory.ts";
-import { reviewPolicySummaryAlert } from "../src/review/policySnapshotUse.ts";
+import { reviewPolicySummaryAlert } from "../src/review/repoPolicy.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
-import { planInlinePlacements } from "../src/review/placement/reviewDiffPlacement.ts";
+import { planInlinePlacements } from "../src/review/placement.ts";
 import { cachedDiffForFiles, testPlacements } from "./helpers/reviewPublishTestHelpers.ts";
 
 const ctx = {
@@ -55,13 +55,11 @@ const ctx = {
   },
 };
 
-function basePayload(overrides: Partial<ReviewPayload> = {}) {
-  return ((pinnedReturn: ReviewPayload) => pinnedReturn)(
-    makeReviewPayload({
-      size: "M",
-      ...overrides,
-    }),
-  );
+function basePayload(overrides: Partial<ReviewPayload> = {}): ReviewPayload {
+  return makeReviewPayload({
+    size: "M",
+    ...overrides,
+  });
 }
 
 describe("renderReviewSummaryComment", () => {
@@ -303,8 +301,8 @@ describe("renderReviewSummaryComment", () => {
     const body = renderReviewSummaryComment(payload, {
       ...ctx,
       placements: [
-        ...testPlacements([payload.findings[0]]),
-        ...testPlacements([payload.findings[1]], { inlinePosted: false }),
+        ...testPlacements([payload.findings[0]!]),
+        ...testPlacements([payload.findings[1]!], { inlinePosted: false }),
       ],
     });
     expect(body).toContain("<strong>P0</strong>");

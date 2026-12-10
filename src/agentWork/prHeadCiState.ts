@@ -1,26 +1,42 @@
 import type { Pool, PoolClient } from "pg";
-import { AppError } from "../errors/appError.ts";
+import type { PgBoss } from "pg-boss";
 import * as v from "valibot";
-import { isRecord } from "../util/typeGuards.ts";
+import type { CiWorkTelemetry } from "../analytics/workCompleted.ts";
+import { inTransaction, pgBossDb } from "../db/postgres.ts";
+import { AppError } from "../errors/appError.ts";
+import { logDebug, logWarn } from "../evlog.ts";
+
 import {
   applyCiCheckFact,
   canonicalizeCiCheckFacts,
   ciCheckFactSchema,
-  classifySnapshot,
+  ciSummaryFromFacts,
+  deriveRollupAfterFactWrite,
+  headCiFactsAreComplete,
+  isCheckFactFailing,
   isCheckFactPending,
   mergeGithubSnapshotIntoChecks,
-  type CiCheckFact,
-  type CiRollup,
+  parseCiAuthoredCache,
+  waitingCiSummary,
   type CiAuthoredCache,
+  type CiCheckFact,
   type CiCheckRunSnapshot,
   type CiLegacyStatus,
+  type CiRollup,
   type CiSourceAvailability,
-} from "../review/ci/ciFacts.ts";
+  type RenderableHeadCi,
+} from "../review/ci.ts";
 import {
+  AUTOMATED_PR_ACTIONS,
+  CI_PROJECTION_QUEUE,
+  CI_PROJECTION_REPAIR_BATCH_SIZE,
   CI_STATE_MAX_CHECKS,
   DEFERRED_HEAD_SHA,
   RETENTION_DELETE_BATCH_SIZE,
 } from "../settings/index.ts";
+import { isRecord } from "../util/typeGuards.ts";
+import { loadGithubCiSourceAvailability } from "./installationSurface.ts";
+import { installationGroupId, type CiProjectionJobData, type JobCorrelation } from "./types.ts";
 
 export type PrHeadCiStateRow = {
   readonly owner: string;
@@ -39,160 +55,55 @@ export type PrHeadCiStateRow = {
   readonly sourceAvailability?: CiSourceAvailability;
 };
 
-export function headCiNeedsSeed(row: Pick<PrHeadCiStateRow, "seededAt"> | null) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(row == null || row.seededAt == null);
-}
-
 export type HeadCiListingPhase = "seed" | "pending-refresh" | "none";
-const UNKNOWN_CI_READ_LIMIT = 3;
-
-export function headCiListingPhase(
-  row: Pick<PrHeadCiStateRow, "seededAt" | "checks" | "rollup" | "sourceAvailability"> | null,
-) {
-  if (row?.sourceAvailability != null) {
-    const availability = row.sourceAvailability;
-    const needsListing = (["checks", "statuses"] as const).some((source) => {
-      const state = availability[source];
-      if (state.access === "denied") return false;
-      if (state.access === "unknown" && (state.unknownReadCount ?? 0) >= UNKNOWN_CI_READ_LIMIT)
-        return false;
-      return (
-        state.access === "unknown" ||
-        state.listingRequired ||
-        Object.values(row.checks).some(
-          (fact) =>
-            fact.source === (source === "checks" ? "check_run" : "status") &&
-            isCheckFactPending(fact),
-        )
-      );
-    });
-    if (!needsListing) return ((pinnedReturn: HeadCiListingPhase) => pinnedReturn)("none");
-    return ((pinnedReturn: HeadCiListingPhase) => pinnedReturn)(
-      row.seededAt == null ? "seed" : "pending-refresh",
-    );
-  }
-  if (row == null || row.seededAt == null)
-    return ((pinnedReturn: HeadCiListingPhase) => pinnedReturn)("seed");
-  if (row.rollup === "unknown")
-    return ((pinnedReturn: HeadCiListingPhase) => pinnedReturn)("pending-refresh");
-  if (Object.values(row.checks).some(isCheckFactPending))
-    return ((pinnedReturn: HeadCiListingPhase) => pinnedReturn)("pending-refresh");
-  return ((pinnedReturn: HeadCiListingPhase) => pinnedReturn)("none");
-}
-
 export type ApplyPrHeadCiFactInput = {
   readonly owner: string;
   readonly repo: string;
   readonly headSha: string;
   readonly fact: CiCheckFact;
 };
-
 export type ApplyPrHeadCiFactResult = {
   readonly accepted: boolean;
   readonly version: number;
   readonly previousRollup: CiRollup;
   readonly rollup: CiRollup;
 };
-
 export type SeedPrHeadCiStateResult = {
   readonly row: PrHeadCiStateRow;
   readonly previousRollup: CiRollup;
 };
-
-export type RefreshPrHeadCiStateResult = {
-  readonly row: PrHeadCiStateRow;
-  readonly previousRollup: CiRollup;
+export type RefreshPrHeadCiStateResult = SeedPrHeadCiStateResult;
+export type TerminalReviewForHead = {
+  readonly id: string;
+  readonly status: "completed" | "failed" | "cancelled" | "superseded";
+  readonly resourceKey: string;
+  readonly reviewLens: string;
+  readonly prNumber: number;
+  readonly headSha: string;
 };
-
-type LockedCiStateRow = {
-  readonly checks: Record<string, CiCheckFact>;
-  readonly truncated: boolean;
-  readonly version: string | number;
-  readonly rollup: string;
+export type VerificationSignalPrior = {
+  readonly active: boolean;
+  readonly headSha: string | null;
 };
-
-function asRollup(value: unknown) {
-  switch (value) {
-    case "pending":
-    case "passing":
-    case "failing":
-    case "none":
-    case "unknown":
-      return ((pinnedReturn: CiRollup) => pinnedReturn)(value);
-    default:
-      return ((pinnedReturn: CiRollup) => pinnedReturn)("unknown");
-  }
-}
-
-const checkMapSchema = v.record(v.string(), ciCheckFactSchema);
-
-function asCheckMap(value: unknown) {
-  if (!isRecord(value)) return ((pinnedReturn: Record<string, CiCheckFact>) => pinnedReturn)({});
-  v.assert(checkMapSchema, value);
-  return ((pinnedReturn: Record<string, CiCheckFact>) => pinnedReturn)(
-    canonicalizeCiCheckFacts(value),
-  );
-}
-
-export async function applyPrHeadCiFact(client: PoolClient, input: ApplyPrHeadCiFactInput) {
-  await client.query(
-    `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version)
-     VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0)
-     ON CONFLICT (owner, repo, head_sha) DO NOTHING`,
-    [input.owner, input.repo, input.headSha],
-  );
-  const locked = await client.query<LockedCiStateRow>(
-    `SELECT checks, truncated, version, rollup
-       FROM pr_head_ci_state
-      WHERE owner = $1 AND repo = $2 AND head_sha = $3
-      FOR UPDATE`,
-    [input.owner, input.repo, input.headSha],
-  );
-  const row = locked.rows[0];
-  if (row == null) {
-    throw new AppError({
-      domain: "ci",
-      kind: "head_state_lock_missed",
-      message: "pr_head_ci_state lock missed after insert",
-    });
-  }
-  const currentChecks = asCheckMap(row.checks);
-  const previousRollup = asRollup(row.rollup);
-  const merged = applyCiCheckFact(currentChecks, input.fact, CI_STATE_MAX_CHECKS);
-  const currentVersion = Number(row.version);
-  if (!merged.accepted) {
-    return ((pinnedReturn: ApplyPrHeadCiFactResult | Promise<ApplyPrHeadCiFactResult>) =>
-      pinnedReturn)({
-      accepted: false,
-      version: currentVersion,
-      previousRollup,
-      rollup: previousRollup,
-    });
-  }
-  const rollup = classifySnapshot(Object.values(merged.checks));
-  const nextVersion = currentVersion + 1;
-  const truncated = row.truncated || merged.truncated;
-  await client.query(
-    `UPDATE pr_head_ci_state
-        SET checks = $4::jsonb,
-            rollup = $5,
-            version = $6,
-            truncated = $7,
-            updated_at = now()
-      WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
-    [
-      input.owner,
-      input.repo,
-      input.headSha,
-      JSON.stringify(merged.checks),
-      rollup,
-      nextVersion,
-      truncated,
-    ],
-  );
-  return ((pinnedReturn: ApplyPrHeadCiFactResult | Promise<ApplyPrHeadCiFactResult>) =>
-    pinnedReturn)({ accepted: true, version: nextVersion, previousRollup, rollup });
-}
+export type ProjectionRepairCandidate = {
+  readonly owner: string;
+  readonly repo: string;
+  readonly headSha: string;
+  readonly version: number;
+  readonly installationId: number | null;
+};
+export type ProjectionRepairScanReport = {
+  readonly pendingScanned: number;
+  readonly enqueued: number;
+  readonly unreachable: number;
+  readonly skippedNoInstallation: number;
+};
+export type HeadCiProjectionSchedule =
+  | { readonly kind: "intake"; readonly client: PoolClient }
+  | { readonly kind: "debounced" }
+  | { readonly kind: "after"; readonly seconds: number }
+  | { readonly kind: "when_due"; readonly pool: Pool; readonly renderedVersion: number };
+export type HeadCiProjectionResult = "enqueued" | "already_present" | "skipped";
 
 type LoadedCiStateRow = {
   readonly owner: string;
@@ -210,35 +121,163 @@ type LoadedCiStateRow = {
   readonly updated_at: Date;
 };
 
+type GithubSnapshotWriteInput = {
+  readonly owner: string;
+  readonly repo: string;
+  readonly headSha: string;
+  readonly checkRuns: readonly CiCheckRunSnapshot[];
+  readonly legacyStatuses: readonly CiLegacyStatus[];
+  readonly githubAppId: string;
+  readonly checkRunsComplete?: boolean;
+};
+
+const UNKNOWN_CI_READ_LIMIT = 3;
+const CI_PROJECTION_DEBOUNCE_SECONDS = 5;
+const checkMapSchema = v.record(v.string(), ciCheckFactSchema);
+
+function asRollup(value: unknown): CiRollup {
+  return value === "pending" || value === "passing" || value === "failing" || value === "none"
+    ? value
+    : "unknown";
+}
+
+function asCheckMap(value: unknown): Record<string, CiCheckFact> {
+  if (!isRecord(value)) return {};
+  v.assert(checkMapSchema, value);
+  return canonicalizeCiCheckFacts(value);
+}
+
+function mapLoadedRow(row: LoadedCiStateRow): PrHeadCiStateRow {
+  return {
+    owner: row.owner,
+    repo: row.repo,
+    headSha: row.head_sha,
+    checks: asCheckMap(row.checks),
+    rollup: row.rollup,
+    version: Number(row.version),
+    authored: row.authored,
+    prNumbers: row.pr_numbers,
+    truncated: row.truncated,
+    seededAt: row.seeded_at,
+    projectionRepairPending: row.projection_repair_pending,
+    firstSeenAt: row.first_seen_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function headCiNeedsSeed(row: Pick<PrHeadCiStateRow, "seededAt"> | null): boolean {
+  return row?.seededAt == null;
+}
+
+export function headCiListingPhase(
+  row: Pick<PrHeadCiStateRow, "seededAt" | "checks" | "rollup" | "sourceAvailability"> | null,
+): HeadCiListingPhase {
+  if (row?.sourceAvailability != null) {
+    const availability = row.sourceAvailability;
+    const needsListing = (["checks", "statuses"] as const).some((source) => {
+      const state = availability[source];
+      if (state.access === "denied") return false;
+      if (state.access === "unknown" && (state.unknownReadCount ?? 0) >= UNKNOWN_CI_READ_LIMIT) {
+        return false;
+      }
+      return (
+        state.access === "unknown" ||
+        state.listingRequired ||
+        Object.values(row.checks).some(
+          (fact) =>
+            fact.source === (source === "checks" ? "check_run" : "status") &&
+            isCheckFactPending(fact),
+        )
+      );
+    });
+    return needsListing ? (row.seededAt == null ? "seed" : "pending-refresh") : "none";
+  }
+  if (row?.seededAt == null) return "seed";
+  if (row.rollup === "unknown" || Object.values(row.checks).some(isCheckFactPending)) {
+    return "pending-refresh";
+  }
+  return "none";
+}
+
+export function asPrNumbers(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<number>();
+  for (const entry of value) {
+    const n = typeof entry === "number" ? entry : Number(entry);
+    if (Number.isInteger(n) && n > 0) seen.add(n);
+  }
+  return [...seen];
+}
+
+export async function applyPrHeadCiFact(
+  client: PoolClient,
+  input: ApplyPrHeadCiFactInput,
+): Promise<ApplyPrHeadCiFactResult> {
+  await client.query(
+    `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version)
+     VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0)
+     ON CONFLICT (owner, repo, head_sha) DO NOTHING`,
+    [input.owner, input.repo, input.headSha],
+  );
+  const { rows } = await client.query<{
+    checks: Record<string, CiCheckFact>;
+    truncated: boolean;
+    version: string | number;
+    rollup: string;
+  }>(
+    `SELECT checks, truncated, version, rollup
+       FROM pr_head_ci_state
+      WHERE owner = $1 AND repo = $2 AND head_sha = $3
+      FOR UPDATE`,
+    [input.owner, input.repo, input.headSha],
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new AppError({
+      domain: "ci",
+      kind: "head_state_lock_missed",
+      message: "pr_head_ci_state lock missed after insert",
+    });
+  }
+  const previousRollup = asRollup(row.rollup);
+  const currentVersion = Number(row.version);
+  const merged = applyCiCheckFact(asCheckMap(row.checks), input.fact, CI_STATE_MAX_CHECKS);
+  if (!merged.accepted) {
+    return { accepted: false, version: currentVersion, previousRollup, rollup: previousRollup };
+  }
+  const rollup = deriveRollupAfterFactWrite(Object.values(merged.checks), previousRollup);
+  const nextVersion = currentVersion + 1;
+  await client.query(
+    `UPDATE pr_head_ci_state
+        SET checks = $4::jsonb, rollup = $5, version = $6, truncated = $7, updated_at = now()
+      WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+    [
+      input.owner,
+      input.repo,
+      input.headSha,
+      JSON.stringify(merged.checks),
+      rollup,
+      nextVersion,
+      row.truncated || merged.truncated,
+    ],
+  );
+  return { accepted: true, version: nextVersion, previousRollup, rollup };
+}
+
 export async function loadPrHeadCiState(
   db: Pool | PoolClient,
   owner: string,
   repo: string,
   headSha: string,
-) {
-  const result = await db.query<LoadedCiStateRow>(
+): Promise<PrHeadCiStateRow | null> {
+  const { rows } = await db.query<LoadedCiStateRow>(
     `SELECT owner, repo, head_sha, checks, rollup, version, authored, pr_numbers,
             truncated, seeded_at, projection_repair_pending, first_seen_at, updated_at
        FROM pr_head_ci_state
       WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
     [owner, repo, headSha],
   );
-  const row = result.rows[0];
-  if (row == null)
-    return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-      pinnedReturn)(null);
-  return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-    pinnedReturn)(mapLoadedRow(row));
-}
-
-export function asPrNumbers(value: unknown) {
-  if (!Array.isArray(value)) return ((pinnedReturn: number[]) => pinnedReturn)([]);
-  const numbers: number[] = [];
-  for (const entry of value) {
-    const n = typeof entry === "number" ? entry : Number(entry);
-    if (Number.isInteger(n) && n > 0 && !numbers.includes(n)) numbers.push(n);
-  }
-  return ((pinnedReturn: number[]) => pinnedReturn)(numbers);
+  return rows[0] ? mapLoadedRow(rows[0]) : null;
 }
 
 export async function listPrNumbersForHeadFromWorkItems(
@@ -246,33 +285,27 @@ export async function listPrNumbersForHeadFromWorkItems(
   owner: string,
   repo: string,
   headSha: string,
-) {
-  const result = await pool.query<{ pr_number: number }>(
-    `SELECT DISTINCT pr_number
-       FROM agent_work_items
+): Promise<number[]> {
+  const { rows } = await pool.query<{ pr_number: number }>(
+    `SELECT DISTINCT pr_number FROM agent_work_items
       WHERE owner = $1 AND repo = $2 AND head_sha = $3 AND head_sha <> $4
       ORDER BY pr_number`,
     [owner, repo, headSha, DEFERRED_HEAD_SHA],
   );
-  return ((pinnedReturn: number[] | Promise<number[]>) => pinnedReturn)(
-    result.rows.map((row) => row.pr_number),
-  );
+  return rows.map((r) => r.pr_number);
 }
 
-export async function newestHeadShaForResource(pool: Pool, resourceKey: string) {
-  const result = await pool.query<{ head_sha: string }>(
-    `SELECT head_sha
-       FROM agent_work_items
-      WHERE resource_key = $1
-        AND head_sha IS NOT NULL
-        AND head_sha <> $2
-      ORDER BY created_at DESC
-      LIMIT 1`,
+export async function newestHeadShaForResource(
+  pool: Pool,
+  resourceKey: string,
+): Promise<string | null> {
+  const { rows } = await pool.query<{ head_sha: string }>(
+    `SELECT head_sha FROM agent_work_items
+      WHERE resource_key = $1 AND head_sha IS NOT NULL AND head_sha <> $2
+      ORDER BY created_at DESC LIMIT 1`,
     [resourceKey, DEFERRED_HEAD_SHA],
   );
-  return ((pinnedReturn: (string | null) | Promise<string | null>) => pinnedReturn)(
-    result.rows[0]?.head_sha ?? null,
-  );
+  return rows[0]?.head_sha ?? null;
 }
 
 export async function storePrHeadCiAuthored(
@@ -283,9 +316,7 @@ export async function storePrHeadCiAuthored(
   authored: CiAuthoredCache,
 ) {
   await pool.query(
-    `UPDATE pr_head_ci_state
-        SET authored = $4::jsonb,
-            updated_at = now()
+    `UPDATE pr_head_ci_state SET authored = $4::jsonb, updated_at = now()
       WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
     [owner, repo, headSha, JSON.stringify(authored)],
   );
@@ -303,20 +334,10 @@ export async function storePrNumbersForHead(
     `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version, pr_numbers)
      VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0, $4::jsonb)
      ON CONFLICT (owner, repo, head_sha) DO UPDATE
-        SET pr_numbers = $4::jsonb,
-            updated_at = now()`,
+        SET pr_numbers = $4::jsonb, updated_at = now()`,
     [owner, repo, headSha, JSON.stringify(prNumbers)],
   );
 }
-
-export type TerminalReviewForHead = {
-  readonly id: string;
-  readonly status: "completed" | "failed" | "cancelled" | "superseded";
-  readonly resourceKey: string;
-  readonly reviewLens: string;
-  readonly prNumber: number;
-  readonly headSha: string;
-};
 
 export async function listTerminalReviewsForHead(
   pool: Pool,
@@ -324,8 +345,8 @@ export async function listTerminalReviewsForHead(
   repo: string,
   prNumber: number,
   headSha: string,
-) {
-  const result = await pool.query<{
+): Promise<readonly TerminalReviewForHead[]> {
+  const { rows } = await pool.query<{
     id: string;
     status: TerminalReviewForHead["status"];
     resource_key: string;
@@ -335,144 +356,41 @@ export async function listTerminalReviewsForHead(
   }>(
     `SELECT id, status, resource_key, review_lens, pr_number, head_sha
        FROM agent_work_items
-      WHERE owner = $1
-        AND repo = $2
-        AND pr_number = $3
-        AND head_sha = $4
-        AND type = 'review'
-        AND status IN ('completed', 'failed', 'cancelled', 'superseded')`,
+      WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND head_sha = $4
+        AND type = 'review' AND status IN ('completed', 'failed', 'cancelled', 'superseded')`,
     [owner, repo, prNumber, headSha],
   );
-  return ((
-    pinnedReturn: readonly TerminalReviewForHead[] | Promise<readonly TerminalReviewForHead[]>,
-  ) => pinnedReturn)(
-    result.rows.flatMap((row) => {
-      if (row.review_lens == null) return [];
-      return [
-        {
-          id: row.id,
-          status: row.status,
-          resourceKey: row.resource_key,
-          reviewLens: row.review_lens,
-          prNumber: row.pr_number,
-          headSha: row.head_sha,
-        },
-      ];
-    }),
+  return rows.flatMap((row) =>
+    row.review_lens == null
+      ? []
+      : [
+          {
+            id: row.id,
+            status: row.status,
+            resourceKey: row.resource_key,
+            reviewLens: row.review_lens,
+            prNumber: row.pr_number,
+            headSha: row.head_sha,
+          },
+        ],
   );
 }
 
-type GithubSnapshotWriteInput = {
-  readonly owner: string;
-  readonly repo: string;
-  readonly headSha: string;
-  readonly checkRuns: readonly CiCheckRunSnapshot[];
-  readonly legacyStatuses: readonly CiLegacyStatus[];
-  readonly githubAppId: string;
-  readonly checkRunsComplete?: boolean;
-};
-
-function mergeLockedGithubSnapshot(
-  row: LoadedCiStateRow,
-  input: GithubSnapshotWriteInput,
-  mode: "initial-seed" | "pending-refresh",
-) {
-  return mergeGithubSnapshotIntoChecks({
-    stored: asCheckMap(row.checks),
-    storedTruncated: row.truncated,
-    checkRuns: input.checkRuns,
-    legacyStatuses: input.legacyStatuses,
-    identity: { githubAppId: input.githubAppId },
-    checkRunsComplete: input.checkRunsComplete,
-    maxChecks: CI_STATE_MAX_CHECKS,
-    mode,
-  });
-}
-
-export async function seedPrHeadCiStateFromSnapshot(pool: Pool, input: GithubSnapshotWriteInput) {
-  const client = await pool.connect();
-  let previousRollup: CiRollup = "none";
-  try {
-    await client.query("BEGIN");
-    await client.query(
-      `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version)
-       VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0)
-       ON CONFLICT (owner, repo, head_sha) DO NOTHING`,
-      [input.owner, input.repo, input.headSha],
-    );
-    const locked = await client.query<LoadedCiStateRow>(
-      `SELECT owner, repo, head_sha, checks, rollup, version, authored, pr_numbers,
-              truncated, seeded_at, projection_repair_pending, first_seen_at, updated_at
-         FROM pr_head_ci_state
-        WHERE owner = $1 AND repo = $2 AND head_sha = $3
-        FOR UPDATE`,
-      [input.owner, input.repo, input.headSha],
-    );
-    const row = locked.rows[0];
-    if (row == null) {
-      throw new AppError({
-        domain: "ci",
-        kind: "head_state_lock_missed",
-        message: "pr_head_ci_state lock missed after seed insert",
-      });
-    }
-    if (row.seeded_at != null) {
-      await client.query("COMMIT");
-      const mapped = mapLoadedRow(row);
-      return ((pinnedReturn: SeedPrHeadCiStateResult | Promise<SeedPrHeadCiStateResult>) =>
-        pinnedReturn)({ row: mapped, previousRollup: mapped.rollup });
-    }
-    const merged = mergeLockedGithubSnapshot(row, input, "initial-seed");
-    previousRollup = asRollup(row.rollup);
-    const nextVersion = Number(row.version) + 1;
-    await client.query(
-      `UPDATE pr_head_ci_state
-          SET checks = $4::jsonb,
-              rollup = $5,
-              version = $6,
-              truncated = $7,
-              seeded_at = now(),
-              updated_at = now()
-        WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
-      [
-        input.owner,
-        input.repo,
-        input.headSha,
-        JSON.stringify(merged.checks),
-        merged.rollup,
-        nextVersion,
-        merged.truncated,
-      ],
-    );
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  const seeded = await loadPrHeadCiState(pool, input.owner, input.repo, input.headSha);
-  if (seeded == null) {
-    throw new AppError({
-      domain: "ci",
-      kind: "head_state_missing",
-      message: "pr_head_ci_state missing after seed",
-    });
-  }
-  return ((pinnedReturn: SeedPrHeadCiStateResult | Promise<SeedPrHeadCiStateResult>) =>
-    pinnedReturn)({ row: seeded, previousRollup });
-}
-
-export async function refreshPrHeadCiFromGithubSnapshot(
+async function applyGithubSnapshot(
   pool: Pool,
   input: GithubSnapshotWriteInput,
-) {
-  const client = await pool.connect();
-  let previousRollup: CiRollup = "none";
-  let materialChange = false;
-  try {
-    await client.query("BEGIN");
-    const locked = await client.query<LoadedCiStateRow>(
+  mode: "initial-seed" | "pending-refresh",
+): Promise<SeedPrHeadCiStateResult> {
+  return inTransaction(pool, async (client) => {
+    if (mode === "initial-seed") {
+      await client.query(
+        `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version)
+         VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0)
+         ON CONFLICT (owner, repo, head_sha) DO NOTHING`,
+        [input.owner, input.repo, input.headSha],
+      );
+    }
+    const { rows } = await client.query<LoadedCiStateRow>(
       `SELECT owner, repo, head_sha, checks, rollup, version, authored, pr_numbers,
               truncated, seeded_at, projection_repair_pending, first_seen_at, updated_at
          FROM pr_head_ci_state
@@ -480,44 +398,64 @@ export async function refreshPrHeadCiFromGithubSnapshot(
         FOR UPDATE`,
       [input.owner, input.repo, input.headSha],
     );
-    const row = locked.rows[0];
-    if (row == null) {
+    const row = rows[0];
+    if (!row) {
       throw new AppError({
         domain: "ci",
-        kind: "head_state_missing",
-        message: "pr_head_ci_state missing for pending refresh",
+        kind: mode === "initial-seed" ? "head_state_lock_missed" : "head_state_missing",
+        message:
+          mode === "initial-seed"
+            ? "pr_head_ci_state lock missed after seed insert"
+            : "pr_head_ci_state missing for pending refresh",
       });
     }
-    if (row.seeded_at == null) {
+    if (mode === "initial-seed" && row.seeded_at != null) {
+      const mapped = mapLoadedRow(row);
+      return { row: mapped, previousRollup: mapped.rollup };
+    }
+    if (mode === "pending-refresh" && row.seeded_at == null) {
       throw new AppError({
         domain: "ci",
         kind: "head_state_unseeded",
         message: "pr_head_ci_state is unseeded for pending refresh",
       });
     }
-    previousRollup = asRollup(row.rollup);
-    const merged = mergeLockedGithubSnapshot(row, input, "pending-refresh");
-    materialChange = merged.materialChange;
+    const previousRollup = asRollup(row.rollup);
+    const merged = mergeGithubSnapshotIntoChecks({
+      stored: asCheckMap(row.checks),
+      storedTruncated: row.truncated,
+      checkRuns: input.checkRuns,
+      legacyStatuses: input.legacyStatuses,
+      identity: { githubAppId: input.githubAppId },
+      checkRunsComplete: input.checkRunsComplete,
+      maxChecks: CI_STATE_MAX_CHECKS,
+      mode,
+    });
     const rollupChanged = merged.rollup !== previousRollup;
     const truncatedChanged = merged.truncated !== row.truncated;
-    if (!materialChange && !rollupChanged && !truncatedChanged) {
-      await client.query("COMMIT");
-      return ((pinnedReturn: RefreshPrHeadCiStateResult | Promise<RefreshPrHeadCiStateResult>) =>
-        pinnedReturn)({
-        row: mapLoadedRow(row),
-        previousRollup,
-      });
+    if (
+      mode === "pending-refresh" &&
+      !merged.materialChange &&
+      !rollupChanged &&
+      !truncatedChanged
+    ) {
+      return { row: mapLoadedRow(row), previousRollup };
     }
     const nextVersion =
-      materialChange || rollupChanged ? Number(row.version) + 1 : Number(row.version);
-    await client.query(
+      mode === "initial-seed" || merged.materialChange || rollupChanged
+        ? Number(row.version) + 1
+        : Number(row.version);
+    const updated = await client.query<LoadedCiStateRow>(
       `UPDATE pr_head_ci_state
           SET checks = $4::jsonb,
               rollup = $5,
               version = $6,
               truncated = $7,
+              seeded_at = COALESCE(seeded_at, now()),
               updated_at = now()
-        WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3
+        RETURNING owner, repo, head_sha, checks, rollup, version, authored, pr_numbers,
+                  truncated, seeded_at, projection_repair_pending, first_seen_at, updated_at`,
       [
         input.owner,
         input.repo,
@@ -528,58 +466,32 @@ export async function refreshPrHeadCiFromGithubSnapshot(
         merged.truncated,
       ],
     );
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  const refreshed = await loadPrHeadCiState(pool, input.owner, input.repo, input.headSha);
-  if (refreshed == null) {
-    throw new AppError({
-      domain: "ci",
-      kind: "head_state_missing",
-      message: "pr_head_ci_state missing after pending refresh",
-    });
-  }
-  return ((pinnedReturn: RefreshPrHeadCiStateResult | Promise<RefreshPrHeadCiStateResult>) =>
-    pinnedReturn)({ row: refreshed, previousRollup });
-}
-
-function mapLoadedRow(row: LoadedCiStateRow) {
-  return ((pinnedReturn: PrHeadCiStateRow) => pinnedReturn)({
-    owner: row.owner,
-    repo: row.repo,
-    headSha: row.head_sha,
-    checks: asCheckMap(row.checks),
-    rollup: row.rollup,
-    version: Number(row.version),
-    authored: row.authored,
-    prNumbers: row.pr_numbers,
-    truncated: row.truncated,
-    seededAt: row.seeded_at,
-    projectionRepairPending: row.projection_repair_pending,
-    firstSeenAt: row.first_seen_at,
-    updatedAt: row.updated_at,
+    const saved = updated.rows[0];
+    if (!saved) {
+      throw new AppError({
+        domain: "ci",
+        kind: "head_state_missing",
+        message: "pr_head_ci_state missing after snapshot update",
+      });
+    }
+    return { row: mapLoadedRow(saved), previousRollup };
   });
 }
 
-export type VerificationSignalPrior = {
-  readonly active: boolean;
-  readonly headSha: string | null;
-};
+export function seedPrHeadCiStateFromSnapshot(pool: Pool, input: GithubSnapshotWriteInput) {
+  return applyGithubSnapshot(pool, input, "initial-seed");
+}
+
+export function refreshPrHeadCiFromGithubSnapshot(pool: Pool, input: GithubSnapshotWriteInput) {
+  return applyGithubSnapshot(pool, input, "pending-refresh");
+}
 
 export function isEffectiveVerificationSignalTransition(
   prior: VerificationSignalPrior | null,
   next: { readonly active: boolean; readonly headSha: string },
-) {
-  const wasActive = prior?.active === true;
-  if (next.active) {
-    if (!wasActive) return ((pinnedReturn: boolean) => pinnedReturn)(true);
-    return ((pinnedReturn: boolean) => pinnedReturn)(prior?.headSha !== next.headSha);
-  }
-  return ((pinnedReturn: boolean) => pinnedReturn)(wasActive && prior?.headSha === next.headSha);
+): boolean {
+  if (prior == null || !prior.active) return next.active;
+  return next.active ? prior.headSha !== next.headSha : prior.headSha === next.headSha;
 }
 
 export async function advancePrHeadCiRevisionForVerificationSignal(
@@ -590,22 +502,21 @@ export async function advancePrHeadCiRevisionForVerificationSignal(
     readonly headSha: string;
     readonly effective: boolean;
   },
-) {
+): Promise<{ readonly version: number; readonly bumped: boolean }> {
   await client.query(
     `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version)
      VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0)
      ON CONFLICT (owner, repo, head_sha) DO NOTHING`,
     [input.owner, input.repo, input.headSha],
   );
-  const locked = await client.query<{ version: string | number }>(
-    `SELECT version
-       FROM pr_head_ci_state
+  const { rows } = await client.query<{ version: string | number }>(
+    `SELECT version FROM pr_head_ci_state
       WHERE owner = $1 AND repo = $2 AND head_sha = $3
       FOR UPDATE`,
     [input.owner, input.repo, input.headSha],
   );
-  const row = locked.rows[0];
-  if (row == null) {
+  const row = rows[0];
+  if (!row) {
     throw new AppError({
       domain: "ci",
       kind: "head_state_lock_missed",
@@ -613,38 +524,21 @@ export async function advancePrHeadCiRevisionForVerificationSignal(
     });
   }
   const currentVersion = Number(row.version);
-  if (!input.effective) {
-    return ((
-      pinnedReturn:
-        | { readonly version: number; readonly bumped: boolean }
-        | Promise<{ readonly version: number; readonly bumped: boolean }>,
-    ) => pinnedReturn)({ version: currentVersion, bumped: false });
-  }
+  if (!input.effective) return { version: currentVersion, bumped: false };
   const nextVersion = currentVersion + 1;
   await client.query(
-    `UPDATE pr_head_ci_state
-        SET version = $4,
-            updated_at = now()
+    `UPDATE pr_head_ci_state SET version = $4, updated_at = now()
       WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
     [input.owner, input.repo, input.headSha, nextVersion],
   );
-  return ((
-    pinnedReturn:
-      | { readonly version: number; readonly bumped: boolean }
-      | Promise<{ readonly version: number; readonly bumped: boolean }>,
-  ) => pinnedReturn)({ version: nextVersion, bumped: true });
+  return { version: nextVersion, bumped: true };
 }
 
-export type ProjectionRepairCandidate = {
-  readonly owner: string;
-  readonly repo: string;
-  readonly headSha: string;
-  readonly version: number;
-  readonly installationId: number | null;
-};
-
-export async function listProjectionRepairPendingHeads(pool: Pool, limit: number) {
-  const result = await pool.query<{
+export async function listProjectionRepairPendingHeads(
+  pool: Pool,
+  limit: number,
+): Promise<readonly ProjectionRepairCandidate[]> {
+  const { rows } = await pool.query<{
     owner: string;
     repo: string;
     head_sha: string;
@@ -664,13 +558,9 @@ export async function listProjectionRepairPendingHeads(pool: Pool, limit: number
                  ))
                ORDER BY c.installation_id LIMIT 1
             ), (
-              SELECT w.installation_id
-                FROM agent_work_items w
-               WHERE w.owner = s.owner
-                 AND w.repo = s.repo
-                 AND w.head_sha = s.head_sha
-               ORDER BY w.created_at DESC
-               LIMIT 1
+              SELECT w.installation_id FROM agent_work_items w
+               WHERE w.owner = s.owner AND w.repo = s.repo AND w.head_sha = s.head_sha
+               ORDER BY w.created_at DESC LIMIT 1
             )) AS installation_id
        FROM pr_head_ci_state s
       WHERE s.projection_repair_pending = true OR EXISTS (
@@ -683,26 +573,19 @@ export async function listProjectionRepairPendingHeads(pool: Pool, limit: number
              AND o.capabilities->>(CASE c.source WHEN 'checks' THEN 'checksRead' ELSE 'statusesRead' END) = 'denied'
            ))
       )
-      ORDER BY s.updated_at ASC
-      LIMIT $1::int`,
+      ORDER BY s.updated_at ASC LIMIT $1::int`,
     [limit],
   );
-  return ((
-    pinnedReturn:
-      | readonly ProjectionRepairCandidate[]
-      | Promise<readonly ProjectionRepairCandidate[]>,
-  ) => pinnedReturn)(
-    result.rows.map((row) => ({
-      owner: row.owner,
-      repo: row.repo,
-      headSha: row.head_sha,
-      version: Number(row.version),
-      installationId:
-        row.installation_id == null || Number(row.installation_id) <= 0
-          ? null
-          : Number(row.installation_id),
-    })),
-  );
+  return rows.map((row) => ({
+    owner: row.owner,
+    repo: row.repo,
+    headSha: row.head_sha,
+    version: Number(row.version),
+    installationId:
+      row.installation_id == null || Number(row.installation_id) <= 0
+        ? null
+        : Number(row.installation_id),
+  }));
 }
 
 export async function clearProjectionRepairPending(
@@ -710,32 +593,29 @@ export async function clearProjectionRepairPending(
   owner: string,
   repo: string,
   headSha: string,
-) {
+): Promise<boolean> {
   const result = await pool.query(
-    `UPDATE pr_head_ci_state
-        SET projection_repair_pending = false,
-            updated_at = now()
-      WHERE owner = $1 AND repo = $2 AND head_sha = $3
-        AND projection_repair_pending = true`,
+    `UPDATE pr_head_ci_state SET projection_repair_pending = false, updated_at = now()
+      WHERE owner = $1 AND repo = $2 AND head_sha = $3 AND projection_repair_pending = true`,
     [owner, repo, headSha],
   );
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)((result.rowCount ?? 0) > 0);
+  return (result.rowCount ?? 0) > 0;
 }
 
-export async function deleteExpiredPrHeadCiState(pool: Pool, agentWorkRetentionSeconds: number) {
+export async function deleteExpiredPrHeadCiState(
+  pool: Pool,
+  agentWorkRetentionSeconds: number,
+): Promise<number> {
   let deleted = 0;
   for (;;) {
     const result = await pool.query(
       `DELETE FROM pr_head_ci_state
         WHERE (owner, repo, head_sha) IN (
-          SELECT s.owner, s.repo, s.head_sha
-            FROM pr_head_ci_state s
+          SELECT s.owner, s.repo, s.head_sha FROM pr_head_ci_state s
            WHERE s.updated_at < now() - ($1::bigint * interval '1 second')
              AND NOT EXISTS (
                SELECT 1 FROM agent_work_items w
-                WHERE w.owner = s.owner
-                  AND w.repo = s.repo
-                  AND w.head_sha = s.head_sha
+                WHERE w.owner = s.owner AND w.repo = s.repo AND w.head_sha = s.head_sha
              )
            LIMIT $2::int
         )`,
@@ -743,7 +623,238 @@ export async function deleteExpiredPrHeadCiState(pool: Pool, agentWorkRetentionS
     );
     const batch = result.rowCount ?? 0;
     deleted += batch;
-    if (batch < RETENTION_DELETE_BATCH_SIZE) break;
+    if (batch < RETENTION_DELETE_BATCH_SIZE) return deleted;
   }
-  return ((pinnedReturn: number | Promise<number>) => pinnedReturn)(deleted);
+}
+
+export async function loadRenderableHeadCi(
+  pool: Pool,
+  owner: string,
+  repo: string,
+  headSha: string,
+  installationId?: number,
+): Promise<RenderableHeadCi> {
+  const sourceAvailability =
+    installationId == null
+      ? undefined
+      : await loadGithubCiSourceAvailability(pool, { installationId, owner, repo, headSha });
+  const row = await loadPrHeadCiState(pool, owner, repo, headSha);
+  if (!row) return waitingCiSummary(0);
+  if (
+    headCiNeedsSeed(row) &&
+    sourceAvailability?.checks.access !== "denied" &&
+    sourceAvailability?.statuses.access !== "denied"
+  ) {
+    return waitingCiSummary(row.version);
+  }
+  return ciSummaryFromFacts(row.checks, row.version, row.authored, {
+    checkRunsComplete: headCiFactsAreComplete(row.rollup),
+    sourceAvailability,
+  });
+}
+
+export function isHeadCiSeedPullRequest(action: string, headSha: string): boolean {
+  return action !== "closed" && AUTOMATED_PR_ACTIONS.has(action) && headSha !== DEFERRED_HEAD_SHA;
+}
+
+export function shouldSeedHeadCiFromPullRequest(
+  action: string,
+  headSha: string,
+  row: Pick<PrHeadCiStateRow, "seededAt"> | null,
+): boolean {
+  return isHeadCiSeedPullRequest(action, headSha) && headCiNeedsSeed(row);
+}
+
+function ciProjectionCorrelations(data: CiProjectionJobData): JobCorrelation[] {
+  const correlations = new Map<string, JobCorrelation>();
+  for (const identity of [...(data.correlations ?? []), data]) {
+    const correlation: JobCorrelation = {
+      ...(identity.webhookEventId ? { webhookEventId: identity.webhookEventId } : {}),
+      ...(identity.delivery ? { delivery: identity.delivery } : {}),
+    };
+    if (Object.keys(correlation).length > 0) {
+      correlations.set(JSON.stringify(correlation), correlation);
+    }
+  }
+  return [...correlations.values()];
+}
+
+export function ciProjectionDue(
+  row: Pick<PrHeadCiStateRow, "seededAt" | "version"> | null,
+  renderedVersion: number,
+): boolean {
+  return headCiNeedsSeed(row) || (row != null && row.version > renderedVersion);
+}
+
+export async function requestHeadCiProjection(
+  boss: PgBoss | undefined,
+  head: Omit<CiProjectionJobData, "kind">,
+  schedule: HeadCiProjectionSchedule,
+): Promise<HeadCiProjectionResult> {
+  if (!boss) return "skipped";
+  if (schedule.kind === "when_due") {
+    if (head.installationId <= 0) return "skipped";
+    const row = await loadPrHeadCiState(schedule.pool, head.owner, head.repo, head.headSha);
+    if (!ciProjectionDue(row, schedule.renderedVersion)) return "skipped";
+  }
+  const data: CiProjectionJobData = { kind: "ci_projection", ...head };
+  const singletonKey = `${data.owner}/${data.repo}:${data.headSha}`;
+  const group = { id: installationGroupId(data.installationId) };
+
+  if (schedule.kind === "after") {
+    const startAfter = Math.max(1, schedule.seconds);
+    const jobId = await boss.send(CI_PROJECTION_QUEUE, data, {
+      startAfter,
+      singletonKey: `${singletonKey}:deferred`,
+      singletonSeconds: startAfter,
+      priority: 40,
+      group,
+    });
+    return jobId == null ? "already_present" : "enqueued";
+  }
+
+  if (schedule.kind === "intake") {
+    const correlations = ciProjectionCorrelations(data);
+    const payload = correlations.length > 0 ? { ...data, correlations } : data;
+    const jobId = await boss.sendDebounced(
+      CI_PROJECTION_QUEUE,
+      payload,
+      { db: pgBossDb(schedule.client), priority: 40, group },
+      CI_PROJECTION_DEBOUNCE_SECONDS,
+      singletonKey,
+    );
+    if (jobId != null) return "enqueued";
+    if (correlations.length > 0) {
+      const { rows } = await schedule.client.query<{ id: string }>(
+        `UPDATE pgboss.job
+            SET data = jsonb_set(data, '{correlations}', (
+              SELECT jsonb_agg(DISTINCT correlation)
+                FROM jsonb_array_elements(
+                  COALESCE(data->'correlations', '[]'::jsonb)
+                  || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+                    'webhookEventId', NULLIF(data->>'webhookEventId', ''),
+                    'delivery', NULLIF(data->>'delivery', '')
+                  )))
+                  || $8::jsonb
+                ) AS identities(correlation)
+               WHERE correlation <> '{}'::jsonb
+            ))
+          WHERE name = $1
+            AND COALESCE(singleton_key, '') = $2
+            AND singleton_on = 'epoch'::timestamp + '1s'::interval
+              * ($3::float8 * floor((date_part('epoch', now()) + $3::float8) / $3::float8))
+            AND state <> 'cancelled'
+            AND data->>'owner' = $4 AND data->>'repo' = $5
+            AND data->>'headSha' = $6 AND data->>'installationId' = $7::text
+          RETURNING id`,
+        [
+          CI_PROJECTION_QUEUE,
+          singletonKey,
+          CI_PROJECTION_DEBOUNCE_SECONDS,
+          data.owner,
+          data.repo,
+          data.headSha,
+          data.installationId,
+          JSON.stringify(correlations),
+        ],
+      );
+      if (rows.length !== 1) {
+        throw new AppError({
+          domain: "agent_work",
+          kind: "ci_projection_correlation_missing",
+          message: "CI projection correlation target is missing",
+          context: {
+            queue: CI_PROJECTION_QUEUE,
+            owner: data.owner,
+            repo: data.repo,
+            headSha: data.headSha,
+          },
+        });
+      }
+    }
+    return "already_present";
+  }
+
+  const jobId = await boss.sendDebounced(
+    CI_PROJECTION_QUEUE,
+    data,
+    { priority: 40, group },
+    CI_PROJECTION_DEBOUNCE_SECONDS,
+    singletonKey,
+  );
+  return jobId == null ? "already_present" : "enqueued";
+}
+
+export function ciWorkTelemetryFromRow(row: PrHeadCiStateRow | null): CiWorkTelemetry {
+  if (!row) return { rollup: "none", failingCount: 0, authored: false };
+  return {
+    rollup: row.rollup,
+    failingCount: Object.values(row.checks).filter(isCheckFactFailing).length,
+    authored: parseCiAuthoredCache(row.authored) != null,
+    ...(row.rollup === "unknown" ? { unavailableReason: "incomplete" } : {}),
+  };
+}
+
+export async function loadCiWorkTelemetry(
+  pool: Pool,
+  owner: string,
+  repo: string,
+  headSha: string,
+): Promise<CiWorkTelemetry> {
+  try {
+    return ciWorkTelemetryFromRow(await loadPrHeadCiState(pool, owner, repo, headSha));
+  } catch {
+    return { rollup: "none", failingCount: 0, authored: false };
+  }
+}
+
+export async function scanProjectionRepairPending(params: {
+  readonly pool: Pool;
+  readonly boss: PgBoss;
+  readonly limit?: number;
+}): Promise<ProjectionRepairScanReport> {
+  const pending = await listProjectionRepairPendingHeads(
+    params.pool,
+    params.limit ?? CI_PROJECTION_REPAIR_BATCH_SIZE,
+  );
+  let enqueued = 0;
+  let unreachable = 0;
+  let skippedNoInstallation = 0;
+  for (const candidate of pending) {
+    if (candidate.installationId == null) {
+      skippedNoInstallation += 1;
+      unreachable += 1;
+      logWarn("ci_projection_repair_unreachable", {
+        owner: candidate.owner,
+        repo: candidate.repo,
+        headSha: candidate.headSha,
+        reason: "no_associated_work",
+      });
+      await clearProjectionRepairPending(
+        params.pool,
+        candidate.owner,
+        candidate.repo,
+        candidate.headSha,
+      );
+      continue;
+    }
+    const result = await requestHeadCiProjection(
+      params.boss,
+      {
+        installationId: candidate.installationId,
+        owner: candidate.owner,
+        repo: candidate.repo,
+        headSha: candidate.headSha,
+      },
+      { kind: "debounced" },
+    );
+    if (result === "enqueued") enqueued += 1;
+    logDebug("ci_projection_repair_enqueued", {
+      owner: candidate.owner,
+      repo: candidate.repo,
+      headSha: candidate.headSha,
+      result,
+    });
+  }
+  return { pendingScanned: pending.length, enqueued, unreachable, skippedNoInstallation };
 }

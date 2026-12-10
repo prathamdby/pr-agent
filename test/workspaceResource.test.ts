@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { GIT_TOKEN_FILE_NAME } from "../src/prWorkspace/gitCredentials.ts";
+import { GIT_TOKEN_FILE_NAME } from "../src/prWorkspace/workspaceResource.ts";
 import {
   allocateWorkspaceResource,
   READONLY_WORKSPACE_ROOT_PREFIX,
@@ -12,10 +12,8 @@ import {
 
 const STALE_AGE_MS = 3_600_000;
 
-async function workspaceDirs(prefix: string) {
-  return ((pinnedReturn: string[] | Promise<string[]>) => pinnedReturn)(
-    (await readdir(tmpdir())).filter((name) => name.startsWith(prefix)),
-  );
+async function workspaceDirs(prefix: string): Promise<string[]> {
+  return (await readdir(tmpdir())).filter((name) => name.startsWith(prefix));
 }
 
 describe("WorkspaceResource", () => {

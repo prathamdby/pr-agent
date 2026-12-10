@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { severityDefinitionText } from "../prompts/shared/safety.ts";
+import { severityDefinitionText } from "../prompts/shared.ts";
 import {
   MAX_REVIEW_FOLLOW_UPS,
   MAX_REVIEW_PAYLOAD_FINDINGS,
@@ -159,34 +159,31 @@ const BASE_TYPE_ISSUE_TYPES = new Set([
   "undefined",
 ]);
 
-function valibotIssueFailureKind(issue: v.GenericIssue) {
-  if (issue.input === undefined)
-    return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)("missing_field");
+function valibotIssueFailureKind(issue: v.GenericIssue): ReviewValidationFailureKind {
+  if (issue.input === undefined) return "missing_field";
   switch (issue.type) {
     case "picklist":
     case "literal":
-      return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)("enum_mismatch");
+      return "enum_mismatch";
     case "min_length":
-      return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)(
-        typeof issue.input === "string" ? "string_too_short" : "out_of_range",
-      );
+      return typeof issue.input === "string" ? "string_too_short" : "out_of_range";
     case "max_length":
-      return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)(
-        Array.isArray(issue.input) ? "array_too_long" : "out_of_range",
-      );
+      return Array.isArray(issue.input) ? "array_too_long" : "out_of_range";
     case "min_value":
     case "max_value":
-      return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)("out_of_range");
+      return "out_of_range";
     case "check":
-      return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)("custom_predicate");
+      return "custom_predicate";
     default:
-      return ((pinnedReturn: ReviewValidationFailureKind) => pinnedReturn)(
-        BASE_TYPE_ISSUE_TYPES.has(issue.type) ? "wrong_type" : "other",
-      );
+      return BASE_TYPE_ISSUE_TYPES.has(issue.type) ? "wrong_type" : "other";
   }
 }
 
-export function formatReviewValidationError(issues: readonly v.GenericIssue[]) {
+export function formatReviewValidationError(issues: readonly v.GenericIssue[]): {
+  message: string;
+  failureKind: ReviewValidationFailureKind;
+  paths: string[];
+} {
   const paths: string[] = [];
   const lines = ["ReviewPayload validation failed:"];
   for (const issue of issues) {
@@ -196,25 +193,19 @@ export function formatReviewValidationError(issues: readonly v.GenericIssue[]) {
   }
   const firstIssue = issues[0];
   const failureKind = firstIssue ? valibotIssueFailureKind(firstIssue) : "other";
-  return ((pinnedReturn: {
-    message: string;
-    failureKind: ReviewValidationFailureKind;
-    paths: string[];
-  }) => pinnedReturn)({ message: lines.join("\n"), failureKind, paths });
+  return { message: lines.join("\n"), failureKind, paths };
 }
 
-export function isInlineSeverity(severity: ReviewFinding["severity"]) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    severity === "P0" || severity === "P1" || severity === "P2" || severity === "P3",
-  );
+export function isInlineSeverity(severity: string): severity is ReviewFinding["severity"] {
+  return severity === "P0" || severity === "P1" || severity === "P2" || severity === "P3";
 }
 
 const REVIEW_SEVERITIES = ["P0", "P1", "P2", "P3"] as const;
 
 type SeverityRank = (typeof REVIEW_SEVERITY_RANK)[ReviewFinding["severity"]];
 
-function looserRank(left: SeverityRank, right: SeverityRank) {
-  return ((pinnedReturn: SeverityRank) => pinnedReturn)(left > right ? left : right);
+function looserRank(left: SeverityRank, right: SeverityRank): SeverityRank {
+  return left > right ? left : right;
 }
 
 export const COVERAGE_GAP_CEILINGS = ["P0", "P1"] as const;
@@ -226,7 +217,7 @@ export function cappedFindingSeverity(params: {
   readonly anchorPath: string;
   readonly judged: boolean;
   readonly coverageGapCeiling?: CoverageGapCeiling;
-}) {
+}): ReviewFinding["severity"] {
   let rank: SeverityRank = REVIEW_SEVERITY_RANK[params.severity];
   if (params.coverageGapCeiling == null) {
     if (params.testsLens) rank = looserRank(rank, REVIEW_SEVERITY_RANK.P2);
@@ -237,26 +228,47 @@ export function cappedFindingSeverity(params: {
     rank = looserRank(rank, REVIEW_SEVERITY_RANK[params.coverageGapCeiling]);
   }
   if (!params.judged) rank = looserRank(rank, REVIEW_SEVERITY_RANK.P1);
-  return ((pinnedReturn: ReviewFinding["severity"]) => pinnedReturn)(
-    REVIEW_SEVERITIES[rank] ?? params.severity,
-  );
+  return REVIEW_SEVERITIES[rank];
 }
 
 export function isCheckFailingSeverity(
   severity: ReviewFinding["severity"],
   threshold: ReviewFinding["severity"],
-) {
-  return ((pinnedReturn: boolean) => pinnedReturn)(
-    REVIEW_SEVERITY_RANK[severity] <= REVIEW_SEVERITY_RANK[threshold],
-  );
+): boolean {
+  return REVIEW_SEVERITY_RANK[severity] <= REVIEW_SEVERITY_RANK[threshold];
 }
 
-export function reviewPayloadFromFindings(findings: readonly ReviewPayload["findings"][number][]) {
-  return ((pinnedReturn: ReviewPayload) => pinnedReturn)({
+export function reviewPayloadFromFindings(
+  findings: readonly ReviewPayload["findings"][number][],
+): ReviewPayload {
+  return {
     findings: [...findings],
     size: "M",
     followUps: [],
     mergeability: REVIEW_GATE_PROSE_UNASSESSED,
     blastRadius: REVIEW_GATE_PROSE_UNASSESSED,
-  });
+  };
+}
+
+export const STATUS_WAITING = "⏸ Waiting";
+export const STATUS_RUNNING = "⏳ Running";
+export const STATUS_DONE = "✅ Done";
+export const STATUS_NO_FINDINGS = "✅ No findings";
+export const STATUS_FAILED = "⚠️ Failed";
+export const STATUS_NOT_JUDGED = "Not judged";
+export const STATUS_SKIPPED = "⏭ Skipped";
+
+export function statusFindings(count: number): string {
+  if (count <= 0) return STATUS_NO_FINDINGS;
+  return `✅ ${count} ${count === 1 ? "finding" : "findings"}`;
+}
+
+export const FINDING_INVENTORY_UNAVAILABLE_NOTE =
+  "Open findings from earlier reviews could not be loaded.";
+
+export const TERMINAL_REVIEW_DISMISS_MESSAGE = "Superseded by a later review.";
+
+export function checkRunFindingsSummary(count: number): string {
+  if (count <= 0) return "No findings";
+  return `${count} ${count === 1 ? "finding" : "findings"}`;
 }

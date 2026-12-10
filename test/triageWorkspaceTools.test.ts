@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { toolExecutionMode } from "../src/agent/runtime/types.ts";
 import {
   buildTriageWorkspaceTools,
   createTriageWorkspaceToolState,
-} from "../src/agent/triage/triageWorkspaceTools.ts";
+} from "../src/agent/triage/triageRun.ts";
 import type { WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 import { MAX_TRIAGE_FIXES_PER_RUN } from "../src/settings/index.ts";
@@ -16,8 +17,8 @@ import { makeTestConfig } from "./helpers/config.ts";
 
 const exec = promisify(execFile);
 
-function findingThread(overrides: Partial<BotFindingThread> = {}) {
-  return ((pinnedReturn: BotFindingThread) => pinnedReturn)({
+function findingThread(overrides: Partial<BotFindingThread> = {}): BotFindingThread {
+  return {
     rootCommentId: 101,
     lens: "review",
     path: "src/app.ts",
@@ -27,11 +28,11 @@ function findingThread(overrides: Partial<BotFindingThread> = {}) {
     humanReplies: [],
     threadUrl: "https://example.test/thread/101",
     ...overrides,
-  });
+  };
 }
 
-function mockCheckout(dir: string, commitImpl?: WritablePrCheckout["commit"]) {
-  return ((pinnedReturn: WritablePrCheckout) => pinnedReturn)({
+function mockCheckout(dir: string, commitImpl?: WritablePrCheckout["commit"]): WritablePrCheckout {
+  return {
     dir,
     reader: createWritableRepositoryReader(dir),
     headRef: "feature",
@@ -45,10 +46,10 @@ function mockCheckout(dir: string, commitImpl?: WritablePrCheckout["commit"]) {
     push: async () => {},
     listCommittedShas: () => [],
     listCommittedDetails: () => [],
-  });
+  };
 }
 
-async function initCheckout(files: Readonly<Record<string, string>>) {
+async function initCheckout(files: Readonly<Record<string, string>>): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "triage-ws-tools-"));
   for (const [path, content] of Object.entries(files)) {
     await mkdir(dirname(join(root, path)), { recursive: true });
@@ -59,7 +60,7 @@ async function initCheckout(files: Readonly<Record<string, string>>) {
   await exec("git", ["config", "user.name", "Test"], { cwd: root });
   await exec("git", ["add", "."], { cwd: root });
   await exec("git", ["commit", "-m", "seed"], { cwd: root });
-  return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(root);
+  return root;
 }
 
 describe("buildTriageWorkspaceTools", () => {
@@ -434,5 +435,15 @@ describe("buildTriageWorkspaceTools", () => {
     ).rejects.toThrow("disk full");
     expect(state.commitErrors).toEqual([{ threadRootCommentId: 101, error: "disk full" }]);
     expect(state.commitByThreadRootCommentId.size).toBe(0);
+  });
+
+  it("keeps triage edit, create, and commit tools sequential and leaves reads unset", async () => {
+    await setup();
+    expect(toolExecutionMode("editWorkspaceFile")).toBe("sequential");
+    expect(toolExecutionMode("createWorkspaceFile")).toBe("sequential");
+    expect(toolExecutionMode("commitFix")).toBe("sequential");
+    expect(toolExecutionMode("readWorkspaceFile")).toBeUndefined();
+    expect(toolExecutionMode("searchWorkspace")).toBeUndefined();
+    expect(toolExecutionMode("getWorkspaceDiff")).toBeUndefined();
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { emptyPullRequestDiscussion } from "../src/agent/discussion/pullRequestDiscussion.ts";
-import { buildVerificationUserContent } from "../src/prompts/verification/prompt.ts";
+import { buildVerificationUserContent } from "../src/prompts/featurePrompts.ts";
 
 describe("verification user message", () => {
   it("keeps unauthorized replies untrusted in the inline finding context", () => {

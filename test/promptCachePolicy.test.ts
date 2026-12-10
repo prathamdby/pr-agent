@@ -14,8 +14,8 @@ import {
   splitAnthropicSystemBlocks,
   type PromptCacheBreak,
 } from "../src/agent/runtime/promptCachePolicy.ts";
-import { buildAutomatedSystemPrompt } from "../src/prompts/correctness/prompt.ts";
-import { specialistSharedPrefix } from "../src/prompts/shared/prefix.ts";
+import { buildAutomatedSystemPrompt } from "../src/prompts/specialistPrompts.ts";
+import { specialistSharedPrefix } from "../src/prompts/shared.ts";
 import type { AgentSessionRole } from "../src/agent/runtime/types.ts";
 import { SPECIALIST_IDS } from "../src/review/orchestrator/orchestratorTypes.ts";
 
@@ -329,24 +329,20 @@ describe("promptCachePolicy", () => {
   });
 });
 
-function systemBlocks(value: unknown) {
-  if (!isRecord(value) || !Array.isArray(value.system))
-    return ((pinnedReturn: Array<{ text?: string; cache_control?: unknown }> | undefined) =>
-      pinnedReturn)(undefined);
-  return ((pinnedReturn: Array<{ text?: string; cache_control?: unknown }> | undefined) =>
-    pinnedReturn)(value.system.filter(isRecord));
+function systemBlocks(
+  value: unknown,
+): Array<{ text?: string; cache_control?: unknown }> | undefined {
+  if (!isRecord(value) || !Array.isArray(value.system)) return undefined;
+  return value.system.filter(isRecord);
 }
 
-function cacheMarkerCount(value: unknown) {
-  if (Array.isArray(value))
-    return ((pinnedReturn: number) => pinnedReturn)(
-      value.reduce((count, item) => count + cacheMarkerCount(item), 0),
-    );
-  if (!isRecord(value)) return ((pinnedReturn: number) => pinnedReturn)(0);
+function cacheMarkerCount(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((count, item) => count + cacheMarkerCount(item), 0);
+  if (!isRecord(value)) return 0;
   let count = value.cache_control == null ? 0 : 1;
   for (const [key, child] of Object.entries(value)) {
     if (key === "cache_control") continue;
     count += cacheMarkerCount(child);
   }
-  return ((pinnedReturn: number) => pinnedReturn)(count);
+  return count;
 }

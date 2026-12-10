@@ -16,7 +16,7 @@ import { type PrConversationComment, type PrSurface } from "../../github/prSurfa
 import {
   getSharedRateLimitCircuit,
   isSharedRateLimitCircuitOpen,
-} from "../../github/sharedRateLimitCircuit.ts";
+} from "../../github/rateLimitCircuit.ts";
 import {
   injectVerificationFailureIntoCiCell,
   renderVerificationFailureBlock,
@@ -27,17 +27,33 @@ import {
   renderCiSummaryCell,
   shouldRenderCiSummaryRow,
   formatReviewActionLineCiStatus,
-} from "../../review/ci/ciSummaryCell.ts";
-import type { CiSummaryAuthor } from "../../review/ci/ciAuthor.ts";
-import { ciSummaryFromFacts, headCiFactsAreComplete } from "../../review/ci/ciFacts.ts";
+} from "../../review/ci.ts";
+import {
+  CI_SUMMARY_SYSTEM_PROMPT,
+  buildCiContextUserMessage,
+} from "../../prompts/featurePrompts.ts";
+import { createFeaturePiSession } from "../../agent/runtime/featureSession.ts";
+import {
+  ciAuthorInputFromFacts,
+  ciSummaryFromFacts,
+  factsOnlyFailingSummary,
+  fetchCiAuthorContext,
+  hashCiFacts,
+  headCiFactsAreComplete,
+  mergeCiSummaryWithFacts,
+  parseCiAuthoredCache,
+  parseCiSummaryLlmText,
+  type CiAuthoredCache,
+  type CiSummaryAuthor,
+} from "../../review/ci.ts";
 import {
   parseReviewMetaFromCommentBody,
   parseProgressRevisionState,
-} from "../../review/run/commentMarkers.ts";
+} from "../../review/run/reviewRender.ts";
 import { captureCiStateChanged } from "../../analytics/workCompleted.ts";
-import { authorHeadCiIfFactsChanged } from "../ciAuthoring.ts";
+import { storePrHeadCiAuthored } from "../prHeadCiState.ts";
 import { reviewVerdict, asTerminalOwnCheckStatus } from "../reviewVerdict.ts";
-import { requestHeadCiProjection } from "../ciProjection.ts";
+import { requestHeadCiProjection } from "../prHeadCiState.ts";
 import {
   asPrNumbers,
   clearProjectionRepairPending,
@@ -55,7 +71,7 @@ import {
 import { getProgressCommentOwner } from "../publishRecordRepository.ts";
 import { getWorkItemCore } from "../workItemStateRepository.ts";
 import { prResourceKey, type CiProjectionJobData } from "../types.ts";
-import { errorMessage } from "../../errors/errorMessage.ts";
+import { errorMessage } from "../../errors/appError.ts";
 import {
   loadGithubCapabilityObservation,
   loadGithubCiSourceAvailability,
@@ -64,14 +80,98 @@ import {
   saveGithubCapabilityObservation,
   nextGithubCapabilityObservationGeneration,
   type GithubCiSourceAvailability,
-} from "../githubCapabilityRepository.ts";
+} from "../installationSurface.ts";
 import {
   capabilityObservationUnconfirmed,
   createReviewCapabilityPolicy,
   unknownInstallationCapabilities,
 } from "../../github/installationCapabilities.ts";
 import type { CiStatusSourcesResult } from "../../github/ciStatus.ts";
-import { ciSourcesComplete } from "../../review/ci/ciFacts.ts";
+import { ciSourcesComplete } from "../../review/ci.ts";
+
+function createAgentCiSummaryAuthor(cfg: Config): CiSummaryAuthor {
+  return async (input) => {
+    if (input.status !== "failing") {
+      return {
+        headline:
+          input.status === "passing"
+            ? "✅ All CI is passing"
+            : input.status === "pending"
+              ? "⏳ CI still running"
+              : "No CI checks on this head",
+        failures: [],
+      };
+    }
+
+    const session = await createFeaturePiSession({
+      role: "ci_summary",
+      cfg,
+      systemPrompt: CI_SUMMARY_SYSTEM_PROMPT,
+      tools: [],
+      executors: {},
+    });
+    try {
+      const prompt = buildCiContextUserMessage({
+        status: input.status,
+        checkNames: input.checks.map((check) => check.name),
+        failingNames: input.checks.filter((check) => check.failing).map((check) => check.name),
+        condensedLogs: input.condensedLogs,
+      });
+      const turn = await session.send(prompt, {
+        maxToolRounds: 0,
+        phase: "ci_summary",
+        checkpointId: "ci_summary:ci_summary",
+      });
+      const fields = parseCiSummaryLlmText(turn.text);
+      logDebug("review_ci_summary_authored", {
+        failureCount: fields.failures.length,
+        headlineChars: fields.headline.length,
+      });
+      return fields;
+    } catch (error) {
+      logWarn("review_ci_summary_author_failed", { message: errorMessage(error) });
+      return null;
+    } finally {
+      await session.dispose();
+    }
+  };
+}
+
+async function authorHeadCiIfFactsChanged(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly prSurface: PrSurface;
+  readonly row: PrHeadCiStateRow;
+  readonly author?: CiSummaryAuthor;
+}): Promise<PrHeadCiStateRow> {
+  if (params.row.rollup !== "failing") return params.row;
+  const factsHash = hashCiFacts(params.row.checks);
+  if (parseCiAuthoredCache(params.row.authored)?.factsHash === factsHash) return params.row;
+  const context = await fetchCiAuthorContext({
+    prSurface: params.prSurface,
+    headSha: params.row.headSha,
+    checks: params.row.checks,
+  });
+  const input = ciAuthorInputFromFacts(params.row.checks, context.condensedLogs);
+  const llm = await (params.author ?? createAgentCiSummaryAuthor(params.cfg))(input);
+  const summary = llm ? mergeCiSummaryWithFacts(input, llm) : factsOnlyFailingSummary(input);
+  const permissionNote = summary.permissionNote ?? context.permissionNote;
+  const authored: CiAuthoredCache = {
+    factsHash,
+    headline: summary.headline,
+    failures: summary.failures,
+    authoredAt: new Date().toISOString(),
+    ...(permissionNote ? { permissionNote } : {}),
+  };
+  await storePrHeadCiAuthored(
+    params.pool,
+    params.row.owner,
+    params.row.repo,
+    params.row.headSha,
+    authored,
+  );
+  return { ...params.row, authored };
+}
 
 const SUMMARY_SENTINELS = [REVIEW_SUMMARY_SENTINEL, ...LEGACY_REVIEW_SUMMARY_SENTINELS] as const;
 
@@ -88,7 +188,7 @@ async function resolvePrNumbers(params: {
   readonly headSha: string;
   readonly stored: unknown;
   readonly listPulls: () => Promise<readonly { readonly number: number }[]>;
-}) {
+}): Promise<number[]> {
   const stored = asPrNumbers(params.stored);
   const fromWork = await listPrNumbersForHeadFromWorkItems(
     params.pool,
@@ -97,9 +197,9 @@ async function resolvePrNumbers(params: {
     params.headSha,
   );
   const pulls = await params.listPulls();
-  return ((pinnedReturn: number[] | Promise<number[]>) => pinnedReturn)([
+  return [
     ...new Set([...stored, ...fromWork, ...pulls.map((pull) => pull.number).filter((n) => n > 0)]),
-  ]);
+  ];
 }
 
 async function reconcileOwnVerdicts(params: {
@@ -145,36 +245,38 @@ async function reconcileOwnVerdicts(params: {
   }
 }
 
-async function verificationFailureActive(pool: Pool, resourceKey: string, headSha: string) {
+async function verificationFailureActive(
+  pool: Pool,
+  resourceKey: string,
+  headSha: string,
+): Promise<boolean> {
   const detail = await createPublishContext(pool, {
     resourceKey: resourceKey,
     reviewLens: VERIFICATION_PUBLISH_LENS,
   }).latest("verification_failure");
-  if (detail == null) return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  if (detail.active === false)
-    return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(false);
-  return ((pinnedReturn: boolean | Promise<boolean>) => pinnedReturn)(detail.headSha === headSha);
+  if (detail == null) return false;
+  if (detail.active === false) return false;
+  return detail.headSha === headSha;
 }
 
-function renderProjectedCell(row: PrHeadCiStateRow, injectFailure: boolean) {
+function renderProjectedCell(row: PrHeadCiStateRow, injectFailure: boolean): string | null {
   const rendered = ciSummaryFromFacts(row.checks, row.version, row.authored, {
     checkRunsComplete: headCiFactsAreComplete(row.rollup),
     sourceAvailability: row.sourceAvailability,
   });
-  if (!shouldRenderCiSummaryRow(rendered.summary))
-    return ((pinnedReturn: string | null) => pinnedReturn)(null);
+  if (!shouldRenderCiSummaryRow(rendered.summary)) return null;
   let cell = renderCiSummaryCell(rendered.summary, row.headSha, rendered.version);
   if (injectFailure)
     cell = injectVerificationFailureIntoCiCell(cell, renderVerificationFailureBlock());
-  return ((pinnedReturn: string | null) => pinnedReturn)(cell);
+  return cell;
 }
 
-function projectedActionPhrase(row: PrHeadCiStateRow) {
+function projectedActionPhrase(row: PrHeadCiStateRow): string {
   const rendered = ciSummaryFromFacts(row.checks, row.version, row.authored, {
     checkRunsComplete: headCiFactsAreComplete(row.rollup),
     sourceAvailability: row.sourceAvailability,
   });
-  return ((pinnedReturn: string) => pinnedReturn)(formatReviewActionLineCiStatus(rendered.summary));
+  return formatReviewActionLineCiStatus(rendered.summary);
 }
 
 async function patchTriageRollupComments(params: {
@@ -186,7 +288,7 @@ async function patchTriageRollupComments(params: {
   readonly headSha: string;
   readonly version: number;
   readonly rollup: PrHeadCiStateRow["rollup"];
-}) {
+}): Promise<"updated" | "current" | "retry"> {
   const nextMarker = renderCiRollupMarker(params.headSha, params.version, params.rollup);
   const targets = params.comments.filter((comment) =>
     comment.body.startsWith(TRIAGE_SUMMARY_SENTINEL),
@@ -211,24 +313,21 @@ async function patchTriageRollupComments(params: {
         commentId: comment.id,
         message: errorMessage(error),
       });
-      return ((
-        pinnedReturn: ("updated" | "current" | "retry") | Promise<"updated" | "current" | "retry">,
-      ) => pinnedReturn)("retry");
+      return "retry";
     }
   }
-  return ((
-    pinnedReturn: ("updated" | "current" | "retry") | Promise<"updated" | "current" | "retry">,
-  ) => pinnedReturn)(updated ? "updated" : "current");
+  return updated ? "updated" : "current";
 }
 
-function findHeadSummaryComments(comments: readonly PrConversationComment[], headSha: string) {
-  return ((pinnedReturn: PrConversationComment[]) => pinnedReturn)(
-    comments.filter((comment) => {
-      if (!SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel))) return false;
-      const meta = parseReviewMetaFromCommentBody(comment.body);
-      return meta?.headSha === headSha;
-    }),
-  );
+function findHeadSummaryComments(
+  comments: readonly PrConversationComment[],
+  headSha: string,
+): PrConversationComment[] {
+  return comments.filter((comment) => {
+    if (!SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel))) return false;
+    const meta = parseReviewMetaFromCommentBody(comment.body);
+    return meta?.headSha === headSha;
+  });
 }
 
 async function findSupersededSummaryComment(params: {
@@ -236,38 +335,18 @@ async function findSupersededSummaryComment(params: {
   readonly prSurface: PrSurface;
   readonly comments: readonly PrConversationComment[];
   readonly headSha: string;
-}) {
+}): Promise<PrConversationComment | "retry" | null> {
   const latest = params.comments
     .filter((comment) => SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel)))
     .at(-1);
-  if (latest == null)
-    return ((
-      pinnedReturn:
-        | (PrConversationComment | "retry" | null)
-        | Promise<PrConversationComment | "retry" | null>,
-    ) => pinnedReturn)(null);
+  if (latest == null) return null;
   const meta = parseReviewMetaFromCommentBody(latest.body);
-  if (meta == null || meta.headSha === params.headSha)
-    return ((
-      pinnedReturn:
-        | (PrConversationComment | "retry" | null)
-        | Promise<PrConversationComment | "retry" | null>,
-    ) => pinnedReturn)(null);
+  if (meta == null || meta.headSha === params.headSha) return null;
 
   const workItemId = parseProgressRevisionState(latest.body)?.workItemId;
-  if (workItemId == null)
-    return ((
-      pinnedReturn:
-        | (PrConversationComment | "retry" | null)
-        | Promise<PrConversationComment | "retry" | null>,
-    ) => pinnedReturn)(null);
+  if (workItemId == null) return null;
   const owner = await getWorkItemCore(params.pool, workItemId);
-  if (owner == null || asTerminalOwnCheckStatus(owner.status) == null)
-    return ((
-      pinnedReturn:
-        | (PrConversationComment | "retry" | null)
-        | Promise<PrConversationComment | "retry" | null>,
-    ) => pinnedReturn)(null);
+  if (owner == null || asTerminalOwnCheckStatus(owner.status) == null) return null;
 
   let prHead: string;
   try {
@@ -278,29 +357,17 @@ async function findSupersededSummaryComment(params: {
       commentId: latest.id,
       message: errorMessage(error),
     });
-    return ((
-      pinnedReturn:
-        | (PrConversationComment | "retry" | null)
-        | Promise<PrConversationComment | "retry" | null>,
-    ) => pinnedReturn)("retry");
+    return "retry";
   }
-  return ((
-    pinnedReturn:
-      | (PrConversationComment | "retry" | null)
-      | Promise<PrConversationComment | "retry" | null>,
-  ) => pinnedReturn)(prHead === params.headSha ? latest : null);
+  return prHead === params.headSha ? latest : null;
 }
 
-function aggregatePrResults(results: readonly CiProjectionPrResult[]) {
-  if (results.some((result) => result === "retry"))
-    return ((pinnedReturn: CiProjectionPrResult) => pinnedReturn)("retry");
-  if (results.some((result) => result === "updated"))
-    return ((pinnedReturn: CiProjectionPrResult) => pinnedReturn)("updated");
-  if (results.length > 0 && results.every((result) => result === "irrelevant"))
-    return ((pinnedReturn: CiProjectionPrResult) => pinnedReturn)("irrelevant");
-  if (results.some((result) => result === "current"))
-    return ((pinnedReturn: CiProjectionPrResult) => pinnedReturn)("current");
-  return ((pinnedReturn: CiProjectionPrResult) => pinnedReturn)("irrelevant");
+function aggregatePrResults(results: readonly CiProjectionPrResult[]): CiProjectionPrResult {
+  if (results.some((result) => result === "retry")) return "retry";
+  if (results.some((result) => result === "updated")) return "updated";
+  if (results.length > 0 && results.every((result) => result === "irrelevant")) return "irrelevant";
+  if (results.some((result) => result === "current")) return "current";
+  return "irrelevant";
 }
 
 async function projectOnePr(params: {
@@ -311,7 +378,7 @@ async function projectOnePr(params: {
   readonly row: PrHeadCiStateRow;
   readonly prNumber: number;
   readonly prSurface: PrSurface;
-}) {
+}): Promise<CiProjectionPrResult> {
   const resourceKey = prResourceKey(params.data.owner, params.data.repo, params.prNumber);
   const newest = await newestHeadShaForResource(params.pool, resourceKey);
   const staleHead = newest != null && newest !== params.data.headSha;
@@ -353,9 +420,7 @@ async function projectOnePr(params: {
       pr: params.prNumber,
       message: errorMessage(commentsResult.error),
     });
-    return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-      "retry",
-    );
+    return "retry";
   }
   const comments = commentsResult.comments;
 
@@ -369,20 +434,14 @@ async function projectOnePr(params: {
     version: params.row.version,
     rollup: params.row.rollup,
   });
-  if (triageResult === "retry")
-    return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-      "retry",
-    );
+  if (triageResult === "retry") return "retry";
 
   const noGateResult = staleHead
     ? "irrelevant"
     : triageResult === "updated"
       ? "updated"
       : "current";
-  if (nextCell == null)
-    return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-      noGateResult,
-    );
+  if (nextCell == null) return noGateResult;
 
   let targets = staleHead ? [] : findHeadSummaryComments(comments, params.data.headSha);
   let supersededHead = false;
@@ -393,14 +452,8 @@ async function projectOnePr(params: {
       comments,
       headSha: params.data.headSha,
     });
-    if (superseded === "retry")
-      return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-        "retry",
-      );
-    if (superseded == null)
-      return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-        noGateResult,
-      );
+    if (superseded === "retry") return "retry";
+    if (superseded == null) return noGateResult;
     targets = [superseded];
     supersededHead = true;
   }
@@ -458,9 +511,7 @@ async function projectOnePr(params: {
         commentId: comment.id,
         message: errorMessage(error),
       });
-      return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-        "retry",
-      );
+      return "retry";
     }
     if (latestBody == null) continue;
     const secondRevision = parseProgressRevisionState(latestBody);
@@ -474,9 +525,7 @@ async function projectOnePr(params: {
         pr: params.prNumber,
         commentId: comment.id,
       });
-      return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-        "retry",
-      );
+      return "retry";
     }
 
     const writeApply = applyCiProjectionBodyUpdate(
@@ -501,9 +550,7 @@ async function projectOnePr(params: {
         commentId: comment.id,
         message: errorMessage(error),
       });
-      return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-        "retry",
-      );
+      return "retry";
     }
 
     sawUpdate = true;
@@ -532,17 +579,9 @@ async function projectOnePr(params: {
     });
   }
 
-  if (sawUpdate)
-    return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-      "updated",
-    );
-  if (sawCurrent)
-    return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-      "current",
-    );
-  return ((pinnedReturn: CiProjectionPrResult | Promise<CiProjectionPrResult>) => pinnedReturn)(
-    "irrelevant",
-  );
+  if (sawUpdate) return "updated";
+  if (sawCurrent) return "current";
+  return "irrelevant";
 }
 
 function captureListingRollupChange(
@@ -572,11 +611,9 @@ async function applyGithubCiListingIfNeeded(params: {
   readonly probeSurface: PrSurface;
   readonly createSurface: CiProjectionSurfaceFactory;
   readonly availability?: GithubCiSourceAvailability;
-}) {
+}): Promise<PrHeadCiStateRow | null> {
   const phase = headCiListingPhase(params.row);
-  if (phase === "none")
-    return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-      pinnedReturn)(params.row);
+  if (phase === "none") return params.row;
 
   const surface =
     params.prNumbers.length > 0
@@ -594,8 +631,7 @@ async function applyGithubCiListingIfNeeded(params: {
         headSha: params.data.headSha,
         message,
       });
-      return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-        pinnedReturn)(null);
+      return null;
     }
     logWarn("ci_projection_pending_refresh_failed", {
       owner: params.data.owner,
@@ -607,8 +643,7 @@ async function applyGithubCiListingIfNeeded(params: {
       kind: "after",
       seconds: PENDING_CI_REFRESH_RETRY_SECONDS,
     });
-    return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-      pinnedReturn)(params.row);
+    return params.row;
   }
 
   const listing = {
@@ -632,9 +667,7 @@ async function applyGithubCiListingIfNeeded(params: {
     captureListingRollupChange(params.data, refreshed.previousRollup, refreshed.row);
     listedRow = refreshed.row;
   }
-  if (params.availability == null)
-    return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-      pinnedReturn)(listedRow);
+  if (params.availability == null) return listedRow;
   for (const source of ["checks", "statuses"] as const) {
     const detail = snapshot.sources?.[source];
     await recordGithubCiSourceRead(params.pool, {
@@ -668,22 +701,21 @@ async function applyGithubCiListingIfNeeded(params: {
       seconds: PENDING_CI_REFRESH_RETRY_SECONDS,
     });
   }
-  return ((pinnedReturn: (PrHeadCiStateRow | null) | Promise<PrHeadCiStateRow | null>) =>
-    pinnedReturn)(scopedRow);
+  return scopedRow;
 }
 
 function withSourceAvailability(
   row: PrHeadCiStateRow,
   sourceAvailability: GithubCiSourceAvailability,
-) {
-  return ((pinnedReturn: PrHeadCiStateRow) => pinnedReturn)({
+): PrHeadCiStateRow {
+  return {
     ...row,
     sourceAvailability,
     rollup:
       !ciSourcesComplete(sourceAvailability) && (row.rollup === "passing" || row.rollup === "none")
         ? "unknown"
         : row.rollup,
-  });
+  };
 }
 
 export async function executeCiProjectionJob(
@@ -880,10 +912,7 @@ export async function executeCiProjectionJob(
     return;
   }
 
-  if (
-    latest?.projectionRepairPending === true &&
-    (aggregate === "current" || aggregate === "updated" || aggregate === "irrelevant")
-  ) {
+  if (latest?.projectionRepairPending === true) {
     await clearProjectionRepairPending(pool, data.owner, data.repo, data.headSha);
     logDebug("ci_projection_repair_cleared", {
       owner: data.owner,
