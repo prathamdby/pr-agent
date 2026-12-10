@@ -665,6 +665,20 @@ export function shouldSeedHeadCiFromPullRequest(
   return isHeadCiSeedPullRequest(action, headSha) && headCiNeedsSeed(row);
 }
 
+function ciProjectionCorrelations(data: CiProjectionJobData): JobCorrelation[] {
+  const correlations = new Map<string, JobCorrelation>();
+  for (const identity of [...(data.correlations ?? []), data]) {
+    const correlation: JobCorrelation = {
+      ...(identity.webhookEventId ? { webhookEventId: identity.webhookEventId } : {}),
+      ...(identity.delivery ? { delivery: identity.delivery } : {}),
+    };
+    if (Object.keys(correlation).length > 0) {
+      correlations.set(JSON.stringify(correlation), correlation);
+    }
+  }
+  return [...correlations.values()];
+}
+
 export function ciProjectionDue(
   row: Pick<PrHeadCiStateRow, "seededAt" | "version"> | null,
   renderedVersion: number,
@@ -700,11 +714,7 @@ export async function requestHeadCiProjection(
   }
 
   if (schedule.kind === "intake") {
-    const correlation: JobCorrelation = {
-      ...(data.webhookEventId ? { webhookEventId: data.webhookEventId } : {}),
-      ...(data.delivery ? { delivery: data.delivery } : {}),
-    };
-    const correlations = Object.keys(correlation).length > 0 ? [correlation] : [];
+    const correlations = ciProjectionCorrelations(data);
     const payload = correlations.length > 0 ? { ...data, correlations } : data;
     const jobId = await boss.sendDebounced(
       CI_PROJECTION_QUEUE,

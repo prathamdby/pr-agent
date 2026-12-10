@@ -10,6 +10,7 @@ import {
   LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
   LOCAL_WORKSPACE_GIT_MAX_BUFFER_BYTES,
   LOCAL_WORKSPACE_GIT_STDERR_DIAGNOSTIC_CHARS,
+  LOCAL_WORKSPACE_GREP_CONCURRENCY,
   LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE,
   LOCAL_WORKSPACE_MAX_DIFF_BYTES,
   LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS,
@@ -491,14 +492,48 @@ function parseGitGrepOutput(stdout: string): GitGrepWorkspaceMatch[] {
   return matches;
 }
 
+export type ConcurrencyLimiter = <T>(run: () => Promise<T>) => Promise<T>;
+
+export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
+  const max = Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 1);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  const release = () => {
+    const next = waiters.shift();
+    if (next !== undefined) {
+      next();
+      return;
+    }
+    active -= 1;
+  };
+  return async <T>(run: () => Promise<T>): Promise<T> => {
+    if (active >= max) {
+      await new Promise<void>((wake) => {
+        waiters.push(wake);
+      });
+    } else {
+      active += 1;
+    }
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  };
+}
+
+const defaultGitGrepLimiter = createConcurrencyLimiter(LOCAL_WORKSPACE_GREP_CONCURRENCY);
+
 export async function gitGrepWorkspace(
   workspace: { readonly privateGitDir: string; readonly agentCwd: string },
   params: GitGrepWorkspaceParams & {
     readonly timeoutMs: number;
     readonly objectStoreByteLimit?: GitObjectStoreByteLimit;
+    readonly runLimited?: ConcurrencyLimiter;
   },
 ): Promise<GitGrepWorkspaceResult> {
   if (params.paths?.length === 0) return { matches: [], truncated: false };
+  const runLimited = params.runLimited ?? defaultGitGrepLimiter;
   const chunks: string[][] = [];
   if (!params.paths) {
     chunks.push(["."]);
@@ -527,9 +562,8 @@ export async function gitGrepWorkspace(
           : Math.max(params.maxOutputBytes - outputBytes, 1),
       objectStoreByteLimit: params.objectStoreByteLimit,
     };
-    const result = await startWorkspaceGit(
-      ["grep", "-nF", "-I", "-z", "-e", params.query, "--", ...pathspecs],
-      opts,
+    const result = await runLimited(() =>
+      startWorkspaceGit(["grep", "-nF", "-I", "-z", "-e", params.query, "--", ...pathspecs], opts),
     );
     let chunkTruncated = false;
     if (isCleanExit(result)) {

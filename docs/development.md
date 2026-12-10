@@ -22,11 +22,11 @@ If a repository rule conflicts with the task, say so and wait before you break i
 
 | Change                       | Also update                                                        |
 | ---------------------------- | ------------------------------------------------------------------ |
-| New or changed feature       | `featureModes.ts`, `envKeys.ts`, `slices/features.ts`, `config.ts` |
-| New or renamed env var       | `envKeys.ts`, `defaults.ts`, the owning slice reader, `config.ts`  |
-| New or changed code constant | `constants.ts`, the code-constant rows in configuration.md         |
+| New or changed feature       | `envKeys.ts`, `config.ts`, `index.ts`                              |
+| New or renamed env var       | `envKeys.ts`, `config.ts`, `index.ts`                              |
+| New or changed code constant | `constants.ts` (or `reviewConstants.ts`), rows in configuration.md |
 
-Keep one copy of each default in `src/settings/defaults.ts`. A named constant with one production owner stays private to that module.
+Keep one copy of each default in `src/settings/config.ts`. A named constant with one production owner stays private to that module.
 
 ## New external service
 

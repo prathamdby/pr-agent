@@ -369,7 +369,7 @@ export const specialistInvestigationHarness = [
 ].join("\n");
 
 export const SPECIALIST_REPEATED_EXECUTE_NUDGE =
-  "This execute code returned the same result three times. Use that result or submit the findings report. Do not run this same code again.";
+  "This tool call returned the same result three times. Use that result or submit the findings report. Do not repeat the same call again.";
 
 export const MISSING_REPORT_ERROR =
   "No valid SpecialistReport was submitted. Call submit_findings_report with the complete report.";

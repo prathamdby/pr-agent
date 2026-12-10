@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import {
   acquirePrActorLease,
   armLeaseWatchdogHop,

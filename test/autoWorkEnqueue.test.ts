@@ -99,6 +99,7 @@ describe("replaceAutoWorkItem", () => {
       client,
       target: { kind: "review", resourceKey: "owner/repo#42" },
       createWorkItem,
+      onlyIfActive: true,
     });
 
     expect(result).toMatchObject({ workItemId: "replacement-id", supersededIds: ["queued-1"] });
@@ -114,6 +115,7 @@ describe("replaceAutoWorkItem", () => {
       client,
       target: { kind: "review", resourceKey: "owner/repo#42" },
       createWorkItem,
+      onlyIfActive: true,
     });
 
     expect(result).toMatchObject({

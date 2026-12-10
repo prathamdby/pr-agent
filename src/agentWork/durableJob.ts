@@ -23,7 +23,7 @@ import {
 import { loadCiWorkTelemetry } from "./prHeadCiState.ts";
 import { AppError, errorLogFields, errorMessage, isAppError } from "../errors/appError.ts";
 import { logError, logInfo, logWarn } from "../evlog.ts";
-import type { InstallationToken } from "../github/appAuth.ts";
+import type { InstallationToken } from "../github/installationToken.ts";
 import type { createFeaturePiSession } from "../agent/runtime/featureSession.ts";
 import {
   changeGithubPreflightFailureCount,

@@ -1,7 +1,10 @@
 import { getAppBotIdentity, installationOctokit } from "./appAuth.ts";
-import type { InstallationToken } from "./appAuth.ts";
 import { logDebug, logWarn } from "../evlog.ts";
-import { mintInstallationToken, isInstallationTokenNearExpiry } from "./appAuth.ts";
+import {
+  mintInstallationToken,
+  isInstallationTokenNearExpiry,
+  type InstallationToken,
+} from "./installationToken.ts";
 import { downloadActionsJobLogs, listFailingActionsJobsForHead } from "./ciStatus.ts";
 import { listCommitCompareFiles } from "./ciStatus.ts";
 import {

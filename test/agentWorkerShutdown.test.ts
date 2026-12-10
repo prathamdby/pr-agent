@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PgBoss } from "pg-boss";
-import { createExecutionTracker } from "../src/agentWork/runtime.ts";
+import { createExecutionTracker } from "../src/agentWork/executionTracker.ts";
 import { startWorkerConsumers, stopWorkerConsumers } from "../src/agentWork/worker.ts";
 import * as workerHealthModule from "../src/agentWork/workerHealth.ts";
 import { WORKER_CONSUMER_QUEUES } from "../src/agentWork/workerHealth.ts";

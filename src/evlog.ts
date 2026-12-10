@@ -1,16 +1,13 @@
-import {
-  createRequestLogger,
-  initLogger,
-  log as globalLog,
-  type AuditableLogger,
-  type RequestLogger,
-  withAuditMethods,
-} from "evlog";
-import { createLoggerStorage } from "evlog/toolkit";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createRequestLogger, initLogger, log as globalLog, type RequestLogger } from "evlog";
 import { captureException, isAnalyticsEnabled } from "./analytics/index.ts";
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "./errors/appError.ts";
 import { LOG_MAX_WIDE_EVENTS, type Config } from "./settings/index.ts";
-import { sanitizeTelemetryRecord } from "./security/redact.ts";
+import {
+  sanitizeTelemetryRecord,
+  sanitizeTelemetryRecordChanges,
+  sanitizeTelemetryString,
+} from "./security/redact.ts";
 import { isRecord } from "./util/typeGuards.ts";
 
 export type { RequestLogger };
@@ -19,19 +16,18 @@ export type WideEventLevel = "debug" | "info" | "warn" | "error";
 const LEVEL_RANK: Record<WideEventLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 let minLevel: WideEventLevel = "info";
 let maxWideEvents = LOG_MAX_WIDE_EVENTS;
+let redactPii = false;
+let redactEpoch = 1;
 
-const { storage, useLogger: useLoggerFromStorage } = createLoggerStorage(
-  "evlog: call initEvlog() at boot and run handlers inside runWithOperationLogger()",
-);
+const sanitizedEventEpochs = new WeakMap<Record<string, unknown>, number>();
+const preparedLoggers = new WeakSet<RequestLogger>();
+
+const storage = new AsyncLocalStorage<RequestLogger>();
 
 const levelEnabled = (level: WideEventLevel) => LEVEL_RANK[level] >= LEVEL_RANK[minLevel];
 
 export function tryUseLogger(): RequestLogger | undefined {
-  try {
-    return useLoggerFromStorage();
-  } catch {
-    return undefined;
-  }
+  return storage.getStore();
 }
 
 function getEvents(logger: RequestLogger): Array<Record<string, unknown>> {
@@ -42,13 +38,12 @@ function getEvents(logger: RequestLogger): Array<Record<string, unknown>> {
   return events;
 }
 
-export function recordEvent(
+function appendSanitizedEvent(
   logger: RequestLogger,
   event: string,
-  fields?: Record<string, unknown>,
-  level: WideEventLevel = "info",
+  safeFields: Record<string, unknown> | undefined,
+  level: WideEventLevel,
 ) {
-  if (!levelEnabled(level)) return;
   const events = getEvents(logger);
   if (events.length >= maxWideEvents) {
     const dropped = logger.getContext().eventsDropped;
@@ -58,8 +53,42 @@ export function recordEvent(
     });
     return;
   }
-  events.push({ event, level, ...(fields ? sanitizeTelemetryRecord(fields) : {}), at: Date.now() });
+  const entry: Record<string, unknown> = {
+    event: sanitizeTelemetryString(event, { redactPii }),
+    level,
+    ...safeFields,
+    at: Date.now(),
+  };
+  sanitizedEventEpochs.set(entry, redactEpoch);
+  events.push(entry);
   logger.set({ lastEvent: event });
+}
+
+export function recordEvent(
+  logger: RequestLogger,
+  event: string,
+  fields?: Record<string, unknown>,
+  level: WideEventLevel = "info",
+) {
+  if (!levelEnabled(level)) return;
+  const safeFields =
+    fields === undefined ? undefined : sanitizeTelemetryRecord(fields, { redactPii });
+  appendSanitizedEvent(logger, event, safeFields, level);
+}
+
+function emitSanitizedLog(
+  level: WideEventLevel,
+  globalFn: (payload: Record<string, unknown>) => void,
+  event: string,
+  safeMeta: Record<string, unknown> | undefined,
+) {
+  if (!levelEnabled(level)) return;
+  const logger = tryUseLogger();
+  if (logger) {
+    appendSanitizedEvent(logger, event, safeMeta, level);
+    return;
+  }
+  globalFn(safeMeta ? { event, ...safeMeta } : { event });
 }
 
 function emitLog(
@@ -68,14 +97,9 @@ function emitLog(
   event: string,
   meta?: Record<string, unknown>,
 ) {
-  const safeMeta = sanitizeTelemetryRecord(meta);
-  const logger = tryUseLogger();
-  if (logger) {
-    recordEvent(logger, event, safeMeta, level);
-    return;
-  }
   if (!levelEnabled(level)) return;
-  globalFn(safeMeta ? { event, ...safeMeta } : { event });
+  const safeMeta = meta === undefined ? undefined : sanitizeTelemetryRecord(meta, { redactPii });
+  emitSanitizedLog(level, globalFn, event, safeMeta);
 }
 
 export const logDebug = (event: string, meta?: Record<string, unknown>) => {
@@ -114,13 +138,17 @@ export function logError(event: string, meta?: Record<string, unknown>, error?: 
   const rest = meta == null ? undefined : { ...meta };
   if (rest && "skipAnalyticsException" in rest) delete rest.skipAnalyticsException;
   const safeMeta = sanitizeTelemetryRecord(rest);
-  emitLog(
+  const logMeta =
+    safeMeta === undefined || !redactPii
+      ? safeMeta
+      : sanitizeTelemetryRecord(safeMeta, { redactPii: true });
+  emitSanitizedLog(
     "error",
     (p) => {
       globalLog.error(p);
     },
     event,
-    safeMeta,
+    logMeta,
   );
   if (skip || !isAnalyticsEnabled()) return;
 
@@ -171,44 +199,94 @@ export function initEvlog(
   minLevel = logLevel;
   maxWideEvents = options?.maxWideEvents ?? LOG_MAX_WIDE_EVENTS;
   const isProd = process.env.NODE_ENV === "production";
+  const nextRedact = options?.redact ?? isProd;
+  if (nextRedact !== redactPii) {
+    redactPii = nextRedact;
+    redactEpoch += 1;
+  }
   initLogger({
     env: { service: "pr-agent", environment: process.env.NODE_ENV ?? "development" },
     minLevel: logLevel,
     pretty: options?.pretty ?? !isProd,
-    redact: options?.redact ?? isProd,
+    redact: false,
     silent: options?.silent ?? false,
     _suppressDrainWarning: options?.suppressDrainWarning ?? false,
   });
 }
 
-export function createOperationLogger(meta: OperationLoggerMeta): AuditableLogger {
-  const logger = withAuditMethods(
-    createRequestLogger({ method: meta.method, path: meta.path, requestId: meta.requestId }),
-  );
-  const safeContext = sanitizeTelemetryRecord(meta.context);
-  if (safeContext !== undefined) logger.set(safeContext);
+function sanitizeLoggerContext(logger: RequestLogger, includePii: boolean, ensureEvents: boolean) {
+  const context = logger.getContext();
+  const existingEvents: unknown = context.events;
+  if (Array.isArray(existingEvents) && existingEvents.every(isRecord)) {
+    let write = 0;
+    for (const entry of existingEvents) {
+      const lvl =
+        typeof entry.level === "string" && Object.hasOwn(LEVEL_RANK, entry.level)
+          ? (entry.level as WideEventLevel)
+          : "info";
+      if (!levelEnabled(lvl)) continue;
+      if (sanitizedEventEpochs.get(entry) === redactEpoch) {
+        existingEvents[write] = entry;
+      } else {
+        const sanitized = sanitizeTelemetryRecord(entry, { redactPii: includePii }) ?? {};
+        sanitizedEventEpochs.set(sanitized, redactEpoch);
+        existingEvents[write] = sanitized;
+      }
+      write += 1;
+    }
+    existingEvents.length = write;
+  } else if (ensureEvents) {
+    logger.set({ events: [] });
+  }
+
+  const updates = sanitizeTelemetryRecordChanges(context, {
+    redactPii: includePii,
+    skipKey: "events",
+  });
+  if (updates === null) return;
+  for (const key of Object.keys(updates)) {
+    if (Array.isArray(context[key]) && Array.isArray(updates[key])) {
+      logger.set({ [key]: 0 });
+    }
+  }
+  logger.set(updates);
+}
+
+export function createOperationLogger(meta: OperationLoggerMeta): RequestLogger {
+  const logger = createRequestLogger({
+    method: sanitizeTelemetryString(meta.method, { redactPii }),
+    path: sanitizeTelemetryString(meta.path, { redactPii }),
+    ...(meta.requestId !== undefined
+      ? { requestId: sanitizeTelemetryString(meta.requestId, { redactPii }) }
+      : {}),
+  });
+  if (meta.context !== undefined) {
+    const safeContext = sanitizeTelemetryRecord(meta.context, { redactPii });
+    if (safeContext !== undefined) logger.set(safeContext);
+  }
+  const baseEmit = logger.emit.bind(logger);
+  logger.emit = (overrides) => {
+    if (!preparedLoggers.has(logger)) {
+      sanitizeLoggerContext(logger, redactPii, false);
+    }
+    const safeOverrides =
+      overrides === undefined ? undefined : sanitizeTelemetryRecord(overrides, { redactPii });
+    return baseEmit(safeOverrides);
+  };
   return logger;
 }
 
 async function emitPrepared(logger: RequestLogger, overrides?: Record<string, unknown>) {
-  const context = logger.getContext();
-  const safeContext = sanitizeTelemetryRecord(context);
-  if (safeContext !== undefined && safeContext !== context) logger.set(safeContext);
-  const events = getEvents(logger);
-  let write = 0;
-  for (const entry of events) {
-    const lvl =
-      typeof entry.level === "string" && Object.hasOwn(LEVEL_RANK, entry.level)
-        ? (entry.level as WideEventLevel)
-        : "info";
-    if (levelEnabled(lvl)) {
-      events[write] = entry;
-      write++;
-    }
-  }
-  events.length = write;
+  sanitizeLoggerContext(logger, redactPii, true);
+  const safeOverrides =
+    overrides === undefined ? undefined : sanitizeTelemetryRecord(overrides, { redactPii });
   logger.set({ emitted: true });
-  await Promise.resolve(logger.emit(overrides));
+  preparedLoggers.add(logger);
+  try {
+    await Promise.resolve(logger.emit(safeOverrides));
+  } finally {
+    preparedLoggers.delete(logger);
+  }
 }
 
 export async function runWithOperationLogger<T>(

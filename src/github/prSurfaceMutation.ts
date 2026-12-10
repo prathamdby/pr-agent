@@ -120,39 +120,68 @@ export function decodePrSurfaceMutationResult(
   throw new Error(`Unhandled mutation method: ${String(method satisfies never)}`);
 }
 
-function canonicalJson(value: unknown, seen = new WeakSet<object>()): string {
-  if (value === undefined) return "undefined";
-  if (value === null || typeof value !== "object") {
-    if (typeof value === "bigint") return `bigint:${value}`;
-    if (typeof value === "number" && !Number.isFinite(value)) return `number:${value}`;
-    if (typeof value === "symbol") return `symbol:${value.description ?? ""}`;
-    if (typeof value === "function") return `function:${value.name}`;
-    return JSON.stringify(value);
+function canonicalJson(
+  value: unknown,
+  ancestors: ReadonlyMap<object, string> = new Map(),
+  path = "$",
+): string {
+  if (value === null) return "null";
+  switch (typeof value) {
+    case "undefined":
+      return "undefined";
+    case "string":
+      return JSON.stringify(value);
+    case "boolean":
+      return value ? "true" : "false";
+    case "number":
+      if (Number.isNaN(value)) return "number:NaN";
+      if (value === Infinity) return "number:Infinity";
+      if (value === -Infinity) return "number:-Infinity";
+      if (Object.is(value, -0)) return "number:-0";
+      return `number:${String(value)}`;
+    case "bigint":
+      return `bigint:${value.toString()}`;
+    case "symbol":
+      return `symbol:${value.description ?? ""}`;
+    case "function":
+      return `function:${value.name}`;
+    case "object":
+      break;
   }
-  if (seen.has(value)) return '"[circular]"';
+
+  const previousPath = ancestors.get(value);
+  if (previousPath != null) return `circular:${previousPath}`;
+  const nextAncestors = new Map(ancestors);
+  nextAncestors.set(value, path);
+
   if (value instanceof Date) return `date:${value.toISOString()}`;
-  seen.add(value);
-  try {
-    if (Array.isArray(value))
-      return `[${value.map((item) => canonicalJson(item, seen)).join(",")}]`;
-    if (value instanceof Set)
-      return `set:[${[...value]
-        .map((item) => canonicalJson(item, seen))
-        .toSorted()
-        .join(",")}]`;
-    if (value instanceof Map) {
-      return `map:{${[...value.entries()]
-        .map(([k, val]) => `${canonicalJson(k, seen)}:${canonicalJson(val, seen)}`)
-        .toSorted()
-        .join(",")}}`;
-    }
-    return `{${Object.keys(value)
-      .toSorted()
-      .map((k) => `${JSON.stringify(k)}:${canonicalJson(Reflect.get(value, k), seen)}`)
-      .join(",")}}`;
-  } finally {
-    seen.delete(value);
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((item, index) => canonicalJson(item, nextAncestors, `${path}[${index}]`))
+      .join(",")}]`;
   }
+  if (value instanceof Map) {
+    const entries = [...value.entries()]
+      .map(
+        ([k, entry]) =>
+          [canonicalJson(k, nextAncestors), canonicalJson(entry, nextAncestors)] as const,
+      )
+      .toSorted(([left], [right]) => left.localeCompare(right));
+    return `map:{${entries.map(([k, entry]) => `${k}:${entry}`).join(",")}}`;
+  }
+  if (value instanceof Set) {
+    return `set:[${[...value]
+      .map((entry) => canonicalJson(entry, nextAncestors))
+      .toSorted()
+      .join(",")}]`;
+  }
+  return `{${Object.keys(value)
+    .toSorted()
+    .map(
+      (k) =>
+        `${JSON.stringify(k)}:${canonicalJson(Reflect.get(value, k), nextAncestors, `${path}.${k}`)}`,
+    )
+    .join(",")}}`;
 }
 
 const strField = (d: Record<string, unknown>, k: string) =>

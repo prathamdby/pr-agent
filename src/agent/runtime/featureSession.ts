@@ -22,7 +22,6 @@ import {
   resolveAgentEventsContext,
   type AgentLifecycleEvent,
 } from "./agentEvents.ts";
-import { createPiSession } from "./piSession.ts";
 import { DEFAULT_PROMPT_CACHE_POLICY } from "./promptCachePolicy.ts";
 import {
   compactionPolicyForRole,
@@ -91,7 +90,8 @@ export async function createFeaturePiSession(params: {
         }
       : null,
   );
-  const session = await (params.createSession ?? createPiSession)({
+  const createSession = params.createSession ?? (await import("./piSession.ts")).createPiSession;
+  const session = await createSession({
     role: params.role,
     traceWorkItemId: params.sessionContext?.workItemId,
     traceRole: params.traceRole,

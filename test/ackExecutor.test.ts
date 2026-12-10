@@ -37,12 +37,15 @@ let surfaceBundle = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
 
 vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
+  getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
+}));
+vi.mock("../src/github/installationToken.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/installationToken.ts")>()),
   mintInstallationToken: vi.fn(async () => ({
     token: "tok",
     expiresAtTs: Date.now() + 3_600_000,
     ttlMs: 3_600_000,
   })),
-  getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
 }));
 vi.mock("../src/agentWork/githubCapabilitiesRepository.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/githubCapabilitiesRepository.ts")>()),

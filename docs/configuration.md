@@ -2,7 +2,7 @@
 
 Change a setting in `.env`, then recreate the web and worker containers so they read it. The nine `FEATURE_*` switches are listed below, and what they do is in [features.md](features.md). What the running app does is in [operations.md](operations.md).
 
-A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Defaults for environment variables live in `src/settings/defaults.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`.
+A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Defaults for environment variables live in `src/settings/config.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`.
 
 The files to edit when you add a setting are in [Development](development.md#add-a-setting).
 
@@ -48,23 +48,16 @@ The files to edit when you add a setting are in [Development](development.md#add
 ## Tuning
 
 `REVIEW_RECOVERY_ENABLED` is not a setting. A process that still has the name
-in its environment boots, and the name is not read. Recovery runs for every review with a base commit. Startup already prepares it. You do not run that migration by hand. See [rollout](operations.md#review-reliability-rollout).
+in its environment boots, and the name is not read. Review retries restart cleanly in memory and reconcile GitHub writes from `publish_records` and `operation_intents`. Workers no longer read or write the historical `review_run_artifacts` table from migration 037; work-item retention still cascades any leftover rows. See [rollout](operations.md#review-reliability-rollout).
 
 `REVIEW_TESTS_EVIDENCE` defaults to `false`. Set it to `true` or `false`. Empty uses the default. `1`, `yes`, and `TRUE` fail startup with `config.invalid_enum`. It is not a `FEATURE_*` mode. `true` makes a tests coverage gap name files that specialist opened. Path checks apply either way. A sensitive path is rejected even when the pull request changes it.
 
 Set `REVIEW_CHECK_FAIL_SEVERITY` in `.env` to `P0`, `P1`, `P2`, or `P3`. The default is `P2`. Findings at that severity or higher fail the `PR Agent Review` check. `P3` fails the check only when the threshold is `P3`. An empty string fails startup with `config.invalid_enum`. There is no `off` value. In code the value is `cfg.review.checkFailSeverity`.
 
-Fixed store limits live in `src/agentWork/reviewArtifactRepository.ts`:
-`REVIEW_ARTIFACT_BUDGET_BYTES=1048576` (1 MiB of UTF-8 per work item) and
-`REVIEW_SETTLEMENT_RESERVE_BYTES=8192` (8 KiB per prepared decision, included in
-that budget). They are not env settings. Work-item retention cascades the
-artifact rows. Disabling scheduled retention leaves them.
-
 `AGENT_EVENTS_ENABLED` controls local metadata audit persistence only.
-`POSTHOG_PROJECT_TOKEN` independently enables PostHog. Neither setting decides
-whether a review writes artifacts, and they do not change artifact retention.
+`POSTHOG_PROJECT_TOKEN` independently enables PostHog.
 
-AI traces are independent of agent events and of review artifacts. They are
+AI traces are independent of agent events. They are
 worker-only and require `POSTHOG_PROJECT_TOKEN`. The web process does not emit
 them. Each event is at most 1 MiB after redaction. The worker queues at most
 400 spans and 8 MiB, and flushes every 500 ms. A full queue, or an event that
@@ -126,7 +119,7 @@ Upgrade web and worker together.
 
 Former env tuning knobs (tool-round caps, byte limits, timeouts, anchor-menu
 caps, CI-summary waits, workspace limits) are now code constants in
-`src/settings/*Constants.ts`. See the tables below.
+`src/settings/constants.ts` and `src/settings/reviewConstants.ts`. See the tables below.
 
 Progress ownership conflicts use the existing `warn` log level. No new setting
 is required. See [the queue runbook](agent-work-ops.md#inspect-queue-health).
@@ -622,15 +615,15 @@ When a description turn uses all its evidence rounds, the next model request off
 
 `MAX_ASK_THREAD_TRANSCRIPT_CHARS` is the character ceiling for the shared ask and verification discussion block.
 
-| Symbol                            | Default                                                                                                                                                                                                                          |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                             |
-| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                            |
-| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                                 |
-| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                        |
-| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                               |
-| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification search, and triage reads, search, writes, staging, and commits                                                                                                          |
-| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every `.jsonc` file at any depth and case, blocked by triage workspace reads, search, writes, staging, and commits, and by verification search. Lives in `src/agent/triage/triageWritePolicy.ts`. |
+| Symbol                            | Default                                                                                                                                                                                                                     |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                        |
+| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                       |
+| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                            |
+| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                   |
+| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                          |
+| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification search, and triage reads, search, writes, staging, and commits                                                                                                     |
+| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every `.jsonc` file at any depth and case, blocked by triage workspace reads, search, writes, staging, and commits, and by verification search. Lives in `src/agent/triage/triagePolicy.ts`. |
 
 ### GitHub API
 
@@ -661,16 +654,8 @@ When a description turn uses all its evidence rounds, the next model request off
 
 | Symbol                                           | Default                |
 | ------------------------------------------------ | ---------------------- |
+| `LOCAL_WORKSPACE_GREP_CONCURRENCY`               | 4                      |
 | `LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE`       | 256                    |
-| `LOCAL_WORKSPACE_FFF_SCAN_TIMEOUT_MS`            | 10000                  |
-| `LOCAL_WORKSPACE_FFF_CALL_TIMEOUT_MS`            | 20000                  |
-| `LOCAL_WORKSPACE_FFF_GREP_TIME_BUDGET_MS`        | 5000                   |
-| `LOCAL_WORKSPACE_FFF_GREP_PAGE_FILES`            | 200                    |
-| `LOCAL_WORKSPACE_FFF_MAX_COLLECTED_MATCHES`      | 10000                  |
-| `LOCAL_WORKSPACE_FFF_MAX_INDEXED_FILES`          | 200000                 |
-| `LOCAL_WORKSPACE_FFF_MAX_LIVE_INDEXES`           | 8                      |
-| `LOCAL_WORKSPACE_FFF_MAX_FILE_BYTES`             | 10485760               |
-| `LOCAL_WORKSPACE_FFF_RESPAWN_BACKOFF_MS`         | 30000                  |
 | `LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY`          | 32                     |
 | `PR_REPOSITORY_VIEW_RELEASE_GRACE_MS`            | 60000                  |
 | `LOCAL_WORKSPACE_CLONE_TIMEOUT_MS`               | 60000                  |
@@ -769,6 +754,7 @@ Private specialist orchestration constants (not exported from `src/settings/`): 
 
 `AGENT_RESUME_SNAPSHOT_KEY` and `AGENT_RESUME_SNAPSHOT_MARGIN_SECONDS` are ignored.
 Sessions run in memory. Durable work, operation intents, and publish records
-still own retries and publication recovery. Migration 036 drops only the unread
-agent checkpoint and session snapshot tables. Migration 037 adds the separate
-validated review artifact store (`review_run_artifacts`), not replacement sessions.
+still own retries and publication recovery. Migration 036 drops the unread
+agent checkpoint and session snapshot tables. Migration 037 added
+`review_run_artifacts`, which remains in the schema for compatibility and is
+cascaded by retention, though workers no longer read or write it.

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import {
   acquirePrActorLease,
   PR_ACTOR_LEASE_DEFER_SECONDS,
@@ -27,7 +27,7 @@ import { runMigrations } from "../../src/db/migrations.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
 import * as analytics from "../../src/analytics/index.ts";
 import * as evlog from "../../src/evlog.ts";
-import * as installationToken from "../../src/github/appAuth.ts";
+import * as installationToken from "../../src/github/installationToken.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
 import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import {
@@ -2178,7 +2178,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
                 `
             const { Pool } = await import("pg");
             const { productionInstallationSurface } = await import("./src/agentWork/installationSurface.ts");
-            const { reconcileLostRunningWork } = await import("./src/agentWork/lostRunningWork.ts");
+            const { reconcileLostRunningWork } = await import("./src/agentWork/workerHealth.ts");
             const { makeTestConfig } = await import("./test/helpers/config.ts");
             let tokenCalls = 0, surfaceCalls = 0;
             productionInstallationSurface.token = async () => { tokenCalls++; throw new Error("Denied token polling"); };

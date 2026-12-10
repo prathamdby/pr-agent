@@ -200,7 +200,8 @@ export function isKnownNoAcceptanceMutationError(error: unknown): boolean {
   if (isProvenInlineAnchorRejection(error)) return true;
   if (
     isAppError(error) &&
-    error.code === "github.review_thread_resolution_denied" &&
+    (error.code === "github.review_thread_resolution_denied" ||
+      error.code === "agent_work.execution_aborted") &&
     error.context.mutationAccepted === false
   ) {
     return true;

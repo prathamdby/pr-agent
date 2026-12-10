@@ -2,7 +2,7 @@ import os from "node:os";
 import type { Pool, PoolClient } from "pg";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
 import { type Config, REVIEW_CANCEL_POLL_INTERVAL_MS } from "../settings/index.ts";
-import { AppError } from "../errors/appError.ts";
+import { AppError, isAppError } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import { isKnownNoAcceptanceMutationError } from "../github/githubErrors.ts";
 import type { PrSurfaceMutation, PrSurfaceMutationBoundary } from "../github/prSurface.ts";
@@ -207,7 +207,7 @@ export function createLeaseMutationBoundary(params: {
         domain: "agent_work",
         kind: "execution_aborted",
         message: "Durable execution was cancelled before a PR mutation",
-        context: { workItemId: params.workItemId, operationKey },
+        context: { workItemId: params.workItemId, operationKey, mutationAccepted: false },
       });
     }
   }
@@ -219,32 +219,39 @@ export function createLeaseMutationBoundary(params: {
     run: async (mutation: PrSurfaceMutation, mutate: () => Promise<unknown>) => {
       await assertNotCancelled(mutation.operationKey);
       let mutationStarted = false;
-      return publishOnce({
-        fence: fenceForEpoch(params.leaseEpoch),
-        client: params.pool,
-        workItemId: params.workItemId,
-        operationKey: mutation.operationKey,
-        mutationKind: mutation.mutationKind,
-        leaseEpoch: params.leaseEpoch,
-        signal: params.signal,
-        detail: {
-          ...mutation.detail,
-          resourceKey: params.resourceKey,
+      try {
+        return await publishOnce({
+          fence: fenceForEpoch(params.leaseEpoch),
+          client: params.pool,
+          workItemId: params.workItemId,
+          operationKey: mutation.operationKey,
+          mutationKind: mutation.mutationKind,
           leaseEpoch: params.leaseEpoch,
-          surfaceMutation: true,
-        },
-        recover: mutation.recover,
-        decodeResult: mutation.decodeResult,
-        allowsUndefinedResult: mutation.allowsUndefinedResult,
-        isKnownNoAcceptanceError: (error) =>
-          !mutationStarted || isKnownNoAcceptanceMutationError(error),
-        mutate: async () => {
+          signal: params.signal,
+          detail: {
+            ...mutation.detail,
+            resourceKey: params.resourceKey,
+            leaseEpoch: params.leaseEpoch,
+            surfaceMutation: true,
+          },
+          recover: mutation.recover,
+          decodeResult: mutation.decodeResult,
+          allowsUndefinedResult: mutation.allowsUndefinedResult,
+          isKnownNoAcceptanceError: (error) =>
+            !mutationStarted || isKnownNoAcceptanceMutationError(error),
+          mutate: async () => {
+            await assertNotCancelled(mutation.operationKey);
+            await assertPrActorLeaseHeld(params.pool, params.workItemId, params.leaseEpoch);
+            mutationStarted = true;
+            return mutate();
+          },
+        });
+      } catch (error) {
+        if (isAppError(error) && error.code === "operation_intent.mutation_failed") {
           await assertNotCancelled(mutation.operationKey);
-          await assertPrActorLeaseHeld(params.pool, params.workItemId, params.leaseEpoch);
-          mutationStarted = true;
-          return mutate();
-        },
-      });
+        }
+        throw error;
+      }
     },
   };
 }

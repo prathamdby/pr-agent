@@ -42,7 +42,7 @@ const retention = retentionRegistered
 const executorFiles = {
   executeAckJob: "src/agentWork/executors/ackExecutor.ts",
   executeCiProjectionJob: "src/agentWork/executors/ciProjectionExecutor.ts",
-  runRetention: "src/agentWork/retention.ts",
+  runRetention: "src/agentWork/workerHealth.ts",
 };
 
 for (const match of definitionsSrc.matchAll(

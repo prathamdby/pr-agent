@@ -1,7 +1,8 @@
 import type { Pool } from "pg";
 import type { Job, JobWithMetadata, PgBoss, WorkOptions } from "pg-boss";
 import type { PrSurface } from "../github/prSurface.ts";
-import { openAgentWorkWorkerResources, type ExecutionTracker } from "./runtime.ts";
+import { openAgentWorkWorkerResources } from "./runtime.ts";
+import type { ExecutionTracker } from "./executionTracker.ts";
 import {
   type Config,
   ACK_QUEUE,

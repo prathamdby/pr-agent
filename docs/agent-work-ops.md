@@ -105,7 +105,7 @@ person profiles.
 
 Each generation carries the transcript seen so far, in PostHog's message
 shape: `role` plus `content`. Thinking is a content part. A model tool call is
-a `function` part, so the script the model sent is in `$ai_output_choices`.
+a `function` part, so the tool call and arguments the model sent are in `$ai_output_choices`.
 Tool definitions are `$ai_tools` in the function-tool shape. Message text is
 capped at 8,192 characters and a system prompt at 24,576, with
 `[trace content truncated]` on the cut. An event over 1 MiB keeps that bounded
@@ -121,8 +121,7 @@ None of these logs carry content or change the durable outcome. The
 shutdown reserve ended before the client flushed. A crash can lose the buffer.
 
 A tool span's `$ai_input_state` and `$ai_output_state` are the bounded
-arguments and result. `input_sha256` is the SHA-256 of the redacted arguments.
-`execute` also sets `code_sha256` from the redacted `code` string. A cancelled
+arguments and result. `input_sha256` is the SHA-256 of the redacted arguments. A cancelled
 tool with no result has output `{ status: "cancelled" }`. `$ai_error` is
 `{ code, message }` when the call failed.
 
@@ -134,14 +133,13 @@ spans point to a loop. Tool payload content goes to PostHog only; it never enter
 
 The `session` span summarizes a session: `turns`, `tool_calls`, `host_calls`,
 `tool_ms_total`, `model_ms_total`, `last_tool`, `last_end`, and `error_code`.
-`repeat_host_calls` counts host calls with the same tool and input as an
-earlier call. `repeat_top` is `tool:hash:count` for the most repeated host
-tools, and `repeat_code_top` is `hash:count` for repeated `execute` scripts.
-The hash is 12 hex characters. Neither field contains the script. A large
+`repeat_host_calls` counts tool calls with the same tool and input as an
+earlier call. `repeat_top` is `tool:hash:count` for the most repeated tools.
+The hash is 12 hex characters. A large
 `ms_since_last_activity` means the session stalled rather than looped. A
 cancelled or failed session also sets `$ai_input_state.last_turns`,
 `$ai_input_state.partial_findings`, and `$ai_output_state.why` plus
-`last_tool`, so a specialist that hits its deadline inside `execute` can be
+`last_tool`, so a specialist that hits its deadline during a tool call can be
 read from this span. To list looping sessions:
 
 ```sql
@@ -160,7 +158,7 @@ the trace. A generation with `partial=true` was cut off and shows only what
 streamed before the cutoff; `turn_index` orders the turns.
 
 If generations and tool spans show timing but no `$ai_input`,
-`$ai_output_choices`, `$ai_input_state`, or `codemode_host_calls`, check the
+`$ai_output_choices`, or `$ai_input_state`, check the
 PostHog project's AI privacy mode first. Privacy mode strips content on the
 PostHog side. Those properties live on `posthog.ai_events`, not on the slim
 `events` properties. A generation whose choices have no `role` and `content`

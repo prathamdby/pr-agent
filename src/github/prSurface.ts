@@ -6,7 +6,7 @@ import { isUnfencedSurface, type SurfaceFence } from "../agentWork/writeFence.ts
 import type { CiCheckRunSnapshot, CiLegacyStatus } from "../review/ci.ts";
 import type { ReviewThreadComment } from "../review/run/reviewPriorFeedback.ts";
 import type { Config, GithubReactionContent } from "../settings/index.ts";
-import type { InstallationToken } from "./appAuth.ts";
+import type { InstallationToken } from "./installationToken.ts";
 import type {
   CiStatusSourcesResult,
   DownloadActionsJobLogsResult,

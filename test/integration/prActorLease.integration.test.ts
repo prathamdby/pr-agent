@@ -16,10 +16,10 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { PgBoss, type WorkOptions } from "pg-boss";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import * as postgres from "../../src/db/postgres.ts";
-import * as bossModule from "../../src/agentWork/runtime.ts";
-import * as executionTrackerModule from "../../src/agentWork/runtime.ts";
+import * as bossModule from "../../src/agentWork/boss.ts";
+import * as executionTrackerModule from "../../src/agentWork/executionTracker.ts";
 import * as reviewExecutorModule from "../../src/agentWork/executors/reviewExecutor.ts";
 import * as descriptionExecutorModule from "../../src/agentWork/executors/descriptionExecutor.ts";
 import * as triageExecutorModule from "../../src/agentWork/executors/triageExecutor.ts";
@@ -2540,6 +2540,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           replaceAutoWorkItem({
             client,
             target: { kind: "review", resourceKey },
+            onlyIfActive: true,
             createWorkItem: async () => {
               const replacementId = randomUUID();
               await client.query(
@@ -4715,6 +4716,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const result = await replaceAutoWorkItem({
         client,
         target: { kind: "review", resourceKey },
+        onlyIfActive: true,
         createWorkItem: async () => insertAutoQueued(resourceKey, "review"),
       });
       replacementId = result.workItemId;
@@ -4808,6 +4810,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const result = await replaceAutoWorkItem({
         client: queuedClient,
         target: { kind: "review", resourceKey: queuedOnlyKey },
+        onlyIfActive: true,
         createWorkItem: async () => insertAutoQueued(queuedOnlyKey, "review"),
       });
       expect(result.supersededIds).toHaveLength(2);
@@ -4828,6 +4831,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const result = await replaceAutoWorkItem({
         client: legacyClient,
         target: { kind: "review", resourceKey: legacyKey },
+        onlyIfActive: true,
         createWorkItem: async () => insertAutoQueued(legacyKey, "review"),
       });
       expect(result.supersededIds).toContain(legacy);
@@ -4844,6 +4848,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const result = await replaceAutoWorkItem({
         client: triageClient,
         target: { kind: "triage", resourceKey: triageKey },
+        onlyIfActive: true,
         createWorkItem: async () => insertAutoQueued(triageKey, "review"),
       });
       expect(result).toEqual({ workItemId: null, supersededIds: [], lifecycleChanges: [] });
@@ -4878,6 +4883,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const result = await replaceAutoWorkItem({
         client: reviewClient,
         target: { kind: "review", resourceKey: reviewKey },
+        onlyIfActive: true,
         createWorkItem: async () => insertAutoQueued(reviewKey, "review"),
       });
       expect(result.supersededIds).toEqual([autoQueued]);

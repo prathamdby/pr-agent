@@ -10,12 +10,12 @@ import {
   type SlashCommandInput,
 } from "../../src/agentWork/intake/slashIntake.ts";
 import { executeAckJob } from "../../src/agentWork/executors/ackExecutor.ts";
-import * as installationToken from "../../src/github/appAuth.ts";
+import * as installationToken from "../../src/github/installationToken.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
 import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { parseProgressRevisionState } from "../../src/review/run/reviewRender.ts";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import {
   acquirePrActorLease,
   assertPrActorLeaseHeld,

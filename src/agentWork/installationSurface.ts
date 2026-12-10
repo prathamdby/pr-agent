@@ -28,9 +28,12 @@ import {
   lookupRepositoryInstallation,
   parseRepositoryInstallation,
   type BotIdentity,
-  type InstallationToken,
 } from "../github/appAuth.ts";
-import { mintInstallationToken, isInstallationTokenNearExpiry } from "../github/appAuth.ts";
+import {
+  mintInstallationToken,
+  isInstallationTokenNearExpiry,
+  type InstallationToken,
+} from "../github/installationToken.ts";
 import { createPrSurface } from "../github/prSurface.ts";
 import {
   capabilityObservationUnconfirmed,

@@ -22,7 +22,7 @@ import { promoteAskFromWebhookEvent } from "../../src/agentWork/intake/slashInta
 import { createAskWorkItem } from "../../src/agentWork/intake/workItemRepository.ts";
 import { defaultAskQuotaConfig } from "../../src/agentWork/askQuota.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import { acquirePrActorLease } from "../../src/agentWork/prActorLease.ts";
 import { claimWorkForExecution, getWorkItem } from "../../src/agentWork/workItemStateRepository.ts";
 import { saveGithubCapabilityObservation } from "../../src/agentWork/installationSurface.ts";
@@ -48,7 +48,7 @@ import { createOperationLogger, initEvlog } from "../../src/evlog.ts";
 import { makeTestConfig } from "../helpers/config.ts";
 import { executeAckJob } from "../../src/agentWork/executors/ackExecutor.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
-import * as installationToken from "../../src/github/appAuth.ts";
+import * as installationToken from "../../src/github/installationToken.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
 import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import * as prWorkspace from "../../src/prWorkspace/localPrWorkspace.ts";

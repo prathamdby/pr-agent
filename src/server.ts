@@ -106,9 +106,9 @@ function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bo
 }
 
 function webhookDuplicateReason(
-  intakeLog: RequestLogger,
+  context: Record<string, unknown>,
 ): "delivery_duplicate" | "body_duplicate" | undefined {
-  const events = intakeLog.getContext().events;
+  const events = context.events;
   if (!Array.isArray(events)) return undefined;
   for (const entry of events) {
     if (!isRecord(entry) || entry.event !== "deduped_delivery") continue;
@@ -387,7 +387,8 @@ export async function processWebhookPostRequest(
       { event: githubEvent, delivery: logDelivery, ms: elapsedMs },
       "info",
     );
-    const duplicateReason = webhookDuplicateReason(input.intakeLog);
+    const intakeContext = input.intakeLog.getContext();
+    const duplicateReason = webhookDuplicateReason(intakeContext);
     if (duplicateReason != null) {
       emitWebhookReceived({
         githubEvent,
@@ -397,7 +398,7 @@ export async function processWebhookPostRequest(
         reason: duplicateReason,
       });
     } else {
-      const lastEvent = input.intakeLog.getContext().lastEvent;
+      const lastEvent = intakeContext.lastEvent;
       const ignored =
         typeof lastEvent === "string" && lastEvent.startsWith("ignored") ? lastEvent : undefined;
       emitWebhookReceived({
@@ -433,10 +434,11 @@ export async function processWebhookPostRequest(
     void emitOperationLogger(input.intakeLog, { event: "webhook_handled" }).catch(() => undefined);
     return { status: 200, body: "ok" };
   } finally {
-    if (input.intakeLog.getContext().emitted !== true) {
-      const webhook: unknown = input.intakeLog.getContext().webhook;
+    const finalContext = input.intakeLog.getContext();
+    if (finalContext.emitted !== true) {
+      const webhook: unknown = finalContext.webhook;
       if (!(isRecord(webhook) && webhook.status === 200)) {
-        const lastEvent = input.intakeLog.getContext().lastEvent;
+        const lastEvent = finalContext.lastEvent;
         await emitOperationLogger(input.intakeLog, {
           event: typeof lastEvent === "string" ? lastEvent : "webhook_request_aborted",
         }).catch(() => undefined);

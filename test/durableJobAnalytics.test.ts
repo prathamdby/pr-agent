@@ -184,35 +184,6 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => {
         return { token: auth.token, expires_at: auth.expiresAt };
       },
     ),
-    mintInstallationToken: async (
-      cfg: Parameters<typeof actual.mintInstallationToken>[0],
-      installationId: number,
-      options?: Parameters<typeof actual.mintInstallationToken>[2],
-    ) => {
-      const now = Date.now();
-      if (options) {
-        const auth = await appAuth.mintScopedInstallationAuth(cfg, installationId, options);
-        const parsed = Date.parse(auth.expires_at);
-        const expiresAtTs = Number.isFinite(parsed) ? parsed : now + 3_600_000;
-        return {
-          token: auth.token,
-          expiresAtTs,
-          ttlMs: Math.max(0, expiresAtTs - now),
-          permissions: auth.permissions,
-          repositories: auth.repositories?.map((r) => r.name) ?? options.repositories,
-          repositorySelection: auth.repository_selection,
-        };
-      }
-      const auth = await appAuth.mintInstallationAuth(cfg, installationId);
-      const parsed = auth.expiresAt ? Date.parse(auth.expiresAt) : Number.NaN;
-      const expiresAtTs = Number.isFinite(parsed) ? parsed : now + 3_600_000;
-      return {
-        token: auth.token,
-        expiresAtTs,
-        ttlMs: Math.max(0, expiresAtTs - now),
-        permissions: auth.permissions,
-      };
-    },
     getAppBotIdentity: vi.fn(),
     lookupRepositoryInstallation: vi.fn(async () => ({
       id: 99,

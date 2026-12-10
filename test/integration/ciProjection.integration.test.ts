@@ -20,7 +20,7 @@ import {
   loadRenderableHeadCi,
   requestHeadCiProjection,
 } from "../../src/agentWork/prHeadCiState.ts";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/runtime.ts";
+import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import { executeCiProjectionJob } from "../../src/agentWork/executors/ciProjectionExecutor.ts";
 import { listTerminalReviewsWithOpenOwnChecks } from "../../src/agentWork/workerHealth.ts";
 import {
@@ -42,7 +42,7 @@ import { loadVerificationThreadLedger } from "../../src/agentWork/verificationTh
 import { publishVerificationFailure } from "../../src/agent/verification/publishVerification.ts";
 import { availableInstallationCapabilities } from "../../src/github/installationCapabilities.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
-import * as installationToken from "../../src/github/appAuth.ts";
+import * as installationToken from "../../src/github/installationToken.ts";
 import * as prSurface from "../../src/github/prSurface.ts";
 import * as evlog from "../../src/evlog.ts";
 import * as prWorkspace from "../../src/prWorkspace/localPrWorkspace.ts";

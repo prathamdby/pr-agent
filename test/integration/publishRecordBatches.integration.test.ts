@@ -20,7 +20,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Pool } from "pg";
 import { PgBoss, type JobWithMetadata } from "pg-boss";
 import * as intentRepository from "../../src/agentWork/operationIntentRepository.ts";
-import * as reconciliation from "../../src/agentWork/publishOnce.ts";
+import * as publishRecordRepository from "../../src/agentWork/publishRecordRepository.ts";
 import * as durableJob from "../../src/agentWork/durableJob.ts";
 import type { DurableJobSpec } from "../../src/agentWork/durableJob.ts";
 import { acquirePrActorLease } from "../../src/agentWork/prActorLease.ts";
@@ -202,12 +202,13 @@ describe.skipIf(!hasDatabase)("inline review publish batches (integration)", () 
     vi.restoreAllMocks();
   });
 
-  it("recovers a SIGKILLed review in a separate process with exact receipts, a fresh session and the complete summary-only ledger", async () => {
+  it("recovers a SIGKILLed review in a separate process with exact receipts, a fresh session and idempotent publish recovery", async () => {
     const root = fileURLToPath(new URL("../..", import.meta.url));
     const artifactDir = join(root, "verify-artifacts/review-reliability");
     await mkdir(artifactDir, { recursive: true });
     const scriptPath = join(artifactDir, "recovery-child.mjs");
     const sourceUrl = pathToFileURL(join(root, "src/")).href;
+    const testUrl = pathToFileURL(join(root, "test/")).href;
     const sourceEntry = new URL("review/runReviewForWorkItem.ts", sourceUrl).href;
     await writeFile(
       scriptPath,
@@ -217,78 +218,34 @@ import { readFile, writeFile } from "node:fs/promises";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { registerHooks } from "node:module";
 
 const sourceUrl = ${JSON.stringify(sourceUrl)};
+const testUrl = ${JSON.stringify(testUrl)};
 const sourceEntry = ${JSON.stringify(sourceEntry)};
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    const candidate = specifier.startsWith("file:") ? new URL(specifier) :
-      specifier.startsWith(".") && context.parentURL ? new URL(specifier, context.parentURL) : null;
-    if (candidate?.href.startsWith(sourceUrl) && candidate.pathname.endsWith(".js")) {
-      candidate.pathname = candidate.pathname.slice(0, -3) + ".ts";
-      return nextResolve(candidate.href, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
-const load = (path) => import(new URL(path, sourceUrl));
-const { runReviewForWorkItem } = await load("review/runReviewForWorkItem.js");
-const { createFakePrSurface } = await load("github/prSurface.js");
-const { createFeaturePiSession } = await load("agent/runtime/createFeatureSession.js");
-const { createFakePiSession } = await load("agent/runtime/fakePiSession.js");
-const { createPinnedRepositoryReader } = await load("prWorkspace/repositoryReader.js");
-const { createCachedPrDiffIndex, ingestListPullRequestFilesResult } = await load("prWorkspace/reviewDiffIndex.js");
-const { buildReviewPreflightMetadataFromWorkspace } = await load("review/placement/reviewPreflightFiles.js");
-const { acquirePrActorLease, releasePrActorLease, isPrActorLeaseHeld } = await load("agentWork/prActorLease.js");
-const { claimWorkForExecution, beginWorkAttempt, getWorkItem, shouldSkipWork } = await load("agentWork/workItemStateRepository.js");
-const { escalationForAttempt } = await load("agentWork/retryPolicy.js");
-const { publishOnce } = await load("agentWork/publishOnce.js");
-const { fenceForEpoch } = await load("agentWork/writeFence.js");
-const { withPrSurfaceMutationBoundary } = await load("github/prSurfaceMutation.js");
-const { reviewPayloadFromFindings } = await load("review/reviewSchema.js");
-const { candidateFindingId } = await load("review/orchestrator/judgmentDisposition.js");
-const { AppError } = await load("errors/appError.js");
-const { initEvlog } = await load("evlog.js");
+const loadSrc = (path) => import(new URL(path, sourceUrl));
+const loadTest = (path) => import(new URL(path, testUrl));
+const { runReviewForWorkItem } = await loadSrc("review/runReviewForWorkItem.ts");
+const { createFakePrSurface } = await loadTest("helpers/fakePrSurface.ts");
+const { createFeaturePiSession } = await loadSrc("agent/runtime/featureSession.ts");
+const { createFakePiSession } = await loadTest("helpers/fakePiSession.ts");
+const { createPinnedRepositoryReader } = await loadSrc("prWorkspace/repositoryReader.ts");
+const { createCachedPrDiffIndex, ingestListPullRequestFilesResult } = await loadSrc("prWorkspace/reviewDiffIndex.ts");
+const { buildReviewPreflightMetadataFromWorkspace } = await loadSrc("review/placement.ts");
+const { acquirePrActorLease, releasePrActorLease, isPrActorLeaseHeld } = await loadSrc("agentWork/prActorLease.ts");
+const { claimWorkForExecution, beginWorkAttempt, getWorkItem, shouldSkipWork } = await loadSrc("agentWork/workItemStateRepository.ts");
+const { escalationForAttempt } = await loadSrc("agentWork/retryPolicy.ts");
+const { publishOnce } = await loadSrc("agentWork/publishOnce.ts");
+const { fenceForEpoch } = await loadSrc("agentWork/writeFence.ts");
+const { withPrSurfaceMutationBoundary } = await loadSrc("github/prSurfaceMutation.ts");
+const { reviewPayloadFromFindings } = await loadSrc("review/reviewSchema.ts");
+const { candidateFindingId } = await loadSrc("review/orchestrator/orchestratorTools.ts");
+const { AppError } = await loadSrc("errors/appError.ts");
+const { initEvlog } = await loadSrc("evlog.ts");
 initEvlog("error", { silent: true, suppressDrainWarning: true });
 Math.random = () => 0;
 const [dir, stage] = process.argv.slice(2);
 const input = JSON.parse(await readFile(join(dir, "input.json"), "utf8"));
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const hookQuery = (owner) => {
-  if (!owner?.query || owner.query.reportsHooked) return;
-  const original = owner.query.bind(owner);
-  owner.query = (...args) => {
-    const pending = original(...args);
-    const statement = args[0];
-    const text = typeof statement === "string" ? statement : statement?.text ?? "";
-    const values = args[1];
-    if (
-      text.includes("INSERT INTO review_run_artifacts") &&
-      Array.isArray(values) &&
-      values[3] === "report"
-    ) {
-      void Promise.resolve(pending).then(() => process.send?.({ kind: "artifact" }));
-    }
-    return pending;
-  };
-  owner.query.reportsHooked = true;
-};
-hookQuery(pool);
-const connect = pool.connect.bind(pool);
-pool.connect = (...args) => {
-  const callback = args.at(-1);
-  if (typeof callback === "function") {
-    return connect(...args.slice(0, -1), (error, client, release) => {
-      if (client) hookQuery(client);
-      return callback(error, client, release);
-    });
-  }
-  return Promise.resolve(connect(...args)).then((client) => {
-    hookQuery(client);
-    return client;
-  });
-};
 let effects = { inlineCalls: 0, batches: [], comments: [], upserts: [] };
 try { effects = JSON.parse(await readFile(join(dir, "remote.json"), "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
 const persistEffects = () => writeFile(join(dir, "remote.json"), JSON.stringify(effects, null, 2));
@@ -369,7 +326,7 @@ const createSession = (params) => createFeaturePiSession({
   createSession: (sessionParams) => createFakePiSession(sessionParams, async ({ prompt, opts }) => {
     if (sessionParams.role === "specialist") {
       const source = sessionParams.specialistId;
-      await sessionParams.executors.execute({ code: 'await tools.readWorkspaceFile({ path: "src/a.ts", startLine: 1, maxLines: 3 })' });
+      await sessionParams.executors.readWorkspaceFile({ path: "src/a.ts", startLine: 1, maxLines: 3 });
       if (source === "quality") await new Promise((resolve) => setTimeout(resolve, 40));
       await sessionParams.executors.submit_findings_report(
         source === "correctness" || source === "quality" ?
@@ -491,14 +448,6 @@ try {
       child.stderr?.on("data", (data: Buffer) => {
         output += data.toString();
       });
-      let reports = 0;
-      const reportsStored = (() => {
-        let resolve!: () => void;
-        const promise = new Promise<void>((done) => {
-          resolve = done;
-        });
-        return { promise, resolve };
-      })();
       const message = new Promise<Record<string, unknown>>((resolve, reject) => {
         const timer = setTimeout(() => {
           child.kill("SIGKILL");
@@ -506,11 +455,6 @@ try {
         }, 30_000);
         child.on("message", (value: unknown) => {
           if (!isRecord(value)) return;
-          if (value.kind === "artifact") {
-            reports += 1;
-            if (reports >= 4) reportsStored.resolve();
-            return;
-          }
           clearTimeout(timer);
           resolve(value);
         });
@@ -521,7 +465,7 @@ try {
             reject(new Error(`Proof child exited ${code}: ${output}`));
         });
       });
-      return { child, message, output: () => output, reportsStored: reportsStored.promise };
+      return { child, message, output: () => output };
     };
     const stop = (child: ReturnType<typeof fork>) =>
       new Promise<void>((resolve) => {
@@ -574,27 +518,31 @@ try {
         );
         expect(boundary.kind).toBe("boundary");
         expect(boundary.sourceEntry).toBe(sourceEntry);
-        await initial.reportsStored;
-        const before = await pool.query<{
-          logical_key: string;
-          payload_hash: string;
-          envelope: string;
-        }>(
-          "SELECT logical_key, payload_hash, envelope FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY artifact_order",
-          [id],
-        );
-        expect(before.rows.filter((row) => row.logical_key.startsWith("report/"))).toHaveLength(4);
-        expect(before.rows.some((row) => row.logical_key === "decision/0/prepared")).toBe(true);
-        expect(before.rows.some((row) => row.logical_key === "decision/0/settled")).toBe(
-          summaryCrash,
-        );
-        if (summaryCrash) {
-          expect(before.rows.some((row) => row.logical_key === "final-summary")).toBe(true);
-          expect(before.rows.some((row) => row.logical_key === "decision/2/prepared")).toBe(true);
-          expect(before.rows.some((row) => row.logical_key === "decision/2/settled")).toBe(false);
-        }
         await stop(initial.child);
         expect(initial.child.signalCode).toBe("SIGKILL");
+        const artifactsBefore = await pool.query<{ count: string }>(
+          "SELECT count(*)::text AS count FROM review_run_artifacts WHERE work_item_id = $1",
+          [id],
+        );
+        expect(Number(artifactsBefore.rows[0]?.count ?? 0)).toBe(0);
+        const intentsBefore = await pool.query<{ mutation_kind: string; status: string }>(
+          "SELECT mutation_kind, status FROM operation_intents WHERE work_item_id = $1 ORDER BY created_at",
+          [id],
+        );
+        expect(
+          intentsBefore.rows.some(
+            (row) =>
+              row.mutation_kind === "github.inline_review" &&
+              row.status === (summaryCrash ? "reconciled" : "pending"),
+          ),
+        ).toBe(true);
+        if (summaryCrash) {
+          expect(
+            intentsBefore.rows.some(
+              (row) => row.mutation_kind === "github.summary_comment" && row.status === "pending",
+            ),
+          ).toBe(true);
+        }
         await pool.query(
           "UPDATE pr_actor_leases SET expires_at = now() - interval '1 second' WHERE work_item_id = $1",
           [id],
@@ -609,15 +557,6 @@ try {
         });
         const remote = JSON.parse(await readFile(join(dir, "remote.json"), "utf8"));
         expect(remote.inlineCalls).toBe(1);
-        const after = await pool.query<{
-          logical_key: string;
-          payload_hash: string;
-          envelope: string;
-        }>(
-          "SELECT logical_key, payload_hash, envelope FROM review_run_artifacts WHERE work_item_id = $1 ORDER BY artifact_order",
-          [id],
-        );
-        await writeFile(join(dir, "artifacts-after.json"), JSON.stringify(after.rows, null, 2));
         await writeFile(
           join(dir, "resumed-outcome.json"),
           JSON.stringify({ resumedOutcome, output: resumed.output() }, null, 2),
@@ -625,31 +564,11 @@ try {
         expect(resumedOutcome.kind).toBe(atCap ? "failed" : "completed");
         expect(resumedOutcome.admissions).toBe(1);
         expect(resumedOutcome.views).toBe(atCap ? 0 : 1);
-        for (const retained of before.rows)
-          expect(
-            after.rows.find((row) => row.logical_key === retained.logical_key)?.payload_hash,
-          ).toBe(retained.payload_hash);
         if (atCap) {
           expect(resumedOutcome.code).toBe("agent_work.attempts_exhausted");
-          expect(after.rows).toEqual(before.rows);
         } else {
           expect(resumedOutcome.attemptCount).toBe(3);
           expect(resumedOutcome.leaseEpoch).not.toBe(boundary.leaseEpoch);
-          const summary = after.rows.find((row) => row.logical_key === "final-summary");
-          const envelope = summary ? JSON.parse(summary.envelope) : null;
-          expect(envelope?.artifact.inputs.ledger).toMatchObject({
-            postedInlineCount: 1,
-            threadCallCount: 2,
-            threadBudgetExhausted: true,
-            accepted: [
-              expect.objectContaining({ source: "correctness", kind: "posted" }),
-              expect.objectContaining({
-                source: "quality",
-                kind: "summary_only",
-                reason: "budget",
-              }),
-            ],
-          });
           const sessions = (await readFile(join(dir, "sessions.jsonl"), "utf8"))
             .trim()
             .split("\n")
@@ -658,23 +577,14 @@ try {
             sessions.filter((event) => event.pid === boundary.pid).map((event) => event.sessionId),
           );
           const newSessions = sessions.filter((event) => event.pid === resumedOutcome.pid);
-          if (summaryCrash) {
-            expect(newSessions).toEqual([]);
-            expect(
-              remote.upserts.filter((body: string) => body.includes("Mergeability")),
-            ).toHaveLength(1);
-          } else {
-            expect(newSessions.length).toBeGreaterThan(0);
-          }
+          expect(newSessions.length).toBeGreaterThan(0);
           expect(newSessions.every((event) => !originalIds.has(event.sessionId))).toBe(true);
           expect(
-            newSessions.some((event) => event.role === "specialist" || event.phase === "recon"),
-          ).toBe(false);
-          expect(
-            newSessions.filter((event) => event.kind === "turn" && event.phase === "judgment"),
-          ).toHaveLength(summaryCrash ? 0 : 1);
+            remote.upserts.filter((body: string) => body.includes("Mergeability")),
+          ).toHaveLength(1);
           const publish = await loadReviewExecutorPublishContext(pool, id, resourceKey, "review");
           expect(publish.publishState.summaryPublished).toBe(true);
+          expect(publish.publishState.inlineReviewIds).toHaveLength(1);
           await pool.query("UPDATE agent_work_items SET attempt_count = 4 WHERE id = $1", [id]);
           const receipt = start(dir, "receipt");
           const receiptOutcome = await receipt.message;
@@ -694,11 +604,9 @@ try {
             resumedOutcome,
             receiptOutcome,
             id,
-            ledger: envelope.artifact.inputs.ledger,
-            artifactKeys: after.rows.map((row) => row.logical_key),
             independentSessionIds: [...new Set(newSessions.map((event) => event.sessionId))],
             inlineCalls: remote.inlineCalls,
-            summaryRecoveredWithoutModel: summaryCrash,
+            summaryCrash,
           });
         }
         if (atCap)
@@ -707,7 +615,6 @@ try {
             resumedOutcome,
             id,
             inlineCalls: remote.inlineCalls,
-            artifactsUnchanged: true,
           });
       }
       await writeFile(
@@ -719,7 +626,7 @@ try {
             signal: "SIGKILL",
             productionEntry: "runReviewForWorkItem",
             sourceEntry,
-            runtime: "Node native TypeScript with source-only .js import resolution",
+            runtime: "Node native TypeScript",
             outcomes,
           },
           null,
@@ -2947,7 +2854,7 @@ try {
       ) {
         recover.mockRejectedValueOnce(new Error("temporary observation failure"));
       }
-      const lookup = vi.spyOn(reconciliation, "findCompletedPublishRecordId");
+      const lookup = vi.spyOn(publishRecordRepository, "findCompletedPublishRecordId");
       const reconcile = vi.spyOn(intentRepository, "reconcileOperationIntent");
       if (scenario === "lookup outage")
         lookup.mockRejectedValueOnce(new Error("temporary ledger read failure"));

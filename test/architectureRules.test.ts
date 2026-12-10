@@ -935,4 +935,10 @@ import { foo } from "../agent/foo.ts";
       "src/agent/runtime/modelsCatalog.ts",
     );
   });
+
+  it("keeps worker cold boot free of static piSession and modelsCatalog imports", () => {
+    const workerStatic = runtimeImportGraph("src/worker.ts", { staticOnly: true });
+    expect(workerStatic.has("src/agent/runtime/piSession.ts")).toBe(false);
+    expect(workerStatic.has("src/agent/runtime/modelsCatalog.ts")).toBe(false);
+  });
 });

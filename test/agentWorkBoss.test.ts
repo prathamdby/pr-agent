@@ -35,7 +35,7 @@ import {
   ensureAgentQueues,
   retireCodeIndexBuildQueue,
   retireLeftoverCiRefreshQueues,
-} from "../src/agentWork/runtime.ts";
+} from "../src/agentWork/boss.ts";
 import {
   ACK_DEAD_LETTER_QUEUE,
   ACK_QUEUE,

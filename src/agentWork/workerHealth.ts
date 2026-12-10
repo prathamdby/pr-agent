@@ -26,7 +26,7 @@ import {
   createReviewCapabilityPolicy,
   unknownInstallationCapabilities,
 } from "../github/installationCapabilities.ts";
-import { AGENT_DEAD_LETTER_QUEUES } from "./runtime.ts";
+import { AGENT_DEAD_LETTER_QUEUES } from "./boss.ts";
 import { deleteExpiredAskQuotaState } from "./askQuota.ts";
 import { deleteExpiredPrHeadCiState } from "./prHeadCiState.ts";
 import { deleteExpiredReviewApprovals } from "./intake/workItemRepository.ts";

@@ -21,6 +21,10 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
   installationOctokit: vi.fn(),
   getAppBotIdentity: vi.fn(async () => ({ userId: 99, login: "pr-agent[bot]" })),
   mintInstallationAuth: vi.fn(),
+}));
+
+vi.mock("../src/github/installationToken.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/github/installationToken.ts")>()),
   mintInstallationToken: vi.fn(),
 }));
 
@@ -68,7 +72,7 @@ async function paginateMock(
   }
   return items;
 }
-import { mintInstallationToken } from "../src/github/appAuth.ts";
+import { mintInstallationToken } from "../src/github/installationToken.ts";
 import { createReviewCheckRun, findReviewCheckRunByName } from "../src/github/reviewPublish.ts";
 import { unfencedSurface } from "../src/agentWork/writeFence.ts";
 

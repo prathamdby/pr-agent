@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isInstallationTokenNearExpiry } from "../src/github/appAuth.ts";
+import { isInstallationTokenNearExpiry } from "../src/github/installationToken.ts";
 import { TOKEN_FRESHNESS_BUFFER_MS } from "../src/settings/index.ts";
 import {
   installationCapabilitiesFromPermissions,
