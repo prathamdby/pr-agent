@@ -59,7 +59,9 @@ import { reviewVerdict, asTerminalOwnCheckStatus } from "../reviewVerdict.ts";
 import { requestHeadCiProjection } from "../prHeadCiState.ts";
 import {
   asPrNumbers,
+  ciProjectionRetryDedupeSuffix,
   clearProjectionRepairPending,
+  hasLiveCiProjectionRetry,
   headCiListingPhase,
   listPrNumbersForHeadFromWorkItems,
   listTerminalReviewsForHead,
@@ -715,17 +717,28 @@ async function scheduleCiProjectionRetry(params: {
   readonly boss: PgBoss;
   readonly data: CiProjectionJobData;
   readonly version: number;
-  readonly reason: "pending_refresh" | "pr_projection";
+  readonly reason: "seed" | "pending_refresh" | "pr_projection";
 }): Promise<void> {
   const nextAttempt = normalizedRetryAttempt(params.data) + 1;
   if (nextAttempt <= CI_PROJECTION_MAX_RETRIES) {
+    if (
+      await hasLiveCiProjectionRetry(params.pool, {
+        owner: params.data.owner,
+        repo: params.data.repo,
+        headSha: params.data.headSha,
+        version: params.version,
+        minAttempt: nextAttempt,
+      })
+    ) {
+      return;
+    }
     await requestHeadCiProjection(
       params.boss,
       { ...stripRetryAttempt(params.data), retryAttempt: nextAttempt },
       {
         kind: "after",
         seconds: retryDelaySeconds(nextAttempt),
-        dedupeSuffix: `retry:v${params.version}:a${nextAttempt}`,
+        dedupeSuffix: ciProjectionRetryDedupeSuffix(params.version, nextAttempt),
       },
     );
     return;
@@ -784,7 +797,7 @@ async function applyGithubCiListingIfNeeded(params: {
         headSha: params.data.headSha,
         message,
       });
-      return { row: null, retryNeeded: false };
+      return { row: null, retryNeeded: true };
     }
     logWarn("ci_projection_pending_refresh_failed", {
       owner: params.data.owner,
@@ -991,7 +1004,24 @@ export async function executeCiProjectionJob(
     createSurface,
     availability: scopedAvailability,
   });
-  if (listing.row == null) return;
+  if (listing.row == null) {
+    if (listing.retryNeeded) {
+      const repairRow =
+        row?.projectionRepairPending === true
+          ? row
+          : await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);
+      if (repairRow?.projectionRepairPending === true) {
+        await scheduleCiProjectionRetry({
+          pool,
+          boss,
+          data,
+          version: repairRow.version,
+          reason: "seed",
+        });
+      }
+    }
+    return;
+  }
   row = listing.row;
 
   try {

@@ -29,6 +29,7 @@ import {
 import {
   AUTOMATED_PR_ACTIONS,
   CI_PROJECTION_DEBOUNCE_SECONDS,
+  CI_PROJECTION_MAX_RETRIES,
   CI_PROJECTION_QUEUE,
   CI_PROJECTION_REPAIR_BATCH_SIZE,
   CI_STATE_MAX_CHECKS,
@@ -587,6 +588,43 @@ export async function advancePrHeadCiRevisionForVerificationSignal(
   return { version: nextVersion, bumped: true };
 }
 
+function headCiSingletonKey(owner: string, repo: string, headSha: string): string {
+  return `${owner}/${repo}:${headSha}`;
+}
+
+export function ciProjectionRetryDedupeSuffix(version: number, attempt: number): string {
+  return `retry:v${version}:a${attempt}`;
+}
+
+export async function hasLiveCiProjectionRetry(
+  pool: Pool,
+  params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly headSha: string;
+    readonly version: number;
+    readonly minAttempt?: number;
+  },
+): Promise<boolean> {
+  const minAttempt = Math.max(1, params.minAttempt ?? 1);
+  if (minAttempt > CI_PROJECTION_MAX_RETRIES) return false;
+  const singletonKey = headCiSingletonKey(params.owner, params.repo, params.headSha);
+  const keys: string[] = [];
+  for (let attempt = minAttempt; attempt <= CI_PROJECTION_MAX_RETRIES; attempt += 1) {
+    keys.push(`${singletonKey}:${ciProjectionRetryDedupeSuffix(params.version, attempt)}`);
+  }
+  const { rows } = await pool.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pgboss.job
+        WHERE name = $1
+          AND singleton_key = ANY($2::text[])
+          AND state IN ('created', 'active', 'retry')
+     ) AS exists`,
+    [CI_PROJECTION_QUEUE, keys],
+  );
+  return rows[0]?.exists === true;
+}
+
 export async function listProjectionRepairPendingHeads(
   pool: Pool,
   limit: number,
@@ -616,7 +654,7 @@ export async function listProjectionRepairPendingHeads(
                ORDER BY w.created_at DESC LIMIT 1
             )) AS installation_id
        FROM pr_head_ci_state s
-      WHERE s.projection_repair_pending = true OR EXISTS (
+      WHERE (s.projection_repair_pending = true OR EXISTS (
         SELECT 1 FROM github_head_ci_sources c
           JOIN github_repository_capabilities o
             ON o.installation_id = c.installation_id AND o.owner = c.owner AND o.repo = c.repo
@@ -625,9 +663,18 @@ export async function listProjectionRepairPendingHeads(
              c.generation = o.generation AND c.access <> 'denied'
              AND o.capabilities->>(CASE c.source WHEN 'checks' THEN 'checksRead' ELSE 'statusesRead' END) = 'denied'
            ))
-      )
+      ))
+        AND NOT EXISTS (
+          SELECT 1
+            FROM generate_series(1, $3::int) AS attempt
+            JOIN pgboss.job j
+              ON j.name = $2
+             AND j.singleton_key = s.owner || '/' || s.repo || ':' || s.head_sha
+                                   || ':retry:v' || s.version::text || ':a' || attempt::text
+             AND j.state IN ('created', 'active', 'retry')
+        )
       ORDER BY s.updated_at ASC LIMIT $1::int`,
-    [limit],
+    [limit, CI_PROJECTION_QUEUE, CI_PROJECTION_MAX_RETRIES],
   );
   return rows.map((row) => ({
     owner: row.owner,
@@ -751,7 +798,7 @@ export async function requestHeadCiProjection(
     if (!ciProjectionDue(row, schedule.renderedVersion)) return "skipped";
   }
   const data: CiProjectionJobData = { kind: "ci_projection", ...head };
-  const singletonKey = `${data.owner}/${data.repo}:${data.headSha}`;
+  const singletonKey = headCiSingletonKey(data.owner, data.repo, data.headSha);
   const group = { id: installationGroupId(data.installationId) };
 
   if (schedule.kind === "after") {

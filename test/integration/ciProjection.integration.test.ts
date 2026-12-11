@@ -27,6 +27,7 @@ import {
   asPrNumbers,
   loadPrHeadCiState,
   removePrNumbersForHead,
+  scanProjectionRepairPending,
   storePrNumbersForHead,
   listProjectionRepairPendingHeads,
 } from "../../src/agentWork/prHeadCiState.ts";
@@ -4664,6 +4665,186 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect(prNumbersBeforePrune).toEqual([20, 30]);
     const afterRun = await loadPrHeadCiState(pool, OWNER, REPO, headShaNoResurrect);
     expect(asPrNumbers(afterRun?.prNumbers).toSorted((a, b) => a - b)).toEqual([20, 30]);
+  });
+
+  it("does not restart retryAttempt when scanProjectionRepairPending or a zero-attempt job runs mid-backoff", async () => {
+    const headSha = "b6".repeat(20);
+    await insertReviewWorkItem(headSha);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 2, $4::jsonb, now(), true)`,
+      [OWNER, REPO, headSha, JSON.stringify([PR_NUMBER])],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, []);
+    const failingSurface = {
+      ...fake.surface,
+      listConversationComments: async () => {
+        throw httpError(500, "internal error");
+      },
+    };
+    const baseJob = {
+      kind: "ci_projection" as const,
+      installationId: 9001,
+      owner: OWNER,
+      repo: REPO,
+      headSha,
+    };
+
+    await executeCiProjectionJob(cfg, pool, boss, baseJob, {
+      createSurface: async () => failingSurface,
+      author: stubCiAuthor([]),
+    });
+    const afterAttempt0 = await boss.findJobs<CiProjectionJobData>(CI_PROJECTION_QUEUE, {});
+    expect(afterAttempt0).toHaveLength(1);
+    expect(afterAttempt0[0]?.data.retryAttempt).toBe(1);
+
+    await boss.deleteJob(CI_PROJECTION_QUEUE, afterAttempt0[0]!.id);
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      { ...baseJob, retryAttempt: 1 },
+      { createSurface: async () => failingSurface, author: stubCiAuthor([]) },
+    );
+    const afterAttempt1 = await boss.findJobs<CiProjectionJobData>(CI_PROJECTION_QUEUE, {});
+    expect(afterAttempt1).toHaveLength(1);
+    expect(afterAttempt1[0]?.data.retryAttempt).toBe(2);
+
+    const scanReport = await scanProjectionRepairPending({ pool, boss });
+    expect(scanReport.enqueued).toBe(0);
+
+    await executeCiProjectionJob(cfg, pool, boss, baseJob, {
+      createSurface: async () => failingSurface,
+      author: stubCiAuthor([]),
+    });
+
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.projectionRepairPending).toBe(true);
+    const queuedAfterMidBackoff = await boss.findJobs<CiProjectionJobData>(CI_PROJECTION_QUEUE, {});
+    const attempts = queuedAfterMidBackoff
+      .filter((job) => job.data.headSha === headSha)
+      .map((job) => job.data.retryAttempt ?? 0);
+    expect(attempts).not.toContain(1);
+    expect(Math.max(...attempts)).toBe(2);
+
+    await boss.deleteJob(CI_PROJECTION_QUEUE, afterAttempt1[0]!.id);
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      { ...baseJob, retryAttempt: 2 },
+      { createSurface: async () => failingSurface, author: stubCiAuthor([]) },
+    );
+    const afterAttempt2 = await boss.findJobs<CiProjectionJobData>(CI_PROJECTION_QUEUE, {});
+    expect(afterAttempt2).toHaveLength(1);
+    expect(afterAttempt2[0]?.data.retryAttempt).toBe(3);
+  });
+
+  it("caps seed getCiStatus retries when projection_repair_pending is set and clears repair on exhaustion", async () => {
+    const headSha = "b7".repeat(20);
+    await insertReviewWorkItem(headSha);
+    await saveGithubCapabilityObservation(pool, {
+      installationId: 9001,
+      owner: OWNER,
+      repo: REPO,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "available", statusesRead: "available" },
+      },
+    });
+    await applyCiStateIntake(
+      boss,
+      pool,
+      headers("check_run", `ci-seed-retry-${randomUUID().slice(0, 8)}`),
+      {
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+        fact: ciStateFact({
+          name: "lint",
+          status: "completed",
+          conclusion: "success",
+          observed_at: "2026-09-13T00:00:05.000Z",
+        }),
+      },
+      intakeLog(),
+    );
+    await deleteQueueJobs(boss, CI_PROJECTION_QUEUE);
+
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setCiStatusError(httpError(500, "checks unavailable"));
+    const warnSpy = vi.spyOn(evlog, "logWarn");
+    try {
+      let versionAfterSync = 0;
+      for (let attempt = 0; attempt <= CI_PROJECTION_MAX_RETRIES; attempt += 1) {
+        await executeCiProjectionJob(
+          cfg,
+          pool,
+          boss,
+          {
+            kind: "ci_projection",
+            installationId: 9001,
+            owner: OWNER,
+            repo: REPO,
+            headSha,
+            ...(attempt > 0 ? { retryAttempt: attempt } : {}),
+          },
+          { createSurface: async () => fake.surface, author: stubCiAuthor([]) },
+        );
+
+        const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+        expect(row?.seededAt).toBeNull();
+        if (attempt === 0) versionAfterSync = row?.version ?? 0;
+        expect(row?.version).toBe(versionAfterSync);
+
+        if (attempt < CI_PROJECTION_MAX_RETRIES) {
+          const nextAttempt = attempt + 1;
+          expect(row?.projectionRepairPending).toBe(true);
+          const { rows } = await pool.query<{ data: CiProjectionJobData }>(
+            `SELECT data FROM pgboss.job WHERE name = $1 AND singleton_key = $2`,
+            [
+              CI_PROJECTION_QUEUE,
+              `${OWNER}/${REPO}:${headSha}:retry:v${versionAfterSync}:a${nextAttempt}`,
+            ],
+          );
+          expect(rows).toHaveLength(1);
+          expect(rows[0]?.data.retryAttempt).toBe(nextAttempt);
+        } else {
+          expect(row?.projectionRepairPending).toBe(false);
+        }
+      }
+
+      const allJobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+      expect(allJobs).toHaveLength(CI_PROJECTION_MAX_RETRIES);
+      expect(
+        (await listProjectionRepairPendingHeads(pool, 100)).map((head) => head.headSha),
+      ).not.toContain(headSha);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "ci_projection_retries_exhausted",
+        expect.objectContaining({
+          owner: OWNER,
+          repo: REPO,
+          headSha,
+          attempts: CI_PROJECTION_MAX_RETRIES,
+          reason: "seed",
+        }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "ci_projection_repair_unreachable",
+        expect.objectContaining({
+          owner: OWNER,
+          repo: REPO,
+          headSha,
+          reason: "retries_exhausted",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 
