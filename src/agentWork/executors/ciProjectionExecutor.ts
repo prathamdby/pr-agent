@@ -3,6 +3,9 @@ import { unfencedSurface } from "../writeFence.ts";
 import { createPublishContext } from "../publishOnce.ts";
 import {
   type Config,
+  CI_PROJECTION_DEBOUNCE_SECONDS,
+  CI_PROJECTION_MAX_RETRIES,
+  CI_PROJECTION_RETRY_MAX_DELAY_SECONDS,
   REVIEW_SUMMARY_SENTINEL,
   TRIAGE_SUMMARY_SENTINEL,
   VERIFICATION_PUBLISH_LENS,
@@ -63,10 +66,12 @@ import {
   loadPrHeadCiState,
   newestHeadShaForResource,
   refreshPrHeadCiFromGithubSnapshot,
+  removePrNumbersForHead,
   seedPrHeadCiStateFromSnapshot,
   storePrNumbersForHead,
   type PrHeadCiStateRow,
 } from "../prHeadCiState.ts";
+import { httpStatus } from "../../github/githubErrors.ts";
 
 import { getProgressCommentOwner } from "../publishRecordRepository.ts";
 import { getWorkItemCore } from "../workItemStateRepository.ts";
@@ -175,11 +180,9 @@ async function authorHeadCiIfFactsChanged(params: {
 
 const SUMMARY_SENTINELS = [REVIEW_SUMMARY_SENTINEL, ...LEGACY_REVIEW_SUMMARY_SENTINELS] as const;
 
-const PENDING_CI_REFRESH_RETRY_SECONDS = 5;
-
 export type CiProjectionSurfaceFactory = (prNumber: number) => Promise<PrSurface>;
 
-export type CiProjectionPrResult = "current" | "updated" | "retry" | "irrelevant";
+export type CiProjectionPrResult = "current" | "updated" | "retry" | "irrelevant" | "not_found";
 
 async function resolvePrNumbers(params: {
   readonly pool: Pool;
@@ -188,7 +191,7 @@ async function resolvePrNumbers(params: {
   readonly headSha: string;
   readonly stored: unknown;
   readonly listPulls: () => Promise<readonly { readonly number: number }[]>;
-}): Promise<number[]> {
+}): Promise<{ readonly all: number[]; readonly discovered: number[] }> {
   const stored = asPrNumbers(params.stored);
   const fromWork = await listPrNumbersForHeadFromWorkItems(
     params.pool,
@@ -196,10 +199,29 @@ async function resolvePrNumbers(params: {
     params.repo,
     params.headSha,
   );
-  const pulls = await params.listPulls();
-  return [
-    ...new Set([...stored, ...fromWork, ...pulls.map((pull) => pull.number).filter((n) => n > 0)]),
+  let pulls: readonly { readonly number: number }[];
+  try {
+    pulls = await params.listPulls();
+  } catch (error) {
+    if (httpStatus(error) === 404) {
+      logWarn("ci_projection_list_pulls_not_found", {
+        owner: params.owner,
+        repo: params.repo,
+        headSha: params.headSha,
+        message: errorMessage(error),
+      });
+      pulls = [];
+    } else {
+      throw error;
+    }
+  }
+  const discovered = [
+    ...new Set([...fromWork, ...pulls.map((pull) => pull.number).filter((n) => n > 0)]),
   ];
+  return {
+    all: [...new Set([...stored, ...discovered])],
+    discovered,
+  };
 }
 
 async function reconcileOwnVerdicts(params: {
@@ -306,6 +328,16 @@ async function patchTriageRollupComments(params: {
       await params.prSurface.editComment(comment.id, writeBody);
       updated = true;
     } catch (error) {
+      if (httpStatus(error) === 404) {
+        logDebug("ci_projection_comment_not_found", {
+          owner: params.owner,
+          repo: params.repo,
+          pr: params.prNumber,
+          commentId: comment.id,
+          kind: "triage_rollup",
+        });
+        continue;
+      }
       logWarn("ci_projection_triage_rollup_failed", {
         owner: params.owner,
         repo: params.repo,
@@ -334,8 +366,11 @@ async function findSupersededSummaryComment(params: {
   readonly pool: Pool;
   readonly prSurface: PrSurface;
   readonly comments: readonly PrConversationComment[];
+  readonly owner: string;
+  readonly repo: string;
+  readonly prNumber: number;
   readonly headSha: string;
-}): Promise<PrConversationComment | "retry" | null> {
+}): Promise<PrConversationComment | "retry" | "not_found" | null> {
   const latest = params.comments
     .filter((comment) => SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel)))
     .at(-1);
@@ -352,6 +387,17 @@ async function findSupersededSummaryComment(params: {
   try {
     prHead = await params.prSurface.getHeadSha();
   } catch (error) {
+    if (httpStatus(error) === 404) {
+      logWarn("ci_projection_pr_not_found", {
+        owner: params.owner,
+        repo: params.repo,
+        pr: params.prNumber,
+        headSha: params.headSha,
+        stage: "get_head_sha",
+        message: errorMessage(error),
+      });
+      return "not_found";
+    }
     logWarn("ci_projection_pr_head_failed", {
       headSha: params.headSha,
       commentId: latest.id,
@@ -365,7 +411,6 @@ async function findSupersededSummaryComment(params: {
 function aggregatePrResults(results: readonly CiProjectionPrResult[]): CiProjectionPrResult {
   if (results.some((result) => result === "retry")) return "retry";
   if (results.some((result) => result === "updated")) return "updated";
-  if (results.length > 0 && results.every((result) => result === "irrelevant")) return "irrelevant";
   if (results.some((result) => result === "current")) return "current";
   return "irrelevant";
 }
@@ -414,6 +459,17 @@ async function projectOnePr(params: {
   const actionPhrase = projectedActionPhrase(params.row);
 
   if (!commentsResult.ok) {
+    if (httpStatus(commentsResult.error) === 404) {
+      logWarn("ci_projection_pr_not_found", {
+        owner: params.data.owner,
+        repo: params.data.repo,
+        pr: params.prNumber,
+        headSha: params.data.headSha,
+        stage: "list_comments",
+        message: errorMessage(commentsResult.error),
+      });
+      return "not_found";
+    }
     logWarn("ci_projection_list_comments_failed", {
       owner: params.data.owner,
       repo: params.data.repo,
@@ -450,9 +506,12 @@ async function projectOnePr(params: {
       pool: params.pool,
       prSurface: params.prSurface,
       comments,
+      owner: params.data.owner,
+      repo: params.data.repo,
+      prNumber: params.prNumber,
       headSha: params.data.headSha,
     });
-    if (superseded === "retry") return "retry";
+    if (superseded === "retry" || superseded === "not_found") return superseded;
     if (superseded == null) return noGateResult;
     targets = [superseded];
     supersededHead = true;
@@ -504,6 +563,17 @@ async function projectOnePr(params: {
         latestBody = reread.find((entry) => entry.id === comment.id)?.body;
       }
     } catch (error) {
+      if (httpStatus(error) === 404) {
+        logWarn("ci_projection_pr_not_found", {
+          owner: params.data.owner,
+          repo: params.data.repo,
+          pr: params.prNumber,
+          headSha: params.data.headSha,
+          stage: "reread_comments",
+          message: errorMessage(error),
+        });
+        return "not_found";
+      }
       logWarn("ci_projection_reread_failed", {
         owner: params.data.owner,
         repo: params.data.repo,
@@ -543,6 +613,16 @@ async function projectOnePr(params: {
     try {
       await params.prSurface.editComment(comment.id, writeApply.body);
     } catch (error) {
+      if (httpStatus(error) === 404) {
+        logDebug("ci_projection_comment_not_found", {
+          owner: params.data.owner,
+          repo: params.data.repo,
+          pr: params.prNumber,
+          commentId: comment.id,
+          kind: "review_summary",
+        });
+        continue;
+      }
       logWarn("ci_projection_edit_failed", {
         owner: params.data.owner,
         repo: params.data.repo,
@@ -601,6 +681,79 @@ function captureListingRollupChange(
   });
 }
 
+function normalizedRetryAttempt(data: CiProjectionJobData): number {
+  return typeof data.retryAttempt === "number" &&
+    Number.isSafeInteger(data.retryAttempt) &&
+    data.retryAttempt > 0
+    ? data.retryAttempt
+    : 0;
+}
+
+function stripRetryAttempt(
+  data: CiProjectionJobData,
+): Omit<CiProjectionJobData, "kind" | "retryAttempt"> {
+  return {
+    installationId: data.installationId,
+    owner: data.owner,
+    repo: data.repo,
+    headSha: data.headSha,
+    ...(data.webhookEventId != null ? { webhookEventId: data.webhookEventId } : {}),
+    ...(data.delivery != null ? { delivery: data.delivery } : {}),
+    ...(data.correlations != null ? { correlations: data.correlations } : {}),
+  };
+}
+
+function retryDelaySeconds(nextAttempt: number): number {
+  return Math.min(
+    CI_PROJECTION_RETRY_MAX_DELAY_SECONDS,
+    CI_PROJECTION_DEBOUNCE_SECONDS * 2 ** (nextAttempt - 1),
+  );
+}
+
+async function scheduleCiProjectionRetry(params: {
+  readonly pool: Pool;
+  readonly boss: PgBoss;
+  readonly data: CiProjectionJobData;
+  readonly version: number;
+  readonly reason: "pending_refresh" | "pr_projection";
+}): Promise<void> {
+  const nextAttempt = normalizedRetryAttempt(params.data) + 1;
+  if (nextAttempt <= CI_PROJECTION_MAX_RETRIES) {
+    await requestHeadCiProjection(
+      params.boss,
+      { ...stripRetryAttempt(params.data), retryAttempt: nextAttempt },
+      {
+        kind: "after",
+        seconds: retryDelaySeconds(nextAttempt),
+        dedupeSuffix: `retry:v${params.version}:a${nextAttempt}`,
+      },
+    );
+    return;
+  }
+  logWarn("ci_projection_retries_exhausted", {
+    owner: params.data.owner,
+    repo: params.data.repo,
+    headSha: params.data.headSha,
+    attempts: nextAttempt - 1,
+    reason: params.reason,
+  });
+  if (
+    await clearProjectionRepairPending(
+      params.pool,
+      params.data.owner,
+      params.data.repo,
+      params.data.headSha,
+    )
+  ) {
+    logWarn("ci_projection_repair_unreachable", {
+      owner: params.data.owner,
+      repo: params.data.repo,
+      headSha: params.data.headSha,
+      reason: "retries_exhausted",
+    });
+  }
+}
+
 async function applyGithubCiListingIfNeeded(params: {
   readonly cfg: Config;
   readonly pool: Pool;
@@ -611,9 +764,9 @@ async function applyGithubCiListingIfNeeded(params: {
   readonly probeSurface: PrSurface;
   readonly createSurface: CiProjectionSurfaceFactory;
   readonly availability?: GithubCiSourceAvailability;
-}): Promise<PrHeadCiStateRow | null> {
+}): Promise<{ readonly row: PrHeadCiStateRow | null; readonly retryNeeded: boolean }> {
   const phase = headCiListingPhase(params.row);
-  if (phase === "none") return params.row;
+  if (phase === "none") return { row: params.row, retryNeeded: false };
 
   const surface =
     params.prNumbers.length > 0
@@ -631,7 +784,7 @@ async function applyGithubCiListingIfNeeded(params: {
         headSha: params.data.headSha,
         message,
       });
-      return null;
+      return { row: null, retryNeeded: false };
     }
     logWarn("ci_projection_pending_refresh_failed", {
       owner: params.data.owner,
@@ -639,11 +792,7 @@ async function applyGithubCiListingIfNeeded(params: {
       headSha: params.data.headSha,
       message,
     });
-    await requestHeadCiProjection(params.boss, params.data, {
-      kind: "after",
-      seconds: PENDING_CI_REFRESH_RETRY_SECONDS,
-    });
-    return params.row;
+    return { row: params.row, retryNeeded: true };
   }
 
   const listing = {
@@ -667,7 +816,7 @@ async function applyGithubCiListingIfNeeded(params: {
     captureListingRollupChange(params.data, refreshed.previousRollup, refreshed.row);
     listedRow = refreshed.row;
   }
-  if (params.availability == null) return listedRow;
+  if (params.availability == null) return { row: listedRow, retryNeeded: false };
   for (const source of ["checks", "statuses"] as const) {
     const detail = snapshot.sources?.[source];
     await recordGithubCiSourceRead(params.pool, {
@@ -696,12 +845,12 @@ async function applyGithubCiListingIfNeeded(params: {
     Object.values(snapshot.sources ?? {}).some((source) => source.access === "unknown") &&
     headCiListingPhase(scopedRow) !== "none"
   ) {
-    await requestHeadCiProjection(params.boss, params.data, {
+    await requestHeadCiProjection(params.boss, stripRetryAttempt(params.data), {
       kind: "after",
-      seconds: PENDING_CI_REFRESH_RETRY_SECONDS,
+      seconds: CI_PROJECTION_DEBOUNCE_SECONDS,
     });
   }
-  return scopedRow;
+  return { row: scopedRow, retryNeeded: false };
 }
 
 function withSourceAvailability(
@@ -811,8 +960,10 @@ export async function executeCiProjectionJob(
     });
 
   let row = await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);
-  const probeSurface = await createSurface(asPrNumbers(row?.prNumbers)[0] ?? 0);
-  const prNumbers = await resolvePrNumbers({
+  const storedPrNumbers = asPrNumbers(row?.prNumbers);
+  const storedSet = new Set(storedPrNumbers);
+  const probeSurface = await createSurface(storedPrNumbers[0] ?? 0);
+  const { all: prNumbers, discovered } = await resolvePrNumbers({
     pool,
     owner: data.owner,
     repo: data.repo,
@@ -820,8 +971,8 @@ export async function executeCiProjectionJob(
     stored: row?.prNumbers,
     listPulls: () => probeSurface.listPullsForHead(data.headSha),
   });
-  if (prNumbers.length > 0) {
-    await storePrNumbersForHead(pool, data.owner, data.repo, data.headSha, prNumbers);
+  if (discovered.length > 0 && (row == null || discovered.some((n) => !storedSet.has(n)))) {
+    await storePrNumbersForHead(pool, data.owner, data.repo, data.headSha, discovered);
   }
   if (observation != null) {
     scopedAvailability = await loadGithubCiSourceAvailability(pool, data);
@@ -829,7 +980,7 @@ export async function executeCiProjectionJob(
     if (row != null) row = withSourceAvailability(row, scopedAvailability);
   }
 
-  row = await applyGithubCiListingIfNeeded({
+  const listing = await applyGithubCiListingIfNeeded({
     cfg,
     pool,
     boss,
@@ -840,7 +991,8 @@ export async function executeCiProjectionJob(
     createSurface,
     availability: scopedAvailability,
   });
-  if (row == null) return;
+  if (listing.row == null) return;
+  row = listing.row;
 
   try {
     if (capabilityPolicy?.access("actionsRead") === "denied") {
@@ -870,6 +1022,16 @@ export async function executeCiProjectionJob(
   }
 
   if (prNumbers.length === 0) {
+    if (listing.retryNeeded) {
+      await scheduleCiProjectionRetry({
+        pool,
+        boss,
+        data,
+        version: row.version,
+        reason: "pending_refresh",
+      });
+      return;
+    }
     logDebug("ci_projection_no_prs", {
       owner: data.owner,
       repo: data.repo,
@@ -889,26 +1051,40 @@ export async function executeCiProjectionJob(
   }
 
   const prResults: CiProjectionPrResult[] = [];
+  const notFoundPrNumbers: number[] = [];
   for (const prNumber of prNumbers) {
     const prSurface = await createSurface(prNumber);
-    prResults.push(
-      await projectOnePr({
-        cfg,
-        pool,
-        boss,
-        data,
-        row,
-        prNumber,
-        prSurface,
-      }),
-    );
+    const result = await projectOnePr({
+      cfg,
+      pool,
+      boss,
+      data,
+      row,
+      prNumber,
+      prSurface,
+    });
+    prResults.push(result);
+    if (result === "not_found") notFoundPrNumbers.push(prNumber);
+  }
+  if (notFoundPrNumbers.length > 0) {
+    await removePrNumbersForHead(pool, data.owner, data.repo, data.headSha, notFoundPrNumbers);
   }
 
   const aggregate = aggregatePrResults(prResults);
   const latest = await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);
   const versionMoved = latest != null && latest.version > row.version;
-  if (aggregate === "retry" || versionMoved) {
-    await requestHeadCiProjection(boss, data, { kind: "debounced" });
+  if (versionMoved) {
+    await requestHeadCiProjection(boss, stripRetryAttempt(data), { kind: "debounced" });
+    return;
+  }
+  if (aggregate === "retry" || listing.retryNeeded) {
+    await scheduleCiProjectionRetry({
+      pool,
+      boss,
+      data,
+      version: row.version,
+      reason: aggregate === "retry" ? "pr_projection" : "pending_refresh",
+    });
     return;
   }
 

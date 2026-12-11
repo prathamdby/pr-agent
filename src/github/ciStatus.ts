@@ -4,6 +4,7 @@ import {
   CHECK_RUNS_PAGE_SIZE,
   REVIEW_CI_SUMMARY_LOG_MAX_JOBS,
 } from "../settings/index.ts";
+import { isRecord } from "../util/typeGuards.ts";
 import { installationOctokit, paginateOctokitPagesWithMeta, stopPaginatedPage } from "./appAuth.ts";
 import { classifyGithubError } from "./githubErrors.ts";
 import {
@@ -105,7 +106,23 @@ export async function listPullsForHead(
     { owner, repo, commit_sha: headSha, per_page: 100 },
     (r, done) => stopPaginatedPage(page, r.data, 100, 2, done),
   );
-  return pulls.map((pull) => ({ number: pull.number }));
+  const expectedOwner = owner.toLowerCase();
+  const expectedRepo = repo.toLowerCase();
+  return pulls
+    .filter((pull) => isSameBaseRepo(pull, expectedOwner, expectedRepo))
+    .map((pull) => ({ number: pull.number }));
+}
+
+function isSameBaseRepo(pull: unknown, expectedOwner: string, expectedRepo: string): boolean {
+  if (!isRecord(pull) || !isRecord(pull.base) || !isRecord(pull.base.repo)) return false;
+  const repo = pull.base.repo;
+  if (!isRecord(repo.owner)) return false;
+  return (
+    typeof repo.owner.login === "string" &&
+    repo.owner.login.toLowerCase() === expectedOwner &&
+    typeof repo.name === "string" &&
+    repo.name.toLowerCase() === expectedRepo
+  );
 }
 
 export async function listLegacyCommitStatusesForHeadDetailed(

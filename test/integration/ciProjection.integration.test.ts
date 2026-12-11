@@ -24,7 +24,9 @@ import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentW
 import { executeCiProjectionJob } from "../../src/agentWork/executors/ciProjectionExecutor.ts";
 import { listTerminalReviewsWithOpenOwnChecks } from "../../src/agentWork/workerHealth.ts";
 import {
+  asPrNumbers,
   loadPrHeadCiState,
+  removePrNumbersForHead,
   storePrNumbersForHead,
   listProjectionRepairPendingHeads,
 } from "../../src/agentWork/prHeadCiState.ts";
@@ -80,7 +82,10 @@ import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { isUnfencedSurface } from "../../src/agentWork/writeFence.ts";
 import {
   ACK_QUEUE,
+  CI_PROJECTION_DEBOUNCE_SECONDS,
+  CI_PROJECTION_MAX_RETRIES,
   CI_PROJECTION_QUEUE,
+  CI_PROJECTION_RETRY_MAX_DELAY_SECONDS,
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_QUEUE_DELETE_AFTER_SECONDS,
   DEFAULT_QUEUE_EXPIRE_IN_SECONDS,
@@ -4024,6 +4029,632 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     const afterSecond = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
     expect(afterSecond?.version).toBe(1);
     expect(factIn(afterSecond?.checks, "late")).toBeUndefined();
+  });
+
+  function httpError(status: number, message: string): Error & { readonly status: number } {
+    return Object.assign(new Error(message), { status });
+  }
+
+  it("prunes all-404 pr_numbers to [] without retrying and clears projection_repair_pending", async () => {
+    const headSha = "a1".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 1, $4::jsonb, now(), true)`,
+      [OWNER, REPO, headSha, JSON.stringify([901, 902])],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 901 });
+    fake.controls.setPullsForHead(headSha, []);
+    const missingSurface = {
+      ...fake.surface,
+      listConversationComments: async () => {
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      { createSurface: async () => missingSurface, author: stubCiAuthor([]) },
+    );
+
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(asPrNumbers(row?.prNumbers)).toEqual([]);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
+  it("patches valid PRs while pruning 404 PRs with no retry job", async () => {
+    const headSha = "a2".repeat(20);
+    const workItemId = await insertReviewWorkItem(headSha);
+    const passing = ciStateFact({ name: "lint", conclusion: "success" });
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, $4::jsonb, 'passing', 2, $5::jsonb, now(), true)`,
+      [
+        OWNER,
+        REPO,
+        headSha,
+        JSON.stringify(canonicalizeCiCheckFacts({ lint: passing })),
+        JSON.stringify([PR_NUMBER, 999]),
+      ],
+    );
+    const validFake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    validFake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    validFake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 1, workItemId, { actionPhrase: "CI is pending" }),
+      811,
+    );
+    const missingFake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 999 });
+    const missingSurface = {
+      ...missingFake.surface,
+      listConversationComments: async () => {
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      {
+        createSurface: async (prNumber) => (prNumber === 999 ? missingSurface : validFake.surface),
+        author: stubCiAuthor([]),
+      },
+    );
+
+    const body = validFake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body ?? "";
+    expect(parseCiSummaryMarkerVersion(body)).toBe(2);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(asPrNumbers(row?.prNumbers)).toEqual([PR_NUMBER]);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
+  it("prunes pr_numbers on 404 from getHeadSha (superseded summary) and summary reread", async () => {
+    const oldSha = "a3".repeat(20);
+    const newSha = "a4".repeat(20);
+    const completedWorkItemId = await insertReviewWorkItem(oldSha);
+    await pool.query(
+      `UPDATE agent_work_items SET status = 'completed', completed_at = now() WHERE id = $1`,
+      [completedWorkItemId],
+    );
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 2, $4::jsonb, now(), true)`,
+      [OWNER, REPO, newSha, JSON.stringify([PR_NUMBER])],
+    );
+    const fakeGetHead = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fakeGetHead.controls.setPullsForHead(newSha, []);
+    fakeGetHead.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(oldSha, 1, completedWorkItemId),
+      812,
+    );
+    const getHead404Surface = {
+      ...fakeGetHead.surface,
+      getHeadSha: async () => {
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha: newSha,
+      },
+      { createSurface: async () => getHead404Surface, author: stubCiAuthor([]) },
+    );
+
+    const afterGetHead = await loadPrHeadCiState(pool, OWNER, REPO, newSha);
+    expect(asPrNumbers(afterGetHead?.prNumbers)).toEqual([]);
+    expect(afterGetHead?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+
+    const rereadSha = "a5".repeat(20);
+    const rereadWorkItemId = await insertReviewWorkItem(rereadSha);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 2, $4::jsonb, now(), true)`,
+      [OWNER, REPO, rereadSha, JSON.stringify([PR_NUMBER])],
+    );
+    const fakeReread = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fakeReread.controls.setPullsForHead(rereadSha, []);
+    fakeReread.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(rereadSha, 1, rereadWorkItemId),
+      813,
+    );
+    const reread404Surface = {
+      ...fakeReread.surface,
+      resolveProgressComment: async () => {
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha: rereadSha,
+      },
+      { createSurface: async () => reread404Surface, author: stubCiAuthor([]) },
+    );
+
+    const afterReread = await loadPrHeadCiState(pool, OWNER, REPO, rereadSha);
+    expect(asPrNumbers(afterReread?.prNumbers)).toEqual([]);
+    expect(afterReread?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
+  it("handles 404 on listPullsForHead without throwing and clears projection_repair_pending", async () => {
+    const headSha = "a6".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'none', 1, '[]'::jsonb, now(), true)`,
+      [OWNER, REPO, headSha],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 0 });
+    const listPulls404Surface = {
+      ...fake.surface,
+      listPullsForHead: async () => {
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await expect(
+      executeCiProjectionJob(
+        cfg,
+        pool,
+        boss,
+        {
+          kind: "ci_projection",
+          installationId: 9001,
+          owner: OWNER,
+          repo: REPO,
+          headSha,
+        },
+        { createSurface: async () => listPulls404Surface, author: stubCiAuthor([]) },
+      ),
+    ).resolves.toBeUndefined();
+
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
+  it("skips deleted comments on editComment 404 without pruning the PR or scheduling a retry", async () => {
+    const headSha = "a7".repeat(20);
+    const workItemId = await insertReviewWorkItem(headSha);
+    const passing = ciStateFact({ name: "lint", conclusion: "success" });
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, $4::jsonb, 'passing', 2, $5::jsonb, now(), true)`,
+      [
+        OWNER,
+        REPO,
+        headSha,
+        JSON.stringify(canonicalizeCiCheckFacts({ lint: passing })),
+        JSON.stringify([PR_NUMBER]),
+      ],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setProgressComment(
+      TRIAGE_SUMMARY_SENTINEL,
+      `${TRIAGE_SUMMARY_SENTINEL}\n\n${renderCiRollupMarker(headSha, 1, "pending")}`,
+      814,
+    );
+    fake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 1, workItemId),
+      815,
+    );
+    let editAttempts = 0;
+    const deletedCommentSurface = {
+      ...fake.surface,
+      editComment: async () => {
+        editAttempts += 1;
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      { createSurface: async () => deletedCommentSurface, author: stubCiAuthor([]) },
+    );
+
+    expect(editAttempts).toBe(2);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(asPrNumbers(row?.prNumbers)).toEqual([PR_NUMBER]);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
+  it("retries message-only not found errors without numeric status 404 instead of pruning", async () => {
+    const headSha = "a8".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 2, $4::jsonb, now(), true)`,
+      [OWNER, REPO, headSha, JSON.stringify([PR_NUMBER])],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, []);
+    const messageOnlySurface = {
+      ...fake.surface,
+      listConversationComments: async () => {
+        throw new Error("pull request not found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      { createSurface: async () => messageOnlySurface, author: stubCiAuthor([]) },
+    );
+
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(asPrNumbers(row?.prNumbers)).toEqual([PR_NUMBER]);
+    expect(row?.projectionRepairPending).toBe(true);
+    const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.data).toMatchObject({ headSha, retryAttempt: 1 });
+  });
+
+  it("caps transient 500 retries with collision-free exponential backoff and clears repair on exhaustion", async () => {
+    const headSha = "a9".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 2, $4::jsonb, now(), true)`,
+      [OWNER, REPO, headSha, JSON.stringify([PR_NUMBER])],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, []);
+    const failingSurface = {
+      ...fake.surface,
+      listConversationComments: async () => {
+        throw httpError(500, "internal error");
+      },
+    };
+    const warnSpy = vi.spyOn(evlog, "logWarn");
+    try {
+      const expectedDelays = Array.from({ length: CI_PROJECTION_MAX_RETRIES }, (_, index) =>
+        Math.min(
+          CI_PROJECTION_RETRY_MAX_DELAY_SECONDS,
+          CI_PROJECTION_DEBOUNCE_SECONDS * 2 ** index,
+        ),
+      );
+      expect(expectedDelays).toEqual([5, 10, 20, 40, 60]);
+
+      for (let attempt = 0; attempt <= CI_PROJECTION_MAX_RETRIES; attempt += 1) {
+        await executeCiProjectionJob(
+          cfg,
+          pool,
+          boss,
+          {
+            kind: "ci_projection",
+            installationId: 9001,
+            owner: OWNER,
+            repo: REPO,
+            headSha,
+            ...(attempt > 0 ? { retryAttempt: attempt } : {}),
+          },
+          { createSurface: async () => failingSurface, author: stubCiAuthor([]) },
+        );
+
+        const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+        if (attempt < CI_PROJECTION_MAX_RETRIES) {
+          const nextAttempt = attempt + 1;
+          expect(row?.projectionRepairPending).toBe(true);
+          const { rows } = await pool.query<{
+            data: CiProjectionJobData;
+            delay_seconds: string;
+          }>(
+            `SELECT data, EXTRACT(EPOCH FROM (start_after - created_on)) AS delay_seconds
+               FROM pgboss.job
+              WHERE name = $1 AND singleton_key = $2`,
+            [CI_PROJECTION_QUEUE, `${OWNER}/${REPO}:${headSha}:retry:v2:a${nextAttempt}`],
+          );
+          expect(rows).toHaveLength(1);
+          expect(rows[0]?.data.retryAttempt).toBe(nextAttempt);
+          expect(Math.round(Number(rows[0]?.delay_seconds))).toBe(expectedDelays[attempt]);
+        } else {
+          expect(row?.projectionRepairPending).toBe(false);
+        }
+      }
+
+      const allJobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+      expect(allJobs).toHaveLength(CI_PROJECTION_MAX_RETRIES);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "ci_projection_retries_exhausted",
+        expect.objectContaining({
+          owner: OWNER,
+          repo: REPO,
+          headSha,
+          attempts: CI_PROJECTION_MAX_RETRIES,
+          reason: "pr_projection",
+        }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "ci_projection_repair_unreachable",
+        expect.objectContaining({
+          owner: OWNER,
+          repo: REPO,
+          headSha,
+          reason: "retries_exhausted",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("coordinates pending-refresh failure retries without double-enqueue or premature repair clear", async () => {
+    const headShaCurrent = "b1".repeat(20);
+    const workItemId = await insertReviewWorkItem(headShaCurrent);
+    const pending = ciStateFact({
+      name: "lint",
+      status: "in_progress",
+      conclusion: null,
+      check_run_id: 91,
+      observed_at: "2026-09-13T00:00:02.000Z",
+    });
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, $4::jsonb, 'pending', 1, $5::jsonb, now(), true)`,
+      [
+        OWNER,
+        REPO,
+        headShaCurrent,
+        JSON.stringify(canonicalizeCiCheckFacts({ lint: pending })),
+        JSON.stringify([PR_NUMBER]),
+      ],
+    );
+    const fakeCurrent = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fakeCurrent.controls.setPullsForHead(headShaCurrent, [{ number: PR_NUMBER }]);
+    fakeCurrent.controls.setCiStatusError(httpError(500, "github unavailable"));
+    fakeCurrent.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headShaCurrent, 1, workItemId, { actionPhrase: "CI is pending" }),
+      816,
+    );
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha: headShaCurrent,
+      },
+      { createSurface: async () => fakeCurrent.surface, author: stubCiAuthor([]) },
+    );
+
+    const afterCurrent = await loadPrHeadCiState(pool, OWNER, REPO, headShaCurrent);
+    expect(afterCurrent?.projectionRepairPending).toBe(true);
+    const jobsAfterCurrent = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+    expect(jobsAfterCurrent).toHaveLength(1);
+    expect(jobsAfterCurrent[0]?.data).toMatchObject({ headSha: headShaCurrent, retryAttempt: 1 });
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha: headShaCurrent,
+        retryAttempt: CI_PROJECTION_MAX_RETRIES,
+      },
+      { createSurface: async () => fakeCurrent.surface, author: stubCiAuthor([]) },
+    );
+
+    const afterExhausted = await loadPrHeadCiState(pool, OWNER, REPO, headShaCurrent);
+    expect(afterExhausted?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toHaveLength(1);
+
+    await deleteQueueJobs(boss, CI_PROJECTION_QUEUE);
+    const headShaBothFail = "b2".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, $4::jsonb, 'pending', 1, $5::jsonb, now(), true)`,
+      [
+        OWNER,
+        REPO,
+        headShaBothFail,
+        JSON.stringify(canonicalizeCiCheckFacts({ lint: pending })),
+        JSON.stringify([PR_NUMBER]),
+      ],
+    );
+    const fakeBothFail = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fakeBothFail.controls.setPullsForHead(headShaBothFail, [{ number: PR_NUMBER }]);
+    fakeBothFail.controls.setCiStatusError(httpError(500, "github unavailable"));
+    const bothFailSurface = {
+      ...fakeBothFail.surface,
+      listConversationComments: async () => {
+        throw httpError(500, "comments unavailable");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha: headShaBothFail,
+      },
+      { createSurface: async () => bothFailSurface, author: stubCiAuthor([]) },
+    );
+
+    const bothFailJobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+    expect(bothFailJobs).toHaveLength(1);
+    expect(bothFailJobs[0]?.data).toMatchObject({ headSha: headShaBothFail, retryAttempt: 1 });
+  });
+
+  it("resets retryAttempt when version moves during projection", async () => {
+    const headSha = "b3".repeat(20);
+    await insertReviewWorkItem(headSha);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 1, $4::jsonb, now())`,
+      [OWNER, REPO, headSha, JSON.stringify([PR_NUMBER])],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    const surface = {
+      ...fake.surface,
+      listConversationComments: async () => {
+        await pool.query(
+          `UPDATE pr_head_ci_state SET version = 2 WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+          [OWNER, REPO, headSha],
+        );
+        return fake.surface.listConversationComments();
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+        retryAttempt: 3,
+      },
+      { createSurface: async () => surface, author: stubCiAuthor([]) },
+    );
+
+    const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+    expect(jobs).toHaveLength(1);
+    const jobData = jobs[0]?.data as CiProjectionJobData | undefined;
+    expect(jobData?.headSha).toBe(headSha);
+    expect(jobData?.retryAttempt).toBeUndefined();
+  });
+
+  it("preserves concurrent pr_numbers additions and never resurrects pruned PR numbers", async () => {
+    const headSha = "b4".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 1, $4::jsonb, now())`,
+      [OWNER, REPO, headSha, JSON.stringify([10, 20])],
+    );
+
+    await Promise.all([
+      storePrNumbersForHead(pool, OWNER, REPO, headSha, [30]),
+      removePrNumbersForHead(pool, OWNER, REPO, headSha, [10]),
+    ]);
+    const afterConcurrent = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(asPrNumbers(afterConcurrent?.prNumbers).toSorted((a, b) => a - b)).toEqual([20, 30]);
+
+    const headShaNoResurrect = "b5".repeat(20);
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'passing', 1, $4::jsonb, now())`,
+      [OWNER, REPO, headShaNoResurrect, JSON.stringify([10, 20])],
+    );
+    const fake20 = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 20 });
+    const fake10 = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 10 });
+    const concurrentSurface = {
+      ...fake20.surface,
+      listPullsForHead: async () => {
+        await removePrNumbersForHead(pool, OWNER, REPO, headShaNoResurrect, [10]);
+        return [{ number: 20 }, { number: 30 }];
+      },
+    };
+    const missing10Surface = {
+      ...fake10.surface,
+      listConversationComments: async () => {
+        throw httpError(404, "Not Found");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha: headShaNoResurrect,
+      },
+      {
+        createSurface: async (prNumber) => (prNumber === 10 ? missing10Surface : concurrentSurface),
+        author: stubCiAuthor([]),
+      },
+    );
+
+    const afterRun = await loadPrHeadCiState(pool, OWNER, REPO, headShaNoResurrect);
+    expect(asPrNumbers(afterRun?.prNumbers).toSorted((a, b) => a - b)).toEqual([20, 30]);
   });
 });
 

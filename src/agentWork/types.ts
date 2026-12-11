@@ -133,6 +133,7 @@ export type CiProjectionJobData = JobCorrelation & {
   readonly repo: string;
   readonly headSha: string;
   readonly correlations?: readonly JobCorrelation[];
+  readonly retryAttempt?: number;
 };
 
 export type StaleHeadReplacementState = "pending-enqueue" | "enqueued";
