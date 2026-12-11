@@ -83,8 +83,8 @@ Create the GitHub App and paste a real private key before you start Compose. The
 4. Set **Webhook URL** to `https://<your-host>/webhooks` once you have HTTPS, or a tunnel URL that forwards to `/webhooks`. You can save the App first and add the URL after the host is up.
 5. Set **Webhook secret** now. Copy the same value into `WEBHOOK_SECRET` later.
 6. Subscribe to `pull_request`, `issue_comment`, `pull_request_review_comment`, `pull_request_review`, `workflow_run`, `check_suite`, `check_run`, and `status`. Default `FEATURE_REVIEW=approval` ingests maintainer Approve only from `pull_request_review` `submitted`. A `pull_request` workflow starting on an awaiting fork's head is also an approval signal, except a fork author associated as `CONTRIBUTOR`, `NONE`, `FIRST_TIME_CONTRIBUTOR`, or `FIRST_TIMER`.
-7. Set repository permissions (table below). Create the app, generate a **private key**, and copy the **App ID**.
-8. Install the app on the orgs or repos you want reviewed. Creating the App is not enough. If you pick **Only select repositories**, include the test repo.
+7. Set repository permissions (table below). Create the App, generate a **private key**, and copy the **App ID**.
+8. Install the App on the orgs or repos you want reviewed. Creating the App is not enough. If you pick **Only select repositories**, include the test repo.
 
 | Permission      | Access       | Why                                                                             |
 | --------------- | ------------ | ------------------------------------------------------------------------------- |
@@ -177,7 +177,7 @@ docker compose up -d --force-recreate pr-agent-web pr-agent-worker
 
 ### 4. Reach the webhook
 
-GitHub must reach `POST /webhooks` on the web service over HTTPS. Localhost is the documented exception. Production Compose publishes HTTP `7224` only. Laptop Caddy and the Cloudflare quick tunnel are [docker-compose.dev.yml](docker-compose.dev.yml). Production TLS is still operator-owned.
+GitHub must reach `POST /webhooks` on the web service over HTTPS. Localhost is the documented exception. Production Compose publishes HTTP `7224` only. Laptop Caddy and the Cloudflare quick tunnel are in [docker-compose.dev.yml](docker-compose.dev.yml). Production TLS is still operator-owned.
 
 **Production.** Put TLS in front of `pr-agent-web` (Caddy, nginx, a load balancer, your PaaS). Forward to container port `7224`. A Caddy example lives in [docs/operations.md](docs/operations.md#tls-in-front-of-compose).
 
@@ -208,7 +208,7 @@ docker compose up -d --force-recreate pr-agent-worker
 <details>
 <summary>Provider catalog and models.json</summary>
 
-- Without a catalog, worker boot only checks that `PI_PROVIDER` is a builtin. An unknown `PI_MODEL` falls through to that provider's first model API type. The first session then throws `provider.model_not_found`. Web never validates the model id. A present `models.json` does fail worker boot on a missing selection.
+- Without a catalog, worker boot only checks that `PI_PROVIDER` is a built-in. An unknown `PI_MODEL` falls through to that provider's first model API type. The first session then throws `provider.model_not_found`. Web never validates the model ID. A present `models.json` does fail worker boot on a missing selection.
 - pr-agent loads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GOOGLE_GENERATIVE_AI_API_KEY` in [`src/settings/config.ts`](src/settings/config.ts). If the Google alias is empty, pi-ai also reads `GEMINI_API_KEY` from the process environment. Other Pi providers use their usual env vars on the worker (for example `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`). Provider catalog: [pi-ai](https://github.com/earendil-works/pi/tree/main/packages/ai).
 - Optional custom catalog: copy [`models.json.example`](models.json.example), place `models.json` at the repo root before `docker build` (copied to `/app/models.json` when present), add a runtime mount on **both** web and worker (the committed compose file does not), or set `MODELS_JSON_PATH`. Details: [docs/operations.md](docs/operations.md).
 - Custom provider fields, a minimal proxy example, and verification: [docs/configuration.md](docs/configuration.md#custom-model-providers).
@@ -294,11 +294,11 @@ Production hosting still ships one stack: Compose `postgres`, `pr-agent-web`, an
 
 Start the VPS at about 2 vCPU and 4 GB RAM. Web, worker, Postgres, and a panel will not fit well on 1 GB.
 
-| VPS                                            | Why pick it                                                                                         |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [Hetzner Cloud](https://www.hetzner.com/cloud) | Usually the cheapest 4 GB plan. NVMe, 20 TB traffic, sites in EU and the US.                        |
-| [Hostinger VPS](https://www.hostinger.com/vps) | Simple checkout. Their Docker Manager can start a Compose file if you do not want a separate panel. |
-| [DigitalOcean](https://www.digitalocean.com)   | Clear docs and a large marketplace. More regions. You pay more per GB of RAM.                       |
+| VPS                                                    | Why pick it                                                                                         |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| [Hetzner Cloud](https://www.hetzner.com/cloud)         | Usually the cheapest 4 GB plan. NVMe, 20 TB traffic, sites in EU and the US.                        |
+| [Hostinger VPS](https://www.hostinger.com/vps-hosting) | Simple checkout. Their Docker Manager can start a Compose file if you do not want a separate panel. |
+| [DigitalOcean](https://www.digitalocean.com)           | Clear docs and a large marketplace. More regions. You pay more per GB of RAM.                       |
 
 Hetzner is the default pick for this App. Hostinger is the default pick if you want a control panel from the VPS vendor. DigitalOcean is fine when you already have an account.
 
@@ -331,7 +331,7 @@ docker compose -f docker-compose.dev.yml up -d --build
 node dev/print-public-webhook-url.cjs
 ```
 
-That one file starts Postgres, Caddy, web, worker, and a Cloudflare quick tunnel to the web process. [`dev/mock.env`](dev/mock.env) has fake App id and webhook secret. The boot script generates a throwaway PEM at process start. Those values are not a real App.
+That one file starts Postgres, Caddy, web, worker, and a Cloudflare quick tunnel to the web process. [`dev/mock.env`](dev/mock.env) has a fake App ID and webhook secret. The boot script generates a throwaway PEM at process start. Those values are not a real App.
 
 The print script writes the public webhook URL (`https://<id>.trycloudflare.com/webhooks`). Paste that on the GitHub App. The hostname changes when you recreate `cloudflared`. Update the App field after a restart.
 
@@ -358,7 +358,7 @@ Caddy uses an internal certificate. GitHub will not trust it. The Compose `cloud
 
 Published ports bind `127.0.0.1`. Binding `80` and `443` on all interfaces exposes the laptop on the LAN.
 
-If you already run `docker compose up -d postgres` or a published `docker run` Postgres on `5432`, stop that container first so host port `5432` is free. This file uses its own `postgres-data-dev` volume. `compose down` keeps that volume.
+If you already run `docker compose up -d postgres` or a published `docker run` Postgres on `5432`, stop that container first so host port `5432` is free. This file uses its own `postgres-data-dev` volume. `docker compose -f docker-compose.dev.yml down` keeps that volume.
 
 For live App deliveries, put real GitHub fields in `.env` and start with `PR_AGENT_ENV_FILE=.env docker compose -f docker-compose.dev.yml up -d --build`.
 
@@ -429,7 +429,7 @@ PR Agent can send work and webhook events to [PostHog](https://posthog.com). Set
 
 A configured project also receives one AI trace per worker execution. That trace includes credential-redacted prompts, reasoning, and tool arguments and results. Text is bounded, and a cut is marked. Tool spans include a hash of the redacted input, and execute includes a hash of the script. A cancelled or failed session also includes its last turns, the last tool input and output, partial findings, and why it stopped. Repository text can still be sensitive. Removing the token is the opt-out. Ordinary work and webhook events stay metadata. They do not include prompts or tool payloads. Work events can include how the pull request checkout was fetched, with Git exit codes but no Git output. Classified failures can include sanitized, bounded error messages. Raw error payloads are not sent.
 
-The work item is the session. The execution is the trace. Query `posthog.ai_events` for content. PostHog keeps that content for 30 days. Model, tokens, latency, and ids remain after the content drop. AI events are billed. Set a billing limit. They do not update person profiles.
+The work item is the session. The execution is the trace. Query `posthog.ai_events` for content. PostHog keeps that content for 30 days. Model, tokens, latency, and IDs remain after the content drop. AI events are billed. Set a billing limit. They do not update person profiles.
 
 Env catalog: [docs/configuration.md](docs/configuration.md).
 
