@@ -4622,16 +4622,23 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     );
     const fake20 = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 20 });
     const fake10 = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 10 });
+    let listPullsCalls = 0;
+    const listPullsForHead = async () => {
+      listPullsCalls += 1;
+      await removePrNumbersForHead(pool, OWNER, REPO, headShaNoResurrect, [10]);
+      return [{ number: 20 }, { number: 30 }];
+    };
     const concurrentSurface = {
       ...fake20.surface,
-      listPullsForHead: async () => {
-        await removePrNumbersForHead(pool, OWNER, REPO, headShaNoResurrect, [10]);
-        return [{ number: 20 }, { number: 30 }];
-      },
+      listPullsForHead,
     };
+    let prNumbersBeforePrune: number[] = [];
     const missing10Surface = {
       ...fake10.surface,
+      listPullsForHead,
       listConversationComments: async () => {
+        const current = await loadPrHeadCiState(pool, OWNER, REPO, headShaNoResurrect);
+        prNumbersBeforePrune = asPrNumbers(current?.prNumbers).toSorted((a, b) => a - b);
         throw httpError(404, "Not Found");
       },
     };
@@ -4653,6 +4660,8 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       },
     );
 
+    expect(listPullsCalls).toBe(1);
+    expect(prNumbersBeforePrune).toEqual([20, 30]);
     const afterRun = await loadPrHeadCiState(pool, OWNER, REPO, headShaNoResurrect);
     expect(asPrNumbers(afterRun?.prNumbers).toSorted((a, b) => a - b)).toEqual([20, 30]);
   });
