@@ -28,6 +28,8 @@ import {
 } from "../review/ci.ts";
 import {
   AUTOMATED_PR_ACTIONS,
+  CI_PROJECTION_DEBOUNCE_SECONDS,
+  CI_PROJECTION_MAX_RETRIES,
   CI_PROJECTION_QUEUE,
   CI_PROJECTION_REPAIR_BATCH_SIZE,
   CI_STATE_MAX_CHECKS,
@@ -101,7 +103,7 @@ export type ProjectionRepairScanReport = {
 export type HeadCiProjectionSchedule =
   | { readonly kind: "intake"; readonly client: PoolClient }
   | { readonly kind: "debounced" }
-  | { readonly kind: "after"; readonly seconds: number }
+  | { readonly kind: "after"; readonly seconds: number; readonly dedupeSuffix?: string }
   | { readonly kind: "when_due"; readonly pool: Pool; readonly renderedVersion: number };
 export type HeadCiProjectionResult = "enqueued" | "already_present" | "skipped";
 
@@ -132,7 +134,6 @@ type GithubSnapshotWriteInput = {
 };
 
 const UNKNOWN_CI_READ_LIMIT = 3;
-const CI_PROJECTION_DEBOUNCE_SECONDS = 5;
 const checkMapSchema = v.record(v.string(), ciCheckFactSchema);
 
 function asRollup(value: unknown): CiRollup {
@@ -329,14 +330,67 @@ export async function storePrNumbersForHead(
   headSha: string,
   prNumbers: readonly number[],
 ) {
-  if (prNumbers.length === 0) return;
-  await pool.query(
-    `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version, pr_numbers)
-     VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0, $4::jsonb)
-     ON CONFLICT (owner, repo, head_sha) DO UPDATE
-        SET pr_numbers = $4::jsonb, updated_at = now()`,
-    [owner, repo, headSha, JSON.stringify(prNumbers)],
-  );
+  const incoming = asPrNumbers(prNumbers);
+  if (incoming.length === 0) return;
+  await inTransaction(pool, async (client) => {
+    const inserted = await client.query<{ head_sha: string }>(
+      `INSERT INTO pr_head_ci_state (owner, repo, head_sha, checks, rollup, version, pr_numbers)
+       VALUES ($1, $2, $3, '{}'::jsonb, 'none', 0, $4::jsonb)
+       ON CONFLICT (owner, repo, head_sha) DO NOTHING
+       RETURNING head_sha`,
+      [owner, repo, headSha, JSON.stringify(incoming)],
+    );
+    if (inserted.rows.length > 0) return;
+    const { rows } = await client.query<{ pr_numbers: unknown }>(
+      `SELECT pr_numbers
+         FROM pr_head_ci_state
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3
+        FOR UPDATE`,
+      [owner, repo, headSha],
+    );
+    const row = rows[0];
+    if (!row) return;
+    const existing = asPrNumbers(row.pr_numbers);
+    const merged = [...new Set([...existing, ...incoming])];
+    if (merged.length === existing.length) return;
+    await client.query(
+      `UPDATE pr_head_ci_state
+          SET pr_numbers = $4::jsonb, updated_at = now()
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+      [owner, repo, headSha, JSON.stringify(merged)],
+    );
+  });
+}
+
+export async function removePrNumbersForHead(
+  pool: Pool,
+  owner: string,
+  repo: string,
+  headSha: string,
+  prNumbers: readonly number[],
+) {
+  const toRemove = new Set(asPrNumbers(prNumbers));
+  if (toRemove.size === 0) return;
+  await inTransaction(pool, async (client) => {
+    const { rows } = await client.query<{ pr_numbers: unknown }>(
+      `SELECT pr_numbers
+         FROM pr_head_ci_state
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3
+        FOR UPDATE`,
+      [owner, repo, headSha],
+    );
+    const row = rows[0];
+    if (!row) return;
+    const existing = asPrNumbers(row.pr_numbers);
+    const remaining = existing.filter((n) => !toRemove.has(n));
+    if (remaining.length === existing.length) return;
+    await client.query(
+      `UPDATE pr_head_ci_state
+          SET pr_numbers = $4::jsonb, updated_at = now()
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+      [owner, repo, headSha, JSON.stringify(remaining)],
+    );
+  });
 }
 
 export async function listTerminalReviewsForHead(
@@ -534,6 +588,43 @@ export async function advancePrHeadCiRevisionForVerificationSignal(
   return { version: nextVersion, bumped: true };
 }
 
+function headCiSingletonKey(owner: string, repo: string, headSha: string): string {
+  return `${owner}/${repo}:${headSha}`;
+}
+
+export function ciProjectionRetryDedupeSuffix(version: number, attempt: number): string {
+  return `retry:v${version}:a${attempt}`;
+}
+
+export async function hasLiveCiProjectionRetry(
+  pool: Pool,
+  params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly headSha: string;
+    readonly version: number;
+    readonly minAttempt?: number;
+  },
+): Promise<boolean> {
+  const minAttempt = Math.max(1, params.minAttempt ?? 1);
+  if (minAttempt > CI_PROJECTION_MAX_RETRIES) return false;
+  const singletonKey = headCiSingletonKey(params.owner, params.repo, params.headSha);
+  const keys: string[] = [];
+  for (let attempt = minAttempt; attempt <= CI_PROJECTION_MAX_RETRIES; attempt += 1) {
+    keys.push(`${singletonKey}:${ciProjectionRetryDedupeSuffix(params.version, attempt)}`);
+  }
+  const { rows } = await pool.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pgboss.job
+        WHERE name = $1
+          AND singleton_key = ANY($2::text[])
+          AND state IN ('created', 'active', 'retry')
+     ) AS exists`,
+    [CI_PROJECTION_QUEUE, keys],
+  );
+  return rows[0]?.exists === true;
+}
+
 export async function listProjectionRepairPendingHeads(
   pool: Pool,
   limit: number,
@@ -563,7 +654,7 @@ export async function listProjectionRepairPendingHeads(
                ORDER BY w.created_at DESC LIMIT 1
             )) AS installation_id
        FROM pr_head_ci_state s
-      WHERE s.projection_repair_pending = true OR EXISTS (
+      WHERE (s.projection_repair_pending = true OR EXISTS (
         SELECT 1 FROM github_head_ci_sources c
           JOIN github_repository_capabilities o
             ON o.installation_id = c.installation_id AND o.owner = c.owner AND o.repo = c.repo
@@ -572,9 +663,18 @@ export async function listProjectionRepairPendingHeads(
              c.generation = o.generation AND c.access <> 'denied'
              AND o.capabilities->>(CASE c.source WHEN 'checks' THEN 'checksRead' ELSE 'statusesRead' END) = 'denied'
            ))
-      )
+      ))
+        AND NOT EXISTS (
+          SELECT 1
+            FROM generate_series(1, $3::int) AS attempt
+            JOIN pgboss.job j
+              ON j.name = $2
+             AND j.singleton_key = s.owner || '/' || s.repo || ':' || s.head_sha
+                                   || ':retry:v' || s.version::text || ':a' || attempt::text
+             AND j.state IN ('created', 'active', 'retry')
+        )
       ORDER BY s.updated_at ASC LIMIT $1::int`,
-    [limit],
+    [limit, CI_PROJECTION_QUEUE, CI_PROJECTION_MAX_RETRIES],
   );
   return rows.map((row) => ({
     owner: row.owner,
@@ -698,14 +798,14 @@ export async function requestHeadCiProjection(
     if (!ciProjectionDue(row, schedule.renderedVersion)) return "skipped";
   }
   const data: CiProjectionJobData = { kind: "ci_projection", ...head };
-  const singletonKey = `${data.owner}/${data.repo}:${data.headSha}`;
+  const singletonKey = headCiSingletonKey(data.owner, data.repo, data.headSha);
   const group = { id: installationGroupId(data.installationId) };
 
   if (schedule.kind === "after") {
     const startAfter = Math.max(1, schedule.seconds);
     const jobId = await boss.send(CI_PROJECTION_QUEUE, data, {
       startAfter,
-      singletonKey: `${singletonKey}:deferred`,
+      singletonKey: `${singletonKey}:${schedule.dedupeSuffix ?? "deferred"}`,
       singletonSeconds: startAfter,
       priority: 40,
       group,

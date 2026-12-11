@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   listForPullRequestReviewComment: vi.fn(),
   deleteForPullRequestComment: vi.fn(),
   updatePull: vi.fn(),
+  listPullRequestsAssociatedWithCommit: vi.fn(),
   logDebug: vi.fn(),
   httpStatus: vi.fn(),
   getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
@@ -23,6 +24,9 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
   installationOctokit: () => {
     const rest = {
       pulls: { update: mocks.updatePull },
+      repos: {
+        listPullRequestsAssociatedWithCommit: mocks.listPullRequestsAssociatedWithCommit,
+      },
       reactions: {
         createForIssue: mocks.createForIssue,
         listForIssue: mocks.listForIssue,
@@ -375,6 +379,37 @@ describe("PrSurface updatePullRequest", () => {
       pull_number: 7,
       title: "T",
       body: "B",
+    });
+  });
+});
+
+describe("PrSurface listPullsForHead", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("keeps same-repo pulls case-insensitively and drops foreign or malformed base.repo entries", async () => {
+    mocks.listPullRequestsAssociatedWithCommit.mockResolvedValue({
+      data: [
+        { number: 1, base: { repo: { owner: { login: "o" }, name: "r" } } },
+        { number: 2, base: { repo: { owner: { login: "O" }, name: "R" } } },
+        { number: 3, base: { repo: { owner: { login: "upstream" }, name: "r" } } },
+        { number: 4, base: { repo: { owner: { login: "o" }, name: "other" } } },
+        { number: 5 },
+        { number: 6, base: {} },
+        { number: 7, base: { repo: { name: "r" } } },
+      ],
+    });
+
+    await expect(prSurface().listPullsForHead("abc123")).resolves.toEqual([
+      { number: 1 },
+      { number: 2 },
+    ]);
+    expect(mocks.listPullRequestsAssociatedWithCommit).toHaveBeenCalledWith({
+      owner: "o",
+      repo: "r",
+      commit_sha: "abc123",
+      per_page: 100,
     });
   });
 });
