@@ -157,6 +157,138 @@ describe("listPullRequestFilesPaginated", () => {
     expect(out.files[1]?.patchOmitted).toBe(true);
     expect(out.warning).toContain("Unified diff patches omitted for 1 file(s) after 2 byte cap.");
   });
+
+  it("retains later affordable patches after an oversized patch without latching the budget", async () => {
+    const largePatch = "x".repeat(500_001);
+    const smallPatch = "@@ -1 +1 @@\n+ok\n";
+    const pullsListFiles = vi.fn().mockResolvedValue({
+      data: [
+        {
+          filename: "first.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          changes: 1,
+          patch: "aa",
+        },
+        {
+          filename: "large.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          changes: 1,
+          patch: largePatch,
+        },
+        {
+          filename: "small.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          changes: 1,
+          patch: smallPatch,
+        },
+      ],
+    });
+
+    const out = await listPullRequestFilesPaginated(
+      makeOctokitStub(pullsListFiles),
+      "o",
+      "r",
+      3,
+      { maxPrFilesListed: 300, maxPrFilesPatchBytes: 500_000 },
+      { additions: 3, deletions: 0, title: "", body: null, changed_files: 3 },
+    );
+
+    expect(out.files[0]?.patch).toBe("aa");
+    expect(out.files[0]?.patchOmitted).toBeUndefined();
+    expect(out.files[1]?.patch).toBeUndefined();
+    expect(out.files[1]?.patchOmitted).toBe(true);
+    expect(out.files[2]?.patch).toBe(smallPatch);
+    expect(out.files[2]?.patchOmitted).toBeUndefined();
+    expect(out.warning).toContain(
+      "Unified diff patches omitted for 1 file(s) after 500000 byte cap.",
+    );
+  });
+
+  it("enforces exact UTF-8 byte caps across pages while keeping upstream-missing patches distinct", async () => {
+    const page1 = [
+      {
+        filename: "first-oversized.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+        changes: 1,
+        patch: "1234567",
+      },
+      {
+        filename: "binary.bin",
+        status: "modified",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+      },
+      {
+        filename: "utf8-exact.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+        changes: 1,
+        patch: "éé",
+      },
+      ...Array.from({ length: 97 }, (_, i) => ({
+        filename: `empty-${i}.bin`,
+        status: "modified",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+      })),
+    ];
+    const page2 = [
+      {
+        filename: "too-big-utf8.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+        changes: 1,
+        patch: "éé",
+      },
+      {
+        filename: "exact-remainder.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+        changes: 1,
+        patch: "ab",
+      },
+    ];
+    const pullsListFiles = vi
+      .fn()
+      .mockResolvedValueOnce({ data: page1 })
+      .mockResolvedValueOnce({ data: page2 });
+
+    const out = await listPullRequestFilesPaginated(
+      makeOctokitStub(pullsListFiles),
+      "o",
+      "r",
+      4,
+      { maxPrFilesListed: 300, maxPrFilesPatchBytes: 6 },
+      { additions: 4, deletions: 0, title: "", body: null, changed_files: 102 },
+    );
+
+    const byName = new Map(out.files.map((file) => [file.filename, file]));
+    expect(byName.get("first-oversized.ts")?.patchOmitted).toBe(true);
+    expect(byName.get("binary.bin")?.patch).toBeUndefined();
+    expect(byName.get("binary.bin")?.patchOmitted).toBeUndefined();
+    expect(byName.get("utf8-exact.ts")?.patch).toBe("éé");
+    expect(byName.get("too-big-utf8.ts")?.patchOmitted).toBe(true);
+    expect(byName.get("exact-remainder.ts")?.patch).toBe("ab");
+    const totalRetainedBytes = out.files.reduce(
+      (sum, file) => sum + (file.patch ? Buffer.byteLength(file.patch, "utf8") : 0),
+      0,
+    );
+    expect(totalRetainedBytes).toBe(6);
+    expect(out.warning).toContain("Unified diff patches omitted for 2 file(s) after 6 byte cap.");
+  });
 });
 
 describe("isPullRequestOpenAndUnmerged", () => {

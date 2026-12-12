@@ -536,7 +536,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `JUDGMENT_EXCERPT_MAX_TOTAL_BYTES`           | 32000. Total bytes of cited excerpts in one judgment turn.                                                                                                      |
 | `ORCHESTRATOR_JUDGMENT_MAX_SESSIONS`         | 2. Overlapping reports are judged in parallel up to this many sessions. 1 restores serial judgment.                                                             |
 | `MAX_PR_FILES_LISTED`                        | 300, within the GitHub API cap                                                                                                                                  |
-| `MAX_PR_FILES_PATCH_BYTES`                   | 500000                                                                                                                                                          |
+| `MAX_PR_FILES_PATCH_BYTES`                   | 500000 (aggregate retained patch byte budget; oversized patches are omitted individually without blocking smaller later patches that still fit)                 |
 | `REVIEW_ANCHOR_MENU_MAX_RANGES_PER_FILE`     | 20                                                                                                                                                              |
 | `MAX_TOOL_ROUNDS_TRIAGE`                     | 32                                                                                                                                                              |
 | `MAX_TOOL_ROUNDS_VERIFICATION`               | 32                                                                                                                                                              |

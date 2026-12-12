@@ -120,7 +120,7 @@ Sessions keep computation in memory. The upgrade drops unused saved-session tabl
 
 Workspace search returns 20 matches by default and stops at 200, including a Git fallback. A truncated result means the search was narrowed for you. Ask for a narrower query to see the rest. The output ceiling is 50,000,000 bytes.
 
-GitHub REST calls wait when the installation token is near its rate limit. The file list stops at `MAX_PR_FILES_LISTED` (300). Patch bytes stop at `MAX_PR_FILES_PATCH_BYTES` (500000). Those two values are compiled. Change them in code, then rebuild.
+GitHub REST calls wait when the installation token is near its rate limit. The file list stops at `MAX_PR_FILES_LISTED` (300). Retained patch bytes stay within `MAX_PR_FILES_PATCH_BYTES` (500000); an oversized patch is omitted without suppressing later patches that fit the remaining budget. Those two values are compiled. Change them in code, then rebuild.
 
 Rate-limit waits log `octokit_on_rate_limit` or `octokit_on_secondary_rate_limit`. A circuit that has opened logs `github_rate_limit_circuit_opened`. Copy a redacted sample of those lines when you are debugging a slow review.
 

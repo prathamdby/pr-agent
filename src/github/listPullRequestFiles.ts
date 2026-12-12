@@ -68,11 +68,6 @@ export function isPullRequestOpenAndUnmerged(pullRequest: PullRequestForFileList
   );
 }
 
-type PatchBudgetState = {
-  patchCapReached: boolean;
-  patchBytes: number;
-};
-
 export function assertPullRequestFilesHeadSha(
   prFiles: ListPullRequestFilesResult,
   expectedHeadSha: string,
@@ -88,46 +83,35 @@ export function assertPullRequestFilesHeadSha(
 
 function resolvePatchForFile(
   rawPatch: string | undefined,
-  state: PatchBudgetState,
+  patchBytes: number,
   maxPatchBytes: number,
 ): {
   patch: string | undefined;
   patchOmitted: true | undefined;
-  state: PatchBudgetState;
+  patchBytes: number;
   patchOmittedCountDelta: number;
 } {
   if (rawPatch == null) {
     return {
       patch: undefined,
       patchOmitted: undefined,
-      state,
+      patchBytes,
       patchOmittedCountDelta: 0,
     };
   }
-  if (state.patchCapReached) {
-    return {
-      patch: undefined,
-      patchOmitted: true,
-      state,
-      patchOmittedCountDelta: 1,
-    };
-  }
   const patchLen = Buffer.byteLength(rawPatch, "utf8");
-  if (state.patchBytes + patchLen <= maxPatchBytes) {
+  if (patchBytes + patchLen <= maxPatchBytes) {
     return {
       patch: rawPatch,
       patchOmitted: undefined,
-      state: {
-        patchCapReached: false,
-        patchBytes: state.patchBytes + patchLen,
-      },
+      patchBytes: patchBytes + patchLen,
       patchOmittedCountDelta: 0,
     };
   }
   return {
     patch: undefined,
     patchOmitted: true,
-    state: { ...state, patchCapReached: true },
+    patchBytes,
     patchOmittedCountDelta: 1,
   };
 }
@@ -155,7 +139,6 @@ export async function listPullRequestFilesPaginated(
   const files: PullRequestFileEntry[] = [];
   let patchBytes = 0;
   let patchOmittedCount = 0;
-  let patchCapReached = false;
 
   function consumeFilePage(data: readonly GithubFile[]) {
     for (const file of data) {
@@ -165,11 +148,10 @@ export async function listPullRequestFilesPaginated(
 
       const resolved = resolvePatchForFile(
         file.patch ?? undefined,
-        { patchCapReached, patchBytes },
+        patchBytes,
         limits.maxPrFilesPatchBytes,
       );
-      patchCapReached = resolved.state.patchCapReached;
-      patchBytes = resolved.state.patchBytes;
+      patchBytes = resolved.patchBytes;
       patchOmittedCount += resolved.patchOmittedCountDelta;
 
       files.push(mapGithubFile(file, resolved.patch, resolved.patchOmitted));
