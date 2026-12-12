@@ -434,7 +434,7 @@ export function recordChangedFileSeed(ledger: EvidenceLedger, seed: ChangedFileS
   for (const excerpt of seed.excerpts) recordDeliveredFileRead(ledger, excerpt);
   for (const diff of seed.diffs ?? []) {
     recordDeliveredWorkspaceEvidence(
-      { path: diff.path, diff: diff.diff },
+      { path: diff.path, diff: diff.diff, availability: "available" },
       { tool: "changed_file_diff_seed", ledger, headSha: diff.headSha },
     );
   }

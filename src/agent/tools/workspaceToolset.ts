@@ -1012,7 +1012,13 @@ function buildInvestigationTools(
         limits.diffResponseBytes,
         "response byte budget exceeded",
       );
-      if (!ctx?.nestedInCodemode && evidenceLedger && headSha && capped.content.length > 0) {
+      if (
+        !ctx?.nestedInCodemode &&
+        evidenceLedger &&
+        headSha &&
+        evidence.availability === "available" &&
+        capped.content.length > 0
+      ) {
         const contentHash = hashNormalizedLineText(capped.content);
         for (const [startLine, endLine] of parseCommentableRightLineRanges(capped.content)) {
           evidenceLedger.record({

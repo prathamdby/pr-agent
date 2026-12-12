@@ -44,7 +44,7 @@ One review, one description, one triage, and one verification can be active on a
 
 ## The review comment
 
-The completed `## PR Agent Review` comment opens with one note the server writes. It counts findings, names the CI state, and names specialist coverage. It is not a model-written overview. Partial coverage is on that line. A changed file that was in the checkout and never opened counts as partial coverage. The line then says the review has unread files, and it does not say the pull request is ready to merge. The check note names at most three unread paths. The stored list is capped at 500 paths. The note still counts every unread file.
+The completed `## PR Agent Review` comment opens with one note the server writes. It counts findings, names the CI state, and names specialist coverage. It is not a model-written overview. Partial coverage is on that line. A changed file that was in the checkout and never opened with delivered content or an available diff counts as partial coverage (unavailable patch placeholders, refused reads, and rename notices do not mark a file opened). The line then says the review has unread files, and it does not say the pull request is ready to merge. The check note names at most three unread paths. The stored list is capped at 500 paths. The note still counts every unread file.
 
 The summary links to the description's review map only when that map was published. A short description that omitted the map has no link. On the second and later reviews, the Files-tab pointer links to the existing summary when that summary can be verified. The first completed summary uses plain text only.
 
