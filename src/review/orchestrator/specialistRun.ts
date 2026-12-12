@@ -29,7 +29,12 @@ import {
   buildAutomatedSystemPrompt,
 } from "../../prompts/specialistPrompts.ts";
 import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
-import { MAX_TOOL_ROUNDS, VALIDATION_REPAIR_ROUNDS, type Config } from "../../settings/index.ts";
+import {
+  MAX_TOOL_ROUNDS,
+  SUBMIT_ONLY_MAX_TOOL_ROUNDS,
+  VALIDATION_REPAIR_ROUNDS,
+  type Config,
+} from "../../settings/index.ts";
 import { assertFindingsHaveEvidence, type EvidenceLedger } from "../evidenceLedger.ts";
 import { recordAgentTurnMetrics } from "../run/reviewRunMetrics.ts";
 import {
@@ -49,6 +54,7 @@ import {
 const MAX_SESSION_ATTEMPTS = 3;
 const INITIAL_JITTER_MAX_MS = 3_000;
 const RETRY_BACKOFF_BASE_MS = 500;
+const EVIDENCE_REPAIR_MAX_TOOL_ROUNDS = Math.max(SUBMIT_ONLY_MAX_TOOL_ROUNDS + 2, 4);
 
 export const SPECIALIST_SYSTEM_PROMPTS = {
   correctness: buildAutomatedSystemPrompt(),
@@ -79,6 +85,7 @@ export type RunSpecialistParams = {
 type SubmissionState = {
   report: SpecialistReport | null;
   validationError: string | null;
+  evidenceRepairNeeded: boolean;
 };
 
 function emitSpecialistStage(
@@ -177,7 +184,6 @@ function buildSubmitTool(
   readonly executor: AgentRunnerToolExecutor;
 } {
   const piTool = buildSubmitFindingsReportPiTool();
-  let evidenceFeedbackSent = false;
   const executor: AgentRunnerToolExecutor = async (args) => {
     const schemaStartedAt = Date.now();
     const parsed = parseToolInput(specialistReportSchema, args, {
@@ -191,6 +197,7 @@ function buildSubmitTool(
       ...(!parsed.ok ? { errorReason: "review.specialist_invalid_report" } : {}),
     });
     if (!parsed.ok) {
+      state.evidenceRepairNeeded = false;
       state.validationError = parsed.error;
       return { accepted: false, error: state.validationError };
     }
@@ -202,11 +209,12 @@ function buildSubmitTool(
       requireContentRead: params.cfg.review.testsEvidence,
     });
     if (testsError != null) {
+      state.evidenceRepairNeeded = false;
       state.validationError = testsError;
       return { accepted: false, error: testsError };
     }
 
-    let report = parsed.value;
+    const report = parsed.value;
     if (params.evidenceLedger && params.headSha && report.findings.length > 0) {
       const validationStartedAt = Date.now();
       const filtered = assertFindingsHaveEvidence(
@@ -236,17 +244,17 @@ function buildSubmitTool(
           reasonCode,
         });
       }
-      const findings = filtered.accepted;
-      const status =
-        report.status === "findings" && findings.length === 0 ? "no_findings" : report.status;
-      report = { ...report, status, findings };
-      if (filtered.rejected.length > 0 && !evidenceFeedbackSent) {
-        evidenceFeedbackSent = true;
-        state.validationError =
-          "These findings cite lines that no file read or diff result in this session returned, so they were dropped. To keep a dropped finding, read the cited lines, then call submit_findings_report again with the complete report. If the lines do not support it, leave it out.";
+      if (filtered.rejected.length > 0) {
+        const droppedSummary = filtered.rejected
+          .map(
+            (entry) =>
+              `${entry.finding.file}:${entry.finding.startLine}-${entry.finding.endLine} (${entry.reasonCode})`,
+          )
+          .join(", ");
+        state.evidenceRepairNeeded = true;
+        state.validationError = `These findings cite lines that no direct file read or diff result in this session returned, so the report was not accepted: ${droppedSummary}. To keep a dropped finding, read the cited lines directly, then call submit_findings_report again with the complete report. If the lines do not support it, leave it out.`;
         return {
           accepted: false,
-          recorded: { findings: findings.length },
           droppedFindings: filtered.rejected.map((entry) => ({
             title: entry.finding.title,
             file: entry.finding.file,
@@ -261,6 +269,7 @@ function buildSubmitTool(
 
     state.report = report;
     state.validationError = null;
+    state.evidenceRepairNeeded = false;
     return { accepted: true };
   };
   return { piTool, executor };
@@ -271,7 +280,11 @@ async function runAttempt(
   deadlineMs: number,
 ): Promise<SpecialistReport> {
   assertCanContinue(params, deadlineMs);
-  const state: SubmissionState = { report: null, validationError: null };
+  const state: SubmissionState = {
+    report: null,
+    validationError: null,
+    evidenceRepairNeeded: false,
+  };
   const sessionTools = buildSpecialistSessionTools(
     params.workspaceTools,
     buildSubmitTool(state, params),
@@ -339,17 +352,19 @@ async function runAttempt(
         clearValidationError: () => {
           state.validationError = null;
         },
+        restoreValidationError: (error) => {
+          state.validationError = error;
+        },
         repair: async (validationError) => {
           assertCanContinue(params, deadlineMs);
+          const allowEvidenceReads = state.evidenceRepairNeeded;
           await runSubmitOnlyRound(
             session,
-            renderSpecialistReportRepair(validationError),
+            renderSpecialistReportRepair(validationError, { allowEvidenceReads }),
             (active, prompt, options) =>
               send(active, prompt, { ...options, traceValidationRepair: true }),
+            allowEvidenceReads ? EVIDENCE_REPAIR_MAX_TOOL_ROUNDS : SUBMIT_ONLY_MAX_TOOL_ROUNDS,
           );
-          if (!state.report && !state.validationError) {
-            state.validationError = MISSING_REPORT_ERROR;
-          }
         },
       });
     }

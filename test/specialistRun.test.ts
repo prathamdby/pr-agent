@@ -44,6 +44,15 @@ import { createTestEvidenceLedger, seedEvidenceForFinding } from "./helpers/evid
 
 type AttemptBehavior =
   | { readonly kind: "report"; readonly report: Record<string, unknown>; readonly once?: boolean }
+  | {
+      readonly kind: "custom";
+      readonly onSend: (args: {
+        readonly callIndex: number;
+        readonly prompt: string;
+        readonly options: Record<string, unknown> | undefined;
+        readonly executors: Record<string, (input: Record<string, unknown>) => Promise<unknown>>;
+      }) => Promise<AgentRunnerTurn>;
+    }
   | { readonly kind: "error"; readonly error: Error }
   | { readonly kind: "pending_create"; readonly settleAfterMs: number }
   | { readonly kind: "pending_send"; readonly settleAfterMs: number }
@@ -194,10 +203,20 @@ describe("runSpecialist", () => {
       const abort = vi.fn(async () => {
         rejectPending?.(new Error("specialist session aborted"));
       });
+      let sendCallIndex = 0;
       const session: TestSession = {
         role: "specialist",
-        send: vi.fn(async () => {
+        send: vi.fn(async (prompt: string, options?: Record<string, unknown>) => {
+          const callIndex = sendCallIndex++;
           runnerMocks.sessionSend?.resolve();
+          if (behavior.kind === "custom") {
+            return behavior.onSend({
+              callIndex,
+              prompt,
+              options,
+              executors: params.executors,
+            });
+          }
           if (behavior.kind === "error") throw behavior.error;
           if (behavior.kind === "pending_send") {
             return new Promise<AgentRunnerTurn>((resolve) => {
@@ -378,7 +397,10 @@ describe("runSpecialist", () => {
     const cfg = makeTestConfig({
       models: { fallbackProvider: "anthropic", fallbackModel: "claude-sonnet-4" },
     });
-    runnerMocks.behaviors.push({ kind: "report", report: findingsReport });
+    runnerMocks.behaviors.push(
+      { kind: "report", report: findingsReport },
+      { kind: "report", report: findingsReport },
+    );
     const evidenceLedger = createTestEvidenceLedger();
 
     await expect(
@@ -390,7 +412,11 @@ describe("runSpecialist", () => {
           headSha: evidenceLedger.headSha,
         }),
       ),
-    ).resolves.toMatchObject({ kind: "empty", specialist: "correctness" });
+    ).resolves.toMatchObject({
+      kind: "error",
+      specialist: "correctness",
+      error: { cause: { kind: "specialist_invalid_report" } },
+    });
   });
 
   it("repairs a single-object findings report at the parse seam", async () => {
@@ -671,11 +697,14 @@ describe("runSpecialist", () => {
     ).resolves.toMatchObject({ kind: "report", report: neighbor });
   });
 
-  it("drops a tests cite recorded only on another specialist ledger", async () => {
+  it("rejects a tests cite recorded only on another specialist ledger instead of silently returning empty", async () => {
     const security = createTestEvidenceLedger();
     const tests = createTestEvidenceLedger();
     seedEvidenceForFinding(security, finding);
-    runnerMocks.behaviors.push({ kind: "report", report: testsFindingsReport });
+    runnerMocks.behaviors.push(
+      { kind: "report", report: testsFindingsReport },
+      { kind: "report", report: testsFindingsReport },
+    );
 
     const dropped = await runSpecialist(
       specialistArgs({
@@ -685,8 +714,15 @@ describe("runSpecialist", () => {
       }),
     );
 
-    expect(dropped.kind).toBe("empty");
+    expect(dropped.kind).toBe("error");
+    if (dropped.kind === "error") {
+      expect(dropped.error.cause).toMatchObject({ kind: "specialist_invalid_report" });
+    }
     expect(runnerMocks.submitResults[0]).toMatchObject({
+      accepted: false,
+      droppedFindings: [{ reasonCode: "no_evidence", file: finding.file }],
+    });
+    expect(runnerMocks.submitResults[1]).toMatchObject({
       accepted: false,
       droppedFindings: [{ reasonCode: "no_evidence", file: finding.file }],
     });
@@ -768,6 +804,77 @@ describe("runSpecialist", () => {
     const repairPrompt = String(runnerMocks.sessions[0]?.send.mock.calls[1]?.[0]);
     expect(repairPrompt).toContain("complete report");
     expect(repairPrompt).not.toContain("The rest of the report is recorded");
+  });
+
+  it("never silently drops unsupported findings on repeated submits and lets evidence repair read and resubmit", async () => {
+    const secondFinding = {
+      ...finding,
+      file: "src/second.ts",
+      startLine: 14,
+      endLine: 16,
+      title: "Second defect in unread file",
+    };
+    const twoFindingsReport = {
+      status: "findings",
+      findings: [finding, secondFinding],
+    };
+    const ledger = createTestEvidenceLedger();
+    seedEvidenceForFinding(ledger, finding);
+
+    const seenRepairPrompts: string[] = [];
+    const seenRepairMaxRounds: Array<number | undefined> = [];
+    runnerMocks.behaviors.push({
+      kind: "custom",
+      onSend: async ({ callIndex, prompt, options, executors }) => {
+        const submit = executors.submit_findings_report;
+        if (!submit) throw new Error("missing submit_findings_report executor");
+        if (callIndex === 0) {
+          runnerMocks.submitResults.push(await submit(twoFindingsReport));
+          runnerMocks.submitResults.push(await submit(twoFindingsReport));
+          return { text: "", end: "completed" };
+        }
+        seenRepairPrompts.push(prompt);
+        seenRepairMaxRounds.push(
+          typeof options?.maxToolRounds === "number" ? options.maxToolRounds : undefined,
+        );
+        if (callIndex === 1) {
+          seedEvidenceForFinding(ledger, secondFinding);
+          return { text: "", end: "tool_budget" };
+        }
+        runnerMocks.submitResults.push(await submit(twoFindingsReport));
+        return { text: "", end: "completed" };
+      },
+    });
+
+    const outcome = await runSpecialist(
+      specialistArgs({
+        evidenceLedger: ledger,
+        headSha: ledger.headSha,
+      }),
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "report",
+      specialist: "correctness",
+      report: {
+        status: "findings",
+        findings: [finding, secondFinding],
+      },
+    });
+    expect(runnerMocks.submitResults[0]).toMatchObject({
+      accepted: false,
+      droppedFindings: [{ file: "src/second.ts", startLine: 14, endLine: 16 }],
+    });
+    expect(runnerMocks.submitResults[1]).toMatchObject({
+      accepted: false,
+      droppedFindings: [{ file: "src/second.ts", startLine: 14, endLine: 16 }],
+    });
+    expect(runnerMocks.submitResults[2]).toEqual({ accepted: true });
+    expect(seenRepairMaxRounds[0]).toBeGreaterThan(SUBMIT_ONLY_MAX_TOOL_ROUNDS);
+    expect(seenRepairPrompts[0]).not.toContain("using the evidence you already read");
+    expect(seenRepairPrompts[0]).toContain("src/second.ts:14-16");
+    expect(seenRepairPrompts[1]).toContain("src/second.ts:14-16");
+    expect(seenRepairMaxRounds[1]).toBeGreaterThan(SUBMIT_ONLY_MAX_TOOL_ROUNDS);
   });
 
   it("uses one fresh-session retry after an ordinary failure", async () => {

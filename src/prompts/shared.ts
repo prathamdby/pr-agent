@@ -338,10 +338,15 @@ export const SPECIALIST_REPEATED_EXECUTE_NUDGE =
 export const MISSING_REPORT_ERROR =
   "No valid SpecialistReport was submitted. Call submit_findings_report with the complete report.";
 
-export function renderSpecialistReportRepair(validationError: string): string {
+export function renderSpecialistReportRepair(
+  validationError: string,
+  options?: { readonly allowEvidenceReads?: boolean },
+): string {
   return [
     validationError,
-    "Fix the report and call submit_findings_report now using the evidence you already read.",
+    options?.allowEvidenceReads
+      ? "Read the missing cited lines directly with readWorkspaceFile or getWorkspaceDiff if you intend to keep those findings, or omit unsupported findings, then call submit_findings_report with the complete report."
+      : "Fix the report and call submit_findings_report now using the evidence you already read.",
   ].join("\n\n");
 }
 
