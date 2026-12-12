@@ -147,4 +147,31 @@ describe("rateLimitCircuit", () => {
     circuit.hydrateOpenFromShared("secondary", new Date(t0 - 1));
     expect(circuit.isOpen()).toBe(false);
   });
+
+  it("does not let shared hydration override a locally opened circuit", () => {
+    let nowMs = 3_000_000;
+    const circuit = createRateLimitCircuit({
+      installationId: 15,
+      threshold: 1,
+      now: () => nowMs,
+    });
+    circuit.recordFailure("primary");
+    circuit.hydrateOpenFromShared("secondary", new Date(nowMs + 5_000));
+    nowMs += 10_000;
+    expect(circuit.isOpen()).toBe(true);
+  });
+
+  it("does not shrink an existing shared cooldown when hydrated with an earlier openUntil", () => {
+    let nowMs = 4_000_000;
+    const circuit = createRateLimitCircuit({
+      installationId: 16,
+      now: () => nowMs,
+    });
+    circuit.hydrateOpenFromShared("primary", new Date(nowMs + 10_000));
+    circuit.hydrateOpenFromShared("secondary", new Date(nowMs + 2_000));
+    nowMs += 5_000;
+    expect(circuit.isOpen()).toBe(true);
+    nowMs += 5_000;
+    expect(circuit.isOpen()).toBe(false);
+  });
 });

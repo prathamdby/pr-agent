@@ -88,8 +88,9 @@ export function createRateLimitCircuit(params: {
     hydrateOpenFromShared(_kind, openUntil) {
       const untilMs = openUntil?.getTime() ?? now() + SHARED_RATE_LIMIT_CIRCUIT_COOLDOWN_MS;
       if (now() >= untilMs) return;
+      if (open && openUntilMs == null) return;
       open = true;
-      openUntilMs = untilMs;
+      openUntilMs = openUntilMs == null ? untilMs : Math.max(openUntilMs, untilMs);
       consecutive = threshold;
     },
   };

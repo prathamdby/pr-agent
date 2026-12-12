@@ -8,6 +8,8 @@ description: >
 
 # Verify the PR actor lease
 
-Run `npm run check:lease-model`. It checks the code anchors and runs the TLC model in `scripts/lease-model/`.
+Run `npm run check:spock`. It checks the code anchors in `scripts/spock/check.mjs`, verifies formatting, and runs all Spock models in `spec/` (including `spec/pr_actor_lease.spock` and the unbounded Z3 proof `spec/pr_actor_lease_proof.spock`).
+
+Run `npm run fuzz` to exercise the property-based trace-conformance fuzzer under `fuzz/` against the specs.
 
 When the protocol changes, change the model in the same change. A counterexample is a finding about the code, not the model. Never weaken an invariant to pass.

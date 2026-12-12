@@ -1,0 +1,170 @@
+// Formal model of review evidence ledger coverage and atomic descriptor revalidation
+// (src/review/evidenceLedger.ts: recordDeliveredFileRead, covers, revalidateEvidenceDescriptors).
+
+type Head =
+    | H1
+    | H2
+
+const MAX_LINE: Int;
+const STAGE_REVALIDATION: Bool;
+
+struct State {
+    ledger_head: Head,
+    covered: Set<Int>,
+    staged: Set<Int>,
+    revalidating: Bool,
+    revalidation_failed: Bool,
+    partial_commit_observed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            ledger_head: H1,
+            covered: {},
+            staged: {},
+            revalidating: false,
+            revalidation_failed: false,
+            partial_commit_observed: false,
+        }
+    }
+
+    // recordDeliveredFileRead: records [start..=end] excluding clamped line, only contributing
+    // to covers() when head == ledger_head and start <= end.
+    action record_read(
+        self,
+        head: Head,
+        start_line: Int,
+        end_line: Int,
+        clamped: Option<Int>
+    ) -> State {
+        require !self.revalidating;
+        require start_line >= 1 && start_line <= MAX_LINE;
+        require end_line >= start_line && end_line <= MAX_LINE;
+        let matching_head = head == self.ledger_head;
+        let newly_covered = if matching_head {
+            {l for l in start_line..=end_line if clamped != Some(l)}
+        } else {
+            {}
+        };
+        Self {
+            ..self,
+            covered: self.covered | newly_covered,
+        }
+    }
+
+    // Begin revalidating a batch of descriptors.
+    action begin_revalidation(self) -> State {
+        require !self.revalidating;
+        Self {
+            ..self,
+            revalidating: true,
+            revalidation_failed: false,
+            staged: {},
+        }
+    }
+
+    // One descriptor in the batch validates cleanly: staged in temp ledger (or directly if buggy).
+    action revalidate_descriptor_ok(self, line: Int) -> State {
+        require self.revalidating;
+        require line >= 1 && line <= MAX_LINE;
+        require !(line in self.covered);
+        if STAGE_REVALIDATION {
+            Self {
+                ..self,
+                staged: self.staged | {line},
+            }
+        } else {
+            Self {
+                ..self,
+                covered: self.covered | {line},
+                staged: self.staged | {line},
+            }
+        }
+    }
+
+    // A later descriptor in the batch fails hash/head/clamp check: abort without committing.
+    action revalidate_descriptor_fail(self) -> State {
+        require self.revalidating;
+        let leaked = !STAGE_REVALIDATION && self.staged.len() > 0;
+        Self {
+            ..self,
+            revalidating: false,
+            revalidation_failed: true,
+            staged: {},
+            partial_commit_observed: self.partial_commit_observed || leaked,
+        }
+    }
+
+    // All descriptors in the batch passed: atomically commit staged reads to the ledger.
+    action commit_revalidation(self) -> State {
+        require self.revalidating;
+        Self {
+            ..self,
+            covered: self.covered | self.staged,
+            staged: {},
+            revalidating: false,
+            revalidation_failed: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any h: Head,
+            s in 1..=MAX_LINE,
+            e in 1..=MAX_LINE {
+                self.record_read(h, s, e, None)
+            },
+            any h: Head,
+            s in 1..=MAX_LINE,
+            e in 1..=MAX_LINE,
+            c in 1..=MAX_LINE {
+                self.record_read(h, s, e, Some(c))
+            },
+            self.begin_revalidation(),
+            any l in 1..=MAX_LINE {
+                self.revalidate_descriptor_ok(l)
+            },
+            self.revalidate_descriptor_fail(),
+            self.commit_revalidation(),
+        }
+    }
+
+    // Failed revalidation never leaves partial commits in the ledger.
+    fn atomic_revalidation(self) -> Bool {
+        !self.partial_commit_observed
+    }
+
+    // Coverage only grows monotonically.
+    fn coverage_monotonic(self, next: State) -> Bool {
+        self.covered <= next.covered
+    }
+
+    // Covered lines are always valid 1..=MAX_LINE line numbers.
+    fn valid_line_bounds(self) -> Bool {
+        all l in self.covered {
+            l >= 1 && l <= MAX_LINE
+        }
+    }
+}
+
+model safe {
+    const MAX_LINE = 3;
+    const STAGE_REVALIDATION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::atomic_revalidation,
+        State::valid_line_bounds,
+    ];
+    step_properties = [State::coverage_monotonic];
+    deadlock = false;
+}
+
+model bug_unatomized_revalidation {
+    ..safe;
+    const STAGE_REVALIDATION = false;
+    invariants = [State::atomic_revalidation];
+    step_properties = [];
+    expect = invariant(State::atomic_revalidation);
+}

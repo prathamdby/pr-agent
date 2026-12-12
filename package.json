@@ -29,8 +29,9 @@
     "check:static-baseline": "node scripts/check-static-baseline.mjs",
     "check:site-design": "node scripts/check-site-design.mjs",
     "check:agent-context": "node scripts/check-agent-context.mjs",
-    "check:lease-model": "node scripts/lease-model/check.mjs",
-    "check:guards": "node scripts/check-guard-ledger.mjs && node scripts/check-static-baseline.mjs && node scripts/check-domain-guards.mjs && node scripts/check-agent-context.mjs && npm run check:lease-model",
+    "check:spock": "node scripts/spock/check.mjs",
+    "fuzz": "node fuzz/run.ts",
+    "check:guards": "node scripts/check-guard-ledger.mjs && node scripts/check-static-baseline.mjs && node scripts/check-domain-guards.mjs && node scripts/check-agent-context.mjs && npm run check:spock",
     "check:commit-messages": "node scripts/check-commit-messages.mjs",
     "gen:feature-map": "node scripts/gen-feature-map.mjs",
     "gen:migration": "node scripts/gen-migration.mjs",
@@ -56,12 +57,15 @@
     "yaml": "^2.9.0"
   },
   "devDependencies": {
+    "@anomaly/tear": "^0.3.1",
     "@interfere/landmines": "0.1.0",
     "@types/node": "^24.19.2",
     "@types/pg": "^8.23.1",
     "oxfmt": "^0.67.0",
     "oxlint": "1.82.0",
     "oxlint-tsgolint": "^7.0.2007",
+    "spock-cli": "^0.16.0",
+    "tear-spock": "^0.16.0",
     "tsrs": "0.14.1-ts7.1.0-dev.20260929",
     "vitest": "^4.1.11"
   },

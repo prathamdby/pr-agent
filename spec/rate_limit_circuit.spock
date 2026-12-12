@@ -1,0 +1,244 @@
+// Formal model of local and shared GitHub rate-limit circuit breaker
+// (src/github/rateLimitCircuit.ts).
+
+type OpenMode =
+    | Closed
+    | OpenLocal
+    | OpenShared
+
+type ToolKind =
+    | NonEssentialGithub
+    | EssentialGithub
+    | LocalWorkspace
+
+const THRESHOLD: Int;
+const MAX_TIME: Int;
+const COOLDOWN: Int;
+const PRESERVE_LOCAL_OPEN_ON_HYDRATE: Bool;
+const MONOTONIC_HYDRATE: Bool;
+
+struct State {
+    now: 0..=MAX_TIME,
+    mode: OpenMode,
+    consecutive: 0..=THRESHOLD,
+    open_until: 0..=MAX_TIME,
+    shared_open_until: 0..=MAX_TIME,
+    local_ever_opened: Bool,
+    essential_blocked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            mode: Closed,
+            consecutive: 0,
+            open_until: 0,
+            shared_open_until: 0,
+            local_ever_opened: false,
+            essential_blocked: false,
+        }
+    }
+
+    fn is_open(self) -> Bool {
+        match self.mode {
+            Closed => false,
+            OpenLocal => true,
+            OpenShared => self.now < self.open_until,
+        }
+    }
+
+    fn tool_short_circuited(self, tool: ToolKind) -> Bool {
+        self.is_open() && tool == NonEssentialGithub
+    }
+
+    // Advance wall clock; an expired shared cooldown closes the circuit and resets consecutive.
+    action tick(self) -> State {
+        require self.now < MAX_TIME;
+        let next_now = self.now + 1;
+        if self.mode == OpenShared && next_now >= self.open_until {
+            Self {
+                ..self,
+                now: next_now,
+                mode: Closed,
+                open_until: 0,
+                consecutive: 0,
+            }
+        } else {
+            Self {
+                ..self,
+                now: next_now,
+            }
+        }
+    }
+
+    // Successful GitHub request resets consecutive failures; never closes a locally opened circuit.
+    action record_success(self) -> State {
+        if self.mode == OpenShared && self.now >= self.open_until {
+            Self {
+                ..self,
+                mode: Closed,
+                open_until: 0,
+                consecutive: 0,
+            }
+        } else {
+            Self {
+                ..self,
+                consecutive: 0,
+            }
+        }
+    }
+
+    // Exhausted primary/secondary rate-limit retry increments consecutive; at THRESHOLD opens locally.
+    action record_failure(self) -> State {
+        if self.is_open() {
+            self
+        } else {
+            let next_consecutive = self.consecutive + 1;
+            if next_consecutive >= THRESHOLD {
+                let target_shared = if self.now + COOLDOWN > MAX_TIME {
+                    MAX_TIME
+                } else {
+                    self.now + COOLDOWN
+                };
+                let next_shared = if target_shared > self.shared_open_until {
+                    target_shared
+                } else {
+                    self.shared_open_until
+                };
+                Self {
+                    ..self,
+                    mode: OpenLocal,
+                    consecutive: THRESHOLD,
+                    open_until: 0,
+                    shared_open_until: next_shared,
+                    local_ever_opened: true,
+                }
+            } else {
+                Self {
+                    ..self,
+                    consecutive: next_consecutive,
+                }
+            }
+        }
+    }
+
+    // Another worker opens the shared Postgres circuit using GREATEST(open_until, EXCLUDED.open_until).
+    action remote_open_shared(self, until: 0..=MAX_TIME) -> State {
+        require until > self.now;
+        let next_shared = if until > self.shared_open_until {
+            until
+        } else {
+            self.shared_open_until
+        };
+        Self {
+            ..self,
+            shared_open_until: next_shared,
+        }
+    }
+
+    // Hydrate local circuit from shared Postgres row.
+    action hydrate_from_shared(self, until: 0..=MAX_TIME) -> State {
+        if self.now >= until {
+            self
+        } else if PRESERVE_LOCAL_OPEN_ON_HYDRATE && self.mode == OpenLocal {
+            self
+        } else {
+            let next_until = if MONOTONIC_HYDRATE
+            && self.mode == OpenShared
+            && self.open_until > until {
+                self.open_until
+            } else {
+                until
+            };
+            Self {
+                ..self,
+                mode: OpenShared,
+                open_until: next_until,
+                consecutive: THRESHOLD,
+            }
+        }
+    }
+
+    // Tool invocation gate: nonessential GitHub tools block when open; essential and local tools proceed.
+    action invoke_tool(self, tool: ToolKind) -> State {
+        let blocked = self.tool_short_circuited(tool);
+        Self {
+            ..self,
+            essential_blocked: self.essential_blocked || (tool == EssentialGithub && blocked),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.record_success(),
+            self.record_failure(),
+            any t: 0..=MAX_TIME { self.remote_open_shared(t), self.hydrate_from_shared(t), },
+            any tool: ToolKind {
+                self.invoke_tool(tool)
+            },
+        }
+    }
+
+    // Once a circuit opens locally in a run, it must remain open for the remainder of that run.
+    fn local_open_is_sticky(self) -> Bool {
+        self.local_ever_opened ==> (self.mode == OpenLocal && self.is_open())
+    }
+
+    // Closed circuits always have consecutive failures strictly below threshold.
+    fn closed_below_threshold(self) -> Bool {
+        !self.is_open() ==> self.consecutive < THRESHOLD
+    }
+
+    // Essential GitHub tools (publish_thread, publish_summary, submit*) are never blocked.
+    fn essential_never_blocked(self) -> Bool {
+        !self.essential_blocked
+    }
+
+    // Shared Postgres open_until only moves forward (GREATEST semantics).
+    fn shared_open_until_monotonic(self, next: State) -> Bool {
+        next.shared_open_until >= self.shared_open_until
+    }
+
+    // Hydrated local open_until never shrinks while still in OpenShared before expiry.
+    fn hydrated_until_monotonic(self, next: State) -> Bool {
+        (self.mode == OpenShared && next.mode == OpenShared) ==> next.open_until >= self.open_until
+    }
+}
+
+model safe {
+    const THRESHOLD = 3;
+    const MAX_TIME = 4;
+    const COOLDOWN = 2;
+    const PRESERVE_LOCAL_OPEN_ON_HYDRATE = true;
+    const MONOTONIC_HYDRATE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::local_open_is_sticky,
+        State::closed_below_threshold,
+        State::essential_never_blocked,
+    ];
+    step_properties = [
+        State::shared_open_until_monotonic,
+        State::hydrated_until_monotonic,
+    ];
+    deadlock = false;
+}
+
+model bug_hydrate_overwrites_local_open {
+    ..safe;
+    const PRESERVE_LOCAL_OPEN_ON_HYDRATE = false;
+    invariants = [State::local_open_is_sticky];
+    step_properties = [];
+    expect = invariant(State::local_open_is_sticky);
+}
+
+model bug_hydrate_shrinks_cooldown {
+    ..safe;
+    const MONOTONIC_HYDRATE = false;
+    invariants = [];
+    step_properties = [State::hydrated_until_monotonic];
+    expect = step_property(State::hydrated_until_monotonic);
+}

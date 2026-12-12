@@ -54,4 +54,4 @@ When a change alters runtime topology, update the Mermaid diagram in [docs/topol
 
 ## Checks
 
-Run `npm run check` before finishing. The lease-model check needs a Java runtime. Counts may shrink; they do not grow without the guard-loosening approval.
+Run `npm run check` before finishing. The Spock check uses `spock-cli` and needs `z3` on `PATH` for the unbounded lease proof. See [formal-verification.md](formal-verification.md) for the Spock specs and `npm run fuzz`. Counts may shrink; they do not grow without the guard-loosening approval.

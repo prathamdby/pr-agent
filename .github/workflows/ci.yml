@@ -42,10 +42,13 @@ jobs:
               - "docker-compose.yml"
               - "README.md"
               - "docs/**"
+              - "fuzz/**"
               - "migrations/**"
               - "package.json"
               - "package-lock.json"
               - "scripts/**"
+              - "spec/**"
+              - "spock.toml"
               - "src/**"
               - "test/**"
               - "tsconfig*.json"
@@ -107,6 +110,8 @@ jobs:
       - name: Select the prepared npm
         if: matrix.node != 'pinned'
         run: echo "$RUNNER_TEMP/pr-agent-npm/bin" >> "$GITHUB_PATH"
+      - name: Install Z3 for unbounded Spock proofs
+        run: sudo apt-get update && sudo apt-get install -y z3
       - run: npm ci
       - run: npm run check:prod-deps
       - run: npm run check:code

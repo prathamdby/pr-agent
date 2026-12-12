@@ -236,4 +236,27 @@ describe("reviewDiffIndex", () => {
     expect(resolveInlineAnchorLine(index, "src/x.ts", 7, 7)).toBe(7);
     expect(resolveInlineAnchorLine(index, "src/x.ts", 6, 6)).toBeNull();
   });
+
+  it("parses added lines starting with ++ and deleted lines starting with -- inside hunks", () => {
+    const patch = [
+      "@@ -10,3 +10,3 @@",
+      "--- old sql comment",
+      "+++counter;",
+      " context",
+      "+after",
+    ].join("\n");
+    expect(parseCommentableRightLineRanges(patch)).toEqual([[10, 12]]);
+  });
+
+  it("stops parsing when a second file header appears after a finished hunk", () => {
+    const patch = [
+      "@@ -1,1 +1,1 @@",
+      "+first",
+      "--- a/other.ts",
+      "+++ b/other.ts",
+      "@@ -10,1 +10,1 @@",
+      "+second",
+    ].join("\n");
+    expect(parseCommentableRightLineRanges(patch)).toEqual([[1, 1]]);
+  });
 });

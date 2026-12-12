@@ -1,0 +1,164 @@
+// Unbounded inductive proof of PR actor lease exclusivity and fenced durability
+// for arbitrary numbers of workers and arbitrary epochs (N -> infinity).
+
+type Worker;
+
+const FENCE_ON: Bool;
+
+struct State {
+    lease_epoch: Int,
+    lease_holder: Option<Worker>,
+    lease_expired: Bool,
+    worker_epoch: Map<Worker, Int>,
+    stale_durable: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            lease_epoch: 0,
+            lease_holder: None,
+            lease_expired: true,
+            worker_epoch: {w -> 0 for w: Worker},
+            stale_durable: false,
+        }
+    }
+
+    fn row_owner(self, w: Worker) -> Bool {
+        self.worker_epoch[w] > 0
+        && self.lease_epoch == self.worker_epoch[w]
+        && self.lease_holder == Some(w)
+    }
+
+    fn held(self, w: Worker) -> Bool {
+        self.row_owner(w) && !self.lease_expired
+    }
+
+    fn lease_free(self) -> Bool {
+        self.lease_holder == None || self.lease_expired
+    }
+
+    action acquire(self, w: Worker) -> State {
+        require self.lease_free();
+        let next_epoch = self.lease_epoch + 1;
+        Self {
+            ..self,
+            lease_epoch: next_epoch,
+            lease_holder: Some(w),
+            lease_expired: false,
+            worker_epoch: self.worker_epoch.update(w, next_epoch),
+        }
+    }
+
+    action expire(self) -> State {
+        require self.lease_holder != None;
+        require !self.lease_expired;
+        Self {
+            ..self,
+            lease_expired: true,
+        }
+    }
+
+    action renew(self, w: Worker) -> State {
+        require self.row_owner(w);
+        require self.lease_expired;
+        Self {
+            ..self,
+            lease_expired: false,
+        }
+    }
+
+    action cancel_clear(self) -> State {
+        require self.lease_holder != None;
+        Self {
+            ..self,
+            lease_holder: None,
+            lease_expired: true,
+        }
+    }
+
+    action release(self, w: Worker) -> State {
+        require self.row_owner(w);
+        Self {
+            ..self,
+            lease_holder: None,
+            lease_expired: true,
+        }
+    }
+
+    action fenced_durable_write(self, w: Worker) -> State {
+        require self.worker_epoch[w] > 0;
+        if FENCE_ON {
+            require self.held(w);
+            self
+        } else {
+            Self {
+                ..self,
+                stale_durable: self.stale_durable || !self.held(w),
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.expire(),
+            self.cancel_clear(),
+            any w: Worker {
+                self.acquire(w),
+                self.renew(w),
+                self.release(w),
+                self.fenced_durable_write(w),
+            },
+        }
+    }
+
+    fn at_most_one_holder(self) -> Bool {
+        all a: Worker {
+            all b: Worker {
+                (self.held(a) && self.held(b)) ==> a == b
+            }
+        }
+    }
+
+    fn no_stale_durable(self) -> Bool {
+        !self.stale_durable
+    }
+
+    fn epochs_bounded(self) -> Bool {
+        self.lease_epoch >= 0
+        && all w: Worker {
+            self.worker_epoch[w] >= 0 && self.worker_epoch[w] <= self.lease_epoch
+        }
+    }
+
+    fn unique_positive_epoch(self) -> Bool {
+        all a: Worker {
+            all b: Worker {
+                (self.worker_epoch[a] > 0 && self.worker_epoch[a] == self.worker_epoch[b])
+                ==> a == b
+            }
+        }
+    }
+
+    fn monotonic_epoch(self, next: State) -> Bool {
+        next.lease_epoch >= self.lease_epoch
+    }
+}
+
+model unbounded_safety {
+    const FENCE_ON = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::at_most_one_holder,
+        State::no_stale_durable,
+    ];
+    inductive = [
+        State::at_most_one_holder,
+        State::no_stale_durable,
+        State::epochs_bounded,
+        State::unique_positive_epoch,
+    ];
+    step_properties = [State::monotonic_epoch];
+    deadlock = false;
+}

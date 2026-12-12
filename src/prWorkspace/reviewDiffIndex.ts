@@ -28,12 +28,13 @@ export function createCachedPrDiffIndex(): CachedPrDiffIndex {
   return { truncated: false, files: new Map(), listPullRequestFilesIngested: false };
 }
 
-const DIFF_HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+const DIFF_HUNK_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 export function parseCommentableRightLineRanges(patch: string): CommentableRightLineRanges {
   const ranges: CommentableRightLineRanges = [];
   if (patch === "") return ranges;
   const lines = patch.endsWith("\n") ? patch.slice(0, -1).split("\n") : patch.split("\n");
+  let leftLinesRemaining = 0;
   let rightLine = 0;
   let rightLinesRemaining = 0;
   let seenHunk = false;
@@ -52,25 +53,26 @@ export function parseCommentableRightLineRanges(patch: string): CommentableRight
     if (rawLine.startsWith("@@")) {
       const m = DIFF_HUNK_RE.exec(rawLine);
       if (!m) break;
-      rightLine = Number(m[1]);
-      rightLinesRemaining = Number(m[2] ?? "1");
+      leftLinesRemaining = Number(m[1] ?? "1");
+      rightLine = Number(m[2]);
+      rightLinesRemaining = Number(m[3] ?? "1");
       seenHunk = true;
       continue;
     }
     if (!seenHunk) continue;
-    if (
-      (rawLine.startsWith("+") && !rawLine.startsWith("+++")) ||
-      rawLine.startsWith(" ") ||
-      (rawLine.length === 0 && rightLinesRemaining > 0)
-    ) {
+    if (rawLine.startsWith("+") && (rightLinesRemaining > 0 || !rawLine.startsWith("+++"))) {
       add(rightLine);
       rightLine += 1;
-      rightLinesRemaining -= 1;
-    } else if (
-      rawLine.length === 0 ||
-      (rawLine.startsWith("-") && !rawLine.startsWith("---")) ||
-      rawLine.startsWith("\\")
-    ) {
+      rightLinesRemaining = Math.max(0, rightLinesRemaining - 1);
+    } else if (rawLine.startsWith(" ") || (rawLine.length === 0 && rightLinesRemaining > 0)) {
+      add(rightLine);
+      rightLine += 1;
+      leftLinesRemaining = Math.max(0, leftLinesRemaining - 1);
+      rightLinesRemaining = Math.max(0, rightLinesRemaining - 1);
+    } else if (rawLine.startsWith("-") && (leftLinesRemaining > 0 || !rawLine.startsWith("---"))) {
+      leftLinesRemaining = Math.max(0, leftLinesRemaining - 1);
+      continue;
+    } else if (rawLine.length === 0 || rawLine.startsWith("\\")) {
       continue;
     } else {
       break;

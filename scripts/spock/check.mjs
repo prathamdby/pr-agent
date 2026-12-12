@@ -1,92 +1,19 @@
-import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..", "..");
-const jarUrl = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar";
-const jarSha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
-const jarPath = join(tmpdir(), "tla2tools-1.7.4.jar");
-const spec = join(here, "PrActorLease.tla");
-
-const runs = [
-  {
-    name: "safety",
-    config: "safety.cfg",
-    expectViolation: null,
-  },
-  {
-    name: "exactly-once",
-    config: "exactly-once.cfg",
-    expectViolation: null,
-  },
-  {
-    name: "supersede",
-    config: "supersede.cfg",
-    expectViolation: null,
-  },
-  {
-    name: "broken-fence",
-    config: "broken-fence.cfg",
-    expectViolation: "NoStaleDurable",
-  },
-];
-
-const configExpectations = [
-  {
-    config: "safety.cfg",
-    constants: [
-      ["FenceOn", "TRUE"],
-      ["AllowExpire", "TRUE"],
-    ],
-    invariants: [
-      "TypeOk",
-      "OneHolder",
-      "AtMostOneSendPerWorkItem",
-      "SendImpliesIntent",
-      "NoStaleDurable",
-    ],
-    properties: ["MonotonicEpoch"],
-  },
-  {
-    config: "exactly-once.cfg",
-    constants: [
-      ["FenceOn", "TRUE"],
-      ["AllowExpire", "TRUE"],
-    ],
-    invariants: ["TypeOk", "AtMostOneGithubSend"],
-    properties: [],
-  },
-  {
-    config: "supersede.cfg",
-    constants: [
-      ["FenceOn", "TRUE"],
-      ["AllowExpire", "FALSE"],
-    ],
-    invariants: ["TypeOk", "AtMostOneGithubSend"],
-    properties: [],
-  },
-  {
-    config: "broken-fence.cfg",
-    constants: [
-      ["FenceOn", "FALSE"],
-      ["AllowExpire", "TRUE"],
-    ],
-    invariants: ["TypeOk", "NoStaleDurable"],
-    properties: [],
-  },
-];
+const specDir = join(repoRoot, "spec");
 
 function fail(message) {
   console.error(message);
   process.exit(1);
 }
 
-function readRepo(path) {
-  return readFileSync(join(repoRoot, path), "utf8");
+function readRepo(relPath) {
+  return readFileSync(join(repoRoot, relPath), "utf8");
 }
 
 function sliceExport(source, startText) {
@@ -136,39 +63,48 @@ function requireOrder(label, text, snippets) {
   }
 }
 
-function checkConfigs() {
-  const present = readdirSync(here)
-    .filter((name) => name.endsWith(".cfg"))
+function checkSpecs() {
+  if (!existsSync(specDir)) {
+    fail("spec/ directory is missing.");
+  }
+  const specFiles = readdirSync(specDir)
+    .filter((name) => name.endsWith(".spock"))
     .toSorted();
-  const configured = configExpectations.map((entry) => entry.config).toSorted();
-  if (present.join(",") !== configured.join(",")) {
-    fail(
-      `lease model configs on disk are ${present.join(", ")}; check.mjs runs ${configured.join(", ")}. Register every config in check.mjs and give it an expectation, or delete the stale file.`,
-    );
+  if (specFiles.length === 0) {
+    fail("spec/ contains no .spock files.");
   }
-  for (const entry of configExpectations) {
-    const text = readFileSync(join(here, entry.config), "utf8");
-    for (const [key, value] of entry.constants) {
-      const line = new RegExp(`^\\s*${key}\\s*=\\s*${value}\\s*$`, "m");
-      if (!line.test(text)) {
-        fail(
-          `${entry.config} must set ${key} = ${value}. Restore it; the TLC result means nothing otherwise.`,
-        );
-      }
-    }
-    for (const invariant of entry.invariants) {
-      if (!new RegExp(`^INVARIANT ${invariant}$`, "m").test(text)) {
-        fail(
-          `${entry.config} must declare INVARIANT ${invariant}. Do not delete an invariant to keep this command green.`,
-        );
-      }
-    }
-    for (const property of entry.properties) {
-      if (!new RegExp(`^PROPERTY ${property}$`, "m").test(text)) {
-        fail(`${entry.config} must declare PROPERTY ${property}.`);
-      }
+  const leaseSpec = readRepo("spec/pr_actor_lease.spock");
+  for (const modelName of [
+    "safety",
+    "exactly_once",
+    "supersede",
+    "broken_fence",
+    "recovery_and_history",
+  ]) {
+    if (!new RegExp(`^model ${modelName} \\{`, "m").test(leaseSpec)) {
+      fail(
+        `spec/pr_actor_lease.spock must declare model ${modelName}. Do not delete a model to keep this command green.`,
+      );
     }
   }
+  for (const invariant of [
+    "State::one_holder",
+    "State::at_most_one_send_per_work_item",
+    "State::send_implies_intent",
+    "State::no_stale_durable",
+    "State::at_most_one_github_send",
+    "State::monotonic_epoch",
+  ]) {
+    requireIncludes("spec/pr_actor_lease.spock", leaseSpec, invariant);
+  }
+  requireIncludes(
+    "spec/pr_actor_lease.spock",
+    leaseSpec,
+    "expect = invariant(State::no_stale_durable);",
+  );
+  const leaseProof = readRepo("spec/pr_actor_lease_proof.spock");
+  requireIncludes("spec/pr_actor_lease_proof.spock", leaseProof, "inductive = [");
+  requireIncludes("spec/pr_actor_lease_proof.spock", leaseProof, "State::no_stale_durable");
 }
 
 function checkAnchors() {
@@ -287,98 +223,54 @@ function checkAnchors() {
     readRepo("src/settings/reviewConstants.ts"),
     'export const REVIEW_SUMMARY_SENTINEL = "## PR Agent Review"',
   );
+
+  const circuit = readRepo("src/github/rateLimitCircuit.ts");
+  const createCircuit = sliceExport(circuit, "export function createRateLimitCircuit");
+  requireOrder("hydrateOpenFromShared", createCircuit, [
+    "if (open && openUntilMs == null) return;",
+    "Math.max(openUntilMs, untilMs)",
+  ]);
+
+  const ledger = readRepo("src/review/evidenceLedger.ts");
+  const segs = sliceExport(ledger, "export function segmentsExcluding");
+  requireOrder("segmentsExcluding", segs, [
+    "if (startLine > endLine) return [];",
+    "if (!excluded || excluded.length === 0)",
+  ]);
 }
 
-function sha256(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+function resolveSpockBin() {
+  const localBin = join(
+    repoRoot,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "spock.cmd" : "spock",
+  );
+  if (existsSync(localBin)) return localBin;
+  return "spock";
 }
 
-function requireJava() {
-  const result = spawnSync("java", ["-version"], { encoding: "utf8" });
+function runSpock(bin, args, label) {
+  const result = spawnSync(bin, args, {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
   if (result.error || result.status !== 0) {
-    fail("java not found: install a JRE to run the lease model");
+    if (output.length > 0) console.error(output);
+    if (result.error) console.error(result.error.message);
+    fail(`spock ${label} failed (exit ${result.status ?? "error"}).`);
   }
+  return output;
 }
 
-function ensureJar() {
-  if (!existsSync(jarPath) || sha256(jarPath) !== jarSha256) {
-    const download = spawnSync("curl", ["-fsSL", "-o", jarPath, "-L", jarUrl], {
-      encoding: "utf8",
-    });
-    if (download.status !== 0) {
-      fail(`Could not download TLC from ${jarUrl}\n${download.stderr}`);
-    }
-    const got = sha256(jarPath);
-    if (got !== jarSha256) {
-      fail(`TLC jar hash is ${got}, expected ${jarSha256}`);
-    }
-  }
-}
-
-function runTlc(run) {
-  const metadir = join(tmpdir(), `pr-actor-lease-${run.name}`);
-  mkdirSync(metadir, { recursive: true });
-  const result = spawnSync(
-    "java",
-    [
-      "-XX:+UseParallelGC",
-      "-Xmx2g",
-      "-jar",
-      jarPath,
-      "-workers",
-      "1",
-      "-difftrace",
-      "-config",
-      join(here, run.config),
-      "-metadir",
-      metadir,
-      spec,
-    ],
-    { encoding: "utf8" },
-  );
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  writeFileSync(join(metadir, "tlc.txt"), output);
-  return { status: result.status, output, metadir };
-}
-
-function violationName(output) {
-  const match = output.match(/Invariant (\w+) is violated/);
-  return match?.[1] ?? null;
-}
-
-checkConfigs();
+checkSpecs();
 checkAnchors();
-requireJava();
-ensureJar();
 
-for (const run of runs) {
-  const { status, output, metadir } = runTlc(run);
-  const violated = violationName(output);
-  if (run.expectViolation == null) {
-    if (status !== 0 || !output.includes("No error has been found.")) {
-      console.error(output);
-      fail(`safety model failed. Full output: ${join(metadir, "tlc.txt")}`);
-    }
-    const states = output.match(/(\d+) distinct states found/)?.[1] ?? "unknown";
-    console.log(
-      `${run.name} passed. TLC found ${states} distinct states. ${join(metadir, "tlc.txt")}`,
-    );
-    continue;
-  }
-  if (violated !== run.expectViolation) {
-    console.error(output);
-    if (violated == null && status === 0) {
-      fail(
-        `${run.name} passed ${run.expectViolation}. The recorded finding is gone. Update the model and the skill after you confirm the code changed. Do not delete the invariant to keep this command green.`,
-      );
-    }
-    fail(
-      `${run.name} violated ${violated ?? "nothing"}, expected ${run.expectViolation}. Full output: ${join(metadir, "tlc.txt")}`,
-    );
-  }
-  console.log(
-    `${run.name} violated ${run.expectViolation}, as this checkout does. ${join(metadir, "tlc.txt")}`,
-  );
+const spockBin = resolveSpockBin();
+runSpock(spockBin, ["fmt", "--check", "spec"], "fmt --check");
+const checkOutput = runSpock(spockBin, ["check", "spec", "--quiet"], "check");
+if (checkOutput.length > 0) {
+  console.log(checkOutput);
 }
-
-console.log("Anchors match, and the TLC results match this checkout.");
+console.log("Anchors match, and all Spock formal verification models passed.");

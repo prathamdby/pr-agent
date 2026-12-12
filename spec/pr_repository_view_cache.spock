@@ -1,0 +1,218 @@
+// Formal model of ref-counted PR repository view cache with shared in-flight prepare
+// and grace-period cleanup (src/prWorkspace/localPrWorkspace.ts: withPrRepositoryView).
+
+type Caller =
+    | C1
+    | C2
+    | C3
+
+type CallerPhase =
+    | Idle
+    | AwaitingPrepare
+    | UsingView
+
+type CacheStatus =
+    | Absent
+    | Preparing
+    | Ready
+    | GraceTimer
+
+const CHECK_REFCOUNT_ON_TIMER: Bool;
+
+struct State {
+    caller_phase: Map<Caller, CallerPhase>,
+    cache_status: CacheStatus,
+    refcount: Int,
+    workspaces_created: Int,
+    workspaces_cleaned: Int,
+    active_workspace_cleaned: Bool,
+    double_cleanup: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            caller_phase: {c -> Idle for c: Caller},
+            cache_status: Absent,
+            refcount: 0,
+            workspaces_created: 0,
+            workspaces_cleaned: 0,
+            active_workspace_cleaned: false,
+            double_cleanup: false,
+        }
+    }
+
+    // Caller enters withPrRepositoryView: acquires refcount, cancels grace timer if active,
+    // starts prepare if Absent, or shares existing prepare/view.
+    action enter(self, c: Caller) -> State {
+        require self.caller_phase[c] == Idle;
+        require self.workspaces_created < 3;
+        match self.cache_status {
+            Absent => Self {
+                ..self,
+                caller_phase: self.caller_phase.update(c, AwaitingPrepare),
+                cache_status: Preparing,
+                refcount: self.refcount + 1,
+            },
+            Preparing => Self {
+                ..self,
+                caller_phase: self.caller_phase.update(c, AwaitingPrepare),
+                refcount: self.refcount + 1,
+            },
+            Ready => Self {
+                ..self,
+                caller_phase: self.caller_phase.update(c, UsingView),
+                refcount: self.refcount + 1,
+            },
+            GraceTimer => Self {
+                ..self,
+                caller_phase: self.caller_phase.update(c, UsingView),
+                cache_status: Ready,
+                refcount: self.refcount + 1,
+            },
+        }
+    }
+
+    // Shared in-flight prepare succeeds: workspace is created and all waiting callers proceed.
+    action prepare_succeeds(self) -> State {
+        require self.cache_status == Preparing;
+        let next_phases = {
+            c -> if self.caller_phase[c] == AwaitingPrepare {
+                UsingView
+            } else {
+                self.caller_phase[c]
+            } for c: Caller
+        };
+        Self {
+            ..self,
+            caller_phase: next_phases,
+            cache_status: Ready,
+            workspaces_created: self.workspaces_created + 1,
+        }
+    }
+
+    // Shared in-flight prepare fails: all waiting callers release refcount and cache clears.
+    action prepare_fails(self) -> State {
+        require self.cache_status == Preparing;
+        let next_phases = {
+            c -> if self.caller_phase[c] == AwaitingPrepare {
+                Idle
+            } else {
+                self.caller_phase[c]
+            } for c: Caller
+        };
+        Self {
+            ..self,
+            caller_phase: next_phases,
+            cache_status: Absent,
+            refcount: 0,
+        }
+    }
+
+    // Caller finishes fn() and runs release(): decrements refcount; starts grace timer at 0.
+    action finish_use(self, c: Caller) -> State {
+        require self.caller_phase[c] == UsingView;
+        let next_ref = self.refcount - 1;
+        let next_status = if next_ref == 0 { GraceTimer } else { self.cache_status };
+        Self {
+            ..self,
+            caller_phase: self.caller_phase.update(c, Idle),
+            cache_status: next_status,
+            refcount: next_ref,
+        }
+    }
+
+    // Grace timer fires: cleans up workspace and removes cache entry.
+    action grace_timer_fires(self) -> State {
+        require self.cache_status == GraceTimer
+        || (!CHECK_REFCOUNT_ON_TIMER && self.cache_status == Ready);
+        let in_use = exists c: Caller {
+            self.caller_phase[c] == UsingView
+        };
+        let already_cleaned = self.workspaces_cleaned >= self.workspaces_created;
+        Self {
+            ..self,
+            cache_status: Absent,
+            workspaces_cleaned: self.workspaces_cleaned + 1,
+            active_workspace_cleaned: self.active_workspace_cleaned || in_use,
+            double_cleanup: self.double_cleanup || already_cleaned,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any c: Caller { self.enter(c), self.finish_use(c), },
+            self.prepare_succeeds(),
+            self.prepare_fails(),
+            self.grace_timer_fires(),
+        }
+    }
+
+    fn count_active(self) -> Int {
+        let c1 = if self.caller_phase[C1] != Idle { 1 } else { 0 };
+        let c2 = if self.caller_phase[C2] != Idle { 1 } else { 0 };
+        let c3 = if self.caller_phase[C3] != Idle { 1 } else { 0 };
+        c1 + c2 + c3
+    }
+
+    fn refcount_matches_active(self) -> Bool {
+        self.refcount == self.count_active()
+    }
+
+    fn no_cleanup_while_in_use(self) -> Bool {
+        !self.active_workspace_cleaned
+    }
+
+    fn no_double_cleanup(self) -> Bool {
+        !self.double_cleanup
+    }
+
+    // At most one live (uncleaned) workspace exists for this cache key at any moment.
+    fn at_most_one_live_workspace(self) -> Bool {
+        let live = self.workspaces_created - self.workspaces_cleaned;
+        live == 0 || live == 1
+    }
+
+    // When cache is Absent, zero live workspaces remain (no leak).
+    fn no_leak_when_absent(self) -> Bool {
+        self.cache_status == Absent ==> self.workspaces_created == self.workspaces_cleaned
+    }
+
+    fn clean_idle(self) -> Bool {
+        self.cache_status == Absent && self.refcount == 0
+    }
+
+    // Branching-time recovery: from any reachable state, all workspaces can drain cleanly.
+    fn always_can_drain_cleanly() -> Temporal {
+        always(possibly(State::clean_idle))
+    }
+}
+
+model safe {
+    const CHECK_REFCOUNT_ON_TIMER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::refcount_matches_active,
+        State::no_cleanup_while_in_use,
+        State::no_double_cleanup,
+        State::at_most_one_live_workspace,
+        State::no_leak_when_absent,
+    ];
+    deadlock = false;
+}
+
+model recovery {
+    const CHECK_REFCOUNT_ON_TIMER = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::always_can_drain_cleanly];
+    deadlock = false;
+}
+
+model bug_cleanup_while_in_use {
+    ..safe;
+    const CHECK_REFCOUNT_ON_TIMER = false;
+    invariants = [State::no_cleanup_while_in_use];
+    expect = invariant(State::no_cleanup_while_in_use);
+}

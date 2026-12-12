@@ -1,0 +1,204 @@
+// Formal model of multi-scope Ask quota admission, token bucket refill,
+// provider token budget reservation, idempotent usage receipts, and release
+// (src/agentWork/askQuota.ts).
+
+type Ask =
+    | A1
+    | A2
+    | A3
+
+type AskState =
+    | Idle
+    | Reserved
+    | Recorded
+    | Released
+
+const MAX_OUTSTANDING: Int;
+const BURST: Int;
+const BUDGET: Int;
+const RESERVATION: Int;
+const ENFORCE_RECEIPT_IDEMPOTENCY: Bool;
+
+struct State {
+    ask_state: Map<Ask, AskState>,
+    ask_reserved: Map<Ask, 0..=RESERVATION>,
+    ask_recorded_tokens: Map<Ask, 0..=BUDGET>,
+    token_balance: 0..=BURST,
+    outstanding: 0..=MAX_OUTSTANDING,
+    provider_reserved: 0..=BUDGET,
+    provider_used: 0..=12,
+    double_charged: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            ask_state: {a -> Idle for a: Ask},
+            ask_reserved: {a -> 0 for a: Ask},
+            ask_recorded_tokens: {a -> 0 for a: Ask},
+            token_balance: BURST,
+            outstanding: 0,
+            provider_reserved: 0,
+            provider_used: 0,
+            double_charged: false,
+        }
+    }
+
+    fn active_asks(self) -> Set<Ask> {
+        {a for a: Ask if self.ask_state[a] == Reserved || self.ask_state[a] == Recorded}
+    }
+
+    fn unrecorded_active_asks(self) -> Set<Ask> {
+        {a for a: Ask if self.ask_state[a] == Reserved}
+    }
+
+    // Token bucket refills up to BURST.
+    action refill_token(self) -> State {
+        require self.token_balance < BURST;
+        Self {
+            ..self,
+            token_balance: self.token_balance + 1,
+        }
+    }
+
+    // Provider budget window resets provider_used to 0 while keeping active reservations intact.
+    action reset_budget_window(self) -> State {
+        require self.provider_used > 0;
+        Self {
+            ..self,
+            provider_used: 0,
+        }
+    }
+
+    // admitAsk: checks outstanding, token_balance, and provider budget atomically.
+    action admit(self, a: Ask) -> State {
+        require self.ask_state[a] == Idle;
+        require self.outstanding < MAX_OUTSTANDING;
+        require self.token_balance >= 1;
+        require self.provider_used + self.provider_reserved + RESERVATION <= BUDGET;
+        Self {
+            ..self,
+            ask_state: self.ask_state.update(a, Reserved),
+            ask_reserved: self.ask_reserved.update(a, RESERVATION),
+            token_balance: self.token_balance - 1,
+            outstanding: self.outstanding + 1,
+            provider_reserved: self.provider_reserved + RESERVATION,
+        }
+    }
+
+    // recordAskProviderUsage: swaps reservation for actual usage while active, idempotent by receipt.
+    action record_usage(self, a: Ask, actual: 0..=3) -> State {
+        require self.ask_state[a] == Reserved || self.ask_state[a] == Recorded;
+        if self.ask_state[a] == Recorded {
+            if ENFORCE_RECEIPT_IDEMPOTENCY {
+                self
+            } else {
+                require self.provider_used + actual <= 12;
+                Self {
+                    ..self,
+                    provider_used: self.provider_used + actual,
+                    double_charged: self.double_charged || actual > 0,
+                }
+            }
+        } else {
+            require self.provider_used + actual <= 12;
+            let res = self.ask_reserved[a];
+            Self {
+                ..self,
+                ask_state: self.ask_state.update(a, Recorded),
+                ask_reserved: self.ask_reserved.update(a, 0),
+                ask_recorded_tokens: self.ask_recorded_tokens.update(a, actual),
+                provider_reserved: self.provider_reserved - res,
+                provider_used: self.provider_used + actual,
+            }
+        }
+    }
+
+    // releaseAskQuotaReservation: idempotent release of outstanding slot and remaining reservation.
+    action release(self, a: Ask) -> State {
+        require self.ask_state[a] == Reserved || self.ask_state[a] == Recorded;
+        let res = self.ask_reserved[a];
+        Self {
+            ..self,
+            ask_state: self.ask_state.update(a, Released),
+            ask_reserved: self.ask_reserved.update(a, 0),
+            outstanding: self.outstanding - 1,
+            provider_reserved: self.provider_reserved - res,
+        }
+    }
+
+    // Duplicate release after already Released is a no-op.
+    action duplicate_release(self, a: Ask) -> State {
+        require self.ask_state[a] == Released;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.refill_token(),
+            self.reset_budget_window(),
+            any a: Ask {
+                self.admit(a),
+                self.release(a),
+                self.duplicate_release(a),
+                any tokens: 1..=3 { self.record_usage(a, tokens), },
+            },
+        }
+    }
+
+    fn outstanding_matches_active(self) -> Bool {
+        self.outstanding == self.active_asks().len()
+    }
+
+    fn reserved_matches_unrecorded(self) -> Bool {
+        self.provider_reserved == self.unrecorded_active_asks().len() * RESERVATION
+    }
+
+    fn zero_leak_when_drained(self) -> Bool {
+        self.active_asks().len() == 0 ==> (self.outstanding == 0 && self.provider_reserved == 0)
+    }
+
+    fn no_double_charge(self) -> Bool {
+        !self.double_charged
+    }
+
+    fn can_always_drain() -> Temporal {
+        always(possibly(|s: State| s.outstanding == 0 && s.provider_reserved == 0))
+    }
+}
+
+model safe {
+    const MAX_OUTSTANDING = 2;
+    const BURST = 2;
+    const BUDGET = 6;
+    const RESERVATION = 2;
+    const ENFORCE_RECEIPT_IDEMPOTENCY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::outstanding_matches_active,
+        State::reserved_matches_unrecorded,
+        State::zero_leak_when_drained,
+        State::no_double_charge,
+    ];
+    deadlock = false;
+}
+
+model drain_recovery {
+    const MAX_OUTSTANDING = 2;
+    const BURST = 2;
+    const BUDGET = 4;
+    const RESERVATION = 2;
+    const ENFORCE_RECEIPT_IDEMPOTENCY = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::can_always_drain];
+    deadlock = false;
+}
+
+model bug_double_charge_receipt {
+    ..safe;
+    const ENFORCE_RECEIPT_IDEMPOTENCY = false;
+    invariants = [State::no_double_charge];
+    expect = invariant(State::no_double_charge);
+}

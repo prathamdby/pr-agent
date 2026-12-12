@@ -14,6 +14,7 @@ import {
   recordDeliveredFileRead,
   recordDeliveredWorkspaceEvidence,
   revalidateEvidenceDescriptors,
+  segmentsExcluding,
   unreadChangedFilesNote,
   unreadChangedPaths,
 } from "../src/review/evidenceLedger.ts";
@@ -461,5 +462,20 @@ describe("evidenceLedger", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("returns no segments and records nothing when startLine exceeds endLine", () => {
+    expect(segmentsExcluding(5, 3)).toEqual([]);
+    expect(segmentsExcluding(5, 3, [])).toEqual([]);
+    const ledger = createEvidenceLedger(headSha);
+    recordDeliveredFileRead(ledger, {
+      path: "src/a.ts",
+      headSha,
+      tool: "readWorkspaceFile",
+      startLine: 5,
+      endLine: 3,
+      content: "line",
+    });
+    expect(ledger.snapshot()).toEqual([]);
   });
 });

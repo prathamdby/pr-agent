@@ -1,0 +1,220 @@
+// Formal model of CI check fact ingestion, bounded eviction, and rollup derivation
+// (src/review/ci.ts: applyCiCheckFact, classifySnapshot, coerceRollupForIncompleteListing,
+// deriveRollupAfterFactWrite; src/agentWork/executors/ciProjectionExecutor.ts:
+// withSourceAvailability).
+
+type CheckKey =
+    | K1
+    | K2
+    | K3
+
+type CheckStatus =
+    | Passing
+    | Pending
+    | Failing
+
+type Rollup =
+    | RNone
+    | RPassing
+    | RPending
+    | RFailing
+    | RUnknown
+
+const MAX_CHECKS: Int;
+const MAX_TIME: Int;
+const APPLY_SOURCE_AVAILABILITY: Bool;
+
+struct StoredFact {
+    status: CheckStatus,
+    observed_at: Int,
+}
+
+struct State {
+    checks: Map<CheckKey, StoredFact>,
+    sources_complete: Bool,
+    raw_rollup: Rollup,
+    projected_rollup: Rollup,
+    truncated: Bool,
+}
+
+impl State {
+    fn classify(checks: Map<CheckKey, StoredFact>) -> Rollup {
+        if checks.len() == 0 {
+            RNone
+        } else if exists k in checks.keys() {
+            checks[k].status == Failing
+        } {
+            RFailing
+        } else if exists k in checks.keys() {
+            checks[k].status == Pending
+        } {
+            RPending
+        } else {
+            RPassing
+        }
+    }
+
+    fn coerce(raw: Rollup, complete: Bool) -> Rollup {
+        if !complete && (raw == RNone || raw == RPassing) { RUnknown } else { raw }
+    }
+
+    fn project(raw: Rollup, sources_complete: Bool) -> Rollup {
+        if APPLY_SOURCE_AVAILABILITY { State::coerce(raw, sources_complete) } else { raw }
+    }
+
+    action init() -> State {
+        let empty: Map<CheckKey, StoredFact> = {};
+        State {
+            checks: empty,
+            sources_complete: true,
+            raw_rollup: RNone,
+            projected_rollup: RNone,
+            truncated: false,
+        }
+    }
+
+    // applyCiCheckFact + deriveRollupAfterFactWrite + withSourceAvailability projection.
+    action apply_fact(self, k: CheckKey, status: CheckStatus, t: Int) -> State {
+        require t >= 1 && t <= MAX_TIME;
+        if k in self.checks.keys() && self.checks[k].observed_at >= t {
+            self
+        } else {
+            let inserted = self.checks.update(k, StoredFact { status: status, observed_at: t });
+            if inserted.len() <= MAX_CHECKS {
+                let next_raw = State::coerce(
+                    State::classify(inserted),
+                    self.raw_rollup != RUnknown
+                );
+                Self {
+                    ..self,
+                    checks: inserted,
+                    raw_rollup: next_raw,
+                    projected_rollup: State::project(next_raw, self.sources_complete),
+                }
+            } else {
+                // Evict an oldest key distinct from k.
+                any evict: CheckKey {
+                    require evict != k;
+                    require evict in inserted.keys();
+                    require all other in inserted.keys() {
+                        other == k || inserted[evict].observed_at <= inserted[other].observed_at
+                    };
+                    let trimmed = inserted.remove(evict);
+                    let next_raw = State::coerce(
+                        State::classify(trimmed),
+                        self.raw_rollup != RUnknown,
+                    );
+                    Self {
+                        ..self,
+                        checks: trimmed,
+                        raw_rollup: next_raw,
+                        projected_rollup: State::project(next_raw, self.sources_complete),
+                        truncated: true,
+                    }
+                }
+            }
+        }
+    }
+
+    // Snapshot listing updates source availability completeness and recomputes rollup.
+    action observe_listing(self, complete: Bool) -> State {
+        let next_raw = State::coerce(State::classify(self.checks), complete);
+        Self {
+            ..self,
+            sources_complete: complete,
+            raw_rollup: next_raw,
+            projected_rollup: State::project(next_raw, complete),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any k: CheckKey,
+            status: CheckStatus,
+            t in 1..=MAX_TIME {
+                self.apply_fact(k, status, t)
+            },
+            self.observe_listing(true),
+            self.observe_listing(false),
+        }
+    }
+
+    // Bounded check map never exceeds MAX_CHECKS.
+    fn bounded_checks(self) -> Bool {
+        self.checks.len() <= MAX_CHECKS
+    }
+
+    // Failing always dominates projected rollup regardless of listing completeness.
+    fn failing_dominates(self) -> Bool {
+        (
+            exists k in self.checks.keys() {
+                self.checks[k].status == Failing
+            }
+        )
+        ==> self.projected_rollup == RFailing
+    }
+
+    // Pending dominates passing and unknown when no check is failing.
+    fn pending_dominates_passing(self) -> Bool {
+        (
+            !(
+                exists k in self.checks.keys() {
+                    self.checks[k].status == Failing
+                }
+            )
+            && (
+                exists k in self.checks.keys() {
+                    self.checks[k].status == Pending
+                }
+            )
+        )
+        ==> self.projected_rollup == RPending
+    }
+
+    // Incomplete source availability never falsely projects Passing or None.
+    fn incomplete_never_reports_green(self) -> Bool {
+        !self.sources_complete
+        ==> (self.projected_rollup != RPassing && self.projected_rollup != RNone)
+    }
+
+    // Per-key observed_at is monotonically non-decreasing while the key stays present.
+    fn timestamps_monotonic(self, next: State) -> Bool {
+        all k in self.checks.keys() {
+            k in next.checks.keys() ==> next.checks[k].observed_at >= self.checks[k].observed_at
+        }
+    }
+
+    // Once truncated, truncated flag remains sticky.
+    fn truncated_sticky(self, next: State) -> Bool {
+        self.truncated ==> next.truncated
+    }
+}
+
+model safe {
+    const MAX_CHECKS = 2;
+    const MAX_TIME = 3;
+    const APPLY_SOURCE_AVAILABILITY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::bounded_checks,
+        State::failing_dominates,
+        State::pending_dominates_passing,
+        State::incomplete_never_reports_green,
+    ];
+    step_properties = [
+        State::timestamps_monotonic,
+        State::truncated_sticky,
+    ];
+    deadlock = false;
+}
+
+// Demonstrates why withSourceAvailability projection is load-bearing:
+// raw_rollup alone loses incompleteness across a Pending -> Passing webhook write.
+model bug_without_source_availability_projection {
+    ..safe;
+    const APPLY_SOURCE_AVAILABILITY = false;
+    invariants = [State::incomplete_never_reports_green];
+    step_properties = [];
+    expect = invariant(State::incomplete_never_reports_green);
+}

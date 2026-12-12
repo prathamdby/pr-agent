@@ -1,0 +1,76 @@
+# Formal verification and fuzzing
+
+PR Agent checks its core protocols with [Spock](https://spock.leostera.dev) formal specifications under `spec/` and property-based trace-conformance fuzzing under `fuzz/`.
+
+## Spock specifications
+
+Run all code-anchor checks, spec formatting checks, and formal models:
+
+```bash
+npm run check:spock
+```
+
+`npm run check:guards` (and therefore `npm run check`) runs `npm run check:spock` automatically. The `spock` binary comes from the `spock-cli` devDependency. The unbounded inductive proof in `spec/pr_actor_lease_proof.spock` also needs `z3` on `PATH` (for example `brew install z3` or `apt install z3`).
+
+| Spec                                  | Scope                                                                                          | Models                                                                        |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `spec/pr_actor_lease.spock`           | `pr_actor_leases` acquire, renew, expire, cancel, supersede, pre-HTTP fence, and `publishOnce` | `safety`, `exactly_once`, `supersede`, `broken_fence`, `recovery_and_history` |
+| `spec/pr_actor_lease_proof.spock`     | Unbounded inductive proof over arbitrary workers and epochs                                    | `unbounded_safety` (Z3, 101 obligations)                                      |
+| `spec/operation_intent.spock`         | `publishOnce` crash recovery, `failed` vs `outcome_unknown`, typed and void callers            | `typed_safe`, `void_safe`, `history_check`, `bug_remutate_on_unknown`         |
+| `spec/rate_limit_circuit.spock`       | Local and shared GitHub rate-limit circuit breaker and cooldown monotonicity                   | `safe`, `bug_hydrate_overwrites_local_open`, `bug_hydrate_shrinks_cooldown`   |
+| `spec/work_item_lifecycle.spock`      | Durable work item state machine, retry backoff, cancellation, superseding                      | `safe`, `liveness_recovery`, `bug_complete_ignores_cancel`                    |
+| `spec/ask_quota.spock`                | Per-PR and global `/ask` quota reservations, refunds, and receipt idempotency                  | `safe`, `drain_recovery`, `bug_double_charge_receipt`                         |
+| `spec/review_admission.spock`         | First-time contributor / non-member review admission and slash approval                        | `safe`, `history`, `bug_workflow_ignores_flag`                                |
+| `spec/ci_rollup.spock`                | CI check fact rollup, snapshot classification, and source-availability projection              | `safe`, `bug_without_source_availability_projection`                          |
+| `spec/pr_repository_view_cache.spock` | Reference-counted PR repository checkout cache and eviction                                    | `safe`, `recovery`, `bug_cleanup_while_in_use`                                |
+| `spec/finding_lifecycle.spock`        | Review finding lifecycle, blocking conclusion, and inventory completeness                      | `safe`, `bug_post_on_incomplete`                                              |
+| `spec/evidence_ledger.spock`          | Review evidence line-range coverage and atomic descriptor revalidation                         | `safe`, `bug_unatomized_revalidation`                                         |
+| `spec/review_verdict.spock`           | Own-verdict coverage outcomes and GitHub check, commit status, and review event surfaces       | `safe`, `bug_approve_on_partial`                                              |
+
+Each spec includes at least one negative `expect = invariant(...)` model to verify that weakening a protocol guard produces a real counterexample.
+
+Format specs after editing:
+
+```bash
+./node_modules/.bin/spock fmt spec
+```
+
+## Fuzzing harness
+
+The fuzzing harness under `fuzz/` uses `@anomaly/tear` for shrinking property-based testing and `tear-spock` to check real runtime execution traces against the Spock specifications.
+
+Run all targets:
+
+```bash
+npm run fuzz
+```
+
+List available targets:
+
+```bash
+npm run fuzz -- --list
+```
+
+Run one or more specific targets:
+
+```bash
+npm run fuzz -- rate-limit-circuit evidence-ledger diff-index
+```
+
+Tune runs, seeds, and replay:
+
+```bash
+FUZZ_RUNS=200 FUZZ_SEED=2026 npm run fuzz
+```
+
+When a target fails, Tear shrinks the input to a minimal counterexample, prints a `PBT_REPLAY=...` command, and saves the failure record under `/tmp/pr-agent-tear-failures/` so the repository working tree stays clean. Replay a saved failure with:
+
+```bash
+PBT_REPLAY=<token> npm run fuzz -- <target>
+```
+
+You can also pass `FUZZ_REPLAY=<token>` as an alias for `PBT_REPLAY`.
+
+## Keeping specs and code aligned
+
+When a protocol changes, update the matching `spec/*.spock` file, code anchors in `scripts/spock/check.mjs`, and fuzz target in `fuzz/targets/` in the same change. A counterexample is a finding about the code or its contract; never weaken an invariant to make a check pass.
