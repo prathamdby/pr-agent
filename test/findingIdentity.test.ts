@@ -798,6 +798,84 @@ describe("observation reconciliation", () => {
     });
   });
 
+  it("does not trigger automatic overlap questions for stale resolved findings or resolved duplicates, while keeping explicit continues and stale open overlap", () => {
+    const staleFixed = thread({
+      rootBody: `${markedBody(A)}\n${renderReceipt({ kind: "fixed", id: A })}`,
+      isResolved: true,
+      isOutdated: true,
+      line: null,
+    });
+    const staleDismissed = thread({
+      rootBody: markedBody(B),
+      isResolved: true,
+      isOutdated: true,
+      line: 10,
+    });
+    const resolvedDuplicate = thread({
+      rootBody: markedBody(C),
+      isResolved: true,
+      line: 12,
+      replies: [
+        { body: renderReceipt({ kind: "duplicate", id: C, canonical: A }), authorLogin: BOT },
+      ],
+    });
+    expect(
+      reconcile({ kind: "new" }, [staleFixed, staleDismissed, resolvedDuplicate], {
+        obs: observation({ startLine: 500, endLine: 505 }),
+      }),
+    ).toEqual({
+      outcome: { kind: "post_thread", id: MINTED, relatedLinks: [] },
+    });
+    expect(
+      reconcile({ kind: "new" }, [resolvedDuplicate], {
+        obs: observation({ startLine: 12, endLine: 12 }),
+      }),
+    ).toEqual({
+      outcome: { kind: "post_thread", id: MINTED, relatedLinks: [] },
+    });
+    expect(
+      reconcile({ kind: "continues", findingId: A }, [staleFixed], {
+        obs: observation({ startLine: 500, endLine: 505 }),
+      }),
+    ).toEqual({
+      outcome: { kind: "post_thread", id: MINTED, reopens: A, relatedLinks: [] },
+    });
+    expect(
+      reconcile({ kind: "continues", findingId: B }, [staleDismissed], {
+        obs: observation({ startLine: 500, endLine: 505 }),
+      }),
+    ).toEqual({
+      outcome: { kind: "suppressed_dismissed", id: B },
+    });
+    expect(
+      reconcile({ kind: "continues", findingId: A }, [staleFixed], {
+        obs: observation({ file: "src/other.ts", startLine: 10, endLine: 10 }),
+      }),
+    ).toHaveProperty("rejected");
+    const activeDismissed = thread({
+      rootBody: markedBody(D),
+      isResolved: true,
+      isOutdated: false,
+      line: 12,
+    });
+    expect(
+      reconcile({ kind: "new" }, [activeDismissed], {
+        obs: observation({ startLine: 14, endLine: 14 }),
+      }),
+    ).toMatchObject({ question: { candidates: [{ findingId: D }] } });
+    const staleOpen = thread({
+      rootBody: markedBody(D),
+      isResolved: false,
+      isOutdated: true,
+      line: null,
+    });
+    expect(
+      reconcile({ kind: "new" }, [staleOpen], {
+        obs: observation({ startLine: 500, endLine: 505 }),
+      }),
+    ).toMatchObject({ question: { candidates: [{ findingId: D }] } });
+  });
+
   it("resolves continues on a duplicate to its canonical finding", () => {
     const duplicate = thread({
       rootBody: markedBody(B),

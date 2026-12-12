@@ -46,6 +46,11 @@ import {
   completeFindingInventory,
 } from "./helpers/reviewPublishTestHelpers.ts";
 import type { CachedPrDiffIndex } from "../src/prWorkspace/reviewDiffIndex.ts";
+import {
+  derivedFindingId,
+  type FindingInventory,
+  type InventoryFinding,
+} from "../src/review/findingMarker.ts";
 import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import type { PrSurface } from "../src/github/prSurface.ts";
 const emptyInventory = completeFindingInventory();
@@ -147,6 +152,7 @@ function buildTool(
   shouldAbortPublish?: () => Promise<boolean>,
   publishImpl?: PrSurface["publishThreadBatch"],
   cfg?: ReturnType<typeof makeTestConfig>,
+  inventory: FindingInventory = emptyInventory,
 ) {
   const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
   const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch").mockImplementation(
@@ -159,7 +165,7 @@ function buildTool(
   const tool = buildPublishThreadTool({
     phaseRef: createOrchestratorPhaseRef("judgment"),
     session: threadSession(surface, shouldAbortPublish, cfg),
-    inventory: emptyInventory,
+    inventory,
     initialLedger: createFindingLedger(),
   });
   return { tool, publishThreadBatch };
@@ -248,6 +254,45 @@ describe("buildPublishThreadTool", () => {
       source: "security",
       reason: "unanswered_overlap",
     });
+  });
+
+  it("publishes cleanly without overlap questions when only stale resolved findings exist in the same file", async () => {
+    const staleResolvedId = derivedFindingId(["stale-resolved-1"]);
+    const staleFinding: InventoryFinding = {
+      id: staleResolvedId,
+      source: "thread",
+      legacy: false,
+      threadId: "thread-stale-1",
+      rootCommentId: 101,
+      url: "https://github.com/o/r/pull/1#discussion_r101",
+      path: "src/a.ts",
+      startLine: null,
+      line: null,
+      positionStale: true,
+      state: "resolved",
+      resolution: "fixed",
+      lens: "correctness",
+      severity: "P1",
+      title: "Earlier fixed bug",
+      createdAt: "2026-01-01T00:00:00Z",
+      hasHumanReplies: false,
+      commentsComplete: true,
+      fileDeleted: false,
+    };
+    const staleInventory: FindingInventory = {
+      completeness: "complete",
+      findings: new Map([[staleResolvedId, staleFinding]]),
+      sameIdCopies: [],
+      canonicalOf: (id) => (id === staleResolvedId ? id : null),
+    };
+    const { tool, publishThreadBatch } = buildTool(undefined, undefined, undefined, staleInventory);
+    tool.setSource("correctness");
+    remember(tool, [finding(10)]);
+
+    const result = await tool.executor(judged("correctness", [finding(10)]));
+
+    expect(result.kind).toBe("published");
+    expect(publishThreadBatch).toHaveBeenCalledTimes(1);
   });
 
   it("publishes one thread for repeated findings within one batch", async () => {

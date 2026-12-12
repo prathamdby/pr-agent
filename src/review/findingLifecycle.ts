@@ -151,13 +151,20 @@ function acceptedOverlaps(observation: Span, accepted: AcceptedThisRun): boolean
   );
 }
 
+function triggersOverlapQuestion(observation: Span, finding: InventoryFinding): boolean {
+  if (finding.state === "open") return overlaps(observation, finding);
+  if (finding.aliasOf != null) return false;
+  if (finding.positionStale || finding.line == null) return false;
+  return overlaps(observation, finding);
+}
+
 function retrievalCandidates(
   observation: Span,
   inventory: FindingInventory,
   acceptedThisRun: readonly AcceptedThisRun[],
 ): OverlapCandidate[] {
   const overlapped = [...inventory.findings.values()]
-    .filter((finding) => overlaps(observation, finding))
+    .filter((finding) => triggersOverlapQuestion(observation, finding))
     .map(inventoryCandidate);
   const known = new Set(overlapped.map((candidate) => candidate.findingId));
   const ranked: { candidate: OverlapCandidate; gap: number; line: number }[] = [];
@@ -227,7 +234,9 @@ function continueFinding(params: {
   const accepted = params.acceptedThisRun.find((entry) => entry.id === target);
   const finding = inventory.findings.get(target);
   if (finding == null && accepted == null) return { rejected: `Unknown finding id ${target}.` };
-  if (!params.retrieved.has(target)) {
+  const explicitlyContinuableResolved =
+    finding != null && finding.state === "resolved" && overlaps(observation, finding);
+  if (!params.retrieved.has(target) && !explicitlyContinuableResolved) {
     return { rejected: `Finding ${target} does not overlap this observation.` };
   }
   if (finding == null) {
