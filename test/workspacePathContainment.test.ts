@@ -126,10 +126,18 @@ describe("workspace path containment", () => {
     expect(policy.allows("package.json")).toBe(false);
     expect(policy.allows(".env")).toBe(false);
     expect(policy.allows("Dockerfile.key")).toBe(false);
+    expect(policy.allows("Dockerfile.jsonc")).toBe(false);
+    expect(policy.allows("dir/Dockerfile.settings.JSONC")).toBe(false);
     await expect(policy.allowsSearch(".github/workflows/unrelated.yml")).resolves.toBe(false);
     await expect(policy.allowsSearch("package.json")).resolves.toBe(false);
     await expect(policy.allowsSearch(".env")).resolves.toBe(false);
     await expect(policy.allowsSearch("Dockerfile.key")).resolves.toBe(false);
+    const jsoncPolicy = createPathPolicy(root, {
+      kind: "verification",
+      allowedControlPaths: new Set(["Dockerfile.jsonc", "dir/Dockerfile.settings.JSONC"]),
+    });
+    expect(jsoncPolicy.allows("Dockerfile.jsonc")).toBe(false);
+    expect(jsoncPolicy.allows("dir/Dockerfile.settings.JSONC")).toBe(false);
     await expect(policy.allowsSearch("docs/wf-link.yml")).resolves.toBe(false);
     await expect(policy.resolveRead("docs/wf-link.yml")).rejects.toMatchObject({
       code: "pr_workspace.symlink_escape",

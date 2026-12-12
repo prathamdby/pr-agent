@@ -210,7 +210,7 @@ function normalizeVerificationPath(path: string): string {
 
 function isVerificationScopedControlPath(path: string): boolean {
   const normalized = normalizeVerificationPath(path);
-  if (!normalized || isSensitivePath(normalized)) return false;
+  if (!normalized || isSensitivePath(normalized) || /\.jsonc$/i.test(normalized)) return false;
   return VERIFICATION_SCOPED_CONTROL_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
@@ -1206,7 +1206,7 @@ function buildVerificationTools(
   findingPaths?: readonly string[],
 ) {
   const allowedControlPaths = collectVerificationAllowedControlPaths([
-    ...workspace.changedFiles.flatMap((file) => [file.path, file.oldPath]),
+    ...workspace.changedFiles.map((file) => file.path),
     ...(findingPaths ?? []),
   ]);
   const policy = createPathPolicy(workspace.agentCwd, {

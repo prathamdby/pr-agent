@@ -2607,6 +2607,68 @@ describe("local workspace tools", () => {
         }
       });
 
+      it("blocks Dockerfile jsonc variants and unchanged copy-source control paths in verification", async () => {
+        const root = await mkdtemp(join(tmpdir(), "verification-ws-copy-jsonc-"));
+        sources.push(root);
+        await writeWorkspaceFiles(root, {
+          ".github/workflows/source.yml": "name: copy-source-secret-needle\n",
+          "docs/copied.md": "copied workflow notes\n",
+          "Dockerfile.jsonc": '{"note":"jsonc-secret-needle"}\n',
+          "dir/Dockerfile.settings.JSONC": '{"note":"jsonc-upper-needle"}\n',
+          "src/app.ts": "export const ok = true;\n",
+        });
+        const base = mockWorkspace(root, [
+          ".github/workflows/source.yml",
+          "docs/copied.md",
+          "Dockerfile.jsonc",
+          "dir/Dockerfile.settings.JSONC",
+          "src/app.ts",
+        ]);
+        const reader = {
+          ...base.reader,
+          changedFiles: [
+            {
+              path: "docs/copied.md",
+              oldPath: ".github/workflows/source.yml",
+              status: "copied" as const,
+              additions: 1,
+              deletions: 0,
+              patch: "@@ -1 +1 @@\n+copied workflow notes",
+            },
+            {
+              path: "Dockerfile.jsonc",
+              status: "modified" as const,
+              additions: 1,
+              deletions: 0,
+              patch: '@@ -1 +1 @@\n+{"note":"jsonc-secret-needle"}',
+            },
+          ],
+        };
+        const { executors } = buildWorkspaceTools({
+          profile: "verification",
+          reader,
+          findingPaths: ["Dockerfile.jsonc", "dir/Dockerfile.settings.JSONC"],
+        });
+
+        for (const blocked of [
+          ".github/workflows/source.yml",
+          "Dockerfile.jsonc",
+          "dir/Dockerfile.settings.JSONC",
+        ]) {
+          await expect(executors.readWorkspaceFile({ path: blocked })).rejects.toMatchObject({
+            code: "verification.sensitive_path_blocked",
+          });
+          await expect(executors.getWorkspaceDiff({ path: blocked })).rejects.toMatchObject({
+            code: "verification.sensitive_path_blocked",
+          });
+        }
+
+        const search = (await executors.searchWorkspace({ query: "needle", maxResults: 20 })) as {
+          matches: Array<{ path: string }>;
+        };
+        expect(search.matches).toEqual([]);
+      });
+
       it("withholds key-extension and control-path hits", async () => {
         const blockedText = "verify-private-value-540";
         const { executors } = await setup({
