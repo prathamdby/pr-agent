@@ -944,14 +944,12 @@ export function injectVerificationFailureIntoCiCell(body: string, block: string)
   return body.replace(CI_SUMMARY_CELL_END, `${block}${CI_SUMMARY_CELL_END}`);
 }
 
-const CI_SUMMARY_NAME_MAX_CHARS = 200;
-
 export const ciSummaryLlmSchema = v.object({
   headline: v.pipe(v.string(), v.minLength(1), v.maxLength(REVIEW_CI_SUMMARY_HEADLINE_MAX_CHARS)),
   failures: v.pipe(
     v.array(
       v.object({
-        name: v.pipe(v.string(), v.minLength(1), v.maxLength(CI_SUMMARY_NAME_MAX_CHARS)),
+        name: v.pipe(v.string(), v.minLength(1)),
         reason: v.pipe(v.string(), v.minLength(1), v.maxLength(REVIEW_CI_SUMMARY_REASON_MAX_CHARS)),
         fixHint: v.pipe(
           v.string(),
@@ -1222,9 +1220,6 @@ function clampCiSummaryLlmCandidate(value: unknown): unknown {
       .map((entry) => {
         if (!isRecord(entry)) return entry;
         const item: Record<string, unknown> = { ...entry };
-        if (typeof item.name === "string") {
-          item.name = clampCiSummaryProse(item.name, CI_SUMMARY_NAME_MAX_CHARS);
-        }
         if (typeof item.reason === "string") {
           item.reason = clampCiSummaryProse(item.reason, REVIEW_CI_SUMMARY_REASON_MAX_CHARS);
         }

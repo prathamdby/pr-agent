@@ -323,6 +323,61 @@ describe("ciSummarySchema and author prompt", () => {
     expect(fields.failures[0]?.fixHint.endsWith("…")).toBe(true);
   });
 
+  it("preserves long failing check display names verbatim so fact merges join reason and fixHint", () => {
+    const longBaseName = `check-${"segment-".repeat(30)}end`;
+    const input = ciAuthorInputFromFacts(
+      {
+        check: {
+          name: longBaseName,
+          source: "check_run",
+          status: "completed",
+          conclusion: "failure",
+          url: "https://example.com/long-check",
+          external_id: null,
+          app_id: 1,
+          check_run_id: 11,
+          observed_at: "2026-01-01T00:00:00.000Z",
+        },
+        status: {
+          name: longBaseName,
+          source: "status",
+          status: "failure",
+          conclusion: null,
+          url: "https://example.com/long-status",
+          external_id: null,
+          app_id: null,
+          check_run_id: null,
+          observed_at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      "AssertionError: boom",
+    );
+    const checkRunDisplayName = input.checks.find(
+      (check) => check.url === "https://example.com/long-check",
+    )?.name;
+    expect(checkRunDisplayName).toBeDefined();
+    expect((checkRunDisplayName ?? "").length).toBeGreaterThan(200);
+
+    const parsed = parseCiSummaryLlmText(
+      JSON.stringify({
+        headline: "❌ CI failing — long check",
+        failures: [
+          {
+            name: checkRunDisplayName,
+            reason: "AssertionError in long check job.",
+            fixHint: "Fix the failing assertion and re-push.",
+          },
+        ],
+      }),
+    );
+    expect(parsed.failures[0]?.name).toBe(checkRunDisplayName);
+
+    const merged = mergeCiSummaryWithFacts(input, parsed);
+    const joined = merged.failures.find((failure) => failure.name === checkRunDisplayName);
+    expect(joined?.reason).toBe("AssertionError in long check job.");
+    expect(joined?.fixHint).toBe("Fix the failing assertion and re-push.");
+  });
+
   it("still rejects blank or non-string required CI summary fields", () => {
     expect(() =>
       parseCiSummaryLlmText(JSON.stringify({ headline: "   ", failures: [] })),
