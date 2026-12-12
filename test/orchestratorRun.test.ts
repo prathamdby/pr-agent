@@ -70,6 +70,7 @@ const testState = vi.hoisted(() => ({
   judgmentFailuresRemaining: 0,
   judgmentExecutorFailuresRemaining: 0,
   judgmentSkipsPublishRemaining: 0,
+  judgmentOverlapBeforePublishRemaining: 0,
   decisionEvents: [] as Array<Record<string, unknown>>,
   lastSessionToolNames: [] as string[],
   reconSubmitsBrief: true,
@@ -242,6 +243,7 @@ vi.mock("../src/review/orchestrator/orchestratorTools.ts", async (importOriginal
       const createBinding = () => {
         let source: SpecialistId | null = null;
         let callCount = 0;
+        let lastOverlapError: string | null = null;
         const run = async (args: { findings?: readonly ReviewFinding[] }) => {
           testState.publishActive += 1;
           testState.publishMaxActive = Math.max(
@@ -260,6 +262,17 @@ vi.mock("../src/review/orchestrator/orchestratorTools.ts", async (importOriginal
             }
             const active = source ?? testState.activeSource;
             if (!active) throw new Error("missing active source");
+            if (testState.judgmentOverlapBeforePublishRemaining > 0) {
+              testState.judgmentOverlapBeforePublishRemaining -= 1;
+              lastOverlapError =
+                'publish_thread published nothing: {"overlapQuestions":[{"findingIndex":0}]}';
+              throw new AppError({
+                domain: "review",
+                kind: "publish_thread_overlap_unanswered",
+                message: lastOverlapError,
+              });
+            }
+            lastOverlapError = null;
             testState.publishOrder.push(active);
             testState.publishedBatchCount += 1;
             const ledger = testState.ledger ?? createFindingLedger();
@@ -303,9 +316,11 @@ vi.mock("../src/review/orchestrator/orchestratorTools.ts", async (importOriginal
           setSource: (next: SpecialistId) => {
             source = next;
             testState.activeSource = next;
+            lastOverlapError = null;
           },
           setReport: () => undefined,
           getCallCount: () => callCount,
+          getLastOverlapError: () => lastOverlapError,
         };
       };
       const primary = createBinding();
@@ -756,6 +771,7 @@ describe("runOrchestratedPrReview", () => {
     testState.judgmentFailuresRemaining = 0;
     testState.judgmentExecutorFailuresRemaining = 0;
     testState.judgmentSkipsPublishRemaining = 0;
+    testState.judgmentOverlapBeforePublishRemaining = 0;
     testState.decisionEvents.length = 0;
     testState.lastSessionToolNames = [];
     testState.reconSubmitsBrief = true;
@@ -876,6 +892,29 @@ describe("runOrchestratedPrReview", () => {
             await sessionParams.refreshBeforeTool?.("publish_thread");
             const findings = judgedSpecialist
               ? (testState.judgmentBySource.get(judgedSpecialist) ?? [])
+              : [];
+            try {
+              await executors.publish_thread?.({ findings });
+            } catch (error) {
+              if (
+                error instanceof AppError &&
+                error.code === "review.publish_thread_overlap_unanswered"
+              ) {
+                return { text: "", end: "tool_budget" as const };
+              }
+              throw error;
+            }
+          } else if (prompt.includes("Finish judging the ")) {
+            const retried = /Finish judging the ([a-z]+) specialist/.exec(prompt)?.[1];
+            const retriedSpecialist =
+              retried === "correctness" ||
+              retried === "security" ||
+              retried === "quality" ||
+              retried === "tests"
+                ? retried
+                : undefined;
+            const findings = retriedSpecialist
+              ? (testState.judgmentBySource.get(retriedSpecialist) ?? [])
               : [];
             await executors.publish_thread?.({ findings });
           } else if (
@@ -2041,6 +2080,36 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.publishOrder).toEqual(
       expect.arrayContaining(["correctness", "security", "summary"]),
     );
+  });
+
+  it("reserves a terminal-only relation retry turn when judgment ends on an unanswered overlap", async () => {
+    testState.judgmentOverlapBeforePublishRemaining = 1;
+    testState.judgmentBySource.set("correctness", [finding("correctness")]);
+    const run = runOrchestratedPrReview(params());
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(empty("security"));
+    testState.outcomes.get("quality")?.resolve(empty("quality"));
+    testState.outcomes.get("tests")?.resolve(empty("tests"));
+
+    const result = await run;
+    expect(result).toMatchObject({ published: true, coverage: { kind: "full" } });
+    expect(testState.publishOrder).toEqual(["correctness", "summary"]);
+    const retryIndex = testState.sentPrompts.findIndex((prompt) =>
+      prompt.includes("Finish judging the correctness specialist"),
+    );
+    expect(retryIndex).toBeGreaterThan(-1);
+    expect(testState.sentPrompts[retryIndex]).toContain("overlapQuestions");
+    expect(testState.sentSendOptions[retryIndex]).toMatchObject({
+      maxToolRounds: 0,
+      reservedTerminalTool: "publish_thread",
+    });
+    const judgmentIndex = testState.sentPrompts.findIndex((prompt) =>
+      prompt.includes("Judge the correctness specialist"),
+    );
+    expect(testState.sentSendOptions[judgmentIndex]).toMatchObject({
+      reservedTerminalTool: "publish_thread",
+      reservedTerminalAttempts: 3,
+    });
   });
 
   it("preserves a report when the run gate throws during outcome handling", async () => {

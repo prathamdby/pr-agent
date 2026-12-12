@@ -37,6 +37,7 @@ import {
   ORCHESTRATOR_RECOVER_SUMMARY_INSTRUCTION,
   orchestratorSystemPrompt,
   renderBriefMessage,
+  renderJudgmentRelationRetry,
   renderJudgmentTurn,
   renderOrchestratorBriefRepair,
   renderOrchestratorReconTurn,
@@ -904,7 +905,10 @@ export async function runOrchestratedPrReview(
   const sendWithRetry = async (
     phase: "recon" | "judgment" | "synthesis",
     prompt: string,
-    options?: Pick<PiSessionSendOptions, "maxToolRounds" | "deadlineMs" | "reservedTerminalTool">,
+    options?: Pick<
+      PiSessionSendOptions,
+      "maxToolRounds" | "deadlineMs" | "reservedTerminalTool" | "reservedTerminalAttempts"
+    >,
     target: JudgmentLane | null = primaryLane,
   ): Promise<SendResult> => {
     if (target?.kind === "dedicated" && !primaryBootstrapDelivered) await primaryBootstrapped;
@@ -1290,6 +1294,7 @@ export async function runOrchestratedPrReview(
               params.escalation,
             ),
             reservedTerminalTool: "publish_thread",
+            reservedTerminalAttempts: 3,
           },
           lane,
         );
@@ -1298,7 +1303,31 @@ export async function runOrchestratedPrReview(
           return;
         }
         lastText = judgment.text;
+        let judgmentEnd = judgment.end;
         if (await applyPublishStop()) return;
+        const pendingOverlapError = lane.publishThread.getLastOverlapError();
+        if (
+          outcome.report.findings.length > 0 &&
+          lane.publishThread.getCallCount() === callsBefore &&
+          pendingOverlapError != null
+        ) {
+          const retry = await sendWithRetry(
+            "judgment",
+            renderJudgmentRelationRetry(outcome.specialist, pendingOverlapError),
+            {
+              maxToolRounds: 0,
+              reservedTerminalTool: "publish_thread",
+            },
+            lane,
+          );
+          if (retry.kind === "failed") {
+            await recordUnjudgedReport(outcome, { reason: "judgment_failed", error: retry.error });
+            return;
+          }
+          lastText = retry.text;
+          judgmentEnd = retry.end;
+          if (await applyPublishStop()) return;
+        }
         if (
           outcome.report.findings.length > 0 &&
           lane.publishThread.getCallCount() === callsBefore
@@ -1309,11 +1338,11 @@ export async function runOrchestratedPrReview(
             pr: params.prNumber,
             specialist: outcome.specialist,
             findings: outcome.report.findings.length,
-            turnEnd: judgment.end,
+            turnEnd: judgmentEnd,
           });
           await recordUnjudgedReport(outcome, {
             reason: "judgment_unpublished",
-            turnEnd: judgment.end,
+            turnEnd: judgmentEnd,
           });
           return;
         }

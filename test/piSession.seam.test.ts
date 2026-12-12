@@ -50,6 +50,7 @@ vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => {
 import {
   compactionPolicyForRole,
   createPiSession,
+  createTurnToolBudget,
   DEFAULT_PROMPT_CACHE_POLICY,
   DEFAULT_THINKING_POLICY,
   DEFAULT_TOOL_POLICY,
@@ -430,6 +431,61 @@ describe("createPiSession seam", () => {
     expect(againPublish?.block).toBe(true);
 
     await session.dispose();
+  });
+
+  it("reserves an extra terminal attempt for relation retries and supports terminal-only maxToolRounds: 0", () => {
+    const budget = createTurnToolBudget({
+      maxToolRounds: 2,
+      reservedTerminalTool: "publish_thread",
+      reservedTerminalAttempts: 3,
+    });
+    for (let i = 0; i < 2; i++) {
+      expect(budget.beforeToolCall("readWorkspaceFile")).toBeUndefined();
+      expect(
+        budget.finishTurn({
+          message: {} as AssistantMessage,
+          toolResults: [{ toolName: "readWorkspaceFile", isError: false }],
+        } as never),
+      ).toBeUndefined();
+      budget.observeTurn([{ toolName: "readWorkspaceFile", isError: false }]);
+    }
+    expect(budget.terminalOnly).toBe(true);
+    expect(budget.beforeToolCall("readWorkspaceFile")?.block).toBe(true);
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(
+      budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: [{ toolName: "publish_thread", isError: true }],
+      } as never),
+    ).toBeUndefined();
+    budget.observeTurn([{ toolName: "publish_thread", isError: true }]);
+
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(
+      budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: [{ toolName: "publish_thread", isError: true }],
+      } as never),
+    ).toBeUndefined();
+    budget.observeTurn([{ toolName: "publish_thread", isError: true }]);
+
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(
+      budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: [{ toolName: "publish_thread", isError: false }],
+      } as never),
+    ).toEqual({ action: "end" });
+    budget.observeTurn([{ toolName: "publish_thread", isError: false }]);
+    expect(budget.stopped).toBe(false);
+
+    const retryOnly = createTurnToolBudget({
+      maxToolRounds: 0,
+      reservedTerminalTool: "publish_thread",
+    });
+    expect(retryOnly.terminalOnly).toBe(true);
+    expect(retryOnly.beforeToolCall("readWorkspaceFile")?.block).toBe(true);
+    expect(retryOnly.beforeToolCall("publish_thread")).toBeUndefined();
   });
 
   it("ends at budget with no reserved terminal tool", async () => {

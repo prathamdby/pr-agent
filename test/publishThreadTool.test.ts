@@ -245,8 +245,10 @@ describe("buildPublishThreadTool", () => {
     await expect(tool.executor(judged("security", [finding(12)]))).rejects.toMatchObject({
       code: "review.publish_thread_overlap_unanswered",
     });
+    expect(tool.getLastOverlapError()).toContain("overlapQuestions");
     const result = await tool.executor(judged("security", [finding(12)]));
 
+    expect(tool.getLastOverlapError()).toBeNull();
     expect(result.kind).toBe("empty");
     expect(publishThreadBatch).toHaveBeenCalledTimes(1);
     expect(tool.getLedger().accepted.at(-1)).toMatchObject({
