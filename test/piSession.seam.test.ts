@@ -26,6 +26,12 @@ import {
   createCodemodeAgentTool,
   type CodemodeToolDetails,
 } from "../src/agent/runtime/codemode.ts";
+import { AppError } from "../src/errors/appError.ts";
+import * as evlog from "../src/evlog.ts";
+import {
+  initReviewRunMetrics,
+  snapshotReviewRunMetrics,
+} from "../src/review/run/reviewRunMetrics.ts";
 
 const runAgentLoop = vi.hoisted(() => vi.fn());
 const realAgentLoop = vi.hoisted(
@@ -1321,6 +1327,98 @@ describe("native Pi codemode runtime", () => {
       expect(bigText.text.length).toBeLessThan(33_000);
     }
     await handle!.closeActive();
+  });
+
+  it("records recoverable tool feedback separately from runtime toolCallErrors", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
+      initReviewRunMetrics({ provider: "openai", model: "gpt-4o-mini", mode: "review" });
+
+      const handle = createCodemodeAgentTool({
+        tools: [sampleTools[1]!],
+        executors: {
+          readWorkspaceFile: async () => {
+            throw new AppError({
+              domain: "pr_workspace",
+              kind: "sensitive_path",
+              message: "Blocked sensitive path",
+            });
+          },
+        },
+      });
+      expect(handle).toBeDefined();
+
+      const scriptErr = await handle!.agentTool.execute("c-feedback-1", {
+        code: `await tools.readWorkspaceFile({ path: ".env" });`,
+      });
+      expect(scriptErr.isError).toBe(true);
+      await handle!.closeActive();
+
+      let capturedTools: Array<{
+        name: string;
+        execute: (id: string, args: unknown) => Promise<unknown>;
+      }> = [];
+      runAgentLoop.mockImplementationOnce(async (_prompts, context) => {
+        capturedTools = (context.tools ?? []) as typeof capturedTools;
+        return [];
+      });
+      const session = await createPiSession({
+        role: "orchestrator",
+        primary: { provider: "openai", model: "gpt-4o-mini" },
+        thinkingPolicy: DEFAULT_THINKING_POLICY,
+        compactionPolicy: compactionPolicyForRole("orchestrator"),
+        promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
+        toolPolicy: DEFAULT_TOOL_POLICY,
+        systemPrompt: "orchestrator",
+        eventSink: () => undefined,
+        cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+        tools: [
+          {
+            name: "publish_thread",
+            description: "publish",
+            parameters: { type: "object" } as never,
+          },
+          {
+            name: "submit_findings_report",
+            description: "submit",
+            parameters: { type: "object" } as never,
+          },
+          { name: "explode", description: "explode", parameters: { type: "object" } as never },
+        ],
+        executors: {
+          publish_thread: async () => {
+            throw new AppError({
+              domain: "review",
+              kind: "publish_thread_overlap_unanswered",
+              message: "needs relation",
+            });
+          },
+          submit_findings_report: async () => ({ accepted: false, error: "bad schema" }),
+          explode: async () => {
+            throw new Error("Insufficient credits");
+          },
+        },
+      });
+      await session.send("go", { phase: "judgment", checkpointId: "cp-fb" });
+      const publishTool = capturedTools.find((t) => t.name === "publish_thread");
+      const submitTool = capturedTools.find((t) => t.name === "submit_findings_report");
+      const explodeTool = capturedTools.find((t) => t.name === "explode");
+      await expect(publishTool!.execute("t1", {})).rejects.toThrow("needs relation");
+      await expect(submitTool!.execute("t2", {})).rejects.toThrow("bad schema");
+
+      const midSnap = snapshotReviewRunMetrics();
+      expect(midSnap?.toolCallFeedback).toBe(4);
+      expect(midSnap?.toolCallErrors).toBe(0);
+      expect(midSnap?.lastFailure).toBeNull();
+
+      await expect(explodeTool!.execute("t3", {})).rejects.toThrow("Insufficient credits");
+      const finalSnap = snapshotReviewRunMetrics();
+      expect(finalSnap?.toolCallFeedback).toBe(4);
+      expect(finalSnap?.toolCallErrors).toBe(1);
+      expect(finalSnap?.lastFailure?.toolName).toBe("explode");
+
+      await session.dispose();
+    });
   });
 
   it("exposes scoped verification workflow and Dockerfile reads, diffs, and search inside codemode", async () => {

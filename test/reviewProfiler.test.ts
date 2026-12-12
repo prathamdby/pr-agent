@@ -30,6 +30,7 @@ function snapshot(overrides: Partial<ReviewRunMetricsSnapshot> = {}): ReviewRunM
     diffCacheEmptyAtFirstSubmit: false,
     toolCallCount: 0,
     toolCallErrors: 0,
+    toolCallFeedback: 0,
     lastFailure: null,
     recentToolErrors: [],
     toolResultBytes: 0,
@@ -120,6 +121,14 @@ describe("reviewWorkOutcome", () => {
         snapshot: snapshot({ judgmentDegraded: true }),
       }),
     ).toBe("degraded");
+  });
+
+  it("does not degrade a published review for recoverable toolCallFeedback", () => {
+    const snap = snapshot({ toolCallCount: 5, toolCallFeedback: 2, toolCallErrors: 0 });
+    expect(degradedReasonFromReviewFlags({ publishAttempts: 0, snapshot: snap })).toBeNull();
+    expect(reviewWorkOutcome({ published: true, publishAttempts: 0, snapshot: snap })).toBe(
+      "published",
+    );
   });
 
   it("treats recovery publishes as publish_retry", () => {

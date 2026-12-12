@@ -30,7 +30,11 @@ import {
   ORCHESTRATOR_PHASE_TOOLS,
   type OrchestratorPhaseTool,
 } from "../../review/orchestrator/orchestratorTypes.ts";
-import { recordPromptCacheBreak, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import {
+  isToolFeedbackError,
+  recordPromptCacheBreak,
+  recordReviewMetric,
+} from "../../review/run/reviewRunMetrics.ts";
 import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import {
@@ -229,6 +233,7 @@ export function toCoreTools(
             kind: "tool_call",
             name: tool.name,
             ok: false,
+            ...(isToolFeedbackError(error) ? { feedback: true } : {}),
             durationMs: Date.now() - startedAt,
             errorMessage: errorMessage(error),
           });

@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-codemode";
 import { AppError, errorMessage } from "../../errors/appError.ts";
 import { wrapUntrustedEvidence } from "../../prompts/shared.ts";
-import { recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import { isToolFeedbackError, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { combineAbortSignals, type AgentRunnerToolExecutor } from "../providers.ts";
 
@@ -525,6 +525,7 @@ export function createCodemodeAgentTool(params: {
                 kind: "tool_call",
                 name: tool.name,
                 ok: false,
+                ...(isToolFeedbackError(error) ? { feedback: true } : {}),
                 durationMs,
                 errorMessage: msg,
               });
@@ -576,6 +577,7 @@ export function createCodemodeAgentTool(params: {
           kind: "tool_call",
           name: CODEMODE_TOOL_NAME,
           ok: result.ok,
+          ...(!result.ok && result.error.kind === "script" ? { feedback: true } : {}),
           durationMs,
           resultBytes: Buffer.byteLength(text, "utf8"),
           resultCharacters: text.length,
@@ -596,6 +598,7 @@ export function createCodemodeAgentTool(params: {
           kind: "tool_call",
           name: CODEMODE_TOOL_NAME,
           ok: false,
+          ...(isToolFeedbackError(error) ? { feedback: true } : {}),
           durationMs: Date.now() - startedAt,
           errorMessage: errorMessage(error),
         });
