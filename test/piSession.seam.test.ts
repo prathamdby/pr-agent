@@ -13,6 +13,12 @@ import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared.ts";
 import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts";
 import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { MAX_TOOL_ROUNDS_DESCRIBE, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { emptyPullRequestDiscussion } from "../src/agent/discussion/pullRequestDiscussion.ts";
+import { runVerification } from "../src/agent/verification/verificationRun.ts";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 import {
   buildCodemodePiTool,
@@ -1259,6 +1265,212 @@ describe("native Pi codemode runtime", () => {
       expect(bigText.text.length).toBeLessThan(33_000);
     }
     await handle!.closeActive();
+  });
+
+  it("exposes scoped verification workflow and Dockerfile reads, diffs, and search inside codemode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-codemode-verify-"));
+    try {
+      await mkdir(join(root, ".github", "workflows"), { recursive: true });
+      await mkdir(join(root, "src"), { recursive: true });
+      await writeFile(join(root, ".github/workflows/ci.yml"), "name: cm-needle-wf\n");
+      await writeFile(join(root, ".github/workflows/other.yml"), "name: cm-needle-other\n");
+      await writeFile(join(root, "Dockerfile"), "FROM node:24 # cm-needle-df\n");
+      await writeFile(join(root, ".env"), "TOKEN=cm-needle-env\n");
+      await writeFile(join(root, "src/app.ts"), "export const v = 'cm-needle-src';\n");
+
+      const wfPatch = "@@ -1 +1 @@\n-name: old\n+name: cm-needle-wf";
+      const dfPatch = "@@ -1 +1 @@\n-FROM node:22\n+FROM node:24 # cm-needle-df";
+      const baseWorkspace = mockLocalPrWorkspace(root, {
+        changedFiles: [
+          { path: ".github/workflows/ci.yml", status: "modified" },
+          { path: "Dockerfile", status: "modified" },
+        ],
+        checkoutPaths: new Set([
+          ".github/workflows/ci.yml",
+          ".github/workflows/other.yml",
+          "Dockerfile",
+          ".env",
+          "src/app.ts",
+        ]),
+      });
+      const patches = new Map<string, string>([
+        [".github/workflows/ci.yml", wfPatch],
+        ["Dockerfile", dfPatch],
+      ]);
+      const reader = {
+        ...baseWorkspace.reader,
+        getDiffForPath: async (path: string) => {
+          const diff = patches.get(path);
+          return diff
+            ? { availability: "available" as const, reason: null, diff }
+            : {
+                availability: "unchanged" as const,
+                reason: "absent_from_complete_change_set" as const,
+                diff: "" as const,
+              };
+        },
+        grepLiteral: async ({
+          query,
+          paths,
+        }: {
+          readonly query: string;
+          readonly paths?: readonly string[];
+        }) => {
+          const candidates = paths ?? baseWorkspace.reader.sortedCheckoutPaths;
+          const matches: Array<{ path: string; line: number; text: string }> = [];
+          for (const rel of candidates) {
+            const content = await readFile(join(root, rel), "utf8");
+            content.split("\n").forEach((text, index) => {
+              if (text.includes(query)) matches.push({ path: rel, line: index + 1, text });
+            });
+          }
+          return { matches, truncated: false };
+        },
+      };
+      const built = buildWorkspaceTools({
+        profile: "verification",
+        reader,
+      });
+      const handle = createCodemodeAgentTool({
+        tools: built.piTools,
+        executors: built.executors,
+      });
+      expect(handle).toBeDefined();
+      const result = await handle!.agentTool.execute("c-verify-control", {
+        code: `
+          const [wfRead, dfRead, wfDiff, dfDiff, search] = await Promise.all([
+            tools.readWorkspaceFile({ path: ".github/workflows/ci.yml" }),
+            tools.readWorkspaceFile({ path: "Dockerfile" }),
+            tools.getWorkspaceDiff({ path: ".github/workflows/ci.yml" }),
+            tools.getWorkspaceDiff({ path: "Dockerfile" }),
+            tools.searchWorkspace({ query: "cm-needle", maxResults: 20 }),
+          ]);
+          let blockedEnv = false;
+          try {
+            await tools.readWorkspaceFile({ path: ".env" });
+          } catch {
+            blockedEnv = true;
+          }
+          let blockedOther = false;
+          try {
+            await tools.readWorkspaceFile({ path: ".github/workflows/other.yml" });
+          } catch {
+            blockedOther = true;
+          }
+          return {
+            wfContent: wfRead.content,
+            dfContent: dfRead.content,
+            wfDiff: wfDiff.availability,
+            dfDiff: dfDiff.availability,
+            searchPaths: search.matches.map((m) => m.path).sort(),
+            blockedEnv,
+            blockedOther,
+          };
+        `,
+      });
+      const details = result.details as CodemodeToolDetails;
+      expect(details.ok).toBe(true);
+      const firstBlock = result.content[0];
+      expect(firstBlock?.type).toBe("text");
+      if (firstBlock?.type === "text") {
+        expect(firstBlock.text).toContain("cm-needle-wf");
+        expect(firstBlock.text).toContain("cm-needle-df");
+        expect(firstBlock.text).toContain(
+          '"searchPaths":[".github/workflows/ci.yml","Dockerfile","src/app.ts"]',
+        );
+        expect(firstBlock.text).toContain('"blockedEnv":true');
+        expect(firstBlock.text).toContain('"blockedOther":true');
+        expect(firstBlock.text).not.toContain("cm-needle-other");
+        expect(firstBlock.text).not.toContain("cm-needle-env");
+      }
+      await handle!.closeActive();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("wires finding inventory control paths into runVerification read-only workspace tools", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-verify-inventory-"));
+    try {
+      await mkdir(join(root, ".github", "workflows"), { recursive: true });
+      await writeFile(join(root, ".github/workflows/release.yaml"), "name: release-verify\n");
+      const workspace = mockLocalPrWorkspace(root, {
+        changedFiles: [],
+        checkoutPaths: new Set([".github/workflows/release.yaml"]),
+      });
+      let readResult: unknown;
+      runAgentLoop.mockImplementationOnce(
+        async (
+          _prompts,
+          context: {
+            tools?: readonly {
+              name: string;
+              execute: (id: string, args: Record<string, unknown>) => Promise<unknown>;
+            }[];
+          },
+        ) => {
+          const readTool = context.tools?.find((tool) => tool.name === "readWorkspaceFile");
+          const submitTool = context.tools?.find((tool) => tool.name === "submitVerification");
+          expect(readTool).toBeDefined();
+          expect(submitTool).toBeDefined();
+          readResult = await readTool!.execute("call-1", {
+            path: ".github/workflows/release.yaml",
+          });
+          await submitTool!.execute("call-2", {
+            verdicts: [{ threadRootCommentId: 77, verdict: "skipped", reason: "still open" }],
+          });
+          return {
+            messages: [
+              {
+                role: "assistant",
+                api: "openai-completions",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                stopReason: "stop",
+                timestamp: 1,
+                usage: {
+                  input: 1,
+                  output: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 2,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                content: [{ type: "text", text: "done" }],
+              },
+            ],
+          };
+        },
+      );
+
+      const result = await runVerification({
+        cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        headSha: "a".repeat(40),
+        workspace,
+        inventory: [
+          {
+            rootCommentId: 77,
+            lens: "review-security",
+            path: ".github/workflows/release.yaml",
+            line: 1,
+            severity: "P1",
+            titleSnippet: "P1 · workflow issue",
+            humanReplies: [],
+            threadUrl: "https://github.test/thread/77",
+          },
+        ],
+        pushedCommits: [],
+        discussion: emptyPullRequestDiscussion(),
+      });
+
+      expect(result.submitted).toBe(true);
+      expect(JSON.stringify(readResult)).toContain("release-verify");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects empty code and respects host abort signals", async () => {

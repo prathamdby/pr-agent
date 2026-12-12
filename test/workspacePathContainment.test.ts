@@ -84,6 +84,64 @@ describe("workspace path containment", () => {
     await expect(policy.allowsSearch("src/safe.ts")).resolves.toBe(true);
   });
 
+  it("allows narrowly scoped verification control reads without weakening sensitive or symlink blocks", async () => {
+    const root = await tempRoot("ws-verify-control-");
+    await mkdir(join(root, ".github", "workflows"), { recursive: true });
+    await mkdir(join(root, "services", "api"), { recursive: true });
+    await mkdir(join(root, "docs"), { recursive: true });
+    await writeFile(join(root, ".github/workflows/ci.yml"), "name: ci\n");
+    await writeFile(join(root, ".github/workflows/deploy.yaml"), "name: deploy\n");
+    await writeFile(join(root, ".github/workflows/unrelated.yml"), "name: unrelated\n");
+    await writeFile(join(root, "Dockerfile"), "FROM node:24\n");
+    await writeFile(join(root, "services/api/Dockerfile.prod"), "FROM node:24\n");
+    await writeFile(join(root, "Dockerfile.key"), "SECRET=1\n");
+    await writeFile(join(root, ".env"), "SECRET=1\n");
+    await writeFile(join(root, "package.json"), "{}\n");
+    await symlink("../.github/workflows/ci.yml", join(root, "docs/wf-link.yml"));
+
+    const allowedControlPaths = new Set([
+      ".github/workflows/ci.yml",
+      ".github/workflows/deploy.yaml",
+      "Dockerfile",
+      "services/api/Dockerfile.prod",
+      "Dockerfile.key",
+      ".env",
+      "package.json",
+    ]);
+    const policy = createPathPolicy(root, {
+      kind: "verification",
+      allowedControlPaths,
+    });
+
+    expect(policy.allows(".github/workflows/ci.yml")).toBe(true);
+    expect(policy.allows(".github/workflows/deploy.yaml")).toBe(true);
+    expect(policy.allows("Dockerfile")).toBe(true);
+    expect(policy.allows("services/api/Dockerfile.prod")).toBe(true);
+    await expect(policy.allowsSearch(".github/workflows/ci.yml")).resolves.toBe(true);
+    await expect(policy.allowsSearch(".github/workflows/deploy.yaml")).resolves.toBe(true);
+    await expect(policy.allowsSearch("Dockerfile")).resolves.toBe(true);
+    await expect(policy.allowsSearch("services/api/Dockerfile.prod")).resolves.toBe(true);
+
+    expect(policy.allows(".github/workflows/unrelated.yml")).toBe(false);
+    expect(policy.allows("package.json")).toBe(false);
+    expect(policy.allows(".env")).toBe(false);
+    expect(policy.allows("Dockerfile.key")).toBe(false);
+    await expect(policy.allowsSearch(".github/workflows/unrelated.yml")).resolves.toBe(false);
+    await expect(policy.allowsSearch("package.json")).resolves.toBe(false);
+    await expect(policy.allowsSearch(".env")).resolves.toBe(false);
+    await expect(policy.allowsSearch("Dockerfile.key")).resolves.toBe(false);
+    await expect(policy.allowsSearch("docs/wf-link.yml")).resolves.toBe(false);
+    await expect(policy.resolveRead("docs/wf-link.yml")).rejects.toMatchObject({
+      code: "pr_workspace.symlink_escape",
+    });
+
+    const triage = createPathPolicy(root, { kind: "triage" });
+    expect(triage.allows(".github/workflows/ci.yml")).toBe(false);
+    expect(triage.allows("Dockerfile")).toBe(false);
+    await expect(triage.allowsSearch(".github/workflows/ci.yml")).resolves.toBe(false);
+    await expect(triage.allowsSearch("Dockerfile")).resolves.toBe(false);
+  });
+
   it("stripWorkspaceSymlinks removes links and leaves regular files", async () => {
     const root = await tempRoot("ws-strip-");
     await mkdir(join(root, "docs"), { recursive: true });

@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { relative, sep } from "node:path";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import * as v from "valibot";
@@ -45,6 +45,7 @@ import { isRecord } from "../../util/typeGuards.ts";
 import {
   assertPathAllowedForAsk,
   createAskPathGate,
+  isSensitivePath,
   pathAllowedForAsk,
   redactPorcelainBlame,
   sanitizeToolResultForAsk,
@@ -198,6 +199,33 @@ export function pageChangedFiles(input: {
   return fitted ? { ok: true, page: fitted } : { ok: false, reason: "undeliverable" };
 }
 
+const VERIFICATION_SCOPED_CONTROL_PATH_PATTERNS: readonly RegExp[] = [
+  /^\.github\/workflows\/[^/]+\.ya?ml$/i,
+  /(^|\/)Dockerfile(?:\.[^/]+)?$/i,
+];
+
+function normalizeVerificationPath(path: string): string {
+  return normalizeEvidencePath(path).replace(/^(?:\.\/)+/, "");
+}
+
+function isVerificationScopedControlPath(path: string): boolean {
+  const normalized = normalizeVerificationPath(path);
+  if (!normalized || isSensitivePath(normalized)) return false;
+  return VERIFICATION_SCOPED_CONTROL_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+function collectVerificationAllowedControlPaths(
+  candidates: Iterable<string | undefined>,
+): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const normalized = normalizeVerificationPath(candidate);
+    if (isVerificationScopedControlPath(normalized)) allowed.add(normalized);
+  }
+  return allowed;
+}
+
 async function isAllowedTriageSearchPath(
   root: string,
   realRoot: string,
@@ -214,6 +242,27 @@ async function isAllowedTriageSearchPath(
   }
 }
 
+async function isAllowedVerificationSearchPath(
+  root: string,
+  realRoot: string,
+  path: string,
+  allows: (candidate: string) => boolean,
+): Promise<boolean> {
+  const normalized = normalizeVerificationPath(path);
+  if (!normalized || !allows(normalized)) return false;
+  try {
+    const fullPath = assertWorkspacePath(root, path);
+    const entry = await lstat(fullPath);
+    if (entry.isSymbolicLink()) return false;
+    const realCandidate = await realpath(fullPath);
+    if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
+    const realRel = normalizeVerificationPath(relative(realRoot, realCandidate));
+    return realRel === normalized && allows(realRel);
+  } catch {
+    return false;
+  }
+}
+
 export async function isTriageSearchPathAllowed(root: string, path: string): Promise<boolean> {
   return isAllowedTriageSearchPath(root, await realpath(root), path);
 }
@@ -222,7 +271,8 @@ export function createPathPolicy(
   root: string,
   profile:
     | { readonly kind: "investigation"; readonly gate: AskPathGate }
-    | { readonly kind: "verification" | "triage" },
+    | { readonly kind: "verification"; readonly allowedControlPaths?: ReadonlySet<string> }
+    | { readonly kind: "triage" },
 ): PathPolicy {
   let realRootPromise: Promise<string> | undefined;
   const resolveRealRoot = () => {
@@ -232,11 +282,24 @@ export function createPathPolicy(
     });
     return realRootPromise;
   };
-  const normalize = (path: string) =>
-    profile.kind === "triage" ? normalizeRepoRelativePath(path) : normalizeEvidencePath(path);
+  const allowedControlPaths =
+    profile.kind === "verification"
+      ? collectVerificationAllowedControlPaths(profile.allowedControlPaths ?? [])
+      : undefined;
+  const normalize = (path: string) => {
+    if (profile.kind === "triage") return normalizeRepoRelativePath(path);
+    if (profile.kind === "verification") return normalizeVerificationPath(path);
+    return normalizeEvidencePath(path);
+  };
   const allows = (path: string) => {
     if (profile.kind === "investigation") return pathAllowedForAsk(path, profile.gate);
-    return !isTriageControlPath(normalize(path));
+    const normalized = normalize(path);
+    if (profile.kind === "verification") {
+      if (!normalized || isSensitivePath(normalized)) return false;
+      if (!isTriageControlPath(normalized)) return true;
+      return allowedControlPaths?.has(normalized) === true;
+    }
+    return !isTriageControlPath(normalized);
   };
   const assertDiff = (path: string) => {
     const normalized = normalize(path);
@@ -256,10 +319,15 @@ export function createPathPolicy(
     allows,
     assertDiff,
     resolveRead: async (path) => assertContainedWorkspacePath(root, assertDiff(path)),
-    allowsSearch: (path) =>
-      profile.kind === "investigation"
-        ? Promise.resolve(allows(path))
-        : resolveRealRoot().then((realRoot) => isAllowedTriageSearchPath(root, realRoot, path)),
+    allowsSearch: (path) => {
+      if (profile.kind === "investigation") return Promise.resolve(allows(path));
+      if (profile.kind === "verification") {
+        return resolveRealRoot().then((realRoot) =>
+          isAllowedVerificationSearchPath(root, realRoot, path, allows),
+        );
+      }
+      return resolveRealRoot().then((realRoot) => isAllowedTriageSearchPath(root, realRoot, path));
+    },
   };
 }
 
@@ -1127,8 +1195,18 @@ function buildSimpleReadAndDiffTools(
   return { readWorkspaceFile, getWorkspaceDiff };
 }
 
-function buildVerificationTools(workspace: PinnedRepositoryReader) {
-  const policy = createPathPolicy(workspace.agentCwd, { kind: "verification" });
+function buildVerificationTools(
+  workspace: PinnedRepositoryReader,
+  findingPaths?: readonly string[],
+) {
+  const allowedControlPaths = collectVerificationAllowedControlPaths([
+    ...workspace.changedFiles.flatMap((file) => [file.path, file.oldPath]),
+    ...(findingPaths ?? []),
+  ]);
+  const policy = createPathPolicy(workspace.agentCwd, {
+    kind: "verification",
+    allowedControlPaths,
+  });
   let cachedSearchPaths:
     | Promise<{ readonly allowedPaths: readonly string[]; readonly filteredCount: number }>
     | undefined;
@@ -1157,12 +1235,12 @@ function buildVerificationTools(workspace: PinnedRepositoryReader) {
     }
   };
   const { readWorkspaceFile, getWorkspaceDiff } = buildSimpleReadAndDiffTools(workspace, policy, {
-    read: "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive and control paths return `refused` with a reason.",
+    read: "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive paths and unrelated control paths are blocked; relevant .github/workflows/*.yml, .github/workflows/*.yaml, Dockerfile, and Dockerfile.* paths are readable.",
     diff: "Return the pull request's base-to-head unified diff for one path, as GitHub reports it. `availability` is `available`, `unchanged`, or `unavailable`, and `reason` says why the diff is missing or partial. An empty `diff` does not prove the path is unchanged. `unchanged` means the changed-file list is complete and does not include the path.",
   });
   const searchWorkspace = defineLocalTool({
     description:
-      "Search the pull request's repository view for literal text, matched case-sensitively. Sensitive and control paths are left out, and `filtered: true` says some matches were removed. `truncated: true` means more matches exist, so search for more specific text.",
+      "Search the pull request's repository view for literal text, matched case-sensitively. Sensitive paths and unrelated control paths are left out, while relevant .github/workflows/*.yml, .github/workflows/*.yaml, Dockerfile, and Dockerfile.* paths are included, and `filtered: true` says some matches were removed. `truncated: true` means more matches exist, so search for more specific text.",
     schema: v.object({ query: literalQueryParam, maxResults: v.optional(maxResultsParam, 20) }),
     run: async ({ query, maxResults: requested }) => {
       const maxResults = Math.min(requested, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
@@ -1249,19 +1327,27 @@ export function buildWorkspaceTools(
 ): ReturnType<typeof buildInvestigationTools>;
 export function buildWorkspaceTools(
   params:
-    | { readonly profile: "verification"; readonly reader: PinnedRepositoryReader }
+    | {
+        readonly profile: "verification";
+        readonly reader: PinnedRepositoryReader;
+        readonly findingPaths?: readonly string[];
+      }
     | { readonly profile: "triage"; readonly reader: RepositoryReader },
 ): ReturnType<typeof buildVerificationTools>;
 export function buildWorkspaceTools(
   workspace:
     | PinnedRepositoryReader
-    | { readonly profile: "verification"; readonly reader: PinnedRepositoryReader }
+    | {
+        readonly profile: "verification";
+        readonly reader: PinnedRepositoryReader;
+        readonly findingPaths?: readonly string[];
+      }
     | { readonly profile: "triage"; readonly reader: RepositoryReader },
   opts?: Parameters<typeof buildInvestigationTools>[1],
 ) {
   if ("profile" in workspace) {
     return workspace.profile === "verification"
-      ? buildVerificationTools(workspace.reader)
+      ? buildVerificationTools(workspace.reader, workspace.findingPaths)
       : buildTriageReadTools(workspace.reader);
   }
   return buildInvestigationTools(workspace, opts);
