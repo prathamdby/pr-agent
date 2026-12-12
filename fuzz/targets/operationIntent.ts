@@ -271,8 +271,10 @@ export const operationIntentTarget: FuzzTarget = {
             },
           };
 
+          let publishSucceeded = false;
+          let publishedValue: unknown;
           try {
-            const value = await publishOnce({
+            publishedValue = await publishOnce({
               store: wrappedStore,
               client: harness.mockClient,
               workItemId,
@@ -328,13 +330,15 @@ export const operationIntentTarget: FuzzTarget = {
                 return { kind: "absent" };
               },
             });
-            if (!allowsUndefined) {
-              assert.equal(value, "comment-123");
-            }
+            publishSucceeded = true;
+          } catch {}
+
+          if (publishSucceeded) {
+            assert.equal(publishedValue, allowsUndefined ? undefined : "comment-123");
             if (hadResultBefore) {
               stepReturnedStashed = true;
             }
-          } catch {}
+          }
 
           if (stepReturnedStashed) {
             trace.step(observe(), "return_stashed_result", []);
