@@ -1,0 +1,275 @@
+// Formal model of agent_work_items state transitions, attempt accounting,
+// cancellation fencing, and pr_review_lifecycle ordering
+// (src/agentWork/workItemStateRepository.ts, src/agentWork/intake/workItemRepository.ts).
+
+type WorkStatus =
+    | Queued
+    | Running
+    | Completed
+    | Failed
+    | Cancelled
+    | Superseded
+
+type PrLifecycle =
+    | Unknown
+    | Open
+    | Closed
+    | Merged
+
+const MAX_ATTEMPTS: Int;
+const MAX_TIME: Int;
+const ALLOW_COMPLETE_WHEN_CANCELLED: Bool;
+
+struct State {
+    status: WorkStatus,
+    cancel_requested: Bool,
+    attempt_count: 0..=MAX_ATTEMPTS,
+    has_replacement: Bool,
+    pr_lifecycle: PrLifecycle,
+    pr_observed_at: 0..=MAX_TIME,
+    completed_while_cancelled: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: Queued,
+            cancel_requested: false,
+            attempt_count: 0,
+            has_replacement: false,
+            pr_lifecycle: Unknown,
+            pr_observed_at: 0,
+            completed_while_cancelled: false,
+        }
+    }
+
+    fn is_terminal(self) -> Bool {
+        self.status == Completed
+        || self.status == Failed
+        || self.status == Cancelled
+        || self.status == Superseded
+    }
+
+    // claimWorkForExecution: queued|running -> running when cancel_requested_at IS NULL.
+    action claim(self) -> State {
+        require self.status == Queued || self.status == Running;
+        require !self.cancel_requested;
+        Self {
+            ..self,
+            status: Running,
+        }
+    }
+
+    // beginWorkAttempt: running & !cancel_requested & attempt_count < MAX_ATTEMPTS.
+    action begin_attempt(self) -> State {
+        require self.status == Running;
+        require !self.cancel_requested;
+        require self.attempt_count < MAX_ATTEMPTS;
+        Self {
+            ..self,
+            attempt_count: self.attempt_count + 1,
+        }
+    }
+
+    // markWorkCompleted: running -> completed (unlessCancelRequested).
+    action complete(self) -> State {
+        require self.status == Running;
+        require ALLOW_COMPLETE_WHEN_CANCELLED || !self.cancel_requested;
+        Self {
+            ..self,
+            status: Completed,
+            completed_while_cancelled: self.completed_while_cancelled || self.cancel_requested,
+        }
+    }
+
+    // markWorkFailed: running -> failed (unlessCancelRequested).
+    action fail(self) -> State {
+        require self.status == Running;
+        require !self.cancel_requested;
+        Self {
+            ..self,
+            status: Failed,
+        }
+    }
+
+    // markWorkRetrying: running -> queued (unlessCancelRequested).
+    action retry(self) -> State {
+        require self.status == Running;
+        require !self.cancel_requested;
+        Self {
+            ..self,
+            status: Queued,
+        }
+    }
+
+    // Stale-head reschedule records a replacement while running, then force-completes parent.
+    action link_replacement(self) -> State {
+        require self.status == Running;
+        require !self.cancel_requested;
+        require !self.has_replacement;
+        require self.pr_lifecycle != Closed && self.pr_lifecycle != Merged;
+        Self {
+            ..self,
+            has_replacement: true,
+        }
+    }
+
+    action force_complete_rescheduled_parent(self) -> State {
+        require self.status == Running || self.status == Queued;
+        require !self.cancel_requested;
+        require self.has_replacement;
+        Self {
+            ..self,
+            status: Completed,
+        }
+    }
+
+    // Request cancellation on active work (running or queued).
+    action request_cancel(self) -> State {
+        require self.status == Queued || self.status == Running;
+        require !self.cancel_requested;
+        Self {
+            ..self,
+            cancel_requested: true,
+        }
+    }
+
+    // Finalize queued or running work to cancelled or superseded.
+    action finalize_cancelled(self) -> State {
+        require self.status == Queued || self.status == Running;
+        Self {
+            ..self,
+            status: Cancelled,
+            cancel_requested: true,
+        }
+    }
+
+    action supersede(self) -> State {
+        require self.status == Queued || self.status == Running;
+        Self {
+            ..self,
+            status: Superseded,
+            cancel_requested: true,
+        }
+    }
+
+    // Orphan recovery: markLostRunningWorkFailed / markStaleQueuedWorkFailed.
+    action mark_orphaned_failed(self) -> State {
+        require self.status == Queued || self.status == Running;
+        require !self.cancel_requested;
+        Self {
+            ..self,
+            status: Failed,
+        }
+    }
+
+    // recordReviewLifecycleObservation: monotonic observed_at, merged absorbing,
+    // tie-break merged > closed > open at equal observed_at.
+    action observe_pr_lifecycle(self, next_state: PrLifecycle, observed_at: 0..=MAX_TIME) -> State {
+        require next_state != Unknown;
+        let accepted = match self.pr_lifecycle {
+            Unknown => true,
+            Merged => false,
+            Closed => observed_at > self.pr_observed_at
+            || (observed_at == self.pr_observed_at && next_state == Merged),
+            Open => observed_at > self.pr_observed_at
+            || (
+                observed_at == self.pr_observed_at
+                && (next_state == Merged || next_state == Closed)
+            ),
+        };
+        require accepted;
+        Self {
+            ..self,
+            pr_lifecycle: next_state,
+            pr_observed_at: observed_at,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.claim(),
+            self.begin_attempt(),
+            self.complete(),
+            self.fail(),
+            self.retry(),
+            self.link_replacement(),
+            self.force_complete_rescheduled_parent(),
+            self.request_cancel(),
+            self.finalize_cancelled(),
+            self.supersede(),
+            self.mark_orphaned_failed(),
+            any lc: PrLifecycle { any t: 0..=MAX_TIME { self.observe_pr_lifecycle(lc, t), }, },
+        }
+    }
+
+    fn attempt_count_bounded(self) -> Bool {
+        self.attempt_count <= MAX_ATTEMPTS
+    }
+
+    fn never_completed_while_cancelled(self) -> Bool {
+        !self.completed_while_cancelled
+    }
+
+    fn terminal_status_absorbing(self, next: State) -> Bool {
+        self.is_terminal() ==> next.status == self.status
+    }
+
+    fn attempt_count_monotonic(self, next: State) -> Bool {
+        next.attempt_count >= self.attempt_count
+    }
+
+    fn cancel_request_sticky(self, next: State) -> Bool {
+        self.cancel_requested ==> next.cancel_requested
+    }
+
+    fn merged_lifecycle_absorbing(self, next: State) -> Bool {
+        self.pr_lifecycle == Merged ==> next.pr_lifecycle == Merged
+    }
+
+    fn pr_observed_at_monotonic(self, next: State) -> Bool {
+        self.pr_lifecycle != Unknown ==> next.pr_observed_at >= self.pr_observed_at
+    }
+
+    fn can_always_reach_terminal() -> Temporal {
+        always(possibly(|s: State| s.is_terminal()))
+    }
+}
+
+model safe {
+    const MAX_ATTEMPTS = 3;
+    const MAX_TIME = 3;
+    const ALLOW_COMPLETE_WHEN_CANCELLED = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::attempt_count_bounded,
+        State::never_completed_while_cancelled,
+    ];
+    step_properties = [
+        State::terminal_status_absorbing,
+        State::attempt_count_monotonic,
+        State::cancel_request_sticky,
+        State::merged_lifecycle_absorbing,
+        State::pr_observed_at_monotonic,
+    ];
+    deadlock = false;
+}
+
+model liveness_recovery {
+    const MAX_ATTEMPTS = 2;
+    const MAX_TIME = 2;
+    const ALLOW_COMPLETE_WHEN_CANCELLED = false;
+    init = State::init;
+    next = State::next;
+    properties = [State::can_always_reach_terminal];
+    deadlock = false;
+}
+
+model bug_complete_ignores_cancel {
+    ..safe;
+    const ALLOW_COMPLETE_WHEN_CANCELLED = true;
+    invariants = [State::never_completed_while_cancelled];
+    step_properties = [];
+    expect = invariant(State::never_completed_while_cancelled);
+}

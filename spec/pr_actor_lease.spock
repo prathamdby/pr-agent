@@ -1,0 +1,455 @@
+// Formal model of pr_actor_leases, publishOnce, operation_intents, and
+// terminal closeReviewVerdict, ported from PrActorLease.tla and extended with
+// branching-time recovery and past-time send-ordering properties.
+
+type Worker =
+    | W1
+    | W2
+    | R1
+
+type Item =
+    | I1
+    | I2
+
+type Phase =
+    | Idle
+    | Held
+    | Mutating
+    | Armed
+    | Sent
+    | Done
+
+const FENCE_ON: Bool;
+const ALLOW_EXPIRE: Bool;
+const MAX_EPOCH: Int;
+
+fn item_of(w: Worker) -> Item {
+    match w {
+        W1 => I1,
+        W2 => I2,
+        R1 => I1,
+    }
+}
+
+struct State {
+    lease_epoch: 0..=MAX_EPOCH,
+    lease_item: Option<Item>,
+    lease_expired: Bool,
+    phase: Map<Worker, Phase>,
+    held_epoch: Map<Worker, 0..=MAX_EPOCH>,
+    signal_aborted: Map<Worker, Bool>,
+    intent_mutating: Map<Item, Bool>,
+    intent_send_started: Map<Item, Bool>,
+    intent_epoch: Map<Item, 0..=MAX_EPOCH>,
+    sends: Map<Item, 0..=3>,
+    durable_epoch: 0..=MAX_EPOCH,
+    durable_item: Option<Item>,
+    stale_durable: Bool,
+    item_terminal: Map<Item, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            lease_epoch: 0,
+            lease_item: None,
+            lease_expired: true,
+            phase: {w -> Idle for w: Worker},
+            held_epoch: {w -> 0 for w: Worker},
+            signal_aborted: {w -> false for w: Worker},
+            intent_mutating: {i -> false for i: Item},
+            intent_send_started: {i -> false for i: Item},
+            intent_epoch: {i -> 0 for i: Item},
+            sends: {i -> 0 for i: Item},
+            durable_epoch: 0,
+            durable_item: None,
+            stale_durable: false,
+            item_terminal: {i -> false for i: Item},
+        }
+    }
+
+    // renewPrActorLease matches epoch and work item. It does not read expires_at.
+    fn row_owner(self, w: Worker) -> Bool {
+        self.held_epoch[w] > 0
+        && self.lease_epoch == self.held_epoch[w]
+        && self.lease_item == Some(item_of(w))
+    }
+
+    // isPrActorLeaseHeld. An expired row is not held.
+    fn held(self, w: Worker) -> Bool {
+        self.row_owner(w) && !self.lease_expired
+    }
+
+    // A pre-send marker whose arming epoch is no longer live is not in flight.
+    fn live_armed(self, i: Item) -> Bool {
+        self.lease_item == Some(i)
+        && !self.lease_expired
+        && self.lease_epoch == self.intent_epoch[i]
+    }
+
+    // One pending __mutating intent for the resource. Operation key is not part of it.
+    fn in_flight(self, i: Item) -> Bool {
+        self.intent_mutating[i] && (self.intent_send_started[i] || self.live_armed(i))
+    }
+
+    fn resource_in_flight(self) -> Bool {
+        exists i: Item {
+            self.in_flight(i)
+        }
+    }
+
+    fn lease_free(self) -> Bool {
+        self.lease_item == None || self.lease_expired
+    }
+
+    // acquirePrActorLease. One INSERT ... ON CONFLICT DO UPDATE.
+    action acquire(self, w: Worker) -> State {
+        require self.phase[w] == Idle;
+        require self.lease_free();
+        require self.lease_epoch < MAX_EPOCH;
+        let next_epoch = self.lease_epoch + 1;
+        Self {
+            ..self,
+            lease_epoch: next_epoch,
+            lease_item: Some(item_of(w)),
+            lease_expired: false,
+            phase: self.phase.update(w, Held),
+            held_epoch: self.held_epoch.update(w, next_epoch),
+        }
+    }
+
+    // TTL elapsed. The renewal bit is the model's expires_at.
+    action expire(self) -> State {
+        require ALLOW_EXPIRE;
+        require self.lease_item != None;
+        require !self.lease_expired;
+        Self {
+            ..self,
+            lease_expired: true,
+        }
+    }
+
+    // renewPrActorLease. Matches epoch and work_item_id. Does not read expires_at.
+    action renew(self, w: Worker) -> State {
+        require self.phase[w] == Held
+        || self.phase[w] == Mutating
+        || self.phase[w] == Armed
+        || self.phase[w] == Sent;
+        require self.row_owner(w);
+        require self.lease_expired;
+        Self {
+            ..self,
+            lease_expired: false,
+        }
+    }
+
+    // releasePrActorLeaseHeldByWorkItems. Clears the holder. Does not bump lease_epoch.
+    action cancel_clear(self) -> State {
+        require self.lease_item != None;
+        Self {
+            ..self,
+            lease_item: None,
+            lease_expired: true,
+        }
+    }
+
+    // startCancelObserve or a failed renew. A later poll, not the SQL clear itself.
+    action observe_loss(self, w: Worker) -> State {
+        require !self.signal_aborted[w];
+        require self.phase[w] == Held
+        || self.phase[w] == Mutating
+        || self.phase[w] == Armed
+        || self.phase[w] == Sent;
+        require !self.held(w);
+        Self {
+            ..self,
+            signal_aborted: self.signal_aborted.update(w, true),
+        }
+    }
+
+    // mergeOperationIntentDetail writes __mutating and the arming epoch before the GitHub call.
+    // The EXISTS check reads expires_at. A stale pre-send marker does not block this step.
+    action mark_mutating(self, w: Worker) -> State {
+        require self.phase[w] == Held;
+        require self.held(w);
+        require !self.resource_in_flight();
+        let item = item_of(w);
+        Self {
+            ..self,
+            intent_mutating: self.intent_mutating.update(item, true),
+            intent_send_started: self.intent_send_started.update(item, false),
+            intent_epoch: self.intent_epoch.update(item, self.held_epoch[w]),
+            phase: self.phase.update(w, Mutating),
+        }
+    }
+
+    // publishOnceBody recovers a pending in-flight intent on this resource.
+    // A pre-send marker whose arming epoch is not live is not recovered.
+    // The other work item recovers even when its operation key differs.
+    action recover_in_flight(self, w: Worker) -> State {
+        require self.phase[w] == Held;
+        require self.held(w);
+        require self.resource_in_flight();
+        Self {
+            ..self,
+            phase: self.phase.update(w, Done),
+        }
+    }
+
+    action drop_before_mutating(self, w: Worker) -> State {
+        require self.phase[w] == Held;
+        require !self.held(w);
+        Self {
+            ..self,
+            phase: self.phase.update(w, Done),
+        }
+    }
+
+    // The pre-send lease read, then the __sendStarted write, then mutate.
+    // !held releases only this attempt's unsent marker: matching arming epoch, send not started.
+    action arm(self, w: Worker) -> State {
+        require self.phase[w] == Mutating;
+        let item = item_of(w);
+        if self.held(w) {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Armed),
+                intent_send_started: self.intent_send_started.update(item, true),
+            }
+        } else {
+            let next_mutating = if self.intent_epoch[item] == self.held_epoch[w]
+            && !self.intent_send_started[item] {
+                self.intent_mutating.update(item, false)
+            } else {
+                self.intent_mutating
+            };
+            Self {
+                ..self,
+                phase: self.phase.update(w, Done),
+                intent_mutating: next_mutating,
+            }
+        }
+    }
+
+    // withPrSurfaceMutationBoundary. throwIfAborted, then the lease read, then the GitHub call.
+    // __sendStarted is already set, so !held does not clear the marker.
+    // A still-held abort does not send.
+    action abort_gate(self, w: Worker) -> State {
+        require self.phase[w] == Armed;
+        let item = item_of(w);
+        if !self.held(w) || self.signal_aborted[w] {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Done),
+            }
+        } else {
+            require self.sends[item] < 3;
+            Self {
+                ..self,
+                phase: self.phase.update(w, Sent),
+                sends: self.sends.update(item, self.sends[item] + 1),
+            }
+        }
+    }
+
+    // reconcileOperationIntent and recordPublishStep. The EXISTS lease predicate is FENCE_ON.
+    action reconcile(self, w: Worker) -> State {
+        require self.phase[w] == Sent;
+        if FENCE_ON && self.held(w) {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Done),
+                durable_epoch: self.held_epoch[w],
+                durable_item: Some(item_of(w)),
+            }
+        } else if !FENCE_ON {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Done),
+                durable_epoch: self.held_epoch[w],
+                durable_item: Some(item_of(w)),
+                stale_durable: self.stale_durable || !self.held(w),
+            }
+        } else {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Done),
+            }
+        }
+    }
+
+    // releasePrActorLease. Matches lease_epoch only. A stale epoch updates zero rows.
+    action release(self, w: Worker) -> State {
+        require self.phase[w] == Done;
+        require self.held_epoch[w] == self.lease_epoch;
+        require self.lease_item == Some(item_of(w));
+        Self {
+            ..self,
+            lease_item: None,
+            lease_expired: true,
+        }
+    }
+
+    // A review work item has reached a terminal status.
+    action mark_terminal(self, w: Worker) -> State {
+        let item = item_of(w);
+        require !self.item_terminal[item];
+        Self {
+            ..self,
+            item_terminal: self.item_terminal.update(item, true),
+        }
+    }
+
+    // closeReviewVerdict when leaseEpoch is null. The item is terminal and no
+    // worker is held or still on the leased send path.
+    action terminal_close(self, w: Worker) -> State {
+        let item = item_of(w);
+        require self.item_terminal[item];
+        require all holder: Worker {
+            !self.held(holder)
+        };
+        require all holder: Worker {
+            self.phase[holder] != Held
+            && self.phase[holder] != Mutating
+            && self.phase[holder] != Armed
+        };
+        require self.sends[I1] + self.sends[I2] == 0;
+        Self {
+            ..self,
+            intent_mutating: self.intent_mutating.update(item, true),
+            intent_send_started: self.intent_send_started.update(item, true),
+            sends: self.sends.update(item, 1),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.expire(),
+            self.cancel_clear(),
+            any w: Worker {
+                self.acquire(w),
+                self.renew(w),
+                self.observe_loss(w),
+                self.mark_mutating(w),
+                self.recover_in_flight(w),
+                self.drop_before_mutating(w),
+                self.arm(w),
+                self.abort_gate(w),
+                self.reconcile(w),
+                self.release(w),
+                self.mark_terminal(w),
+                self.terminal_close(w),
+            },
+        }
+    }
+
+    fn one_holder(self) -> Bool {
+        {w for w: Worker if self.held(w)}.len() <= 1
+    }
+
+    fn at_most_one_send_per_work_item(self) -> Bool {
+        all i: Item {
+            self.sends[i] <= 1
+        }
+    }
+
+    fn at_most_one_github_send(self) -> Bool {
+        self.sends[I1] + self.sends[I2] <= 1
+    }
+
+    fn send_implies_intent(self) -> Bool {
+        all i: Item {
+            self.sends[i] > 0 ==> self.intent_mutating[i]
+        }
+    }
+
+    fn send_implies_send_started(self) -> Bool {
+        all i: Item {
+            self.sends[i] > 0 ==> self.intent_send_started[i]
+        }
+    }
+
+    fn no_stale_durable(self) -> Bool {
+        !self.stale_durable
+    }
+
+    fn monotonic_epoch(self, next: State) -> Bool {
+        next.lease_epoch >= self.lease_epoch
+    }
+
+    fn sends_monotonic(self, next: State) -> Bool {
+        all i: Item {
+            next.sends[i] >= self.sends[i]
+        }
+    }
+
+    fn any_sent(self) -> Bool {
+        self.sends[I1] + self.sends[I2] > 0
+    }
+
+    fn any_send_started(self) -> Bool {
+        self.intent_send_started[I1] || self.intent_send_started[I2]
+    }
+
+    // Every reachable state can still free the lease slot.
+    fn lease_can_always_recover() -> Temporal {
+        always(possibly(|s: State| s.lease_free()))
+    }
+
+    // Any GitHub send happened only after send_started was recorded on that same run.
+    fn send_requires_prior_send_started() -> Temporal {
+        always(State::any_sent ==> once(State::any_send_started))
+    }
+}
+
+model safety {
+    const FENCE_ON = true;
+    const ALLOW_EXPIRE = true;
+    const MAX_EPOCH = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::one_holder,
+        State::at_most_one_send_per_work_item,
+        State::send_implies_intent,
+        State::send_implies_send_started,
+        State::no_stale_durable,
+    ];
+    step_properties = [
+        State::monotonic_epoch,
+        State::sends_monotonic,
+    ];
+    deadlock = false;
+}
+
+model exactly_once {
+    ..safety;
+    invariants = [State::at_most_one_github_send];
+    step_properties = [];
+}
+
+model supersede {
+    ..exactly_once;
+    const ALLOW_EXPIRE = false;
+}
+
+model broken_fence {
+    ..safety;
+    const FENCE_ON = false;
+    invariants = [State::no_stale_durable];
+    step_properties = [];
+    expect = invariant(State::no_stale_durable);
+}
+
+model recovery_and_history {
+    const FENCE_ON = true;
+    const ALLOW_EXPIRE = true;
+    const MAX_EPOCH = 3;
+    init = State::init;
+    next = State::next;
+    properties = [
+        State::lease_can_always_recover,
+        State::send_requires_prior_send_started,
+    ];
+    deadlock = false;
+}

@@ -1,0 +1,208 @@
+// Formal model of PR Agent own-verdict selection and GitHub review/check/status surface mapping
+// (src/agentWork/reviewVerdict.ts: closeOutcomeForCoverage, ownVerdictSurfaces,
+// githubReviewEventFromCloseOutcome).
+
+type CoverageKind =
+    | Full
+    | Partial
+
+type CheckKind =
+    | NoCheck
+    | CheckSuccess
+    | CheckNeutral
+    | CheckFailure
+
+type VerdictKind =
+    | VUnset
+    | VPublishedSuccess
+    | VPublishedNeutral
+    | VPublishedFailure
+    | VPartial
+    | VNotPublished
+    | VCancelled
+    | VCrashed
+
+type CheckRunConclusion =
+    | CRNone
+    | CRSuccess
+    | CRNeutral
+    | CRFailure
+    | CRCancelled
+    | CRActionRequired
+
+type CommitStatus =
+    | CSNone
+    | CSSuccess
+    | CSFailure
+    | CSError
+
+type ReviewEvent =
+    | RENone
+    | REApprove
+    | REComment
+    | RERequestChanges
+
+const BLOCK_APPROVE_ON_PARTIAL: Bool;
+
+struct State {
+    coverage: CoverageKind,
+    check: CheckKind,
+    verdict: VerdictKind,
+    check_run: CheckRunConclusion,
+    commit_status: CommitStatus,
+    review_event: ReviewEvent,
+}
+
+impl State {
+    action init() -> State {
+        any cov: CoverageKind,
+        chk: CheckKind {
+            State {
+                coverage: cov,
+                check: chk,
+                verdict: VUnset,
+                check_run: CRNone,
+                commit_status: CSNone,
+                review_event: RENone,
+            }
+        }
+    }
+
+    action close_from_coverage(self) -> State {
+        require self.verdict == VUnset;
+        if self.coverage == Partial {
+            if self.check == CheckFailure {
+                Self {
+                    ..self,
+                    verdict: VPublishedFailure,
+                    check_run: CRFailure,
+                    commit_status: CSFailure,
+                    review_event: RERequestChanges,
+                }
+            } else if BLOCK_APPROVE_ON_PARTIAL {
+                Self {
+                    ..self,
+                    verdict: VPartial,
+                    check_run: CRNeutral,
+                    commit_status: CSError,
+                    review_event: REComment,
+                }
+            } else {
+                Self {
+                    ..self,
+                    verdict: VPublishedSuccess,
+                    check_run: CRSuccess,
+                    commit_status: CSSuccess,
+                    review_event: REApprove,
+                }
+            }
+        } else {
+            match self.check {
+                NoCheck => Self {
+                    ..self,
+                    verdict: VNotPublished,
+                    check_run: CRActionRequired,
+                    commit_status: CSError,
+                    review_event: RENone,
+                },
+                CheckSuccess => Self {
+                    ..self,
+                    verdict: VPublishedSuccess,
+                    check_run: CRSuccess,
+                    commit_status: CSSuccess,
+                    review_event: REApprove,
+                },
+                CheckNeutral => Self {
+                    ..self,
+                    verdict: VPublishedNeutral,
+                    check_run: CRNeutral,
+                    commit_status: CSError,
+                    review_event: REComment,
+                },
+                CheckFailure => Self {
+                    ..self,
+                    verdict: VPublishedFailure,
+                    check_run: CRFailure,
+                    commit_status: CSFailure,
+                    review_event: RERequestChanges,
+                },
+            }
+        }
+    }
+
+    action close_cancelled(self) -> State {
+        require self.verdict == VUnset;
+        Self {
+            ..self,
+            verdict: VCancelled,
+            check_run: CRCancelled,
+            commit_status: CSError,
+            review_event: RENone,
+        }
+    }
+
+    action close_crashed(self) -> State {
+        require self.verdict == VUnset;
+        Self {
+            ..self,
+            verdict: VCrashed,
+            check_run: CRActionRequired,
+            commit_status: CSError,
+            review_event: RENone,
+        }
+    }
+
+    action next(self) -> State {
+        any { self.close_from_coverage(), self.close_cancelled(), self.close_crashed(), }
+    }
+
+    // Partial coverage must never produce APPROVE or a green check/status.
+    fn never_approve_partial(self) -> Bool {
+        self.coverage == Partial
+        ==> (
+            self.review_event != REApprove && self.check_run != CRSuccess
+            && self.commit_status != CSSuccess
+        )
+    }
+
+    // Blocking failure always surfaces failure across check run, commit status, and review event.
+    fn failure_surfaces_agree(self) -> Bool {
+        self.verdict == VPublishedFailure
+        ==> (
+            self.check_run == CRFailure && self.commit_status == CSFailure
+            && self.review_event == RERequestChanges
+        )
+    }
+
+    // APPROVE requires full coverage and green check.
+    fn approve_requires_full_success(self) -> Bool {
+        self.review_event == REApprove
+        ==> (self.coverage == Full && self.check == CheckSuccess && self.check_run == CRSuccess)
+    }
+
+    // Non-published outcomes (cancelled/crashed/not_published) never emit a GitHub PR review event.
+    fn non_published_never_posts_review(self) -> Bool {
+        (self.verdict == VCancelled || self.verdict == VCrashed || self.verdict == VNotPublished)
+        ==> self.review_event == RENone
+    }
+}
+
+model safe {
+    const BLOCK_APPROVE_ON_PARTIAL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_approve_partial,
+        State::failure_surfaces_agree,
+        State::approve_requires_full_success,
+        State::non_published_never_posts_review,
+    ];
+    deadlock = false;
+}
+
+model bug_approve_on_partial {
+    ..safe;
+    const BLOCK_APPROVE_ON_PARTIAL = false;
+    invariants = [State::never_approve_partial];
+    expect = invariant(State::never_approve_partial);
+}

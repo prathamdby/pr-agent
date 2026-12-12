@@ -1,0 +1,265 @@
+// Formal model of approval-gated fork PR review admission and notice publication
+// (src/agentWork/intake/workItemRepository.ts).
+
+type Head =
+    | H1
+    | H2
+
+type ApprovalState =
+    | NoneRow
+    | Awaiting
+    | Approved
+    | Withdrawn
+
+type PrState =
+    | Open
+    | Closed
+    | Merged
+
+const CHECK_WORKFLOW_FLAG: Bool;
+
+struct State {
+    pr_state: PrState,
+    approval: ApprovalState,
+    awaiting_head: Option<Head>,
+    workflow_start_admits: Bool,
+    has_review_work_item: Bool,
+    has_progress_comment: Bool,
+    awaiting_notice_published: Bool,
+    withdrawn_notice_published: Bool,
+    unauthorized_workflow_approve: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pr_state: Open,
+            approval: NoneRow,
+            awaiting_head: None,
+            workflow_start_admits: false,
+            has_review_work_item: false,
+            has_progress_comment: false,
+            awaiting_notice_published: false,
+            withdrawn_notice_published: false,
+            unauthorized_workflow_approve: false,
+        }
+    }
+
+    // insertAwaitingApproval: creates awaiting row only when no review work item exists
+    // and no approval row exists yet.
+    action insert_awaiting(self, head: Head, wf_admits: Bool) -> State {
+        require self.pr_state == Open;
+        require self.approval == NoneRow;
+        require !self.has_review_work_item;
+        Self {
+            ..self,
+            approval: Awaiting,
+            awaiting_head: Some(head),
+            workflow_start_admits: wf_admits,
+        }
+    }
+
+    // moveAwaitingHead: synchronize webhook updates awaiting head SHA.
+    action move_awaiting_head(self, head: Head) -> State {
+        require self.approval == Awaiting;
+        require self.pr_state == Open;
+        Self {
+            ..self,
+            awaiting_head: Some(head),
+        }
+    }
+
+    // approveAwaiting(by = "workflow_run"): requires matching head AND workflow_start_admits.
+    action approve_by_workflow_run(self, head: Head) -> State {
+        require self.approval == Awaiting;
+        require self.awaiting_head == Some(head);
+        require !CHECK_WORKFLOW_FLAG || self.workflow_start_admits;
+        Self {
+            ..self,
+            approval: Approved,
+            has_review_work_item: true,
+            unauthorized_workflow_approve:
+                self.unauthorized_workflow_approve || !self.workflow_start_admits,
+        }
+    }
+
+    // approveAwaiting(by = "pull_request_review" | "slash"): does not need workflow_start_admits.
+    action approve_by_maintainer(self) -> State {
+        require self.approval == Awaiting;
+        Self {
+            ..self,
+            approval: Approved,
+            has_review_work_item: true,
+        }
+    }
+
+    // Direct trusted auto-review enqueue (non-fork: no awaiting approval row).
+    action enqueue_direct_review(self) -> State {
+        require self.pr_state == Open;
+        require self.approval == NoneRow;
+        require !self.has_review_work_item;
+        Self {
+            ..self,
+            has_review_work_item: true,
+        }
+    }
+
+    // Slash /review command: creates review work item and atomically approves awaiting row
+    // (src/agentWork/intake/slashIntake.ts: approveAwaiting(client, resourceKey, "slash")).
+    action slash_review(self) -> State {
+        require self.pr_state == Open;
+        require !self.has_review_work_item;
+        let next_approval = if self.approval == Awaiting { Approved } else { self.approval };
+        Self {
+            ..self,
+            approval: next_approval,
+            has_review_work_item: true,
+        }
+    }
+
+    // Progress comment published for a review work item.
+    action publish_progress_comment(self) -> State {
+        require self.has_review_work_item;
+        require !self.has_progress_comment;
+        Self {
+            ..self,
+            has_progress_comment: true,
+        }
+    }
+
+    // PR closes or merges; withdrawAwaiting transitions awaiting -> withdrawn.
+    action close_pr(self) -> State {
+        require self.pr_state == Open;
+        let next_approval = if self.approval == Awaiting { Withdrawn } else { self.approval };
+        Self {
+            ..self,
+            pr_state: Closed,
+            approval: next_approval,
+        }
+    }
+
+    action merge_pr(self) -> State {
+        require self.pr_state != Merged;
+        let next_approval = if self.approval == Awaiting { Withdrawn } else { self.approval };
+        Self {
+            ..self,
+            pr_state: Merged,
+            approval: next_approval,
+        }
+    }
+
+    action reopen_pr(self) -> State {
+        require self.pr_state == Closed;
+        Self {
+            ..self,
+            pr_state: Open,
+        }
+    }
+
+    // canPublishApprovalNotice("awaiting"): state == awaiting && !has_progress_comment.
+    action publish_awaiting_notice(self) -> State {
+        require self.approval == Awaiting;
+        require !self.has_progress_comment;
+        require !self.awaiting_notice_published;
+        Self {
+            ..self,
+            awaiting_notice_published: true,
+        }
+    }
+
+    // canPublishApprovalNotice("withdrawn"): state == withdrawn && !has_progress_comment
+    // && pr_state in {Closed, Merged}.
+    action publish_withdrawn_notice(self) -> State {
+        require self.approval == Withdrawn;
+        require !self.has_progress_comment;
+        require self.pr_state == Closed || self.pr_state == Merged;
+        require !self.withdrawn_notice_published;
+        Self {
+            ..self,
+            withdrawn_notice_published: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any h: Head {
+                self.insert_awaiting(h, true),
+                self.insert_awaiting(h, false),
+                self.move_awaiting_head(h),
+                self.approve_by_workflow_run(h),
+            },
+            self.approve_by_maintainer(),
+            self.enqueue_direct_review(),
+            self.slash_review(),
+            self.publish_progress_comment(),
+            self.close_pr(),
+            self.merge_pr(),
+            self.reopen_pr(),
+            self.publish_awaiting_notice(),
+            self.publish_withdrawn_notice(),
+        }
+    }
+
+    fn no_unauthorized_workflow_approve(self) -> Bool {
+        !self.unauthorized_workflow_approve
+    }
+
+    fn awaiting_never_coexists_with_review(self) -> Bool {
+        self.approval == Awaiting ==> !self.has_progress_comment
+    }
+
+    fn approved_implies_review_admitted(self) -> Bool {
+        self.approval == Approved ==> self.has_review_work_item
+    }
+
+    fn approved_is_absorbing(self, next: State) -> Bool {
+        self.approval == Approved ==> next.approval == Approved
+    }
+
+    fn merged_is_absorbing(self, next: State) -> Bool {
+        self.pr_state == Merged ==> next.pr_state == Merged
+    }
+
+    fn withdrawn_notice_had_closed_or_merged() -> Temporal {
+        always(
+            State::has_withdrawn_notice
+            ==> once(|s: State| s.pr_state == Closed || s.pr_state == Merged),
+        )
+    }
+
+    fn has_withdrawn_notice(self) -> Bool {
+        self.withdrawn_notice_published
+    }
+}
+
+model safe {
+    const CHECK_WORKFLOW_FLAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_unauthorized_workflow_approve,
+        State::awaiting_never_coexists_with_review,
+        State::approved_implies_review_admitted,
+    ];
+    step_properties = [
+        State::approved_is_absorbing,
+        State::merged_is_absorbing,
+    ];
+    deadlock = false;
+}
+
+model history {
+    const CHECK_WORKFLOW_FLAG = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::withdrawn_notice_had_closed_or_merged];
+    deadlock = false;
+}
+
+model bug_workflow_ignores_flag {
+    ..safe;
+    const CHECK_WORKFLOW_FLAG = false;
+    invariants = [State::no_unauthorized_workflow_approve];
+    step_properties = [];
+    expect = invariant(State::no_unauthorized_workflow_approve);
+}

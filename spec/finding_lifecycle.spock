@@ -1,0 +1,187 @@
+// Formal model of finding reconciliation and overlap disambiguation
+// (src/review/findingLifecycle.ts: reconcileObservation).
+
+type Completeness =
+    | Complete
+    | Incomplete
+
+type CandidateState =
+    | NoCandidate
+    | OpenThread
+    | OpenSummary
+    | ResolvedFixed
+    | ResolvedDismissed
+
+type StepOutcome =
+    | Pending
+    | AskedQuestion
+    | PostThread
+    | ReopenThread
+    | PromoteSummary
+    | Reaffirm
+    | SuppressedDismissed
+    | SummaryOnlyIncomplete
+    | SummaryOnlyUnanswered
+    | Rejected
+
+const GATE_ON_COMPLETENESS: Bool;
+
+struct State {
+    completeness: Completeness,
+    candidate: CandidateState,
+    overlap_rounds_left: Int,
+    outcome: StepOutcome,
+}
+
+impl State {
+    action init() -> State {
+        any comp: Completeness,
+        cand: CandidateState {
+            State { completeness: comp, candidate: cand, overlap_rounds_left: 1, outcome: Pending, }
+        }
+    }
+
+    // Agent submits relation = "new" (answers no candidate).
+    action submit_new(self) -> State {
+        require self.outcome == Pending || self.outcome == AskedQuestion;
+        if GATE_ON_COMPLETENESS && self.completeness == Incomplete {
+            Self {
+                ..self,
+                outcome: SummaryOnlyIncomplete,
+            }
+        } else if self.candidate != NoCandidate {
+            if self.overlap_rounds_left > 0 {
+                Self {
+                    ..self,
+                    overlap_rounds_left: self.overlap_rounds_left - 1,
+                    outcome: AskedQuestion,
+                }
+            } else {
+                Self {
+                    ..self,
+                    outcome: SummaryOnlyUnanswered,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                outcome: PostThread,
+            }
+        }
+    }
+
+    // Agent submits relation = "distinct_from" or "uncertain" covering the candidate.
+    action submit_distinct(self) -> State {
+        require self.outcome == Pending || self.outcome == AskedQuestion;
+        if self.candidate == NoCandidate {
+            Self {
+                ..self,
+                outcome: Rejected,
+            }
+        } else if GATE_ON_COMPLETENESS && self.completeness == Incomplete {
+            Self {
+                ..self,
+                outcome: SummaryOnlyIncomplete,
+            }
+        } else {
+            Self {
+                ..self,
+                outcome: PostThread,
+            }
+        }
+    }
+
+    // Agent submits relation = "continues" targeting the candidate.
+    action submit_continues(self) -> State {
+        require self.outcome == Pending || self.outcome == AskedQuestion;
+        match self.candidate {
+            NoCandidate => Self {
+                ..self,
+                outcome: Rejected,
+            },
+            OpenThread => Self {
+                ..self,
+                outcome: Reaffirm,
+            },
+            OpenSummary => {
+                let next_out = if !GATE_ON_COMPLETENESS || self.completeness == Complete {
+                    PromoteSummary
+                } else {
+                    Reaffirm
+                };
+                Self {
+                    ..self,
+                    outcome: next_out,
+                }
+            },
+            ResolvedFixed => {
+                let next_out = if !GATE_ON_COMPLETENESS || self.completeness == Complete {
+                    ReopenThread
+                } else {
+                    SummaryOnlyIncomplete
+                };
+                Self {
+                    ..self,
+                    outcome: next_out,
+                }
+            },
+            ResolvedDismissed => Self {
+                ..self,
+                outcome: SuppressedDismissed,
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any { self.submit_new(), self.submit_distinct(), self.submit_continues(), }
+    }
+
+    // Never post, reopen, or promote a thread when inventory is incomplete.
+    fn no_thread_mutation_on_incomplete(self) -> Bool {
+        self.completeness == Incomplete
+        ==> (
+            self.outcome != PostThread && self.outcome != ReopenThread
+            && self.outcome != PromoteSummary
+        )
+    }
+
+    // Overlap rounds budget never goes negative.
+    fn rounds_non_negative(self) -> Bool {
+        self.overlap_rounds_left >= 0
+    }
+
+    // Continuing a dismissed finding never creates a thread or reaffirms.
+    fn dismissed_never_reopened(self) -> Bool {
+        self.candidate == ResolvedDismissed
+        ==> (
+            self.outcome != ReopenThread && self.outcome != Reaffirm
+            && self.outcome != PromoteSummary
+        )
+    }
+
+    // Terminal outcomes are absorbing.
+    fn terminal_absorbing(self, next: State) -> Bool {
+        (self.outcome != Pending && self.outcome != AskedQuestion) ==> next.outcome == self.outcome
+    }
+}
+
+model safe {
+    const GATE_ON_COMPLETENESS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_thread_mutation_on_incomplete,
+        State::rounds_non_negative,
+        State::dismissed_never_reopened,
+    ];
+    step_properties = [State::terminal_absorbing];
+    deadlock = false;
+}
+
+model bug_post_on_incomplete {
+    ..safe;
+    const GATE_ON_COMPLETENESS = false;
+    invariants = [State::no_thread_mutation_on_incomplete];
+    step_properties = [];
+    expect = invariant(State::no_thread_mutation_on_incomplete);
+}

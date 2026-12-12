@@ -1,0 +1,300 @@
+// Formal model of publishOnce and operation_intents crash recovery
+// (src/agentWork/publishOnce.ts, src/agentWork/operationIntentRepository.ts).
+
+type IntentStatus =
+    | Absent
+    | Pending
+    | Reconciled
+    | Failed
+    | OutcomeUnknown
+
+type CallerKind =
+    | Typed
+    | Void
+
+const ALLOW_REMUTATE_ON_UNKNOWN: Bool;
+const CALLER_KIND: CallerKind;
+
+struct State {
+    status: IntentStatus,
+    mutating: Bool,
+    send_started: Bool,
+    has_result: Bool,
+    terminal_unknown: Bool,
+    publish_record_exists: Bool,
+    remote_accepted: 0..=2,
+    mutate_calls: 0..=4,
+    in_mutate: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: Absent,
+            mutating: false,
+            send_started: false,
+            has_result: false,
+            terminal_unknown: false,
+            publish_record_exists: false,
+            remote_accepted: 0,
+            mutate_calls: 0,
+            in_mutate: false,
+        }
+    }
+
+    // persistOperationIntent creates a pending row when absent.
+    action persist_intent(self) -> State {
+        require self.status == Absent;
+        require !self.in_mutate;
+        Self {
+            ..self,
+            status: Pending,
+        }
+    }
+
+    // Normal publishOnce path: persist -> mark __mutating -> mark __sendStarted -> call mutate().
+    // Allowed from Pending (not already mutating, no stashed result) or Failed (known non-acceptance).
+    action start_mutation(self) -> State {
+        require !self.in_mutate;
+        require !self.has_result;
+        require !self.terminal_unknown;
+        require !self.mutating;
+        require self.mutate_calls < 4;
+        require self.status == Pending
+        || self.status == Failed
+        || (ALLOW_REMUTATE_ON_UNKNOWN && self.status == OutcomeUnknown);
+        Self {
+            ..self,
+            status: Pending,
+            mutating: true,
+            send_started: true,
+            in_mutate: true,
+            mutate_calls: self.mutate_calls + 1,
+        }
+    }
+
+    // Remote provider accepts the mutation, __result is stashed, and intent reconciles.
+    action mutate_accept_and_reconcile(self) -> State {
+        require self.in_mutate;
+        require self.remote_accepted < 2;
+        Self {
+            ..self,
+            in_mutate: false,
+            mutating: true,
+            has_result: true,
+            status: Reconciled,
+            remote_accepted: self.remote_accepted + 1,
+            publish_record_exists: true,
+        }
+    }
+
+    // Crash after remote provider accepted the mutation, before __result is stashed.
+    action crash_after_remote_accept(self) -> State {
+        require self.in_mutate;
+        require self.remote_accepted < 2;
+        Self {
+            ..self,
+            in_mutate: false,
+            remote_accepted: self.remote_accepted + 1,
+        }
+    }
+
+    // Crash after __sendStarted, before remote provider accepted.
+    action crash_before_remote_accept(self) -> State {
+        require self.in_mutate;
+        Self {
+            ..self,
+            in_mutate: false,
+        }
+    }
+
+    // Provider proved non-acceptance (e.g. 4xx validation or pre-send error): marks failed.
+    action mutate_known_no_acceptance(self) -> State {
+        require self.in_mutate;
+        Self {
+            ..self,
+            in_mutate: false,
+            mutating: false,
+            send_started: false,
+            status: Failed,
+        }
+    }
+
+    // Unknown error (timeout/5xx) after possible remote acceptance.
+    action mutate_unknown_error(self) -> State {
+        require self.in_mutate;
+        require self.remote_accepted < 2;
+        any {
+            Self {
+                ..self,
+                in_mutate: false,
+                mutating: false,
+                status: OutcomeUnknown,
+                remote_accepted: self.remote_accepted + 1,
+            },
+            Self {
+                ..self,
+                in_mutate: false,
+                mutating: false,
+                status: OutcomeUnknown,
+            },
+        }
+    }
+
+    // Recovery finds exact remote evidence (e.g. operation-intent marker on GitHub).
+    action recover_by_exact_evidence(self) -> State {
+        require !self.in_mutate;
+        require !self.terminal_unknown;
+        require self.remote_accepted > 0;
+        require self.status == OutcomeUnknown
+        || (self.status == Pending && self.mutating && !self.has_result);
+        Self {
+            ..self,
+            status: Reconciled,
+            has_result: true,
+        }
+    }
+
+    // Void callers may reconcile from a completed publish_record without remutating.
+    action recover_void_from_publish_record(self) -> State {
+        require CALLER_KIND == Void;
+        require !self.in_mutate;
+        require !self.terminal_unknown;
+        require self.publish_record_exists;
+        require self.status == OutcomeUnknown
+        || (self.status == Pending && self.mutating && !self.has_result);
+        Self {
+            ..self,
+            status: Reconciled,
+            has_result: true,
+        }
+    }
+
+    // Recovery cannot prove remote presence: fail closed as terminal outcome_unknown.
+    action fail_closed_unknown(self) -> State {
+        require !self.in_mutate;
+        require !self.terminal_unknown;
+        require self.status == OutcomeUnknown
+        || (self.status == Pending && self.mutating && !self.has_result);
+        Self {
+            ..self,
+            status: OutcomeUnknown,
+            mutating: false,
+            terminal_unknown: true,
+        }
+    }
+
+    // Retry sees stashed __result and returns without remutating.
+    action return_stashed_result(self) -> State {
+        require !self.in_mutate;
+        require self.has_result;
+        Self {
+            ..self,
+            status: Reconciled,
+        }
+    }
+
+    // External publish_record written independently after remote accept.
+    action record_publish_after_accept(self) -> State {
+        require !self.in_mutate;
+        require self.remote_accepted > 0;
+        require !self.publish_record_exists;
+        Self {
+            ..self,
+            publish_record_exists: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.persist_intent(),
+            self.start_mutation(),
+            self.mutate_accept_and_reconcile(),
+            self.crash_after_remote_accept(),
+            self.crash_before_remote_accept(),
+            self.mutate_known_no_acceptance(),
+            self.mutate_unknown_error(),
+            self.recover_by_exact_evidence(),
+            self.recover_void_from_publish_record(),
+            self.fail_closed_unknown(),
+            self.return_stashed_result(),
+            self.record_publish_after_accept(),
+        }
+    }
+
+    fn at_most_one_remote_acceptance(self) -> Bool {
+        self.remote_accepted <= 1
+    }
+
+    fn reconciled_has_remote_evidence(self) -> Bool {
+        self.status == Reconciled ==> self.remote_accepted == 1
+    }
+
+    fn publish_record_implies_remote_accept(self) -> Bool {
+        self.publish_record_exists ==> self.remote_accepted >= 1
+    }
+
+    fn reconciled_never_reverts(self, next: State) -> Bool {
+        self.status == Reconciled ==> next.status == Reconciled
+    }
+
+    fn terminal_unknown_never_remutates(self, next: State) -> Bool {
+        self.terminal_unknown ==> (next.mutate_calls == self.mutate_calls && next.terminal_unknown)
+    }
+
+    fn stashed_result_never_remutates(self, next: State) -> Bool {
+        self.has_result ==> next.mutate_calls == self.mutate_calls
+    }
+
+    fn reconciled_was_preceded_by_send() -> Temporal {
+        always(State::is_reconciled ==> once(State::has_sent))
+    }
+
+    fn is_reconciled(self) -> Bool {
+        self.status == Reconciled
+    }
+
+    fn has_sent(self) -> Bool {
+        self.send_started
+    }
+}
+
+model typed_safe {
+    const ALLOW_REMUTATE_ON_UNKNOWN = false;
+    const CALLER_KIND = Typed;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::at_most_one_remote_acceptance,
+        State::reconciled_has_remote_evidence,
+        State::publish_record_implies_remote_accept,
+    ];
+    step_properties = [
+        State::reconciled_never_reverts,
+        State::terminal_unknown_never_remutates,
+        State::stashed_result_never_remutates,
+    ];
+    deadlock = false;
+}
+
+model void_safe {
+    ..typed_safe;
+    const CALLER_KIND = Void;
+}
+
+model history_check {
+    const ALLOW_REMUTATE_ON_UNKNOWN = false;
+    const CALLER_KIND = Typed;
+    init = State::init;
+    next = State::next;
+    properties = [State::reconciled_was_preceded_by_send];
+    deadlock = false;
+}
+
+model bug_remutate_on_unknown {
+    ..typed_safe;
+    const ALLOW_REMUTATE_ON_UNKNOWN = true;
+    invariants = [State::at_most_one_remote_acceptance];
+    step_properties = [];
+    expect = invariant(State::at_most_one_remote_acceptance);
+}
