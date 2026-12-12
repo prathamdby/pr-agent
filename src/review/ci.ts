@@ -26,6 +26,7 @@ import {
   VERIFICATION_FAILURE_START,
   VERIFICATION_FAILURE_TEXT,
 } from "../settings/index.ts";
+import { isRecord } from "../util/typeGuards.ts";
 import { redactReviewText } from "./findingPipeline.ts";
 import { parseEmbeddedJsonObject } from "./repoPolicy.ts";
 
@@ -943,12 +944,14 @@ export function injectVerificationFailureIntoCiCell(body: string, block: string)
   return body.replace(CI_SUMMARY_CELL_END, `${block}${CI_SUMMARY_CELL_END}`);
 }
 
+const CI_SUMMARY_NAME_MAX_CHARS = 200;
+
 export const ciSummaryLlmSchema = v.object({
   headline: v.pipe(v.string(), v.minLength(1), v.maxLength(REVIEW_CI_SUMMARY_HEADLINE_MAX_CHARS)),
   failures: v.pipe(
     v.array(
       v.object({
-        name: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+        name: v.pipe(v.string(), v.minLength(1), v.maxLength(CI_SUMMARY_NAME_MAX_CHARS)),
         reason: v.pipe(v.string(), v.minLength(1), v.maxLength(REVIEW_CI_SUMMARY_REASON_MAX_CHARS)),
         fixHint: v.pipe(
           v.string(),
@@ -1186,6 +1189,54 @@ export type CiAuthorInput = {
 
 export type CiSummaryAuthor = (input: CiAuthorInput) => Promise<CiSummaryLlmFields | null>;
 
+function clampCiSummaryProse(value: string, maxChars: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const limit = Math.max(1, maxChars - 1);
+  let slice = trimmed.slice(0, limit);
+  const lastCode = slice.charCodeAt(slice.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    slice = slice.slice(0, -1);
+  }
+  const minBoundary = Math.floor(limit * 0.6);
+  const spaceIndex = slice.lastIndexOf(" ");
+  if (spaceIndex >= minBoundary) {
+    slice = slice.slice(0, spaceIndex);
+  }
+  const clean = slice.replace(/[\s,;:-]+$/, "");
+  return `${clean.length > 0 ? clean : trimmed.slice(0, limit)}…`;
+}
+
+function clampCiSummaryLlmCandidate(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const normalized: Record<string, unknown> = { ...value };
+  if (typeof normalized.headline === "string") {
+    normalized.headline = clampCiSummaryProse(
+      normalized.headline,
+      REVIEW_CI_SUMMARY_HEADLINE_MAX_CHARS,
+    );
+  }
+  if (Array.isArray(normalized.failures)) {
+    normalized.failures = normalized.failures
+      .slice(0, REVIEW_CI_SUMMARY_MAX_FAILURES)
+      .map((entry) => {
+        if (!isRecord(entry)) return entry;
+        const item: Record<string, unknown> = { ...entry };
+        if (typeof item.name === "string") {
+          item.name = clampCiSummaryProse(item.name, CI_SUMMARY_NAME_MAX_CHARS);
+        }
+        if (typeof item.reason === "string") {
+          item.reason = clampCiSummaryProse(item.reason, REVIEW_CI_SUMMARY_REASON_MAX_CHARS);
+        }
+        if (typeof item.fixHint === "string") {
+          item.fixHint = clampCiSummaryProse(item.fixHint, REVIEW_CI_SUMMARY_FIX_HINT_MAX_CHARS);
+        }
+        return item;
+      });
+  }
+  return normalized;
+}
+
 export function parseCiSummaryLlmText(text: string): CiSummaryLlmFields {
   const value = parseEmbeddedJsonObject(text);
   if (value === undefined) {
@@ -1195,7 +1246,7 @@ export function parseCiSummaryLlmText(text: string): CiSummaryLlmFields {
       message: "CI summary LLM response contained no JSON object",
     });
   }
-  return v.parse(ciSummaryLlmSchema, value);
+  return v.parse(ciSummaryLlmSchema, clampCiSummaryLlmCandidate(value));
 }
 
 export function mergeCiSummaryWithFacts(input: CiAuthorInput, llm: CiSummaryLlmFields): CiSummary {
@@ -1207,12 +1258,16 @@ export function mergeCiSummaryWithFacts(input: CiAuthorInput, llm: CiSummaryLlmF
       const match = byName.get(check.name);
       failures.push({
         name: check.name,
-        reason: redactReviewText(
-          match?.reason ?? "Check failed; see the linked job logs for details.",
+        reason: clampCiSummaryProse(
+          redactReviewText(match?.reason ?? "Check failed; see the linked job logs for details."),
+          REVIEW_CI_SUMMARY_REASON_MAX_CHARS,
         ),
-        fixHint: redactReviewText(
-          match?.fixHint ??
-            `Inspect the failing “${check.name}” check, fix the error, and re-push.`,
+        fixHint: clampCiSummaryProse(
+          redactReviewText(
+            match?.fixHint ??
+              `Inspect the failing “${check.name}” check, fix the error, and re-push.`,
+          ),
+          REVIEW_CI_SUMMARY_FIX_HINT_MAX_CHARS,
         ),
         url: check.url,
       });
@@ -1226,7 +1281,10 @@ export function mergeCiSummaryWithFacts(input: CiAuthorInput, llm: CiSummaryLlmF
         ? "⏳ CI still running"
         : input.status === "none"
           ? "No CI checks on this head"
-          : redactReviewText(llm.headline);
+          : clampCiSummaryProse(
+              redactReviewText(llm.headline),
+              REVIEW_CI_SUMMARY_HEADLINE_MAX_CHARS,
+            );
 
   return { status: input.status, headline, failures };
 }

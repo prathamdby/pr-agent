@@ -299,6 +299,45 @@ describe("ciSummarySchema and author prompt", () => {
     });
   });
 
+  it("clamps oversized headline, reason, fixHint, and extra failures instead of failing parse", () => {
+    const longHeadline = `❌ CI failing — ${"unit tests failed on checkout ".repeat(15)}`;
+    const longReason = `AssertionError: ${"expected status 200 but received 500 ".repeat(20)}`;
+    const longFixHint = `Inspect the failing handler and ${"update the retry logic ".repeat(20)}`;
+    const fields = parseCiSummaryLlmText(
+      JSON.stringify({
+        headline: longHeadline,
+        failures: [
+          { name: "unit", reason: longReason, fixHint: longFixHint },
+          { name: "lint", reason: "oxfmt failed", fixHint: "Run oxfmt." },
+          { name: "typecheck", reason: "ts error", fixHint: "Fix type." },
+          { name: "extra", reason: "dropped beyond cap", fixHint: "Should be trimmed." },
+        ],
+      }),
+    );
+    expect(fields.headline.length).toBeLessThanOrEqual(240);
+    expect(fields.headline.endsWith("…")).toBe(true);
+    expect(fields.failures).toHaveLength(3);
+    expect(fields.failures[0]?.reason.length).toBeLessThanOrEqual(400);
+    expect(fields.failures[0]?.reason.endsWith("…")).toBe(true);
+    expect(fields.failures[0]?.fixHint.length).toBeLessThanOrEqual(280);
+    expect(fields.failures[0]?.fixHint.endsWith("…")).toBe(true);
+  });
+
+  it("still rejects blank or non-string required CI summary fields", () => {
+    expect(() =>
+      parseCiSummaryLlmText(JSON.stringify({ headline: "   ", failures: [] })),
+    ).toThrow();
+    expect(() =>
+      parseCiSummaryLlmText(
+        JSON.stringify({
+          headline: "❌ CI failing",
+          failures: [{ name: "unit", reason: "   ", fixHint: "Fix it." }],
+        }),
+      ),
+    ).toThrow();
+    expect(() => parseCiSummaryLlmText(JSON.stringify({ headline: 123, failures: [] }))).toThrow();
+  });
+
   it("throws when model text has no JSON object", () => {
     expect(() => parseCiSummaryLlmText("sorry, no structured output")).toThrow(/no JSON object/i);
   });
