@@ -62,6 +62,7 @@ export function segmentsExcluding(
   endLine: number,
   excluded?: readonly number[],
 ): [number, number][] {
+  if (startLine > endLine) return [];
   if (!excluded || excluded.length === 0) return [[startLine, endLine]];
   const sorted = [...new Set(excluded)]
     .filter((line) => line >= startLine && line <= endLine)
