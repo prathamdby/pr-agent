@@ -16,7 +16,6 @@ coverage
 **/*.md
 
 .DS_Store
-.cursor
 .vscode
 .idea
 *.log

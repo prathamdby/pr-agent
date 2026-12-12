@@ -82,7 +82,7 @@ Review resolves only a proven duplicate. When two open bot threads report the sa
 
 ## Recovery
 
-Recovery is part of review. It is not another feature switch. A restart can reuse a validated brief or report. Evidence is read again. Publication uses the normal gates. It does not restore a transcript. Details are in [configuration.md](configuration.md).
+Recovery is part of review. It is not another feature switch. A restart does not reuse a saved brief or report. Publication uses the normal gates. It does not restore a transcript. Details are in [configuration.md](configuration.md).
 
 Recovering a run does not spend another attempt unless the app starts another work attempt. An interrupted work attempt still counts. A previously failed run is not reopened by itself.
 
@@ -92,4 +92,4 @@ A replacement review owns the progress comment. A late tick from the earlier run
 
 If a stale review fails before it hands off its replacement, that pending replacement is cancelled even when it has just started or a delivery races the abort. A replacement that was handed off stays. An unconfirmed cancellation is logged as an error. Retrying a stale review keeps changes already saved on its replacement.
 
-Describe, verification, and triage share a bounded repair when a submit fails validation. If a repair hits its tool budget without submitting, the last validation error is kept for the next repair and for the final diagnostic. Ask is a direct session. Session computation stays in memory. Durable work and publication recovery stay on work items, operation intents, and publish records. A validated review artifact is a separate store for structured output. It is not a saved session.
+Describe, verification, and triage share a bounded repair when a submit fails validation. If a repair hits its tool budget without submitting, the last validation error is kept for the next repair and for the final diagnostic. Ask is a direct session. Session computation stays in memory. Durable work and publication recovery stay on work items, operation intents, and publish records. There is no separate store of review briefs or reports. Migration 037's `review_run_artifacts` table stays for compatibility and is not read or written.

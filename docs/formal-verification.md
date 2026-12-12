@@ -27,7 +27,7 @@ npm run check:spock
 | `spec/evidence_ledger.spock`          | Review evidence line-range coverage and atomic descriptor revalidation                         | `safe`, `bug_unatomized_revalidation`                                         |
 | `spec/review_verdict.spock`           | Own-verdict coverage outcomes and GitHub check, commit status, and review event surfaces       | `safe`, `bug_approve_on_partial`                                              |
 
-Each spec includes at least one negative `expect = invariant(...)` model to verify that weakening a protocol guard produces a real counterexample.
+Each behavioural spec includes at least one negative `expect = invariant(...)` model. That model checks that weakening a protocol guard produces a real counterexample. `spec/pr_actor_lease_proof.spock` is the unbounded proof, not a negative model.
 
 Format specs after editing:
 

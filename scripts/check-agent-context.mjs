@@ -181,10 +181,7 @@ checkBudget("CLAUDE.md", CLAUDE_BUDGET);
 checkBudget("CONTEXT.md", CONTEXT_BUDGET);
 for (const rel of AGENT_DOC_PAGES) checkBudget(rel, AGENT_DOC_BUDGET);
 checkBudget("site/AGENTS.md", SITE_AGENTS_BUDGET);
-for (const rel of [
-  ...walkFiles(path.join(ROOT, "skills"), (name) => name === "SKILL.md"),
-  ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name === "SKILL.md"),
-]) {
+for (const rel of walkFiles(path.join(ROOT, "skills"), (name) => name === "SKILL.md")) {
   checkBudget(rel, SKILL_BUDGET);
 }
 
@@ -269,7 +266,6 @@ const markdownDocs = new Set([
   ...rootMarkdown(),
   ...walkFiles(path.join(ROOT, "docs"), (name) => name.endsWith(".md")),
   ...walkFiles(path.join(ROOT, "skills"), (name) => name.endsWith(".md")),
-  ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name.endsWith(".md")),
   ...walkFiles(path.join(ROOT, "site"), (name) => name.endsWith(".md")),
 ]);
 for (const rel of markdownDocs) linkTargets(rel, readIfExists(rel));
@@ -478,7 +474,6 @@ function checkEmDashes() {
     ...walkFiles(path.join(ROOT, "docs"), (name) => name.endsWith(".md")),
     ...["site/AGENTS.md", "site/CLAUDE.md"].filter(exists),
     ...walkFiles(path.join(ROOT, "skills"), (name) => name.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, ".cursor", "skills"), (name) => name.endsWith(".md")),
   ]);
   for (const rel of files) {
     const count = readIfExists(rel).matchAll(new RegExp(EM_DASH, "g")).toArray().length;

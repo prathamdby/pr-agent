@@ -393,12 +393,10 @@ Agent sessions keep computation in memory. Retries start fresh sessions; saved
 work and publication evidence still protect recovery. Unused encrypted session
 snapshots and phase checkpoints are removed by migration 036.
 
-Review recovery stores redacted structured briefs, reports, publication
-plans, and summary inputs on your infrastructure. Finding details, fix directions,
-and suggested code can contain code excerpts. It does not retain raw checkout
-files, prompts, reasoning, or transcripts. Migration 037 adds this separate store.
-Work-item retention deletes its rows. Disabling scheduled retention leaves the
-rows.
+Review retries restart in memory. GitHub writes are reconciled from publish
+records and operation intents. Workers do not read or write the historical
+`review_run_artifacts` table from migration 037. Work-item retention still
+cascades leftover rows. Disabling scheduled retention leaves those rows.
 
 | Topic         | Rule                                                                                                                              |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -446,5 +444,6 @@ Env catalog: [docs/configuration.md](docs/configuration.md).
 | [Topology](docs/topology.md)                         | Web, worker, and Postgres              |
 | [Queue runbook](docs/agent-work-ops.md)              | Inspect and recover a stuck run        |
 | [Development](docs/development.md)                   | Where to change the code               |
+| [Formal verification](docs/formal-verification.md)   | Spock specs and the fuzz harness       |
 | [Feature map](docs/feature-map.md)                   | Generated queue and executor map       |
 | [Domain terms](CONTEXT.md)                           | Product vocabulary                     |
