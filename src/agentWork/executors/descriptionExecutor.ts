@@ -86,6 +86,7 @@ export function createDescriptionWorkExecution({
       return env.withAdmittedRepositoryView(
         {
           repositorySizeKb: payload.repositorySizeKb,
+          includePolicySnapshot: false,
         },
         async (repositoryView) => {
           const result = await runFullPrDescription({

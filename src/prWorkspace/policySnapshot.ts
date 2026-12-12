@@ -47,6 +47,7 @@ export type PolicySnapshot =
       readonly drops: readonly PolicySnapshotDrop[];
     }
   | { readonly kind: "absent"; readonly baseSha: string }
+  | { readonly kind: "skipped" }
   | {
       readonly kind: "unavailable";
       readonly reason: PolicySnapshotUnavailableReason;

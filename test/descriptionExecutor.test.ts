@@ -219,6 +219,11 @@ describe("description work definition", () => {
       kind: "completed",
       degradation: ["publish_not_completed"],
     });
+    expect(mocks.withPrRepositoryView).toHaveBeenCalledWith(
+      expect.objectContaining({ includePolicySnapshot: false }),
+      expect.any(Function),
+    );
+    expect(mocks.withPrRepositoryView.mock.calls[0]?.[0]?.baseSha).toBeUndefined();
   });
 
   it("posts the failure comment when an automatic description is not published", async () => {

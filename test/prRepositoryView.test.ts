@@ -77,6 +77,7 @@ vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
     prFiles: ListPullRequestFilesResult;
     repositorySizeKb?: number;
     baseSha?: string;
+    includePolicySnapshot?: boolean;
   }) => {
     state.prepareCalls += 1;
     if (state.failNext) {
@@ -92,20 +93,23 @@ vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
     const checkoutPaths = new Set(changedFiles.map((file) => file.path));
     return {
       agentCwd: "/tmp/x",
-      policySnapshot: prepParams.baseSha
-        ? {
-            kind: "ok" as const,
-            baseSha: prepParams.baseSha,
-            files: [
-              {
-                path: ".pr-agent/rules.mdc",
-                blobSha: prepParams.baseSha,
-                body: "base",
-              },
-            ],
-            drops: [],
-          }
-        : { kind: "unavailable" as const, reason: "missing_base_sha" as const },
+      policySnapshot:
+        prepParams.includePolicySnapshot === false
+          ? { kind: "skipped" as const }
+          : prepParams.baseSha
+            ? {
+                kind: "ok" as const,
+                baseSha: prepParams.baseSha,
+                files: [
+                  {
+                    path: ".pr-agent/rules.mdc",
+                    blobSha: prepParams.baseSha,
+                    body: "base",
+                  },
+                ],
+                drops: [],
+              }
+            : { kind: "unavailable" as const, reason: "missing_base_sha" as const },
       cleanup: state.cleanup,
       reader: {
         changedFiles,
@@ -406,6 +410,21 @@ describe("prRepositoryView cache", () => {
     });
     expect(first).toMatchObject({ kind: "ok", baseSha: baseA });
     expect(second).toMatchObject({ kind: "ok", baseSha: baseB });
+    expect(state.prepareCalls).toBe(2);
+  });
+
+  it("keeps policy-skipped views separate from policy-enabled views", async () => {
+    const baseA = "a".repeat(40);
+    const skipped = await withPrRepositoryView(
+      { ...params, baseSha: baseA, includePolicySnapshot: false },
+      async (view) => view.workspace.policySnapshot,
+    );
+    const enabled = await withPrRepositoryView(
+      { ...params, baseSha: baseA },
+      async (view) => view.workspace.policySnapshot,
+    );
+    expect(skipped).toEqual({ kind: "skipped" });
+    expect(enabled).toMatchObject({ kind: "ok", baseSha: baseA });
     expect(state.prepareCalls).toBe(2);
   });
 

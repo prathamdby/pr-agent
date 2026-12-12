@@ -116,6 +116,7 @@ export type PrepareLocalPrWorkspaceParams = {
   readonly maxFetchBytes?: number;
   readonly fetchTimeoutMs?: number;
   readonly baseSha?: string;
+  readonly includePolicySnapshot?: boolean;
 };
 
 export type PrRepositoryView = {
@@ -135,6 +136,7 @@ export type PreparePrRepositoryViewParams = PrResource & {
   readonly pullRequest?: PullRequestForFileList;
   readonly repositorySizeKb?: number;
   readonly baseSha?: string;
+  readonly includePolicySnapshot?: boolean;
   readonly prepareWorkspace?: typeof prepareLocalPrWorkspace;
 };
 
@@ -562,11 +564,14 @@ async function buildLocalWorkspace(
     });
   }
 
-  const policySnapshot = await readBasePolicySnapshot({
-    baseSha: params.baseSha,
-    git,
-    timeoutMs: fetchTimeoutMs,
-  });
+  const policySnapshot: PolicySnapshot =
+    params.includePolicySnapshot === false
+      ? { kind: "skipped" }
+      : await readBasePolicySnapshot({
+          baseSha: params.baseSha,
+          git,
+          timeoutMs: fetchTimeoutMs,
+        });
   await enforceObjectStoreByteCap(join(privateGitDir, "objects"), maxFetchBytes);
   await resource.credentials.cleanup();
   const checkoutPaths = await prepareCheckedOutTree(agentCwd);
@@ -649,10 +654,18 @@ const viewCache = new Map<string, ViewCacheEntry>();
 function viewCacheKey(
   p: Pick<
     PreparePrRepositoryViewParams,
-    "owner" | "repo" | "prNumber" | "headSha" | "repositorySizeKb" | "baseSha"
+    | "owner"
+    | "repo"
+    | "prNumber"
+    | "headSha"
+    | "repositorySizeKb"
+    | "baseSha"
+    | "includePolicySnapshot"
   >,
 ): string {
-  return `${p.owner}/${p.repo}#${p.prNumber}:${p.headSha}:${selectLocalPrWorkspaceCheckoutMode(p.repositorySizeKb)}:${p.baseSha ?? "base:missing"}`;
+  const policyKey =
+    p.includePolicySnapshot === false ? "policy:skipped" : (p.baseSha ?? "base:missing");
+  return `${p.owner}/${p.repo}#${p.prNumber}:${p.headSha}:${selectLocalPrWorkspaceCheckoutMode(p.repositorySizeKb)}:${policyKey}`;
 }
 
 export async function withPrRepositoryView<T>(
@@ -731,6 +744,7 @@ export async function withPrRepositoryView<T>(
             prFiles,
             repositorySizeKb: params.repositorySizeKb,
             baseSha: params.baseSha,
+            includePolicySnapshot: params.includePolicySnapshot,
           });
           return {
             workspace,
