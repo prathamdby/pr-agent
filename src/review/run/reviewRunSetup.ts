@@ -40,6 +40,7 @@ import {
 } from "../../settings/index.ts";
 import {
   createEvidenceLedger,
+  eligibleOpenedPathFromWorkspaceResult,
   normalizeEvidencePath,
   recordDeliveredFileRead,
   recordDeliveredWorkspaceEvidence,
@@ -537,7 +538,15 @@ function wrapReviewToolExecutors(
       name,
       async (args, ctx?) => {
         const result = await executor(args, ctx);
-        if (ctx?.nestedInCodemode) return result;
+        if (ctx?.nestedInCodemode) {
+          const openedPath = eligibleOpenedPathFromWorkspaceResult(result);
+          if (openedPath) {
+            ctx.stageCodemodeCommit?.(`opened:${openedPath}`, () => {
+              options.evidenceLedger.noteOpened(openedPath);
+            });
+          }
+          return result;
+        }
         recordDeliveredWorkspaceEvidence(result, {
           tool: name,
           ledger: options.evidenceLedger,
