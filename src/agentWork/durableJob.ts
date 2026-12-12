@@ -95,7 +95,10 @@ export type DurableExecutionContext = {
   beginAttempt: () => Promise<WorkClaim>;
   readonly ensureReviewAccess?: () => Promise<void>;
   withAdmittedRepositoryView: <T>(
-    options: Pick<PreparePrRepositoryViewParams, "repositorySizeKb" | "prFiles" | "baseSha">,
+    options: Pick<
+      PreparePrRepositoryViewParams,
+      "repositorySizeKb" | "prFiles" | "baseSha" | "includePolicySnapshot"
+    >,
     run: (view: PrRepositoryView) => Promise<T>,
   ) => Promise<T>;
   readonly durability: {
@@ -159,16 +162,19 @@ export function createDurableExecutionContext(
     beginAttempt: admit,
     withAdmittedRepositoryView: async (options, run) => {
       await admit();
-      const resolvedBaseSha =
-        options.baseSha ??
-        (typeof context.pullRequest?.base?.sha === "string" &&
-        context.pullRequest.base.sha.trim().length > 0
-          ? context.pullRequest.base.sha.trim()
-          : undefined);
+      const skipPolicySnapshot = options.includePolicySnapshot === false;
+      const resolvedBaseSha = skipPolicySnapshot
+        ? undefined
+        : (options.baseSha ??
+          (typeof context.pullRequest?.base?.sha === "string" &&
+          context.pullRequest.base.sha.trim().length > 0
+            ? context.pullRequest.base.sha.trim()
+            : undefined));
       try {
         return await withPrRepositoryView(
           {
             ...options,
+            ...(skipPolicySnapshot ? { baseSha: undefined } : {}),
             ...(resolvedBaseSha !== undefined ? { baseSha: resolvedBaseSha } : {}),
             owner: item.owner,
             repo: item.repo,

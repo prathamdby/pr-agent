@@ -289,6 +289,43 @@ describe("buildTriageWorkspaceTools", () => {
     expect(await readFile(join(root, "src/app.ts"), "utf8")).toBe("\uFEFFconst value = 2;\n");
   });
 
+  it("keeps workflow and Dockerfile read, search, edit, and create blocked for triage", async () => {
+    const { executors } = await setup({
+      files: {
+        "src/app.ts": "const value = 1;\n",
+        ".github/workflows/ci.yml": "name: triage-secret-needle\n",
+        Dockerfile: "FROM node:24 # triage-secret-needle\n",
+      },
+      inventory: [
+        findingThread({ rootCommentId: 101, path: ".github/workflows/ci.yml" }),
+        findingThread({ rootCommentId: 102, path: "Dockerfile" }),
+      ],
+    });
+    await expect(
+      executors.readWorkspaceFile({ path: ".github/workflows/ci.yml" }),
+    ).rejects.toMatchObject({ code: "triage.sensitive_path_blocked" });
+    await expect(executors.readWorkspaceFile({ path: "Dockerfile" })).rejects.toMatchObject({
+      code: "triage.sensitive_path_blocked",
+    });
+    await expect(
+      executors.searchWorkspace({ query: "triage-secret-needle" }),
+    ).resolves.toMatchObject({ matches: [], filtered: true });
+    await expect(
+      executors.editWorkspaceFile({
+        path: ".github/workflows/ci.yml",
+        oldText: "name: triage-secret-needle",
+        newText: "name: changed",
+      }),
+    ).rejects.toMatchObject({ code: "triage.control_path_blocked" });
+    await expect(
+      executors.editWorkspaceFile({
+        path: "Dockerfile",
+        oldText: "FROM node:24",
+        newText: "FROM node:22",
+      }),
+    ).rejects.toMatchObject({ code: "triage.control_path_blocked" });
+  });
+
   it("blocks create of control-plane workflow files", async () => {
     const { executors } = await setup();
     await expect(

@@ -228,6 +228,64 @@ export function unreadChangedFilesNote(paths: readonly string[]): string {
   return `${UNREAD_CHANGED_FILES_LABEL} ${shown.join(", ")}${more}.`;
 }
 
+export type DeliveredWorkspaceEvidence =
+  | {
+      readonly kind: "file";
+      readonly path: string;
+      readonly content: string;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly clampedLines: readonly number[] | null;
+    }
+  | {
+      readonly kind: "diff";
+      readonly path: string;
+      readonly diff: string;
+    };
+
+export function extractDeliveredWorkspaceEvidence(
+  delivered: unknown,
+): DeliveredWorkspaceEvidence | null {
+  if (delivered === null || typeof delivered !== "object" || Array.isArray(delivered)) return null;
+  const row = delivered as Record<string, unknown>;
+  if (row.refused === true) return null;
+  if (typeof row.path !== "string") return null;
+  const path = normalizeEvidencePath(row.path);
+  if (path.length === 0) return null;
+
+  if (typeof row.content === "string") {
+    if (row.clampedLines != null && !Array.isArray(row.clampedLines)) {
+      return {
+        kind: "file",
+        path,
+        content: row.content,
+        startLine: 1,
+        endLine: 0,
+        clampedLines: null,
+      };
+    }
+    const startLine = typeof row.startLine === "number" ? row.startLine : 1;
+    const lineCount = row.content.split("\n").length;
+    const computedEnd = startLine + Math.max(lineCount, 1) - 1;
+    const endLine =
+      typeof row.endLine === "number" ? Math.min(row.endLine, computedEnd) : computedEnd;
+    const clampedLines = Array.isArray(row.clampedLines)
+      ? row.clampedLines.filter((line): line is number => typeof line === "number")
+      : [];
+    return { kind: "file", path, content: row.content, startLine, endLine, clampedLines };
+  }
+
+  if (row.availability === "available" && typeof row.diff === "string" && row.diff.length > 0) {
+    return { kind: "diff", path, diff: row.diff };
+  }
+
+  return null;
+}
+
+export function eligibleOpenedPathFromWorkspaceResult(delivered: unknown): string | null {
+  return extractDeliveredWorkspaceEvidence(delivered)?.path ?? null;
+}
+
 export function recordDeliveredWorkspaceEvidence(
   delivered: unknown,
   params: {
@@ -237,44 +295,33 @@ export function recordDeliveredWorkspaceEvidence(
   },
 ): void {
   if (!params.ledger || !params.headSha) return;
-  if (delivered === null || typeof delivered !== "object" || Array.isArray(delivered)) return;
-  const row = delivered as Record<string, unknown>;
-  if (typeof row.path === "string" && typeof row.content === "string") {
-    params.ledger.noteOpened(row.path);
-    if (row.content.length === 0) return;
-    if (row.clampedLines != null && !Array.isArray(row.clampedLines)) return;
-    const startLine = typeof row.startLine === "number" ? row.startLine : 1;
-    const lineCount = row.content.split("\n").length;
-    const computedEnd = startLine + Math.max(lineCount, 1) - 1;
-    const endLine =
-      typeof row.endLine === "number" ? Math.min(row.endLine, computedEnd) : computedEnd;
-    const clampedLines = Array.isArray(row.clampedLines)
-      ? row.clampedLines.filter((line): line is number => typeof line === "number")
-      : [];
+  const evidence = extractDeliveredWorkspaceEvidence(delivered);
+  if (!evidence) return;
+  if (evidence.kind === "file") {
+    params.ledger.noteOpened(evidence.path);
+    if (evidence.content.length === 0 || evidence.clampedLines === null) return;
     recordDeliveredFileRead(params.ledger, {
-      path: row.path,
+      path: evidence.path,
       headSha: params.headSha,
       tool: params.tool,
-      startLine,
-      endLine,
-      content: row.content,
-      clampedLines,
+      startLine: evidence.startLine,
+      endLine: evidence.endLine,
+      content: evidence.content,
+      clampedLines: evidence.clampedLines,
     });
     return;
   }
-  if (typeof row.path === "string" && typeof row.diff === "string" && row.diff.length > 0) {
-    params.ledger.noteOpened(row.path);
-    const contentHash = hashNormalizedLineText(row.diff);
-    for (const [startLine, endLine] of parseCommentableRightLineRanges(row.diff)) {
-      params.ledger.record({
-        path: row.path,
-        startLine,
-        endLine,
-        contentHash,
-        headSha: params.headSha,
-        tool: params.tool,
-      });
-    }
+  params.ledger.noteOpened(evidence.path);
+  const contentHash = hashNormalizedLineText(evidence.diff);
+  for (const [startLine, endLine] of parseCommentableRightLineRanges(evidence.diff)) {
+    params.ledger.record({
+      path: evidence.path,
+      startLine,
+      endLine,
+      contentHash,
+      headSha: params.headSha,
+      tool: params.tool,
+    });
   }
 }
 

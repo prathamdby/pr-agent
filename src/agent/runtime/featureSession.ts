@@ -159,8 +159,9 @@ export async function runSubmitOnlyRound(
   session: PiSession,
   prompt: string,
   send: SubmitOnlySend = defaultSubmitOnlySend,
+  maxToolRounds: number = SUBMIT_ONLY_MAX_TOOL_ROUNDS,
 ): Promise<string> {
-  return (await send(session, prompt, { maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS })).text;
+  return (await send(session, prompt, { maxToolRounds })).text;
 }
 
 export async function runValidationRepairLoop(params: {

@@ -273,6 +273,7 @@ export async function renderProposedPolicyChanges(params: {
 }
 
 export function recordedPolicyBaseSha(snapshot: PolicySnapshot): string | null {
+  if (snapshot.kind === "skipped") return null;
   return snapshot.kind === "unavailable" ? (snapshot.baseSha ?? null) : snapshot.baseSha;
 }
 

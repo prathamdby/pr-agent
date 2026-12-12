@@ -40,6 +40,7 @@ import {
 } from "../../settings/index.ts";
 import {
   createEvidenceLedger,
+  eligibleOpenedPathFromWorkspaceResult,
   normalizeEvidencePath,
   recordDeliveredFileRead,
   recordDeliveredWorkspaceEvidence,
@@ -434,7 +435,7 @@ export function recordChangedFileSeed(ledger: EvidenceLedger, seed: ChangedFileS
   for (const excerpt of seed.excerpts) recordDeliveredFileRead(ledger, excerpt);
   for (const diff of seed.diffs ?? []) {
     recordDeliveredWorkspaceEvidence(
-      { path: diff.path, diff: diff.diff },
+      { path: diff.path, diff: diff.diff, availability: "available" },
       { tool: "changed_file_diff_seed", ledger, headSha: diff.headSha },
     );
   }
@@ -537,7 +538,15 @@ function wrapReviewToolExecutors(
       name,
       async (args, ctx?) => {
         const result = await executor(args, ctx);
-        if (ctx?.nestedInCodemode) return result;
+        if (ctx?.nestedInCodemode) {
+          const openedPath = eligibleOpenedPathFromWorkspaceResult(result);
+          if (openedPath) {
+            ctx.stageCodemodeCommit?.(`opened:${openedPath}`, () => {
+              options.evidenceLedger.noteOpened(openedPath);
+            });
+          }
+          return result;
+        }
         recordDeliveredWorkspaceEvidence(result, {
           tool: name,
           ledger: options.evidenceLedger,

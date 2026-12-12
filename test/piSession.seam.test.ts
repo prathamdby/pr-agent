@@ -13,6 +13,12 @@ import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../src/prompts/shared.ts";
 import { runFullPrDescription } from "../src/agent/description/descriptionRun.ts";
 import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { MAX_TOOL_ROUNDS_DESCRIBE, SUBMIT_ONLY_MAX_TOOL_ROUNDS } from "../src/settings/index.ts";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { emptyPullRequestDiscussion } from "../src/agent/discussion/pullRequestDiscussion.ts";
+import { runVerification } from "../src/agent/verification/verificationRun.ts";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 import {
   buildCodemodePiTool,
@@ -20,6 +26,12 @@ import {
   createCodemodeAgentTool,
   type CodemodeToolDetails,
 } from "../src/agent/runtime/codemode.ts";
+import { AppError } from "../src/errors/appError.ts";
+import * as evlog from "../src/evlog.ts";
+import {
+  initReviewRunMetrics,
+  snapshotReviewRunMetrics,
+} from "../src/review/run/reviewRunMetrics.ts";
 
 const runAgentLoop = vi.hoisted(() => vi.fn());
 const realAgentLoop = vi.hoisted(
@@ -44,6 +56,7 @@ vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => {
 import {
   compactionPolicyForRole,
   createPiSession,
+  createTurnToolBudget,
   DEFAULT_PROMPT_CACHE_POLICY,
   DEFAULT_THINKING_POLICY,
   DEFAULT_TOOL_POLICY,
@@ -424,6 +437,61 @@ describe("createPiSession seam", () => {
     expect(againPublish?.block).toBe(true);
 
     await session.dispose();
+  });
+
+  it("reserves an extra terminal attempt for relation retries and supports terminal-only maxToolRounds: 0", () => {
+    const budget = createTurnToolBudget({
+      maxToolRounds: 2,
+      reservedTerminalTool: "publish_thread",
+      reservedTerminalAttempts: 3,
+    });
+    for (let i = 0; i < 2; i++) {
+      expect(budget.beforeToolCall("readWorkspaceFile")).toBeUndefined();
+      expect(
+        budget.finishTurn({
+          message: {} as AssistantMessage,
+          toolResults: [{ toolName: "readWorkspaceFile", isError: false }],
+        } as never),
+      ).toBeUndefined();
+      budget.observeTurn([{ toolName: "readWorkspaceFile", isError: false }]);
+    }
+    expect(budget.terminalOnly).toBe(true);
+    expect(budget.beforeToolCall("readWorkspaceFile")?.block).toBe(true);
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(
+      budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: [{ toolName: "publish_thread", isError: true }],
+      } as never),
+    ).toBeUndefined();
+    budget.observeTurn([{ toolName: "publish_thread", isError: true }]);
+
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(
+      budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: [{ toolName: "publish_thread", isError: true }],
+      } as never),
+    ).toBeUndefined();
+    budget.observeTurn([{ toolName: "publish_thread", isError: true }]);
+
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(
+      budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: [{ toolName: "publish_thread", isError: false }],
+      } as never),
+    ).toEqual({ action: "end" });
+    budget.observeTurn([{ toolName: "publish_thread", isError: false }]);
+    expect(budget.stopped).toBe(false);
+
+    const retryOnly = createTurnToolBudget({
+      maxToolRounds: 0,
+      reservedTerminalTool: "publish_thread",
+    });
+    expect(retryOnly.terminalOnly).toBe(true);
+    expect(retryOnly.beforeToolCall("readWorkspaceFile")?.block).toBe(true);
+    expect(retryOnly.beforeToolCall("publish_thread")).toBeUndefined();
   });
 
   it("ends at budget with no reserved terminal tool", async () => {
@@ -1259,6 +1327,304 @@ describe("native Pi codemode runtime", () => {
       expect(bigText.text.length).toBeLessThan(33_000);
     }
     await handle!.closeActive();
+  });
+
+  it("records recoverable tool feedback separately from runtime toolCallErrors", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
+      initReviewRunMetrics({ provider: "openai", model: "gpt-4o-mini", mode: "review" });
+
+      const handle = createCodemodeAgentTool({
+        tools: [sampleTools[1]!],
+        executors: {
+          readWorkspaceFile: async () => {
+            throw new AppError({
+              domain: "pr_workspace",
+              kind: "sensitive_path",
+              message: "Blocked sensitive path",
+            });
+          },
+        },
+      });
+      expect(handle).toBeDefined();
+
+      const scriptErr = await handle!.agentTool.execute("c-feedback-1", {
+        code: `await tools.readWorkspaceFile({ path: ".env" });`,
+      });
+      expect(scriptErr.isError).toBe(true);
+      await handle!.closeActive();
+
+      let capturedTools: Array<{
+        name: string;
+        execute: (id: string, args: unknown) => Promise<unknown>;
+      }> = [];
+      runAgentLoop.mockImplementationOnce(async (_prompts, context) => {
+        capturedTools = (context.tools ?? []) as typeof capturedTools;
+        return [];
+      });
+      const session = await createPiSession({
+        role: "orchestrator",
+        primary: { provider: "openai", model: "gpt-4o-mini" },
+        thinkingPolicy: DEFAULT_THINKING_POLICY,
+        compactionPolicy: compactionPolicyForRole("orchestrator"),
+        promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
+        toolPolicy: DEFAULT_TOOL_POLICY,
+        systemPrompt: "orchestrator",
+        eventSink: () => undefined,
+        cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+        tools: [
+          {
+            name: "publish_thread",
+            description: "publish",
+            parameters: { type: "object" } as never,
+          },
+          {
+            name: "submit_findings_report",
+            description: "submit",
+            parameters: { type: "object" } as never,
+          },
+          { name: "explode", description: "explode", parameters: { type: "object" } as never },
+        ],
+        executors: {
+          publish_thread: async () => {
+            throw new AppError({
+              domain: "review",
+              kind: "publish_thread_overlap_unanswered",
+              message: "needs relation",
+            });
+          },
+          submit_findings_report: async () => ({ accepted: false, error: "bad schema" }),
+          explode: async () => {
+            throw new Error("Insufficient credits");
+          },
+        },
+      });
+      await session.send("go", { phase: "judgment", checkpointId: "cp-fb" });
+      const publishTool = capturedTools.find((t) => t.name === "publish_thread");
+      const submitTool = capturedTools.find((t) => t.name === "submit_findings_report");
+      const explodeTool = capturedTools.find((t) => t.name === "explode");
+      await expect(publishTool!.execute("t1", {})).rejects.toThrow("needs relation");
+      await expect(submitTool!.execute("t2", {})).rejects.toThrow("bad schema");
+
+      const midSnap = snapshotReviewRunMetrics();
+      expect(midSnap?.toolCallFeedback).toBe(4);
+      expect(midSnap?.toolCallErrors).toBe(0);
+      expect(midSnap?.lastFailure).toBeNull();
+
+      await expect(explodeTool!.execute("t3", {})).rejects.toThrow("Insufficient credits");
+      const finalSnap = snapshotReviewRunMetrics();
+      expect(finalSnap?.toolCallFeedback).toBe(4);
+      expect(finalSnap?.toolCallErrors).toBe(1);
+      expect(finalSnap?.lastFailure?.toolName).toBe("explode");
+
+      await session.dispose();
+    });
+  });
+
+  it("exposes scoped verification workflow and Dockerfile reads, diffs, and search inside codemode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-codemode-verify-"));
+    try {
+      await mkdir(join(root, ".github", "workflows"), { recursive: true });
+      await mkdir(join(root, "src"), { recursive: true });
+      await writeFile(join(root, ".github/workflows/ci.yml"), "name: cm-needle-wf\n");
+      await writeFile(join(root, ".github/workflows/other.yml"), "name: cm-needle-other\n");
+      await writeFile(join(root, "Dockerfile"), "FROM node:24 # cm-needle-df\n");
+      await writeFile(join(root, ".env"), "TOKEN=cm-needle-env\n");
+      await writeFile(join(root, "src/app.ts"), "export const v = 'cm-needle-src';\n");
+
+      const wfPatch = "@@ -1 +1 @@\n-name: old\n+name: cm-needle-wf";
+      const dfPatch = "@@ -1 +1 @@\n-FROM node:22\n+FROM node:24 # cm-needle-df";
+      const baseWorkspace = mockLocalPrWorkspace(root, {
+        changedFiles: [
+          { path: ".github/workflows/ci.yml", status: "modified" },
+          { path: "Dockerfile", status: "modified" },
+        ],
+        checkoutPaths: new Set([
+          ".github/workflows/ci.yml",
+          ".github/workflows/other.yml",
+          "Dockerfile",
+          ".env",
+          "src/app.ts",
+        ]),
+      });
+      const patches = new Map<string, string>([
+        [".github/workflows/ci.yml", wfPatch],
+        ["Dockerfile", dfPatch],
+      ]);
+      const reader = {
+        ...baseWorkspace.reader,
+        getDiffForPath: async (path: string) => {
+          const diff = patches.get(path);
+          return diff
+            ? { availability: "available" as const, reason: null, diff }
+            : {
+                availability: "unchanged" as const,
+                reason: "absent_from_complete_change_set" as const,
+                diff: "" as const,
+              };
+        },
+        grepLiteral: async ({
+          query,
+          paths,
+        }: {
+          readonly query: string;
+          readonly paths?: readonly string[];
+        }) => {
+          const candidates = paths ?? baseWorkspace.reader.sortedCheckoutPaths;
+          const matches: Array<{ path: string; line: number; text: string }> = [];
+          for (const rel of candidates) {
+            const content = await readFile(join(root, rel), "utf8");
+            content.split("\n").forEach((text, index) => {
+              if (text.includes(query)) matches.push({ path: rel, line: index + 1, text });
+            });
+          }
+          return { matches, truncated: false };
+        },
+      };
+      const built = buildWorkspaceTools({
+        profile: "verification",
+        reader,
+      });
+      const handle = createCodemodeAgentTool({
+        tools: built.piTools,
+        executors: built.executors,
+      });
+      expect(handle).toBeDefined();
+      const result = await handle!.agentTool.execute("c-verify-control", {
+        code: `
+          const [wfRead, dfRead, wfDiff, dfDiff, search] = await Promise.all([
+            tools.readWorkspaceFile({ path: ".github/workflows/ci.yml" }),
+            tools.readWorkspaceFile({ path: "Dockerfile" }),
+            tools.getWorkspaceDiff({ path: ".github/workflows/ci.yml" }),
+            tools.getWorkspaceDiff({ path: "Dockerfile" }),
+            tools.searchWorkspace({ query: "cm-needle", maxResults: 20 }),
+          ]);
+          let blockedEnv = false;
+          try {
+            await tools.readWorkspaceFile({ path: ".env" });
+          } catch {
+            blockedEnv = true;
+          }
+          let blockedOther = false;
+          try {
+            await tools.readWorkspaceFile({ path: ".github/workflows/other.yml" });
+          } catch {
+            blockedOther = true;
+          }
+          return {
+            wfContent: wfRead.content,
+            dfContent: dfRead.content,
+            wfDiff: wfDiff.availability,
+            dfDiff: dfDiff.availability,
+            searchPaths: search.matches.map((m) => m.path).sort(),
+            blockedEnv,
+            blockedOther,
+          };
+        `,
+      });
+      const details = result.details as CodemodeToolDetails;
+      expect(details.ok).toBe(true);
+      const firstBlock = result.content[0];
+      expect(firstBlock?.type).toBe("text");
+      if (firstBlock?.type === "text") {
+        expect(firstBlock.text).toContain("cm-needle-wf");
+        expect(firstBlock.text).toContain("cm-needle-df");
+        expect(firstBlock.text).toContain(
+          '"searchPaths":[".github/workflows/ci.yml","Dockerfile","src/app.ts"]',
+        );
+        expect(firstBlock.text).toContain('"blockedEnv":true');
+        expect(firstBlock.text).toContain('"blockedOther":true');
+        expect(firstBlock.text).not.toContain("cm-needle-other");
+        expect(firstBlock.text).not.toContain("cm-needle-env");
+      }
+      await handle!.closeActive();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("wires finding inventory control paths into runVerification read-only workspace tools", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-verify-inventory-"));
+    try {
+      await mkdir(join(root, ".github", "workflows"), { recursive: true });
+      await writeFile(join(root, ".github/workflows/release.yaml"), "name: release-verify\n");
+      const workspace = mockLocalPrWorkspace(root, {
+        changedFiles: [],
+        checkoutPaths: new Set([".github/workflows/release.yaml"]),
+      });
+      let readResult: unknown;
+      runAgentLoop.mockImplementationOnce(
+        async (
+          _prompts,
+          context: {
+            tools?: readonly {
+              name: string;
+              execute: (id: string, args: Record<string, unknown>) => Promise<unknown>;
+            }[];
+          },
+        ) => {
+          const readTool = context.tools?.find((tool) => tool.name === "readWorkspaceFile");
+          const submitTool = context.tools?.find((tool) => tool.name === "submitVerification");
+          expect(readTool).toBeDefined();
+          expect(submitTool).toBeDefined();
+          readResult = await readTool!.execute("call-1", {
+            path: ".github/workflows/release.yaml",
+          });
+          await submitTool!.execute("call-2", {
+            verdicts: [{ threadRootCommentId: 77, verdict: "skipped", reason: "still open" }],
+          });
+          return {
+            messages: [
+              {
+                role: "assistant",
+                api: "openai-completions",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                stopReason: "stop",
+                timestamp: 1,
+                usage: {
+                  input: 1,
+                  output: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 2,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                content: [{ type: "text", text: "done" }],
+              },
+            ],
+          };
+        },
+      );
+
+      const result = await runVerification({
+        cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        headSha: "a".repeat(40),
+        workspace,
+        inventory: [
+          {
+            rootCommentId: 77,
+            lens: "review-security",
+            path: ".github/workflows/release.yaml",
+            line: 1,
+            severity: "P1",
+            titleSnippet: "P1 · workflow issue",
+            humanReplies: [],
+            threadUrl: "https://github.test/thread/77",
+          },
+        ],
+        pushedCommits: [],
+        discussion: emptyPullRequestDiscussion(),
+      });
+
+      expect(result.submitted).toBe(true);
+      expect(JSON.stringify(readResult)).toContain("release-verify");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects empty code and respects host abort signals", async () => {

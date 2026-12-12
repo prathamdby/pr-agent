@@ -299,6 +299,100 @@ describe("ciSummarySchema and author prompt", () => {
     });
   });
 
+  it("clamps oversized headline, reason, fixHint, and extra failures instead of failing parse", () => {
+    const longHeadline = `❌ CI failing — ${"unit tests failed on checkout ".repeat(15)}`;
+    const longReason = `AssertionError: ${"expected status 200 but received 500 ".repeat(20)}`;
+    const longFixHint = `Inspect the failing handler and ${"update the retry logic ".repeat(20)}`;
+    const fields = parseCiSummaryLlmText(
+      JSON.stringify({
+        headline: longHeadline,
+        failures: [
+          { name: "unit", reason: longReason, fixHint: longFixHint },
+          { name: "lint", reason: "oxfmt failed", fixHint: "Run oxfmt." },
+          { name: "typecheck", reason: "ts error", fixHint: "Fix type." },
+          { name: "extra", reason: "dropped beyond cap", fixHint: "Should be trimmed." },
+        ],
+      }),
+    );
+    expect(fields.headline.length).toBeLessThanOrEqual(240);
+    expect(fields.headline.endsWith("…")).toBe(true);
+    expect(fields.failures).toHaveLength(3);
+    expect(fields.failures[0]?.reason.length).toBeLessThanOrEqual(400);
+    expect(fields.failures[0]?.reason.endsWith("…")).toBe(true);
+    expect(fields.failures[0]?.fixHint.length).toBeLessThanOrEqual(280);
+    expect(fields.failures[0]?.fixHint.endsWith("…")).toBe(true);
+  });
+
+  it("preserves long failing check display names verbatim so fact merges join reason and fixHint", () => {
+    const longBaseName = `check-${"segment-".repeat(30)}end`;
+    const input = ciAuthorInputFromFacts(
+      {
+        check: {
+          name: longBaseName,
+          source: "check_run",
+          status: "completed",
+          conclusion: "failure",
+          url: "https://example.com/long-check",
+          external_id: null,
+          app_id: 1,
+          check_run_id: 11,
+          observed_at: "2026-01-01T00:00:00.000Z",
+        },
+        status: {
+          name: longBaseName,
+          source: "status",
+          status: "failure",
+          conclusion: null,
+          url: "https://example.com/long-status",
+          external_id: null,
+          app_id: null,
+          check_run_id: null,
+          observed_at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      "AssertionError: boom",
+    );
+    const checkRunDisplayName = input.checks.find(
+      (check) => check.url === "https://example.com/long-check",
+    )?.name;
+    expect(checkRunDisplayName).toBeDefined();
+    expect((checkRunDisplayName ?? "").length).toBeGreaterThan(200);
+
+    const parsed = parseCiSummaryLlmText(
+      JSON.stringify({
+        headline: "❌ CI failing — long check",
+        failures: [
+          {
+            name: checkRunDisplayName,
+            reason: "AssertionError in long check job.",
+            fixHint: "Fix the failing assertion and re-push.",
+          },
+        ],
+      }),
+    );
+    expect(parsed.failures[0]?.name).toBe(checkRunDisplayName);
+
+    const merged = mergeCiSummaryWithFacts(input, parsed);
+    const joined = merged.failures.find((failure) => failure.name === checkRunDisplayName);
+    expect(joined?.reason).toBe("AssertionError in long check job.");
+    expect(joined?.fixHint).toBe("Fix the failing assertion and re-push.");
+  });
+
+  it("still rejects blank or non-string required CI summary fields", () => {
+    expect(() =>
+      parseCiSummaryLlmText(JSON.stringify({ headline: "   ", failures: [] })),
+    ).toThrow();
+    expect(() =>
+      parseCiSummaryLlmText(
+        JSON.stringify({
+          headline: "❌ CI failing",
+          failures: [{ name: "unit", reason: "   ", fixHint: "Fix it." }],
+        }),
+      ),
+    ).toThrow();
+    expect(() => parseCiSummaryLlmText(JSON.stringify({ headline: 123, failures: [] }))).toThrow();
+  });
+
   it("throws when model text has no JSON object", () => {
     expect(() => parseCiSummaryLlmText("sorry, no structured output")).toThrow(/no JSON object/i);
   });

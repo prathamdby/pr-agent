@@ -137,6 +137,7 @@ export async function runVerification(params: {
   const workspaceTools = buildWorkspaceTools({
     profile: "verification",
     reader: params.workspace.reader,
+    findingPaths: params.inventory.map((thread) => thread.path),
   });
   const submitTool = buildSubmitVerificationTool({
     owner,

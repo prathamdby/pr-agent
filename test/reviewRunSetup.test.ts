@@ -282,7 +282,7 @@ describe("buildReviewRunSetup", () => {
     }
   });
 
-  it("hands raw objects to codemode without crediting the ledger while keeping direct calls wrapped and recorded", async () => {
+  it("hands raw objects to codemode, credits file opens without line citations, and records direct calls", async () => {
     const patch = ["@@ -1,1 +1,2 @@", " const a = 1;", "+const b = 2;"].join("\n");
     const { root, reader } = await materializeChangedFiles(
       [
@@ -337,6 +337,7 @@ describe("buildReviewRunSetup", () => {
         expect(okBlock.text.endsWith("\n</untrusted_evidence>")).toBe(true);
       }
       expect(setup.evidenceLedger.snapshot()).toHaveLength(0);
+      expect(setup.evidenceLedger.hasOpened("src/a.ts")).toBe(true);
       expect(setup.evidenceLedger.covers("src/a.ts", 1, 1)).toBe(false);
       expect(setup.evidenceLedger.covers("src/a.ts", 2, 2)).toBe(false);
 
@@ -359,6 +360,147 @@ describe("buildReviewRunSetup", () => {
       expect(direct).toContain("Source: tool.readWorkspaceFile");
       expect(setup.evidenceLedger.covers("src/a.ts", 1, 1)).toBe(true);
       await codemode!.closeActive();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("credits successful codemode opens without granting citations, isolates specialists, and discards failed scripts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codemode-opens-"));
+    try {
+      await mkdir(join(root, "src"), { recursive: true });
+      await writeFile(join(root, "package-lock.json"), '{"lockfileVersion":3}\n');
+      await writeFile(join(root, "src/diff-only.ts"), "export const diffOnly = 1;\n");
+      await writeFile(join(root, "src/capped.ts"), "export const capped = 1;\n");
+      await writeFile(join(root, "src/failed.ts"), "export const failed = 1;\n");
+      await writeFile(join(root, "src/spec.ts"), "export const spec = 1;\n");
+
+      const baseReader = createWritableRepositoryReader(root);
+      const changedFiles = [
+        { path: "package-lock.json", status: "modified" as const },
+        { path: "src/diff-only.ts", status: "modified" as const },
+        { path: "src/capped.ts", status: "modified" as const },
+        { path: "src/failed.ts", status: "modified" as const },
+        { path: "src/spec.ts", status: "modified" as const },
+      ];
+      const checkout = new Set(changedFiles.map((file) => file.path));
+      const reader: PinnedRepositoryReader = {
+        ...baseReader,
+        headSha: SEED_HEAD,
+        changedFiles,
+        changedFileByPath: new Map(changedFiles.map((file) => [file.path, file])),
+        checkoutPaths: checkout,
+        sortedCheckoutPaths: [...checkout].toSorted(),
+        checkoutMode: "full",
+        diffIndex: { files: new Map(), truncated: false, listPullRequestFilesIngested: false },
+        stats: {
+          truncated: false,
+          totalChanges: changedFiles.length,
+          fileCount: changedFiles.length,
+        },
+        getDiffForPath: async (filePath) => {
+          if (filePath === "src/diff-only.ts") {
+            return {
+              availability: "available",
+              reason: null,
+              diff: "@@ -1 +1 @@\n-export const diffOnly = 0;\n+export const diffOnly = 1;\n",
+            };
+          }
+          if (filePath === "src/capped.ts") {
+            return {
+              availability: "unavailable",
+              reason: "patch_byte_cap",
+              diff: "[patch omitted: exceeds configured PR patch byte cap]",
+            };
+          }
+          return {
+            availability: "unavailable",
+            reason: "upstream_patch_missing",
+            diff: "",
+          };
+        },
+        getBlameForPath: async () => "",
+        isPathInCheckout: (path) => checkout.has(path),
+        getCoverage: () =>
+          buildCheckoutCoverage({
+            checkoutMode: "full",
+            checkoutPaths: checkout,
+            changedFiles,
+            stats: { truncated: false },
+          }),
+        findFiles: async () => ({ paths: [], truncated: false }),
+        lookupSymbol: () => [],
+        getSymbolIndexStatus: () => ({ available: false }),
+      };
+
+      const setup = buildReviewRunSetup({
+        cfg: makeTestConfig(),
+        prSurface: createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 }).surface,
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        headSha: SEED_HEAD,
+        workspace: {
+          ...workspace,
+          rootDir: root,
+          agentCwd: root,
+          privateGitDir: join(root, ".git"),
+          reader,
+        },
+      });
+      const orchestratorCm = createCodemodeAgentTool({
+        tools: setup.workspaceTools.piTools,
+        executors: setup.workspaceTools.executors,
+      });
+      const correctnessTools = setup.createSpecialistWorkspaceTools("correctness", () => []);
+      const specialistCm = createCodemodeAgentTool({
+        tools: correctnessTools.piTools,
+        executors: correctnessTools.executors,
+      });
+
+      const failedRun = await orchestratorCm!.agentTool.execute("cm-fail", {
+        code: `
+          await tools.readWorkspaceFile({ path: "src/failed.ts", startLine: 1, maxLines: 5 });
+          throw new Error("boom");
+        `,
+      });
+      expect((failedRun.details as CodemodeToolDetails).ok).toBe(false);
+      expect(setup.evidenceLedger.hasOpened("src/failed.ts")).toBe(false);
+
+      const okRun = await orchestratorCm!.agentTool.execute("cm-ok", {
+        code: `
+          await Promise.all([
+            tools.readWorkspaceFile({ path: "package-lock.json", startLine: 1, maxLines: 5 }),
+            tools.readWorkspaceFile({ path: "package-lock.json", startLine: 1, maxLines: 5 }),
+            tools.getWorkspaceDiff({ path: "src/diff-only.ts" }),
+            tools.getWorkspaceDiff({ path: "src/capped.ts" }),
+          ]);
+          return { ok: true };
+        `,
+      });
+      expect((okRun.details as CodemodeToolDetails).ok).toBe(true);
+      expect(setup.evidenceLedger.hasOpened("package-lock.json")).toBe(true);
+      expect(setup.evidenceLedger.hasOpened("src/diff-only.ts")).toBe(true);
+      expect(setup.evidenceLedger.hasOpened("src/capped.ts")).toBe(false);
+      expect(setup.evidenceLedger.hasOpened("src/failed.ts")).toBe(false);
+      expect(setup.evidenceLedger.covers("package-lock.json", 1, 1)).toBe(false);
+      expect(setup.evidenceLedger.covers("src/diff-only.ts", 1, 1)).toBe(false);
+      expect(setup.evidenceLedger.snapshot()).toHaveLength(0);
+
+      const specRun = await specialistCm!.agentTool.execute("cm-spec", {
+        code: `
+          await tools.readWorkspaceFile({ path: "src/spec.ts", startLine: 1, maxLines: 5 });
+          return { ok: true };
+        `,
+      });
+      expect((specRun.details as CodemodeToolDetails).ok).toBe(true);
+      expect(setup.specialistLedgers.correctness.hasOpened("src/spec.ts")).toBe(true);
+      expect(setup.specialistLedgers.correctness.covers("src/spec.ts", 1, 1)).toBe(false);
+      expect(setup.specialistLedgers.security.hasOpened("src/spec.ts")).toBe(false);
+      expect(setup.evidenceLedger.hasOpened("src/spec.ts")).toBe(false);
+
+      await orchestratorCm!.closeActive();
+      await specialistCm!.closeActive();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

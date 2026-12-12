@@ -1154,6 +1154,41 @@ describe("local PR workspace", () => {
         await omitted.cleanup();
       }
 
+      const skipped = await prepareLocalPrWorkspace({
+        owner: "owner",
+        repo: "repo",
+        prNumber: 1,
+        headSha,
+        baseSha,
+        includePolicySnapshot: false,
+        installationToken: "unused",
+        prFiles,
+        remoteUrlOverride: remote,
+      });
+      try {
+        expect(skipped.policySnapshot).toEqual({ kind: "skipped" });
+        let refCheck = false;
+        try {
+          execFileSync(
+            "git",
+            [
+              "--git-dir",
+              skipped.privateGitDir,
+              "rev-parse",
+              "--verify",
+              "refs/pr-agent/policy-base",
+            ],
+            { encoding: "utf8", stdio: "pipe" },
+          );
+          refCheck = true;
+        } catch {
+          refCheck = false;
+        }
+        expect(refCheck).toBe(false);
+      } finally {
+        await skipped.cleanup();
+      }
+
       expect(isAllowlistedPolicyPath(".PR-AGENT/x.mdc")).toBe(false);
       expect(isAllowlistedPolicyPath(".pr-agent//x.mdc")).toBe(false);
       expect(isAllowlistedPolicyPath(".pr-agent\\x.mdc")).toBe(false);

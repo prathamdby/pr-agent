@@ -331,6 +331,17 @@ function renderInventoryGuidance(inventory: JudgmentInventory): string[] {
   ];
 }
 
+export function renderJudgmentRelationRetry(
+  specialist: SpecialistId,
+  overlapError: string,
+): string {
+  return [
+    `Finish judging the ${specialist} specialist report by calling \`publish_thread\` now.`,
+    overlapError,
+    "Update each listed finding's `relation` (`continues`, `distinct_from`, or `uncertain`) and resubmit the full batch with `publish_thread`. Do not call workspace read tools.",
+  ].join("\n\n");
+}
+
 export function renderJudgmentTurn(
   outcome: JudgmentTurnOutcome,
   slimmed: {

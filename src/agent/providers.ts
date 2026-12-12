@@ -41,6 +41,7 @@ export type AgentToolCallContext = {
   readonly provider?: string;
   readonly model?: string;
   readonly nestedInCodemode?: boolean;
+  readonly stageCodemodeCommit?: (key: string, commit: () => void) => void;
 };
 
 export type AgentRunnerToolExecutor = (

@@ -1373,6 +1373,7 @@ export function buildPublishThreadTool(params: {
     let specialistReport: SpecialistReport | null = null;
     let overlapRoundsUsed = 0;
     let callCount = 0;
+    let lastOverlapError: string | null = null;
 
     const reconcileBatch = (
       submitted: readonly SubmittedFinding[],
@@ -1442,16 +1443,19 @@ export function buildPublishThreadTool(params: {
       }
       if (questions.length > 0 || rejected.length > 0) {
         overlapRoundsUsed += 1;
+        const message = [
+          "publish_thread published nothing: some findings need a relation answer first.",
+          "For each overlap question, set that finding's relation to continues, distinct_from, or uncertain with the listed finding IDs. Fix each rejected relation. Then call publish_thread again with the whole batch. A finding still unanswered on that call lands summary-only.",
+          JSON.stringify({ overlapQuestions: questions, rejectedRelations: rejected }, null, 2),
+        ].join("\n");
+        lastOverlapError = message;
         throw new AppError({
           domain: "review",
           kind: "publish_thread_overlap_unanswered",
-          message: [
-            "publish_thread published nothing: some findings need a relation answer first.",
-            "For each overlap question, set that finding's relation to continues, distinct_from, or uncertain with the listed finding IDs. Fix each rejected relation. Then call publish_thread again with the whole batch. A finding still unanswered on that call lands summary-only.",
-            JSON.stringify({ overlapQuestions: questions, rejectedRelations: rejected }, null, 2),
-          ].join("\n"),
+          message,
         });
       }
+      lastOverlapError = null;
       return outcomes;
     };
 
@@ -1625,11 +1629,13 @@ export function buildPublishThreadTool(params: {
         source = nextSource;
         overlapRoundsUsed = 0;
         specialistReport = null;
+        lastOverlapError = null;
       },
       setReport: (report: SpecialistReport) => {
         specialistReport = report;
       },
       getCallCount: () => callCount,
+      getLastOverlapError: () => lastOverlapError,
     };
   };
 
@@ -1647,6 +1653,7 @@ export type PublishThreadSessionBinding = {
   readonly setSource: (source: SpecialistId) => void;
   readonly setReport: (report: SpecialistReport) => void;
   readonly getCallCount: () => number;
+  readonly getLastOverlapError: () => string | null;
 };
 
 export type JudgmentLane = {

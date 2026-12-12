@@ -123,10 +123,15 @@ describe("evidenceLedger", () => {
     );
   });
 
-  it("counts a deletion-only diff and an emptied file as opened", () => {
+  it("counts a deletion-only available diff and an emptied file as opened", () => {
     const ledger = createEvidenceLedger(headSha);
     recordDeliveredWorkspaceEvidence(
-      { path: "src/a.ts", diff: "@@ -1,1 +1,0 @@\n-old\n" },
+      {
+        path: "src/a.ts",
+        availability: "available",
+        reason: null,
+        diff: "@@ -1,1 +1,0 @@\n-old\n",
+      },
       { tool: "getWorkspaceDiff", ledger, headSha },
     );
     recordDeliveredWorkspaceEvidence(
@@ -136,6 +141,78 @@ describe("evidenceLedger", () => {
     expect(ledger.hasOpened("src/a.ts")).toBe(true);
     expect(ledger.hasOpened("src/empty.ts")).toBe(true);
     expect(ledger.covers("src/a.ts", 1, 1)).toBe(false);
+  });
+
+  it("rejects unavailable patch placeholders, refused reads, and rename guidance as read evidence", () => {
+    const ledger = createEvidenceLedger(headSha);
+    const nonEvidence = [
+      {
+        path: "src/capped.ts",
+        availability: "unavailable",
+        reason: "patch_byte_cap",
+        diff: "[patch omitted: exceeds configured PR patch byte cap]",
+      },
+      {
+        path: "src/missing.ts",
+        availability: "unavailable",
+        reason: "upstream_patch_missing",
+        diff: "",
+      },
+      {
+        path: "src/rename-old.ts",
+        availability: "unavailable",
+        reason: "rename_previous_path",
+        diff: "",
+        currentPath: "src/rename-new.ts",
+      },
+      {
+        path: "src/unchanged.ts",
+        availability: "unchanged",
+        reason: "absent_from_complete_change_set",
+        diff: "",
+      },
+      {
+        path: "src/refused.ts",
+        refused: true,
+        reason: "binary",
+        content: "ignored",
+      },
+      {
+        path: "src/no-availability.ts",
+        diff: "@@ -1 +1 @@\n+x\n",
+      },
+    ];
+
+    for (const payload of nonEvidence) {
+      recordDeliveredWorkspaceEvidence(payload, { tool: "getWorkspaceDiff", ledger, headSha });
+    }
+
+    for (const payload of nonEvidence) {
+      expect(ledger.hasOpened(payload.path)).toBe(false);
+      expect(ledger.covers(payload.path, 1, 1)).toBe(false);
+    }
+
+    expect(
+      unreadChangedPaths({
+        ledgers: [ledger],
+        changedFiles: [{ path: "src/capped.ts", status: "modified" }],
+        isPathInCheckout: () => true,
+      }),
+    ).toEqual(["src/capped.ts"]);
+
+    recordDeliveredWorkspaceEvidence(
+      { path: "src/capped.ts", content: "export const ok = true;\n", startLine: 1, endLine: 1 },
+      { tool: "readWorkspaceFile", ledger, headSha },
+    );
+    expect(ledger.hasOpened("src/capped.ts")).toBe(true);
+    expect(ledger.covers("src/capped.ts", 1, 1)).toBe(true);
+    expect(
+      unreadChangedPaths({
+        ledgers: [ledger],
+        changedFiles: [{ path: "src/capped.ts", status: "modified" }],
+        isPathInCheckout: () => true,
+      }),
+    ).toEqual([]);
   });
 
   it("records only surviving segments around clamped lines", () => {

@@ -2166,6 +2166,7 @@ describe("local workspace tools", () => {
     readonly statuses?: Readonly<Record<string, string>>;
     readonly previousFilenames?: Readonly<Record<string, string>>;
     readonly truncated?: boolean;
+    readonly findingPaths?: readonly string[];
   };
 
   async function writeTree(dir: string, files: Readonly<Record<string, string>>) {
@@ -2267,11 +2268,12 @@ describe("local workspace tools", () => {
         remoteUrlOverride: remote,
       });
       workspaces.push(workspace);
-      const { executors } = buildWorkspaceTools({
+      const built = buildWorkspaceTools({
         profile: "verification",
         reader: workspace.reader,
+        ...(options.findingPaths ? { findingPaths: options.findingPaths } : {}),
       });
-      return { root, repo, workspace, executors };
+      return { root, repo, workspace, piTools: built.piTools, executors: built.executors };
     }
 
     describe("readWorkspaceFile", () => {
@@ -2493,6 +2495,178 @@ describe("local workspace tools", () => {
           truncated: false,
           filtered: true,
         });
+      });
+
+      it("allows scoped read, diff, and search for relevant workflows and Dockerfiles while blocking unrelated and sensitive paths", async () => {
+        const workflowPatch = [
+          "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
+          "--- a/.github/workflows/ci.yml",
+          "+++ b/.github/workflows/ci.yml",
+          "@@ -1 +1 @@",
+          "-name: old",
+          "+name: scoped-needle-wf",
+        ].join("\n");
+        const dockerfilePatch = [
+          "diff --git a/Dockerfile b/Dockerfile",
+          "--- a/Dockerfile",
+          "+++ b/Dockerfile",
+          "@@ -1 +1 @@",
+          "-FROM node:22",
+          "+FROM node:24 # scoped-needle-df",
+        ].join("\n");
+        const { piTools, executors } = await setup(
+          {
+            ".github/workflows/ci.yml": "name: scoped-needle-wf\n",
+            ".github/workflows/release.yaml": "name: scoped-needle-finding-wf\n",
+            ".github/workflows/unrelated.yml": "name: scoped-needle-unrelated-wf\n",
+            Dockerfile: "FROM node:24 # scoped-needle-df\n",
+            "docker/Dockerfile.prod": "FROM node:24 # scoped-needle-finding-df\n",
+            "Dockerfile.unrelated": "FROM node:24 # scoped-needle-unrelated-df\n",
+            "Dockerfile.key": "SECRET=scoped-needle-key\n",
+            ".env": "TOKEN=scoped-needle-env\n",
+            "package.json": '{"name":"scoped-needle-pkg"}\n',
+            "src/app.ts": "export const value = 'scoped-needle-src';\n",
+          },
+          {
+            patches: {
+              ".github/workflows/ci.yml": workflowPatch,
+              Dockerfile: dockerfilePatch,
+              ".env": "@@ -1 +1 @@\n+TOKEN=scoped-needle-env",
+              "package.json": '@@ -1 +1 @@\n+{"name":"scoped-needle-pkg"}',
+              "Dockerfile.key": "@@ -1 +1 @@\n+SECRET=scoped-needle-key",
+            },
+            findingPaths: [
+              ".github/workflows/release.yaml",
+              "docker/Dockerfile.prod",
+              ".env",
+              "package.json",
+            ],
+          },
+        );
+
+        expect(piTools.map((tool) => tool.name).toSorted()).toEqual([
+          "getWorkspaceDiff",
+          "readWorkspaceFile",
+          "searchWorkspace",
+        ]);
+
+        await expect(
+          executors.readWorkspaceFile({ path: ".github/workflows/ci.yml" }),
+        ).resolves.toMatchObject({ content: "name: scoped-needle-wf\n" });
+        await expect(
+          executors.getWorkspaceDiff({ path: ".github/workflows/ci.yml" }),
+        ).resolves.toMatchObject({ availability: "available", diff: workflowPatch });
+        await expect(executors.readWorkspaceFile({ path: "Dockerfile" })).resolves.toMatchObject({
+          content: "FROM node:24 # scoped-needle-df\n",
+        });
+        await expect(executors.getWorkspaceDiff({ path: "Dockerfile" })).resolves.toMatchObject({
+          availability: "available",
+          diff: dockerfilePatch,
+        });
+
+        await expect(
+          executors.readWorkspaceFile({ path: ".github/workflows/release.yaml" }),
+        ).resolves.toMatchObject({ content: "name: scoped-needle-finding-wf\n" });
+        await expect(
+          executors.readWorkspaceFile({ path: "docker/Dockerfile.prod" }),
+        ).resolves.toMatchObject({ content: "FROM node:24 # scoped-needle-finding-df\n" });
+
+        const search = (await executors.searchWorkspace({
+          query: "scoped-needle",
+          maxResults: 20,
+        })) as {
+          matches: Array<{ path: string; line: number; text: string }>;
+          filtered?: boolean;
+        };
+        expect(search.filtered).toBe(true);
+        expect(search.matches.map((m) => m.path).toSorted()).toEqual([
+          ".github/workflows/ci.yml",
+          ".github/workflows/release.yaml",
+          "Dockerfile",
+          "docker/Dockerfile.prod",
+          "src/app.ts",
+        ]);
+        expect(JSON.stringify(search)).not.toContain("unrelated");
+        expect(JSON.stringify(search)).not.toContain("scoped-needle-env");
+        expect(JSON.stringify(search)).not.toContain("scoped-needle-key");
+        expect(JSON.stringify(search)).not.toContain("scoped-needle-pkg");
+
+        for (const blocked of [
+          ".github/workflows/unrelated.yml",
+          "Dockerfile.unrelated",
+          "Dockerfile.key",
+          ".env",
+          "package.json",
+        ]) {
+          await expect(executors.readWorkspaceFile({ path: blocked })).rejects.toMatchObject({
+            code: "verification.sensitive_path_blocked",
+          });
+          await expect(executors.getWorkspaceDiff({ path: blocked })).rejects.toMatchObject({
+            code: "verification.sensitive_path_blocked",
+          });
+        }
+      });
+
+      it("blocks Dockerfile jsonc variants and unchanged copy-source control paths in verification", async () => {
+        const root = await mkdtemp(join(tmpdir(), "verification-ws-copy-jsonc-"));
+        sources.push(root);
+        await writeWorkspaceFiles(root, {
+          ".github/workflows/source.yml": "name: copy-source-secret-needle\n",
+          "docs/copied.md": "copied workflow notes\n",
+          "Dockerfile.jsonc": '{"note":"jsonc-secret-needle"}\n',
+          "dir/Dockerfile.settings.JSONC": '{"note":"jsonc-upper-needle"}\n',
+          "src/app.ts": "export const ok = true;\n",
+        });
+        const base = mockWorkspace(root, [
+          ".github/workflows/source.yml",
+          "docs/copied.md",
+          "Dockerfile.jsonc",
+          "dir/Dockerfile.settings.JSONC",
+          "src/app.ts",
+        ]);
+        const reader = {
+          ...base.reader,
+          changedFiles: [
+            {
+              path: "docs/copied.md",
+              oldPath: ".github/workflows/source.yml",
+              status: "copied" as const,
+              additions: 1,
+              deletions: 0,
+              patch: "@@ -1 +1 @@\n+copied workflow notes",
+            },
+            {
+              path: "Dockerfile.jsonc",
+              status: "modified" as const,
+              additions: 1,
+              deletions: 0,
+              patch: '@@ -1 +1 @@\n+{"note":"jsonc-secret-needle"}',
+            },
+          ],
+        };
+        const { executors } = buildWorkspaceTools({
+          profile: "verification",
+          reader,
+          findingPaths: ["Dockerfile.jsonc", "dir/Dockerfile.settings.JSONC"],
+        });
+
+        for (const blocked of [
+          ".github/workflows/source.yml",
+          "Dockerfile.jsonc",
+          "dir/Dockerfile.settings.JSONC",
+        ]) {
+          await expect(executors.readWorkspaceFile({ path: blocked })).rejects.toMatchObject({
+            code: "verification.sensitive_path_blocked",
+          });
+          await expect(executors.getWorkspaceDiff({ path: blocked })).rejects.toMatchObject({
+            code: "verification.sensitive_path_blocked",
+          });
+        }
+
+        const search = (await executors.searchWorkspace({ query: "needle", maxResults: 20 })) as {
+          matches: Array<{ path: string }>;
+        };
+        expect(search.matches).toEqual([]);
       });
 
       it("withholds key-extension and control-path hits", async () => {

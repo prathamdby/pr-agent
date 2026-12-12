@@ -1,12 +1,47 @@
 import type { AgentRunnerTurn } from "../../agent/providers.ts";
 import type { AgentSessionRole } from "../../agent/runtime/types.ts";
 import type { PromptCacheBreak } from "../../agent/runtime/promptCachePolicy.ts";
+import { isAppError, type AppErrorCode } from "../../errors/appError.ts";
 import { classifyFailure, type ClassifiedFailure } from "../../errors/classifiedFailure.ts";
 import { logInfo, tryUseLogger, type RequestLogger } from "../../evlog.ts";
 import type { ReviewPhase, ReviewValidationFailureKind } from "../../settings/index.ts";
 
 const MAX_RECENT_TOOL_ERRORS = 3;
 const metricsByLogger = new WeakMap<RequestLogger, MutableReviewRunMetrics>();
+
+const TOOL_FEEDBACK_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>([
+  "ask.sensitive_path_blocked",
+  "description.validation_failed",
+  "pr_workspace.path_traversal",
+  "pr_workspace.sensitive_path",
+  "pr_workspace.symlink_escape",
+  "review.declare_duplicate_validation_failed",
+  "review.publish_summary_semantic_validation_failed",
+  "review.publish_summary_validation_failed",
+  "review.publish_thread_overlap_unanswered",
+  "review.publish_thread_validation_failed",
+  "review.tool_wrong_phase",
+  "tool.input_validation_failed",
+  "tool.submit_rejected",
+  "triage.commit_fix_duplicate",
+  "triage.control_path_blocked",
+  "triage.fix_budget_reached",
+  "triage.old_text_ambiguous",
+  "triage.old_text_not_found",
+  "triage.path_exists",
+  "triage.path_not_implicated",
+  "triage.sensitive_path_blocked",
+  "triage.symlink_escape_blocked",
+  "triage.unknown_thread",
+  "triage.unsafe_new_file_blocked",
+  "triage.validation_failed",
+  "verification.sensitive_path_blocked",
+  "verification.validation_failed",
+]);
+
+export function isToolFeedbackError(error: unknown): boolean {
+  return isAppError(error) && TOOL_FEEDBACK_ERROR_CODES.has(error.code);
+}
 
 export type ReviewMetricEvent =
   | { readonly kind: "phase_enter"; readonly phase: ReviewPhase }
@@ -19,6 +54,7 @@ export type ReviewMetricEvent =
       readonly kind: "tool_call";
       readonly name: string;
       readonly ok: boolean;
+      readonly feedback?: boolean;
       readonly durationMs?: number;
       readonly resultBytes?: number;
       readonly resultCharacters?: number;
@@ -98,6 +134,7 @@ export type ReviewRunMetricsSnapshot = {
   readonly diffCacheEmptyAtFirstSubmit: boolean;
   readonly toolCallCount: number;
   readonly toolCallErrors: number;
+  readonly toolCallFeedback: number;
   readonly lastFailure: ClassifiedFailure | null;
   readonly recentToolErrors: readonly ClassifiedFailure[];
   readonly toolResultBytes: number;
@@ -156,6 +193,7 @@ type MutableReviewRunMetrics = {
   diffCacheEmptyAtFirstSubmit: boolean;
   toolCallCount: number;
   toolCallErrors: number;
+  toolCallFeedback: number;
   lastFailure: ClassifiedFailure | null;
   recentToolErrors: ClassifiedFailure[];
   toolResultBytes: number;
@@ -218,6 +256,7 @@ function createEmptyMetrics(meta: {
     diffCacheEmptyAtFirstSubmit: false,
     toolCallCount: 0,
     toolCallErrors: 0,
+    toolCallFeedback: 0,
     lastFailure: null,
     recentToolErrors: [],
     toolResultBytes: 0,
@@ -325,18 +364,24 @@ export function recordReviewMetric(event: ReviewMetricEvent) {
       break;
     case "tool_call":
       metrics.toolCallCount += 1;
-      if (!event.ok) metrics.toolCallErrors += 1;
-      if (!event.ok && event.errorMessage != null && event.errorMessage.length > 0) {
-        const failure = classifyFailure(new Error(event.errorMessage), {
-          toolName: event.name,
-          provider: metrics.provider,
-          model: metrics.model,
-          errorCount: metrics.toolCallErrors,
-        });
-        metrics.lastFailure = failure;
-        metrics.recentToolErrors.push(failure);
-        const excess = metrics.recentToolErrors.length - MAX_RECENT_TOOL_ERRORS;
-        if (excess > 0) metrics.recentToolErrors.splice(0, excess);
+      if (!event.ok) {
+        if (event.feedback) {
+          metrics.toolCallFeedback += 1;
+        } else {
+          metrics.toolCallErrors += 1;
+          if (event.errorMessage != null && event.errorMessage.length > 0) {
+            const failure = classifyFailure(new Error(event.errorMessage), {
+              toolName: event.name,
+              provider: metrics.provider,
+              model: metrics.model,
+              errorCount: metrics.toolCallErrors,
+            });
+            metrics.lastFailure = failure;
+            metrics.recentToolErrors.push(failure);
+            const excess = metrics.recentToolErrors.length - MAX_RECENT_TOOL_ERRORS;
+            if (excess > 0) metrics.recentToolErrors.splice(0, excess);
+          }
+        }
       }
       if (event.durationMs != null) metrics.toolMs += event.durationMs;
       if (event.resultBytes != null) metrics.toolResultBytes += event.resultBytes;
@@ -536,6 +581,7 @@ export function snapshotReviewRunMetrics(): ReviewRunMetricsSnapshot | null {
     diffCacheEmptyAtFirstSubmit: metrics.diffCacheEmptyAtFirstSubmit,
     toolCallCount: metrics.toolCallCount,
     toolCallErrors: metrics.toolCallErrors,
+    toolCallFeedback: metrics.toolCallFeedback,
     lastFailure: metrics.lastFailure,
     recentToolErrors: [...metrics.recentToolErrors],
     toolResultBytes: metrics.toolResultBytes,

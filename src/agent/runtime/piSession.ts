@@ -30,7 +30,11 @@ import {
   ORCHESTRATOR_PHASE_TOOLS,
   type OrchestratorPhaseTool,
 } from "../../review/orchestrator/orchestratorTypes.ts";
-import { recordPromptCacheBreak, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import {
+  isToolFeedbackError,
+  recordPromptCacheBreak,
+  recordReviewMetric,
+} from "../../review/run/reviewRunMetrics.ts";
 import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import {
@@ -229,6 +233,7 @@ export function toCoreTools(
             kind: "tool_call",
             name: tool.name,
             ok: false,
+            ...(isToolFeedbackError(error) ? { feedback: true } : {}),
             durationMs: Date.now() - startedAt,
             errorMessage: errorMessage(error),
           });
@@ -322,9 +327,13 @@ function sleepForRetry(ms: number, signal: AbortSignal): Promise<void> {
 type BudgetToolResult = Pick<ToolResultMessage, "toolName" | "isError">;
 
 export function createTurnToolBudget(
-  opts: Pick<PiSessionSendOptions, "maxToolRounds" | "reservedTerminalTool">,
+  opts: Pick<
+    PiSessionSendOptions,
+    "maxToolRounds" | "reservedTerminalTool" | "reservedTerminalAttempts"
+  >,
 ) {
   const reserved = opts.reservedTerminalTool;
+  const maxReservedAttempts = Math.max(1, opts.reservedTerminalAttempts ?? 2);
   let investigationTurns = 0;
   let reservedSuccesses = 0;
   let reservedAttempts = 0;
@@ -340,7 +349,9 @@ export function createTurnToolBudget(
     if (opts.maxToolRounds == null || toolResults.length === 0) return undefined;
     if (succeededReserved(toolResults)) return { action: "end" };
     if (hasReserved(toolResults)) {
-      return reservedSuccesses > 0 || reservedAttempts + 1 >= 2 ? { action: "end" } : undefined;
+      return reservedSuccesses > 0 || reservedAttempts + 1 >= maxReservedAttempts
+        ? { action: "end" }
+        : undefined;
     }
     if (stopped || investigationTurns + 1 >= opts.maxToolRounds) {
       if (reserved != null && reservedSuccesses === 0 && investigationTurns < opts.maxToolRounds) {
@@ -357,7 +368,7 @@ export function createTurnToolBudget(
       if (reservedSuccesses > 0) {
         return { block: true, reason: `Reserved terminal ${reserved} already used this turn.` };
       }
-      if (reservedAttempts >= 2) {
+      if (reservedAttempts >= maxReservedAttempts) {
         return { block: true, reason: `Reserved terminal ${reserved} attempt budget exhausted.` };
       }
       return undefined;
@@ -377,7 +388,10 @@ export function createTurnToolBudget(
     } else if (hasReserved(toolResults)) {
       reservedAttempts += 1;
       if (toolResults.some((r) => r.toolName !== reserved)) investigationTurns += 1;
-      if (opts.maxToolRounds != null && (reservedSuccesses > 0 || reservedAttempts >= 2)) {
+      if (
+        opts.maxToolRounds != null &&
+        (reservedSuccesses > 0 || reservedAttempts >= maxReservedAttempts)
+      ) {
         stopped = true;
       }
     } else {

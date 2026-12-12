@@ -167,6 +167,11 @@ describe("ask work definition", () => {
   it("runs the agent and records first answer publish", async () => {
     await runExecution();
 
+    expect(mocks.withPrRepositoryView).toHaveBeenCalledWith(
+      expect.objectContaining({ includePolicySnapshot: false }),
+      expect.any(Function),
+    );
+    expect(mocks.withPrRepositoryView.mock.calls[0]?.[0]?.baseSha).toBeUndefined();
     expect(mocks.runAskRun).toHaveBeenCalledTimes(1);
     expect(durablePrSurfaceControls().replies).toHaveLength(1);
     expect(durablePrSurfaceControls().replies[0]?.body).toContain("answer");

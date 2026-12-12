@@ -310,6 +310,30 @@ describe("reviewRunMetrics", () => {
     });
   });
 
+  it("counts recoverable tool feedback separately from runtime toolCallErrors", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
+      initReviewRunMetrics({
+        provider: "pi",
+        model: "m",
+        mode: "review",
+      });
+      recordReviewMetric({
+        kind: "tool_call",
+        name: "publish_thread",
+        ok: false,
+        feedback: true,
+        errorMessage: "publish_thread published nothing: overlap unanswered",
+      });
+      const snap = snapshotReviewRunMetrics();
+      expect(snap?.toolCallCount).toBe(1);
+      expect(snap?.toolCallFeedback).toBe(1);
+      expect(snap?.toolCallErrors).toBe(0);
+      expect(snap?.lastFailure).toBeNull();
+      expect(snap?.recentToolErrors).toEqual([]);
+    });
+  });
+
   it("accumulates toolMs and providerSendMs into formula-B snapshot fields", async () => {
     evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
     await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {

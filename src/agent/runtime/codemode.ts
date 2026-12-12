@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-codemode";
 import { AppError, errorMessage } from "../../errors/appError.ts";
 import { wrapUntrustedEvidence } from "../../prompts/shared.ts";
-import { recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import { isToolFeedbackError, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { combineAbortSignals, type AgentRunnerToolExecutor } from "../providers.ts";
 
@@ -361,7 +361,7 @@ function buildCodemodePiToolFromEligible(eligible: readonly PiTool[]): PiTool {
   const description = [
     "Run an async JavaScript program in an isolated sandbox to batch, filter, or cross-reference the read-only workspace tools declared above in one turn.",
     "Write raw JavaScript with top-level await (not a Markdown fence). Use Promise.all or Promise.allSettled for independent reads, text(value) to emit output, store(key, value) and load(key) to keep JSON data across codemode calls in this session, and exit() to finish early.",
-    "Only the declared read-only tools.* helpers are available (matching the sibling tool contracts above); there is no filesystem, network, or mutation access. Output and return value cap at 32,000 chars, so filter and slice inside the script. Nested reads inside codemode do not credit the review read ledger; call readWorkspaceFile or getWorkspaceDiff directly for unseeded lines you cite.",
+    "Only the declared read-only tools.* helpers are available (matching the sibling tool contracts above); there is no filesystem, network, or mutation access. Output and return value cap at 32,000 chars, so filter and slice inside the script. Successful nested reads and available diffs inside codemode count as opened files for coverage, but do not grant line citations; call readWorkspaceFile or getWorkspaceDiff directly for unseeded lines you cite.",
     "",
     declarations,
   ].join("\n");
@@ -437,6 +437,7 @@ export function createCodemodeAgentTool(params: {
       }
       const execSignal = combineAbortSignals([loopSignal, params.hostSignal]);
       const hostCalls: CodemodeHostCallRecord[] = [];
+      const pendingCommits = new Map<string, () => void>();
       let nestedCallCount = 0;
 
       const sandboxTools: CodemodeTool[] = eligible.map((tool) => {
@@ -482,6 +483,9 @@ export function createCodemodeAgentTool(params: {
                 signal: combineAbortSignals([toolCtx.signal, loopSignal, params.hostSignal]),
                 toolCallId: `${toolCallId}:cm:${callSeq}`,
                 nestedInCodemode: true,
+                stageCodemodeCommit: (key, commit) => {
+                  pendingCommits.set(key, commit);
+                },
               });
               const durationMs = Date.now() - callStartedAt;
               const serialized =
@@ -521,6 +525,7 @@ export function createCodemodeAgentTool(params: {
                 kind: "tool_call",
                 name: tool.name,
                 ok: false,
+                ...(isToolFeedbackError(error) ? { feedback: true } : {}),
                 durationMs,
                 errorMessage: msg,
               });
@@ -557,6 +562,9 @@ export function createCodemodeAgentTool(params: {
             if (FORBIDDEN_STORE_KEYS.has(key)) continue;
             delete sessionStore[key];
           }
+          for (const commit of pendingCommits.values()) {
+            commit();
+          }
         } else if (result.error.kind === "aborted" && execSignal.aborted) {
           throw new DOMException("Aborted", "AbortError");
         }
@@ -569,6 +577,7 @@ export function createCodemodeAgentTool(params: {
           kind: "tool_call",
           name: CODEMODE_TOOL_NAME,
           ok: result.ok,
+          ...(!result.ok && result.error.kind === "script" ? { feedback: true } : {}),
           durationMs,
           resultBytes: Buffer.byteLength(text, "utf8"),
           resultCharacters: text.length,
@@ -589,6 +598,7 @@ export function createCodemodeAgentTool(params: {
           kind: "tool_call",
           name: CODEMODE_TOOL_NAME,
           ok: false,
+          ...(isToolFeedbackError(error) ? { feedback: true } : {}),
           durationMs: Date.now() - startedAt,
           errorMessage: errorMessage(error),
         });
