@@ -700,6 +700,7 @@ describe("reviewPriorFeedback", () => {
         createdAt: replyAt,
         updatedAt: replyAt,
         authorUserId: 10,
+        authorType: "User",
         association: "OWNER",
         authorized: true,
         body: "The lock is held outside the write.",
@@ -756,10 +757,12 @@ describe("reviewPriorFeedback", () => {
     ]);
 
     expect(withoutBotMarker[0]?.objections?.map((objection) => objection.commentId)).toEqual([
-      2, 4,
+      2, 3, 4,
     ]);
     expect(withoutBotMarker[0]?.authorizedReplies).toEqual([marker]);
     expect(withoutBotMarker[0]?.objections?.[0]?.authorized).toBe(false);
+    expect(withoutBotMarker[0]?.objections?.[1]?.authorType).toBe("Bot");
+    expect(withoutBotMarker[0]?.objections?.[1]?.authorized).toBe(false);
 
     const answered = findingThreads([
       comment({

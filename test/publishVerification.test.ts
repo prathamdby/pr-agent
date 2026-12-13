@@ -432,7 +432,7 @@ describe("publishVerification", () => {
     expect(recordPublishStep).not.toHaveBeenCalled();
   });
 
-  it("preserves actionable permanent denial even when later evidence reads are unavailable", async () => {
+  it("degrades gracefully with thread_resolution_denied when GitHub denies thread resolution", async () => {
     const params = baseParams({
       inventory: [thread],
       payload: {
@@ -449,12 +449,10 @@ describe("publishVerification", () => {
     vi.spyOn(params.prSurface, "listInlineReviewThreads").mockRejectedValue(
       new Error("Read unavailable"),
     );
-    await expect(publishVerification(params)).rejects.toBe(denial);
-    expect(
-      await publishStoreState.store.getOperationIntent(params.pool, "wi", "verification:thread:1"),
-    ).toMatchObject({ status: "outcome_unknown" });
+    const result = await publishVerification(params);
+    expect(result.degradation).toContain("thread_resolution_denied");
     expect(controls.replies).toHaveLength(1);
-    expect(recordPublishStep).not.toHaveBeenCalled();
+    expect(recordPublishStep).toHaveBeenCalled();
   });
 
   it("does not reopen a cached terminal legacy intent even if its marker later appears", async () => {

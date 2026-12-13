@@ -156,6 +156,26 @@ export async function getReviewCheckRunGithubId(
   return finiteGithubId(row?.github_id);
 }
 
+export async function getLatestReviewCheckRunGithubIdForHead(
+  pool: Pool | PoolClient,
+  resourceKey: string,
+  headSha: string,
+) {
+  const row = await queryOne<{ github_id: string | null }>(
+    pool,
+    `SELECT github_id
+		   FROM publish_records
+		  WHERE resource_key = $1
+		    AND step = 'check_run'
+		    AND github_id IS NOT NULL
+		    AND detail->>'headSha' = $2
+		  ORDER BY updated_at DESC, id DESC
+		  LIMIT 1`,
+    [resourceKey, headSha],
+  );
+  return finiteGithubId(row?.github_id);
+}
+
 const selectedOwnVerdictSchema = v.object({
   conclusion: v.picklist(["success", "failure", "neutral", "cancelled", "action_required"]),
   summary: v.string(),

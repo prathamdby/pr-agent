@@ -381,6 +381,12 @@ export async function processWebhookPostRequest(
     }
 
     const elapsedMs = Date.now() - startedAt;
+    const preHandleContext = input.intakeLog.getContext();
+    const preHandleLastEvent = preHandleContext.lastEvent;
+    const ignored =
+      typeof preHandleLastEvent === "string" && preHandleLastEvent.startsWith("ignored")
+        ? preHandleLastEvent
+        : undefined;
     recordEvent(
       input.intakeLog,
       "webhook_handled",
@@ -398,9 +404,6 @@ export async function processWebhookPostRequest(
         reason: duplicateReason,
       });
     } else {
-      const lastEvent = intakeContext.lastEvent;
-      const ignored =
-        typeof lastEvent === "string" && lastEvent.startsWith("ignored") ? lastEvent : undefined;
       emitWebhookReceived({
         githubEvent,
         delivery: logDelivery,

@@ -893,7 +893,7 @@ describe("orchestrator prompts", () => {
       }),
     );
     expect(verificationSystemPrompt).toContain("coverage-gap or library-behaviour");
-    expect(MAX_TOOL_ROUNDS_VERIFICATION).toBe(32);
+    expect(MAX_TOOL_ROUNDS_VERIFICATION).toBe(8);
     expect(prompt).toContain("Keep P3 findings that identify a real, bounded defect");
     expect(orchestratorSystemPrompt).toContain(
       "split a compound candidate and keep each part that meets this contract",

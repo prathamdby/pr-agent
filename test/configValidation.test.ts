@@ -212,9 +212,9 @@ describe("loadConfig validation", () => {
     },
   );
 
-  it("defaults verification concurrency to 1", async () => {
+  it("defaults verification concurrency to 3", async () => {
     const cfg = await load({});
-    expect(cfg.concurrency.verification).toBe(1);
+    expect(cfg.concurrency.verification).toBe(3);
   });
 
   it("throws config.missing_env with the variable name in context", async () => {

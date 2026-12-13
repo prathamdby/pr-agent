@@ -8,6 +8,7 @@ import {
   isApprovalReview,
   issueCommentWebhookSchema,
   pullRequestReviewCommentWebhookSchema,
+  pullRequestReviewThreadWebhookSchema,
   pullRequestReviewWebhookSchema,
   pullRequestWebhookSchema,
   statusWebhookSchema,
@@ -16,6 +17,7 @@ import {
   type CheckSuiteWebhookPayload,
   type IssueCommentWebhookPayload,
   type PullRequestReviewCommentWebhookPayload,
+  type PullRequestReviewThreadWebhookPayload,
   type PullRequestReviewWebhookPayload,
   type PullRequestWebhookPayload,
   type StatusWebhookPayload,
@@ -49,6 +51,10 @@ export type ParsedGithubEvent =
   | {
       readonly name: "pull_request_review_comment";
       readonly data: PullRequestReviewCommentWebhookPayload;
+    }
+  | {
+      readonly name: "pull_request_review_thread";
+      readonly data: PullRequestReviewThreadWebhookPayload;
     }
   | { readonly name: "workflow_run"; readonly data: WorkflowRunWebhookPayload }
   | { readonly name: "workflow_run_started"; readonly data: WorkflowRunWebhookPayload }
@@ -118,6 +124,13 @@ export function parseGithubPayload(eventName: string, payload: unknown): ParsedG
         ? {
             name: "pull_request_review_comment",
             data: parseOrThrow(eventName, pullRequestReviewCommentWebhookSchema, payload),
+          }
+        : { name: "ignored", data: payload };
+    case "pull_request_review_thread":
+      return action === "resolved" || action === "unresolved"
+        ? {
+            name: "pull_request_review_thread",
+            data: parseOrThrow(eventName, pullRequestReviewThreadWebhookSchema, payload),
           }
         : { name: "ignored", data: payload };
     case "workflow_run": {

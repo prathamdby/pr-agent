@@ -43,6 +43,7 @@ import type { DeferredIntakeEvent, DeliveryTx } from "./delivery.ts";
 import {
   approveAwaiting,
   cancelActiveReviews,
+  coalesceQueuedVerificationWorkItem,
   createDescriptionWorkItem,
   createReviewWorkItem,
   createTriageWorkItem,
@@ -563,15 +564,19 @@ export async function applySlashCommandIntake(
     }
 
     case "verify": {
-      const active = await fetchActiveVerificationWorkItem(client, resourceKey);
-      const insert = active
-        ? ({ created: false, id: active.id } as const)
-        : await createVerificationWorkItem(client, {
-            webhookEventId: event.id,
-            ref,
-            source: "slash",
-            ackTargets: targets,
-          });
+      const queued = await fetchActiveVerificationWorkItem(client, resourceKey, ["queued"]);
+      if (queued) {
+        await coalesceQueuedVerificationWorkItem(client, queued.id, undefined);
+        await replyAck("A `/verify` run is already queued or in progress for this pull request.");
+        return events;
+      }
+      const insert = await createVerificationWorkItem(client, {
+        webhookEventId: event.id,
+        ref,
+        source: "slash",
+        triggerKind: "slash",
+        ackTargets: targets,
+      });
       if (!insert.created) {
         await replyAck("A `/verify` run is already queued or in progress for this pull request.");
         return events;

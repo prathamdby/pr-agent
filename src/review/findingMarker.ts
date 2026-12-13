@@ -336,6 +336,7 @@ export type InventoryFinding = {
   readonly positionStale: boolean;
   readonly state: "open" | "resolved";
   readonly resolution?: FindingResolution;
+  readonly hasOwnResolutionReceipt?: boolean;
   readonly aliasOf?: FindingId;
   readonly reopens?: FindingId;
   readonly lens: FindingSource | "unknown";
@@ -545,6 +546,7 @@ function threadFinding(
     positionStale: thread.isOutdated || line == null,
     state: thread.isResolved ? "resolved" : "open",
     ...(resolution != null ? { resolution } : {}),
+    hasOwnResolutionReceipt: duplicate != null || closing != null,
     ...(duplicate?.kind === "duplicate" && duplicate.canonical !== id
       ? { aliasOf: duplicate.canonical }
       : {}),

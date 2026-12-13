@@ -17,6 +17,7 @@ export type { VerificationFailureSurface };
 
 export type VerificationDegradationReason =
   | "thread_resolution_degraded"
+  | "thread_resolution_denied"
   | "compare_files_truncated"
   | "verdict_mapping_incomplete"
   | "inventory_narrowed"

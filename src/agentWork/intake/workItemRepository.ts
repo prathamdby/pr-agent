@@ -31,6 +31,7 @@ import {
   type TriageMode,
   type TriageScope,
   type TriageWorkPayload,
+  type VerificationTriggerKind,
   type VerificationWorkPayload,
   type WebhookHeaders,
 } from "../types.ts";
@@ -693,6 +694,8 @@ type VerificationParams = {
   source?: WorkSource;
   pushBeforeSha?: string;
   ackTargets?: readonly AckTarget[];
+  triggerKind?: VerificationTriggerKind;
+  targetThreadCommentIds?: readonly number[];
 };
 export async function createVerificationWorkItem(
   client: PoolClient,
@@ -721,6 +724,10 @@ export async function createVerificationWorkItem(
       repositorySizeKb: params.ref.repositorySizeKb,
       ...(params.pushBeforeSha != null ? { pushBeforeSha: params.pushBeforeSha } : {}),
       ...(params.ackTargets != null ? { ackTargets: params.ackTargets } : {}),
+      ...(params.triggerKind != null ? { triggerKind: params.triggerKind } : {}),
+      ...(params.targetThreadCommentIds != null && params.targetThreadCommentIds.length > 0
+        ? { targetThreadCommentIds: [...new Set(params.targetThreadCommentIds)] }
+        : {}),
     } satisfies VerificationWorkPayload,
     conflict: source === "slash" ? "slash_active_verification" : "none",
   });
@@ -773,6 +780,61 @@ export async function fetchActiveVerificationWorkItem(
     [resourceKey, statuses],
   );
   return rows[0] ? { id: rows[0].id } : null;
+}
+
+export async function coalesceQueuedVerificationWorkItem(
+  client: PoolClient,
+  workItemId: string,
+  targetThreadCommentId?: number,
+): Promise<void> {
+  if (targetThreadCommentId == null) {
+    await client.query(
+      `UPDATE agent_work_items
+          SET payload = payload - 'targetThreadCommentIds',
+              updated_at = now()
+        WHERE id = $1 AND type = 'verification' AND status = 'queued'`,
+      [workItemId],
+    );
+    return;
+  }
+  await client.query(
+    `UPDATE agent_work_items
+        SET payload = CASE
+              WHEN payload ? 'targetThreadCommentIds'
+                AND jsonb_typeof(payload->'targetThreadCommentIds') = 'array'
+                AND jsonb_array_length(payload->'targetThreadCommentIds') > 0
+              THEN jsonb_set(
+                payload,
+                '{targetThreadCommentIds}',
+                (
+                  SELECT jsonb_agg(DISTINCT val)
+                    FROM jsonb_array_elements((payload->'targetThreadCommentIds') || to_jsonb($2::bigint)) AS val
+                )
+              )
+              ELSE payload
+            END,
+            updated_at = now()
+      WHERE id = $1 AND type = 'verification' AND status = 'queued'`,
+    [workItemId, targetThreadCommentId],
+  );
+}
+
+export async function countRecentAutoReplyVerifications(
+  client: PoolClient,
+  resourceKey: string,
+  windowMinutes: number,
+): Promise<number> {
+  const { rows } = await client.query<{ cnt: string }>(
+    `SELECT count(*)::text AS cnt
+       FROM agent_work_items
+      WHERE resource_key = $1
+        AND type = 'verification'
+        AND source = 'auto'
+        AND payload->>'triggerKind' IN ('thread_reply', 'thread_resolved', 'thread_unresolved')
+        AND created_at >= now() - ($2 * interval '1 minute')`,
+    [resourceKey, windowMinutes],
+  );
+  return Number(rows[0]?.cnt ?? 0);
 }
 
 export async function fetchActiveTriageWorkItem(

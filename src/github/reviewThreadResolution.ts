@@ -126,6 +126,14 @@ mutation($threadId: ID!) {
 }
 `;
 
+const UNRESOLVE_REVIEW_THREAD_MUTATION = `
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: { threadId: $threadId }) {
+    thread { id isResolved }
+  }
+}
+`;
+
 const PERMISSION_WARNING =
   "GitHub App lacks Pull requests → read access required for reviewThreads GraphQL. " +
   "Verification continues without thread-resolution; grant the permission to restore resolve/dismiss actions.";
@@ -430,6 +438,26 @@ function throwResolutionDenial(response: unknown, threadNodeId: string) {
     context: { threadNodeId, mutationAccepted: false },
     cause: response,
   });
+}
+
+export async function unresolveReviewThread(
+  token: string,
+  threadNodeId: string,
+  expiresAtTs?: number,
+) {
+  const octokit = installationOctokit(token, expiresAtTs);
+  const response: unknown = await octokit.graphql(UNRESOLVE_REVIEW_THREAD_MUTATION, {
+    threadId: threadNodeId,
+  });
+  const data = isRecord(response) && isRecord(response.data) ? response.data : response;
+  const mutation = isRecord(data) ? data.unresolveReviewThread : undefined;
+  const thread = isRecord(mutation) ? mutation.thread : undefined;
+  if (!isRecord(thread) || thread.id !== threadNodeId || thread.isResolved !== false) {
+    throw Object.assign(new Error("GitHub did not confirm review-thread unresolution"), {
+      data,
+      ...(isRecord(response) && Array.isArray(response.errors) ? { errors: response.errors } : {}),
+    });
+  }
 }
 
 export function warnReviewThreadResolutionDegraded(

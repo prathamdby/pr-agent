@@ -909,12 +909,15 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
             }
           : { verdict: "dismissed" as const, threadRootCommentId: 9, evidence: "intentional" };
       fake.controls.setThreads(new Map([[9, { threadNodeId: "PRRT_9", isResolved: false }]]));
-      const denial = new AppError({
-        domain: "github",
-        kind: "review_thread_resolution_denied",
-        message: "Denied",
-        context: { threadNodeId: "PRRT_9", mutationAccepted: false },
-      });
+      const denial = Object.assign(
+        new AppError({
+          domain: "github",
+          kind: "essential_access_denied",
+          message: "Denied",
+          context: { threadNodeId: "PRRT_9", mutationAccepted: false },
+        }),
+        { status: 403 },
+      );
       const resolve = vi.spyOn(fake.surface, "resolveInlineReviewThread").mockRejectedValue(denial);
       const surface = withPrSurfaceMutationBoundary(fake.surface, {
         signal: new AbortController().signal,

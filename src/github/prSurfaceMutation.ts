@@ -56,6 +56,7 @@ const PR_SURFACE_WIRE_NAMES = {
   publishThreadBatch: "publishThreadBatch",
   dismissPullRequestReview: "dismissPullRequestReview",
   resolveInlineReviewThread: "resolveInlineReviewThread",
+  unresolveInlineReviewThread: "unresolveInlineReviewThread",
   setLabels: "setLabels",
   startReviewCheck: "startReviewCheck",
   finishReviewCheck: "finishReviewCheck",
@@ -69,6 +70,7 @@ const VOID_METHODS = new Set<keyof PrSurfaceMutationMethods>([
   "setReviewCommitStatus",
   "dismissPullRequestReview",
   "resolveInlineReviewThread",
+  "unresolveInlineReviewThread",
   "setLabels",
   "finishReviewCheck",
 ]);
@@ -111,6 +113,7 @@ export function decodePrSurfaceMutationResult(
     case "editComment":
     case "finishReviewCheck":
     case "resolveInlineReviewThread":
+    case "unresolveInlineReviewThread":
     case "setAcknowledgementReaction":
     case "setLabels":
     case "setReviewCommitStatus":
@@ -250,6 +253,7 @@ export function extractPrSurfaceRecoverDetail(
         ...(typeof args[1] === "string" ? { externalId: args[1] } : {}),
       };
     case "resolveInlineReviewThread":
+    case "unresolveInlineReviewThread":
       return typeof args[0] === "string" ? { threadId: args[0] } : {};
     case "dismissPullRequestReview":
       return isRecord(args[0]) && typeof args[0].reviewId === "number"
@@ -375,6 +379,16 @@ export async function recoverPrSurfaceMutation(
       const threads = await surface.listInlineReviewThreads();
       return [...threads.byRootCommentId.values()].some(
         (t) => t.threadNodeId === threadId && t.isResolved,
+      )
+        ? { kind: "reconciled", value: undefined }
+        : { kind: "absent" };
+    }
+    case "unresolveInlineReviewThread": {
+      const threadId = strField(detail, "threadId");
+      if (threadId == null) return { kind: "absent" };
+      const threads = await surface.listInlineReviewThreads();
+      return [...threads.byRootCommentId.values()].some(
+        (t) => t.threadNodeId === threadId && !t.isResolved,
       )
         ? { kind: "reconciled", value: undefined }
         : { kind: "absent" };

@@ -29,6 +29,7 @@ import {
   DEFERRED_HEAD_SHA,
   OWN_COMMIT_STATUS_CONTEXT,
   REVIEW_CHECK_RUN_RESERVATION_STALE_MS,
+  REVIEW_SUMMARY_SENTINEL,
   REVIEW_CHECK_RUN_WAIT_FOR_ID_MS,
   REVIEW_CHECK_RUN_WAIT_POLL_MS,
   type AnyReviewLens,
@@ -46,6 +47,7 @@ import {
 import {
   claimOwnVerdict,
   getDelegatedOwnVerdictFinish,
+  getLatestReviewCheckRunGithubIdForHead,
   getOwnVerdictCloseRecord,
   getReviewCheckRunGithubId,
   getSummaryCommentGithubId,
@@ -129,6 +131,7 @@ const DEGRADED_APPROVE_REASONS = new Set<VerificationDegradationReason>([
   "inventory_narrowed",
   "objection_answers_capped",
   "objection_detection_incomplete",
+  "thread_resolution_denied",
 ]);
 
 const hasAccess = (surface: PrSurface, operation: InstallationOperation) =>
@@ -930,9 +933,56 @@ export function verificationReviewEvent(
 
 function everyOwnedReviewThreadResolved(inventory: FindingInventory): boolean {
   for (const f of inventory.findings.values()) {
-    if (f.source === "thread" && f.state === "open") return false;
+    if (f.source !== "thread") continue;
+    if (f.hasOwnResolutionReceipt === true) continue;
+    if (f.state === "open" || f.hasOwnResolutionReceipt === false) return false;
   }
-  return inventory.sameIdCopies.every((c) => !(c.source === "thread" && c.state === "open"));
+  return inventory.sameIdCopies.every(
+    (c) =>
+      c.source !== "thread" ||
+      c.hasOwnResolutionReceipt === true ||
+      (c.state === "resolved" && c.hasOwnResolutionReceipt !== false),
+  );
+}
+
+function receiptBackedVerificationCheck(
+  inventory: FindingInventory,
+  checkFailSeverity: Config["review"]["checkFailSeverity"],
+): FindingCheck {
+  const base = findingCheck(
+    buildFindingView(inventory, { kind: "not_reviewed" }, checkFailSeverity),
+  );
+  if (base.conclusion === "neutral") return base;
+  let blockingCount = 0;
+  for (const finding of [...inventory.findings.values(), ...inventory.sameIdCopies]) {
+    if (finding.severity === "unknown") continue;
+    if (!isCheckFailingSeverity(finding.severity, checkFailSeverity)) continue;
+    if (finding.source === "summary") {
+      if (finding.state === "open") blockingCount += 1;
+      continue;
+    }
+    if (finding.hasOwnResolutionReceipt === true) continue;
+    if (finding.state === "open" || finding.hasOwnResolutionReceipt === false) {
+      blockingCount += 1;
+    }
+  }
+  return {
+    conclusion: blockingCount > 0 ? "failure" : "success",
+    blockingCount,
+  };
+}
+
+const SUMMARY_BLOCKING_LINE_RE = /^> \d+ findings? blocks? merge\./m;
+
+function refreshSummaryCommentVerdictBanner(body: string, blockingCount: number): string | null {
+  if (blockingCount === 0 && SUMMARY_BLOCKING_LINE_RE.test(body)) {
+    return body.replace(SUMMARY_BLOCKING_LINE_RE, "> No blocking findings remain.");
+  }
+  if (blockingCount > 0 && /^> No blocking findings remain\./m.test(body)) {
+    const noun = blockingCount === 1 ? "finding blocks" : "findings block";
+    return body.replace(/^> No blocking findings remain\./m, `> ${blockingCount} ${noun} merge.`);
+  }
+  return null;
 }
 
 export async function refreshReviewVerdictAfterVerification(params: {
@@ -964,17 +1014,8 @@ export async function refreshReviewVerdictAfterVerification(params: {
         renames: new Map(),
         deletedPaths: new Set(),
       });
-      const check = findingCheck(
-        buildFindingView(inventory, { kind: "not_reviewed" }, params.cfg.review.checkFailSeverity),
-      );
-      const copyBlocks = inventory.sameIdCopies.some(
-        (c) =>
-          c.state === "open" &&
-          c.source === "thread" &&
-          c.severity !== "unknown" &&
-          isCheckFailingSeverity(c.severity, params.cfg.review.checkFailSeverity),
-      );
-      const conclusion = copyBlocks ? "failure" : check.conclusion;
+      const check = receiptBackedVerificationCheck(inventory, params.cfg.review.checkFailSeverity);
+      const conclusion = check.conclusion;
       if (conclusion === "neutral") {
         skip(`inventory_${inventory.completeness}`);
         return;
@@ -991,12 +1032,13 @@ export async function refreshReviewVerdictAfterVerification(params: {
         { conclusion, blockingCount: check.blockingCount },
         standing === "APPROVED" || standing === "CHANGES_REQUESTED" ? standing : undefined,
       );
+      const targetEvent = event ?? (conclusion === "success" ? "APPROVE" : "REQUEST_CHANGES");
       const degradedApprove =
-        event === "APPROVE" &&
+        targetEvent === "APPROVE" &&
         everyOwnedReviewThreadResolved(inventory) &&
         params.degradation.every((r) => DEGRADED_APPROVE_REASONS.has(r));
       const degradedRequestChanges =
-        event === "REQUEST_CHANGES" &&
+        targetEvent === "REQUEST_CHANGES" &&
         params.degradation.every((r) => r === "thread_resolution_degraded");
       if (params.degradation.length > 0 && !degradedApprove && !degradedRequestChanges) {
         logInfo("verification_review_verdict_skipped", {
@@ -1007,22 +1049,95 @@ export async function refreshReviewVerdictAfterVerification(params: {
         });
         return;
       }
-      if (!event || !(await params.canPublish())) return;
+      if (!(await params.canPublish())) return;
       if (await getActiveReviewWorkItem(pool, resourceKey)) {
         skip("active_review");
         return;
       }
-      await publishReviewVerdictEvent({
-        prSurface,
-        event,
-        blockingCount: check.blockingCount,
-        summaryUrl: inventory.summaryUrl,
-        headSha: params.headSha,
-        workItemId,
-        pool,
-        leaseEpoch: params.leaseEpoch,
-        operationKey: `verification:verdict_review:${workItemId}:${params.headSha}:${event}`,
-      });
+      if (event) {
+        await publishReviewVerdictEvent({
+          prSurface,
+          event,
+          blockingCount: check.blockingCount,
+          summaryUrl: inventory.summaryUrl,
+          headSha: params.headSha,
+          workItemId,
+          pool,
+          leaseEpoch: params.leaseEpoch,
+          operationKey: `verification:verdict_review:${workItemId}:${params.headSha}:${event}`,
+        });
+      }
+      const checkSummary = checkRunFindingsSummary(check.blockingCount);
+      if (
+        params.headSha &&
+        params.headSha !== DEFERRED_HEAD_SHA &&
+        hasAccess(prSurface, "checksWrite")
+      ) {
+        try {
+          let existingCheckId: number | null = null;
+          if (typeof pool.query === "function") {
+            existingCheckId = await getLatestReviewCheckRunGithubIdForHead(
+              pool,
+              resourceKey,
+              params.headSha,
+            );
+          }
+          const checkRunId =
+            existingCheckId ??
+            (await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary)).id;
+          await prSurface.finishReviewCheck({
+            checkRunId,
+            conclusion,
+            summary: checkSummary,
+            detailsUrl: inventory.summaryUrl,
+            name: reviewCheckRunName(),
+          });
+        } catch (checkError) {
+          logCheckRunWarning("verification_check_run_refresh_failed", checkError, {
+            owner: prSurface.owner,
+            repo: prSurface.repo,
+            pr: prSurface.prNumber,
+          });
+        }
+      }
+      if (
+        params.cfg.features.commitStatus &&
+        params.headSha &&
+        params.headSha !== DEFERRED_HEAD_SHA &&
+        hasAccess(prSurface, "statusesWrite")
+      ) {
+        try {
+          await prSurface.setReviewCommitStatus(params.headSha, {
+            state: conclusion === "success" ? "success" : "failure",
+            description: checkSummary,
+            targetUrl: inventory.summaryUrl,
+          });
+        } catch (statusError) {
+          logWarn("verification_commit_status_refresh_failed", {
+            workItemId,
+            resourceKey,
+            message: errorMessage(statusError),
+          });
+        }
+      }
+      try {
+        const summaryComment = await prSurface.findProgressComment(REVIEW_SUMMARY_SENTINEL);
+        if (summaryComment?.body != null) {
+          const updated = refreshSummaryCommentVerdictBanner(
+            summaryComment.body,
+            check.blockingCount,
+          );
+          if (updated != null && updated !== summaryComment.body) {
+            await prSurface.editComment(summaryComment.id, updated);
+          }
+        }
+      } catch (summaryError) {
+        logWarn("verification_summary_refresh_failed", {
+          workItemId,
+          resourceKey,
+          message: errorMessage(summaryError),
+        });
+      }
     });
   } catch (error) {
     if (isAppError(error) && error.code === "agent_work.thread_mutation_lock_timeout") {

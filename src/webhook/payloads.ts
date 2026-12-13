@@ -119,6 +119,19 @@ export const pullRequestReviewCommentWebhookSchema = v.object({
   }),
 });
 
+export const pullRequestReviewThreadWebhookSchema = v.object({
+  action: v.string(),
+  installation,
+  repository,
+  pull_request: v.object({ number: prNumber }),
+  thread: v.optional(
+    v.object({
+      node_id: v.optional(v.string()),
+      comments: v.optional(v.array(v.object({ id: safeId }))),
+    }),
+  ),
+});
+
 export const workflowRunWebhookSchema = v.object({
   action: v.string(),
   installation,
@@ -169,6 +182,9 @@ export type PullRequestReviewWebhookPayload = v.InferOutput<typeof pullRequestRe
 export type IssueCommentWebhookPayload = v.InferOutput<typeof issueCommentWebhookSchema>;
 export type PullRequestReviewCommentWebhookPayload = v.InferOutput<
   typeof pullRequestReviewCommentWebhookSchema
+>;
+export type PullRequestReviewThreadWebhookPayload = v.InferOutput<
+  typeof pullRequestReviewThreadWebhookSchema
 >;
 export type WorkflowRunWebhookPayload = v.InferOutput<typeof workflowRunWebhookSchema>;
 export type CheckSuiteWebhookPayload = v.InferOutput<typeof checkSuiteWebhookSchema>;

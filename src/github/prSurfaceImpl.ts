@@ -33,6 +33,7 @@ import {
   getReviewThreadSnapshot,
   listReviewThreadResolution,
   resolveReviewThread,
+  unresolveReviewThread,
 } from "./reviewThreadResolution.ts";
 import { stopPaginatedPage } from "./appAuth.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
@@ -666,6 +667,11 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
       await resolveReviewThread(token, threadId, expiresAtTs);
     },
 
+    async unresolveInlineReviewThread(threadId) {
+      const { token, expiresAtTs } = await ensureAuth();
+      await unresolveReviewThread(token, threadId, expiresAtTs);
+    },
+
     async listChangedFiles(caps, pullRequest) {
       const { token, expiresAtTs } = await ensureAuth();
       return fetchPullRequestFiles(token, owner, repo, prNumber, caps, pullRequest, expiresAtTs);
@@ -907,6 +913,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     resolveInlineReviewThread: guard(
       "reviewWrite",
       surface.resolveInlineReviewThread.bind(surface),
+    ),
+    unresolveInlineReviewThread: guard(
+      "reviewWrite",
+      surface.unresolveInlineReviewThread.bind(surface),
     ),
     listChangedFiles: guard("pullRequestsRead", surface.listChangedFiles.bind(surface)),
     listCommitCompareFiles: guard("contentsRead", surface.listCommitCompareFiles.bind(surface)),

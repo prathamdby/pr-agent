@@ -18,6 +18,8 @@ import {
   REVIEW_APPROVED,
   REVIEW_CANCELLED_PR_CLOSED,
   REVIEW_QUEUE,
+  VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW,
+  VERIFICATION_AUTO_REPLY_WINDOW_MINUTES,
   reviewCancelAttributionForClosedPr,
   type Config,
   type Features,
@@ -37,6 +39,7 @@ import {
   type AckTarget,
   type JobCorrelation,
   type PrRef,
+  type VerificationTriggerKind,
   type WebhookHeaders,
 } from "../types.ts";
 import { applySlashCommandIntake, type SlashCommandInput } from "./slashIntake.ts";
@@ -45,6 +48,8 @@ import {
   approveAwaiting,
   cancelActiveReviews,
   cancelActiveTriage,
+  coalesceQueuedVerificationWorkItem,
+  countRecentAutoReplyVerifications,
   createDescriptionWorkItem,
   createReviewWorkItem,
   createVerificationWorkItem,
@@ -134,6 +139,11 @@ export type IntakeCommand =
       readonly repo: string;
       readonly prNumber: number;
       readonly repositorySizeKb?: number;
+      readonly triggerKind?: Extract<
+        VerificationTriggerKind,
+        "thread_reply" | "thread_resolved" | "thread_unresolved"
+      >;
+      readonly targetThreadCommentId?: number;
     };
 
 type EventRecord =
@@ -776,6 +786,7 @@ async function applyPullRequest(
           ref,
           pushBeforeSha: opts?.pushBeforeSha,
           ackTargets,
+          triggerKind: "push",
         }),
       )),
     );
@@ -993,6 +1004,7 @@ export async function runDelivery(
         );
         break;
       case "verification_reply": {
+        const triggerKind = command.triggerKind ?? "thread_reply";
         const event = await tx.insert("verification_reply");
         if (!event.duplicate) {
           const ref: PrRef = {
@@ -1007,26 +1019,71 @@ export async function runDelivery(
           };
           const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
           await acquireAutoWorkIntakeLock(client, { kind: "verification", resourceKey });
-          if (!(await fetchActiveVerificationWorkItem(client, resourceKey, ["queued"]))) {
-            const workItemId = await createVerificationWorkItem(client, {
-              webhookEventId: event.id,
-              ref,
-              source: "auto",
-            });
-            const correlation = jobCorrelation(event.id, command.headers);
-            await enqueueLeasedWorkItem(boss, client, "verification", ref, workItemId, correlation);
+          const queued = await fetchActiveVerificationWorkItem(client, resourceKey, ["queued"]);
+          if (queued) {
+            await coalesceQueuedVerificationWorkItem(
+              client,
+              queued.id,
+              command.targetThreadCommentId,
+            );
             events = [
               {
-                name: "agent_work_enqueued",
+                name: "agent_work_coalesced",
                 fields: {
                   type: "verification",
                   source: "auto",
-                  workItemId,
+                  workItemId: queued.id,
                   resourceKey,
-                  ...correlation,
+                  triggerKind,
                 },
               },
             ];
+          } else {
+            const recentCount = await countRecentAutoReplyVerifications(
+              client,
+              resourceKey,
+              VERIFICATION_AUTO_REPLY_WINDOW_MINUTES,
+            );
+            if (recentCount >= VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW) {
+              events = [
+                {
+                  name: "ignored_verification_reply_rate_limited",
+                  fields: { resourceKey, triggerKind, recentCount },
+                },
+              ];
+            } else {
+              const workItemId = await createVerificationWorkItem(client, {
+                webhookEventId: event.id,
+                ref,
+                source: "auto",
+                triggerKind,
+                ...(command.targetThreadCommentId != null
+                  ? { targetThreadCommentIds: [command.targetThreadCommentId] }
+                  : {}),
+              });
+              const correlation = jobCorrelation(event.id, command.headers);
+              await enqueueLeasedWorkItem(
+                boss,
+                client,
+                "verification",
+                ref,
+                workItemId,
+                correlation,
+              );
+              events = [
+                {
+                  name: "agent_work_enqueued",
+                  fields: {
+                    type: "verification",
+                    source: "auto",
+                    workItemId,
+                    resourceKey,
+                    triggerKind,
+                    ...correlation,
+                  },
+                },
+              ];
+            }
           }
         }
         break;

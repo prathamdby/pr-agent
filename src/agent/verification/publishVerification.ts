@@ -912,6 +912,30 @@ async function postObjectionAnswers(params: {
   };
 }
 
+async function resolveThreadOrDegrade(params: {
+  readonly prSurface: PrSurface;
+  readonly workItemId: string;
+  readonly resourceKey: string;
+  readonly rootCommentId: number;
+  readonly threadNodeId: string;
+}): Promise<boolean> {
+  try {
+    await params.prSurface.resolveInlineReviewThread(params.threadNodeId);
+    return false;
+  } catch (error) {
+    if (isAppError(error) && error.code === "github.review_thread_resolution_denied") {
+      logWarn("verification_thread_resolution_denied_degraded", {
+        workItemId: params.workItemId,
+        resourceKey: params.resourceKey,
+        rootCommentId: params.rootCommentId,
+        threadNodeId: params.threadNodeId,
+      });
+      return true;
+    }
+    throw error;
+  }
+}
+
 export async function publishVerification(
   params: PublishVerificationParams,
 ): Promise<VerificationPublishResult> {
@@ -951,6 +975,7 @@ export async function publishVerification(
         }
         const priorStubId = resolveStubCommentId(thread, prior);
         const decisions = objectionDecisionsFor(thread, params.payload);
+        const resolutionState = { denied: false };
         const publishFixedResolution = async (
           receipt: string,
           operationMarker: string | undefined,
@@ -976,8 +1001,17 @@ export async function publishVerification(
           ) {
             accepted();
           }
-          if (!resolution.isResolved) {
-            await params.prSurface.resolveInlineReviewThread(resolution.threadNodeId);
+          if (
+            !resolution.isResolved &&
+            (await resolveThreadOrDegrade({
+              prSurface: params.prSurface,
+              workItemId: params.workItemId,
+              resourceKey: params.resourceKey,
+              rootCommentId: verdict.threadRootCommentId,
+              threadNodeId: resolution.threadNodeId,
+            }))
+          ) {
+            resolutionState.denied = true;
           }
           return nextStubCommentId;
         };
@@ -1018,6 +1052,7 @@ export async function publishVerification(
           return { revisionMoved: false as const, posted, operation };
         });
         if (locked.revisionMoved) break;
+        if (resolutionState.denied) degradation.add("thread_resolution_denied");
         if (locked.posted != null) {
           noteObjectionCounts(objectionCounts, locked.posted);
           if (locked.posted.pageIncomplete) degradation.add("objection_detection_incomplete");
@@ -1046,9 +1081,12 @@ export async function publishVerification(
         break;
       }
       case "skipped": {
+        const resolution = params.resolutionByRootCommentId.get(verdict.threadRootCommentId);
+        const externallyResolved = resolution?.isResolved === true;
         const decisions = objectionDecisionsFor(thread, params.payload);
         const hasAnswer = decisions.some((decision) => decision.decision !== "not_objection");
-        const writesStub = !(changedMembershipComplete && !changedFiles.has(thread.path));
+        const writesStub =
+          externallyResolved || !(changedMembershipComplete && !changedFiles.has(thread.path));
         if (!hasAnswer && !writesStub) {
           const journal = notObjectionEntries(decisions);
           if (journal.length > 0) {
@@ -1089,8 +1127,8 @@ export async function publishVerification(
                   marker,
                 ),
             },
-            async (operationMarker) =>
-              upsertStubComment({
+            async (operationMarker) => {
+              const stubId = await upsertStubComment({
                 prSurface: params.prSurface,
                 prNumber: params.prNumber,
                 thread,
@@ -1099,7 +1137,22 @@ export async function publishVerification(
                   redactReviewText(`**Verification**: Still open - ${verdict.reason}`),
                   operationMarker,
                 ),
-              }),
+              });
+              if (externallyResolved && params.prSurface.unresolveInlineReviewThread) {
+                try {
+                  await params.prSurface.unresolveInlineReviewThread(resolution.threadNodeId);
+                } catch (error) {
+                  logWarn("verification_thread_unresolve_failed", {
+                    workItemId: params.workItemId,
+                    resourceKey: params.resourceKey,
+                    rootCommentId: verdict.threadRootCommentId,
+                    threadNodeId: resolution.threadNodeId,
+                    message: errorMessage(error),
+                  });
+                }
+              }
+              return stubId;
+            },
           );
           return { posted, operation };
         });
@@ -1150,6 +1203,7 @@ export async function publishVerification(
           degradation.add("verdict_mapping_incomplete");
           break;
         }
+        const dismissedResolutionState = { denied: false };
         const priorStubId = resolveStubCommentId(thread, prior);
         const decisions = objectionDecisionsFor(thread, params.payload);
         const locked = await withThreadLock(async () => {
@@ -1190,8 +1244,17 @@ export async function publishVerification(
                 body: `${dismissedReplyBody(verdict, thread, params.policyResult, operationMarker)}${receipt}`,
               });
               accepted();
-              if (!resolution.isResolved) {
-                await params.prSurface.resolveInlineReviewThread(resolution.threadNodeId);
+              if (
+                !resolution.isResolved &&
+                (await resolveThreadOrDegrade({
+                  prSurface: params.prSurface,
+                  workItemId: params.workItemId,
+                  resourceKey: params.resourceKey,
+                  rootCommentId: verdict.threadRootCommentId,
+                  threadNodeId: resolution.threadNodeId,
+                }))
+              ) {
+                dismissedResolutionState.denied = true;
               }
               return createdStubCommentId;
             },
@@ -1199,6 +1262,7 @@ export async function publishVerification(
           return { revisionMoved: false as const, posted, operation };
         });
         if (locked.revisionMoved) break;
+        if (dismissedResolutionState.denied) degradation.add("thread_resolution_denied");
         if (locked.posted != null) {
           noteObjectionCounts(objectionCounts, locked.posted);
           if (locked.posted.pageIncomplete) degradation.add("objection_detection_incomplete");

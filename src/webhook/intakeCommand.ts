@@ -15,13 +15,13 @@ import {
   parseSlashCommand,
   reviewAuthorTrust,
 } from "../commands/parseCommand.ts";
-import { isAuthorizedMaintainerDecision } from "../review/run/reviewPriorFeedback.ts";
+
 import { isOwnCiCheck, observedAtFromGithub } from "../review/ci.ts";
 import type { ParsedGithubEvent } from "./parseGithubPayload.ts";
 import { codeAnchorFromReviewComment, prNumbersForCiHead } from "./payloads.ts";
 
 function findingReplyVerification(
-  cfg: Pick<Config, "features" | "associations">,
+  cfg: Pick<Config, "features">,
   headers: WebhookHeaders,
   event: Extract<ParsedGithubEvent, { name: "pull_request_review_comment" }>,
   bot?: BotIdentity,
@@ -32,21 +32,12 @@ function findingReplyVerification(
     parseSlashCommand(body) != null ||
     comment.in_reply_to_id == null ||
     cfg.features.verification !== "auto" ||
-    (bot != null && commentMentionsBot(body, bot.login)) ||
-    comment.user.type !== "User"
+    (bot != null && commentMentionsBot(body, bot.login))
   ) {
     return undefined;
   }
   if (bot == null) return { kind: "auth_required" };
-  if (
-    !isAuthorizedMaintainerDecision({
-      userId: comment.user.id,
-      botUserId: bot.userId,
-      authorAssociation: comment.author_association,
-      authorType: comment.user.type,
-      allowedAssociations: cfg.associations.maintainerDecision,
-    })
-  ) {
+  if (comment.user.id === bot.userId) {
     return undefined;
   }
   return {
@@ -57,6 +48,8 @@ function findingReplyVerification(
     repo: repository.name,
     prNumber: pr.number,
     ...(repository.size != null ? { repositorySizeKb: repository.size } : {}),
+    triggerKind: "thread_reply",
+    targetThreadCommentId: comment.in_reply_to_id,
   };
 }
 
@@ -143,6 +136,24 @@ export function toIntakeCommand(
             repositorySizeKb: repository.size,
           },
         },
+      };
+    }
+    case "pull_request_review_thread": {
+      if (cfg.features.verification !== "auto") {
+        return ignored("ignored_verification_not_auto");
+      }
+      const { installation, repository, pull_request: pr, action, thread } = event.data;
+      const rootCommentId = thread?.comments?.[0]?.id;
+      return {
+        kind: "verification_reply",
+        headers,
+        installationId: installation.id,
+        owner: repository.owner.login,
+        repo: repository.name,
+        prNumber: pr.number,
+        ...(repository.size != null ? { repositorySizeKb: repository.size } : {}),
+        triggerKind: action === "resolved" ? "thread_resolved" : "thread_unresolved",
+        ...(rootCommentId != null ? { targetThreadCommentId: rootCommentId } : {}),
       };
     }
     case "issue_comment":
