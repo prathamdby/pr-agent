@@ -191,11 +191,18 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
         </header>
 
         {open ? (
-          <div
-            aria-hidden="true"
-            data-top={edgeBase === "wash" ? "wash" : undefined}
-            className="toolbar-edge md:hidden"
-          />
+          <>
+            <div
+              aria-hidden="true"
+              data-top={edgeBase === "wash" ? "wash" : undefined}
+              className="toolbar-fade md:hidden"
+            />
+            <div
+              aria-hidden="true"
+              data-top={edgeBase === "wash" ? "wash" : undefined}
+              className="toolbar-edge md:hidden"
+            />
+          </>
         ) : null}
         <div
           aria-hidden="true"

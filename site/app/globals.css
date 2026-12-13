@@ -816,6 +816,8 @@
   */
   .site-header > header {
     position: relative;
+    /* Above the toolbar fade, below the 5px Safari sample and the menu card. */
+    z-index: 32;
     isolation: isolate;
   }
 
@@ -945,31 +947,35 @@
   }
 
   /*
-    Safari samples 5px at the viewport edge for the toolbar tint. The strip hangs 7px above that
-    edge so 5px stays on screen, and the fade runs 48px under the transparent header.
+    Safari samples 5px at the viewport edge for the toolbar tint. The sample hangs 7px above
+    that edge so 5px stays on screen, and it paints above the header so Safari reads the sample
+    and not the sky. The fade is a sibling behind the header. A fade on the sample itself paints
+    over the header controls, and the GitHub mark ghosts, then pops, each time the menu toggles.
   */
-  .toolbar-edge {
+  .toolbar-edge,
+  .toolbar-fade {
     --toolbar-edge: var(--color-toolbar-edge);
     position: fixed;
     inset-inline: 0;
-    top: -7px;
-    height: 12px;
     pointer-events: none;
-    z-index: 31;
-    background: var(--toolbar-edge);
   }
 
-  .toolbar-edge[data-top="wash"] {
+  .toolbar-edge[data-top="wash"],
+  .toolbar-fade[data-top="wash"] {
     --toolbar-edge: var(--color-toolbar-edge-wash);
   }
 
-  .toolbar-edge::after {
-    content: "";
-    position: absolute;
-    inset-inline: 0;
-    top: 100%;
+  .toolbar-edge {
+    top: -7px;
+    height: 12px;
+    z-index: 33;
+    background: var(--toolbar-edge);
+  }
+
+  .toolbar-fade {
+    top: 5px;
     height: 48px;
-    pointer-events: none;
+    z-index: 31;
     background: linear-gradient(to bottom, var(--toolbar-edge), transparent);
   }
 
