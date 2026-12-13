@@ -109,7 +109,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
   };
 
   return (
-    <>
+    <div className="site-header">
       <div
         ref={sentinel}
         aria-hidden="true"
@@ -141,14 +141,20 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
 
           <nav aria-label="Primary" className="hidden items-center gap-1 md:flex">
             {NAV.map((item) => (
-              <a key={item.href} href={item.href} className="btn btn-ghost h-9 px-3 font-normal">
+              <a
+                key={item.href}
+                href={item.href}
+                className="btn btn-ghost nav-link h-9 font-normal"
+              >
                 {item.label}
               </a>
             ))}
           </nav>
 
           <div className="flex items-center gap-2">
-            <ThemeToggle />
+            <span className="header-theme">
+              <ThemeToggle />
+            </span>
             <a
               href={REPO_URL}
               target="_blank"
@@ -217,6 +223,9 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
           </a>
         ))}
         <div aria-hidden="true" className="mx-3 my-1.5 h-px bg-line" />
+        <div className="menu-theme">
+          <ThemeToggle />
+        </div>
         <a
           href={REPO_URL}
           target="_blank"
@@ -228,6 +237,6 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
           GitHub
         </a>
       </nav>
-    </>
+    </div>
   );
 }

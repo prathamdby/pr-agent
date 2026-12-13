@@ -38,7 +38,7 @@ export function PrWindow() {
             <GhCode>pd/settings-knobs</GhCode>
           </span>
         </p>
-        <ul className="scrollbar-none mt-3 flex gap-x-5 overflow-x-auto text-text-secondary shadow-[inset_0_-1px_0_var(--color-line)]">
+        <ul className="scrollbar-none scroll-hint mt-3 flex gap-x-5 overflow-x-auto text-text-secondary shadow-[inset_0_-1px_0_var(--color-line)]">
           {TABS.map((tab) => (
             <li
               key={tab.label}
