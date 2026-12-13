@@ -48,11 +48,6 @@ export function normalizeEvidencePath(path: string): string {
   return path.replace(/^\.\//, "");
 }
 
-export function persistedOpenedPath(path: string): string | undefined {
-  const persisted = redactReviewText(normalizeEvidencePath(path)).slice(0, OPENED_PATH_MAX_CHARS);
-  return persisted.length === 0 ? undefined : persisted;
-}
-
 export function hashNormalizedLineText(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
