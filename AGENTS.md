@@ -5,6 +5,7 @@ Install and run the app from [README.md](README.md). Open the page that matches 
 - [CONTEXT.md](CONTEXT.md) names a product concept.
 - [docs/topology.md](docs/topology.md) is the web process, the worker, and Postgres.
 - [docs/development.md](docs/development.md) is how to change the code, or a new external service.
+- [docs/formal-verification.md](docs/formal-verification.md) is the Spock specs and the fuzz harness.
 - [docs/runtime-surfaces.md](docs/runtime-surfaces.md) is every place a behaviour change can show up.
 - [docs/local-stack.md](docs/local-stack.md) is local Compose, `DATABASE_URL`, a webhook tunnel, or test data.
 - [docs/ship.md](docs/ship.md) is proof before push, or a pull request.
