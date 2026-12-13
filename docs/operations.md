@@ -355,23 +355,16 @@ before new output admission; optional cleanup cannot invalidate proven completio
 
 Recovery runs on every review that can bind a base commit. Upgrade web and worker together so a denied thread and a recovered publish are handled the same way. A timeout or a rate limit is unknown access, not a missing grant.
 
-Recovery retains validated, boundary-redacted structured review output. Finding
-details, fix directions, and suggested code can contain code excerpts. It does
-not retain raw checkout files, prompts, reasoning, transcripts, or a generic
-session checkpoint. The 1 MiB UTF-8 budget per work item includes an 8 KiB
-reservation per prepared decision for bounded settlement metadata. Larger ledger
-decisions belong in the prepared artifact. `AGENT_WORK_RETENTION_SECONDS` bounds
-the store through work-item FK cascade.
-Disabling scheduled retention leaves retained work and its artifacts unpurged.
-PostHog receives metadata only, never artifact contents.
+Postgres does not keep review briefs, reports, or transcripts. Workers do not
+read or write `review_run_artifacts`. A retry starts in memory. A configured
+PostHog project still keeps credential-redacted prompts and tool arguments.
+An empty `POSTHOG_PROJECT_TOKEN` sends nothing. Ordinary work events stay
+metadata.
 
-Rollback deploys the previous release and keeps the rows.
-Capacity or incompatible cache entries disable new caching; an existing prepared
-plan must still settle. Storage errors use the existing durable retry path.
-Lost epochs stop writes and publication. Binding drift is a cache miss, not
-permission to reopen an accepted remote operation. Rollback preserves work,
-leases, artifacts, intents, publish records, and exact completion receipts.
-Never reset accepted intents or drop the artifact table as rollback cleanup.
+Rollback deploys the previous release and keeps the tables. Do not reset
+accepted intents. A lost lease epoch stops writes and publication. Leftover
+`review_run_artifacts` rows are not recovery authority. Publish records and
+operation intents remain the live recovery path.
 
 Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` does not stop a job that is already queued. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Pull requests: write.
 
