@@ -195,13 +195,10 @@ export function createVerificationWorkExecution({
       const resolutionByRootCommentId = resolutionResult.byRootCommentId;
       const resolutionDegraded = findingInventory.completeness !== "complete";
 
-      const isUnresolvedTrigger = payload.triggerKind === "thread_unresolved";
       const candidateThreads = threads.filter((thread) => {
         const isResolved = resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved === true;
-        if (thread.hasOwnResolutionReceipt === true) {
-          return isUnresolvedTrigger && !isResolved;
-        }
-        return true;
+        if (!isResolved) return true;
+        return thread.hasOwnResolutionReceipt !== true;
       });
       const targetIds =
         payload.targetThreadCommentIds != null && payload.targetThreadCommentIds.length > 0

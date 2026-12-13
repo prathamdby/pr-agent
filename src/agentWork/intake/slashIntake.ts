@@ -565,8 +565,7 @@ export async function applySlashCommandIntake(
 
     case "verify": {
       const queued = await fetchActiveVerificationWorkItem(client, resourceKey, ["queued"]);
-      if (queued) {
-        await coalesceQueuedVerificationWorkItem(client, queued.id, undefined);
+      if (queued && (await coalesceQueuedVerificationWorkItem(client, queued.id, undefined))) {
         await replyAck("A `/verify` run is already queued or in progress for this pull request.");
         return events;
       }

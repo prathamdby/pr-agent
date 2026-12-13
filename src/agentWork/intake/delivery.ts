@@ -1020,12 +1020,14 @@ export async function runDelivery(
           const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
           await acquireAutoWorkIntakeLock(client, { kind: "verification", resourceKey });
           const queued = await fetchActiveVerificationWorkItem(client, resourceKey, ["queued"]);
-          if (queued) {
-            await coalesceQueuedVerificationWorkItem(
+          if (
+            queued != null &&
+            (await coalesceQueuedVerificationWorkItem(
               client,
               queued.id,
               command.targetThreadCommentId,
-            );
+            ))
+          ) {
             events = [
               {
                 name: "agent_work_coalesced",

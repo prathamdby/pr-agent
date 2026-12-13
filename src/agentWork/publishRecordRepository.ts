@@ -176,6 +176,80 @@ export async function getLatestReviewCheckRunGithubIdForHead(
   return finiteGithubId(row?.github_id);
 }
 
+export type LatestReviewVerdictState = {
+  readonly checkRunIdForHead: number | null;
+  readonly outcome: "none" | "incomplete" | "complete_published";
+};
+
+export async function getLatestReviewVerdictState(
+  pool: Pool | PoolClient,
+  resourceKey: string,
+  headSha: string,
+): Promise<LatestReviewVerdictState> {
+  if (typeof pool.query !== "function") {
+    return { checkRunIdForHead: null, outcome: "none" };
+  }
+  const [checkForHead, latestCheck, latestSummary] = await Promise.all([
+    getLatestReviewCheckRunGithubIdForHead(pool, resourceKey, headSha),
+    queryOne<{ work_item_id: string; detail: Record<string, unknown> }>(
+      pool,
+      `SELECT work_item_id, detail
+		     FROM publish_records
+		    WHERE resource_key = $1
+		      AND step = 'check_run'
+		    ORDER BY updated_at DESC, id DESC
+		    LIMIT 1`,
+      [resourceKey],
+    ),
+    queryOne<{ work_item_id: string; status: string; detail: Record<string, unknown> }>(
+      pool,
+      `SELECT work_item_id, status, detail
+		     FROM publish_records
+		    WHERE resource_key = $1
+		      AND step = 'summary'
+		      AND review_lens != 'verification'
+		    ORDER BY updated_at DESC, id DESC
+		    LIMIT 1`,
+      [resourceKey],
+    ),
+  ]);
+  const summaryIncomplete =
+    latestSummary != null &&
+    (latestSummary.detail.partialCoverage === true ||
+      latestSummary.detail.ownCheckIncomplete === true);
+  if (latestCheck != null) {
+    const selected = isRecord(latestCheck.detail.selectedOwnVerdict)
+      ? latestCheck.detail.selectedOwnVerdict
+      : null;
+    const conclusion =
+      typeof selected?.conclusion === "string"
+        ? selected.conclusion
+        : latestCheck.detail.status === "completed" &&
+            typeof latestCheck.detail.conclusion === "string"
+          ? latestCheck.detail.conclusion
+          : null;
+    const publishedCheck = conclusion === "success" || conclusion === "failure";
+    const matchingSummaryIncomplete =
+      latestSummary != null &&
+      latestSummary.work_item_id === latestCheck.work_item_id &&
+      summaryIncomplete;
+    return {
+      checkRunIdForHead: checkForHead,
+      outcome: publishedCheck && !matchingSummaryIncomplete ? "complete_published" : "incomplete",
+    };
+  }
+  if (latestSummary != null) {
+    return {
+      checkRunIdForHead: checkForHead,
+      outcome:
+        latestSummary.status === "completed" && !summaryIncomplete
+          ? "complete_published"
+          : "incomplete",
+    };
+  }
+  return { checkRunIdForHead: checkForHead, outcome: "none" };
+}
+
 const selectedOwnVerdictSchema = v.object({
   conclusion: v.picklist(["success", "failure", "neutral", "cancelled", "action_required"]),
   summary: v.string(),

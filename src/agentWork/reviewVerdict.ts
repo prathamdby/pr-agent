@@ -47,7 +47,7 @@ import {
 import {
   claimOwnVerdict,
   getDelegatedOwnVerdictFinish,
-  getLatestReviewCheckRunGithubIdForHead,
+  getLatestReviewVerdictState,
   getOwnVerdictCloseRecord,
   getReviewCheckRunGithubId,
   getSummaryCommentGithubId,
@@ -931,23 +931,38 @@ export function verificationReviewEvent(
   return undefined;
 }
 
-function everyOwnedReviewThreadResolved(inventory: FindingInventory): boolean {
+function isTrustedResolvedThread(
+  finding: {
+    readonly source: "thread" | "summary";
+    readonly state: "open" | "resolved";
+    readonly hasOwnResolutionReceipt?: boolean;
+  },
+  allowOpenWithOwnReceipt: boolean,
+): boolean {
+  if (finding.source !== "thread") return finding.state === "resolved";
+  if (finding.state === "resolved") {
+    return finding.hasOwnResolutionReceipt !== false;
+  }
+  return allowOpenWithOwnReceipt && finding.hasOwnResolutionReceipt === true;
+}
+
+function everyOwnedReviewThreadResolved(
+  inventory: FindingInventory,
+  allowOpenWithOwnReceipt: boolean,
+): boolean {
   for (const f of inventory.findings.values()) {
     if (f.source !== "thread") continue;
-    if (f.hasOwnResolutionReceipt === true) continue;
-    if (f.state === "open" || f.hasOwnResolutionReceipt === false) return false;
+    if (!isTrustedResolvedThread(f, allowOpenWithOwnReceipt)) return false;
   }
   return inventory.sameIdCopies.every(
-    (c) =>
-      c.source !== "thread" ||
-      c.hasOwnResolutionReceipt === true ||
-      (c.state === "resolved" && c.hasOwnResolutionReceipt !== false),
+    (c) => c.source !== "thread" || isTrustedResolvedThread(c, allowOpenWithOwnReceipt),
   );
 }
 
-function receiptBackedVerificationCheck(
+export function receiptBackedVerificationCheck(
   inventory: FindingInventory,
   checkFailSeverity: Config["review"]["checkFailSeverity"],
+  allowOpenWithOwnReceipt: boolean,
 ): FindingCheck {
   const base = findingCheck(
     buildFindingView(inventory, { kind: "not_reviewed" }, checkFailSeverity),
@@ -957,14 +972,12 @@ function receiptBackedVerificationCheck(
   for (const finding of [...inventory.findings.values(), ...inventory.sameIdCopies]) {
     if (finding.severity === "unknown") continue;
     if (!isCheckFailingSeverity(finding.severity, checkFailSeverity)) continue;
-    if (finding.source === "summary") {
-      if (finding.state === "open") blockingCount += 1;
-      continue;
-    }
-    if (finding.hasOwnResolutionReceipt === true) continue;
-    if (finding.state === "open" || finding.hasOwnResolutionReceipt === false) {
+    if (!isTrustedResolvedThread(finding, allowOpenWithOwnReceipt)) {
       blockingCount += 1;
     }
+  }
+  if (blockingCount === 0 && inventory.completeness !== "complete") {
+    return { conclusion: "neutral", blockingCount: 0 };
   }
   return {
     conclusion: blockingCount > 0 ? "failure" : "success",
@@ -1014,7 +1027,12 @@ export async function refreshReviewVerdictAfterVerification(params: {
         renames: new Map(),
         deletedPaths: new Set(),
       });
-      const check = receiptBackedVerificationCheck(inventory, params.cfg.review.checkFailSeverity);
+      const allowOpenWithOwnReceipt = params.degradation.includes("thread_resolution_denied");
+      const check = receiptBackedVerificationCheck(
+        inventory,
+        params.cfg.review.checkFailSeverity,
+        allowOpenWithOwnReceipt,
+      );
       const conclusion = check.conclusion;
       if (conclusion === "neutral") {
         skip(`inventory_${inventory.completeness}`);
@@ -1035,7 +1053,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
       const targetEvent = event ?? (conclusion === "success" ? "APPROVE" : "REQUEST_CHANGES");
       const degradedApprove =
         targetEvent === "APPROVE" &&
-        everyOwnedReviewThreadResolved(inventory) &&
+        everyOwnedReviewThreadResolved(inventory, allowOpenWithOwnReceipt) &&
         params.degradation.every((r) => DEGRADED_APPROVE_REASONS.has(r));
       const degradedRequestChanges =
         targetEvent === "REQUEST_CHANGES" &&
@@ -1054,6 +1072,11 @@ export async function refreshReviewVerdictAfterVerification(params: {
         skip("active_review");
         return;
       }
+      const latestReview = await getLatestReviewVerdictState(pool, resourceKey, params.headSha);
+      if (conclusion === "success" && latestReview.outcome === "incomplete") {
+        skip("incomplete_review");
+        return;
+      }
       if (event) {
         await publishReviewVerdictEvent({
           prSurface,
@@ -1067,23 +1090,18 @@ export async function refreshReviewVerdictAfterVerification(params: {
           operationKey: `verification:verdict_review:${workItemId}:${params.headSha}:${event}`,
         });
       }
+      const canRefreshCheckAndStatus =
+        conclusion === "failure" || latestReview.outcome === "complete_published";
       const checkSummary = checkRunFindingsSummary(check.blockingCount);
       if (
+        canRefreshCheckAndStatus &&
         params.headSha &&
         params.headSha !== DEFERRED_HEAD_SHA &&
         hasAccess(prSurface, "checksWrite")
       ) {
         try {
-          let existingCheckId: number | null = null;
-          if (typeof pool.query === "function") {
-            existingCheckId = await getLatestReviewCheckRunGithubIdForHead(
-              pool,
-              resourceKey,
-              params.headSha,
-            );
-          }
           const checkRunId =
-            existingCheckId ??
+            latestReview.checkRunIdForHead ??
             (await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary)).id;
           await prSurface.finishReviewCheck({
             checkRunId,
@@ -1101,6 +1119,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
         }
       }
       if (
+        canRefreshCheckAndStatus &&
         params.cfg.features.commitStatus &&
         params.headSha &&
         params.headSha !== DEFERRED_HEAD_SHA &&

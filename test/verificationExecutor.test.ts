@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   clearVerificationFailureSignal: vi.fn(),
   loadRepoPolicy: vi.fn(),
   listTriageEligibleInlineReviews: vi.fn(),
+  getLatestReviewVerdictState: vi.fn(),
   shouldSkipWork: vi.fn(),
   getActiveReviewWorkItem: vi.fn(),
 }));
@@ -62,6 +63,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
   listTriageEligibleInlineReviews: mocks.listTriageEligibleInlineReviews,
+  getLatestReviewVerdictState: mocks.getLatestReviewVerdictState,
 }));
 
 vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
@@ -329,6 +331,10 @@ describe("verification work definition", () => {
     mocks.clearVerificationFailureSignal.mockResolvedValue(undefined);
     mocks.loadRepoPolicy.mockResolvedValue({ kind: "absent" });
     mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map());
+    mocks.getLatestReviewVerdictState.mockResolvedValue({
+      checkRunIdForHead: null,
+      outcome: "complete_published",
+    });
     mocks.shouldSkipWork.mockResolvedValue(false);
     mocks.getActiveReviewWorkItem.mockReset().mockResolvedValue(null);
   });
@@ -837,6 +843,33 @@ describe("verification work definition", () => {
         body: expect.stringContaining("> No blocking findings remain."),
       }),
     );
+  });
+
+  it("does not overwrite an incomplete full review check run with success on empty verification", async () => {
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    mocks.getLatestReviewVerdictState.mockResolvedValue({
+      checkRunIdForHead: 55,
+      outcome: "incomplete",
+    });
+    const existingReviews = await surface.listPullRequestReviews();
+    controls.setPullRequestReviews([
+      ...existingReviews,
+      {
+        id: 20_001,
+        userId: 999,
+        authorLogin: "pr-agent[bot]",
+        body: "",
+        commitId: "old-head",
+        htmlUrl: "",
+        state: "CHANGES_REQUESTED",
+      },
+    ]);
+
+    await runExecution();
+
+    expect(controls.threadBatches).toEqual([]);
+    expect(controls.events.some((e) => e.kind === "finishReviewCheck")).toBe(false);
   });
 
   it("runs the verification agent and publishes when there are open findings", async () => {
@@ -1635,6 +1668,23 @@ describe("verification work definition", () => {
       truncated
         ? { kind: "completed", degradation: ["compare_files_truncated"] }
         : { kind: "completed" },
+    );
+  });
+
+  it("keeps reopened threads with historical receipts in inventory on push runs", async () => {
+    seedBotFindingThreads([
+      { ...findingThread(1, { path: "src/app.ts" }), hasOwnResolutionReceipt: true },
+    ]);
+    durablePrSurfaceControls().setThreads(
+      new Map([[1, { threadNodeId: "PRRT_1", isResolved: false }]]),
+    );
+
+    await runExecution();
+
+    expect(mocks.runVerification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inventory: [expect.objectContaining({ rootCommentId: 1 })],
+      }),
     );
   });
 

@@ -786,18 +786,18 @@ export async function coalesceQueuedVerificationWorkItem(
   client: PoolClient,
   workItemId: string,
   targetThreadCommentId?: number,
-): Promise<void> {
+): Promise<boolean> {
   if (targetThreadCommentId == null) {
-    await client.query(
+    const result = await client.query(
       `UPDATE agent_work_items
           SET payload = payload - 'targetThreadCommentIds',
               updated_at = now()
         WHERE id = $1 AND type = 'verification' AND status = 'queued'`,
       [workItemId],
     );
-    return;
+    return (result.rowCount ?? 0) > 0;
   }
-  await client.query(
+  const result = await client.query(
     `UPDATE agent_work_items
         SET payload = CASE
               WHEN payload ? 'targetThreadCommentIds'
@@ -817,6 +817,7 @@ export async function coalesceQueuedVerificationWorkItem(
       WHERE id = $1 AND type = 'verification' AND status = 'queued'`,
     [workItemId, targetThreadCommentId],
   );
+  return (result.rowCount ?? 0) > 0;
 }
 
 export async function countRecentAutoReplyVerifications(
