@@ -334,6 +334,7 @@ describe("verification work definition", () => {
     mocks.getLatestReviewVerdictState.mockResolvedValue({
       checkRunIdForHead: null,
       outcome: "complete_published",
+      carriedFromHeadSha: null,
     });
     mocks.shouldSkipWork.mockResolvedValue(false);
     mocks.getActiveReviewWorkItem.mockReset().mockResolvedValue(null);
@@ -851,6 +852,7 @@ describe("verification work definition", () => {
     mocks.getLatestReviewVerdictState.mockResolvedValue({
       checkRunIdForHead: 55,
       outcome: "incomplete",
+      carriedFromHeadSha: null,
     });
     const existingReviews = await surface.listPullRequestReviews();
     controls.setPullRequestReviews([

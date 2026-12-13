@@ -1078,7 +1078,12 @@ export async function refreshReviewVerdictAfterVerification(params: {
         skip("active_review");
         return;
       }
-      const latestReview = await getLatestReviewVerdictState(pool, resourceKey, params.headSha);
+      const allowCrossHeadCarry =
+        params.cfg.features.review === "manual" ||
+        (params.cfg.features.review === "auto" && params.cfg.features.reviewCadence === "once");
+      const latestReview = await getLatestReviewVerdictState(pool, resourceKey, params.headSha, {
+        allowCrossHeadCarry,
+      });
       if (conclusion === "success" && latestReview.outcome === "incomplete") {
         skip("incomplete_review");
         return;
@@ -1098,7 +1103,12 @@ export async function refreshReviewVerdictAfterVerification(params: {
       }
       const canRefreshCheckAndStatus =
         conclusion === "failure" || latestReview.outcome === "complete_published";
-      const checkSummary = checkRunFindingsSummary(check.blockingCount);
+      const baseCheckSummary = checkRunFindingsSummary(check.blockingCount);
+      const checkSummary =
+        latestReview.carriedFromHeadSha != null &&
+        latestReview.carriedFromHeadSha !== params.headSha
+          ? `${baseCheckSummary} (review coverage carried from ${latestReview.carriedFromHeadSha.slice(0, 7)})`
+          : baseCheckSummary;
       if (
         canRefreshCheckAndStatus &&
         params.headSha &&
