@@ -806,6 +806,45 @@
     menu button's corner. It opens in 180ms and closes in 120ms, so it leaves faster than it
     arrives. The scrim blurs the page a little and takes the click that closes the menu.
   */
+  /*
+    The bar is a container so the product name stays whole. Below the width where the name,
+    theme switch, and Deploy button fit, the switch leaves the bar and sits in the menu.
+    Below the width where the inline nav crowds the name, the nav links give up a little padding.
+  */
+  .site-header {
+    container: site-header / inline-size;
+  }
+
+  .header-theme {
+    display: contents;
+  }
+
+  .site-header nav a.nav-link {
+    padding-inline: 0.75rem;
+  }
+
+  .menu-theme {
+    display: none;
+    justify-content: center;
+    padding: 0.25rem 0.75rem 0.375rem;
+  }
+
+  @container site-header (max-width: 49.9375rem) {
+    .site-header nav a.nav-link {
+      padding-inline: 0.5rem;
+    }
+  }
+
+  @container site-header (max-width: 23.5rem) {
+    .header-theme {
+      display: none;
+    }
+
+    .menu-theme {
+      display: flex;
+    }
+  }
+
   .menu-panel {
     position: fixed;
     inset: 4.5rem 0.75rem auto;
@@ -1426,6 +1465,60 @@
 
   .scrollbar-none::-webkit-scrollbar {
     display: none;
+  }
+
+  /*
+    Fade each end of a sideways scroller only while that end has more to show. A fitting row
+    has an inactive scroll timeline, so the fade stays at 0.
+  */
+  .scroll-hint {
+    --fade-size: 1.75rem;
+    --fade-dir: right;
+    --fade-start-pos: 0;
+    --fade-end-pos: 100%;
+    mask:
+      linear-gradient(black, black) no-clip subtract,
+      linear-gradient(to var(--fade-dir), black, transparent) var(--fade-start-pos) 0 /
+        var(--fade-start) 100% no-repeat no-clip,
+      linear-gradient(to var(--fade-dir), transparent, black) var(--fade-end-pos) 0 /
+        var(--fade-end) 100% no-repeat no-clip;
+    animation:
+      reveal-fade-start linear both,
+      hide-fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range:
+      0 var(--fade-size),
+      calc(100% - var(--fade-size)) 100%;
+  }
+
+  .scroll-hint:dir(rtl) {
+    --fade-dir: left;
+    --fade-start-pos: 100%;
+    --fade-end-pos: 0;
+  }
+}
+
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes reveal-fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+
+@keyframes hide-fade-end {
+  from {
+    --fade-end: var(--fade-size);
   }
 }
 
