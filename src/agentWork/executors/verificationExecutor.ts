@@ -259,7 +259,10 @@ export function createVerificationWorkExecution({
         return undefined;
       };
 
-      const refreshReviewVerdict = (degradation: readonly VerificationDegradationReason[]) =>
+      const refreshReviewVerdict = (
+        degradation: readonly VerificationDegradationReason[],
+        resolutionDeniedRootCommentIds?: readonly number[],
+      ) =>
         refreshReviewVerdictAfterVerification({
           cfg,
           pool,
@@ -270,6 +273,7 @@ export function createVerificationWorkExecution({
           leaseEpoch: env.leaseEpoch,
           canPublish: async () => (await checkCompletionGate()) == null,
           degradation,
+          ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
         });
 
       if (orderedThreads.length === 0) {
@@ -463,7 +467,7 @@ export function createVerificationWorkExecution({
       if (reviewCommentsTruncated) degradation.add("objection_detection_incomplete");
       if (capped.deferred > 0) degradation.add("objection_answers_capped");
       const reasons = [...degradation];
-      await refreshReviewVerdict(reasons);
+      await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
       const objectionFields = objectionCompletionFields({
         presented: objectionCount(inventory),
         answered: publish.objectionsAnswered ?? 0,

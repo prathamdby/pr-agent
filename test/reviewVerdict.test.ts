@@ -1456,11 +1456,15 @@ describe("review check run lifecycle", () => {
       sameIdCopies: [],
       canonicalOf: (fid) => fid,
     };
-    expect(receiptBackedVerificationCheck(inventory, "P1", false)).toEqual({
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set())).toEqual({
       conclusion: "failure",
       blockingCount: 1,
     });
-    expect(receiptBackedVerificationCheck(inventory, "P1", true)).toEqual({
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set([99]))).toEqual({
+      conclusion: "failure",
+      blockingCount: 1,
+    });
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set([10]))).toEqual({
       conclusion: "success",
       blockingCount: 0,
     });
@@ -1499,7 +1503,7 @@ describe("review check run lifecycle", () => {
       sameIdCopies: [],
       canonicalOf: (fid) => fid,
     };
-    expect(receiptBackedVerificationCheck(inventory, "P1", true)).toEqual({
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set([11]))).toEqual({
       conclusion: "neutral",
       blockingCount: 0,
     });

@@ -935,34 +935,39 @@ function isTrustedResolvedThread(
   finding: {
     readonly source: "thread" | "summary";
     readonly state: "open" | "resolved";
+    readonly rootCommentId?: number;
     readonly hasOwnResolutionReceipt?: boolean;
   },
-  allowOpenWithOwnReceipt: boolean,
+  resolutionDeniedRootCommentIds: ReadonlySet<number>,
 ): boolean {
   if (finding.source !== "thread") return finding.state === "resolved";
   if (finding.state === "resolved") {
     return finding.hasOwnResolutionReceipt !== false;
   }
-  return allowOpenWithOwnReceipt && finding.hasOwnResolutionReceipt === true;
+  return (
+    finding.hasOwnResolutionReceipt === true &&
+    finding.rootCommentId != null &&
+    resolutionDeniedRootCommentIds.has(finding.rootCommentId)
+  );
 }
 
 function everyOwnedReviewThreadResolved(
   inventory: FindingInventory,
-  allowOpenWithOwnReceipt: boolean,
+  resolutionDeniedRootCommentIds: ReadonlySet<number>,
 ): boolean {
   for (const f of inventory.findings.values()) {
     if (f.source !== "thread") continue;
-    if (!isTrustedResolvedThread(f, allowOpenWithOwnReceipt)) return false;
+    if (!isTrustedResolvedThread(f, resolutionDeniedRootCommentIds)) return false;
   }
   return inventory.sameIdCopies.every(
-    (c) => c.source !== "thread" || isTrustedResolvedThread(c, allowOpenWithOwnReceipt),
+    (c) => c.source !== "thread" || isTrustedResolvedThread(c, resolutionDeniedRootCommentIds),
   );
 }
 
 export function receiptBackedVerificationCheck(
   inventory: FindingInventory,
   checkFailSeverity: Config["review"]["checkFailSeverity"],
-  allowOpenWithOwnReceipt: boolean,
+  resolutionDeniedRootCommentIds: ReadonlySet<number> = new Set(),
 ): FindingCheck {
   const base = findingCheck(
     buildFindingView(inventory, { kind: "not_reviewed" }, checkFailSeverity),
@@ -972,7 +977,7 @@ export function receiptBackedVerificationCheck(
   for (const finding of [...inventory.findings.values(), ...inventory.sameIdCopies]) {
     if (finding.severity === "unknown") continue;
     if (!isCheckFailingSeverity(finding.severity, checkFailSeverity)) continue;
-    if (!isTrustedResolvedThread(finding, allowOpenWithOwnReceipt)) {
+    if (!isTrustedResolvedThread(finding, resolutionDeniedRootCommentIds)) {
       blockingCount += 1;
     }
   }
@@ -1008,6 +1013,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
   readonly leaseEpoch: number | null;
   readonly canPublish: () => Promise<boolean>;
   readonly degradation: readonly VerificationDegradationReason[];
+  readonly resolutionDeniedRootCommentIds?: readonly number[];
 }) {
   const { prSurface, pool, resourceKey, workItemId } = params;
   const skip = (reason: string) => {
@@ -1027,11 +1033,11 @@ export async function refreshReviewVerdictAfterVerification(params: {
         renames: new Map(),
         deletedPaths: new Set(),
       });
-      const allowOpenWithOwnReceipt = params.degradation.includes("thread_resolution_denied");
+      const deniedRootIds = new Set(params.resolutionDeniedRootCommentIds ?? []);
       const check = receiptBackedVerificationCheck(
         inventory,
         params.cfg.review.checkFailSeverity,
-        allowOpenWithOwnReceipt,
+        deniedRootIds,
       );
       const conclusion = check.conclusion;
       if (conclusion === "neutral") {
@@ -1053,7 +1059,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
       const targetEvent = event ?? (conclusion === "success" ? "APPROVE" : "REQUEST_CHANGES");
       const degradedApprove =
         targetEvent === "APPROVE" &&
-        everyOwnedReviewThreadResolved(inventory, allowOpenWithOwnReceipt) &&
+        everyOwnedReviewThreadResolved(inventory, deniedRootIds) &&
         params.degradation.every((r) => DEGRADED_APPROVE_REASONS.has(r));
       const degradedRequestChanges =
         targetEvent === "REQUEST_CHANGES" &&

@@ -487,6 +487,7 @@ const UNAUTHORIZED_CONCEDE_SENTENCE = "A maintainer can dismiss this finding.";
 
 export type VerificationPublishResult = {
   readonly degradation: readonly VerificationDegradationReason[];
+  readonly resolutionDeniedRootCommentIds?: readonly number[];
   readonly objectionsAnswered?: number;
   readonly objectionsNotObjection?: number;
   readonly objectionsSkippedIncomplete?: number;
@@ -940,6 +941,7 @@ export async function publishVerification(
   params: PublishVerificationParams,
 ): Promise<VerificationPublishResult> {
   const degradation = new Set<VerificationDegradationReason>();
+  const resolutionDeniedRootCommentIds = new Set<number>();
   if (params.changedFilePathsTruncated === true) degradation.add("compare_files_truncated");
   let ledger = await loadVerificationThreadLedger(params.pool, {
     resourceKey: params.resourceKey,
@@ -1052,7 +1054,10 @@ export async function publishVerification(
           return { revisionMoved: false as const, posted, operation };
         });
         if (locked.revisionMoved) break;
-        if (resolutionState.denied) degradation.add("thread_resolution_denied");
+        if (resolutionState.denied) {
+          degradation.add("thread_resolution_denied");
+          resolutionDeniedRootCommentIds.add(verdict.threadRootCommentId);
+        }
         if (locked.posted != null) {
           noteObjectionCounts(objectionCounts, locked.posted);
           if (locked.posted.pageIncomplete) degradation.add("objection_detection_incomplete");
@@ -1262,7 +1267,10 @@ export async function publishVerification(
           return { revisionMoved: false as const, posted, operation };
         });
         if (locked.revisionMoved) break;
-        if (dismissedResolutionState.denied) degradation.add("thread_resolution_denied");
+        if (dismissedResolutionState.denied) {
+          degradation.add("thread_resolution_denied");
+          resolutionDeniedRootCommentIds.add(verdict.threadRootCommentId);
+        }
         if (locked.posted != null) {
           noteObjectionCounts(objectionCounts, locked.posted);
           if (locked.posted.pageIncomplete) degradation.add("objection_detection_incomplete");
@@ -1301,6 +1309,9 @@ export async function publishVerification(
 
   return {
     degradation: [...degradation],
+    ...(resolutionDeniedRootCommentIds.size > 0
+      ? { resolutionDeniedRootCommentIds: [...resolutionDeniedRootCommentIds] }
+      : {}),
     ...(objectionCounts.answered > 0 ? { objectionsAnswered: objectionCounts.answered } : {}),
     ...(objectionCounts.notObjection > 0
       ? { objectionsNotObjection: objectionCounts.notObjection }
