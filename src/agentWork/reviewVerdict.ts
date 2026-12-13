@@ -1079,8 +1079,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
         return;
       }
       const allowCrossHeadCarry =
-        params.cfg.features.review === "manual" ||
-        (params.cfg.features.review === "auto" && params.cfg.features.reviewCadence === "once");
+        params.cfg.features.review === "manual" || params.cfg.features.reviewCadence === "once";
       const latestReview = await getLatestReviewVerdictState(pool, resourceKey, params.headSha, {
         allowCrossHeadCarry,
       });

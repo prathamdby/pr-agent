@@ -982,6 +982,63 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     );
   });
 
+  it("carries H1 review coverage forward in approval once mode and names H1 in the check summary", async () => {
+    const repo = `verdict-approval-carry-${randomUUID()}`;
+    const resourceKey = prResourceKey(OWNER, repo, 1);
+    const h1 = "1111111111111111111111111111111111111111";
+    const h2 = "2222222222222222222222222222222222222222";
+    const reviewWorkId = await insertRunningWorkItem(resourceKey);
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
+       VALUES ($1, $2, $3, 'review', 'check_run', 'completed', '503', $4::jsonb)`,
+      [
+        randomUUID(),
+        reviewWorkId,
+        resourceKey,
+        JSON.stringify({
+          headSha: h1,
+          selectedOwnVerdict: { conclusion: "failure", summary: "1 finding" },
+        }),
+      ],
+    );
+    await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [
+      reviewWorkId,
+    ]);
+    const verificationWorkId = await insertRunningWorkItem(resourceKey);
+    await pool.query("UPDATE agent_work_items SET type = 'verification' WHERE id = $1", [
+      verificationWorkId,
+    ]);
+    const fake = createFakePrSurface({ owner: OWNER, repo, prNumber: 1 }, { headSha: h2 });
+    const cfg = makeTestConfig();
+    await refreshReviewVerdictAfterVerification({
+      cfg: {
+        ...cfg,
+        features: { ...cfg.features, review: "approval", reviewCadence: "once" },
+      },
+      pool,
+      prSurface: fake.surface,
+      workItemId: verificationWorkId,
+      resourceKey,
+      headSha: h2,
+      leaseEpoch: null,
+      canPublish: async () => true,
+      degradation: [],
+    });
+    expect(fake.controls.events).toContainEqual(
+      expect.objectContaining({
+        kind: "startReviewCheck",
+        headSha: h2,
+        summary: expect.stringContaining(h1.slice(0, 7)),
+      }),
+    );
+    expect(fake.controls.events).toContainEqual(
+      expect.objectContaining({
+        kind: "finishReviewCheck",
+        conclusion: "success",
+      }),
+    );
+  });
+
   it.each(["dismiss-create", "dismiss-edit", "fixed-edit"])(
     "recovers verification partial acceptance from exact child receipts without duplicating stubs (%s)",
     async (mode) => {
