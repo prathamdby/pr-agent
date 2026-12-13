@@ -318,7 +318,7 @@ export const COMPARISON_CRITERIA: readonly ComparisonCriterion[] = [
   {
     label: "Whole-repository index",
     marks: {
-      "pr-agent": "partial",
+      "pr-agent": "no",
       coderabbit: "yes",
       greptile: "yes",
       cursor: "partial",

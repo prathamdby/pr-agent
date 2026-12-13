@@ -394,9 +394,12 @@ work and publication evidence still protect recovery. Unused encrypted session
 snapshots and phase checkpoints are removed by migration 036.
 
 Review retries restart in memory. GitHub writes are reconciled from publish
-records and operation intents. Workers do not read or write the historical
+records and operation intents. Postgres does not keep review briefs, reports,
+or transcripts. Workers do not read or write the historical
 `review_run_artifacts` table from migration 037. Work-item retention still
-cascades leftover rows. Disabling scheduled retention leaves those rows.
+cascades leftover rows. Disabling scheduled retention leaves those rows. A
+configured PostHog project still keeps credential-redacted prompts and tool
+arguments. Leave `POSTHOG_PROJECT_TOKEN` empty and nothing is sent.
 
 | Topic         | Rule                                                                                                                              |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------- |
