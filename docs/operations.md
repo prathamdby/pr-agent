@@ -361,13 +361,10 @@ PostHog project still keeps credential-redacted prompts and tool arguments.
 An empty `POSTHOG_PROJECT_TOKEN` sends nothing. Ordinary work events stay
 metadata.
 
-Rollback deploys the previous release and keeps the rows.
-Capacity or incompatible cache entries disable new caching; an existing prepared
-plan must still settle. Storage errors use the existing durable retry path.
-Lost epochs stop writes and publication. Binding drift is a cache miss, not
-permission to reopen an accepted remote operation. Rollback preserves work,
-leases, artifacts, intents, publish records, and exact completion receipts.
-Never reset accepted intents or drop the artifact table as rollback cleanup.
+Rollback deploys the previous release and keeps the tables. Do not reset
+accepted intents. A lost lease epoch stops writes and publication. Leftover
+`review_run_artifacts` rows are not recovery authority. Publish records and
+operation intents remain the live recovery path.
 
 Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` does not stop a job that is already queued. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Pull requests: write.
 
