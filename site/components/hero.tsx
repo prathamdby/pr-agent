@@ -40,7 +40,7 @@ export function Hero() {
             href={REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex h-8 items-center gap-2 rounded-full bg-surface pr-3 pl-1.5 text-label whitespace-nowrap text-text-secondary shadow-soft transition-[color,scale] duration-[150ms,200ms] ease-out hover:text-text active:scale-[0.97] motion-reduce:transition-none"
+            className="inline-flex h-8 items-center gap-2 rounded-full bg-surface pr-3 pl-1.5 text-label whitespace-nowrap text-text-secondary shadow-soft transition-[color,scale] duration-150 ease-out-quart hover:text-text active:scale-[0.97] active:duration-100 motion-reduce:transition-none"
           >
             <span className="grid size-5 place-items-center rounded-full bg-accent-soft text-accent-text">
               <Star className="size-3" />
@@ -64,7 +64,7 @@ export function Hero() {
           </h1>
         </div>
 
-        <div className="flex w-full flex-col items-center motion-safe:animate-rise motion-safe:[animation-delay:90ms]">
+        <div className="flex w-full flex-col items-center motion-safe:animate-rise motion-safe:[animation-delay:60ms]">
           <p className="mt-6 max-w-155 text-base leading-support text-text-secondary sm:text-lg">
             {HERO_SUPPORT}
           </p>
@@ -87,7 +87,7 @@ export function Hero() {
           <p className="mt-4 text-label text-text-tertiary">{HERO_CTA_NOTE}</p>
         </div>
 
-        <div className="relative mt-14 h-95 w-full text-left motion-safe:animate-rise motion-safe:[animation-delay:180ms] sm:h-110 lg:h-125">
+        <div className="relative mt-14 h-95 w-full text-left motion-safe:animate-rise motion-safe:[animation-delay:120ms] sm:h-110 lg:h-125">
           <div className="absolute inset-x-0 top-0 mx-auto max-w-220">
             <PrWindow />
           </div>
