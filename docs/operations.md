@@ -261,6 +261,8 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run fmt:check`                                           | Check formatting                                                                                                                     |
 | `npm run check:code`                                          | `typecheck` + `lint` + `fmt:check`                                                                                                   |
 | `npm run check:prod-deps`                                     | Clean installed backend production graph guard                                                                                       |
+| `npm run check`                                               | `check:prod-deps`, `check:code`, `check:guards`, `test`, and `build`                                                                 |
+| `npm run check:guards`                                        | Guard ledger, static baseline, domain guards, agent context, and `check:spock`                                                       |
 | `npm run check:commit-messages`                               | Lint PR commits against /commit conventional rules (`--base`, `--head`)                                                              |
 | `npm run test`                                                | Vitest unit suite (`test/**/*.test.ts` except `test/integration/**`)                                                                 |
 | `npm run test:watch`                                          | Vitest watch mode                                                                                                                    |
@@ -270,6 +272,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run site:build`                                          | Landing site production build                                                                                                        |
 | `npm run check:site-design`                                   | Landing site design-system check against `scripts/baselines/site-design-baseline.json`                                               |
 | `npm run site:generate-og`                                    | Generate landing OG assets                                                                                                           |
+| `npm run gen:migration`                                       | Mint `migrations/NNN_<slug>.sql`. Refuses gaps, collisions, and duplicate slugs                                                      |
 
 `npm run test:integration` opens one database per Vitest worker beside the one named in `DATABASE_URL`. It uses up to four workers, capped by the CPU parallelism Node reports. The login needs `CREATEDB`. The CI service user and the Compose user are Postgres superusers, so they already have it.
 

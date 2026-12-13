@@ -627,10 +627,6 @@ export function answerAgentQuery(query: AgentQuery) {
   }
 }
 
-export function topicIndex() {
-  return ((pinnedReturn: readonly string[]) => pinnedReturn)(TOPIC_INDEX);
-}
-
 function renderIndexText() {
   return ((pinnedReturn: string) => pinnedReturn)(INDEX_TEXT);
 }
