@@ -348,28 +348,26 @@
     0 1px 1px rgb(var(--shadow-ink) / calc(0.08 * var(--shadow-drop-weight) * 0.85)),
     0 2px 4px rgb(var(--shadow-ink) / calc(0.08 * var(--shadow-drop-weight) * 0.6));
 
-  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
 
-  --animate-rise: rise 700ms var(--ease-out-quart) both;
-  --animate-panel-in: panel-in 240ms var(--ease-out-quart) both;
+  --animate-rise: rise 560ms var(--ease-out-quart) both;
+  --animate-panel-in: panel-in 200ms var(--ease-out-quart) both;
 
   @keyframes rise {
     from {
       opacity: 0;
-      translate: 0 14px;
-      filter: blur(4px);
+      translate: 0 8px;
     }
     to {
       opacity: 1;
       translate: 0 0;
-      filter: blur(0);
     }
   }
 
   @keyframes panel-in {
     from {
       opacity: 0;
-      translate: 0 6px;
+      translate: 0 4px;
     }
     to {
       opacity: 1;
@@ -533,13 +531,15 @@
     user-select: none;
     transition-property: background-color, color, box-shadow, translate, scale;
     transition-duration: 150ms, 150ms, 160ms, 160ms, 220ms;
-    transition-timing-function: ease, ease, ease-out, ease-out, cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-timing-function:
+      ease, ease, var(--ease-out-quart), var(--ease-out-quart), cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .btn:active {
     scale: 0.97;
     transition-duration: 150ms, 150ms, 80ms, 80ms, 80ms;
-    transition-timing-function: ease, ease, ease-out, ease-out, ease-out;
+    transition-timing-function:
+      ease, ease, var(--ease-out-quart), var(--ease-out-quart), var(--ease-out-quart);
   }
 
   /* An icon on the right needs less padding on that side to look centred. */
@@ -554,7 +554,7 @@
   .btn-trailing > svg {
     transition-property: translate;
     transition-duration: 160ms;
-    transition-timing-function: ease-out;
+    transition-timing-function: var(--ease-out-quart);
   }
 
   .btn-primary {
@@ -607,8 +607,8 @@
   }
 
   /*
-    One light sweep across the hero call to action: once, 1.2s after load, and again each time the
-    pointer arrives. The band is parked off the left edge until its animation starts.
+    One light sweep across the hero call to action, once, a second after load. Hover does not
+    replay it. The band is parked off the left edge until the animation starts.
   */
   .btn-sheen {
     position: relative;
@@ -631,13 +631,7 @@
 
   @media (prefers-reduced-motion: no-preference) {
     .btn-sheen::after {
-      animation: sheen 700ms ease-in-out 1.2s 1 backwards;
-    }
-  }
-
-  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
-    .btn-sheen:hover::after {
-      animation: sheen-replay 700ms ease-in-out 1 both;
+      animation: sheen 520ms var(--ease-out-quart) 1s 1 backwards;
     }
   }
 
@@ -656,11 +650,12 @@
       inset: 0;
       border-radius: inherit;
       pointer-events: none;
-      animation: copy-ring 180ms ease-out both;
+      box-shadow: 0 0 0 2px color-mix(in oklab, var(--color-success) 45%, transparent);
+      animation: copy-ring 180ms var(--ease-out-quart) both;
     }
 
     .btn[data-copied="true"] .swap > [data-shown="true"] {
-      animation: check-pop 180ms ease-out both;
+      animation: check-pop 180ms var(--ease-out-quart) both;
     }
   }
 
@@ -815,6 +810,39 @@
     container: site-header / inline-size;
   }
 
+  /*
+    The stuck and open fills fade on their own layer, so the bar never interpolates a multi-layer
+    shadow or snaps the blur in. The rest hairline stays on the header itself.
+  */
+  .site-header > header {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .site-header > header::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0;
+    background: color-mix(in oklab, var(--color-surface) 85%, transparent);
+    box-shadow:
+      0 1px 0 rgb(var(--header-edge) / calc(var(--header-edge-alpha) - var(--header-edge-rest))),
+      0 2px 2px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
+      0 4px 4px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
+      0 8px 8px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
+      0 16px 16px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight)));
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    transition: opacity 180ms var(--ease-out-quart);
+  }
+
+  .site-header > header[data-stuck="true"]::before,
+  .site-header > header[data-open="true"]::before {
+    opacity: 1;
+  }
+
   .header-theme {
     display: contents;
   }
@@ -856,7 +884,7 @@
     transform-origin: top right;
     transition-property: opacity, scale, display;
     transition-duration: 120ms;
-    transition-timing-function: ease-out;
+    transition-timing-function: var(--ease-out-quart);
     transition-behavior: allow-discrete;
   }
 
@@ -888,7 +916,7 @@
     backdrop-filter: blur(2px);
     transition-property: opacity, display;
     transition-duration: 120ms;
-    transition-timing-function: ease-out;
+    transition-timing-function: var(--ease-out-quart);
     transition-behavior: allow-discrete;
   }
 
@@ -1053,7 +1081,7 @@
 
   .theme-slot[data-slot="moon"] > svg {
     rotate: -30deg;
-    transition-timing-function: cubic-bezier(0.34, 1.7, 0.64, 1);
+    transition-timing-function: cubic-bezier(0.34, 1.16, 0.64, 1);
   }
 
   :root[data-theme="dark"] .theme-slot[data-slot="moon"] > svg {
@@ -1069,21 +1097,20 @@
 
   .swap > * {
     grid-area: 1 / 1;
-    transition-property: opacity, scale, filter;
-    transition-duration: 200ms;
+    transition-property: opacity, scale;
+    transition-duration: 160ms;
     transition-timing-function: var(--ease-out-quart);
   }
 
   .swap > [data-shown="false"] {
     opacity: 0;
-    scale: 0.25;
-    filter: blur(4px);
+    scale: 0.92;
   }
 
   .swap > [data-shown="true"] {
     opacity: 1;
     scale: 1;
-    filter: blur(0);
+    transition-duration: 200ms;
   }
 
   /*
@@ -1549,7 +1576,8 @@
   .menu-scrim,
   .theme-thumb,
   .theme-slot > svg,
-  .swap > * {
+  .swap > *,
+  .site-header > header::before {
     transition-duration: 0ms;
   }
 
@@ -1599,30 +1627,23 @@
   }
 }
 
-@keyframes sheen-replay {
-  from {
-    translate: -120% 0;
-  }
-  to {
-    translate: 120% 0;
-  }
-}
-
 @keyframes copy-ring {
   from {
-    box-shadow: 0 0 0 0 color-mix(in oklab, var(--color-success) 45%, transparent);
+    opacity: 0.7;
+    scale: 1;
   }
   to {
-    box-shadow: 0 0 0 6px transparent;
+    opacity: 0;
+    scale: 1.06;
   }
 }
 
 @keyframes check-pop {
   0% {
-    scale: 0.6;
+    scale: 0.92;
   }
-  60% {
-    scale: 1.1;
+  70% {
+    scale: 1.04;
   }
   100% {
     scale: 1;

@@ -99,7 +99,7 @@ function CaseMock({ kind }: { readonly kind: CaseKind }) {
 
 export function UseCases() {
   const [active, setActive] = useState<CaseKind>("review");
-  const [animate, setAnimate] = useState(false);
+  const [pointerPick, setPointerPick] = useState<{ kind: CaseKind; n: number } | null>(null);
   const baseId = useId();
   const tabs = useRef(new Map<CaseKind, HTMLButtonElement>());
 
@@ -124,7 +124,6 @@ export function UseCases() {
     }
     event.preventDefault();
     const target = CASES[next];
-    setAnimate(false);
     setActive(target.kind);
     tabs.current.get(target.kind)?.focus();
   };
@@ -164,7 +163,9 @@ export function UseCases() {
                   }
                 }}
                 onClick={() => {
-                  setAnimate(!selected);
+                  if (!selected) {
+                    setPointerPick((current) => ({ kind: item.kind, n: (current?.n ?? 0) + 1 }));
+                  }
                   setActive(item.kind);
                 }}
                 className={
@@ -189,7 +190,8 @@ export function UseCases() {
             className="tabs-panel grid gap-1.5 lg:h-[39rem] lg:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] lg:overflow-hidden"
           >
             <div
-              className={`flex flex-col p-5 sm:p-8 lg:p-10 ${animate ? "motion-safe:animate-panel-in" : ""}`}
+              key={pointerPick?.kind === item.kind ? pointerPick.n : item.kind}
+              className={`flex flex-col p-5 sm:p-8 lg:p-10 ${pointerPick?.kind === item.kind ? "motion-safe:animate-panel-in" : ""}`}
             >
               <code className="inline-flex w-fit rounded-xs bg-accent-soft px-2 py-1 font-mono text-xs font-medium text-accent-text">
                 {item.command}
