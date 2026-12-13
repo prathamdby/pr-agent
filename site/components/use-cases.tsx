@@ -124,6 +124,7 @@ export function UseCases() {
     }
     event.preventDefault();
     const target = CASES[next];
+    setPointerPick(null);
     setActive(target.kind);
     tabs.current.get(target.kind)?.focus();
   };

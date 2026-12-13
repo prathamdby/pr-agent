@@ -827,12 +827,7 @@
     pointer-events: none;
     opacity: 0;
     background: color-mix(in oklab, var(--color-surface) 85%, transparent);
-    box-shadow:
-      0 1px 0 rgb(var(--header-edge) / calc(var(--header-edge-alpha) - var(--header-edge-rest))),
-      0 2px 2px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
-      0 4px 4px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
-      0 8px 8px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
-      0 16px 16px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight)));
+    @apply shadow-header;
     -webkit-backdrop-filter: blur(12px);
     backdrop-filter: blur(12px);
     transition: opacity 180ms var(--ease-out-quart);
@@ -841,6 +836,11 @@
   .site-header > header[data-stuck="true"]::before,
   .site-header > header[data-open="true"]::before {
     opacity: 1;
+  }
+
+  .site-header > header[data-stuck="true"],
+  .site-header > header[data-open="true"] {
+    box-shadow: none;
   }
 
   .header-theme {
