@@ -536,6 +536,11 @@ type VerificationPromptThread = Pick<
   | "findingExcerpt"
 >;
 
+export type VerificationPreSeededThreadContext = {
+  readonly codeExcerpt?: string;
+  readonly patchExcerpt?: string;
+};
+
 export function buildVerificationUserContent(params: {
   readonly owner: string;
   readonly repo: string;
@@ -545,6 +550,7 @@ export function buildVerificationUserContent(params: {
   readonly threads: readonly VerificationPromptThread[];
   readonly discussion: PullRequestDiscussion;
   readonly compareFilesTruncated?: boolean;
+  readonly preSeededContext?: ReadonlyMap<number, VerificationPreSeededThreadContext>;
 }): string {
   const lines = [
     `Target repository: ${params.owner}/${params.repo}`,
@@ -574,6 +580,15 @@ export function buildVerificationUserContent(params: {
     if (thread.findingExcerpt != null) {
       lines.push(...indentEvidence("finding excerpt", neutralizeMarkerEcho(thread.findingExcerpt)));
     }
+    const seeded = params.preSeededContext?.get(thread.rootCommentId);
+    if (seeded?.codeExcerpt != null) {
+      lines.push(
+        ...indentEvidence("current code excerpt", neutralizeMarkerEcho(seeded.codeExcerpt)),
+      );
+    }
+    if (seeded?.patchExcerpt != null) {
+      lines.push(...indentEvidence("pr diff patch", neutralizeMarkerEcho(seeded.patchExcerpt)));
+    }
     for (const objection of thread.objections ?? []) {
       lines.push(...formatObjectionCandidate(objection));
     }
@@ -586,8 +601,9 @@ export function buildVerificationUserContent(params: {
 
 function formatObjectionCandidate(objection: FindingObjection): string[] {
   const trust = objection.authorized ? "authorized" : "untrusted";
+  const authorType = objection.authorType ? ` authorType=${objection.authorType}` : "";
   return [
-    `  Objection commentId=${objection.commentId} trust=${trust} createdAt=${objection.createdAt} updatedAt=${objection.updatedAt}`,
+    `  Objection commentId=${objection.commentId} trust=${trust}${authorType} createdAt=${objection.createdAt} updatedAt=${objection.updatedAt}`,
     ...indentEvidence("finding objection", neutralizeMarkerEcho(objection.body)),
   ];
 }

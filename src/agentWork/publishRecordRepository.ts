@@ -156,6 +156,160 @@ export async function getReviewCheckRunGithubId(
   return finiteGithubId(row?.github_id);
 }
 
+export async function getLatestReviewCheckRunGithubIdForHead(
+  pool: Pool | PoolClient,
+  resourceKey: string,
+  headSha: string,
+) {
+  const row = await queryOne<{ github_id: string | null }>(
+    pool,
+    `SELECT github_id
+		   FROM publish_records
+		  WHERE resource_key = $1
+		    AND step = 'check_run'
+		    AND github_id IS NOT NULL
+		    AND detail->>'headSha' = $2
+		  ORDER BY updated_at DESC, id DESC
+		  LIMIT 1`,
+    [resourceKey, headSha],
+  );
+  return finiteGithubId(row?.github_id);
+}
+
+export type LatestReviewVerdictState = {
+  readonly checkRunIdForHead: number | null;
+  readonly outcome: "none" | "incomplete" | "complete_published";
+  readonly carriedFromHeadSha: string | null;
+};
+
+type ReviewCheckRecordRow = {
+  readonly work_item_id: string;
+  readonly detail: Record<string, unknown>;
+  readonly head_sha: string | null;
+};
+
+type ReviewSummaryRecordRow = {
+  readonly work_item_id: string;
+  readonly status: string;
+  readonly detail: Record<string, unknown>;
+  readonly head_sha: string | null;
+};
+
+function evaluateReviewVerdictRows(
+  latestCheck: ReviewCheckRecordRow | null,
+  latestSummary: ReviewSummaryRecordRow | null,
+): "none" | "incomplete" | "complete_published" {
+  const summaryIncomplete =
+    latestSummary != null &&
+    (latestSummary.detail.ownVerdictKind === "partial" ||
+      latestSummary.detail.ownCheckIncomplete === true ||
+      latestSummary.detail.partialCoverage === true);
+  if (latestCheck != null) {
+    const selected = isRecord(latestCheck.detail.selectedOwnVerdict)
+      ? latestCheck.detail.selectedOwnVerdict
+      : null;
+    const conclusion =
+      typeof selected?.conclusion === "string"
+        ? selected.conclusion
+        : latestCheck.detail.status === "completed" &&
+            typeof latestCheck.detail.conclusion === "string"
+          ? latestCheck.detail.conclusion
+          : null;
+    const publishedCheck = conclusion === "success" || conclusion === "failure";
+    const matchingSummaryIncomplete =
+      latestSummary != null &&
+      latestSummary.work_item_id === latestCheck.work_item_id &&
+      summaryIncomplete;
+    return publishedCheck && !matchingSummaryIncomplete ? "complete_published" : "incomplete";
+  }
+  if (latestSummary != null) {
+    return latestSummary.status === "completed" && !summaryIncomplete
+      ? "complete_published"
+      : "incomplete";
+  }
+  return "none";
+}
+
+export async function getLatestReviewVerdictState(
+  pool: Pool | PoolClient,
+  resourceKey: string,
+  headSha: string,
+  options?: { readonly allowCrossHeadCarry?: boolean },
+): Promise<LatestReviewVerdictState> {
+  if (typeof pool.query !== "function") {
+    return { checkRunIdForHead: null, outcome: "none", carriedFromHeadSha: null };
+  }
+  const [checkForHead, headCheck, headSummary] = await Promise.all([
+    getLatestReviewCheckRunGithubIdForHead(pool, resourceKey, headSha),
+    queryOne<ReviewCheckRecordRow>(
+      pool,
+      `SELECT work_item_id, detail, detail->>'headSha' AS head_sha
+		     FROM publish_records
+		    WHERE resource_key = $1
+		      AND step = 'check_run'
+		      AND detail->>'headSha' = $2
+		    ORDER BY updated_at DESC, id DESC
+		    LIMIT 1`,
+      [resourceKey, headSha],
+    ),
+    queryOne<ReviewSummaryRecordRow>(
+      pool,
+      `SELECT pr.work_item_id, pr.status, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
+		     FROM publish_records pr
+		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
+		    WHERE pr.resource_key = $1
+		      AND pr.step = 'summary'
+		      AND pr.review_lens != 'verification'
+		      AND COALESCE(pr.detail->>'headSha', awi.head_sha) = $2
+		    ORDER BY pr.updated_at DESC, pr.id DESC
+		    LIMIT 1`,
+      [resourceKey, headSha],
+    ),
+  ]);
+  if (headCheck != null || headSummary != null) {
+    return {
+      checkRunIdForHead: checkForHead,
+      outcome: evaluateReviewVerdictRows(headCheck, headSummary),
+      carriedFromHeadSha: null,
+    };
+  }
+  if (!options?.allowCrossHeadCarry) {
+    return { checkRunIdForHead: checkForHead, outcome: "none", carriedFromHeadSha: null };
+  }
+  const [priorCheck, priorSummary] = await Promise.all([
+    queryOne<ReviewCheckRecordRow>(
+      pool,
+      `SELECT pr.work_item_id, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
+		     FROM publish_records pr
+		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
+		    WHERE pr.resource_key = $1
+		      AND pr.step = 'check_run'
+		    ORDER BY pr.updated_at DESC, pr.id DESC
+		    LIMIT 1`,
+      [resourceKey],
+    ),
+    queryOne<ReviewSummaryRecordRow>(
+      pool,
+      `SELECT pr.work_item_id, pr.status, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
+		     FROM publish_records pr
+		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
+		    WHERE pr.resource_key = $1
+		      AND pr.step = 'summary'
+		      AND pr.review_lens != 'verification'
+		    ORDER BY pr.updated_at DESC, pr.id DESC
+		    LIMIT 1`,
+      [resourceKey],
+    ),
+  ]);
+  const priorOutcome = evaluateReviewVerdictRows(priorCheck, priorSummary);
+  const priorHeadSha = priorCheck?.head_sha ?? priorSummary?.head_sha ?? null;
+  return {
+    checkRunIdForHead: checkForHead,
+    outcome: priorOutcome,
+    carriedFromHeadSha: priorOutcome === "complete_published" ? priorHeadSha : null,
+  };
+}
+
 const selectedOwnVerdictSchema = v.object({
   conclusion: v.picklist(["success", "failure", "neutral", "cancelled", "action_required"]),
   summary: v.string(),

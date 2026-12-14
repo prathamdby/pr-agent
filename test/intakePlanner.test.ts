@@ -65,8 +65,8 @@ describe("pure intake commands", () => {
       ),
     ).toMatchObject({ kind: "slash", input: { command: "review", commenterLogin: "alice" } });
   });
-  it.each([false, true])("ignores ordinary comments after authorization: inline=%s", (inline) => {
-    expect(toIntakeCommand(cfg, headers, commentEvent("why?", inline, 99), bot)).toMatchObject({
+  it("ignores ordinary conversation comments after authorization", () => {
+    expect(toIntakeCommand(cfg, headers, commentEvent("why?", false, 99), bot)).toMatchObject({
       kind: "ignored",
       decision: "ignored_no_slash_command",
     });
@@ -105,9 +105,39 @@ describe("pure intake commands", () => {
       },
     );
   });
-  it("enqueues verification for an authorized finding-thread reply", () => {
-    const event = commentEvent("why?", true, 99, "OWNER", 7, "User");
-    expect(toIntakeCommand(cfg, headers, event, bot)).toEqual({
+  it("parses and enqueues verification on pull_request_review_thread resolved and unresolved", () => {
+    for (const action of ["resolved", "unresolved"] as const) {
+      const event = parseGithubPayload("pull_request_review_thread", {
+        action,
+        installation: { id: 9 },
+        repository,
+        pull_request: { number: 7 },
+        thread: {
+          node_id: "PRRT_1",
+          comments: [{ id: 99 }],
+        },
+      });
+      expect(event.name).toBe("pull_request_review_thread");
+      expect(
+        toIntakeCommand(
+          cfg,
+          { event: "pull_request_review_thread", rawBody: Buffer.from("{}") },
+          event,
+          bot,
+        ),
+      ).toMatchObject({
+        kind: "verification_reply",
+        owner: "acme",
+        repo: "app",
+        prNumber: 7,
+        triggerKind: action === "resolved" ? "thread_resolved" : "thread_unresolved",
+        targetThreadCommentId: 99,
+      });
+    }
+  });
+  it("enqueues verification for any non-self finding-thread reply (User or Bot)", () => {
+    const userEvent = commentEvent("why?", true, 99, "OWNER", 7, "User");
+    expect(toIntakeCommand(cfg, headers, userEvent, bot)).toEqual({
       kind: "verification_reply",
       headers,
       installationId: 9,
@@ -115,17 +145,37 @@ describe("pure intake commands", () => {
       repo: "app",
       prNumber: 7,
       repositorySizeKb: 10,
+      triggerKind: "thread_reply",
+      targetThreadCommentId: 99,
     });
-    expect(toIntakeCommand(cfg, headers, event)).toEqual({ kind: "auth_required" });
+    expect(toIntakeCommand(cfg, headers, userEvent)).toEqual({ kind: "auth_required" });
+    expect(
+      toIntakeCommand(
+        cfg,
+        headers,
+        commentEvent("not reproduced", true, 99, "NONE", 7, "Bot"),
+        bot,
+      ),
+    ).toMatchObject({
+      kind: "verification_reply",
+      triggerKind: "thread_reply",
+      targetThreadCommentId: 99,
+    });
+    expect(
+      toIntakeCommand(
+        cfg,
+        headers,
+        commentEvent("fixed locally", true, 99, "CONTRIBUTOR", 7, "User"),
+        bot,
+      ),
+    ).toMatchObject({
+      kind: "verification_reply",
+      triggerKind: "thread_reply",
+      targetThreadCommentId: 99,
+    });
   });
-  it("does not enqueue verification outside an authorized auto reply", () => {
+  it("does not enqueue verification for self-replies, non-reply comments, slash/mentions, or non-auto modes", () => {
     const ignored = { kind: "ignored", decision: "ignored_no_slash_command" };
-    expect(
-      toIntakeCommand(cfg, headers, commentEvent("why?", true, 99, "OWNER", 7, "Bot"), bot),
-    ).toMatchObject(ignored);
-    expect(
-      toIntakeCommand(cfg, headers, commentEvent("why?", true, 99, "OWNER", 7), bot),
-    ).toMatchObject(ignored);
     expect(
       toIntakeCommand(
         cfg,
@@ -161,35 +211,6 @@ describe("pure intake commands", () => {
         ),
       ).toMatchObject(ignored);
     }
-  });
-  it("uses maintainer decision, not the slash allowlist", () => {
-    const event = commentEvent("why?", true, 99, "OWNER", 7, "User");
-    expect(
-      toIntakeCommand(
-        makeTestConfig({
-          associations: {
-            slashAllowed: new Set(["COLLABORATOR"]),
-            maintainerDecision: new Set(["OWNER"]),
-          },
-        }),
-        headers,
-        event,
-        bot,
-      ),
-    ).toMatchObject({ kind: "verification_reply" });
-    expect(
-      toIntakeCommand(
-        makeTestConfig({
-          associations: {
-            slashAllowed: new Set(["MEMBER"]),
-            maintainerDecision: new Set(["OWNER"]),
-          },
-        }),
-        headers,
-        commentEvent("why?", true, 99, "MEMBER", 7, "User"),
-        bot,
-      ),
-    ).toMatchObject({ kind: "ignored", decision: "ignored_no_slash_command" });
   });
   it("conversation mentions and triage use the conversation surface", () => {
     expect(toIntakeCommand(cfg, headers, commentEvent("@pr-agent hey"), bot)).toMatchObject({

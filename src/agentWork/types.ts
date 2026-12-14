@@ -215,12 +215,21 @@ export function triageMode(payload: Pick<TriageWorkPayload, "mode">): TriageMode
   return payload.mode ?? "apply";
 }
 
+export type VerificationTriggerKind =
+  | "push"
+  | "thread_reply"
+  | "thread_resolved"
+  | "thread_unresolved"
+  | "slash";
+
 export type VerificationWorkPayload = {
   readonly source: WorkSource;
   readonly repositorySizeKb?: number;
   readonly pushBeforeSha?: string;
   readonly ackTargets?: readonly AckTarget[];
   readonly publishDegraded?: boolean;
+  readonly triggerKind?: VerificationTriggerKind;
+  readonly targetThreadCommentIds?: readonly number[];
 };
 
 type WorkItemBase = PrRef & {

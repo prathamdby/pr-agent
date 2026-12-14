@@ -35,16 +35,16 @@ This repository (`prathamdby/pr-agent`) is separate from the community-maintaine
 
 ## Features
 
-| Feature             | When it runs                                                                                                                                                | Command                         |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| Orchestrated review | PR opens in `auto`; trusted opens or maintainer approval for forks in `approval`. `FEATURE_REVIEW_CADENCE=every_push` also reviews each later admitted push | `/review` on open PRs           |
-| PR description      | PR `opened` when `FEATURE_DESCRIBE=auto`                                                                                                                    | `/describe`                     |
-| Verification        | PR `synchronize`, or an authorized maintainer reply on an inline review thread, when `FEATURE_VERIFICATION=auto`                                            | `/verify`                       |
-| Ask                 | On demand when `FEATURE_ASK=manual`                                                                                                                         | `/ask …` or mention the App bot |
-| Triage autofix      | On demand when `FEATURE_TRIAGE=manual`                                                                                                                      | `/triage`                       |
-| Cancel review       | On demand                                                                                                                                                   | `/cancel`                       |
-| Restart review      | On demand (cancels the active run, latest commit)                                                                                                           | `/review force`                 |
-| Help                | On demand                                                                                                                                                   | `/help`                         |
+| Feature             | When it runs                                                                                                                                                      | Command                         |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| Orchestrated review | PR opens in `auto`; trusted opens or maintainer approval for forks in `approval`. `FEATURE_REVIEW_CADENCE=every_push` also reviews each later admitted push       | `/review` on open PRs           |
+| PR description      | PR `opened` when `FEATURE_DESCRIBE=auto`                                                                                                                          | `/describe`                     |
+| Verification        | PR `synchronize`, a non-self reply on an inline review thread (human or bot), or `pull_request_review_thread` resolve/unresolve, when `FEATURE_VERIFICATION=auto` | `/verify`                       |
+| Ask                 | On demand when `FEATURE_ASK=manual`                                                                                                                               | `/ask …` or mention the App bot |
+| Triage autofix      | On demand when `FEATURE_TRIAGE=manual`                                                                                                                            | `/triage`                       |
+| Cancel review       | On demand                                                                                                                                                         | `/cancel`                       |
+| Restart review      | On demand (cancels the active run, latest commit)                                                                                                                 | `/review force`                 |
+| Help                | On demand                                                                                                                                                         | `/help`                         |
 
 Defaults match [`.env.example`](.env.example) and [docs/features.md](docs/features.md). `FEATURE_REVIEW` accepts `manual`, `auto`, or `approval`. `off` crashes startup. `FEATURE_ASK` and `FEATURE_TRIAGE` accept only `off` or `manual`. `auto` aborts startup. `FEATURE_REVIEW_CADENCE` accepts `once` or `every_push`. `every_push` together with `FEATURE_REVIEW=manual` crashes startup.
 
@@ -232,7 +232,7 @@ Then open a small PR on an **installed** repo. Comment `/help` as an owner, memb
 | Inline findings on the Files tab            | When the bot can anchor them               |
 | Final summary replaces the progress comment | Same conversation comment                  |
 
-Default `FEATURE_VERIFICATION=auto` spends tokens on pushes that still have open findings, and on an authorized maintainer reply in an inline review thread. Switch it to `manual` or `off` if that bill is too high. What the probes miss, and what a quiet pull request usually means, is below.
+Default `FEATURE_VERIFICATION=auto` spends tokens on pushes that still have open or unreceipted findings, on non-self replies in an inline review thread (human or bot), and on review-thread resolve/unresolve events (with a per-PR rate cap). Switch it to `manual` or `off` if that bill is too high. What the probes miss, and what a quiet pull request usually means, is below.
 
 <details>
 <summary>What the probes do not prove</summary>

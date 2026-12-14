@@ -43,6 +43,7 @@ import { getWorkItem } from "../../src/agentWork/workItemStateRepository.ts";
 import { recordReviewCheckRun } from "../../src/agentWork/publishRecordRepository.ts";
 import { loadVerificationThreadLedger } from "../../src/agentWork/verificationThreadLedger.ts";
 import { publishVerificationFailure } from "../../src/agent/verification/publishVerification.ts";
+import { legacyFindingId, renderReceipt } from "../../src/review/findingMarker.ts";
 import { availableInstallationCapabilities } from "../../src/github/installationCapabilities.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as installationToken from "../../src/github/installationToken.ts";
@@ -3084,6 +3085,26 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         ],
         fake.controls,
       );
+      const seeded = await fake.surface.listReviewComments();
+      fake.controls.setReviewComments([
+        ...seeded.comments,
+        {
+          id: 72,
+          inReplyToId: 71,
+          pullRequestReviewId: null,
+          userId: 999,
+          authorType: "Bot",
+          authorLogin: "pr-agent[bot]",
+          authorAssociation: "NONE",
+          createdAt: "2026-01-01T00:01:00Z",
+          updatedAt: "2026-01-01T00:01:00Z",
+          body: renderReceipt({ id: legacyFindingId("thread-71"), kind: "fixed" }),
+          path: "src/app.ts",
+          line: 1,
+          originalLine: 1,
+          htmlUrl: "https://github.test/thread/71#r72",
+        },
+      ]);
       fake.controls.setThreads(new Map([[71, { threadNodeId: "thread-71", isResolved: true }]]));
     }
     await publishVerificationFailure({

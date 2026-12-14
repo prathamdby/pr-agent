@@ -128,6 +128,8 @@ import * as closeRepository from "../src/agentWork/publishRecordRepository.ts";
 import {
   closeOutcomeForCoverage,
   closeReviewVerdictsForWorkItems,
+  receiptBackedVerificationCheck,
+  refreshSummaryCommentVerdictBanner,
   githubReviewEventFromCloseOutcome,
   ownVerdictSurfaces,
   isOwnCheckOpen,
@@ -1419,6 +1421,100 @@ describe("review check run lifecycle", () => {
     );
     expect(prSurface.finishReviewCheck).toHaveBeenCalledWith(
       expect.objectContaining({ checkRunId: 22, conclusion: "cancelled" }),
+    );
+  });
+
+  it("keeps reopened threads with historical receipts blocking unless resolution was denied", () => {
+    const id = "f_reopened" as import("../src/review/findingMarker.ts").FindingId;
+    const inventory: import("../src/review/findingMarker.ts").FindingInventory = {
+      completeness: "complete",
+      findings: new Map([
+        [
+          id,
+          {
+            id,
+            source: "thread",
+            legacy: false,
+            threadId: "PRRT_1",
+            rootCommentId: 10,
+            url: "https://github.test/10",
+            path: "src/app.ts",
+            startLine: 1,
+            line: 1,
+            positionStale: false,
+            state: "open",
+            hasOwnResolutionReceipt: true,
+            lens: "review",
+            severity: "P1",
+            title: "Reopened blocker",
+            createdAt: "2026-01-01T00:00:00Z",
+            hasHumanReplies: false,
+            commentsComplete: true,
+            fileDeleted: false,
+          },
+        ],
+      ]),
+      sameIdCopies: [],
+      canonicalOf: (fid) => fid,
+    };
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set())).toEqual({
+      conclusion: "failure",
+      blockingCount: 1,
+    });
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set([99]))).toEqual({
+      conclusion: "failure",
+      blockingCount: 1,
+    });
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set([10]))).toEqual({
+      conclusion: "success",
+      blockingCount: 0,
+    });
+  });
+
+  it("returns neutral instead of success when receipt filtering clears an incomplete inventory", () => {
+    const id = "f_partial" as import("../src/review/findingMarker.ts").FindingId;
+    const inventory: import("../src/review/findingMarker.ts").FindingInventory = {
+      completeness: "partial",
+      findings: new Map([
+        [
+          id,
+          {
+            id,
+            source: "thread",
+            legacy: false,
+            threadId: "PRRT_2",
+            rootCommentId: 11,
+            url: "https://github.test/11",
+            path: "src/app.ts",
+            startLine: 1,
+            line: 1,
+            positionStale: false,
+            state: "open",
+            hasOwnResolutionReceipt: true,
+            lens: "review",
+            severity: "P1",
+            title: "Denied resolution under partial inventory",
+            createdAt: "2026-01-01T00:00:00Z",
+            hasHumanReplies: false,
+            commentsComplete: true,
+            fileDeleted: false,
+          },
+        ],
+      ]),
+      sameIdCopies: [],
+      canonicalOf: (fid) => fid,
+    };
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set([11]))).toEqual({
+      conclusion: "neutral",
+      blockingCount: 0,
+    });
+  });
+
+  it("keeps No findings without ready-to-merge when summary banner indicates suppressed coverage", () => {
+    const body =
+      "## PR Agent Review\n\n> [!NOTE]\n> 1 open finding, none blocks merge, except security.\n";
+    expect(refreshSummaryCommentVerdictBanner(body, 0, 0)).toBe(
+      "## PR Agent Review\n\n> [!NOTE]\n> No findings, except security.\n",
     );
   });
 });

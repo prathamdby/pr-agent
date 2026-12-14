@@ -432,7 +432,7 @@ describe("publishVerification", () => {
     expect(recordPublishStep).not.toHaveBeenCalled();
   });
 
-  it("preserves actionable permanent denial even when later evidence reads are unavailable", async () => {
+  it("degrades gracefully with thread_resolution_denied when GitHub denies thread resolution", async () => {
     const params = baseParams({
       inventory: [thread],
       payload: {
@@ -449,12 +449,41 @@ describe("publishVerification", () => {
     vi.spyOn(params.prSurface, "listInlineReviewThreads").mockRejectedValue(
       new Error("Read unavailable"),
     );
-    await expect(publishVerification(params)).rejects.toBe(denial);
-    expect(
-      await publishStoreState.store.getOperationIntent(params.pool, "wi", "verification:thread:1"),
-    ).toMatchObject({ status: "outcome_unknown" });
+    const result = await publishVerification(params);
+    expect(result.degradation).toContain("thread_resolution_denied");
     expect(controls.replies).toHaveLength(1);
-    expect(recordPublishStep).not.toHaveBeenCalled();
+    expect(recordPublishStep).toHaveBeenCalled();
+  });
+
+  it("publishes remaining threads before rethrowing a transient unresolve error for retry", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread],
+      resolutionByRootCommentId: new Map([
+        [1, { threadNodeId: "PRRT_1", isResolved: true }],
+        [2, { threadNodeId: "PRRT_2", isResolved: false }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" },
+          { verdict: "fixed", threadRootCommentId: 2, evidence: "fixed", commitSha: "abcdef1" },
+        ],
+      },
+      changedFilePaths: ["src/app.ts", "src/other.ts"],
+    });
+    const transientError = new Error("GitHub 502 during unresolve");
+    vi.spyOn(params.prSurface, "unresolveInlineReviewThread").mockRejectedValueOnce(transientError);
+
+    await expect(publishVerification(params)).rejects.toBe(transientError);
+    expect(controls.events).toContainEqual({
+      kind: "resolveInlineReviewThread",
+      threadId: "PRRT_2",
+    });
+    expect(recordPublishStep).toHaveBeenCalled();
+    await expect(publishVerification(params)).resolves.toEqual({ degradation: [] });
+    expect(controls.events).toContainEqual({
+      kind: "unresolveInlineReviewThread",
+      threadId: "PRRT_1",
+    });
   });
 
   it("does not reopen a cached terminal legacy intent even if its marker later appears", async () => {

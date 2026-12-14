@@ -161,6 +161,7 @@ export type PrSurfaceMutationMethods = {
     readonly message: string;
   }): Promise<void>;
   resolveInlineReviewThread(threadId: string): Promise<void>;
+  unresolveInlineReviewThread(threadId: string): Promise<void>;
   setLabels(labels: readonly string[]): Promise<void>;
   startReviewCheck(headSha: string, externalId: string, summary?: string): Promise<CheckRef>;
   finishReviewCheck(outcome: ReviewCheckOutcome): Promise<void>;

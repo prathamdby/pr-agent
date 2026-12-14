@@ -195,10 +195,32 @@ export function createVerificationWorkExecution({
       const resolutionByRootCommentId = resolutionResult.byRootCommentId;
       const resolutionDegraded = findingInventory.completeness !== "complete";
 
-      const unresolvedThreads = threads.filter(
-        (thread) => resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved !== true,
-      );
-      let orderedThreads = unresolvedThreads.toSorted((a, b) => a.rootCommentId - b.rootCommentId);
+      const candidateThreads = threads.filter((thread) => {
+        const isResolved = resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved === true;
+        if (!isResolved) return true;
+        return thread.hasOwnResolutionReceipt !== true;
+      });
+      const targetIds =
+        payload.targetThreadCommentIds != null && payload.targetThreadCommentIds.length > 0
+          ? new Set(payload.targetThreadCommentIds)
+          : null;
+      const scopedThreads =
+        targetIds == null
+          ? candidateThreads
+          : candidateThreads.filter((thread) => {
+              if (targetIds.has(thread.rootCommentId)) return true;
+              if (
+                thread.verificationStubCommentId != null &&
+                targetIds.has(thread.verificationStubCommentId)
+              ) {
+                return true;
+              }
+              if (thread.objections?.some((o) => targetIds.has(o.commentId))) return true;
+              const isResolved =
+                resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved === true;
+              return isResolved && thread.hasOwnResolutionReceipt !== true;
+            });
+      let orderedThreads = scopedThreads.toSorted((a, b) => a.rootCommentId - b.rootCommentId);
       let objectionsSkippedIncomplete = 0;
       if (reviewCommentsTruncated) {
         objectionsSkippedIncomplete = objectionCount(orderedThreads);
@@ -243,7 +265,10 @@ export function createVerificationWorkExecution({
         return undefined;
       };
 
-      const refreshReviewVerdict = (degradation: readonly VerificationDegradationReason[]) =>
+      const refreshReviewVerdict = (
+        degradation: readonly VerificationDegradationReason[],
+        resolutionDeniedRootCommentIds?: readonly number[],
+      ) =>
         refreshReviewVerdictAfterVerification({
           cfg,
           pool,
@@ -254,6 +279,7 @@ export function createVerificationWorkExecution({
           leaseEpoch: env.leaseEpoch,
           canPublish: async () => (await checkCompletionGate()) == null,
           degradation,
+          ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
         });
 
       if (orderedThreads.length === 0) {
@@ -278,7 +304,14 @@ export function createVerificationWorkExecution({
         await refreshReviewVerdict(
           reviewCommentsTruncated ? ["objection_detection_incomplete"] : [],
         );
-        return { kind: "completed" };
+        return {
+          kind: "completed",
+          completion: {
+            kind: "verification",
+            outcome: "published",
+            inventoryNarrowed: false,
+          },
+        };
       }
 
       await env.beginAttempt();
@@ -367,6 +400,12 @@ export function createVerificationWorkExecution({
           }
           const groundedPolicy =
             snapshot.kind === "ok" ? policyResult : { kind: "absent" as const };
+          const prFilePatches = new Map<string, string>();
+          for (const file of prFiles.files) {
+            if (typeof file.patch === "string" && file.patch.length > 0) {
+              prFilePatches.set(file.filename, file.patch);
+            }
+          }
           const runResult = await runVerification({
             cfg,
             owner: item.owner,
@@ -377,6 +416,7 @@ export function createVerificationWorkExecution({
             inventory,
             pushedCommits,
             discussion,
+            prFilePatches,
             compareFilesTruncated,
             escalation: env.escalation,
             sessionContext: env.durability,
@@ -433,7 +473,7 @@ export function createVerificationWorkExecution({
       if (reviewCommentsTruncated) degradation.add("objection_detection_incomplete");
       if (capped.deferred > 0) degradation.add("objection_answers_capped");
       const reasons = [...degradation];
-      await refreshReviewVerdict(reasons);
+      await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
       const objectionFields = objectionCompletionFields({
         presented: objectionCount(inventory),
         answered: publish.objectionsAnswered ?? 0,

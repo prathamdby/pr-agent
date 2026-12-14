@@ -152,8 +152,40 @@ impl State {
         }
     }
 
+    action refresh_after_verification_clear(self) -> State {
+        require self.verdict == VPublishedFailure;
+        require self.coverage == Full;
+        Self {
+            ..self,
+            check: CheckSuccess,
+            verdict: VPublishedSuccess,
+            check_run: CRSuccess,
+            commit_status: CSSuccess,
+            review_event: REApprove,
+        }
+    }
+
+    action refresh_after_verification_reopened(self) -> State {
+        require self.verdict == VPublishedSuccess;
+        require self.coverage == Full;
+        Self {
+            ..self,
+            check: CheckFailure,
+            verdict: VPublishedFailure,
+            check_run: CRFailure,
+            commit_status: CSFailure,
+            review_event: RERequestChanges,
+        }
+    }
+
     action next(self) -> State {
-        any { self.close_from_coverage(), self.close_cancelled(), self.close_crashed(), }
+        any {
+            self.close_from_coverage(),
+            self.close_cancelled(),
+            self.close_crashed(),
+            self.refresh_after_verification_clear(),
+            self.refresh_after_verification_reopened(),
+        }
     }
 
     // Partial coverage must never produce APPROVE or a green check/status.

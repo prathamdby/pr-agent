@@ -7,7 +7,9 @@ import {
   renderVerificationRepairPrompt,
   VERIFICATION_SUBMIT_ONLY_NUDGE,
   verificationSystemPrompt,
+  type VerificationPreSeededThreadContext,
 } from "../../prompts/featurePrompts.ts";
+import { LOCAL_WORKSPACE_MAX_FILE_BYTES } from "../../settings/index.ts";
 import type { LocalPrWorkspace } from "../../prWorkspace/localPrWorkspace.ts";
 import {
   hasAuthorizedMaintainerDecision,
@@ -33,7 +35,7 @@ import {
   type FeatureSessionContext,
 } from "../runtime/featureSession.ts";
 import { createIdleSubmitState, parseToolInput, toToolParameters } from "../tools/toolHelpers.ts";
-import { buildWorkspaceTools } from "../tools/workspaceToolset.ts";
+import { buildWorkspaceTools, createPathPolicy } from "../tools/workspaceToolset.ts";
 
 export type SubmitVerificationState = {
   submitted: boolean;
@@ -117,6 +119,56 @@ export type VerificationRunResult = {
   readonly payload: VerificationPayload | null;
 };
 
+const PRE_SEED_RADIUS_LINES = 45;
+const PRE_SEED_MAX_RESPONSE_BYTES = 12_000;
+const PRE_SEED_MAX_PATCH_CHARS = 6_000;
+
+async function preSeedVerificationContext(
+  workspace: LocalPrWorkspace,
+  inventory: readonly BotFindingThread[],
+  prFilePatches?: ReadonlyMap<string, string>,
+): Promise<ReadonlyMap<number, VerificationPreSeededThreadContext>> {
+  const out = new Map<number, VerificationPreSeededThreadContext>();
+  const reader = workspace.reader;
+  const policy = createPathPolicy(reader.agentCwd, {
+    kind: "verification",
+    allowedControlPaths: new Set(inventory.map((thread) => thread.path)),
+  });
+  await Promise.all(
+    inventory.map(async (thread) => {
+      const startLine = Math.max(1, thread.line - PRE_SEED_RADIUS_LINES);
+      const maxLines = PRE_SEED_RADIUS_LINES * 2 + 1;
+      let codeExcerpt: string | undefined;
+      if (policy.allows(thread.path) && reader.isPathInCheckout(thread.path)) {
+        try {
+          const read = await reader.readFile(thread.path, policy, {
+            maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
+            maxResponseBytes: PRE_SEED_MAX_RESPONSE_BYTES,
+            window: { startLine, maxLines },
+          });
+          if (!read.refused && !("spilled" in read) && typeof read.content === "string") {
+            codeExcerpt = read.content;
+          }
+        } catch {}
+      }
+      const rawPatch = prFilePatches?.get(thread.path);
+      const patchExcerpt =
+        rawPatch != null && rawPatch.length > 0
+          ? rawPatch.length > PRE_SEED_MAX_PATCH_CHARS
+            ? `${rawPatch.slice(0, PRE_SEED_MAX_PATCH_CHARS)}\n…(truncated)`
+            : rawPatch
+          : undefined;
+      if (codeExcerpt != null || patchExcerpt != null) {
+        out.set(thread.rootCommentId, {
+          ...(codeExcerpt != null ? { codeExcerpt } : {}),
+          ...(patchExcerpt != null ? { patchExcerpt } : {}),
+        });
+      }
+    }),
+  );
+  return out;
+}
+
 export async function runVerification(params: {
   readonly cfg: Config;
   readonly owner: string;
@@ -127,6 +179,7 @@ export async function runVerification(params: {
   readonly inventory: readonly BotFindingThread[];
   readonly pushedCommits: readonly { readonly sha: string; readonly subject: string }[];
   readonly discussion: PullRequestDiscussion;
+  readonly prFilePatches?: ReadonlyMap<string, string>;
   readonly compareFilesTruncated?: boolean;
   readonly sessionContext?: FeatureSessionContext;
   readonly escalation?: EscalationPlan;
@@ -139,6 +192,11 @@ export async function runVerification(params: {
     reader: params.workspace.reader,
     findingPaths: params.inventory.map((thread) => thread.path),
   });
+  const preSeededContext = await preSeedVerificationContext(
+    params.workspace,
+    params.inventory,
+    params.prFilePatches,
+  );
   const submitTool = buildSubmitVerificationTool({
     owner,
     repo,
@@ -161,6 +219,7 @@ export async function runVerification(params: {
         threads: params.inventory,
         discussion: params.discussion,
         compareFilesTruncated: params.compareFilesTruncated,
+        preSeededContext,
       }),
       investigation: {
         maxToolRounds: escalatedToolRounds(MAX_TOOL_ROUNDS_VERIFICATION, escalation),

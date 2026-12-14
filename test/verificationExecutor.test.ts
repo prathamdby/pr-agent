@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   clearVerificationFailureSignal: vi.fn(),
   loadRepoPolicy: vi.fn(),
   listTriageEligibleInlineReviews: vi.fn(),
+  getLatestReviewVerdictState: vi.fn(),
   shouldSkipWork: vi.fn(),
   getActiveReviewWorkItem: vi.fn(),
 }));
@@ -62,6 +63,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
   listTriageEligibleInlineReviews: mocks.listTriageEligibleInlineReviews,
+  getLatestReviewVerdictState: mocks.getLatestReviewVerdictState,
 }));
 
 vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) => ({
@@ -89,7 +91,13 @@ vi.mock("../src/agentWork/verificationThreadLedger.ts", async (importOriginal) =
   };
 });
 
-import { mintFindingId, renderFindingMarker } from "../src/review/findingMarker.ts";
+import {
+  legacyFindingId,
+  mintFindingId,
+  parseOwnedFindingMarker,
+  renderFindingMarker,
+  renderReceipt,
+} from "../src/review/findingMarker.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
@@ -235,6 +243,24 @@ async function addUserObjections(
   ]);
 }
 
+async function appendReceiptToReviewComment(rootCommentId: number, threadNodeId: string) {
+  const listed = await fakeDurablePrSurface().listReviewComments();
+  durablePrSurfaceControls().setReviewComments(
+    listed.comments.map((comment) => {
+      if (comment.id !== rootCommentId) return comment;
+      const marker = parseOwnedFindingMarker(
+        { body: comment.body, authorLogin: comment.authorLogin, isRoot: true },
+        "pr-agent[bot]",
+      );
+      const id = marker?.id ?? legacyFindingId(threadNodeId);
+      const receipt = renderReceipt({ kind: "fixed", id });
+      return comment.body.includes(receipt)
+        ? comment
+        : { ...comment, body: `${comment.body}\n${receipt}` };
+    }),
+  );
+}
+
 function configureVerificationThreads(
   entries: ReadonlyArray<readonly [number, { threadNodeId: string; isResolved: boolean }]>,
 ) {
@@ -305,6 +331,11 @@ describe("verification work definition", () => {
     mocks.clearVerificationFailureSignal.mockResolvedValue(undefined);
     mocks.loadRepoPolicy.mockResolvedValue({ kind: "absent" });
     mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map());
+    mocks.getLatestReviewVerdictState.mockResolvedValue({
+      checkRunIdForHead: null,
+      outcome: "complete_published",
+      carriedFromHeadSha: null,
+    });
     mocks.shouldSkipWork.mockResolvedValue(false);
     mocks.getActiveReviewWorkItem.mockReset().mockResolvedValue(null);
   });
@@ -429,6 +460,7 @@ describe("verification work definition", () => {
       ]);
       if (scenario === "already resolved shortcut") {
         configureVerificationThreads([[1, { threadNodeId: "node", isResolved: true }]]);
+        await appendReceiptToReviewComment(1, "node");
       }
       if (scenario === "truncated objections") {
         await addUserObjections(1, [{ id: 50, createdAt: "2026-01-01T14:32:47Z" }]);
@@ -465,6 +497,7 @@ describe("verification work definition", () => {
       }
       if (scenario === "partial inventory clear") {
         configureVerificationThreads([[1, { threadNodeId: "node", isResolved: true }]]);
+        await appendReceiptToReviewComment(1, "node");
       }
       mocks.publishVerification.mockImplementationOnce(async () => {
         if (
@@ -478,9 +511,11 @@ describe("verification work definition", () => {
           scenario !== "partial inventory no standing"
         ) {
           await surface.resolveInlineReviewThread("node");
+          await appendReceiptToReviewComment(1, "node");
           if (scenario === "narrowed inventory") {
             for (let id = 2; id <= 11; id++) {
               await surface.resolveInlineReviewThread(`node-${id}`);
+              await appendReceiptToReviewComment(id, `node-${id}`);
             }
           }
         }
@@ -613,6 +648,8 @@ describe("verification work definition", () => {
         [1, { threadNodeId: "older", isResolved: true }],
         [2, { threadNodeId: "newer", isResolved: copyResolved }],
       ]);
+      await appendReceiptToReviewComment(1, "older");
+      if (copyResolved) await appendReceiptToReviewComment(2, "newer");
       const surface = fakeDurablePrSurface();
       const controls = durablePrSurfaceControls();
       const existingReviews = await surface.listPullRequestReviews();
@@ -735,15 +772,106 @@ describe("verification work definition", () => {
     expect(mocks.clearVerificationFailureSignal).toHaveBeenCalledTimes(1);
   });
 
-  it("short-circuits when all findings are already resolved", async () => {
+  it("short-circuits when all findings are already resolved with own receipts", async () => {
     seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
     configureVerificationThreads([[1, { threadNodeId: "node", isResolved: true }]]);
+    await appendReceiptToReviewComment(1, "node");
 
-    await runExecution();
+    const result = await runExecution();
 
     expect(mocks.withPrRepositoryView).not.toHaveBeenCalled();
     expect(mocks.runVerification).not.toHaveBeenCalled();
     expect(mocks.publishVerification).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "verification", outcome: "published", inventoryNarrowed: false },
+    });
+  });
+
+  it("does NOT short-circuit when a thread was resolved externally without a PR Agent receipt", async () => {
+    seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
+    configureVerificationThreads([[1, { threadNodeId: "node", isResolved: true }]]);
+    mocks.runVerification.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" }],
+      },
+    });
+    mocks.publishVerification.mockResolvedValue({ degradation: [] });
+
+    await runExecution();
+
+    expect(mocks.withPrRepositoryView).toHaveBeenCalledTimes(1);
+    expect(mocks.runVerification).toHaveBeenCalledTimes(1);
+    expect(mocks.publishVerification).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes the PR Agent Review check run and summary banner when verification approves", async () => {
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    seedBotFindingThreads([findingThread(1, { path: "src/app.ts", severity: "P1" })]);
+    configureVerificationThreads([[1, { threadNodeId: "node", isResolved: true }]]);
+    await appendReceiptToReviewComment(1, "node");
+    const existingReviews = await surface.listPullRequestReviews();
+    controls.setPullRequestReviews([
+      ...existingReviews,
+      {
+        id: 20_000,
+        userId: 999,
+        authorLogin: "pr-agent[bot]",
+        body: "",
+        commitId: "old-head",
+        htmlUrl: "",
+        state: "CHANGES_REQUESTED",
+      },
+    ]);
+    await surface.upsertProgressComment(
+      "## PR Agent Review\n\n> [!NOTE]\n> 1 finding blocks merge. CI is passing.\n",
+      "## PR Agent Review",
+    );
+
+    await runExecution();
+
+    expect(controls.threadBatches).toEqual([
+      expect.objectContaining({ event: "APPROVE", commitId: "a".repeat(40) }),
+    ]);
+    expect(controls.events).toContainEqual(
+      expect.objectContaining({ kind: "finishReviewCheck", conclusion: "success" }),
+    );
+    expect(controls.events).toContainEqual(
+      expect.objectContaining({
+        kind: "editComment",
+        body: expect.stringContaining("> No findings, ready to merge."),
+      }),
+    );
+  });
+
+  it("does not overwrite an incomplete full review check run with success on empty verification", async () => {
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    mocks.getLatestReviewVerdictState.mockResolvedValue({
+      checkRunIdForHead: 55,
+      outcome: "incomplete",
+      carriedFromHeadSha: null,
+    });
+    const existingReviews = await surface.listPullRequestReviews();
+    controls.setPullRequestReviews([
+      ...existingReviews,
+      {
+        id: 20_001,
+        userId: 999,
+        authorLogin: "pr-agent[bot]",
+        body: "",
+        commitId: "old-head",
+        htmlUrl: "",
+        state: "CHANGES_REQUESTED",
+      },
+    ]);
+
+    await runExecution();
+
+    expect(controls.threadBatches).toEqual([]);
+    expect(controls.events.some((e) => e.kind === "finishReviewCheck")).toBe(false);
   });
 
   it("runs the verification agent and publishes when there are open findings", async () => {
@@ -1542,6 +1670,95 @@ describe("verification work definition", () => {
       truncated
         ? { kind: "completed", degradation: ["compare_files_truncated"] }
         : { kind: "completed" },
+    );
+  });
+
+  it("keeps an open thread when targetThreadCommentIds matches its verification stub", async () => {
+    seedBotFindingThreads([
+      { ...findingThread(1, { path: "src/app.ts" }), verificationStubCommentId: 50 },
+      findingThread(2, { path: "src/other.ts" }),
+      findingThread(3, { path: "src/resolved.ts" }),
+    ]);
+    durablePrSurfaceControls().setThreads(
+      new Map([
+        [1, { threadNodeId: "PRRT_1", isResolved: false }],
+        [2, { threadNodeId: "PRRT_2", isResolved: false }],
+        [3, { threadNodeId: "PRRT_3", isResolved: true }],
+      ]),
+    );
+    configureExecution(async (spec) => {
+      await spec.execute(
+        item({ payload: { repositorySizeKb: 100, targetThreadCommentIds: [50] } }),
+        createDurableExecutionContext({
+          pool,
+          item: item({ payload: { repositorySizeKb: 100, targetThreadCommentIds: [50] } }),
+          prSurface: fakeDurablePrSurface(),
+          headSha: "a".repeat(40),
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: new AbortController().signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      );
+    });
+
+    await runExecution();
+
+    expect(mocks.runVerification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inventory: [
+          expect.objectContaining({ rootCommentId: 1 }),
+          expect.objectContaining({ rootCommentId: 3 }),
+        ],
+      }),
+    );
+  });
+
+  it("carries once-cadence verdict with SHA suffix and stays fail-closed under every_push", async () => {
+    const carriedSha = "b".repeat(40);
+    const controls = durablePrSurfaceControls();
+    mocks.getLatestReviewVerdictState.mockResolvedValue({
+      checkRunIdForHead: null,
+      outcome: "complete_published",
+      carriedFromHeadSha: carriedSha,
+    });
+
+    await runExecution();
+
+    expect(mocks.getLatestReviewVerdictState).toHaveBeenCalledWith(
+      pool,
+      expect.any(String),
+      "a".repeat(40),
+      { allowCrossHeadCarry: true },
+    );
+    expect(controls.events).toContainEqual(
+      expect.objectContaining({
+        kind: "startReviewCheck",
+        headSha: "a".repeat(40),
+        summary: expect.stringContaining(carriedSha.slice(0, 7)),
+      }),
+    );
+    expect(controls.events).toContainEqual(
+      expect.objectContaining({ kind: "finishReviewCheck", conclusion: "success" }),
+    );
+  });
+
+  it("keeps reopened threads with historical receipts in inventory on push runs", async () => {
+    seedBotFindingThreads([
+      { ...findingThread(1, { path: "src/app.ts" }), hasOwnResolutionReceipt: true },
+    ]);
+    durablePrSurfaceControls().setThreads(
+      new Map([[1, { threadNodeId: "PRRT_1", isResolved: false }]]),
+    );
+
+    await runExecution();
+
+    expect(mocks.runVerification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inventory: [expect.objectContaining({ rootCommentId: 1 })],
+      }),
     );
   });
 

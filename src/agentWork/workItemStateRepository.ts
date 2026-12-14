@@ -1040,12 +1040,22 @@ const TriageWorkPayloadSchema = v.pipe(
   })),
 );
 
+const VerificationTriggerKindSchema = v.picklist([
+  "push",
+  "thread_reply",
+  "thread_resolved",
+  "thread_unresolved",
+  "slash",
+]);
+
 const VerificationWorkPayloadSchema = v.looseObject({
   source: WorkSourceSchema,
   repositorySizeKb: v.optional(v.number()),
   pushBeforeSha: v.optional(v.pipe(v.string(), v.minLength(1))),
   ackTargets: v.optional(v.array(AckTargetSchema)),
   publishDegraded: v.optional(v.boolean()),
+  triggerKind: v.optional(VerificationTriggerKindSchema),
+  targetThreadCommentIds: v.optional(v.array(v.pipe(v.number(), v.integer(), v.minValue(1)))),
 });
 
 export class WorkItemPayloadValidationError extends AppError {

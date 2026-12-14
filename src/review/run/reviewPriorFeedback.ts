@@ -37,6 +37,7 @@ export type FindingObjection = {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly authorUserId: number;
+  readonly authorType?: string;
   readonly association: string | null;
   readonly authorized: boolean;
   readonly body: string;
@@ -45,6 +46,7 @@ export type FindingObjection = {
 export type BotFindingThread = {
   readonly rootCommentId: number;
   readonly findingId?: FindingId;
+  readonly hasOwnResolutionReceipt?: boolean;
   readonly lens: AnyReviewLens;
   readonly path: string;
   readonly line: number;
@@ -84,6 +86,7 @@ export type ReviewThreadComment = ReviewCommentGraphNode & {
 export type AssembledBotReviewThread = {
   readonly rootCommentId: number;
   readonly findingId?: FindingId;
+  readonly hasOwnResolutionReceipt?: boolean;
   readonly lens: AnyReviewLens;
   readonly path: string;
   readonly line: number;
@@ -373,7 +376,6 @@ export function selectFindingObjections(
   const objections: FindingObjection[] = [];
   for (const comment of thread.comments) {
     if (comment.id === thread.rootCommentId) continue;
-    if (comment.authorType !== "User") continue;
     if (typeof comment.userId !== "number" || comment.userId === params.botUserId) continue;
     const createdAt = comment.createdAt;
     const updatedAt = comment.updatedAt;
@@ -390,6 +392,7 @@ export function selectFindingObjections(
       createdAt,
       updatedAt,
       authorUserId: comment.userId,
+      ...(comment.authorType != null ? { authorType: comment.authorType } : {}),
       association: comment.authorAssociation ?? null,
       authorized: isAuthorizedMaintainerDecision({
         userId: comment.userId,
@@ -440,6 +443,9 @@ export function mapAssembledThreadsToBotFindings(
       return {
         rootCommentId: thread.rootCommentId,
         ...(thread.findingId != null ? { findingId: thread.findingId } : {}),
+        ...(thread.hasOwnResolutionReceipt !== undefined
+          ? { hasOwnResolutionReceipt: thread.hasOwnResolutionReceipt }
+          : {}),
         lens: thread.lens,
         path: thread.path,
         line: thread.line,
@@ -523,6 +529,9 @@ function selectInventoryFindingThreads(
         ...thread,
         line: finding.line ?? thread.line,
         ...(inventoryComplete ? { findingId: finding.id } : {}),
+        ...(finding.hasOwnResolutionReceipt !== undefined
+          ? { hasOwnResolutionReceipt: finding.hasOwnResolutionReceipt }
+          : {}),
       },
     ];
   });
