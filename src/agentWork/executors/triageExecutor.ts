@@ -736,7 +736,7 @@ export function createTriageWorkExecution({
             await createPublishContext(pool, {
               resourceKey: item.resourceKey,
               reviewLens: TRIAGE_PUBLISH_LENS,
-            }).latest("triage_preview"),
+            }).withoutNewer("triage_preview", "triage_report"),
           )
         : null;
     const previewError = mode === "bulk" ? bulkPreviewError(storedPreview, headSha) : undefined;

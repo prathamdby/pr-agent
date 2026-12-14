@@ -362,6 +362,51 @@ describe("runDurableWorkItem", () => {
     expect(repo.markWorkFailed).not.toHaveBeenCalled();
   });
 
+  it("cancels queued work at worker pickup when its feature is turned off", async () => {
+    const ask = makeAskWorkItem();
+    mockFetchedItem(ask);
+    const execute = vi.fn().mockResolvedValue(completedResult());
+    const disabledCfg = makeTestConfig({ features: { ask: "off" } });
+    await runDurableWorkItem({
+      contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).ask.contextPolicy,
+      cfg: disabledCfg,
+      pool,
+      boss,
+      job: makeJob(),
+      type: "ask",
+      resolveHeadSha: async () => ({ headSha: "x" }),
+      execute,
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(repo.beginWorkAttempt).not.toHaveBeenCalled();
+    expect(repo.markWorkCancelled).toHaveBeenCalledWith(pool, ask.id, null);
+  });
+
+  it("defers non-review work items when the shared GitHub rate-limit circuit is open", async () => {
+    const ask = makeAskWorkItem();
+    mockFetchedItem(ask);
+    vi.mocked(getSharedRateLimitCircuit).mockResolvedValue({
+      installationId: ask.installationId,
+      openUntil: new Date(Date.now() + 60_000),
+      lastErrorKind: "primary",
+    });
+    const execute = vi.fn().mockResolvedValue(completedResult());
+    await runDurableWorkItem({
+      contextPolicy: createWorkDefinitions({ cfg, pool, boss }).ask.contextPolicy,
+      cfg,
+      pool,
+      boss,
+      job: makeJob(),
+      type: "ask",
+      resolveHeadSha: async () => ({ headSha: "x" }),
+      execute,
+    });
+    expect(installationSurface.preflight).not.toHaveBeenCalled();
+    expect(repo.beginWorkAttempt).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(repo.markWorkRetrying).toHaveBeenCalledTimes(1);
+  });
+
   it("denies a pre-claim ask cancel before the GitHub call", async () => {
     const ask = makeAskWorkItem();
     mockFetchedItem(ask);

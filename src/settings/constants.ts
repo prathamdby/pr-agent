@@ -243,6 +243,8 @@ export const BOT_SECRET_PATTERNS: readonly RegExp[] = [
   /\bAWS_SECRET_ACCESS_KEY\s*[=:]\s*\S+/gi,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g,
   /\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g,
+  /\b(?:verification|one[- ]time|2fa|mfa|security|auth(?:entication)?)\s+code\s*(?:[:=]|is)\s*\d{4,8}\b/gi,
+  /\b(?:otp|passcode)\s*(?:[:=]|is)\s*\d{4,8}\b/gi,
 ];
 
 export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [

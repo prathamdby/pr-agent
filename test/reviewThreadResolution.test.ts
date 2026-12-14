@@ -298,4 +298,42 @@ describe("review thread resolution", () => {
     expect(mocks.graphql).toHaveBeenCalledTimes(MAX_REVIEW_THREAD_PAGES);
     expect(result.byRootCommentId.size).toBe(MAX_REVIEW_THREAD_PAGES);
   });
+
+  it("paginates nested review thread comments past the first 100 via endCursor", async () => {
+    mocks.graphql
+      .mockResolvedValueOnce(
+        page({
+          nodes: [
+            {
+              id: "node-big",
+              isResolved: false,
+              comments: {
+                totalCount: 102,
+                pageInfo: { hasNextPage: true, endCursor: "comment-c1" },
+                nodes: [
+                  { fullDatabaseId: 1001, author: { login: "bot" }, body: "root" },
+                  { fullDatabaseId: 1002, author: { login: "alice" }, body: "reply 1" },
+                ],
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce({
+        node: {
+          comments: {
+            totalCount: 102,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ fullDatabaseId: 1102, author: { login: "bob" }, body: "reply 101" }],
+          },
+        },
+      });
+
+    const result = await listReviewThreadResolution("tok", "o", "r", 1);
+
+    expect(result.status).toBe("ok");
+    expect(result.threads).toHaveLength(1);
+    expect(result.threads[0]?.comments.map((c) => c.databaseId)).toEqual([1001, 1002, 1102]);
+    expect(mocks.graphql).toHaveBeenCalledTimes(2);
+  });
 });

@@ -561,6 +561,11 @@ async function runSessionTurn(
       break;
     }
   }
+  if (loopError !== undefined) {
+    messages.length = transcriptStart;
+  } else {
+    dropTrailingErrorAssistant(messages);
+  }
   return { loopError };
 }
 
@@ -899,6 +904,16 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
                 kind: "request_failed",
                 message: assistant.errorMessage,
               });
+          } else if (
+            assistant.stopReason === "aborted" &&
+            !isSessionAborted() &&
+            !loopSignal.aborted
+          ) {
+            terminalProviderError = new AppError({
+              domain: "provider",
+              kind: "request_failed",
+              message: assistant.errorMessage?.trim() || "Provider aborted the response stream",
+            });
           } else if (assistant.stopReason !== "error") {
             terminalProviderError = undefined;
           }

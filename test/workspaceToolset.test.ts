@@ -3992,4 +3992,46 @@ describe("workspace search optimizations", () => {
       await rm(outside, { recursive: true, force: true });
     }
   });
+
+  it("surfaces directory permission errors during verification search instead of returning empty matches", async () => {
+    if (process.getuid?.() === 0) return;
+    const { chmod } = await import("node:fs/promises");
+    const root = await mkdtemp(join(tmpdir(), "ws-search-eacces-"));
+    const lockedDir = join(root, "src", "locked");
+    try {
+      await mkdir(lockedDir, { recursive: true });
+      await writeFile(join(lockedDir, "target.ts"), "export const needle = 'eacces_needle';\n");
+      const paths = ["src/locked/target.ts"];
+      const pinned = createPinnedRepositoryReader({
+        agentCwd: root,
+        privateGitDir: join(root, ".git"),
+        headSha: "a".repeat(40),
+        checkoutPaths: new Set(paths),
+        sortedCheckoutPaths: paths,
+        checkoutMode: "full",
+        changedFiles: [],
+        changedFileByPath: new Map(),
+        diffIndex: createCachedPrDiffIndex(),
+        stats: { truncated: false, totalChanges: 0, fileCount: 0 },
+        patchByPath: new Map(),
+        patchOmittedByCapPaths: new Set(),
+        symbolIndex: null,
+      });
+      await chmod(lockedDir, 0o000);
+      try {
+        const { executors } = buildWorkspaceTools({
+          profile: "verification",
+          reader: pinned.reader,
+        });
+        await expect(
+          executors.searchWorkspace({ query: "eacces_needle", maxResults: 20 }),
+        ).rejects.toThrow();
+      } finally {
+        await chmod(lockedDir, 0o755);
+        pinned.dispose();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

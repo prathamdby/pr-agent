@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { AssistantMessage, Tool as PiTool } from "@earendil-works/pi-ai";
@@ -96,6 +97,10 @@ function rawOffsetForNormalizedOffset(raw: string, normalizedOffset: number): nu
   return rawIndex;
 }
 
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
 export function buildTriageWorkspaceTools(params: {
   readonly cfg: Config;
   readonly checkout: WritablePrCheckout;
@@ -105,6 +110,7 @@ export function buildTriageWorkspaceTools(params: {
   const inventoryIds = new Set(params.inventory.map((t) => t.rootCommentId));
   const implicatedPaths = new Set(params.inventory.map((t) => normalizeRepoRelativePath(t.path)));
   const root = params.checkout.dir;
+  const fileSnapshots = new Map<string, string>();
 
   const editWorkspaceFile = defineLocalTool({
     description:
@@ -125,13 +131,29 @@ export function buildTriageWorkspaceTools(params: {
         mode: "edit",
         implicatedPaths,
       });
+      const expectedHash = fileSnapshots.get(rel);
+      if (expectedHash === undefined) {
+        throw new AppError({
+          domain: "triage",
+          kind: "file_not_read",
+          message: "Read the file with readWorkspaceFile before editing it",
+          context: { path: rel },
+        });
+      }
       const content = await readFile(fullPath, "utf8");
+      if (sha256(content) !== expectedHash) {
+        throw new AppError({
+          domain: "triage",
+          kind: "file_changed_since_read",
+          message: "File changed on disk since it was last read; re-read before editing",
+          context: { path: rel },
+        });
+      }
       const matches = countOccurrences(content, oldText);
       if (matches === 1) {
-        await writeFile(
-          fullPath,
-          content.replace(oldText, () => newText),
-        );
+        const updated = content.replace(oldText, () => newText);
+        await writeFile(fullPath, updated);
+        fileSnapshots.set(rel, sha256(updated));
         return { ok: true, path: rel };
       }
       if (matches > 1) {
@@ -170,7 +192,9 @@ export function buildTriageWorkspaceTools(params: {
       const rawEnd = rawOffsetForNormalizedOffset(content, matchStart + normalizedOldText.length);
       const newTextLf = newText.replace(/\r\n/g, "\n");
       const replacement = hadCrlf ? newTextLf.replace(/\n/g, "\r\n") : newTextLf;
-      await writeFile(fullPath, content.slice(0, rawStart) + replacement + content.slice(rawEnd));
+      const updated = content.slice(0, rawStart) + replacement + content.slice(rawEnd);
+      await writeFile(fullPath, updated);
+      fileSnapshots.set(rel, sha256(updated));
       return { ok: true, path: rel };
     },
   });
@@ -207,6 +231,7 @@ export function buildTriageWorkspaceTools(params: {
       }
       await mkdir(dirname(fullPath), { recursive: true });
       await writeFile(fullPath, content);
+      fileSnapshots.set(rel, sha256(content));
       return { ok: true, path: rel };
     },
   });
@@ -276,10 +301,35 @@ export function buildTriageWorkspaceTools(params: {
   });
 
   const reads = buildWorkspaceTools({ profile: "triage", reader: params.checkout.reader });
+  const baseReadWorkspaceFile = reads.executors.readWorkspaceFile;
+  const trackedReadWorkspaceFile: typeof baseReadWorkspaceFile = async (input, ctx) => {
+    const out = await baseReadWorkspaceFile(input, ctx);
+    const requestedPath = typeof input.path === "string" ? input.path : undefined;
+    if (requestedPath !== undefined) {
+      const normalized = normalizeRepoRelativePath(requestedPath);
+      if (implicatedPaths.has(normalized)) {
+        const checked = await assertTriageWritablePath({
+          root,
+          path: requestedPath,
+          mode: "edit",
+          implicatedPaths,
+        }).catch(() => undefined);
+        if (checked !== undefined) {
+          const raw = await readFile(checked.fullPath, "utf8").catch(() => undefined);
+          if (raw !== undefined) fileSnapshots.set(checked.relativePath, sha256(raw));
+        }
+      }
+    }
+    return out;
+  };
   const writes = defineToolset({ editWorkspaceFile, createWorkspaceFile, commitFix }, "sequential");
   return {
     piTools: [...reads.piTools, ...writes.piTools],
-    executors: { ...reads.executors, ...writes.executors },
+    executors: {
+      ...reads.executors,
+      readWorkspaceFile: trackedReadWorkspaceFile,
+      ...writes.executors,
+    },
   };
 }
 

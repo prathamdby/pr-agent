@@ -92,6 +92,7 @@ export async function createReviewCheckRun(
       title: params.name,
       summary: params.summary,
     },
+    request: { retries: 0 },
   });
   return { id: data.id, url: data.html_url ?? null };
 }
@@ -149,6 +150,7 @@ export async function createPullRequestReviewWithComments(
     event: params.event,
     comments: params.comments,
     commit_id: params.commitId,
+    request: { retries: 0 },
   });
   return { id: data.id, url: data.html_url };
 }
@@ -285,6 +287,7 @@ async function createIssueComment(
     repo,
     issue_number: issueNumber,
     body,
+    request: { retries: 0 },
   });
   return { id: data.id, url: data.html_url };
 }

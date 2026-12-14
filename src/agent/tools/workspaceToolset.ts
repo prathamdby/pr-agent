@@ -228,6 +228,12 @@ function collectVerificationAllowedControlPaths(
   return allowed;
 }
 
+function isMissingPathError(error: unknown): boolean {
+  const code =
+    error != null && typeof error === "object" && "code" in error ? error.code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
+}
+
 async function isAllowedTriageSearchPath(
   root: string,
   realRoot: string,
@@ -239,8 +245,9 @@ async function isAllowedTriageSearchPath(
     const realCandidate = await realpath(assertWorkspacePath(root, path));
     if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
     return !isTriageControlPath(relative(realRoot, realCandidate));
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissingPathError(error) || error instanceof AppError) return false;
+    throw error;
   }
 }
 
@@ -260,8 +267,9 @@ async function isAllowedVerificationSearchPath(
     if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
     const realRel = normalizeVerificationPath(relative(realRoot, realCandidate));
     return realRel === normalized && allows(realRel);
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissingPathError(error) || error instanceof AppError) return false;
+    throw error;
   }
 }
 
@@ -309,8 +317,9 @@ async function resolveVerificationSearchPaths(
           try {
             if ((await realpath(dirFull)) !== expectedRealDir) return;
             entries = await readdir(dirFull, { withFileTypes: true });
-          } catch {
-            return;
+          } catch (error) {
+            if (isMissingPathError(error) || error instanceof AppError) return;
+            throw error;
           }
           const direntByName = new Map(entries.map((dirent) => [dirent.name, dirent]));
           for (const item of items) {

@@ -21,6 +21,8 @@ export type CappedTextOutput = {
   readonly content: string;
   readonly truncated: boolean;
   readonly returnedBytes: number;
+  readonly totalBytes?: number;
+  readonly overageBytes?: number;
   readonly truncationReason?: string;
 };
 
@@ -29,16 +31,19 @@ export function capTextOutput(
   maxBytes: number,
   truncationReason: string,
 ): CappedTextOutput {
-  const returnedBytes = Buffer.byteLength(text, "utf8");
-  if (returnedBytes <= maxBytes) return { content: text, truncated: false, returnedBytes };
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  if (totalBytes <= maxBytes) return { content: text, truncated: false, returnedBytes: totalBytes };
   const buf = Buffer.from(text, "utf8");
   let end = maxBytes;
   while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) end -= 1;
   const content = buf.subarray(0, end).toString("utf8");
+  const returnedBytes = Buffer.byteLength(content, "utf8");
   return {
     content,
     truncated: true,
-    returnedBytes: Buffer.byteLength(content, "utf8"),
+    returnedBytes,
+    totalBytes,
+    overageBytes: totalBytes - returnedBytes,
     truncationReason,
   };
 }

@@ -54,6 +54,10 @@ type ReviewThreadNode = {
   readonly diffSide?: unknown;
   readonly comments?: {
     readonly totalCount?: unknown;
+    readonly pageInfo?: {
+      readonly hasNextPage?: unknown;
+      readonly endCursor?: unknown;
+    };
     readonly nodes?: readonly {
       readonly fullDatabaseId?: unknown;
       readonly author?: unknown;
@@ -93,8 +97,23 @@ const REVIEW_THREAD_FIELDS = `
   diffSide
   comments(first: ${REVIEW_THREAD_COMMENT_PAGE}) {
     totalCount
+    pageInfo { hasNextPage endCursor }
     nodes { fullDatabaseId author { login } body createdAt updatedAt url }
   }
+`;
+
+const REVIEW_THREAD_COMMENTS_PAGE_QUERY = `
+query($threadId: ID!, $cursor: String) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: ${REVIEW_THREAD_COMMENT_PAGE}, after: $cursor) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes { fullDatabaseId author { login } body createdAt updatedAt url }
+      }
+    }
+  }
+}
 `;
 
 const REVIEW_THREADS_QUERY = `
@@ -156,16 +175,23 @@ function positiveLine(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-function threadSnapshot(thread: ReviewThreadNode): ReviewThreadSnapshot | null {
-  if (typeof thread.id !== "string" || typeof thread.isResolved !== "boolean") return null;
-  const nodes = thread.comments?.nodes;
-  if (!Array.isArray(nodes)) return null;
-  const comments: ReviewThreadSnapshotComment[] = [];
+type ParsedThreadSnapshot = {
+  readonly snapshot: ReviewThreadSnapshot;
+  readonly sawMalformedComment: boolean;
+  readonly totalCount: number | undefined;
+  readonly nextCommentsCursor: string | null;
+};
+
+function parseCommentNodes(
+  nodes: readonly unknown[],
+  comments: ReviewThreadSnapshotComment[],
+  allowDropFirst: boolean,
+): { readonly droppedRoot: boolean; readonly sawMalformedComment: boolean } {
   let sawMalformedComment = false;
   for (const [index, node] of nodes.entries()) {
     const databaseId = isRecord(node) ? fullDatabaseId(node.fullDatabaseId) : null;
-    if (databaseId == null) {
-      if (index === 0) return null;
+    if (!isRecord(node) || databaseId == null) {
+      if (!allowDropFirst && index === 0) return { droppedRoot: true, sawMalformedComment: true };
       sawMalformedComment = true;
       continue;
     }
@@ -180,35 +206,110 @@ function threadSnapshot(thread: ReviewThreadNode): ReviewThreadSnapshot | null {
       url: typeof node.url === "string" ? node.url : "",
     });
   }
+  return { droppedRoot: false, sawMalformedComment };
+}
+
+function parseThreadSnapshot(thread: ReviewThreadNode): ParsedThreadSnapshot | null {
+  if (typeof thread.id !== "string" || typeof thread.isResolved !== "boolean") return null;
+  const nodes = thread.comments?.nodes;
+  if (!Array.isArray(nodes)) return null;
+  const comments: ReviewThreadSnapshotComment[] = [];
+  const parsed = parseCommentNodes(nodes, comments, false);
+  if (parsed.droppedRoot) return null;
   const root = comments[0];
   if (root == null) return null;
-  const totalCount = thread.comments?.totalCount;
+  const totalCount =
+    typeof thread.comments?.totalCount === "number" ? thread.comments.totalCount : undefined;
+  const pageInfo = thread.comments?.pageInfo;
+  const nextCommentsCursor =
+    pageInfo?.hasNextPage === true && typeof pageInfo.endCursor === "string"
+      ? pageInfo.endCursor
+      : null;
   return {
-    threadNodeId: thread.id,
-    isResolved: thread.isResolved,
-    rootCommentId: root.databaseId,
-    path: typeof thread.path === "string" && thread.path.length > 0 ? thread.path : null,
-    line: positiveLine(thread.line),
-    startLine: positiveLine(thread.startLine),
-    originalLine: positiveLine(thread.originalLine),
-    originalStartLine: positiveLine(thread.originalStartLine),
-    isOutdated: thread.isOutdated === true,
-    diffSide: thread.diffSide === "LEFT" || thread.diffSide === "RIGHT" ? thread.diffSide : null,
-    comments,
-    commentsComplete:
-      !sawMalformedComment && typeof totalCount === "number" && totalCount <= comments.length,
+    snapshot: {
+      threadNodeId: thread.id,
+      isResolved: thread.isResolved,
+      rootCommentId: root.databaseId,
+      path: typeof thread.path === "string" && thread.path.length > 0 ? thread.path : null,
+      line: positiveLine(thread.line),
+      startLine: positiveLine(thread.startLine),
+      originalLine: positiveLine(thread.originalLine),
+      originalStartLine: positiveLine(thread.originalStartLine),
+      isOutdated: thread.isOutdated === true,
+      diffSide: thread.diffSide === "LEFT" || thread.diffSide === "RIGHT" ? thread.diffSide : null,
+      comments,
+      commentsComplete:
+        !parsed.sawMalformedComment &&
+        nextCommentsCursor == null &&
+        totalCount !== undefined &&
+        totalCount <= comments.length,
+    },
+    sawMalformedComment: parsed.sawMalformedComment,
+    totalCount,
+    nextCommentsCursor,
   };
 }
 
-function ingestThreadsPage(
+async function hydrateRemainingThreadComments(
+  octokit: ReturnType<typeof installationOctokit>,
+  parsed: ParsedThreadSnapshot,
+): Promise<ReviewThreadSnapshot> {
+  if (parsed.nextCommentsCursor == null) return parsed.snapshot;
+  const comments = [...parsed.snapshot.comments];
+  let cursor: string | null = parsed.nextCommentsCursor;
+  let sawMalformed = parsed.sawMalformedComment;
+  let totalCount = parsed.totalCount;
+  let pages = 1;
+  let reachedEnd = false;
+
+  while (cursor != null && pages < MAX_REVIEW_THREAD_PAGES) {
+    let response: unknown;
+    try {
+      response = await octokit.graphql(REVIEW_THREAD_COMMENTS_PAGE_QUERY, {
+        threadId: parsed.snapshot.threadNodeId,
+        cursor,
+      });
+    } catch {
+      break;
+    }
+    const node = isRecord(response) ? response.node : undefined;
+    const connection = isRecord(node) && isRecord(node.comments) ? node.comments : undefined;
+    const nodes = connection?.nodes;
+    if (!Array.isArray(nodes)) {
+      sawMalformed = true;
+      break;
+    }
+    pages += 1;
+    const next = parseCommentNodes(nodes, comments, true);
+    sawMalformed = sawMalformed || next.sawMalformedComment;
+    if (typeof connection?.totalCount === "number") totalCount = connection.totalCount;
+    const pageInfo = isRecord(connection?.pageInfo) ? connection.pageInfo : undefined;
+    if (pageInfo?.hasNextPage !== true) {
+      reachedEnd = true;
+      cursor = null;
+      break;
+    }
+    cursor = typeof pageInfo.endCursor === "string" ? pageInfo.endCursor : null;
+  }
+
+  return {
+    ...parsed.snapshot,
+    comments,
+    commentsComplete:
+      reachedEnd && !sawMalformed && (totalCount === undefined || totalCount <= comments.length),
+  };
+}
+
+async function ingestThreadsPage(
+  octokit: ReturnType<typeof installationOctokit>,
   page: ReviewThreadsPage,
   byRootCommentId: Map<number, ReviewThreadResolution>,
   threads: ReviewThreadSnapshot[],
-): {
+): Promise<{
   readonly hasNextPage: boolean;
   readonly endCursor: string | null;
   readonly sawMalformed: boolean;
-} {
+}> {
   const connection = page.repository?.pullRequest?.reviewThreads;
   if (connection == null) {
     return {
@@ -225,11 +326,12 @@ function ingestThreadsPage(
   }
 
   for (const thread of nodes ?? []) {
-    const snapshot = threadSnapshot(thread);
-    if (snapshot == null) {
+    const parsed = parseThreadSnapshot(thread);
+    if (parsed == null) {
       sawMalformed = true;
       continue;
     }
+    const snapshot = await hydrateRemainingThreadComments(octokit, parsed);
     byRootCommentId.set(snapshot.rootCommentId, {
       threadNodeId: snapshot.threadNodeId,
       isResolved: snapshot.isResolved,
@@ -313,7 +415,7 @@ export async function listReviewThreadResolution(
     }
 
     pageCount += 1;
-    const ingested = ingestThreadsPage(page, byRootCommentId, threads);
+    const ingested = await ingestThreadsPage(octokit, page, byRootCommentId, threads);
     sawMalformed = sawMalformed || ingested.sawMalformed;
     if (!ingested.hasNextPage) break;
     if (!ingested.endCursor) {
@@ -378,11 +480,11 @@ export async function getReviewThreadSnapshot(
   if (!isReviewThreadNode(node)) {
     throw new Error("reviewThread GraphQL returned a malformed node");
   }
-  const snapshot = threadSnapshot(node);
-  if (snapshot == null || snapshot.threadNodeId !== threadNodeId) {
+  const parsed = parseThreadSnapshot(node);
+  if (parsed == null || parsed.snapshot.threadNodeId !== threadNodeId) {
     throw new Error("reviewThread GraphQL returned a malformed thread");
   }
-  return snapshot;
+  return hydrateRemainingThreadComments(octokit, parsed);
 }
 
 export async function resolveReviewThread(

@@ -378,4 +378,35 @@ describe("compactAgentMessages overflow", () => {
     ).resolves.toBeTypeOf("object");
     expect(calls).toBe(1);
   });
+
+  it("scales compaction thresholds for smaller context windows (32k)", async () => {
+    let calls = 0;
+    const streamFn: StreamFn = () => {
+      calls += 1;
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        s.push({
+          type: "done",
+          reason: "stop",
+          message: assistantMessage([{ type: "text", text: "compact summary" }], "stop"),
+        });
+        s.end();
+      });
+      return s;
+    };
+    const messages: AgentMessage[] = [
+      userMessage("a".repeat(28_000)),
+      assistantMessage([{ type: "text", text: "b".repeat(28_000) }], "stop"),
+      userMessage("c".repeat(24_000)),
+      assistantMessage([{ type: "text", text: "d".repeat(24_000) }], "stop"),
+    ];
+    const compacted = await compactIfNeeded({
+      messages,
+      model: openAiModel(32_768),
+      streamFn,
+      thinkingCeiling: "off",
+    });
+    expect(compacted).toBeDefined();
+    expect(calls).toBe(1);
+  });
 });

@@ -895,6 +895,104 @@ describe("createPiSession terminal provider outcomes", () => {
     });
   });
 
+  it("rejects an unexpected provider aborted stopReason when neither session nor signal aborted", async () => {
+    runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
+      await emit({
+        type: "turn_end",
+        toolResults: [],
+        message: makeAssistant("", { stopReason: "aborted", errorMessage: "upstream reset" }),
+      });
+      return [];
+    });
+    const runnerSession = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "test",
+      tools: [],
+      executors: {},
+    });
+    await expect(runnerSession.send("hello", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "provider.request_failed",
+    });
+  });
+
+  it("rolls back orphaned multi-tool-call assistant messages when the loop throws mid-turn", async () => {
+    let sendCount = 0;
+    let secondSendMessages: Array<{ role: string }> = [];
+    runAgentLoop.mockImplementation(async (_prompts, context, _config, emit: LoopEmit) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        const assistant = {
+          ...makeAssistant("", { stopReason: "toolUse" }),
+          content: [
+            { type: "toolCall" as const, id: "c1", name: "readWorkspaceFile", arguments: {} },
+            { type: "toolCall" as const, id: "c2", name: "readWorkspaceFile", arguments: {} },
+          ],
+        };
+        await emit({
+          type: "turn_end",
+          toolResults: [
+            makeToolResult("c1", "readWorkspaceFile"),
+            makeToolResult("c2", "readWorkspaceFile"),
+          ],
+          message: assistant,
+        });
+        throw new Error("mid-turn transport failure");
+      }
+      secondSendMessages = context.messages.map((m: { role: string }) => ({ role: m.role }));
+      await emit({
+        type: "turn_end",
+        toolResults: [],
+        message: makeAssistant("clean recovery", { stopReason: "stop" }),
+      });
+      return [];
+    });
+    const runnerSession = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "test",
+      tools: [],
+      executors: {},
+    });
+    await expect(runnerSession.send("first", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "provider.request_failed",
+    });
+    await expect(runnerSession.send("second", ASK_SEND_OPTS)).resolves.toMatchObject({
+      text: "clean recovery",
+    });
+    expect(secondSendMessages).toEqual([{ role: "system" }]);
+  });
+
+  it("drops trailing error assistant message after a non-retryable failure", async () => {
+    let sendCount = 0;
+    let secondSendRoles: string[] = [];
+    runAgentLoop.mockImplementation(async (_prompts, context, _config, emit: LoopEmit) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        await emit(makeProviderErrorTurn("400 invalid_request_error"));
+        return [];
+      }
+      secondSendRoles = context.messages.map((m: { role: string }) => m.role);
+      await emit({
+        type: "turn_end",
+        toolResults: [],
+        message: makeAssistant("recovered", { stopReason: "stop" }),
+      });
+      return [];
+    });
+    const runnerSession = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "test",
+      tools: [],
+      executors: {},
+    });
+    await expect(runnerSession.send("first", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "provider.request_failed",
+    });
+    await expect(runnerSession.send("second", ASK_SEND_OPTS)).resolves.toMatchObject({
+      text: "recovered",
+    });
+    expect(secondSendRoles).not.toContain("assistant");
+  });
+
   it("keeps usage from error turns when the send later fails", async () => {
     const events: Array<{ kind: string }> = [];
     runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
@@ -1113,7 +1211,7 @@ describe("createPiSession prompt cache identity", () => {
     expect(events.at(-1)?.type).toBe("error");
     expect(result).toMatchObject({
       stopReason: "error",
-      errorMessage: "Tool call arguments exceeded 65536 characters",
+      errorMessage: "Tool call arguments exceeded 65536 characters (got 65549, over by 13)",
     });
     expect(warn).toHaveBeenCalledWith("tool_call_arguments_exceeded", {
       provider: "openai",

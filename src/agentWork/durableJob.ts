@@ -7,7 +7,11 @@ import {
   DEFERRED_HEAD_SHA,
   GITHUB_REACTION_MINUS_ONE,
   GITHUB_REACTION_PLUS_ONE,
+  ASK_QUEUE,
+  DESCRIPTION_QUEUE,
   REVIEW_QUEUE,
+  TRIAGE_QUEUE,
+  VERIFICATION_QUEUE,
   type GithubReactionContent,
 } from "../settings/index.ts";
 import {
@@ -407,6 +411,26 @@ export async function recordLostRunningTerminal(
   }
 }
 
+const WORK_TYPE_QUEUES: Readonly<Record<WorkType, string>> = {
+  review: REVIEW_QUEUE,
+  description: DESCRIPTION_QUEUE,
+  ask: ASK_QUEUE,
+  triage: TRIAGE_QUEUE,
+  verification: VERIFICATION_QUEUE,
+};
+
+function isFeatureDisabled(features: Config["features"], type: WorkType): boolean {
+  if (type === "description") return features.describe === "off";
+  if (type === "ask") return features.ask === "off";
+  if (type === "triage") return features.triage === "off";
+  if (type === "verification") return features.verification === "off";
+  return false;
+}
+
+function queueForWorkType(type: WorkType): string {
+  return WORK_TYPE_QUEUES[type];
+}
+
 export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpec<T>) {
   type TypedItem = Extract<AgentWorkItem, { type: T }>;
   type TypedCore = Extract<AgentWorkItemCore, { type: T }>;
@@ -589,6 +613,11 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     }
   }
 
+  if (isFeatureDisabled(spec.cfg.features, spec.type)) {
+    const policyReady = await assignInstallationPolicyForCancel(core, jobSignal);
+    await markCancelledAndInvokeHook(core, "feature_disabled", undefined, policyReady);
+    return;
+  }
   if (await shouldSkipWork(spec.pool, core)) {
     const policyReady = await assignInstallationPolicyForCancel(core, jobSignal);
     await markCancelledAndInvokeHook(core, "skipped_before_claim", undefined, policyReady);
@@ -1097,30 +1126,27 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         });
         return;
       }
-      if (spec.type === "review") {
-        const circuit = await getSharedRateLimitCircuit(spec.pool, item.installationId);
-        if (circuit && circuit.openUntil.getTime() > Date.now()) {
-          const deferred = new AppError({
-            domain: "github",
-            kind: "preflight_unavailable",
-            message: "GitHub installation access check deferred by the shared rate-limit circuit",
+      const circuit = await getSharedRateLimitCircuit(spec.pool, item.installationId);
+      if (circuit && circuit.openUntil.getTime() > Date.now()) {
+        const deferred = new AppError({
+          domain: "github",
+          kind: "preflight_unavailable",
+          message: "GitHub installation access check deferred by the shared rate-limit circuit",
+        });
+        if (await opened.mark.retrying(item.id, deferred)) {
+          await armLeaseWatchdogHop(spec.boss, {
+            queue: spec.prActorLease?.queue ?? queueForWorkType(spec.type),
+            data: { workItemId: item.id },
+            singletonKey: item.id,
+            deferSeconds: Math.max(1, Math.ceil((circuit.openUntil.getTime() - Date.now()) / 1000)),
+            groupId: installationGroupId(item.installationId),
+            workItemId: item.id,
+            onSendFailure: "throw",
           });
-          if (await opened.mark.retrying(item.id, deferred)) {
-            await armLeaseWatchdogHop(spec.boss, {
-              queue: spec.prActorLease?.queue ?? REVIEW_QUEUE,
-              data: { workItemId: item.id },
-              singletonKey: item.id,
-              deferSeconds: Math.max(
-                1,
-                Math.ceil((circuit.openUntil.getTime() - Date.now()) / 1000),
-              ),
-              groupId: installationGroupId(item.installationId),
-              workItemId: item.id,
-              onSendFailure: "throw",
-            });
-          }
-          return;
         }
+        return;
+      }
+      if (spec.type === "review") {
         await assignInstallationPolicy(item, executionSignal);
         const observation = reviewCapabilities?.observation;
         const observedEssentialAccess =

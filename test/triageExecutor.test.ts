@@ -1375,11 +1375,18 @@ describe("triage work definition", () => {
 
   it("bulk without a preview refuses report-only and never checks out", async () => {
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
-    mocks.latest.mockResolvedValue(null);
+    mocks.withoutNewer.mockResolvedValue(null);
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(null);
 
     await runExecution();
 
+    expect(mocks.withoutNewer).toHaveBeenCalledWith(
+      pool,
+      expect.any(String),
+      expect.any(String),
+      "triage_preview",
+      "triage_report",
+    );
     expect(mocks.publishTriageReportOnly).toHaveBeenCalledWith(
       expect.objectContaining({
         body: expect.stringContaining(TRIAGE_BULK_REQUIRES_PREVIEW),
@@ -1391,7 +1398,7 @@ describe("triage work definition", () => {
 
   it("bulk with a preview for another headSha refuses", async () => {
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
-    mocks.latest.mockResolvedValue(storedPreview({ headSha: "b".repeat(40) }));
+    mocks.withoutNewer.mockResolvedValue(storedPreview({ headSha: "b".repeat(40) }));
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(
       storedPreview({ headSha: "b".repeat(40) }),
     );
@@ -1441,7 +1448,7 @@ describe("triage work definition", () => {
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(
       storedPreview({ threadRootCommentIds: [1, 2] }),
     );
-    mocks.latest.mockResolvedValue(storedPreview({ threadRootCommentIds: [1, 2] }));
+    mocks.withoutNewer.mockResolvedValueOnce(storedPreview({ threadRootCommentIds: [1, 2] }));
 
     await runExecution();
 
@@ -1457,7 +1464,7 @@ describe("triage work definition", () => {
   it("bulk happy path calls publishTriage", async () => {
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(storedPreview());
-    mocks.latest.mockResolvedValue(storedPreview());
+    mocks.withoutNewer.mockResolvedValueOnce(storedPreview());
 
     await runExecution();
 
@@ -1472,7 +1479,7 @@ describe("triage work definition", () => {
     mocks.done.mockResolvedValue(true);
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(storedPreview());
-    mocks.latest.mockResolvedValue(storedPreview());
+    mocks.withoutNewer.mockResolvedValueOnce(storedPreview());
 
     await runExecution();
 

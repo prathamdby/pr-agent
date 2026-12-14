@@ -101,6 +101,7 @@ describe("buildTriageWorkspaceTools", () => {
       reason: "matches_head",
       diff: "",
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     await executors.editWorkspaceFile({
       path: "src/app.ts",
       oldText: "const value = 1;",
@@ -181,8 +182,33 @@ describe("buildTriageWorkspaceTools", () => {
     ).rejects.toMatchObject({ code: "triage.control_path_blocked" });
   });
 
+  it("rejects edit before the file has been read via readWorkspaceFile", async () => {
+    const { executors } = await setup();
+    await expect(
+      executors.editWorkspaceFile({
+        path: "src/app.ts",
+        oldText: "const value = 1;",
+        newText: "const value = 2;",
+      }),
+    ).rejects.toMatchObject({ code: "triage.file_not_read" });
+  });
+
+  it("rejects edit when the file changed on disk since it was last read", async () => {
+    const { root, executors } = await setup();
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
+    await writeFile(join(root, "src/app.ts"), "const value = 1;\nconst external = true;\n");
+    await expect(
+      executors.editWorkspaceFile({
+        path: "src/app.ts",
+        oldText: "const value = 1;",
+        newText: "const value = 2;",
+      }),
+    ).rejects.toMatchObject({ code: "triage.file_changed_since_read" });
+  });
+
   it("rejects edit when oldText is missing", async () => {
     const { executors } = await setup();
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     await expect(
       executors.editWorkspaceFile({
         path: "src/app.ts",
@@ -199,6 +225,7 @@ describe("buildTriageWorkspaceTools", () => {
         "package.json": "{}\n",
       },
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     await expect(
       executors.editWorkspaceFile({
         path: "src/app.ts",
@@ -210,6 +237,7 @@ describe("buildTriageWorkspaceTools", () => {
 
   it("edits an implicated file when oldText is unique", async () => {
     const { root, executors } = await setup();
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     const out = await executors.editWorkspaceFile({
       path: "src/app.ts",
       oldText: "const value = 1;",
@@ -223,6 +251,7 @@ describe("buildTriageWorkspaceTools", () => {
     const { root, executors } = await setup({
       files: { "src/app.ts": 'const msg = "OLD";\n' },
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     const newText = 'const msg = "$1 $$ $& $` $\'";';
     const out = await executors.editWorkspaceFile({
       path: "src/app.ts",
@@ -237,6 +266,7 @@ describe("buildTriageWorkspaceTools", () => {
     const { root, executors } = await setup({
       files: { "src/app.ts": "const value = 1;\r\nconst other = 3;\r\n" },
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     const out = await executors.editWorkspaceFile({
       path: "src/app.ts",
       oldText: "const value = 1;\nconst other = 3;",
@@ -252,6 +282,7 @@ describe("buildTriageWorkspaceTools", () => {
     const { root, executors } = await setup({
       files: { "src/app.ts": "alpha\r\nbeta\ngamma\r\n" },
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     const out = await executors.editWorkspaceFile({
       path: "src/app.ts",
       oldText: "alpha\nbeta",
@@ -265,6 +296,7 @@ describe("buildTriageWorkspaceTools", () => {
     const { root, executors } = await setup({
       files: { "src/app.ts": "alpha\r\nbeta\r\ngamma\r\n" },
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     const out = await executors.editWorkspaceFile({
       path: "src/app.ts",
       oldText: "alpha\nbeta",
@@ -280,6 +312,7 @@ describe("buildTriageWorkspaceTools", () => {
     const { root, executors } = await setup({
       files: { "src/app.ts": "\uFEFFconst value = 1;\n" },
     });
+    await executors.readWorkspaceFile({ path: "src/app.ts" });
     const out = await executors.editWorkspaceFile({
       path: "src/app.ts",
       oldText: "const value = 1;",

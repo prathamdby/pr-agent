@@ -419,6 +419,7 @@ async function postSlashReply(
       pull_number: target.prNumber,
       comment_id: target.inReplyToCommentId,
       body,
+      ...(firstOperationIntentMarker(body) === undefined ? {} : { request: { retries: 0 } }),
     });
     return { commentId: data.id };
   }

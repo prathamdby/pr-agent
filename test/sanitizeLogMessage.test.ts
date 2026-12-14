@@ -59,6 +59,17 @@ describe("sanitizeLogMessage", () => {
     },
   );
 
+  it("redacts context-qualified verification and OTP codes without redacting PR numbers", async () => {
+    const { redactOutboundSecrets } = await import("../src/security/redact.ts");
+    const out = redactOutboundSecrets(
+      "Use verification code: 482910 for PR #482910 and PR 123456; OTP=987654",
+    );
+    expect(out).not.toContain("482910 for");
+    expect(out).not.toContain("987654");
+    expect(out).toContain("PR #482910");
+    expect(out).toContain("PR 123456");
+  });
+
   it("redacts Authorization headers", () => {
     expect(sanitizeLogMessage("Authorization: Bearer xyz")).toBe("[redacted]");
     expect(sanitizeLogMessage("Authorization: Token abc123")).toBe("[redacted]");

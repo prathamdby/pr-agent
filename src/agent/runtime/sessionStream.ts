@@ -94,10 +94,11 @@ export function guardToolCallArguments(params: {
   const registeredName = (tool: ToolCall | undefined) =>
     tool && params.toolNames.has(tool.name) ? tool.name : undefined;
   const cutOff = (toolName: string | undefined, size: ArgumentSize, usage: Usage) => {
+    const overBy = size.chars - SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS;
     const error = new AppError({
       domain: "provider",
       kind: "tool_call_arguments_exceeded",
-      message: `Tool call arguments exceeded ${SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS} characters`,
+      message: `Tool call arguments exceeded ${SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS} characters (got ${size.chars}, over by ${overBy})`,
     });
     const message = params.failure(error, { ...usage, cost: { ...usage.cost } });
     localFailures.set(message, error);

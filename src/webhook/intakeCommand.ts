@@ -142,7 +142,13 @@ export function toIntakeCommand(
       if (cfg.features.verification !== "auto") {
         return ignored("ignored_verification_not_auto");
       }
-      const { installation, repository, pull_request: pr, action, thread } = event.data;
+      const { installation, repository, pull_request: pr, action, thread, sender } = event.data;
+      if (
+        sender != null &&
+        (sender.type?.toLowerCase() === "bot" || (bot != null && sender.id === bot.userId))
+      ) {
+        return ignored("ignored_bot_thread_action");
+      }
       const rootCommentId = thread?.comments?.[0]?.id;
       return {
         kind: "verification_reply",
