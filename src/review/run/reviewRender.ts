@@ -936,7 +936,7 @@ export function formatReviewCoverageStatus(coverage: ReviewActionLineCoverage): 
   return unjudgedText.length > 0 ? `${base}, ${unjudgedText}` : base;
 }
 
-function formatFindingCountClause(openCount: number, blockingCount: number): string {
+export function formatFindingCountClause(openCount: number, blockingCount: number): string {
   if (openCount === 0) return "No findings, ready to merge";
   if (blockingCount === 0) {
     return openCount === 1

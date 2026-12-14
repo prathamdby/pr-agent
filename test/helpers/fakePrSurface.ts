@@ -72,6 +72,7 @@ export type FakePrSurfaceEvent =
   | { readonly kind: "listInlineReviewThreads" }
   | { readonly kind: "getReviewThread"; readonly threadNodeId: string }
   | { readonly kind: "resolveInlineReviewThread"; readonly threadId: string }
+  | { readonly kind: "unresolveInlineReviewThread"; readonly threadId: string }
   | { readonly kind: "listChangedFiles"; readonly caps: ListPullRequestFilesLimits }
   | { readonly kind: "listCommitCompareFiles"; readonly base: string; readonly head: string }
   | { readonly kind: "getLabels" }
@@ -705,6 +706,15 @@ export function createFakePrSurface(
       for (const [rootId, thread] of threads) {
         if (thread.threadNodeId === threadId) {
           threads.set(rootId, { ...thread, isResolved: true });
+        }
+      }
+    },
+
+    async unresolveInlineReviewThread(threadId) {
+      events.push({ kind: "unresolveInlineReviewThread", threadId });
+      for (const [rootId, thread] of threads) {
+        if (thread.threadNodeId === threadId) {
+          threads.set(rootId, { ...thread, isResolved: false });
         }
       }
     },

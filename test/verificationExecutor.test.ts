@@ -841,7 +841,7 @@ describe("verification work definition", () => {
     expect(controls.events).toContainEqual(
       expect.objectContaining({
         kind: "editComment",
-        body: expect.stringContaining("> No blocking findings remain."),
+        body: expect.stringContaining("> No findings, ready to merge."),
       }),
     );
   });
@@ -1670,6 +1670,78 @@ describe("verification work definition", () => {
       truncated
         ? { kind: "completed", degradation: ["compare_files_truncated"] }
         : { kind: "completed" },
+    );
+  });
+
+  it("keeps an open thread when targetThreadCommentIds matches its verification stub", async () => {
+    seedBotFindingThreads([
+      { ...findingThread(1, { path: "src/app.ts" }), verificationStubCommentId: 50 },
+      findingThread(2, { path: "src/other.ts" }),
+      findingThread(3, { path: "src/resolved.ts" }),
+    ]);
+    durablePrSurfaceControls().setThreads(
+      new Map([
+        [1, { threadNodeId: "PRRT_1", isResolved: false }],
+        [2, { threadNodeId: "PRRT_2", isResolved: false }],
+        [3, { threadNodeId: "PRRT_3", isResolved: true }],
+      ]),
+    );
+    configureExecution(async (spec) => {
+      await spec.execute(
+        item({ payload: { repositorySizeKb: 100, targetThreadCommentIds: [50] } }),
+        createDurableExecutionContext({
+          pool,
+          item: item({ payload: { repositorySizeKb: 100, targetThreadCommentIds: [50] } }),
+          prSurface: fakeDurablePrSurface(),
+          headSha: "a".repeat(40),
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: new AbortController().signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      );
+    });
+
+    await runExecution();
+
+    expect(mocks.runVerification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inventory: [
+          expect.objectContaining({ rootCommentId: 1 }),
+          expect.objectContaining({ rootCommentId: 3 }),
+        ],
+      }),
+    );
+  });
+
+  it("carries once-cadence verdict with SHA suffix and stays fail-closed under every_push", async () => {
+    const carriedSha = "b".repeat(40);
+    const controls = durablePrSurfaceControls();
+    mocks.getLatestReviewVerdictState.mockResolvedValue({
+      checkRunIdForHead: null,
+      outcome: "complete_published",
+      carriedFromHeadSha: carriedSha,
+    });
+
+    await runExecution();
+
+    expect(mocks.getLatestReviewVerdictState).toHaveBeenCalledWith(
+      pool,
+      expect.any(String),
+      "a".repeat(40),
+      { allowCrossHeadCarry: true },
+    );
+    expect(controls.events).toContainEqual(
+      expect.objectContaining({
+        kind: "startReviewCheck",
+        headSha: "a".repeat(40),
+        summary: expect.stringContaining(carriedSha.slice(0, 7)),
+      }),
+    );
+    expect(controls.events).toContainEqual(
+      expect.objectContaining({ kind: "finishReviewCheck", conclusion: "success" }),
     );
   });
 

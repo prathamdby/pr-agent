@@ -209,6 +209,12 @@ export function createVerificationWorkExecution({
           ? candidateThreads
           : candidateThreads.filter((thread) => {
               if (targetIds.has(thread.rootCommentId)) return true;
+              if (
+                thread.verificationStubCommentId != null &&
+                targetIds.has(thread.verificationStubCommentId)
+              ) {
+                return true;
+              }
               if (thread.objections?.some((o) => targetIds.has(o.commentId))) return true;
               const isResolved =
                 resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved === true;

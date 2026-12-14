@@ -621,6 +621,175 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     },
   );
 
+  it("appends later targetThreadCommentIds when coalescing scoped verification and keeps unscoped unscoped", async () => {
+    const ref = makePrRef();
+    const cfg = makeTestConfig({
+      features: { ...intakeCfg.features, review: "manual", describe: "off", verification: "auto" },
+    });
+    const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      {
+        kind: "verification_reply",
+        headers: headers("created", randomUUID()),
+        installationId: ref.installationId,
+        owner: ref.owner,
+        repo: ref.repo,
+        prNumber: ref.prNumber,
+        triggerKind: "thread_reply",
+        targetThreadCommentId: 11,
+      },
+      intakeLog(),
+    );
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      {
+        kind: "verification_reply",
+        headers: headers("created", randomUUID()),
+        installationId: ref.installationId,
+        owner: ref.owner,
+        repo: ref.repo,
+        prNumber: ref.prNumber,
+        triggerKind: "thread_reply",
+        targetThreadCommentId: 22,
+      },
+      intakeLog(),
+    );
+    const scoped = await pool.query<{ payload: { targetThreadCommentIds?: number[] } }>(
+      "SELECT payload FROM agent_work_items WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+    expect(scoped.rows).toHaveLength(1);
+    expect(scoped.rows[0]?.payload.targetThreadCommentIds).toEqual(
+      expect.arrayContaining([11, 22]),
+    );
+    await pool.query(
+      "UPDATE agent_work_items SET payload = payload - 'targetThreadCommentIds' WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      {
+        kind: "verification_reply",
+        headers: headers("created", randomUUID()),
+        installationId: ref.installationId,
+        owner: ref.owner,
+        repo: ref.repo,
+        prNumber: ref.prNumber,
+        triggerKind: "thread_reply",
+        targetThreadCommentId: 33,
+      },
+      intakeLog(),
+    );
+    const unscoped = await pool.query<{ payload: { targetThreadCommentIds?: number[] } }>(
+      "SELECT payload FROM agent_work_items WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+    expect(unscoped.rows).toHaveLength(1);
+    expect(unscoped.rows[0]?.payload.targetThreadCommentIds).toBeUndefined();
+  });
+
+  it("drops the seventh auto reply inside the window while still admitting unresolve and push", async () => {
+    const ref = makePrRef();
+    const cfg = makeTestConfig({
+      features: { ...intakeCfg.features, review: "manual", describe: "off", verification: "auto" },
+    });
+    const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
+    for (let i = 0; i < 6; i += 1) {
+      await runDelivery(
+        pool,
+        boss,
+        cfg,
+        {
+          kind: "verification_reply",
+          headers: headers("created", randomUUID()),
+          installationId: ref.installationId,
+          owner: ref.owner,
+          repo: ref.repo,
+          prNumber: ref.prNumber,
+          triggerKind: "thread_reply",
+          targetThreadCommentId: 100 + i,
+        },
+        intakeLog(),
+      );
+      await pool.query(
+        "UPDATE agent_work_items SET status = 'completed' WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+        [resourceKey],
+      );
+    }
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      {
+        kind: "verification_reply",
+        headers: headers("created", randomUUID()),
+        installationId: ref.installationId,
+        owner: ref.owner,
+        repo: ref.repo,
+        prNumber: ref.prNumber,
+        triggerKind: "thread_reply",
+        targetThreadCommentId: 107,
+      },
+      intakeLog(),
+    );
+    const afterSeventh = await pool.query<{ id: string }>(
+      "SELECT id FROM agent_work_items WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+    expect(afterSeventh.rows).toHaveLength(0);
+
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      {
+        kind: "verification_reply",
+        headers: headers("unresolved", randomUUID()),
+        installationId: ref.installationId,
+        owner: ref.owner,
+        repo: ref.repo,
+        prNumber: ref.prNumber,
+        triggerKind: "thread_unresolved",
+        targetThreadCommentId: 108,
+      },
+      intakeLog(),
+    );
+    const afterUnresolve = await pool.query<{ id: string }>(
+      "SELECT id FROM agent_work_items WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+    expect(afterUnresolve.rows).toHaveLength(1);
+    await pool.query(
+      "UPDATE agent_work_items SET status = 'completed' WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+
+    await runDelivery(
+      pool,
+      boss,
+      cfg,
+      {
+        kind: "pull_request",
+        headers: headers("synchronize", randomUUID()),
+        action: "synchronize",
+        ref: { ...ref, headSha: "b".repeat(40) },
+      },
+      intakeLog(),
+    );
+    const afterPush = await pool.query<{ id: string }>(
+      "SELECT id FROM agent_work_items WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
+      [resourceKey],
+    );
+    expect(afterPush.rows).toHaveLength(1);
+  });
+
   it("keeps one queued verification for replies and queues one more behind a running verification", async () => {
     const ref = makePrRef();
     const cfg = makeTestConfig({

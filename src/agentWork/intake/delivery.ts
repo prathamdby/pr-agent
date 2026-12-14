@@ -1041,12 +1041,18 @@ export async function runDelivery(
               },
             ];
           } else {
-            const recentCount = await countRecentAutoReplyVerifications(
-              client,
-              resourceKey,
-              VERIFICATION_AUTO_REPLY_WINDOW_MINUTES,
-            );
-            if (recentCount >= VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW) {
+            const recentCount =
+              triggerKind === "thread_reply"
+                ? await countRecentAutoReplyVerifications(
+                    client,
+                    resourceKey,
+                    VERIFICATION_AUTO_REPLY_WINDOW_MINUTES,
+                  )
+                : 0;
+            if (
+              triggerKind === "thread_reply" &&
+              recentCount >= VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW
+            ) {
               events = [
                 {
                   name: "ignored_verification_reply_rate_limited",

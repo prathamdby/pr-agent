@@ -20,6 +20,7 @@ import {
 import { threadMutationLock } from "../review/findingMarker.ts";
 import type { ReviewCoverage } from "../review/orchestrator/orchestratorTypes.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
+import { formatFindingCountClause } from "../review/run/reviewRender.ts";
 import { isCheckFailingSeverity } from "../review/reviewSchema.ts";
 import {
   checkRunFindingsSummary,
@@ -990,17 +991,31 @@ export function receiptBackedVerificationCheck(
   };
 }
 
-const SUMMARY_BLOCKING_LINE_RE = /^> \d+ findings? blocks? merge\./m;
+const SUMMARY_ACTION_CLAUSE_RE =
+  /^(> )(?:No findings, ready to merge|\d+ open findings?, none blocks? merge|\d+ of \d+ open findings block merge|\d+ findings? blocks? merge|No blocking findings remain)(?=[.,!?\s]|$)/m;
 
-function refreshSummaryCommentVerdictBanner(body: string, blockingCount: number): string | null {
-  if (blockingCount === 0 && SUMMARY_BLOCKING_LINE_RE.test(body)) {
-    return body.replace(SUMMARY_BLOCKING_LINE_RE, "> No blocking findings remain.");
+function countOpenInventoryFindings(
+  inventory: FindingInventory,
+  resolutionDeniedRootCommentIds: ReadonlySet<number>,
+): number {
+  let openCount = 0;
+  for (const finding of [...inventory.findings.values(), ...inventory.sameIdCopies]) {
+    if (!isTrustedResolvedThread(finding, resolutionDeniedRootCommentIds)) {
+      openCount += 1;
+    }
   }
-  if (blockingCount > 0 && /^> No blocking findings remain\./m.test(body)) {
-    const noun = blockingCount === 1 ? "finding blocks" : "findings block";
-    return body.replace(/^> No blocking findings remain\./m, `> ${blockingCount} ${noun} merge.`);
-  }
-  return null;
+  return openCount;
+}
+
+function refreshSummaryCommentVerdictBanner(
+  body: string,
+  openCount: number,
+  blockingCount: number,
+): string | null {
+  if (!SUMMARY_ACTION_CLAUSE_RE.test(body)) return null;
+  const replacement = formatFindingCountClause(openCount, blockingCount);
+  const updated = body.replace(SUMMARY_ACTION_CLAUSE_RE, `$1${replacement}`);
+  return updated !== body ? updated : null;
 }
 
 export async function refreshReviewVerdictAfterVerification(params: {
@@ -1115,9 +1130,31 @@ export async function refreshReviewVerdictAfterVerification(params: {
         hasAccess(prSurface, "checksWrite")
       ) {
         try {
-          const checkRunId =
-            latestReview.checkRunIdForHead ??
-            (await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary)).id;
+          let checkRunId = latestReview.checkRunIdForHead;
+          if (checkRunId == null) {
+            checkRunId = (
+              await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary)
+            ).id;
+            if (typeof pool.query === "function") {
+              await recordReviewCheckRun(pool, {
+                workItemId,
+                resourceKey,
+                reviewLens: "review",
+                githubId: checkRunId,
+                leaseEpoch: params.leaseEpoch,
+                detail: {
+                  status: "completed",
+                  headSha: params.headSha,
+                  name: reviewCheckRunName(),
+                  externalId: workItemId,
+                  selectedOwnVerdict: {
+                    conclusion,
+                    summary: checkSummary,
+                  },
+                },
+              });
+            }
+          }
           await prSurface.finishReviewCheck({
             checkRunId,
             conclusion,
@@ -1157,8 +1194,10 @@ export async function refreshReviewVerdictAfterVerification(params: {
       try {
         const summaryComment = await prSurface.findProgressComment(REVIEW_SUMMARY_SENTINEL);
         if (summaryComment?.body != null) {
+          const openCount = countOpenInventoryFindings(inventory, deniedRootIds);
           const updated = refreshSummaryCommentVerdictBanner(
             summaryComment.body,
+            openCount,
             check.blockingCount,
           );
           if (updated != null && updated !== summaryComment.body) {

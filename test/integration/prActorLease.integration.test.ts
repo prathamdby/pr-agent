@@ -1037,6 +1037,25 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         conclusion: "success",
       }),
     );
+    const secondVerificationWorkId = await insertRunningWorkItem(resourceKey);
+    await pool.query("UPDATE agent_work_items SET type = 'verification' WHERE id = $1", [
+      secondVerificationWorkId,
+    ]);
+    await refreshReviewVerdictAfterVerification({
+      cfg: {
+        ...cfg,
+        features: { ...cfg.features, review: "approval", reviewCadence: "once" },
+      },
+      pool,
+      prSurface: fake.surface,
+      workItemId: secondVerificationWorkId,
+      resourceKey,
+      headSha: h2,
+      leaseEpoch: null,
+      canPublish: async () => true,
+      degradation: [],
+    });
+    expect(fake.controls.events.filter((e) => e.kind === "startReviewCheck")).toHaveLength(1);
   });
 
   it.each(["dismiss-create", "dismiss-edit", "fixed-edit"])(
