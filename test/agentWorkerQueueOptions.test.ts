@@ -30,4 +30,43 @@ describe("retentionQueueWorkOptions", () => {
     await Promise.all([first, second]);
     expect(secondStarted).toBe(true);
   });
+
+  it("createConcurrencyGate hands the released slot directly to the queued waiter without admitting a concurrent arrival", async () => {
+    const gate = createConcurrencyGate(1);
+    let releaseFirst!: () => void;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const track = async (work: () => Promise<void>) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await work();
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    const first = gate.run(() =>
+      track(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          }),
+      ),
+    );
+    const second = gate.run(() =>
+      track(async () => {
+        await Promise.resolve();
+      }),
+    );
+    await Promise.resolve();
+    releaseFirst();
+    await first;
+    const third = gate.run(() =>
+      track(async () => {
+        await Promise.resolve();
+      }),
+    );
+    await Promise.all([second, third]);
+    expect(maxInFlight).toBe(1);
+  });
 });

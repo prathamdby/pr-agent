@@ -369,6 +369,6 @@ accepted intents. A lost lease epoch stops writes and publication. Leftover
 `review_run_artifacts` rows are not recovery authority. Publish records and
 operation intents remain the live recovery path.
 
-Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` does not stop a job that is already queued. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Pull requests: write.
+Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` cancels queued verification when a worker picks it up so the job does not run. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Pull requests: write.
 
 For a permission-check rollback, stop the workers, restore the previous image, and keep the tables, the saved verdicts, and the publish receipts. The previous image does not keep the new safeguards. The two-second limit applies only to the permission check before a review, not to ordinary pull request reads.

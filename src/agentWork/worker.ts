@@ -199,12 +199,14 @@ export function createConcurrencyGate(limit: number): {
     await new Promise<void>((resolve) => {
       waiters.push(resolve);
     });
-    active += 1;
   };
   const release = () => {
-    active -= 1;
     const next = waiters.shift();
-    if (next) next();
+    if (next) {
+      next();
+      return;
+    }
+    active -= 1;
   };
   return {
     async run<R>(fn: () => Promise<R>): Promise<R> {

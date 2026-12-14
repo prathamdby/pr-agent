@@ -36,7 +36,13 @@ import {
   type DurableJobSpec,
 } from "../src/agentWork/durableJob.ts";
 import type { AgentWorkItem } from "../src/agentWork/types.ts";
-import { makeAskWorkItem, makeReviewWorkItem } from "./helpers/agentWorkItems.ts";
+import {
+  makeAskWorkItem,
+  makeDescriptionWorkItem,
+  makeReviewWorkItem,
+  makeTriageWorkItem,
+  makeVerificationWorkItem,
+} from "./helpers/agentWorkItems.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { DEFERRED_HEAD_SHA } from "../src/settings/index.ts";
 import { coreOf } from "./helpers/executorDurableHarness.ts";
@@ -380,6 +386,130 @@ describe("runDurableWorkItem", () => {
     expect(execute).not.toHaveBeenCalled();
     expect(repo.beginWorkAttempt).not.toHaveBeenCalled();
     expect(repo.markWorkCancelled).toHaveBeenCalledWith(pool, ask.id, null);
+  });
+
+  it.each([
+    {
+      label: "triage",
+      run: (execute: () => Promise<DurableExecutionResult>) => {
+        const running = makeTriageWorkItem({ status: "running" });
+        mockFetchedItem(running);
+        vi.mocked(prActorLease.acquirePrActorLease).mockResolvedValue({
+          acquired: false,
+          heldByWorkItemId: running.id,
+          leaseEpoch: 4,
+        });
+        const disabledCfg = makeTestConfig({ features: { triage: "off" } });
+        return runDurableWorkItem({
+          contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).triage
+            .contextPolicy,
+          cfg: disabledCfg,
+          pool,
+          boss,
+          job: makeJob(),
+          type: "triage",
+          prActorLease: { queue: "agent-work-triage" },
+          resolveHeadSha: async () => ({ headSha: "x" }),
+          runtime: createDurableRuntime({
+            installationSurface,
+            transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
+          }),
+          execute,
+        });
+      },
+    },
+    {
+      label: "description",
+      run: (execute: () => Promise<DurableExecutionResult>) => {
+        const running = makeDescriptionWorkItem({ status: "running" });
+        mockFetchedItem(running);
+        vi.mocked(prActorLease.acquirePrActorLease).mockResolvedValue({
+          acquired: false,
+          heldByWorkItemId: running.id,
+          leaseEpoch: 4,
+        });
+        const disabledCfg = makeTestConfig({ features: { describe: "off" } });
+        return runDurableWorkItem({
+          contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).description
+            .contextPolicy,
+          cfg: disabledCfg,
+          pool,
+          boss,
+          job: makeJob(),
+          type: "description",
+          prActorLease: { queue: "agent-work-description" },
+          resolveHeadSha: async () => ({ headSha: "x" }),
+          runtime: createDurableRuntime({
+            installationSurface,
+            transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
+          }),
+          execute,
+        });
+      },
+    },
+    {
+      label: "verification",
+      run: (execute: () => Promise<DurableExecutionResult>) => {
+        const running = makeVerificationWorkItem({ status: "running" });
+        mockFetchedItem(running);
+        vi.mocked(prActorLease.acquirePrActorLease).mockResolvedValue({
+          acquired: false,
+          heldByWorkItemId: running.id,
+          leaseEpoch: 4,
+        });
+        const disabledCfg = makeTestConfig({ features: { verification: "off" } });
+        return runDurableWorkItem({
+          contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).verification
+            .contextPolicy,
+          cfg: disabledCfg,
+          pool,
+          boss,
+          job: makeJob(),
+          type: "verification",
+          prActorLease: { queue: "agent-work-verification" },
+          resolveHeadSha: async () => ({ headSha: "x" }),
+          runtime: createDurableRuntime({
+            installationSurface,
+            transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
+          }),
+          execute,
+        });
+      },
+    },
+  ])(
+    "does not cancel a running leased $label row when its feature is turned off while another worker holds the lease",
+    async ({ run }) => {
+      const execute = vi.fn().mockResolvedValue(completedResult());
+      await run(execute);
+      expect(prActorLease.acquirePrActorLease).toHaveBeenCalledTimes(1);
+      expect(repo.markWorkCancelled).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels a queued leased triage row under its owned lease epoch when triage is turned off", async () => {
+    const queued = makeTriageWorkItem({ status: "queued" });
+    mockFetchedItem(queued);
+    const execute = vi.fn().mockResolvedValue(completedResult());
+    const disabledCfg = makeTestConfig({ features: { triage: "off" } });
+    await runDurableWorkItem({
+      contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).triage.contextPolicy,
+      cfg: disabledCfg,
+      pool,
+      boss,
+      job: makeJob(),
+      type: "triage",
+      prActorLease: { queue: "agent-work-triage" },
+      resolveHeadSha: async () => ({ headSha: "x" }),
+      runtime: createDurableRuntime({
+        installationSurface,
+        transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
+      }),
+      execute,
+    });
+    expect(prActorLease.acquirePrActorLease).toHaveBeenCalledTimes(1);
+    expect(repo.markWorkCancelled).toHaveBeenCalledWith(pool, queued.id, 1);
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it("defers non-review work items when the shared GitHub rate-limit circuit is open", async () => {

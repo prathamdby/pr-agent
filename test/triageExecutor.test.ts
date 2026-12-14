@@ -1382,8 +1382,9 @@ describe("triage work definition", () => {
     mocks.done.mockResolvedValue(true);
     mocks.withoutNewer.mockResolvedValue(null);
 
-    await runExecution();
+    const result = await runExecution();
 
+    expect(result).toEqual({ kind: "completed" });
     expect(mocks.publishTriageReportOnly).not.toHaveBeenCalled();
     expect(mocks.withWritablePrCheckout).not.toHaveBeenCalled();
   });

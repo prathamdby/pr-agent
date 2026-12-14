@@ -613,7 +613,11 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     }
   }
 
-  if (isFeatureDisabled(spec.cfg.features, spec.type)) {
+  if (
+    !spec.prActorLease &&
+    core.status === "queued" &&
+    isFeatureDisabled(spec.cfg.features, spec.type)
+  ) {
     const policyReady = await assignInstallationPolicyForCancel(core, jobSignal);
     await markCancelledAndInvokeHook(core, "feature_disabled", undefined, policyReady);
     return;
@@ -670,6 +674,11 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
   if (executionSignal.aborted) onExecutionAbort();
 
   try {
+    if (isFeatureDisabled(spec.cfg.features, spec.type)) {
+      const policyReady = await assignInstallationPolicyForCancel(core, executionSignal);
+      await markCancelledAndInvokeHook(core, "feature_disabled", undefined, policyReady);
+      return;
+    }
     workClaim = opened.claim;
     const resumed = workClaim.resumed;
     enterExecutingPhase(phaseState);
