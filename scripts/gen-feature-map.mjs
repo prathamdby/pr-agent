@@ -15,7 +15,7 @@ const definitionsSrc = workerSrc;
 const typesSrc = fs.readFileSync(TYPES, "utf8");
 const fenceSrc = fs.readFileSync(WRITE_FENCE, "utf8");
 
-const QUEUE_FILES = [path.join(ROOT, "src", "settings", "index.ts")];
+const QUEUE_FILES = [path.join(ROOT, "src", "settings", "constants.ts")];
 
 const queueValues = Object.fromEntries(
   QUEUE_FILES.flatMap((file) => {
@@ -80,17 +80,24 @@ const leased = Object.entries(typeToQueueConst)
   .filter(([type]) => !unleasedTypes.includes(type))
   .map(([, queueConst]) => queueConst);
 
+const queueConstToWorkType = Object.fromEntries(
+  Object.entries(typeToQueueConst).map(([type, queueConst]) => [queueConst, type]),
+);
+
 const rows = [...registrations, ...durableRegistrations, ...retention].map((r) => {
-  const queue = queueValues[r.queueConst] ?? r.queueConst;
-  const workType = Object.keys(queueValues).find((k) => k === r.queueConst)
-    ? workTypes.includes(r.queueConst.replace("_QUEUE", "").toLowerCase())
-      ? r.queueConst.replace("_QUEUE", "").toLowerCase()
-      : "auxiliary"
-    : "auxiliary";
+  const queue = queueValues[r.queueConst];
+  if (!queue) {
+    throw new Error(`Unresolved queue constant in feature map: ${r.queueConst}`);
+  }
+  const executorFile = executorFiles[r.executor];
+  if (!executorFile) {
+    throw new Error(`Unresolved executor file in feature map: ${r.executor}`);
+  }
+  const workType = queueConstToWorkType[r.queueConst] ?? "auxiliary";
   return {
     workType,
     queue,
-    executor: `${r.executor} (${executorFiles[r.executor] ?? "unknown"})`,
+    executor: `${r.executor} (${executorFile})`,
     leased: leased.includes(r.queueConst) ? "leased" : "unleased",
   };
 });

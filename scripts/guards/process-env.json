@@ -5,9 +5,7 @@
     "src/settings/config.ts",
     "src/evlog.ts",
     "src/agent/runtime/modelsCatalog.ts",
-    "src/github/appAuth.ts",
-    "src/prWorkspace/repositoryReader.ts",
-    "src/agentWork/durableJob.ts"
+    "src/prWorkspace/repositoryReader.ts"
   ],
   "mustCatch": ["const value = process.env.FOO;", "const value = process[\"env\"].FOO;"]
 }

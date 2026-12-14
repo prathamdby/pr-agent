@@ -541,7 +541,31 @@ function isRepoRootedToken(token) {
   return /^(?:src|test|docs|scripts|site|migrations|\.pr-agent)\//.test(token);
 }
 
+function isRepoCodeIdentifier(token) {
+  return (
+    /^[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*$/.test(token) ||
+    /^[A-Z][A-Z0-9]+_[A-Z0-9_]+$/.test(token) ||
+    /^[A-Z][a-z]+[A-Z][A-Za-z0-9]*$/.test(token)
+  );
+}
+
+function loadRepoCodeCorpus() {
+  const roots = [
+    ...walkFiles(path.join(ROOT, "src"), (name) => name.endsWith(".ts")),
+    ...walkFiles(path.join(ROOT, "test"), (name) => name.endsWith(".ts")),
+    ...walkFiles(path.join(ROOT, "site"), (name) => name.endsWith(".ts") || name.endsWith(".tsx")),
+    ...walkFiles(
+      path.join(ROOT, "scripts"),
+      (name) => name.endsWith(".mjs") || name.endsWith(".ts"),
+    ),
+    ...["tsconfig.base.json", "tsconfig.json", ".env.example", "package.json"].filter(exists),
+  ];
+  if (roots.length === 0) return null;
+  return roots.map((rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")).join("\n");
+}
+
 function checkRepoPolicyRules() {
+  const codeCorpus = loadRepoCodeCorpus();
   const policyDir = path.join(ROOT, ".pr-agent");
   if (!fs.existsSync(policyDir) || !fs.statSync(policyDir).isDirectory()) {
     fail("Rule: .pr-agent holds this repo's review policy. Fix: restore the .pr-agent directory.");
@@ -634,14 +658,28 @@ function checkRepoPolicyRules() {
     }
     let anchorCount = 0;
     for (const tokenMatch of body.matchAll(/`([^`\n]+)`/g)) {
-      const candidate = tokenMatch[1].split("::")[0];
-      if (candidate.includes(" ") || candidate.startsWith("http")) continue;
-      if (!isRepoRootedToken(candidate)) continue;
-      anchorCount += 1;
-      if (!patternResolvesInRepo(candidate)) {
-        fail(
-          `Rule: ${rel} cites repo paths that resolve. Fix: restore ${candidate}, or drop the backticks and cite it as plain text.`,
-        );
+      const rawToken = tokenMatch[1].trim();
+      const candidate = rawToken.split("::")[0];
+      if (
+        !candidate.includes(" ") &&
+        !candidate.startsWith("http") &&
+        isRepoRootedToken(candidate)
+      ) {
+        anchorCount += 1;
+        if (!patternResolvesInRepo(candidate)) {
+          fail(
+            `Rule: ${rel} cites repo paths that resolve. Fix: restore ${candidate}, or drop the backticks and cite it as plain text.`,
+          );
+        }
+        continue;
+      }
+      if (codeCorpus !== null) {
+        const cleaned = rawToken.replace(/\(\.\.\.\)$|\(\)$|\[\]$/, "");
+        if (isRepoCodeIdentifier(cleaned) && !codeCorpus.includes(cleaned)) {
+          fail(
+            `Rule: ${rel} cites code symbols that exist in the repo. Fix: update or remove stale symbol ${rawToken}.`,
+          );
+        }
       }
     }
     if (anchorCount === 0) {
