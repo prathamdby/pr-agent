@@ -147,16 +147,22 @@ export const TRIAGE_SAFE_NEW_FILE_PATTERNS: readonly RegExp[] = [
   /\.md$/i,
 ];
 
+const COMBINED_TRIAGE_CONTROL_PATH_RE = new RegExp(
+  [...SENSITIVE_PATH_PATTERNS, ...TRIAGE_CONTROL_PATH_PATTERNS]
+    .map((p) => `(?:${p.source})`)
+    .join("|"),
+  "i",
+);
+
 export function normalizeRepoRelativePath(path: string): string {
-  return path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const slashNormalized = path.includes("\\") ? path.replace(/\\/g, "/") : path;
+  return slashNormalized.startsWith("./")
+    ? slashNormalized.replace(/^(?:\.\/)+/, "")
+    : slashNormalized;
 }
 
 export function isTriageControlPath(path: string): boolean {
-  const normalized = normalizeRepoRelativePath(path);
-  return (
-    SENSITIVE_PATH_PATTERNS.some((p) => p.test(normalized)) ||
-    TRIAGE_CONTROL_PATH_PATTERNS.some((p) => p.test(normalized))
-  );
+  return COMBINED_TRIAGE_CONTROL_PATH_RE.test(normalizeRepoRelativePath(path));
 }
 
 export function isTriageSafeNewFilePath(path: string): boolean {

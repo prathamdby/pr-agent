@@ -17,9 +17,14 @@ export function classifyAskQuestionIntent(question: string): AskQuestionIntent {
   return BOT_META_PATTERNS.some((pattern) => pattern.test(trimmed)) ? "bot_meta" : "code";
 }
 
+const COMBINED_SENSITIVE_PATH_RE = new RegExp(
+  SENSITIVE_PATH_PATTERNS.map((p) => `(?:${p.source})`).join("|"),
+  "i",
+);
+
 export function isSensitivePath(path: string): boolean {
-  const normalized = path.replace(/\\/g, "/");
-  return SENSITIVE_PATH_PATTERNS.some((p) => p.test(normalized));
+  const normalized = path.includes("\\") ? path.replace(/\\/g, "/") : path;
+  return COMBINED_SENSITIVE_PATH_RE.test(normalized);
 }
 
 export type AskPathGate = {
