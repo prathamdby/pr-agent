@@ -252,8 +252,28 @@ describe("createPullRequestReviewWithComments", () => {
         body: "pointer",
         event: "COMMENT",
         commit_id: "sha",
+        request: { retries: 0 },
       }),
     );
+  });
+});
+
+describe("recoverMarkedConversationReply truncation fail-closed", () => {
+  it("throws when conversation comments are truncated and marker is not found", async () => {
+    const { recoverMarkedConversationReply, recoverMarkedProgressComment } =
+      await import("../src/github/prSurfaceMutation.ts");
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const truncatedSurface = {
+      ...surface,
+      listConversationComments: async () => ({ comments: [], truncated: true }),
+    };
+    const marker = "<!-- pr-agent:operation-intent 0123456789abcdef01234567 -->";
+    await expect(
+      recoverMarkedConversationReply(truncatedSurface, marker, "pr-agent[bot]"),
+    ).rejects.toMatchObject({ code: "github.recovery_scan_truncated" });
+    await expect(
+      recoverMarkedProgressComment(truncatedSurface, { operationMarker: marker }),
+    ).rejects.toMatchObject({ code: "github.recovery_scan_truncated" });
   });
 });
 
@@ -342,6 +362,7 @@ describe("review check runs", () => {
         title: "PR Agent Review",
         summary: "Running.",
       },
+      request: { retries: 0 },
     });
   });
 

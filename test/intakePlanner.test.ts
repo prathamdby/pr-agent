@@ -308,4 +308,48 @@ describe("pure intake commands", () => {
       });
     },
   );
+
+  it("ignores pull_request_review_thread events sent by the bot itself", () => {
+    const event = parseGithubPayload("pull_request_review_thread", {
+      action: "resolved",
+      installation: { id: 9 },
+      repository,
+      pull_request: { number: 7 },
+      sender: { id: 99, login: "pr-agent[bot]", type: "Bot" },
+      thread: { node_id: "PRRT_1", comments: [{ id: 101 }] },
+    });
+    expect(
+      toIntakeCommand(
+        { ...cfg, features: { ...cfg.features, verification: "auto" } },
+        { event: "pull_request_review_thread", rawBody: Buffer.from("{}") },
+        event,
+        { userId: 99, login: "pr-agent[bot]" },
+      ),
+    ).toMatchObject({ kind: "ignored", decision: "ignored_bot_thread_action" });
+  });
+
+  it.each([
+    { action: "resolved", sender: { id: 99, login: "pr-agent[bot]", type: "User" } },
+    { action: "unresolved", sender: { id: 500, login: "other[bot]", type: "Bot" } },
+  ])(
+    "Harness Outside Judge: blocks self/bot pull_request_review_thread loops (%j)",
+    ({ action, sender }) => {
+      const event = parseGithubPayload("pull_request_review_thread", {
+        action,
+        installation: { id: 9 },
+        repository,
+        pull_request: { number: 7 },
+        sender,
+        thread: { node_id: "PRRT_2", comments: [{ id: 102 }] },
+      });
+      expect(
+        toIntakeCommand(
+          { ...cfg, features: { ...cfg.features, verification: "auto" } },
+          { event: "pull_request_review_thread", rawBody: Buffer.from("{}") },
+          event,
+          { userId: 99, login: "pr-agent[bot]" },
+        ),
+      ).toMatchObject({ kind: "ignored", decision: "ignored_bot_thread_action" });
+    },
+  );
 });

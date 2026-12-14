@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { LOCAL_WORKSPACE_READ_MAX_LINE_CHARACTERS } from "../src/settings/index.ts";
 import {
+  capTextOutput,
   readTextWithOutputBudget,
   shouldSpillToFile,
 } from "../src/agent/tools/readWorkspaceTextFile.ts";
@@ -461,5 +462,17 @@ describe("spillTextToSessionFile tail", () => {
     } finally {
       await rm(out.spillPath, { force: true });
     }
+  });
+
+  it("capTextOutput reports totalBytes and overageBytes when truncating", () => {
+    const out = capTextOutput("abcdefghij", 6, "response byte budget exceeded");
+    expect(out).toMatchObject({
+      content: "abcdef",
+      truncated: true,
+      returnedBytes: 6,
+      totalBytes: 10,
+      overageBytes: 4,
+      truncationReason: "response byte budget exceeded",
+    });
   });
 });

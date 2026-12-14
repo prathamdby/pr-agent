@@ -5,7 +5,7 @@ import {
   currentOperationIntentKey,
   type OperationIntentRecovery,
 } from "../agentWork/publishOnce.ts";
-import { throwIfAborted } from "../errors/appError.ts";
+import { AppError, throwIfAborted } from "../errors/appError.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import {
   findCommentIdByMarker,
@@ -268,14 +268,26 @@ export function extractPrSurfaceRecoverDetail(
   throw new Error(`Unhandled mutation method: ${String(method satisfies never)}`);
 }
 
+function throwTruncatedRecoveryScan(surfaceKind: string): never {
+  throw new AppError({
+    domain: "github",
+    kind: "recovery_scan_truncated",
+    message: `GitHub ${surfaceKind} listing was truncated before locating the operation intent marker`,
+  });
+}
+
 export async function recoverMarkedConversationReply(
   surface: PrSurface,
   marker: string,
   botLogin: string,
 ): Promise<OperationIntentRecovery<{ readonly commentId: number }>> {
-  const comments = (await surface.listConversationComments()).comments;
-  const commentId = findCommentIdByMarker(comments, marker, (c) => c.authorLogin === botLogin);
-  return commentId == null ? { kind: "absent" } : { kind: "reconciled", value: { commentId } };
+  const page = await surface.listConversationComments();
+  const commentId = findCommentIdByMarker(page.comments, marker, (c) => c.authorLogin === botLogin);
+  if (commentId == null) {
+    if (page.truncated) throwTruncatedRecoveryScan("conversation comments");
+    return { kind: "absent" };
+  }
+  return { kind: "reconciled", value: { commentId } };
 }
 
 export async function recoverMarkedProgressComment(
@@ -288,14 +300,17 @@ export async function recoverMarkedProgressComment(
 ): Promise<OperationIntentRecovery<ProgressCommentUpsert>> {
   if (params.operationMarker == null) return { kind: "absent" };
   const botLogin = await surface.getBotLogin();
-  const comments = (await surface.listConversationComments()).comments;
+  const page = await surface.listConversationComments();
   const commentId = findCommentIdByMarker(
-    comments,
+    page.comments,
     params.operationMarker,
     (c) =>
       c.authorLogin === botLogin && (params.sentinel == null || c.body.includes(params.sentinel)),
   );
-  if (commentId == null) return { kind: "absent" };
+  if (commentId == null) {
+    if (page.truncated) throwTruncatedRecoveryScan("conversation comments");
+    return { kind: "absent" };
+  }
   return {
     kind: "reconciled",
     value: { id: commentId, updated: params.knownExistingId === commentId },
@@ -319,15 +334,18 @@ export async function recoverPrSurfaceMutation(
       const botLogin = await surface.getBotLogin();
       if (strField(detail, "replyTargetKind") === "inlineReviewThread") {
         const inReplyToId = numField(detail, "inReplyToId");
+        const page = await surface.listReviewComments();
         const commentId = findCommentIdByMarker(
-          (await surface.listReviewComments()).comments,
+          page.comments,
           marker,
           (c) =>
             c.authorLogin === botLogin && (inReplyToId == null || c.inReplyToId === inReplyToId),
         );
-        return commentId == null
-          ? { kind: "absent" }
-          : { kind: "reconciled", value: { commentId } };
+        if (commentId == null) {
+          if (page.truncated) throwTruncatedRecoveryScan("review comments");
+          return { kind: "absent" };
+        }
+        return { kind: "reconciled", value: { commentId } };
       }
       return recoverMarkedConversationReply(surface, marker, botLogin);
     }
@@ -342,16 +360,23 @@ export async function recoverPrSurfaceMutation(
       if (marker == null) return { kind: "absent" };
       const botLogin = await surface.getBotLogin();
       const commentId = numField(detail, "commentId");
-      const comments =
+      const page =
         method === "editReviewComment"
-          ? (await surface.listReviewComments()).comments
-          : (await surface.listConversationComments()).comments;
+          ? await surface.listReviewComments()
+          : await surface.listConversationComments();
       const foundId = findCommentIdByMarker(
-        comments,
+        page.comments,
         marker,
         (c) => c.authorLogin === botLogin && (commentId == null || c.id === commentId),
       );
-      if (foundId == null) return { kind: "absent" };
+      if (foundId == null) {
+        if (page.truncated) {
+          throwTruncatedRecoveryScan(
+            method === "editReviewComment" ? "review comments" : "conversation comments",
+          );
+        }
+        return { kind: "absent" };
+      }
       return { kind: "reconciled", value: method === "editReviewComment" ? true : undefined };
     }
     case "publishThreadBatch": {

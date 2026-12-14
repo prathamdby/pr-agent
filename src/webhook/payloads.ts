@@ -124,6 +124,7 @@ export const pullRequestReviewThreadWebhookSchema = v.object({
   installation,
   repository,
   pull_request: v.object({ number: prNumber }),
+  sender: v.optional(v.object({ ...user.entries, type: v.optional(v.string()) })),
   thread: v.optional(
     v.object({
       node_id: v.optional(v.string()),

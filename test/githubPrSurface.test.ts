@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   listForPullRequestReviewComment: vi.fn(),
   deleteForPullRequestComment: vi.fn(),
   updatePull: vi.fn(),
+  createReplyForReviewComment: vi.fn(),
   listPullRequestsAssociatedWithCommit: vi.fn(),
   logDebug: vi.fn(),
   httpStatus: vi.fn(),
@@ -23,7 +24,10 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
   getAppBotIdentity: mocks.getAppBotIdentity,
   installationOctokit: () => {
     const rest = {
-      pulls: { update: mocks.updatePull },
+      pulls: {
+        update: mocks.updatePull,
+        createReplyForReviewComment: mocks.createReplyForReviewComment,
+      },
       repos: {
         listPullRequestsAssociatedWithCommit: mocks.listPullRequestsAssociatedWithCommit,
       },
@@ -411,5 +415,23 @@ describe("PrSurface listPullsForHead", () => {
       commit_sha: "abc123",
       per_page: 100,
     });
+  });
+
+  it("disables octokit retries for marked inline review replies", async () => {
+    mocks.createReplyForReviewComment.mockResolvedValueOnce({ data: { id: 42 } });
+    const marker = "<!-- pr-agent:operation-intent 0123456789abcdef01234567 -->";
+    await prSurface().replyAt(
+      { kind: "inlineReviewThread", prNumber: 7, inReplyToCommentId: 11 },
+      `hello\n${marker}`,
+    );
+    expect(mocks.createReplyForReviewComment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: "o",
+        repo: "r",
+        pull_number: 7,
+        comment_id: 11,
+        request: { retries: 0 },
+      }),
+    );
   });
 });

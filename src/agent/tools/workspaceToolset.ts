@@ -228,6 +228,12 @@ function collectVerificationAllowedControlPaths(
   return allowed;
 }
 
+function isMissingPathError(error: unknown): boolean {
+  const code =
+    error != null && typeof error === "object" && "code" in error ? error.code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
+}
+
 async function isAllowedTriageSearchPath(
   root: string,
   realRoot: string,
@@ -239,8 +245,9 @@ async function isAllowedTriageSearchPath(
     const realCandidate = await realpath(assertWorkspacePath(root, path));
     if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
     return !isTriageControlPath(relative(realRoot, realCandidate));
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissingPathError(error) || error instanceof AppError) return false;
+    throw error;
   }
 }
 
@@ -260,8 +267,9 @@ async function isAllowedVerificationSearchPath(
     if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
     const realRel = normalizeVerificationPath(relative(realRoot, realCandidate));
     return realRel === normalized && allows(realRel);
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissingPathError(error) || error instanceof AppError) return false;
+    throw error;
   }
 }
 
@@ -309,8 +317,9 @@ async function resolveVerificationSearchPaths(
           try {
             if ((await realpath(dirFull)) !== expectedRealDir) return;
             entries = await readdir(dirFull, { withFileTypes: true });
-          } catch {
-            return;
+          } catch (error) {
+            if (isMissingPathError(error) || error instanceof AppError) return;
+            throw error;
           }
           const direntByName = new Map(entries.map((dirent) => [dirent.name, dirent]));
           for (const item of items) {
@@ -483,8 +492,12 @@ function diffAnnotationWindow(diff: string): { start: number; end: number } {
   };
 }
 
+function neutralizeToolText(text: string): string {
+  return neutralizeForgedTrustHeaders(neutralizeEvidenceDelimiters(text));
+}
+
 function neutralizeThreadText(text: string): string {
-  return neutralizeForgedTrustHeaders(neutralizeEvidenceDelimiters(neutralizeMarkerEcho(text)));
+  return neutralizeToolText(neutralizeMarkerEcho(text));
 }
 
 function fitReviewThreadField(entries: ReviewThreadFieldEntry[]): ReviewThreadFieldEntry[] {
@@ -1000,7 +1013,12 @@ function buildInvestigationTools(
         }
         const combinedNote = [note, result.note].filter(Boolean).join(" ");
         return withReviewThreads(
-          { path: readPath, ...result, ...(combinedNote ? { note: combinedNote } : {}) },
+          {
+            path: readPath,
+            ...result,
+            content: neutralizeToolText(result.content),
+            ...(combinedNote ? { note: combinedNote } : {}),
+          },
           readPath,
           window,
         );
@@ -1093,7 +1111,9 @@ function buildInvestigationTools(
       const coverage = checkoutCoverage();
       const warning = truncated ? coverageWarning(coverage) : undefined;
       return {
-        matches: result.matches.slice(0, maxResults),
+        matches: result.matches
+          .slice(0, maxResults)
+          .map((m) => ({ ...m, text: neutralizeToolText(m.text) })),
         truncated,
         pathsSearched: allowedPaths.length,
         filesScanned: new Set(result.matches.map((m) => m.path)).size,
@@ -1137,7 +1157,7 @@ function buildInvestigationTools(
       return withReviewThreads(
         {
           path: normalized,
-          ...diffEvidenceFields(evidence, capped.content),
+          ...diffEvidenceFields(evidence, neutralizeToolText(capped.content)),
           truncated: capped.truncated,
           returnedBytes: capped.returnedBytes,
           ...(capped.truncationReason ? { truncationReason: capped.truncationReason } : {}),
@@ -1279,6 +1299,7 @@ function buildSimpleReadAndDiffTools(
   workspace: RepositoryReader,
   policy: PathPolicy,
   descriptions: { readonly read: string; readonly diff: string },
+  neutralizeOutput = false,
 ) {
   const readWorkspaceFile = defineLocalTool({
     description: descriptions.read,
@@ -1289,7 +1310,13 @@ function buildSimpleReadAndDiffTools(
         maxResponseBytes: LOCAL_WORKSPACE_READ_RESPONSE_BYTES,
         window: { startLine, maxLines },
       });
-      return result.refused ? { path, refused: true, reason: result.reason } : { path, ...result };
+      if (result.refused) return { path, refused: true, reason: result.reason };
+      if ("spilled" in result) return result;
+      return {
+        path,
+        ...result,
+        content: neutralizeOutput ? neutralizeToolText(result.content) : result.content,
+      };
     },
   });
   const getWorkspaceDiff = defineLocalTool({
@@ -1298,7 +1325,8 @@ function buildSimpleReadAndDiffTools(
     run: async ({ path }) => {
       const rel = policy.assertDiff(path);
       const evidence = await workspace.getDiffForPath(rel);
-      return { path: rel, ...diffEvidenceFields(evidence, evidence.diff) };
+      const diffText = neutralizeOutput ? neutralizeToolText(evidence.diff) : evidence.diff;
+      return { path: rel, ...diffEvidenceFields(evidence, diffText) };
     },
   });
   return { readWorkspaceFile, getWorkspaceDiff };
@@ -1334,10 +1362,15 @@ function buildVerificationTools(
       throw error;
     }
   };
-  const { readWorkspaceFile, getWorkspaceDiff } = buildSimpleReadAndDiffTools(workspace, policy, {
-    read: "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive paths and unrelated control paths are blocked; relevant .github/workflows/*.yml, .github/workflows/*.yaml, Dockerfile, and Dockerfile.* paths are readable.",
-    diff: "Return the pull request's base-to-head unified diff for one path, as GitHub reports it. `availability` is `available`, `unchanged`, or `unavailable`, and `reason` says why the diff is missing or partial. An empty `diff` does not prove the path is unchanged. `unchanged` means the changed-file list is complete and does not include the path.",
-  });
+  const { readWorkspaceFile, getWorkspaceDiff } = buildSimpleReadAndDiffTools(
+    workspace,
+    policy,
+    {
+      read: "Read a text file from the pull request's repository view. Use startLine and maxLines for long files. Sensitive paths and unrelated control paths are blocked; relevant .github/workflows/*.yml, .github/workflows/*.yaml, Dockerfile, and Dockerfile.* paths are readable.",
+      diff: "Return the pull request's base-to-head unified diff for one path, as GitHub reports it. `availability` is `available`, `unchanged`, or `unavailable`, and `reason` says why the diff is missing or partial. An empty `diff` does not prove the path is unchanged. `unchanged` means the changed-file list is complete and does not include the path.",
+    },
+    true,
+  );
   const searchWorkspace = defineLocalTool({
     description:
       "Search the pull request's repository view for literal text, matched case-sensitively. Sensitive paths and unrelated control paths are left out, while relevant .github/workflows/*.yml, .github/workflows/*.yaml, Dockerfile, and Dockerfile.* paths are included, and `filtered: true` says some matches were removed. `truncated: true` means more matches exist, so search for more specific text.",
@@ -1362,7 +1395,9 @@ function buildVerificationTools(
         });
       }
       return {
-        matches: result.matches.slice(0, maxResults),
+        matches: result.matches
+          .slice(0, maxResults)
+          .map((m) => ({ ...m, text: neutralizeToolText(m.text) })),
         truncated: result.truncated || result.matches.length > maxResults,
         ...(filteredCount > 0 ? { filtered: true } : {}),
       };

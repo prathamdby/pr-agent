@@ -170,6 +170,15 @@ impl State {
         }
     }
 
+    // Recovery scan truncated before locating marker: abort without remutating or marking absent.
+    action recover_truncated_scan(self) -> State {
+        require !self.in_mutate;
+        require !self.terminal_unknown;
+        require self.status == OutcomeUnknown
+        || (self.status == Pending && self.mutating && !self.has_result);
+        Self { ..self }
+    }
+
     // Recovery cannot prove remote presence: fail closed as terminal outcome_unknown.
     action fail_closed_unknown(self) -> State {
         require !self.in_mutate;
@@ -216,6 +225,7 @@ impl State {
             self.mutate_unknown_error(),
             self.recover_by_exact_evidence(),
             self.recover_void_from_publish_record(),
+            self.recover_truncated_scan(),
             self.fail_closed_unknown(),
             self.return_stashed_result(),
             self.record_publish_after_accept(),

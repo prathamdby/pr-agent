@@ -185,6 +185,41 @@ function workerJobMeta(queue: string, data: JobCorrelation, pgBossJobId?: string
   };
 }
 
+export function createConcurrencyGate(limit: number): {
+  readonly run: <R>(fn: () => Promise<R>) => Promise<R>;
+} {
+  const cap = Math.max(1, Math.floor(limit));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  const acquire = async () => {
+    if (active < cap) {
+      active += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      waiters.push(resolve);
+    });
+  };
+  const release = () => {
+    const next = waiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    active -= 1;
+  };
+  return {
+    async run<R>(fn: () => Promise<R>): Promise<R> {
+      await acquire();
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    },
+  };
+}
+
 function registerPlainQueue<T>(
   boss: PgBoss,
   executions: ExecutionTracker,
@@ -193,13 +228,19 @@ function registerPlainQueue<T>(
   dispatch: (job: Job<T>) => Promise<void>,
   correlation: (data: T) => JobCorrelation = () => ({}),
 ): Promise<unknown> {
+  const gate =
+    typeof options.localConcurrency === "number" && options.localConcurrency > 0
+      ? createConcurrencyGate(options.localConcurrency)
+      : undefined;
   return boss.work<T>(queue, options, async ([job]) => {
     if (!job) return;
-    await executions.track(() =>
-      runWithOperationLogger(workerJobMeta(queue, correlation(job.data), job.id), () =>
-        dispatch(job),
-      ),
-    );
+    const run = () =>
+      executions.track(() =>
+        runWithOperationLogger(workerJobMeta(queue, correlation(job.data), job.id), () =>
+          dispatch(job),
+        ),
+      );
+    await (gate ? gate.run(run) : run());
   });
 }
 
@@ -213,13 +254,19 @@ function registerMetadataQueue<T extends JobCorrelation>(
   dispatch: (job: JobWithMetadata<T>) => Promise<void>,
 ): Promise<unknown> {
   const workOptions = { ...options, includeMetadata: true } satisfies MetadataWorkOptions;
+  const gate =
+    typeof options.localConcurrency === "number" && options.localConcurrency > 0
+      ? createConcurrencyGate(options.localConcurrency)
+      : undefined;
   return boss.work<T, void, MetadataWorkOptions>(queue, workOptions, async ([job]) => {
     if (!job) return;
-    await executions.track(() =>
-      runWithOperationLogger(workerJobMeta(queue, job.data, job.id), () =>
-        executions.track(() => dispatch(job), { durable: true }),
-      ),
-    );
+    const run = () =>
+      executions.track(() =>
+        runWithOperationLogger(workerJobMeta(queue, job.data, job.id), () =>
+          executions.track(() => dispatch(job), { durable: true }),
+        ),
+      );
+    await (gate ? gate.run(run) : run());
   });
 }
 

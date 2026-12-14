@@ -1288,15 +1288,19 @@ describe("triage work definition", () => {
     expect(executeResult).toMatchObject({ kind: "completed" });
   });
 
-  it("posts terminal failure comment when no report exists", async () => {
+  it("posts terminal failure comment once via publishOnce with an operation marker", async () => {
+    const workItem = item();
     configureExecution(async (spec) => {
-      await spec.onTerminalFailure?.(item(), fakeDurablePrSurface(), new Error("boom"));
+      const surface = fakeDurablePrSurface();
+      await spec.onTerminalFailure?.(workItem, surface, new Error("boom"));
+      await spec.onTerminalFailure?.(workItem, surface, new Error("boom"));
     });
 
     await runExecution();
 
     expect(durablePrSurfaceControls().replies).toHaveLength(1);
-    expect(durablePrSurfaceControls().replies[0]?.body).toBe(TRIAGE_FAILURE_MESSAGE);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain(TRIAGE_FAILURE_MESSAGE);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain("pr-agent:operation-intent");
   });
 
   it("preview publishes a conversation comment and never pushes or mutates threads", async () => {
@@ -1373,13 +1377,32 @@ describe("triage work definition", () => {
     ).toHaveLength(resolveBefore);
   });
 
+  it("bulk retry after a completed triage_report short-circuits without overwriting the report", async () => {
+    mockDurableExecution(item({ payload: { mode: "bulk" } }));
+    mocks.done.mockResolvedValue(true);
+    mocks.withoutNewer.mockResolvedValue(null);
+
+    const result = await runExecution();
+
+    expect(result).toEqual({ kind: "completed" });
+    expect(mocks.publishTriageReportOnly).not.toHaveBeenCalled();
+    expect(mocks.withWritablePrCheckout).not.toHaveBeenCalled();
+  });
+
   it("bulk without a preview refuses report-only and never checks out", async () => {
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
-    mocks.latest.mockResolvedValue(null);
+    mocks.withoutNewer.mockResolvedValue(null);
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(null);
 
     await runExecution();
 
+    expect(mocks.withoutNewer).toHaveBeenCalledWith(
+      pool,
+      expect.any(String),
+      expect.any(String),
+      "triage_preview",
+      "triage_report",
+    );
     expect(mocks.publishTriageReportOnly).toHaveBeenCalledWith(
       expect.objectContaining({
         body: expect.stringContaining(TRIAGE_BULK_REQUIRES_PREVIEW),
@@ -1391,7 +1414,7 @@ describe("triage work definition", () => {
 
   it("bulk with a preview for another headSha refuses", async () => {
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
-    mocks.latest.mockResolvedValue(storedPreview({ headSha: "b".repeat(40) }));
+    mocks.withoutNewer.mockResolvedValue(storedPreview({ headSha: "b".repeat(40) }));
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(
       storedPreview({ headSha: "b".repeat(40) }),
     );
@@ -1441,7 +1464,7 @@ describe("triage work definition", () => {
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(
       storedPreview({ threadRootCommentIds: [1, 2] }),
     );
-    mocks.latest.mockResolvedValue(storedPreview({ threadRootCommentIds: [1, 2] }));
+    mocks.withoutNewer.mockResolvedValueOnce(storedPreview({ threadRootCommentIds: [1, 2] }));
 
     await runExecution();
 
@@ -1457,7 +1480,7 @@ describe("triage work definition", () => {
   it("bulk happy path calls publishTriage", async () => {
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(storedPreview());
-    mocks.latest.mockResolvedValue(storedPreview());
+    mocks.withoutNewer.mockResolvedValueOnce(storedPreview());
 
     await runExecution();
 
@@ -1472,7 +1495,7 @@ describe("triage work definition", () => {
     mocks.done.mockResolvedValue(true);
     mockDurableExecution(item({ payload: { mode: "bulk" } }));
     mocks.parseStoredTriagePreviewDetail.mockReturnValue(storedPreview());
-    mocks.latest.mockResolvedValue(storedPreview());
+    mocks.withoutNewer.mockResolvedValueOnce(storedPreview());
 
     await runExecution();
 

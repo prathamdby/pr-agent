@@ -18,6 +18,22 @@ import { clampThinkingLevel, type CompactionPolicy, type ThinkingLevel } from ".
 
 const COMPACTION_RESERVE_TOKENS = 16_384;
 const COMPACTION_KEEP_RECENT_TOKENS = 20_000;
+
+export function compactionThresholds(contextWindow: number): {
+  readonly reserveTokens: number;
+  readonly keepRecentTokens: number;
+} {
+  const reserveTokens =
+    contextWindow > COMPACTION_RESERVE_TOKENS
+      ? COMPACTION_RESERVE_TOKENS
+      : Math.floor(contextWindow * 0.25);
+  const available = Math.max(1, contextWindow - reserveTokens);
+  const keepRecentTokens =
+    available >= COMPACTION_KEEP_RECENT_TOKENS
+      ? COMPACTION_KEEP_RECENT_TOKENS
+      : Math.max(1, Math.floor(available * 0.5));
+  return { reserveTokens, keepRecentTokens };
+}
 const ESTIMATED_IMAGE_CHARS = 4_800;
 
 function safeJsonStringify(value: unknown): string {
@@ -209,7 +225,8 @@ export async function compactAgentMessages(params: {
   }
   const leadingSystem = params.messages.slice(0, restStart);
   const rest = params.messages.slice(restStart);
-  const cut = findSafeCutIndex(rest, COMPACTION_KEEP_RECENT_TOKENS);
+  const { keepRecentTokens } = compactionThresholds(params.model.contextWindow);
+  const cut = findSafeCutIndex(rest, keepRecentTokens);
   if (cut <= 0) return undefined;
   const retained = thinkingBoundToPrefix(params.model)
     ? rest.slice(cut).map(withoutThinking)
@@ -241,10 +258,8 @@ export async function compactIfNeeded(params: {
   readonly thinkingCeiling: ThinkingLevel;
   readonly onStreamEvent?: () => void;
 }): Promise<AgentMessage[] | undefined> {
-  if (
-    estimateContextTokens(params.messages) <=
-    params.model.contextWindow - COMPACTION_RESERVE_TOKENS
-  ) {
+  const { reserveTokens } = compactionThresholds(params.model.contextWindow);
+  if (estimateContextTokens(params.messages) <= params.model.contextWindow - reserveTokens) {
     return undefined;
   }
   return compactAgentMessages(params);
@@ -252,7 +267,11 @@ export async function compactIfNeeded(params: {
 
 export function dropTrailingErrorAssistant(messages: AgentMessage[]) {
   const last = messages[messages.length - 1];
-  if (last?.role === "assistant" && "stopReason" in last && last.stopReason === "error") {
+  if (
+    last?.role === "assistant" &&
+    "stopReason" in last &&
+    (last.stopReason === "error" || last.stopReason === "aborted")
+  ) {
     messages.pop();
   }
 }

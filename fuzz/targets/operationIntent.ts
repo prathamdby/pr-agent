@@ -15,12 +15,13 @@ import {
   type PublishIntentStore,
 } from "../../src/agentWork/publishOnce.ts";
 import { fenceForEpoch } from "../../src/agentWork/writeFence.ts";
+import { AppError } from "../../src/errors/appError.ts";
 import type { FuzzTarget } from "../types.ts";
 
 const SPEC_PATH = path.resolve(import.meta.dirname, "../../spec/operation_intent.spock");
 
 type MutateBehavior = "accept" | "known_no_accept" | "unknown_error" | "crash_after_accept";
-type RecoverBehavior = "found" | "absent";
+type RecoverBehavior = "found" | "absent" | "truncated";
 
 type IntentStep = {
   readonly mutateBehavior: MutateBehavior;
@@ -35,7 +36,7 @@ const stepGen = gen.record({
     "unknown_error" as const,
     "crash_after_accept" as const,
   ),
-  recoverBehavior: gen.constantFrom("found" as const, "absent" as const),
+  recoverBehavior: gen.constantFrom("found" as const, "absent" as const, "truncated" as const),
   recordPublish: gen.bool(),
 });
 
@@ -216,6 +217,7 @@ export const operationIntentTarget: FuzzTarget = {
           let stepRecoveredFromExact = false;
           let stepRecoveredVoidFromPublishRecord = false;
           let stepFailedClosed = false;
+          let stepRecoveredTruncated = false;
           let stepReturnedStashed = false;
 
           const rowBefore = harness.getRow(workItemId, operationKey);
@@ -310,6 +312,24 @@ export const operationIntentTarget: FuzzTarget = {
                 return allowsUndefined ? undefined : "comment-123";
               },
               recover: async () => {
+                if (step.recoverBehavior === "truncated") {
+                  if (inMutate) {
+                    inMutate = false;
+                    await harness.store.reconcileOperationIntent(harness.mockClient, {
+                      workItemId,
+                      operationKey,
+                      status: "outcome_unknown",
+                      detail: { [OPERATION_INTENT_MUTATING_KEY]: false },
+                    });
+                    trace.step(observe(), "mutate_unknown_error", []);
+                  }
+                  stepRecoveredTruncated = true;
+                  throw new AppError({
+                    domain: "github",
+                    kind: "recovery_scan_truncated",
+                    message: "simulated truncated recovery scan",
+                  });
+                }
                 if (remoteAccepted > 0 && step.recoverBehavior === "found") {
                   if (inMutate) {
                     inMutate = false;
@@ -344,6 +364,8 @@ export const operationIntentTarget: FuzzTarget = {
             trace.step(observe(), "return_stashed_result", []);
           } else if (stepRecoveredVoidFromPublishRecord) {
             trace.step(observe(), "recover_void_from_publish_record", []);
+          } else if (stepRecoveredTruncated) {
+            trace.step(observe(), "recover_truncated_scan", []);
           } else if (stepFailedClosed) {
             trace.step(observe(), "fail_closed_unknown", []);
           } else if (!hadRowBefore) {

@@ -497,6 +497,7 @@ async function runSessionTurn(
 ): Promise<{ loopError: unknown }> {
   const messages = rt.context.messages;
   const transcriptStart = messages.length;
+  const preTurnSnapshot = messages.slice();
   const userMessage: AgentMessage = { role: "user", content: prompt, timestamp: Date.now() };
   const continueLoop = async () => {
     const start = messages.length;
@@ -560,6 +561,11 @@ async function runSessionTurn(
       loopError = error;
       break;
     }
+  }
+  if (loopError !== undefined) {
+    messages.splice(0, messages.length, ...preTurnSnapshot);
+  } else {
+    dropTrailingErrorAssistant(messages);
   }
   return { loopError };
 }
@@ -899,6 +905,16 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
                 kind: "request_failed",
                 message: assistant.errorMessage,
               });
+          } else if (
+            assistant.stopReason === "aborted" &&
+            !isSessionAborted() &&
+            !loopSignal.aborted
+          ) {
+            terminalProviderError = new AppError({
+              domain: "provider",
+              kind: "request_failed",
+              message: assistant.errorMessage?.trim() || "Provider aborted the response stream",
+            });
           } else if (assistant.stopReason !== "error") {
             terminalProviderError = undefined;
           }
