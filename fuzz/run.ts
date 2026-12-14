@@ -24,8 +24,47 @@ const ALL_TARGETS: readonly FuzzTarget[] = [
   diffIndexTarget,
 ];
 
-function parseRuns(): number {
-  const raw = process.env.FUZZ_RUNS;
+function parseCliArgs(argv: readonly string[]): {
+  readonly list: boolean;
+  readonly runsRaw?: string;
+  readonly seedRaw?: string;
+  readonly filters: readonly string[];
+} {
+  let list = false;
+  let runsRaw: string | undefined;
+  let seedRaw: string | undefined;
+  const filters: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg == null) continue;
+    if (arg === "--list") {
+      list = true;
+      continue;
+    }
+    if (arg === "--runs") {
+      const value = argv[i + 1];
+      if (!value) throw new Error("Missing value for --runs");
+      runsRaw = value;
+      i += 1;
+      continue;
+    }
+    if (arg === "--seed") {
+      const value = argv[i + 1];
+      if (!value) throw new Error("Missing value for --seed");
+      seedRaw = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      throw new Error(`Unknown flag: ${arg}`);
+    }
+    filters.push(arg);
+  }
+  return { list, runsRaw, seedRaw, filters };
+}
+
+function parseRuns(cliRunsRaw: string | undefined): number {
+  const raw = cliRunsRaw ?? process.env.FUZZ_RUNS;
   if (!raw) return 50;
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isInteger(parsed) || parsed <= 0) {
@@ -34,9 +73,12 @@ function parseRuns(): number {
   return parsed;
 }
 
-function buildOptions(): PropertyOptions {
-  const maxRuns = parseRuns();
-  const seedRaw = process.env.FUZZ_SEED;
+function buildOptions(
+  cliRunsRaw: string | undefined,
+  cliSeedRaw: string | undefined,
+): PropertyOptions {
+  const maxRuns = parseRuns(cliRunsRaw);
+  const seedRaw = cliSeedRaw ?? process.env.FUZZ_SEED;
   const replay = process.env.FUZZ_REPLAY;
   return {
     maxRuns,
@@ -48,8 +90,9 @@ function buildOptions(): PropertyOptions {
 }
 
 async function main() {
-  const filters = process.argv.slice(2).filter((arg) => !arg.startsWith("-"));
-  if (process.argv.includes("--list")) {
+  const parsedArgs = parseCliArgs(process.argv.slice(2));
+  const { filters } = parsedArgs;
+  if (parsedArgs.list) {
     for (const target of ALL_TARGETS) {
       console.log(`${target.name.padEnd(22)} ${target.spec.padEnd(36)} ${target.description}`);
     }
@@ -67,7 +110,7 @@ async function main() {
     process.exit(1);
   }
 
-  const options = buildOptions();
+  const options = buildOptions(parsedArgs.runsRaw, parsedArgs.seedRaw);
   let failed = 0;
 
   for (const target of selected) {
