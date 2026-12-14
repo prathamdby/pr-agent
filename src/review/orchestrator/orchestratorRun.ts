@@ -18,7 +18,10 @@ import {
   type createFeaturePiSession,
 } from "../../agent/runtime/featureSession.ts";
 import type { PiSession, PiSessionSendOptions } from "../../agent/runtime/types.ts";
-import { createGovernedReviewEvidenceReader } from "../../agent/tools/workspaceToolset.ts";
+import {
+  createGovernedReviewEvidenceReader,
+  type GovernedReadWindow,
+} from "../../agent/tools/workspaceToolset.ts";
 import { loadRenderableHeadCi, requestHeadCiProjection } from "../../agentWork/prHeadCiState.ts";
 import { getSummaryCommentGithubId } from "../../agentWork/publishRecordRepository.ts";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
@@ -61,6 +64,7 @@ import {
   OPENED_PATH_MAX_CHARS,
   unreadChangedFilesNote,
   unreadChangedPaths,
+  type DeliveredFileRead,
 } from "../evidenceLedger.ts";
 import { buildFindingView } from "../findingLifecycle.ts";
 import {
@@ -104,6 +108,7 @@ import {
   buildPublishSummaryTool,
   buildPublishThreadTool,
   buildSpecialistBriefTool,
+  buildSurroundingContextSlices,
   createJudgmentLanePool,
   createPublishSummaryState,
   judgmentInventory,
@@ -551,16 +556,37 @@ export async function runOrchestratedPrReview(
     });
   const sessionCwd = params.cwd ?? params.workspace.agentCwd;
   const phaseRef = createOrchestratorPhaseRef("recon");
-  const readEvidence = createGovernedReviewEvidenceReader(params.workspace.reader, params.headSha);
+  const rawReadEvidence = createGovernedReviewEvidenceReader(
+    params.workspace.reader,
+    params.headSha,
+  );
+  const readEvidenceCache = new Map<string, Promise<DeliveredFileRead | null>>();
+  const readEvidence = (window: GovernedReadWindow): Promise<DeliveredFileRead | null> => {
+    const key = `${window.path}\0${window.startLine}\0${window.endLine}\0${window.allowLineWindowTruncation ? 1 : 0}`;
+    let pending = readEvidenceCache.get(key);
+    if (pending == null) {
+      pending = rawReadEvidence(window);
+      readEvidenceCache.set(key, pending);
+    }
+    return pending;
+  };
+  const findingInventoryPromise = loadReviewFindingInventory(params);
   const changedFileSeed = await buildChangedFileSeed({
     reader: params.workspace.reader,
     headSha: params.headSha,
     read: readEvidence,
   });
-  recordChangedFileSeed(setup.evidenceLedger, changedFileSeed);
-  const seededOrchestratorUserContent = appendChangedFileSeed(
-    setup.orchestratorUserContent,
+  const surroundingSlices = await buildSurroundingContextSlices({
+    reader: params.workspace.reader,
     changedFileSeed,
+    read: readEvidence,
+    headSha: params.headSha,
+  });
+  recordChangedFileSeed(setup.evidenceLedger, changedFileSeed);
+  recordMaterializedBriefSlices(setup.evidenceLedger, surroundingSlices);
+  const seededOrchestratorUserContent = appendBriefContextSlices(
+    appendChangedFileSeed(setup.orchestratorUserContent, changedFileSeed),
+    surroundingSlices,
   );
   const briefTool = buildSpecialistBriefTool(phaseRef);
   const state = initialState();
@@ -598,7 +624,7 @@ export async function runOrchestratedPrReview(
     }
     return reviewCheckDetailsUrl(params.owner, params.repo, params.prNumber, commentId);
   };
-  const findingInventory = await loadReviewFindingInventory(params);
+  const findingInventory = await findingInventoryPromise;
   const publishSession = createReviewPublishSession({
     cfg: params.cfg,
     ctx: {
@@ -1405,6 +1431,7 @@ export async function runOrchestratedPrReview(
     const activeSpecialists = SPECIALIST_IDS.filter(
       (specialist) => !state.skippedSpecialists.includes(specialist),
     );
+    const reconReads = setup.evidenceLedger.snapshot();
     const slicesBySpecialist = new Map(
       await Promise.all(
         activeSpecialists.map(
@@ -1418,6 +1445,8 @@ export async function runOrchestratedPrReview(
                 reader: params.workspace.reader,
                 read: readEvidence,
                 headSha: params.headSha,
+                reconReads,
+                extraSlices: surroundingSlices,
               }),
             ] as const,
         ),

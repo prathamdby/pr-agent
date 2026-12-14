@@ -283,7 +283,7 @@ const reconRiskMapGuidance = [
 
 export const ORCHESTRATOR_RECON_INSTRUCTION = [
   "Inspect this pull request before dispatching specialists.",
-  "List and inspect every changed file with workspace tools or `codemode` (skip re-reading diffs and excerpts the server already opened below), then trace surrounding callers, invariants, sibling implementations, tests, and repository instructions to build a high-precision brief with line-anchored risk areas, cross-file `contextSlices`, and a concrete disjoint focus for each specialist.",
+  "List and inspect every changed file with workspace tools or `codemode` (skip re-reading diffs and excerpts the server already opened below) and review the surrounding callers, imports, siblings, and tests already opened below. When additional unseeded files or searches are needed, batch all independent workspace calls into one parallel turn (or one `codemode` script), then build a high-precision brief with line-anchored risk areas, cross-file `contextSlices`, and a concrete disjoint focus for each specialist.",
   reconRiskMapGuidance,
   "Finish by calling `submit_specialist_brief` with the complete brief. Findings and the summary come in later phases.",
 ].join("\n\n");

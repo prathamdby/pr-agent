@@ -66,7 +66,7 @@ export const APP_ERROR_KINDS = {
     "reconcile_no_row",
     "recovery_failed",
   ],
-  pi: ["prompt_idle_timeout"],
+  pi: ["prompt_idle_timeout", "prompt_wall_clock_timeout"],
   pr_workspace: [
     "commit_body_capitalization",
     "commit_body_invalid_prefix",

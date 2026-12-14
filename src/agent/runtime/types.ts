@@ -57,6 +57,7 @@ export type PiSessionSendOptions = {
   readonly reservedTerminalTool?: string;
   readonly reservedTerminalAttempts?: number;
   readonly deadlineMs?: number;
+  readonly wallClockTimeoutMs?: number;
   readonly checkpointId: string;
 };
 

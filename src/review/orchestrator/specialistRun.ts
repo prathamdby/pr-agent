@@ -52,7 +52,7 @@ import {
 } from "./orchestratorTypes.ts";
 
 const MAX_SESSION_ATTEMPTS = 3;
-const INITIAL_JITTER_MAX_MS = 3_000;
+const INITIAL_JITTER_MAX_MS = 0;
 const RETRY_BACKOFF_BASE_MS = 500;
 const EVIDENCE_REPAIR_MAX_TOOL_ROUNDS = Math.max(SUBMIT_ONLY_MAX_TOOL_ROUNDS + 2, 4);
 

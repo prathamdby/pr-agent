@@ -933,6 +933,7 @@ export function createBoundPolicyJudge(cfg: Config): BoundPolicyJudge {
         phase: "ci_summary",
         checkpointId: "bound_policy:judge",
         deadlineMs: BOUND_POLICY_JUDGE_TIMEOUT_MS,
+        wallClockTimeoutMs: BOUND_POLICY_JUDGE_TIMEOUT_MS,
       });
       return parseBoundPolicyYesIds(turn.text, askedIds);
     } catch (error) {
@@ -1194,6 +1195,10 @@ export type FindingBatchInput = {
   readonly repoPolicy?: RepoPolicyResult;
   readonly policyBaseSha?: string | null;
   readonly boundPolicyJudge?: BoundPolicyJudge;
+  readonly precomputedBoundByKey?: {
+    readonly judgedKeys: ReadonlySet<string>;
+    readonly boundByKey: ReadonlyMap<string, readonly string[]>;
+  };
   readonly readCheckoutFile?: (path: string) => Promise<string | undefined>;
   readonly reconciled?: ReconciledFindings;
   readonly judged?: boolean;
@@ -1532,14 +1537,28 @@ export async function publishFindingBatch(
   const operationKey = reviewInlineBatchOperationKey(batchId);
   const operationMarker =
     intentWorkItemId == null ? null : operationIntentMarker(operationKey, intentWorkItemId);
-  const boundByKey = await resolveBoundPolicyFooters({
-    policy: input.repoPolicy ?? { kind: "absent" },
-    findings: targets.inline.map((placement) => placement.finding),
-    judge: input.boundPolicyJudge,
-    evidenceLedger: input.evidenceLedger,
-    isPathInCheckout: input.isPathInCheckout,
-    readCheckoutFile: input.readCheckoutFile,
-  });
+  const inlineFindings = targets.inline.map((placement) => placement.finding);
+  const precomputedBound = input.precomputedBoundByKey;
+  const unjudgedInlineFindings = precomputedBound
+    ? inlineFindings.filter(
+        (finding) => !precomputedBound.judgedKeys.has(reviewFindingPlacementKey(finding)),
+      )
+    : inlineFindings;
+  const resolvedBoundByKey =
+    unjudgedInlineFindings.length > 0
+      ? await resolveBoundPolicyFooters({
+          policy: input.repoPolicy ?? { kind: "absent" },
+          findings: unjudgedInlineFindings,
+          judge: input.boundPolicyJudge,
+          evidenceLedger: input.evidenceLedger,
+          isPathInCheckout: input.isPathInCheckout,
+          readCheckoutFile: input.readCheckoutFile,
+        })
+      : new Map<string, readonly string[]>();
+  const boundByKey =
+    precomputedBound == null
+      ? resolvedBoundByKey
+      : new Map<string, readonly string[]>([...precomputedBound.boundByKey, ...resolvedBoundByKey]);
   const publishInline = () =>
     publishInlineReviewComments({
       prSurface: session.prSurface,

@@ -273,7 +273,7 @@ export const noToolsTurnGuidance =
   "This turn has no tools. Reply with only the JSON object described below.";
 
 export const nativeToolCallingGuidance =
-  "Call workspace tools directly for targeted reads (independent read-only calls run in parallel in one turn), or use `codemode` to run an async JavaScript program over the read-only `tools.*` helpers when batching, filtering, or cross-referencing multiple files in one turn.";
+  "Batch all independent unseeded reads, diffs, and searches into parallel workspace tool calls in one turn (or one `codemode` script when filtering across many files) instead of reading one file per turn. Never re-read diffs, excerpts, or context slices already provided in the prompt.";
 
 export const obstacleReportGuidance =
   "When a tool, prompt, input, or instruction blocks or degrades your step, call `report_obstacle` once and continue. Do not call it for findings or ordinary uncertainty.";

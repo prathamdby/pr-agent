@@ -303,6 +303,27 @@ export function buildSeedExcerptWindows(
   return bounded;
 }
 
+const SEED_IO_CONCURRENCY = 8;
+
+export async function mapBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = [];
+  const entries = items.entries();
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      for (const [index, item] of entries) {
+        results[index] = await fn(item, index);
+      }
+    }),
+  );
+  return results;
+}
+
 export async function buildChangedFileSeed(params: {
   readonly reader: PinnedRepositoryReader;
   readonly headSha: string;
@@ -342,11 +363,20 @@ export async function buildChangedFileSeed(params: {
   );
   const diffRangesByPath = new Map<string, CommentableRightLineRanges>();
 
+  const eligibleDiffFiles =
+    maxDiffBytes > 0
+      ? prioritized.filter(
+          (file) => !isSensitivePath(file.path) && !isGeneratedOrLockfilePath(file.path),
+        )
+      : [];
+  const fetchedDiffs = await mapBounded(eligibleDiffFiles, SEED_IO_CONCURRENCY, async (file) => ({
+    file,
+    diffResult: await params.reader.getDiffForPath(file.path).catch(() => null),
+  }));
+
   let remainingDiffBytes = Math.max(0, maxDiffBytes);
-  for (const file of prioritized) {
+  for (const { file, diffResult } of fetchedDiffs) {
     if (remainingDiffBytes <= 0) break;
-    if (isSensitivePath(file.path) || isGeneratedOrLockfilePath(file.path)) continue;
-    const diffResult = await params.reader.getDiffForPath(file.path).catch(() => null);
     if (
       diffResult == null ||
       diffResult.availability !== "available" ||
@@ -371,42 +401,65 @@ export async function buildChangedFileSeed(params: {
     return { files, listOmitted, diffs, excerpts };
   }
 
-  let remainingBytes = maxTotalBytes;
-  let filesWithExcerpts = 0;
+  const eligibleExcerptFiles = prioritized.filter(
+    (file) =>
+      file.status !== "deleted" &&
+      params.reader.isPathInCheckout(file.path) &&
+      !isSensitivePath(file.path) &&
+      !isGeneratedOrLockfilePath(file.path),
+  );
   const maxExcerptFiles = params.maxFilesForExcerpts;
-
-  for (const file of prioritized) {
-    if (remainingBytes <= 0) break;
-    if (maxExcerptFiles !== undefined && filesWithExcerpts >= maxExcerptFiles) break;
-    if (
-      file.status === "deleted" ||
-      !params.reader.isPathInCheckout(file.path) ||
-      isSensitivePath(file.path) ||
-      isGeneratedOrLockfilePath(file.path)
-    ) {
-      continue;
-    }
+  const excerptPlans = eligibleExcerptFiles.map((file) => {
     const indexedRanges = params.reader.diffIndex.files.get(file.path)?.commentableRightLineRanges;
     const ranges =
       indexedRanges != null && indexedRanges.length > 0
         ? indexedRanges
         : (diffRangesByPath.get(file.path) ?? []);
     const symbols = params.reader.lookupSymbolsInFile?.(file.path) ?? [];
-    const windows = buildSeedExcerptWindows(ranges, symbols, maxLinesPerFile);
+    return { file, windows: buildSeedExcerptWindows(ranges, symbols, maxLinesPerFile) };
+  });
+
+  const flatRequests: Array<{
+    readonly fileIndex: number;
+    readonly filePath: string;
+    readonly win: SeedExcerptWindow;
+  }> = [];
+  for (const [fileIndex, plan] of excerptPlans.entries()) {
+    for (const win of plan.windows) {
+      flatRequests.push({ fileIndex, filePath: plan.file.path, win });
+    }
+  }
+  const flatReads = await mapBounded(flatRequests, SEED_IO_CONCURRENCY, async (req) => {
+    const readResult = await params
+      .read({
+        path: req.filePath,
+        startLine: req.win.startLine,
+        endLine: req.win.endLine,
+        headSha: params.headSha,
+        allowLineWindowTruncation: true,
+      })
+      .catch(() => null);
+    return { ...req, readResult };
+  });
+  const readsByFile = new Map<
+    number,
+    Array<{ readonly win: SeedExcerptWindow; readonly readResult: DeliveredFileRead | null }>
+  >();
+  for (const item of flatReads) {
+    const list = readsByFile.get(item.fileIndex);
+    if (list) list.push({ win: item.win, readResult: item.readResult });
+    else readsByFile.set(item.fileIndex, [{ win: item.win, readResult: item.readResult }]);
+  }
+
+  let remainingBytes = maxTotalBytes;
+  let filesWithExcerpts = 0;
+  for (let fileIndex = 0; fileIndex < excerptPlans.length; fileIndex += 1) {
+    if (remainingBytes <= 0) break;
+    if (maxExcerptFiles !== undefined && filesWithExcerpts >= maxExcerptFiles) break;
     const deliveredForFile: Array<{ readonly startLine: number; readonly endLine: number }> = [];
     let addedForFile = false;
-
-    for (const win of windows) {
+    for (const { win, readResult } of readsByFile.get(fileIndex) ?? []) {
       if (remainingBytes <= 0) break;
-      const readResult = await params
-        .read({
-          path: file.path,
-          startLine: win.startLine,
-          endLine: win.endLine,
-          headSha: params.headSha,
-          allowLineWindowTruncation: true,
-        })
-        .catch(() => null);
       if (readResult == null || readResult.content.length === 0) continue;
       if (
         deliveredForFile.some(

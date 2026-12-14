@@ -244,28 +244,42 @@ export function toCoreTools(
   });
 }
 
-function createSendActivity(timeoutMs: number, sendAbort: AbortController) {
-  const enabled = typeof timeoutMs === "number" && timeoutMs > 0;
+function createSendActivity(
+  timeoutMs: number,
+  sendAbort: AbortController,
+  wallClockTimeoutMs?: number,
+) {
+  const idleEnabled = typeof timeoutMs === "number" && timeoutMs > 0;
+  const wallEnabled = typeof wallClockTimeoutMs === "number" && wallClockTimeoutMs > 0;
+  const enabled = idleEnabled || wallEnabled;
   const timers: Array<ReturnType<typeof setInterval>> = [];
-  let rejectOnIdle: ((error: Error) => void) | undefined;
+  const wallTimers: Array<ReturnType<typeof setTimeout>> = [];
+  let rejectOnTimeout: ((error: Error) => void) | undefined;
   let lastActivityAt = Date.now();
-  let rejected = false;
+  const startedAt = Date.now();
+  let rejectedKind: "idle" | "wall" | null = null;
   const markActivity = () => {
     lastActivityAt = Date.now();
   };
   const timeoutError = () =>
-    new AppError({
-      domain: "pi",
-      kind: "prompt_idle_timeout",
-      message: `Provider prompt timeout: no activity for ${timeoutMs}ms`,
-    });
+    rejectedKind === "wall"
+      ? new AppError({
+          domain: "pi",
+          kind: "prompt_wall_clock_timeout",
+          message: `Provider prompt wall-clock timeout: exceeded ${wallClockTimeoutMs}ms`,
+        })
+      : new AppError({
+          domain: "pi",
+          kind: "prompt_idle_timeout",
+          message: `Provider prompt timeout: no activity for ${timeoutMs}ms`,
+        });
   return {
     markActivity,
     get rejected() {
-      return rejected;
+      return rejectedKind !== null;
     },
     assertNotTimedOut() {
-      if (rejected) throw timeoutError();
+      if (rejectedKind !== null) throw timeoutError();
     },
     async run(work: Promise<void>) {
       void work.catch(() => undefined);
@@ -274,34 +288,55 @@ function createSendActivity(timeoutMs: number, sendAbort: AbortController) {
         return;
       }
       let interval: ReturnType<typeof setInterval> | undefined;
-      const idle = new Promise<never>((_, reject) => {
-        rejectOnIdle = reject;
+      let wallTimer: ReturnType<typeof setTimeout> | undefined;
+      const watchdog = new Promise<never>((_, reject) => {
+        rejectOnTimeout = reject;
         markActivity();
-        interval = setInterval(
-          () => {
-            if (Date.now() - lastActivityAt >= timeoutMs && !rejected) {
-              rejected = true;
+        if (wallEnabled) {
+          const remainingWallMs = Math.max(0, wallClockTimeoutMs - (Date.now() - startedAt));
+          wallTimer = setTimeout(() => {
+            if (rejectedKind === null) {
+              rejectedKind = "wall";
               sendAbort.abort();
-              rejectOnIdle?.(timeoutError());
+              rejectOnTimeout?.(timeoutError());
             }
-          },
-          Math.max(1, Math.min(timeoutMs, 1000)),
-        );
-        timers.push(interval);
+          }, remainingWallMs);
+          wallTimers.push(wallTimer);
+        }
+        if (idleEnabled) {
+          interval = setInterval(
+            () => {
+              if (Date.now() - lastActivityAt >= timeoutMs && rejectedKind === null) {
+                rejectedKind = "idle";
+                sendAbort.abort();
+                rejectOnTimeout?.(timeoutError());
+              }
+            },
+            Math.max(1, Math.min(timeoutMs, 1000)),
+          );
+          timers.push(interval);
+        }
       });
       try {
-        await Promise.race([work, idle]);
+        await Promise.race([work, watchdog]);
       } finally {
         if (interval !== undefined) {
           clearInterval(interval);
           const index = timers.indexOf(interval);
           if (index >= 0) timers.splice(index, 1);
         }
+        if (wallTimer !== undefined) {
+          clearTimeout(wallTimer);
+          const index = wallTimers.indexOf(wallTimer);
+          if (index >= 0) wallTimers.splice(index, 1);
+        }
       }
     },
     dispose() {
       for (const timer of timers) clearInterval(timer);
       timers.length = 0;
+      for (const timer of wallTimers) clearTimeout(timer);
+      wallTimers.length = 0;
     },
   };
 }
@@ -702,6 +737,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
       const activity = createSendActivity(
         opts.deadlineMs ?? params.cfg.provider.promptTimeoutMs,
         sendAbort,
+        opts.wallClockTimeoutMs,
       );
       const compaction = createSessionCompaction(params.compactionPolicy, {
         model,
@@ -755,7 +791,10 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         },
         cacheRetention: params.promptCachePolicy.retention,
         sessionId: sessionCacheId,
-        timeoutMs: params.cfg.provider.promptTimeoutMs,
+        timeoutMs:
+          opts.wallClockTimeoutMs != null && opts.wallClockTimeoutMs > 0
+            ? Math.min(params.cfg.provider.promptTimeoutMs, opts.wallClockTimeoutMs)
+            : params.cfg.provider.promptTimeoutMs,
         maxRetries: params.cfg.provider.retryMax,
         maxRetryDelayMs: params.cfg.provider.maxRetryDelayMs,
         ...(thinking === "off" ? {} : { reasoning: thinking }),
