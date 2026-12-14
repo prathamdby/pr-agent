@@ -1,4 +1,5 @@
 import {
+  LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE,
   LOCAL_WORKSPACE_MAX_FILE_BYTES,
   LOCAL_WORKSPACE_SEARCH_MAX_MATCHES,
   LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
@@ -167,6 +168,30 @@ export function rankPathsByQuery(query: string, paths: readonly string[]): strin
   return scored.map((entry) => entry.path);
 }
 
+function computeExcludePaths(
+  sortedCheckoutPaths: readonly string[],
+  allowedPaths: readonly string[],
+): string[] | null {
+  if (
+    allowedPaths.length === 0 ||
+    allowedPaths.length >= sortedCheckoutPaths.length ||
+    sortedCheckoutPaths.length - allowedPaths.length > LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE
+  ) {
+    return null;
+  }
+  const excluded: string[] = [];
+  let allowedIdx = 0;
+  for (const checkoutPath of sortedCheckoutPaths) {
+    if (allowedIdx < allowedPaths.length && allowedPaths[allowedIdx] === checkoutPath) {
+      allowedIdx += 1;
+    } else {
+      excluded.push(checkoutPath);
+    }
+  }
+  if (allowedIdx !== allowedPaths.length) return null;
+  return excluded.length < allowedPaths.length ? excluded : null;
+}
+
 export function createWorkspaceSearch(params: {
   readonly sortedCheckoutPaths: readonly string[];
   readonly gitGrep: (params: GitGrepWorkspaceParams) => Promise<GitGrepWorkspaceResult>;
@@ -182,7 +207,21 @@ export function createWorkspaceSearch(params: {
         input.maxOutputBytes ?? LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
         LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES,
       );
-      const raw = await gitGrep({ ...input, maxResults, maxOutputBytes });
+      const excludePaths =
+        input.paths !== undefined && input.excludePaths === undefined
+          ? computeExcludePaths(sortedCheckoutPaths, input.paths)
+          : null;
+      const grepInput =
+        excludePaths !== null
+          ? {
+              query: input.query,
+              ...(input.queries !== undefined ? { queries: input.queries } : {}),
+              maxResults,
+              maxOutputBytes,
+              excludePaths,
+            }
+          : { ...input, maxResults, maxOutputBytes };
+      const raw = await gitGrep(grepInput);
       const matches: WorkspaceSearchMatch[] = [];
       let outputBytes = 0;
       let truncated = raw.truncated;

@@ -1,5 +1,6 @@
-import { lstat, realpath } from "node:fs/promises";
-import { relative, sep } from "node:path";
+import type { Dirent } from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import * as v from "valibot";
 import { AppError } from "../../errors/appError.ts";
@@ -11,6 +12,7 @@ import {
 import {
   assertContainedWorkspacePath,
   assertWorkspacePath,
+  supportsMultiQueryGrep,
   type CheckoutCoverage,
   type PathPolicy,
   type PinnedRepositoryReader,
@@ -263,6 +265,75 @@ async function isAllowedVerificationSearchPath(
   }
 }
 
+async function resolveVerificationSearchPaths(
+  root: string,
+  all: readonly string[],
+  policy: PathPolicy,
+): Promise<{ readonly allowedPaths: readonly string[]; readonly filteredCount: number }> {
+  if (all.length === 0) return { allowedPaths: [], filteredCount: 0 };
+  const allowedMask = new Uint8Array(all.length);
+  const byDir = new Map<
+    string,
+    Array<{ readonly index: number; readonly base: string; readonly path: string }>
+  >();
+  const fallbackItems: Array<{ readonly index: number; readonly path: string }> = [];
+  for (const [index, entry] of all.entries()) {
+    if (!policy.allows(entry)) continue;
+    if (
+      normalizeVerificationPath(entry) !== entry ||
+      entry.startsWith("/") ||
+      entry.split("/").includes("..")
+    ) {
+      fallbackItems.push({ index, path: entry });
+      continue;
+    }
+    const slash = entry.lastIndexOf("/");
+    const dir = slash === -1 ? "" : entry.slice(0, slash);
+    const base = slash === -1 ? entry : entry.slice(slash + 1);
+    let group = byDir.get(dir);
+    if (group === undefined) {
+      group = [];
+      byDir.set(dir, group);
+    }
+    group.push({ index, base, path: entry });
+  }
+  if (byDir.size > 0) {
+    const realRoot = await realpath(root);
+    const dirEntries = [...byDir.entries()];
+    for (let offset = 0; offset < dirEntries.length; offset += 64) {
+      await Promise.all(
+        dirEntries.slice(offset, offset + 64).map(async ([dir, items]) => {
+          const dirFull = dir.length === 0 ? root : assertWorkspacePath(root, dir);
+          const expectedRealDir = dir.length === 0 ? realRoot : join(realRoot, dir);
+          let entries: Dirent[];
+          try {
+            if ((await realpath(dirFull)) !== expectedRealDir) return;
+            entries = await readdir(dirFull, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          const direntByName = new Map(entries.map((dirent) => [dirent.name, dirent]));
+          for (const item of items) {
+            const dirent = direntByName.get(item.base);
+            if (dirent === undefined || dirent.isSymbolicLink()) continue;
+            if (dirent.isFile()) allowedMask[item.index] = 1;
+            else fallbackItems.push({ index: item.index, path: item.path });
+          }
+        }),
+      );
+    }
+  }
+  for (let offset = 0; offset < fallbackItems.length; offset += 64) {
+    const chunk = fallbackItems.slice(offset, offset + 64);
+    const results = await Promise.all(chunk.map((item) => policy.allowsSearch(item.path)));
+    chunk.forEach((item, i) => {
+      if (results[i]) allowedMask[item.index] = 1;
+    });
+  }
+  const allowedPaths = all.filter((_, i) => allowedMask[i] === 1);
+  return { allowedPaths, filteredCount: all.length - allowedPaths.length };
+}
+
 export async function isTriageSearchPathAllowed(root: string, path: string): Promise<boolean> {
   return isAllowedTriageSearchPath(root, await realpath(root), path);
 }
@@ -295,9 +366,9 @@ export function createPathPolicy(
     if (profile.kind === "investigation") return pathAllowedForAsk(path, profile.gate);
     const normalized = normalize(path);
     if (profile.kind === "verification") {
-      if (!normalized || isSensitivePath(normalized)) return false;
+      if (!normalized) return false;
       if (!isTriageControlPath(normalized)) return true;
-      return allowedControlPaths?.has(normalized) === true;
+      return !isSensitivePath(normalized) && allowedControlPaths?.has(normalized) === true;
     }
     return !isTriageControlPath(normalized);
   };
@@ -654,14 +725,46 @@ async function searchRankedTerms(
   },
 ) {
   const fullCoverage = params.allowedPaths.length === workspace.sortedCheckoutPaths.length;
-  const results = await Promise.all(
+  const perTermMaxOutputBytes = Math.floor(params.maxOutputBytes / params.terms.length);
+  const pathArg = fullCoverage ? {} : { paths: params.allowedPaths };
+  let results:
+    | ReadonlyArray<{
+        readonly term: string;
+        readonly result: Awaited<ReturnType<PinnedRepositoryReader["grepLiteral"]>>;
+      }>
+    | undefined;
+  const firstTerm = params.terms[0];
+  if (
+    params.terms.length > 1 &&
+    firstTerm !== undefined &&
+    supportsMultiQueryGrep(workspace.grepLiteral) &&
+    params.terms.every((term) => !term.includes("\n") && !term.includes("\r"))
+  ) {
+    const combined = await workspace.grepLiteral({
+      query: firstTerm,
+      queries: params.terms,
+      maxResults: LOCAL_WORKSPACE_SEARCH_MAX_MATCHES,
+      maxOutputBytes: perTermMaxOutputBytes,
+      ...pathArg,
+    });
+    if (!combined.truncated && combined.matches.length <= LOCAL_WORKSPACE_SEARCH_MAX_MATCHES) {
+      results = params.terms.map((term) => ({
+        term,
+        result: {
+          matches: combined.matches.filter((match) => match.text.includes(term)),
+          truncated: false,
+        },
+      }));
+    }
+  }
+  results ??= await Promise.all(
     params.terms.map(async (term) => ({
       term,
       result: await workspace.grepLiteral({
         query: term,
         maxResults: LOCAL_WORKSPACE_SEARCH_MAX_MATCHES,
-        maxOutputBytes: Math.floor(params.maxOutputBytes / params.terms.length),
-        ...(fullCoverage ? {} : { paths: params.allowedPaths }),
+        maxOutputBytes: perTermMaxOutputBytes,
+        ...pathArg,
       }),
     })),
   );
@@ -1218,20 +1321,11 @@ function buildVerificationTools(
     | undefined;
   const getSearchPaths = async () => {
     if (cachedSearchPaths) return cachedSearchPaths;
-    const pending = (async () => {
-      const all = workspace.sortedCheckoutPaths;
-      const allowedPaths: string[] = [];
-      let filteredCount = 0;
-      for (let offset = 0; offset < all.length; offset += 64) {
-        const chunk = all.slice(offset, offset + 64);
-        const results = await Promise.all(chunk.map((p) => policy.allowsSearch(p)));
-        chunk.forEach((entry, i) => {
-          if (results[i]) allowedPaths.push(entry);
-          else filteredCount += 1;
-        });
-      }
-      return { allowedPaths, filteredCount };
-    })();
+    const pending = resolveVerificationSearchPaths(
+      workspace.agentCwd,
+      workspace.sortedCheckoutPaths,
+      policy,
+    );
     cachedSearchPaths = pending;
     try {
       return await pending;

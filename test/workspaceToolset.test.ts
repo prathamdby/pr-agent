@@ -36,6 +36,7 @@ import {
 import { isTriageSearchPathAllowed } from "../src/agent/tools/workspaceToolset.ts";
 import {
   buildCheckoutCoverage,
+  createPinnedRepositoryReader,
   gitGrepWorkspace,
   type GitGrepWorkspaceParams,
   createWritableRepositoryReader,
@@ -53,7 +54,7 @@ import { createTestEvidenceLedger } from "./helpers/evidenceTestHelpers.ts";
 import { hashNormalizedLineText, recordDeliveredFileRead } from "../src/review/evidenceLedger.ts";
 import { loadCitedExcerpts } from "../src/review/orchestrator/orchestratorTools.ts";
 import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
-import { rankPathsByQuery } from "../src/prWorkspace/workspaceSearch.ts";
+import { createWorkspaceSearch, rankPathsByQuery } from "../src/prWorkspace/workspaceSearch.ts";
 import {
   buildSymbolIndex,
   querySymbolIndex,
@@ -3761,6 +3762,234 @@ describe("createGovernedReviewEvidenceReader", () => {
       );
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+describe("workspace search optimizations", () => {
+  it("inverts large sorted path allowlists into excludePaths and falls back when exclusions exceed the chunk cap", async () => {
+    const allPaths = Array.from(
+      { length: 400 },
+      (_, i) => `src/f_${String(i).padStart(3, "0")}.ts`,
+    );
+    const seen: GitGrepWorkspaceParams[] = [];
+    const search = createWorkspaceSearch({
+      sortedCheckoutPaths: allPaths,
+      gitGrep: async (params) => {
+        seen.push(params);
+        return { matches: [], truncated: false };
+      },
+    });
+
+    const fewExcluded = allPaths.filter((p) => p !== "src/f_005.ts" && p !== "src/f_399.ts");
+    await search.search({ query: "needle", maxResults: 20, paths: fewExcluded });
+    expect(seen[0]?.paths).toBeUndefined();
+    expect(seen[0]?.excludePaths).toEqual(["src/f_005.ts", "src/f_399.ts"]);
+
+    const manyExcluded = allPaths.slice(LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE + 5);
+    await search.search({ query: "needle", maxResults: 20, paths: manyExcluded });
+    expect(seen[1]?.excludePaths).toBeUndefined();
+    expect(seen[1]?.paths).toEqual(manyExcluded);
+
+    await search.search({
+      query: "needle",
+      maxResults: 20,
+      paths: ["src/f_001.ts", "src/not_in_checkout.ts"],
+    });
+    expect(seen[2]?.excludePaths).toBeUndefined();
+    expect(seen[2]?.paths).toEqual(["src/f_001.ts", "src/not_in_checkout.ts"]);
+  });
+
+  it("supports excludePaths with special characters and multi-term queries in gitGrepWorkspace", async () => {
+    const root = await mkdtemp(join(tmpdir(), "git-grep-exclude-multi-"));
+    try {
+      await writeWorkspaceFiles(root, {
+        "src/special [1]/blocked*?.ts": "secret_hit alpha_hit\n",
+        "src/dash/-blocked.ts": "secret_hit beta_hit\n",
+        "src/keep.ts": "secret_hit\nalpha_hit\nbeta_hit\n",
+      });
+      const gitOpts = { privateGitDir: join(root, ".git"), agentCwd: root };
+      const excluded = await gitGrepWorkspace(gitOpts, {
+        query: "secret_hit",
+        maxResults: 20,
+        timeoutMs: 10_000,
+        excludePaths: ["src/special [1]/blocked*?.ts", "src/dash/-blocked.ts"],
+      });
+      expect(excluded.matches).toEqual([{ path: "src/keep.ts", line: 1, text: "secret_hit" }]);
+
+      const multi = await gitGrepWorkspace(gitOpts, {
+        query: "alpha_hit",
+        queries: ["alpha_hit", "beta_hit"],
+        maxResults: 20,
+        timeoutMs: 10_000,
+        excludePaths: ["src/special [1]/blocked*?.ts", "src/dash/-blocked.ts"],
+      });
+      expect(multi.matches).toEqual([
+        { path: "src/keep.ts", line: 2, text: "alpha_hit" },
+        { path: "src/keep.ts", line: 3, text: "beta_hit" },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps all ranked terms and excludes sensitive files on under-cap exclude-path search", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ranked-exclude-under-cap-"));
+    try {
+      const files: Record<string, string> = {
+        ".env": "alpha_term SECRET_EXCLUDE\n",
+        "src/both.ts": "alpha_term beta_term\n",
+        "src/only_alpha.ts": "alpha_term\n",
+        "src/only_beta.ts": "beta_term\n",
+      };
+      await writeWorkspaceFiles(root, files);
+      const sortedPaths = Object.keys(files).toSorted();
+      const pinned = createPinnedRepositoryReader({
+        agentCwd: root,
+        privateGitDir: join(root, ".git"),
+        headSha: "e".repeat(40),
+        checkoutPaths: new Set(sortedPaths),
+        sortedCheckoutPaths: sortedPaths,
+        checkoutMode: "full",
+        changedFiles: [],
+        changedFileByPath: new Map(),
+        diffIndex: createCachedPrDiffIndex(),
+        stats: { truncated: false, totalChanges: 0, fileCount: 0 },
+        patchByPath: new Map(),
+        patchOmittedByCapPaths: new Set(),
+        symbolIndex: null,
+      });
+      try {
+        const { executors } = buildWorkspaceTools(pinned.reader, { limits: testLimits() });
+        const out = (await executors.searchWorkspace({
+          query: "alpha_term",
+          terms: ["beta_term"],
+          maxResults: 20,
+        })) as {
+          files: Array<{ path: string; terms: string[] }>;
+          matches: Array<{ path: string; line: number; text: string }>;
+          truncated: boolean;
+        };
+        expect(out.truncated).toBe(false);
+        expect(out.files).toEqual([
+          { path: "src/both.ts", terms: ["alpha_term", "beta_term"] },
+          { path: "src/only_alpha.ts", terms: ["alpha_term"] },
+          { path: "src/only_beta.ts", terms: ["beta_term"] },
+        ]);
+        expect(out.matches).toEqual([
+          { path: "src/both.ts", line: 1, text: "alpha_term beta_term" },
+          { path: "src/only_alpha.ts", line: 1, text: "alpha_term" },
+          { path: "src/only_beta.ts", line: 1, text: "beta_term" },
+        ]);
+        const payload = JSON.stringify(out);
+        expect(payload).not.toContain(".env");
+        expect(payload).not.toContain("SECRET_EXCLUDE");
+      } finally {
+        pinned.dispose();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to per-term ranked search when combined multi-term matches exceed the cap", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ranked-fallback-"));
+    try {
+      const files: Record<string, string> = {
+        ".env": "common_term rare_term\n",
+        "src/a_common.ts": "common_term\n".repeat(150),
+        "src/b_rare.ts": "rare_term\n".repeat(150),
+        "src/z_both.ts": "common_term rare_term\n",
+      };
+      await writeWorkspaceFiles(root, files);
+      const sortedPaths = Object.keys(files).toSorted();
+      const pinned = createPinnedRepositoryReader({
+        agentCwd: root,
+        privateGitDir: join(root, ".git"),
+        headSha: "c".repeat(40),
+        checkoutPaths: new Set(sortedPaths),
+        sortedCheckoutPaths: sortedPaths,
+        checkoutMode: "full",
+        changedFiles: [],
+        changedFileByPath: new Map(),
+        diffIndex: createCachedPrDiffIndex(),
+        stats: { truncated: false, totalChanges: 0, fileCount: 0 },
+        patchByPath: new Map(),
+        patchOmittedByCapPaths: new Set(),
+        symbolIndex: null,
+      });
+      try {
+        const { executors } = buildWorkspaceTools(pinned.reader, { limits: testLimits() });
+        const out = (await executors.searchWorkspace({
+          query: "common_term",
+          terms: ["rare_term"],
+          maxResults: 10,
+        })) as {
+          files: Array<{ path: string; terms: string[] }>;
+          truncated: boolean;
+        };
+        expect(out.truncated).toBe(true);
+        expect(out.files[0]).toEqual({
+          path: "src/z_both.ts",
+          terms: ["common_term", "rare_term"],
+        });
+        expect(out.files.some((file) => file.path === ".env")).toBe(false);
+      } finally {
+        pinned.dispose();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects both file symlinks and symlinked parent directories in verification searchWorkspace", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ver-dir-symlink-"));
+    const outside = await mkdtemp(join(tmpdir(), "ver-dir-outside-"));
+    try {
+      await writeFile(join(outside, "leaked.ts"), "export const x = 'ver_sym_needle';\n");
+      await writeWorkspaceFiles(root, {
+        "src/safe.ts": "export const ok = 'ver_sym_needle';\n",
+        ".env": "SECRET=ver_sym_needle\n",
+      });
+      await symlink(join(outside, "leaked.ts"), join(root, "src/file-link.ts"));
+      await symlink(outside, join(root, "linked-dir"));
+      const paths = [".env", "linked-dir/leaked.ts", "src/file-link.ts", "src/safe.ts"];
+      const pinned = createPinnedRepositoryReader({
+        agentCwd: root,
+        privateGitDir: join(root, ".git"),
+        headSha: "d".repeat(40),
+        checkoutPaths: new Set(paths),
+        sortedCheckoutPaths: paths,
+        checkoutMode: "full",
+        changedFiles: [],
+        changedFileByPath: new Map(),
+        diffIndex: createCachedPrDiffIndex(),
+        stats: { truncated: false, totalChanges: 0, fileCount: 0 },
+        patchByPath: new Map(),
+        patchOmittedByCapPaths: new Set(),
+        symbolIndex: null,
+      });
+      try {
+        const { executors } = buildWorkspaceTools({
+          profile: "verification",
+          reader: pinned.reader,
+        });
+        const out = (await executors.searchWorkspace({
+          query: "ver_sym_needle",
+          maxResults: 20,
+        })) as {
+          matches: Array<{ path: string; line: number; text: string }>;
+          filtered?: boolean;
+        };
+        expect(out.matches).toEqual([
+          { path: "src/safe.ts", line: 1, text: "export const ok = 'ver_sym_needle';" },
+        ]);
+        expect(out.filtered).toBe(true);
+      } finally {
+        pinned.dispose();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
     }
   });
 });

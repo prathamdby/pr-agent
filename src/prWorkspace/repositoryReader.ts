@@ -83,9 +83,11 @@ export type WorkspacePathDiff =
 
 export type GitGrepWorkspaceParams = {
   readonly query: string;
+  readonly queries?: readonly string[];
   readonly maxResults: number;
   readonly maxOutputBytes?: number;
   readonly paths?: readonly string[];
+  readonly excludePaths?: readonly string[];
 };
 type GitGrepWorkspaceMatch = {
   readonly path: string;
@@ -526,6 +528,11 @@ export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
 }
 
 const defaultGitGrepLimiter = createConcurrencyLimiter(LOCAL_WORKSPACE_GREP_CONCURRENCY);
+const multiQueryGrepFns = new WeakSet<RepositoryReader["grepLiteral"]>();
+
+export function supportsMultiQueryGrep(fn: RepositoryReader["grepLiteral"]): boolean {
+  return multiQueryGrepFns.has(fn);
+}
 
 export async function gitGrepWorkspace(
   workspace: { readonly privateGitDir: string; readonly agentCwd: string },
@@ -539,7 +546,11 @@ export async function gitGrepWorkspace(
   const runLimited = params.runLimited ?? defaultGitGrepLimiter;
   const chunks: string[][] = [];
   if (!params.paths) {
-    chunks.push(["."]);
+    if (params.excludePaths?.length) {
+      chunks.push([".", ...params.excludePaths.map((p) => `:(exclude,literal)${p}`)]);
+    } else {
+      chunks.push(["."]);
+    }
   } else {
     for (let i = 0; i < params.paths.length; i += LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE) {
       chunks.push(
@@ -549,6 +560,9 @@ export async function gitGrepWorkspace(
       );
     }
   }
+  const patternArgs = (params.queries?.length ? params.queries : [params.query]).flatMap(
+    (pattern) => ["-e", pattern],
+  );
   const matches: GitGrepWorkspaceMatch[] = [];
   let truncated = false;
   let outputBytes = 0;
@@ -566,7 +580,7 @@ export async function gitGrepWorkspace(
       objectStoreByteLimit: params.objectStoreByteLimit,
     };
     const result = await runLimited(() =>
-      startWorkspaceGit(["grep", "-nF", "-I", "-z", "-e", params.query, "--", ...pathspecs], opts),
+      startWorkspaceGit(["grep", "-nF", "-I", "-z", ...patternArgs, "--", ...pathspecs], opts),
     );
     let chunkTruncated = false;
     if (isCleanExit(result)) {
@@ -733,6 +747,7 @@ export function createPinnedRepositoryReader(params: {
         { ...grepParams, timeoutMs: LOCAL_WORKSPACE_FETCH_TIMEOUT_MS, objectStoreByteLimit },
       ),
   });
+  multiQueryGrepFns.add(workspaceSearch.search);
 
   return {
     reader: {
