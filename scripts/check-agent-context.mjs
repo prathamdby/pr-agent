@@ -549,10 +549,9 @@ function isRepoCodeIdentifier(token) {
   );
 }
 
-function loadRepoCodeCorpus() {
+function loadRepoCodeIdentifiers() {
   const roots = [
     ...walkFiles(path.join(ROOT, "src"), (name) => name.endsWith(".ts")),
-    ...walkFiles(path.join(ROOT, "test"), (name) => name.endsWith(".ts")),
     ...walkFiles(path.join(ROOT, "site"), (name) => name.endsWith(".ts") || name.endsWith(".tsx")),
     ...walkFiles(
       path.join(ROOT, "scripts"),
@@ -561,11 +560,18 @@ function loadRepoCodeCorpus() {
     ...["tsconfig.base.json", "tsconfig.json", ".env.example", "package.json"].filter(exists),
   ];
   if (roots.length === 0) return null;
-  return roots.map((rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")).join("\n");
+  const identifiers = new Set();
+  for (const rel of roots) {
+    const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    for (const match of content.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) {
+      identifiers.add(match[0]);
+    }
+  }
+  return identifiers;
 }
 
 function checkRepoPolicyRules() {
-  const codeCorpus = loadRepoCodeCorpus();
+  const codeIdentifiers = loadRepoCodeIdentifiers();
   const policyDir = path.join(ROOT, ".pr-agent");
   if (!fs.existsSync(policyDir) || !fs.statSync(policyDir).isDirectory()) {
     fail("Rule: .pr-agent holds this repo's review policy. Fix: restore the .pr-agent directory.");
@@ -673,9 +679,9 @@ function checkRepoPolicyRules() {
         }
         continue;
       }
-      if (codeCorpus !== null) {
+      if (codeIdentifiers !== null) {
         const cleaned = rawToken.replace(/\(\.\.\.\)$|\(\)$|\[\]$/, "");
-        if (isRepoCodeIdentifier(cleaned) && !codeCorpus.includes(cleaned)) {
+        if (isRepoCodeIdentifier(cleaned) && !codeIdentifiers.has(cleaned)) {
           fail(
             `Rule: ${rel} cites code symbols that exist in the repo. Fix: update or remove stale symbol ${rawToken}.`,
           );
