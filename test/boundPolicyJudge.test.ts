@@ -6,6 +6,7 @@ import {
   numberCandidatePairs,
   parseBoundPolicyYesIds,
   resolveBoundPolicyFooters,
+  resolveBoundPolicyFootersWithStatus,
   type BoundPolicyJudgePair,
 } from "../src/review/publish/reviewPublish.ts";
 import {
@@ -280,6 +281,27 @@ describe("resolveBoundPolicyFooters", () => {
       findings: [findingAt("src/a.ts", 10)],
     });
     expect(bound.size).toBe(0);
+  });
+
+  it("distinguishes a real no-match from a failed judge in resolveBoundPolicyFootersWithStatus", async () => {
+    const finding = findingAt("src/a.ts", 10);
+    const noMatch = await resolveBoundPolicyFootersWithStatus({
+      policy: loadedPolicy([alwaysApply]),
+      findings: [finding],
+      judge: async () => [],
+    });
+    expect(noMatch.ok).toBe(true);
+    expect(noMatch.boundByKey.size).toBe(0);
+
+    const failed = await resolveBoundPolicyFootersWithStatus({
+      policy: loadedPolicy([alwaysApply]),
+      findings: [finding],
+      judge: async () => {
+        throw new Error("timeout");
+      },
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.boundByKey.size).toBe(0);
   });
 });
 

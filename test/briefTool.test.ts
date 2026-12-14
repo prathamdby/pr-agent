@@ -6,6 +6,7 @@ import * as v from "valibot";
 import { describe, expect, it } from "vitest";
 import {
   buildSpecialistBriefTool,
+  buildSurroundingContextSlices,
   materializeBriefContextSlices,
   recordMaterializedBriefSlices,
   specialistBriefSchema,
@@ -769,6 +770,190 @@ describe("materializeBriefContextSlices", () => {
     });
     expect(capped).toHaveLength(1);
     expect(capped[0]?.path).toBe("src/caller.ts");
+  });
+
+  it("materializes reconReads excluding seed tools and appends non-overlapping extraSlices within budget", async () => {
+    const headSha = "d".repeat(40);
+    const files: Record<string, readonly string[]> = {
+      "src/recon.ts": Array.from({ length: 10 }, (_, i) => `recon line ${i + 1}`),
+      "src/seedOnly.ts": Array.from({ length: 10 }, (_, i) => `seed line ${i + 1}`),
+      "src/extra.ts": Array.from({ length: 10 }, (_, i) => `extra line ${i + 1}`),
+    };
+    const reader = {
+      isPathInCheckout: (p: string) => p in files,
+      changedFileByPath: new Map(),
+    };
+    const readPaths: string[] = [];
+    const read = async (window: { path: string; startLine: number; endLine: number }) => {
+      readPaths.push(window.path);
+      const lines = files[window.path];
+      if (!lines) return null;
+      return {
+        path: window.path,
+        headSha,
+        tool: "readWorkspaceFile",
+        startLine: window.startLine,
+        endLine: Math.min(window.endLine, lines.length),
+        content: lines.slice(window.startLine - 1, window.endLine).join("\n"),
+      };
+    };
+    const brief = {
+      prIntent: "Test recon forwarding.",
+      architectureNotes: "Notes.",
+      fileMap: "src/recon.ts",
+      riskAreas: [],
+      specialistFocus: {
+        security: "Check security.",
+        correctness: "Check correctness.",
+        quality: "Check quality.",
+        tests: "Check tests.",
+      },
+    };
+    const reconReads = [
+      {
+        path: "src/recon.ts",
+        headSha,
+        tool: "readWorkspaceFile",
+        startLine: 1,
+        endLine: 4,
+        contentHash: "a".repeat(64),
+        recordedAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        path: "src/seedOnly.ts",
+        headSha,
+        tool: "changed_file_seed",
+        startLine: 1,
+        endLine: 4,
+        contentHash: "b".repeat(64),
+        recordedAt: "2026-01-01T00:00:01Z",
+      },
+    ];
+    const extraSlices = [
+      {
+        path: "src/recon.ts",
+        headSha,
+        tool: "brief_context_slice",
+        startLine: 1,
+        endLine: 4,
+        content: (files["src/recon.ts"] ?? []).slice(0, 4).join("\n"),
+        why: "Overlapping extra.",
+      },
+      {
+        path: "src/extra.ts",
+        headSha,
+        tool: "brief_context_slice",
+        startLine: 1,
+        endLine: 4,
+        content: (files["src/extra.ts"] ?? []).slice(0, 4).join("\n"),
+        why: "Non-overlapping extra.",
+      },
+    ];
+
+    const slices = await materializeBriefContextSlices({
+      brief,
+      specialist: "correctness",
+      changedFileSeed: { files: [], listOmitted: 0, diffs: [], excerpts: [] },
+      reader,
+      read,
+      headSha,
+      reconReads,
+      extraSlices,
+    });
+    expect(readPaths).toEqual(["src/recon.ts"]);
+    expect(slices.map((slice) => [slice.path, slice.why])).toEqual([
+      ["src/recon.ts", "Opened during reconnaissance."],
+      ["src/extra.ts", "Non-overlapping extra."],
+    ]);
+
+    const reconBytes = Buffer.byteLength(slices[0]?.content ?? "", "utf8");
+    const tight = await materializeBriefContextSlices({
+      brief,
+      specialist: "correctness",
+      changedFileSeed: { files: [], listOmitted: 0, diffs: [], excerpts: [] },
+      reader,
+      read,
+      headSha,
+      reconReads,
+      extraSlices,
+      maxTotalBytes: reconBytes,
+    });
+    expect(tight.map((slice) => slice.path)).toEqual(["src/recon.ts"]);
+  });
+
+  it("ignores substring grep hits and anchors caller slices on the longest token-boundary symbol match", async () => {
+    const headSha = "a".repeat(40);
+    const callerLines = Array.from({ length: 200 }, (_, i) => `// line ${i + 1}`);
+    callerLines[1] = "const username = 'alice';";
+    callerLines[149] = "export const value = userToken(username);";
+    const noiseLines = ["const username = 'bob';", "export const label = 'user_profile';"];
+    const files: Record<string, readonly string[]> = {
+      "src/changed.ts": ["export function user() {}", "export function userToken() {}"],
+      "other/caller.ts": callerLines,
+      "other/noise.ts": noiseLines,
+    };
+    const reader = {
+      changedFiles: [{ path: "src/changed.ts", status: "modified" }],
+      checkoutPaths: new Set(Object.keys(files)),
+      diffIndex: { files: new Map(), truncated: false, listPullRequestFilesIngested: false },
+      sortedCheckoutPaths: Object.keys(files).toSorted(),
+      isPathInCheckout: (filePath: string) => filePath in files,
+      lookupSymbolsInFile: (filePath: string) =>
+        filePath === "src/changed.ts"
+          ? [
+              { path: "src/changed.ts", name: "user", kind: "function", startLine: 1, endLine: 1 },
+              {
+                path: "src/changed.ts",
+                name: "userToken",
+                kind: "function",
+                startLine: 2,
+                endLine: 2,
+              },
+            ]
+          : [],
+      grepLiteral: async () => ({
+        matches: [
+          { path: "other/noise.ts", line: 1, text: "const username = 'bob';" },
+          { path: "other/caller.ts", line: 2, text: "const username = 'alice';" },
+          {
+            path: "other/caller.ts",
+            line: 150,
+            text: "export const value = userToken(username);",
+          },
+        ],
+        truncated: false,
+      }),
+    } as unknown as Parameters<typeof buildSurroundingContextSlices>[0]["reader"];
+
+    const read: Parameters<typeof buildSurroundingContextSlices>[0]["read"] = async (window) => {
+      const lines = files[window.path];
+      if (!lines) return null;
+      const start = Math.max(1, window.startLine);
+      const end = Math.min(lines.length, window.endLine);
+      return {
+        path: window.path,
+        headSha,
+        tool: "read_file",
+        startLine: start,
+        endLine: end,
+        content: lines.slice(start - 1, end).join("\n"),
+      };
+    };
+
+    const slices = await buildSurroundingContextSlices({
+      reader,
+      changedFileSeed: {
+        files: [{ path: "src/changed.ts", status: "modified" }],
+        listOmitted: 0,
+        diffs: [],
+        excerpts: [],
+      },
+      read,
+      headSha,
+    });
+    expect(slices.map((slice) => slice.path)).toEqual(["other/caller.ts"]);
+    expect(slices[0]?.startLine).toBe(135);
+    expect(slices[0]?.why).toContain("`userToken`");
   });
 });
 

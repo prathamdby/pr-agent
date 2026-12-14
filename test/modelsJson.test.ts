@@ -1,5 +1,8 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { loadModelsJsonCatalog } from "../src/agent/runtime/modelsCatalog.ts";
+import {
+  loadModelsJsonCatalog,
+  parseModelsJsonCatalog,
+} from "../src/agent/runtime/modelsCatalog.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -237,6 +240,57 @@ describe("modelsJson helpers", () => {
         piModel: "claude-opus-4-6",
       }),
     ).resolves.toBe("anthropic-messages");
+  });
+
+  it("parseModelsJsonCatalog round-trips expanded compat fields and rejects unknown keys", () => {
+    const parsed = parseModelsJsonCatalog(
+      JSON.stringify({
+        providers: {
+          gateway: {
+            baseUrl: "https://gateway.example.test/v1",
+            api: "openai-completions",
+            apiKey: "key",
+            compat: {
+              thinkingFormat: "qwen-chat-template",
+              chatTemplateKwargs: {
+                enable_thinking: { $var: "thinking.enabled", omitWhenOff: true },
+              },
+            },
+            models: [
+              {
+                id: "qwen-coder",
+                compat: {
+                  supportsStore: false,
+                },
+              },
+            ],
+          },
+        },
+      }),
+    );
+    expect(parsed.providers.gateway?.compat).toEqual({
+      thinkingFormat: "qwen-chat-template",
+      chatTemplateKwargs: {
+        enable_thinking: { $var: "thinking.enabled", omitWhenOff: true },
+      },
+    });
+    expect(parsed.providers.gateway?.models[0]?.compat).toEqual({ supportsStore: false });
+
+    expect(() =>
+      parseModelsJsonCatalog(
+        JSON.stringify({
+          providers: {
+            gateway: {
+              baseUrl: "https://gateway.example.test/v1",
+              api: "openai-completions",
+              apiKey: "key",
+              compat: { unknownFlag: true },
+              models: [{ id: "qwen-coder" }],
+            },
+          },
+        }),
+      ),
+    ).toThrow(/Invalid models.json/);
   });
 });
 

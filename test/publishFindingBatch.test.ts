@@ -50,6 +50,7 @@ import {
   type ReviewPublishSessionInput,
 } from "../src/review/publish/reviewPublish.ts";
 import { makeTestConfig } from "./helpers/config.ts";
+import { reviewFindingPlacementKey } from "../src/review/placement.ts";
 import { reviewFindingSchema, type ReviewFinding } from "../src/review/reviewSchema.ts";
 import { REVIEW_POINTER_BODY } from "../src/settings/index.ts";
 
@@ -185,6 +186,7 @@ function batchContext(
     isPathInCheckout,
     repoPolicy,
     boundPolicyJudge,
+    precomputedBoundByKey,
     readCheckoutFile,
     reconciled,
     judged,
@@ -222,6 +224,7 @@ function batchContext(
       isPathInCheckout,
       repoPolicy,
       boundPolicyJudge,
+      ...(precomputedBoundByKey === undefined ? {} : { precomputedBoundByKey }),
       readCheckoutFile,
       reconciled,
       ...(judged === undefined ? {} : { judged }),
@@ -549,6 +552,54 @@ describe("publishFindingBatch", () => {
     expect(boundBodies).toHaveLength(2);
     expect(bodies.some((body) => body.includes("auth.mdc"))).toBe(false);
     expect(bodies.some((body) => body.includes("Rule ·"))).toBe(false);
+  });
+
+  it("renders precomputed Bound footers and calls the judge only for unjudged keys", async () => {
+    const first = findingAt(10);
+    const second = findingAt(20);
+    const firstKey = reviewFindingPlacementKey(first);
+    const judge = vi.fn(async (pairs: readonly BoundPolicyJudgePair[]) =>
+      pairs.map((pair) => pair.id),
+    );
+    const result = await publishFindingBatch(
+      [first, second],
+      ...batchContext(createFindingLedger(), undefined, {
+        seedFindings: [first, second],
+        cachedDiffIndex: cachedDiffForLines("src/a.ts", [10, 20]),
+        boundPolicyJudge: judge,
+        precomputedBoundByKey: {
+          judgedKeys: new Set([firstKey]),
+          boundByKey: new Map([[firstKey, [".pr-agent/always.mdc"]]]),
+        },
+        repoPolicy: {
+          kind: "ok",
+          policy: {
+            rules: [
+              {
+                filename: "always.mdc",
+                relativePath: ".pr-agent/always.mdc",
+                alwaysApply: true,
+                globs: [],
+                body: "Always check errors.",
+              },
+            ],
+          },
+        },
+      }),
+    );
+
+    expect(result.kind).toBe("published");
+    expect(judge).toHaveBeenCalledTimes(1);
+    const asked = judge.mock.calls[0]?.[0] ?? [];
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.startLine).toBe(20);
+    const bodies = (harness.publishThreadBatch.mock.calls[0]?.[0]?.comments ?? []).map(
+      (comment) => comment.body,
+    );
+    expect(bodies).toHaveLength(2);
+    expect(bodies.every((body) => body.includes("<sub>Bound · .pr-agent/always.mdc</sub>"))).toBe(
+      true,
+    );
   });
 
   it("prints no Bound footer when the judge is missing", async () => {

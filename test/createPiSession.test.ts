@@ -2116,6 +2116,61 @@ describe("Pi 1.0 compatibility", () => {
     }
   });
 
+  it("aborts a streaming send when wallClockTimeoutMs elapses inside the idle window", async () => {
+    const drip = await startLoopback(async (_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const delta = (text: string) =>
+        `data: ${JSON.stringify({
+          id: "chatcmpl-wall",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "lab-model",
+          choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+        })}\n\n`;
+      for (let i = 0; i < 6; i += 1) {
+        if (response.destroyed || response.writableEnded) return;
+        response.write(delta("x"));
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      if (!response.destroyed && !response.writableEnded) {
+        response.end(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-wall",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "lab-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\ndata: [DONE]\n\n`,
+        );
+      }
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${drip.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+      });
+      await expectAppCode(
+        session.send("drip-wall", {
+          ...ASK_SEND_OPTS,
+          deadlineMs: 400,
+          wallClockTimeoutMs: 110,
+        }),
+        "pi.prompt_wall_clock_timeout",
+      );
+      await session.dispose();
+    } finally {
+      await drip.close();
+    }
+  });
+
   it("rejects final-only oversized Responses arguments before executing the tool", async () => {
     const item = {
       type: "function_call",

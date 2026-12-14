@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import * as v from "valibot";
 import { isSensitivePath } from "../../agent/ask/askSafety.ts";
@@ -8,6 +9,7 @@ import { parseToolInput, toToolParameters } from "../../agent/tools/toolHelpers.
 import type { GovernedReadWindow } from "../../agent/tools/workspaceToolset.ts";
 import { AppError, toAppError } from "../../errors/appError.ts";
 import type { PinnedRepositoryReader } from "../../prWorkspace/repositoryReader.ts";
+import { parseCommentableRightLineRanges } from "../../prWorkspace/reviewDiffIndex.ts";
 import {
   BRIEF_SLICE_ANCHOR_PADDING_LINES,
   BRIEF_SLICE_MAX_LINES,
@@ -17,7 +19,12 @@ import {
   JUDGMENT_EXCERPT_MAX_TOTAL_BYTES,
   REVIEW_DISPOSITION_NOTE_MAX_CHARS,
   REVIEW_FINDING_SEVERITY_RATIONALE_MAX_CHARS,
+  REVIEW_RISK_PATH_PATTERNS,
   REVIEW_SEVERITY_RANK,
+  SLICE_IO_CONCURRENCY,
+  SURROUNDING_CONTEXT_MAX_FILES,
+  SURROUNDING_CONTEXT_MAX_LINES_PER_FILE,
+  SURROUNDING_CONTEXT_MAX_TOTAL_BYTES,
 } from "../../settings/index.ts";
 import type { AsyncMutex } from "../../util/asyncMutex.ts";
 import {
@@ -25,8 +32,14 @@ import {
   recordDeliveredFileRead,
   type DeliveredFileRead,
   type EvidenceLedger,
+  type EvidenceRead,
 } from "../evidenceLedger.ts";
-import type { ChangedFileSeed } from "../run/reviewRunSetup.ts";
+import {
+  isDocsOnlyPath,
+  isGeneratedOrLockfilePath,
+  mapBounded,
+  type ChangedFileSeed,
+} from "../run/reviewRunSetup.ts";
 import {
   MAX_OVERLAP_ROUNDS,
   reconcileObservation,
@@ -63,6 +76,7 @@ import {
   findingIdScope,
   publishFindingBatch,
   reconciledFindingKey,
+  resolveBoundPolicyFootersWithStatus,
   type DeclaredDuplicate,
   type FindingBatchInput,
   type FindingBatchResult,
@@ -641,8 +655,8 @@ function mergeSliceRequests(
   }
 
   const mergedAll: SliceRequest[] = [];
-  for (const path of pathOrder) {
-    const sorted = (byPath.get(path) ?? []).toSorted(
+  for (const slicePath of pathOrder) {
+    const sorted = (byPath.get(slicePath) ?? []).toSorted(
       (a, b) => a.startLine - b.startLine || a.endLine - b.endLine,
     );
     const merged: SliceRequest[] = [];
@@ -658,7 +672,7 @@ function mergeSliceRequests(
         const why = joinedWhy.length <= 300 ? joinedWhy : prev.why;
         const symbol = prev.symbol ?? item.symbol;
         merged[merged.length - 1] = {
-          path,
+          path: slicePath,
           startLine: prev.startLine,
           endLine: Math.max(prev.endLine, item.endLine),
           why,
@@ -673,6 +687,536 @@ function mergeSliceRequests(
   return mergedAll;
 }
 
+const GENERIC_SURROUNDING_SYMBOLS = new Set([
+  "init",
+  "main",
+  "test",
+  "tests",
+  "setup",
+  "index",
+  "default",
+  "constructor",
+  "toString",
+  "valueOf",
+  "render",
+  "parse",
+  "format",
+  "create",
+  "update",
+  "delete",
+  "remove",
+  "close",
+  "start",
+  "stop",
+  "reset",
+  "build",
+  "check",
+  "apply",
+  "handle",
+  "config",
+  "options",
+  "params",
+  "result",
+  "error",
+  "state",
+  "props",
+]);
+
+const GENERIC_SIBLING_BASENAMES = new Set([
+  "index",
+  "types",
+  "type",
+  "utils",
+  "util",
+  "helpers",
+  "helper",
+  "constants",
+  "constant",
+  "config",
+  "settings",
+  "main",
+  "mod",
+  "__init__",
+  "app",
+  "server",
+  "client",
+  "schema",
+  "schemas",
+  "errors",
+  "error",
+]);
+
+const RELATIVE_IMPORT_RE =
+  /(?:(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|require\s*\(\s*)["'](\.\.?\/[^"'`\s]+)["']/g;
+
+const IMPORT_EXTENSION_CANDIDATES = [
+  "",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  "/index.ts",
+  "/index.tsx",
+  "/index.js",
+  "/index.jsx",
+  ".py",
+  ".go",
+  ".rs",
+] as const;
+
+function stripFileExtension(basename: string): string {
+  const dot = basename.lastIndexOf(".");
+  return dot > 0 ? basename.slice(0, dot) : basename;
+}
+
+function resolveRelativeCheckoutImport(
+  fromPath: string,
+  specifier: string,
+  checkoutPaths: ReadonlySet<string>,
+): string | null {
+  const cleaned = specifier.split(/[?#]/)[0] ?? "";
+  if (cleaned.length === 0) return null;
+  const baseDir = path.posix.dirname(normalizeEvidencePath(fromPath));
+  const rawJoined = normalizeEvidencePath(path.posix.normalize(path.posix.join(baseDir, cleaned)));
+  if (rawJoined.startsWith("../") || rawJoined === "..") return null;
+  const stem = rawJoined.replace(/\.(?:m?js|cjs|jsx|ts|tsx)$/i, "");
+  for (const base of rawJoined === stem ? [rawJoined] : [rawJoined, stem]) {
+    for (const ext of IMPORT_EXTENSION_CANDIDATES) {
+      const candidate = `${base}${ext}`;
+      if (checkoutPaths.has(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function isTestPathForStem(candidatePath: string, stemLower: string): boolean {
+  const baseLower = path.posix.basename(candidatePath).toLowerCase();
+  const baseStem = stripFileExtension(baseLower);
+  return (
+    baseStem === `${stemLower}.test` ||
+    baseStem === `${stemLower}.spec` ||
+    baseStem === `${stemLower}_test` ||
+    baseStem === `test_${stemLower}` ||
+    baseStem === `${stemLower}test` ||
+    baseStem === `${stemLower}spec` ||
+    baseStem === stemLower
+  );
+}
+
+type SurroundingCandidate = {
+  readonly path: string;
+  readonly priority: number;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly why: string;
+  readonly symbol?: string;
+};
+
+const MAX_SURROUNDING_SYMBOLS = 60;
+const MAX_SURROUNDING_GREP_MATCHES = 200;
+const CALLER_CONTEXT_BEFORE_LINES = 15;
+const EXCLUDED_RECON_TOOLS = new Set([
+  "changed_file_seed",
+  "changed_file_diff_seed",
+  "brief_context_slice",
+]);
+
+function symbolsForChangedFile(
+  filePath: string,
+  reader: PinnedRepositoryReader,
+  diffRangesByPath: ReadonlyMap<string, readonly (readonly [number, number])[]>,
+): string[] {
+  const symbols = reader.lookupSymbolsInFile?.(filePath) ?? [];
+  if (symbols.length === 0) return [];
+  const indexedRanges = reader.diffIndex.files.get(filePath)?.commentableRightLineRanges;
+  const ranges =
+    indexedRanges != null && indexedRanges.length > 0
+      ? indexedRanges
+      : (diffRangesByPath.get(filePath) ?? []);
+  const boundaries = symbols.filter((sym) => sym.kind !== "variable");
+  const hunkTouched: string[] = [];
+  const other: string[] = [];
+  const seen = new Set<string>();
+
+  const isUsefulName = (rawName: string): string | null => {
+    const name = rawName.trim();
+    if (
+      name.length < 4 ||
+      seen.has(name) ||
+      GENERIC_SURROUNDING_SYMBOLS.has(name) ||
+      !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
+    ) {
+      return null;
+    }
+    return name;
+  };
+
+  if (ranges.length > 0) {
+    for (const [rawStart, rawEnd] of ranges) {
+      const rStart = Math.max(1, Math.min(rawStart, rawEnd));
+      const rEnd = Math.max(rStart, rawEnd);
+      let enclosing: (typeof boundaries)[number] | undefined;
+      for (const sym of boundaries) {
+        if (sym.line <= rStart) enclosing = sym;
+        else if (sym.line <= rEnd) {
+          const name = isUsefulName(sym.name);
+          if (name != null) {
+            seen.add(name);
+            hunkTouched.push(name);
+          }
+        } else {
+          break;
+        }
+      }
+      if (enclosing != null) {
+        const name = isUsefulName(enclosing.name);
+        if (name != null) {
+          seen.add(name);
+          hunkTouched.push(name);
+        }
+      }
+    }
+  }
+
+  for (const sym of boundaries) {
+    const name = isUsefulName(sym.name);
+    if (name != null) {
+      seen.add(name);
+      other.push(name);
+    }
+  }
+  return [...hunkTouched, ...other];
+}
+
+function collectRoundRobinSymbols(
+  changedSourceFiles: readonly { readonly path: string }[],
+  reader: PinnedRepositoryReader,
+  diffRangesByPath: ReadonlyMap<string, readonly (readonly [number, number])[]>,
+  maxSymbols: number,
+): { readonly symbols: string[]; readonly sourceByName: Map<string, string> } {
+  const perFile = changedSourceFiles.map((file) => ({
+    path: normalizeEvidencePath(file.path),
+    names: symbolsForChangedFile(file.path, reader, diffRangesByPath),
+  }));
+  const symbols: string[] = [];
+  const seen = new Set<string>();
+  const sourceByName = new Map<string, string>();
+  let depth = 0;
+  while (symbols.length < maxSymbols) {
+    let addedAtDepth = false;
+    for (const entry of perFile) {
+      if (symbols.length >= maxSymbols) break;
+      const name = entry.names[depth];
+      if (name == null) continue;
+      addedAtDepth = true;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      symbols.push(name);
+      sourceByName.set(name, entry.path);
+    }
+    if (!addedAtDepth) break;
+    depth += 1;
+  }
+  return { symbols, sourceByName };
+}
+
+function isIdentChar(ch: string | undefined): boolean {
+  if (ch == null) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function matchesSymbolToken(line: string, token: string): boolean {
+  let index = line.indexOf(token);
+  while (index !== -1) {
+    const before = index > 0 ? line[index - 1] : undefined;
+    const after = index + token.length < line.length ? line[index + token.length] : undefined;
+    if (!isIdentChar(before) && !isIdentChar(after)) return true;
+    index = line.indexOf(token, index + 1);
+  }
+  return false;
+}
+
+export async function buildSurroundingContextSlices(params: {
+  readonly reader: PinnedRepositoryReader;
+  readonly changedFileSeed: ChangedFileSeed;
+  readonly read: (window: GovernedReadWindow) => Promise<DeliveredFileRead | null>;
+  readonly headSha: string;
+  readonly maxTotalBytes?: number;
+  readonly maxFiles?: number;
+  readonly maxLinesPerFile?: number;
+}): Promise<MaterializedBriefSlice[]> {
+  const maxTotalBytes = params.maxTotalBytes ?? SURROUNDING_CONTEXT_MAX_TOTAL_BYTES;
+  const maxFiles = params.maxFiles ?? SURROUNDING_CONTEXT_MAX_FILES;
+  const maxLinesPerFile = params.maxLinesPerFile ?? SURROUNDING_CONTEXT_MAX_LINES_PER_FILE;
+  if (maxTotalBytes <= 0 || maxFiles <= 0 || maxLinesPerFile <= 0) return [];
+
+  const checkoutPaths = params.reader.sortedCheckoutPaths;
+  const checkoutPathSet = params.reader.checkoutPaths;
+  if (checkoutPaths.length === 0) return [];
+
+  const changedPathSet = new Set(
+    params.reader.changedFiles.map((file) => normalizeEvidencePath(file.path)),
+  );
+  const isEligibleSurroundingPath = (candidatePath: string): boolean => {
+    const normalized = normalizeEvidencePath(candidatePath);
+    return (
+      normalized.length > 0 &&
+      !changedPathSet.has(normalized) &&
+      !isSensitivePath(normalized) &&
+      !isGeneratedOrLockfilePath(normalized) &&
+      params.reader.isPathInCheckout(normalized)
+    );
+  };
+
+  const candidatesByPath = new Map<string, SurroundingCandidate>();
+  const recordCandidate = (candidate: SurroundingCandidate) => {
+    const existing = candidatesByPath.get(candidate.path);
+    if (existing == null || candidate.priority < existing.priority) {
+      candidatesByPath.set(candidate.path, candidate);
+    }
+  };
+
+  for (const excerpt of params.changedFileSeed.excerpts) {
+    RELATIVE_IMPORT_RE.lastIndex = 0;
+    for (const match of excerpt.content.matchAll(RELATIVE_IMPORT_RE)) {
+      const specifier = match[1];
+      if (!specifier) continue;
+      const resolved = resolveRelativeCheckoutImport(excerpt.path, specifier, checkoutPathSet);
+      if (resolved == null || !isEligibleSurroundingPath(resolved)) continue;
+      recordCandidate({
+        path: resolved,
+        priority: 1,
+        startLine: 1,
+        endLine: maxLinesPerFile,
+        why: `Imported by changed file ${excerpt.path}.`,
+      });
+    }
+  }
+
+  const changedSourceFiles = params.reader.changedFiles.filter((file) => {
+    if (file.status === "deleted") return false;
+    const normalized = normalizeEvidencePath(file.path);
+    return (
+      !isSensitivePath(normalized) &&
+      !isGeneratedOrLockfilePath(normalized) &&
+      !REVIEW_RISK_PATH_PATTERNS.test.some((pattern) => pattern.test(normalized)) &&
+      !isDocsOnlyPath(normalized)
+    );
+  });
+
+  const basenameTargets = new Map<string, string>();
+  const stemTargets = new Map<string, string>();
+  const changedDirs = new Map<string, string>();
+  for (const file of changedSourceFiles) {
+    const normalized = normalizeEvidencePath(file.path);
+    const baseLower = path.posix.basename(normalized).toLowerCase();
+    const stemLower = stripFileExtension(baseLower);
+    const dir = path.posix.dirname(normalized);
+    if (dir !== "." && !changedDirs.has(dir)) changedDirs.set(dir, normalized);
+    if (stemLower.length >= 3 && !GENERIC_SIBLING_BASENAMES.has(stemLower)) {
+      if (!basenameTargets.has(baseLower)) basenameTargets.set(baseLower, normalized);
+      if (!stemTargets.has(stemLower)) stemTargets.set(stemLower, normalized);
+    }
+  }
+
+  if (basenameTargets.size > 0 || stemTargets.size > 0 || changedDirs.size > 0) {
+    for (const candidatePath of checkoutPaths) {
+      if (!isEligibleSurroundingPath(candidatePath)) continue;
+      const baseLower = path.posix.basename(candidatePath).toLowerCase();
+      const siblingSource = basenameTargets.get(baseLower);
+      if (siblingSource != null) {
+        recordCandidate({
+          path: candidatePath,
+          priority: 2,
+          startLine: 1,
+          endLine: maxLinesPerFile,
+          why: `Sibling file sharing basename with changed file ${siblingSource}.`,
+        });
+      }
+      if (REVIEW_RISK_PATH_PATTERNS.test.some((pattern) => pattern.test(candidatePath))) {
+        for (const [stemLower, sourcePath] of stemTargets) {
+          if (isTestPathForStem(candidatePath, stemLower)) {
+            recordCandidate({
+              path: candidatePath,
+              priority: 2,
+              startLine: 1,
+              endLine: maxLinesPerFile,
+              why: `Candidate test file for changed file ${sourcePath}.`,
+            });
+            break;
+          }
+        }
+      } else {
+        const dir = path.posix.dirname(candidatePath);
+        const dirSource = changedDirs.get(dir);
+        if (dirSource != null && !isDocsOnlyPath(candidatePath)) {
+          recordCandidate({
+            path: candidatePath,
+            priority: 3,
+            startLine: 1,
+            endLine: maxLinesPerFile,
+            why: `Neighboring module in the same directory as changed file ${dirSource}.`,
+          });
+        }
+      }
+    }
+  }
+
+  if (typeof params.reader.grepLiteral === "function") {
+    const diffRangesByPath = new Map<string, readonly (readonly [number, number])[]>();
+    for (const diff of params.changedFileSeed.diffs ?? []) {
+      const parsed = parseCommentableRightLineRanges(diff.diff);
+      if (parsed.length > 0) diffRangesByPath.set(diff.path, parsed);
+    }
+    const { symbols: symbolNames, sourceByName: symbolSourceByName } = collectRoundRobinSymbols(
+      changedSourceFiles,
+      params.reader,
+      diffRangesByPath,
+      MAX_SURROUNDING_SYMBOLS,
+    );
+
+    const importTokens: string[] = [];
+    const importSourceByToken = new Map<string, string>();
+    for (const [stemLower, sourcePath] of stemTargets) {
+      const token = `/${stemLower}`;
+      if (!importSourceByToken.has(token)) {
+        importTokens.push(token);
+        importSourceByToken.set(token, sourcePath);
+      }
+    }
+    const allQueries = [...symbolNames, ...importTokens].slice(0, MAX_SURROUNDING_SYMBOLS + 24);
+
+    const firstQuery = allQueries[0];
+    if (firstQuery != null) {
+      const grepResult = await params.reader
+        .grepLiteral({
+          query: firstQuery,
+          queries: allQueries,
+          maxResults: MAX_SURROUNDING_GREP_MATCHES,
+          excludePaths: [...changedPathSet],
+        })
+        .catch(() => null);
+      if (grepResult && grepResult.matches.length > 0) {
+        const symbolNamesByLength = [...symbolNames].toSorted((a, b) => b.length - a.length);
+        const hitsByPath = new Map<
+          string,
+          {
+            anchorLine: number;
+            symbol?: string;
+            source?: string;
+            viaImport?: boolean;
+          }
+        >();
+        for (const match of grepResult.matches) {
+          const normalized = normalizeEvidencePath(match.path);
+          if (!isEligibleSurroundingPath(normalized)) continue;
+          const matchedSymbol = symbolNamesByLength.find((name) =>
+            matchesSymbolToken(match.text, name),
+          );
+          const matchedImport =
+            matchedSymbol == null
+              ? importTokens.find((token) => match.text.toLowerCase().includes(token))
+              : undefined;
+          if (matchedSymbol == null && matchedImport == null) continue;
+          const slot = hitsByPath.get(normalized);
+          if (slot == null) {
+            hitsByPath.set(normalized, {
+              anchorLine: match.line,
+              ...(matchedSymbol != null
+                ? { symbol: matchedSymbol, source: symbolSourceByName.get(matchedSymbol) }
+                : matchedImport != null
+                  ? { source: importSourceByToken.get(matchedImport), viaImport: true }
+                  : {}),
+            });
+          } else if (matchedSymbol != null) {
+            if (slot.symbol == null || matchedSymbol.length > slot.symbol.length) {
+              slot.symbol = matchedSymbol;
+              slot.source = symbolSourceByName.get(matchedSymbol);
+              slot.viaImport = false;
+              slot.anchorLine = match.line;
+            } else if (matchedSymbol === slot.symbol) {
+              slot.anchorLine = Math.min(slot.anchorLine, match.line);
+            }
+          } else if (slot.symbol == null) {
+            slot.anchorLine = Math.min(slot.anchorLine, match.line);
+          }
+        }
+        for (const [callerPath, hit] of hitsByPath) {
+          const startLine = Math.max(1, hit.anchorLine - CALLER_CONTEXT_BEFORE_LINES);
+          const endLine = startLine + maxLinesPerFile - 1;
+          const isTest = REVIEW_RISK_PATH_PATTERNS.test.some((pattern) => pattern.test(callerPath));
+          recordCandidate({
+            path: callerPath,
+            priority: isTest ? 2 : hit.viaImport ? 1 : 0,
+            startLine,
+            endLine,
+            why:
+              hit.symbol != null && hit.source != null
+                ? `References changed symbol \`${hit.symbol}\` from ${hit.source}.`
+                : hit.source != null
+                  ? `Imports or references changed module ${hit.source}.`
+                  : "References symbol(s) defined in changed files.",
+            ...(hit.symbol != null ? { symbol: hit.symbol } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  const ordered = [...candidatesByPath.values()]
+    .toSorted((a, b) => a.priority - b.priority || a.path.localeCompare(b.path))
+    .slice(0, maxFiles);
+
+  const fetched = await mapBounded(ordered, SLICE_IO_CONCURRENCY, async (candidate) => ({
+    candidate,
+    delivered: await params
+      .read({
+        path: candidate.path,
+        startLine: candidate.startLine,
+        endLine: candidate.endLine,
+        headSha: params.headSha,
+        allowLineWindowTruncation: true,
+      })
+      .catch(() => null),
+  }));
+
+  const slices: MaterializedBriefSlice[] = [];
+  let remainingBytes = maxTotalBytes;
+  for (const { candidate, delivered } of fetched) {
+    if (remainingBytes <= 0) break;
+    if (delivered == null || delivered.content.length === 0) continue;
+    if (
+      isRangeCoveredBySeedExcerpts(
+        params.changedFileSeed.excerpts,
+        candidate.path,
+        delivered.startLine,
+        delivered.endLine,
+      )
+    ) {
+      continue;
+    }
+    const bytes = Buffer.byteLength(delivered.content, "utf8");
+    if (bytes > remainingBytes) continue;
+    remainingBytes -= bytes;
+    slices.push({
+      ...delivered,
+      tool: "brief_context_slice",
+      why: candidate.why,
+      ...(candidate.symbol != null ? { symbol: candidate.symbol } : {}),
+    });
+  }
+  return slices;
+}
+
 export async function materializeBriefContextSlices(params: {
   readonly brief: SpecialistBrief;
   readonly specialist: SpecialistId;
@@ -680,6 +1224,8 @@ export async function materializeBriefContextSlices(params: {
   readonly reader: Pick<PinnedRepositoryReader, "isPathInCheckout" | "changedFileByPath">;
   readonly read: (window: GovernedReadWindow) => Promise<DeliveredFileRead | null>;
   readonly headSha: string;
+  readonly reconReads?: readonly EvidenceRead[];
+  readonly extraSlices?: readonly MaterializedBriefSlice[];
   readonly maxLinesPerSlice?: number;
   readonly maxTotalBytes?: number;
 }): Promise<MaterializedBriefSlice[]> {
@@ -739,14 +1285,21 @@ export async function materializeBriefContextSlices(params: {
       pushCandidate({ ...anchor, why: risk.area, padNarrow: true });
     }
   }
+  for (const readEntry of params.reconReads ?? []) {
+    if (EXCLUDED_RECON_TOOLS.has(readEntry.tool)) continue;
+    if (readEntry.startLine == null || readEntry.endLine == null) continue;
+    pushCandidate({
+      path: readEntry.path,
+      startLine: readEntry.startLine,
+      endLine: readEntry.endLine,
+      why: "Opened during reconnaissance.",
+    });
+  }
 
   const merged = mergeSliceRequests(candidates, maxLinesPerSlice);
-  const slices: MaterializedBriefSlice[] = [];
-  let remainingBytes = maxTotalBytes;
-
-  for (const request of merged) {
-    if (remainingBytes <= 0) break;
-    const delivered = await params
+  const fetched = await mapBounded(merged, SLICE_IO_CONCURRENCY, async (request) => ({
+    request,
+    delivered: await params
       .read({
         path: request.path,
         startLine: request.startLine,
@@ -754,7 +1307,14 @@ export async function materializeBriefContextSlices(params: {
         headSha: params.headSha,
         allowLineWindowTruncation: true,
       })
-      .catch(() => null);
+      .catch(() => null),
+  }));
+
+  const slices: MaterializedBriefSlice[] = [];
+  let remainingBytes = maxTotalBytes;
+
+  for (const { request, delivered } of fetched) {
+    if (remainingBytes <= 0) break;
     if (delivered == null || delivered.content.length === 0) continue;
     if (
       isRangeCoveredBySeedExcerpts(
@@ -775,6 +1335,33 @@ export async function materializeBriefContextSlices(params: {
       why: request.why,
       ...(request.symbol != null ? { symbol: request.symbol } : {}),
     });
+  }
+
+  for (const extra of params.extraSlices ?? []) {
+    if (remainingBytes <= 0) break;
+    const normalized = normalizeEvidencePath(extra.path);
+    if (
+      isSensitivePath(normalized) ||
+      params.reader.changedFileByPath.get(normalized)?.status === "deleted" ||
+      !params.reader.isPathInCheckout(normalized)
+    ) {
+      continue;
+    }
+    if (
+      isRangeCoveredBySeedExcerpts(
+        params.changedFileSeed.excerpts,
+        normalized,
+        extra.startLine,
+        extra.endLine,
+      ) ||
+      isRangeCoveredBySeedExcerpts(slices, normalized, extra.startLine, extra.endLine)
+    ) {
+      continue;
+    }
+    const bytes = Buffer.byteLength(extra.content, "utf8");
+    if (bytes > remainingBytes) continue;
+    remainingBytes -= bytes;
+    slices.push(extra);
   }
   return slices;
 }
@@ -830,28 +1417,28 @@ export async function loadCitedExcerpts(params: {
   const contextLines = params.contextLines ?? JUDGMENT_EXCERPT_CONTEXT_LINES;
   const maxLinesPerExcerpt = params.maxLinesPerExcerpt ?? JUDGMENT_EXCERPT_MAX_LINES;
   let remainingBytes = params.maxTotalBytes ?? JUDGMENT_EXCERPT_MAX_TOTAL_BYTES;
-  const excerpts: CitedExcerpt[] = [];
-  for (const candidate of awaitingCandidates(
+  const eligible = awaitingCandidates(
     params.specialist,
     params.report,
     params.findingLedger,
-  )) {
-    if (!params.evidenceLedger.covers(candidate.file, candidate.startLine, candidate.endLine)) {
-      continue;
-    }
+  ).filter((candidate) =>
+    params.evidenceLedger.covers(candidate.file, candidate.startLine, candidate.endLine),
+  );
+  const fetched = await mapBounded(eligible, SLICE_IO_CONCURRENCY, async (candidate) => {
     const window = excerptWindow(candidate, contextLines, maxLinesPerExcerpt);
-    let delivered: DeliveredFileRead | null;
-    try {
-      delivered = await params.read({
+    const delivered = await params
+      .read({
         path: candidate.file,
         startLine: window.startLine,
         endLine: window.endLine,
         headSha: params.headSha,
         allowLineWindowTruncation: true,
-      });
-    } catch {
-      continue;
-    }
+      })
+      .catch(() => null);
+    return { candidate, delivered };
+  });
+  const excerpts: CitedExcerpt[] = [];
+  for (const { candidate, delivered } of fetched) {
     if (delivered == null) continue;
     const bytes = Buffer.byteLength(delivered.content, "utf8");
     if (bytes > remainingBytes) break;
@@ -1464,6 +2051,7 @@ export function buildPublishThreadTool(params: {
       overlapRoundsLeft: number,
       judged: boolean,
       dispositions: readonly JudgmentDisposition[],
+      precomputedBoundByKey?: FindingBatchInput["precomputedBoundByKey"],
     ): Promise<PublishThreadToolResult> => {
       if (source == null) {
         throw new AppError({
@@ -1509,6 +2097,7 @@ export function buildPublishThreadTool(params: {
       try {
         result = await publishFindingBatch(findings, session, {
           ...params.policy,
+          ...(precomputedBoundByKey != null ? { precomputedBoundByKey } : {}),
           ...(params.evidenceLedgerFor
             ? { evidenceLedger: params.evidenceLedgerFor(specialist) }
             : {}),
@@ -1576,6 +2165,92 @@ export function buildPublishThreadTool(params: {
       if (!parsed.ok) throw validationFailed(parsed.error);
       const checked = parseToolInput(checkedFindingsSchema, args, options);
       if (!checked.ok) throw validationFailed(checked.error);
+      const explicit = checked.value.findings.map((finding, index) => ({
+        finding,
+        relation: observationRelation(parsed.value.findings[index]?.relation),
+      }));
+      const normalizedDispositions = parsed.value.dispositions.map((disposition) => {
+        if (disposition.verdict !== "accepted") return disposition;
+        const { relation, ...rest } = disposition;
+        return {
+          ...rest,
+          ...(relation != null ? { relation: observationRelation(relation) } : {}),
+        };
+      });
+
+      let precomputedBoundByKey: FindingBatchInput["precomputedBoundByKey"];
+      const preSource = source;
+      const preReport = specialistReport;
+      if (
+        preSource != null &&
+        params.policy?.repoPolicy?.kind === "ok" &&
+        params.policy.boundPolicyJudge != null
+      ) {
+        const preHydrated = hydrateAcceptedCandidates({
+          specialist: preSource,
+          report: preReport,
+          explicitFindings: explicit,
+          dispositions: normalizedDispositions,
+        });
+        if (
+          preHydrated.ok &&
+          preHydrated.submitted.length > 0 &&
+          dispositionMismatch({
+            specialist: preSource,
+            report: preReport,
+            ledger,
+            findings: preHydrated.submitted.map((entry) => entry.finding),
+            dispositions: parsed.value.dispositions,
+          }) == null &&
+          preHydrated.submitted.every(
+            (entry) =>
+              coverageGapPublishError({
+                specialist: preSource,
+                reportFindings: preReport?.findings ?? [],
+                finding: entry.finding,
+              }) == null,
+          )
+        ) {
+          const preRedacted = redactReviewPayloadSecrets(
+            reviewPayloadFromFindings(preHydrated.submitted.map((entry) => entry.finding)),
+          ).findings.map((finding) => ({
+            ...finding,
+            severity: cappedFindingSeverity({
+              severity: finding.severity,
+              testsLens: preSource === "tests",
+              anchorPath: finding.file,
+              judged: true,
+              coverageGapCeiling: coverageGapCeilingForFinding({
+                specialist: preSource,
+                reportFindings: preReport?.findings ?? [],
+                finding,
+              }),
+            }),
+          }));
+          const preRepeated = repeatedInBatch(preRedacted);
+          const candidateInline = preRedacted.filter(
+            (finding, index) =>
+              !preRepeated.has(index) && Boolean(session.cachedDiffIndex?.files.has(finding.file)),
+          );
+          if (candidateInline.length > 0) {
+            const precomputed = await resolveBoundPolicyFootersWithStatus({
+              policy: params.policy.repoPolicy,
+              findings: candidateInline,
+              judge: params.policy.boundPolicyJudge,
+              evidenceLedger: params.evidenceLedgerFor?.(preSource),
+              isPathInCheckout: params.policy.isPathInCheckout,
+              readCheckoutFile: params.policy.readCheckoutFile,
+            });
+            if (precomputed.ok) {
+              precomputedBoundByKey = {
+                judgedKeys: new Set(candidateInline.map(reviewFindingPlacementKey)),
+                boundByKey: precomputed.boundByKey,
+              };
+            }
+          }
+        }
+      }
+
       const run = async () => {
         if (source == null) {
           throw new AppError({
@@ -1584,22 +2259,11 @@ export function buildPublishThreadTool(params: {
             message: "Select the active specialist before calling publish_thread",
           });
         }
-        const explicit = checked.value.findings.map((finding, index) => ({
-          finding,
-          relation: observationRelation(parsed.value.findings[index]?.relation),
-        }));
         const hydrated = hydrateAcceptedCandidates({
           specialist: source,
           report: specialistReport,
           explicitFindings: explicit,
-          dispositions: parsed.value.dispositions.map((disposition) => {
-            if (disposition.verdict !== "accepted") return disposition;
-            const { relation, ...rest } = disposition;
-            return {
-              ...rest,
-              ...(relation != null ? { relation: observationRelation(relation) } : {}),
-            };
-          }),
+          dispositions: normalizedDispositions,
         });
         if (!hydrated.ok) throw validationFailed(hydrated.error);
         const mismatch = dispositionMismatch({
@@ -1615,6 +2279,7 @@ export function buildPublishThreadTool(params: {
           Math.max(0, MAX_OVERLAP_ROUNDS - overlapRoundsUsed),
           true,
           parsed.value.dispositions,
+          precomputedBoundByKey,
         );
         if (result.kind !== "stopped" && result.kind !== "wrong_phase") callCount += 1;
         return result;

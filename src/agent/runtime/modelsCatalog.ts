@@ -55,15 +55,61 @@ const nonEmptyStr = v.pipe(
 const finitePos = v.pipe(v.number(), v.finite(), v.gtValue(0));
 const finiteNonNeg = v.pipe(v.number(), v.finite(), v.minValue(0));
 
+const chatTemplateVarSchema = v.strictObject({
+  $var: v.picklist(["thinking.enabled", "thinking.effort", "thinking.budget"]),
+  omitWhenOff: v.optional(v.boolean()),
+});
+const chatTemplateValueSchema = v.union([
+  v.string(),
+  v.number(),
+  v.boolean(),
+  v.null(),
+  chatTemplateVarSchema,
+]);
 const compatSchema = v.strictObject({
+  supportsStore: v.optional(v.boolean()),
   supportsDeveloperRole: v.optional(v.boolean()),
   supportsReasoningEffort: v.optional(v.boolean()),
+  supportsUsageInStreaming: v.optional(v.boolean()),
+  supportsStrictMode: v.optional(v.boolean()),
+  supportsOpenAIGrammarTools: v.optional(v.boolean()),
   forceAdaptiveThinking: v.optional(v.boolean()),
   supportsTemperature: v.optional(v.boolean()),
   supportsStrictTools: v.optional(v.boolean()),
   supportsMidConvoEffort: v.optional(v.boolean()),
   supportsMidConvoSystemMessages: v.optional(v.boolean()),
+  supportsMidConvoToolAdditions: v.optional(v.boolean()),
   supportsMidConvoToolChanges: v.optional(v.boolean()),
+  sendSessionAffinityHeaders: v.optional(v.boolean()),
+  sessionAffinityFormat: v.optional(v.picklist(["openai", "openai-nosession", "openrouter"])),
+  maxTokensField: v.optional(v.picklist(["max_completion_tokens", "max_tokens"])),
+  requiresToolResultName: v.optional(v.boolean()),
+  requiresAssistantAfterToolResult: v.optional(v.boolean()),
+  requiresNonNullAssistantContent: v.optional(v.boolean()),
+  requiresThinkingAsText: v.optional(v.boolean()),
+  requiresReasoningContentOnAssistantMessages: v.optional(v.boolean()),
+  thinkingFormat: v.optional(
+    v.picklist([
+      "openai",
+      "openrouter",
+      "deepseek",
+      "together",
+      "baseten",
+      "zai",
+      "qwen",
+      "chat-template",
+      "qwen-chat-template",
+      "string-thinking",
+    ]),
+  ),
+  chatTemplateKwargs: v.optional(v.record(v.string(), chatTemplateValueSchema)),
+  chatTemplateArgs: v.optional(v.record(v.string(), chatTemplateValueSchema)),
+  thinkingTokenBudgetField: v.optional(
+    v.picklist(["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"]),
+  ),
+  supportsThinkingTokenBudget: v.optional(v.boolean()),
+  supportsLongCacheRetention: v.optional(v.boolean()),
+  cacheControlFormat: v.optional(v.literal("anthropic")),
 });
 
 const thinkingLevelEntry = v.union([v.null(), nonEmptyStr]);

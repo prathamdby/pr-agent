@@ -22,7 +22,10 @@ import {
 } from "../../prWorkspace/reviewDiffIndex.ts";
 import type { PathSymbolEntry } from "../../prWorkspace/workspaceSearch.ts";
 import {
+  BRIEF_SLICE_MAX_TOTAL_BYTES,
   REVIEW_RISK_PATH_PATTERNS,
+  REVIEW_SEED_BYTES_PER_TOKEN,
+  REVIEW_SEED_CONTEXT_SHARE,
   REVIEW_SEED_HUNK_CONTEXT_LINES,
   REVIEW_SEED_LIST_MAX_ENTRIES,
   REVIEW_SEED_MAX_DIFF_BYTES,
@@ -30,11 +33,15 @@ import {
   REVIEW_SEED_MAX_LINES_PER_FILE,
   REVIEW_SEED_MAX_TOTAL_BYTES,
   REVIEW_SEED_MAX_WINDOW_LINES,
+  REVIEW_SEED_OUTPUT_RESERVE_MAX_TOKENS,
+  REVIEW_SEED_PROMPT_OVERHEAD_TOKENS,
   REVIEW_SEED_SYMBOL_EXPAND_MAX_LINES,
   REVIEW_SEED_WINDOW_MERGE_GAP,
   REVIEW_SIZE_TIER_LARGE_MIN_CHANGES,
   REVIEW_SIZE_TIER_MEDIUM_MAX_FILES,
   REVIEW_SIZE_TIER_SMALL_MAX_FILES,
+  SEED_IO_CONCURRENCY,
+  SURROUNDING_CONTEXT_MAX_TOTAL_BYTES,
   type AnyReviewLens,
   type Config,
 } from "../../settings/index.ts";
@@ -303,6 +310,66 @@ export function buildSeedExcerptWindows(
   return bounded;
 }
 
+export function reviewSeedByteBudgetForModelWindow(
+  modelWindow: { readonly contextWindow: number; readonly maxTokens?: number } | undefined,
+): number {
+  const defaultTotal =
+    REVIEW_SEED_MAX_DIFF_BYTES +
+    REVIEW_SEED_MAX_TOTAL_BYTES +
+    Math.max(SURROUNDING_CONTEXT_MAX_TOTAL_BYTES, BRIEF_SLICE_MAX_TOTAL_BYTES);
+  if (
+    modelWindow == null ||
+    !Number.isFinite(modelWindow.contextWindow) ||
+    modelWindow.contextWindow <= 0
+  ) {
+    return defaultTotal;
+  }
+  const maxOutputTokens =
+    modelWindow.maxTokens != null &&
+    Number.isFinite(modelWindow.maxTokens) &&
+    modelWindow.maxTokens > 0
+      ? Math.min(modelWindow.maxTokens, REVIEW_SEED_OUTPUT_RESERVE_MAX_TOKENS)
+      : 0;
+  const availableTokens = Math.max(
+    0,
+    modelWindow.contextWindow - maxOutputTokens - REVIEW_SEED_PROMPT_OVERHEAD_TOKENS,
+  );
+  const budgeted = Math.floor(
+    availableTokens * REVIEW_SEED_CONTEXT_SHARE * REVIEW_SEED_BYTES_PER_TOKEN,
+  );
+  return Math.min(defaultTotal, budgeted);
+}
+
+export function changedFileSeedByteSize(seed: ChangedFileSeed): number {
+  let bytes = 0;
+  for (const diff of seed.diffs ?? []) {
+    bytes += Buffer.byteLength(diff.diff, "utf8");
+  }
+  for (const excerpt of seed.excerpts) {
+    bytes += Buffer.byteLength(excerpt.content, "utf8");
+  }
+  return bytes;
+}
+
+export async function mapBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = [];
+  const entries = items.entries();
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      for (const [index, item] of entries) {
+        results[index] = await fn(item, index);
+      }
+    }),
+  );
+  return results;
+}
+
 export async function buildChangedFileSeed(params: {
   readonly reader: PinnedRepositoryReader;
   readonly headSha: string;
@@ -342,91 +409,170 @@ export async function buildChangedFileSeed(params: {
   );
   const diffRangesByPath = new Map<string, CommentableRightLineRanges>();
 
+  const eligibleDiffFiles =
+    maxDiffBytes > 0
+      ? prioritized.filter(
+          (file) => !isSensitivePath(file.path) && !isGeneratedOrLockfilePath(file.path),
+        )
+      : [];
   let remainingDiffBytes = Math.max(0, maxDiffBytes);
-  for (const file of prioritized) {
-    if (remainingDiffBytes <= 0) break;
-    if (isSensitivePath(file.path) || isGeneratedOrLockfilePath(file.path)) continue;
-    const diffResult = await params.reader.getDiffForPath(file.path).catch(() => null);
-    if (
-      diffResult == null ||
-      diffResult.availability !== "available" ||
-      diffResult.diff.length === 0
-    ) {
-      continue;
+  let consecutiveDiffBudgetSkips = 0;
+  for (
+    let diffOffset = 0;
+    diffOffset < eligibleDiffFiles.length &&
+    remainingDiffBytes > 0 &&
+    consecutiveDiffBudgetSkips < SEED_IO_CONCURRENCY / 2;
+    diffOffset += SEED_IO_CONCURRENCY
+  ) {
+    const wave = eligibleDiffFiles.slice(diffOffset, diffOffset + SEED_IO_CONCURRENCY);
+    const fetchedWave = await Promise.all(
+      wave.map(async (file) => ({
+        file,
+        diffResult: await params.reader.getDiffForPath(file.path).catch(() => null),
+      })),
+    );
+    for (const { file, diffResult } of fetchedWave) {
+      if (remainingDiffBytes <= 0) break;
+      if (
+        diffResult == null ||
+        diffResult.availability !== "available" ||
+        diffResult.diff.length === 0
+      ) {
+        continue;
+      }
+      const parsedRanges = parseCommentableRightLineRanges(diffResult.diff);
+      if (parsedRanges.length > 0) diffRangesByPath.set(file.path, parsedRanges);
+      const bytes = Buffer.byteLength(diffResult.diff, "utf8");
+      if (bytes > maxDiffBytesPerFile) continue;
+      if (bytes > remainingDiffBytes) {
+        consecutiveDiffBudgetSkips += 1;
+        continue;
+      }
+      consecutiveDiffBudgetSkips = 0;
+      remainingDiffBytes -= bytes;
+      diffs.push({
+        path: file.path,
+        headSha: params.headSha,
+        diff: diffResult.diff,
+        truncated: diffResult.reason === "workspace_diff_byte_cap",
+      });
     }
-    const parsedRanges = parseCommentableRightLineRanges(diffResult.diff);
-    if (parsedRanges.length > 0) diffRangesByPath.set(file.path, parsedRanges);
-    const bytes = Buffer.byteLength(diffResult.diff, "utf8");
-    if (bytes > maxDiffBytesPerFile || bytes > remainingDiffBytes) continue;
-    remainingDiffBytes -= bytes;
-    diffs.push({
-      path: file.path,
-      headSha: params.headSha,
-      diff: diffResult.diff,
-      truncated: diffResult.reason === "workspace_diff_byte_cap",
-    });
   }
 
   if (maxTotalBytes <= 0 || maxLinesPerFile <= 0) {
     return { files, listOmitted, diffs, excerpts };
   }
 
-  let remainingBytes = maxTotalBytes;
-  let filesWithExcerpts = 0;
+  const eligibleExcerptFiles = prioritized.filter(
+    (file) =>
+      file.status !== "deleted" &&
+      params.reader.isPathInCheckout(file.path) &&
+      !isSensitivePath(file.path) &&
+      !isGeneratedOrLockfilePath(file.path),
+  );
   const maxExcerptFiles = params.maxFilesForExcerpts;
-
-  for (const file of prioritized) {
-    if (remainingBytes <= 0) break;
-    if (maxExcerptFiles !== undefined && filesWithExcerpts >= maxExcerptFiles) break;
-    if (
-      file.status === "deleted" ||
-      !params.reader.isPathInCheckout(file.path) ||
-      isSensitivePath(file.path) ||
-      isGeneratedOrLockfilePath(file.path)
-    ) {
-      continue;
-    }
+  const excerptPlans = eligibleExcerptFiles.map((file) => {
     const indexedRanges = params.reader.diffIndex.files.get(file.path)?.commentableRightLineRanges;
     const ranges =
       indexedRanges != null && indexedRanges.length > 0
         ? indexedRanges
         : (diffRangesByPath.get(file.path) ?? []);
     const symbols = params.reader.lookupSymbolsInFile?.(file.path) ?? [];
-    const windows = buildSeedExcerptWindows(ranges, symbols, maxLinesPerFile);
-    const deliveredForFile: Array<{ readonly startLine: number; readonly endLine: number }> = [];
-    let addedForFile = false;
+    return { file, windows: buildSeedExcerptWindows(ranges, symbols, maxLinesPerFile) };
+  });
 
-    for (const win of windows) {
-      if (remainingBytes <= 0) break;
-      const readResult = await params
-        .read({
-          path: file.path,
-          startLine: win.startLine,
-          endLine: win.endLine,
-          headSha: params.headSha,
-          allowLineWindowTruncation: true,
-        })
-        .catch(() => null);
-      if (readResult == null || readResult.content.length === 0) continue;
-      if (
-        deliveredForFile.some(
-          (seen) => seen.startLine <= readResult.startLine && seen.endLine >= readResult.endLine,
-        )
-      ) {
-        continue;
+  let remainingBytes = maxTotalBytes;
+  let filesWithExcerpts = 0;
+  let consecutiveExcerptBudgetSkips = 0;
+  let planOffset = 0;
+  while (
+    planOffset < excerptPlans.length &&
+    remainingBytes > 0 &&
+    consecutiveExcerptBudgetSkips < SEED_IO_CONCURRENCY / 2
+  ) {
+    if (maxExcerptFiles !== undefined && filesWithExcerpts >= maxExcerptFiles) break;
+    const waveFileLimit =
+      maxExcerptFiles !== undefined
+        ? Math.min(SEED_IO_CONCURRENCY, maxExcerptFiles - filesWithExcerpts)
+        : SEED_IO_CONCURRENCY;
+    const fileWave = excerptPlans.slice(planOffset, planOffset + waveFileLimit);
+    planOffset += fileWave.length;
+
+    const waveRequests: Array<{
+      readonly waveIndex: number;
+      readonly filePath: string;
+      readonly win: SeedExcerptWindow;
+    }> = [];
+    for (const [waveIndex, plan] of fileWave.entries()) {
+      for (const win of plan.windows) {
+        waveRequests.push({ waveIndex, filePath: plan.file.path, win });
       }
-      const bytes = Buffer.byteLength(readResult.content, "utf8");
-      if (bytes > remainingBytes) continue;
-      remainingBytes -= bytes;
-      deliveredForFile.push({ startLine: readResult.startLine, endLine: readResult.endLine });
-      excerpts.push({
-        ...readResult,
-        tool: "changed_file_seed",
-        ...(win.symbol != null ? { symbol: win.symbol } : {}),
-      });
-      addedForFile = true;
     }
-    if (addedForFile) filesWithExcerpts += 1;
+
+    const deliveredByWaveIndex = new Map<
+      number,
+      Array<{ readonly startLine: number; readonly endLine: number }>
+    >();
+    const addedInWave = new Set<number>();
+    for (
+      let reqOffset = 0;
+      reqOffset < waveRequests.length && remainingBytes > 0;
+      reqOffset += SEED_IO_CONCURRENCY
+    ) {
+      if (maxExcerptFiles !== undefined && filesWithExcerpts >= maxExcerptFiles) break;
+      const reqBatch = waveRequests.slice(reqOffset, reqOffset + SEED_IO_CONCURRENCY);
+      const batchReads = await Promise.all(
+        reqBatch.map(async (req) => ({
+          ...req,
+          readResult: await params
+            .read({
+              path: req.filePath,
+              startLine: req.win.startLine,
+              endLine: req.win.endLine,
+              headSha: params.headSha,
+              allowLineWindowTruncation: true,
+            })
+            .catch(() => null),
+        })),
+      );
+      for (const { waveIndex, win, readResult } of batchReads) {
+        if (remainingBytes <= 0) break;
+        if (
+          maxExcerptFiles !== undefined &&
+          !addedInWave.has(waveIndex) &&
+          filesWithExcerpts >= maxExcerptFiles
+        ) {
+          continue;
+        }
+        if (readResult == null || readResult.content.length === 0) continue;
+        const deliveredForFile = deliveredByWaveIndex.get(waveIndex) ?? [];
+        if (
+          deliveredForFile.some(
+            (seen) => seen.startLine <= readResult.startLine && seen.endLine >= readResult.endLine,
+          )
+        ) {
+          continue;
+        }
+        const bytes = Buffer.byteLength(readResult.content, "utf8");
+        if (bytes > remainingBytes) {
+          consecutiveExcerptBudgetSkips += 1;
+          continue;
+        }
+        consecutiveExcerptBudgetSkips = 0;
+        remainingBytes -= bytes;
+        deliveredForFile.push({ startLine: readResult.startLine, endLine: readResult.endLine });
+        deliveredByWaveIndex.set(waveIndex, deliveredForFile);
+        excerpts.push({
+          ...readResult,
+          tool: "changed_file_seed",
+          ...(win.symbol != null ? { symbol: win.symbol } : {}),
+        });
+        if (!addedInWave.has(waveIndex)) {
+          addedInWave.add(waveIndex);
+          filesWithExcerpts += 1;
+        }
+      }
+    }
   }
   return { files, listOmitted, diffs, excerpts };
 }
