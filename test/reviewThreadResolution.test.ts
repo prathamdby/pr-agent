@@ -336,4 +336,26 @@ describe("review thread resolution", () => {
     expect(result.threads[0]?.comments.map((c) => c.databaseId)).toEqual([1001, 1002, 1102]);
     expect(mocks.graphql).toHaveBeenCalledTimes(2);
   });
+
+  it("marks commentsComplete false when hasNextPage is true without an endCursor", async () => {
+    mocks.graphql.mockResolvedValueOnce(
+      page({
+        nodes: [
+          {
+            id: "node-nocursor",
+            isResolved: false,
+            comments: {
+              totalCount: 1,
+              pageInfo: { hasNextPage: true, endCursor: null },
+              nodes: [{ fullDatabaseId: 2001, author: { login: "bot" }, body: "root" }],
+            },
+          },
+        ],
+      }),
+    );
+
+    const result = await listReviewThreadResolution("tok", "o", "r", 1);
+
+    expect(result.threads[0]?.commentsComplete).toBe(false);
+  });
 });

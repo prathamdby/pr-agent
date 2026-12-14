@@ -895,12 +895,24 @@ describe("createPiSession terminal provider outcomes", () => {
     });
   });
 
-  it("rejects an unexpected provider aborted stopReason when neither session nor signal aborted", async () => {
-    runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
+  it("rejects an unexpected provider aborted stopReason and drops it before the next send", async () => {
+    let sendCount = 0;
+    let secondSendRoles: string[] = [];
+    runAgentLoop.mockImplementation(async (_prompts, context, _config, emit: LoopEmit) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        await emit({
+          type: "turn_end",
+          toolResults: [],
+          message: makeAssistant("", { stopReason: "aborted", errorMessage: "upstream reset" }),
+        });
+        return [];
+      }
+      secondSendRoles = context.messages.map((m: { role: string }) => m.role);
       await emit({
         type: "turn_end",
         toolResults: [],
-        message: makeAssistant("", { stopReason: "aborted", errorMessage: "upstream reset" }),
+        message: makeAssistant("clean after abort", { stopReason: "stop" }),
       });
       return [];
     });
@@ -913,6 +925,10 @@ describe("createPiSession terminal provider outcomes", () => {
     await expect(runnerSession.send("hello", ASK_SEND_OPTS)).rejects.toMatchObject({
       code: "provider.request_failed",
     });
+    await expect(runnerSession.send("retry", ASK_SEND_OPTS)).resolves.toMatchObject({
+      text: "clean after abort",
+    });
+    expect(secondSendRoles).not.toContain("assistant");
   });
 
   it("rolls back orphaned multi-tool-call assistant messages when the loop throws mid-turn", async () => {

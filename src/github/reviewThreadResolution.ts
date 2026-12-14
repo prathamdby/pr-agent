@@ -240,7 +240,7 @@ function parseThreadSnapshot(thread: ReviewThreadNode): ParsedThreadSnapshot | n
       comments,
       commentsComplete:
         !parsed.sawMalformedComment &&
-        nextCommentsCursor == null &&
+        pageInfo?.hasNextPage !== true &&
         totalCount !== undefined &&
         totalCount <= comments.length,
     },

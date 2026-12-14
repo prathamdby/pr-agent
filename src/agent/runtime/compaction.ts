@@ -267,7 +267,11 @@ export async function compactIfNeeded(params: {
 
 export function dropTrailingErrorAssistant(messages: AgentMessage[]) {
   const last = messages[messages.length - 1];
-  if (last?.role === "assistant" && "stopReason" in last && last.stopReason === "error") {
+  if (
+    last?.role === "assistant" &&
+    "stopReason" in last &&
+    (last.stopReason === "error" || last.stopReason === "aborted")
+  ) {
     messages.pop();
   }
 }
