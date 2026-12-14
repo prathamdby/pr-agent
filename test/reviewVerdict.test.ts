@@ -1510,6 +1510,45 @@ describe("review check run lifecycle", () => {
     });
   });
 
+  it("keeps failure when an externally resolved blocker exists in a partial inventory", () => {
+    const id = "f_ext_partial" as import("../src/review/findingMarker.ts").FindingId;
+    const inventory: import("../src/review/findingMarker.ts").FindingInventory = {
+      completeness: "partial",
+      findings: new Map([
+        [
+          id,
+          {
+            id,
+            source: "thread",
+            legacy: false,
+            threadId: "PRRT_3",
+            rootCommentId: 12,
+            url: "https://github.test/12",
+            path: "src/app.ts",
+            startLine: 1,
+            line: 1,
+            positionStale: false,
+            state: "resolved",
+            hasOwnResolutionReceipt: false,
+            lens: "review",
+            severity: "P0",
+            title: "Externally resolved blocker under partial inventory",
+            createdAt: "2026-01-01T00:00:00Z",
+            hasHumanReplies: false,
+            commentsComplete: true,
+            fileDeleted: false,
+          },
+        ],
+      ]),
+      sameIdCopies: [],
+      canonicalOf: (fid) => fid,
+    };
+    expect(receiptBackedVerificationCheck(inventory, "P1", new Set())).toEqual({
+      conclusion: "failure",
+      blockingCount: 1,
+    });
+  });
+
   it("keeps No findings without ready-to-merge when summary banner indicates suppressed coverage", () => {
     const body =
       "## PR Agent Review\n\n> [!NOTE]\n> 1 open finding, none blocks merge, except security.\n";

@@ -11,12 +11,7 @@ import type { PrSurface } from "../github/prSurface.ts";
 import { decodeCheckRef } from "../github/prSurfaceMutation.ts";
 import type { ReviewCheckRunConclusion } from "../github/reviewPublish.ts";
 import { loadFindingInventory, type FindingInventory } from "../review/findingMarker.ts";
-import {
-  buildFindingView,
-  findingCheck,
-  type FindingCheck,
-  type FindingCheckConclusion,
-} from "../review/findingLifecycle.ts";
+import type { FindingCheck, FindingCheckConclusion } from "../review/findingLifecycle.ts";
 import { threadMutationLock } from "../review/findingMarker.ts";
 import type { ReviewCoverage } from "../review/orchestrator/orchestratorTypes.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
@@ -970,10 +965,6 @@ export function receiptBackedVerificationCheck(
   checkFailSeverity: Config["review"]["checkFailSeverity"],
   resolutionDeniedRootCommentIds: ReadonlySet<number> = new Set(),
 ): FindingCheck {
-  const base = findingCheck(
-    buildFindingView(inventory, { kind: "not_reviewed" }, checkFailSeverity),
-  );
-  if (base.conclusion === "neutral") return base;
   let blockingCount = 0;
   for (const finding of [...inventory.findings.values(), ...inventory.sameIdCopies]) {
     if (finding.severity === "unknown") continue;

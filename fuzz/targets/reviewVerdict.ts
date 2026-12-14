@@ -7,9 +7,19 @@ import {
   githubReviewEventFromCloseOutcome,
   ownVerdictFromSummaryDetail,
   ownVerdictSurfaces,
+  receiptBackedVerificationCheck,
+  refreshSummaryCommentVerdictBanner,
   summaryCommentVerdictMeta,
+  verificationReviewEvent,
   type OwnVerdictOutcome,
 } from "../../src/agentWork/reviewVerdict.ts";
+import {
+  legacyFindingId,
+  type FindingId,
+  type FindingInventory,
+  type InventoryCompleteness,
+  type InventoryFinding,
+} from "../../src/review/findingMarker.ts";
 import type { FuzzTarget } from "../types.ts";
 
 const SPEC_PATH = path.resolve(import.meta.dirname, "../../spec/review_verdict.spock");
@@ -171,6 +181,149 @@ export const reviewVerdictTarget: FuzzTarget = {
     ).run({
       ...options,
       name: "review-verdict-conformance",
+      testCommand: "npm run fuzz -- review-verdict",
+    });
+
+    const severityRank = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
+    const findingGen = gen.record({
+      source: gen.constantFrom("thread" as const, "summary" as const),
+      state: gen.constantFrom("open" as const, "resolved" as const),
+      severity: gen.constantFrom(
+        "P0" as const,
+        "P1" as const,
+        "P2" as const,
+        "P3" as const,
+        "unknown" as const,
+      ),
+      hasOwnResolutionReceipt: gen.constantFrom(true, false, undefined),
+      deniedResolution: gen.bool(),
+      isCopy: gen.bool(),
+    });
+
+    await property(
+      gen.constantFrom(
+        "complete" as const,
+        "partial" as const,
+        "unavailable" as const,
+        "permission_denied" as const,
+      ),
+      gen.constantFrom("P0" as const, "P1" as const, "P2" as const, "P3" as const),
+      gen.array(findingGen, { minLength: 0, maxLength: 6 }),
+      gen.constantFrom("APPROVED" as const, "CHANGES_REQUESTED" as const, undefined),
+      gen.bool(),
+      (
+        completeness: InventoryCompleteness,
+        checkFailSeverity,
+        rawFindings,
+        standing,
+        hasPartialCoverageClause,
+      ) => {
+        const findings = new Map<FindingId, InventoryFinding>();
+        const sameIdCopies: InventoryFinding[] = [];
+        const deniedRootIds = new Set<number>();
+
+        let expectedBlocking = 0;
+        let expectedOpen = 0;
+
+        rawFindings.forEach((raw, idx) => {
+          const id = legacyFindingId(`fuzz-finding-${idx}`);
+          const rootCommentId = raw.source === "thread" ? 1000 + idx : undefined;
+          if (rootCommentId != null && raw.deniedResolution) {
+            deniedRootIds.add(rootCommentId);
+          }
+          const item: InventoryFinding = {
+            id,
+            source: raw.source,
+            legacy: false,
+            ...(raw.source === "thread" ? { threadId: `t-${idx}`, rootCommentId } : {}),
+            url: `https://example.test/t/${idx}`,
+            path: "src/index.ts",
+            startLine: 1,
+            line: 1,
+            positionStale: false,
+            state: raw.state,
+            ...(raw.hasOwnResolutionReceipt !== undefined
+              ? { hasOwnResolutionReceipt: raw.hasOwnResolutionReceipt }
+              : {}),
+            lens: "correctness",
+            severity: raw.severity,
+            title: `Finding ${idx}`,
+            createdAt: "2026-01-01T00:00:00Z",
+            hasHumanReplies: false,
+            commentsComplete: true,
+            fileDeleted: false,
+          };
+          if (raw.isCopy) sameIdCopies.push(item);
+          else findings.set(id, item);
+
+          const trustedResolved =
+            raw.source !== "thread"
+              ? raw.state === "resolved"
+              : raw.state === "resolved"
+                ? raw.hasOwnResolutionReceipt !== false
+                : raw.hasOwnResolutionReceipt === true &&
+                  rootCommentId != null &&
+                  deniedRootIds.has(rootCommentId);
+
+          if (!trustedResolved) {
+            expectedOpen += 1;
+            if (
+              raw.severity !== "unknown" &&
+              severityRank[raw.severity] <= severityRank[checkFailSeverity]
+            ) {
+              expectedBlocking += 1;
+            }
+          }
+        });
+
+        const inventory: FindingInventory = {
+          completeness,
+          findings,
+          sameIdCopies,
+          canonicalOf: (id) => (findings.has(id) ? id : null),
+        };
+
+        const check = receiptBackedVerificationCheck(inventory, checkFailSeverity, deniedRootIds);
+        if (completeness !== "complete" && expectedBlocking === 0) {
+          assert.equal(check.conclusion, "neutral");
+          assert.equal(check.blockingCount, 0);
+        } else if (expectedBlocking > 0) {
+          assert.equal(check.conclusion, "failure");
+          assert.equal(check.blockingCount, expectedBlocking);
+        } else {
+          assert.equal(check.conclusion, "success");
+          assert.equal(check.blockingCount, 0);
+        }
+
+        const event = verificationReviewEvent(check, standing);
+        if (check.conclusion === "neutral") {
+          assert.equal(event, undefined);
+        } else if (check.conclusion === "success") {
+          assert.equal(event, standing === "CHANGES_REQUESTED" ? "APPROVE" : undefined);
+        } else {
+          assert.equal(event, standing === "APPROVED" ? "REQUEST_CHANGES" : undefined);
+        }
+
+        const baseBanner = hasPartialCoverageClause
+          ? "> 1 of 1 open findings block merge, with partial coverage."
+          : "> 1 of 1 open findings block merge.";
+        const refreshed = refreshSummaryCommentVerdictBanner(
+          baseBanner,
+          expectedOpen,
+          expectedBlocking,
+        );
+        if (expectedOpen === 0) {
+          assert.notEqual(refreshed, null);
+          if (hasPartialCoverageClause) {
+            assert.equal(refreshed, "> No findings, with partial coverage.");
+          } else {
+            assert.equal(refreshed, "> No findings, ready to merge.");
+          }
+        }
+      },
+    ).run({
+      ...options,
+      name: "verification-verdict-refresh-invariants",
       testCommand: "npm run fuzz -- review-verdict",
     });
   },

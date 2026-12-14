@@ -105,6 +105,26 @@ function checkSpecs() {
   const leaseProof = readRepo("spec/pr_actor_lease_proof.spock");
   requireIncludes("spec/pr_actor_lease_proof.spock", leaseProof, "inductive = [");
   requireIncludes("spec/pr_actor_lease_proof.spock", leaseProof, "State::no_stale_durable");
+
+  for (const name of specFiles) {
+    if (name.endsWith("_proof.spock")) continue;
+    const rel = `spec/${name}`;
+    const body = readRepo(rel);
+    const models = [...body.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)].map((match) => ({
+      name: match[1],
+      hasExpect: /expect\s*=\s*invariant\(/.test(match[2]),
+    }));
+    if (!models.some((model) => !model.hasExpect)) {
+      fail(
+        `${rel} must declare at least one positive safety model without expect = invariant(...).`,
+      );
+    }
+    if (!models.some((model) => model.hasExpect)) {
+      fail(
+        `${rel} must declare at least one negative expect = invariant(...) model proving its guard catches regressions.`,
+      );
+    }
+  }
 }
 
 function checkAnchors() {
@@ -237,6 +257,74 @@ function checkAnchors() {
     "if (startLine > endLine) return [];",
     "if (!excluded || excluded.length === 0)",
   ]);
+
+  const ci = readRepo("src/review/ci.ts");
+  const classify = sliceExport(ci, "export function classifySnapshot");
+  requireOrder("classifySnapshot", classify, [
+    'if (facts.length === 0) return "none";',
+    'if (facts.some(isCheckFactFailing)) return "failing";',
+    'if (facts.some(isCheckFactPending)) return "pending";',
+    'return "passing";',
+  ]);
+  const coerce = sliceExport(ci, "export function coerceRollupForIncompleteListing");
+  requireIncludes(
+    "coerceRollupForIncompleteListing",
+    coerce,
+    'if (checkRunsComplete === false && (rollup === "none" || rollup === "passing"))',
+  );
+
+  const lifecycle = readRepo("src/review/findingLifecycle.ts");
+  const reconcileObs = sliceExport(lifecycle, "export function reconcileObservation");
+  requireOrder("reconcileObservation", reconcileObs, [
+    'const complete = inventory.completeness === "complete";',
+    'if (!complete) return { outcome: { kind: "summary_only", id, reason: "inventory_incomplete" } };',
+  ]);
+
+  const verdict = readRepo("src/agentWork/reviewVerdict.ts");
+  const closeCov = sliceExport(verdict, "export function closeOutcomeForCoverage");
+  requireIncludes("closeOutcomeForCoverage", closeCov, 'coverage?.kind === "partial"');
+  const receiptCheck = sliceExport(verdict, "export function receiptBackedVerificationCheck");
+  requireOrder("receiptBackedVerificationCheck", receiptCheck, [
+    "!isTrustedResolvedThread(finding, resolutionDeniedRootCommentIds)",
+    'if (blockingCount === 0 && inventory.completeness !== "complete") {',
+    'return { conclusion: "neutral", blockingCount: 0 };',
+  ]);
+  const refreshVerdict = sliceExport(
+    verdict,
+    "export async function refreshReviewVerdictAfterVerification",
+  );
+  requireOrder("refreshReviewVerdictAfterVerification", refreshVerdict, [
+    'params.cfg.features.review === "manual" || params.cfg.features.reviewCadence === "once"',
+    'if (conclusion === "success" && latestReview.outcome === "incomplete")',
+  ]);
+
+  const quota = readRepo("src/agentWork/askQuota.ts");
+  const admit = sliceExport(quota, "export async function admitAsk");
+  requireOrder("admitAsk", admit, [
+    "pg_advisory_xact_lock",
+    "lockAndRefillBucket",
+    "UPDATE ask_quota_buckets",
+  ]);
+
+  const viewCache = readRepo("src/prWorkspace/localPrWorkspace.ts");
+  const withView = sliceExport(viewCache, "export async function withPrRepositoryView");
+  requireOrder("withPrRepositoryView", withView, [
+    "entry.refcount += 1;",
+    "current.refcount -= 1;",
+    "if (current.refcount > 0) return;",
+  ]);
+
+  const intakeRepo = readRepo("src/agentWork/intake/workItemRepository.ts");
+  const approve = sliceExport(intakeRepo, "export async function approveAwaiting");
+  requireIncludes(
+    "approveAwaiting",
+    approve,
+    'by === "workflow_run" ? " AND workflow_start_admits" : ""',
+  );
+
+  const workState = readRepo("src/agentWork/workItemStateRepository.ts");
+  requireIncludes("workItemStateRepository", workState, "UPDATE agent_work_items AS w");
+  requireIncludes("workItemStateRepository", workState, "w.cancel_requested_at IS NULL");
 }
 
 function resolveSpockBin() {

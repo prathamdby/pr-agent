@@ -39,7 +39,7 @@ Format specs after editing:
 
 The fuzzing harness under `fuzz/` uses `@anomaly/tear` for shrinking property-based testing and `tear-spock` to check real runtime execution traces against the Spock specifications.
 
-Run all targets:
+Run all targets (CI and `npm run check` run a deterministic pass via `npm run fuzz:ci`):
 
 ```bash
 npm run fuzz
