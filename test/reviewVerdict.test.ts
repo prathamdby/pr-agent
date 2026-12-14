@@ -129,6 +129,7 @@ import {
   closeOutcomeForCoverage,
   closeReviewVerdictsForWorkItems,
   receiptBackedVerificationCheck,
+  refreshSummaryCommentVerdictBanner,
   githubReviewEventFromCloseOutcome,
   ownVerdictSurfaces,
   isOwnCheckOpen,
@@ -1507,5 +1508,13 @@ describe("review check run lifecycle", () => {
       conclusion: "neutral",
       blockingCount: 0,
     });
+  });
+
+  it("keeps No findings without ready-to-merge when summary banner indicates suppressed coverage", () => {
+    const body =
+      "## PR Agent Review\n\n> [!NOTE]\n> 1 open finding, none blocks merge, except security.\n";
+    expect(refreshSummaryCommentVerdictBanner(body, 0, 0)).toBe(
+      "## PR Agent Review\n\n> [!NOTE]\n> No findings, except security.\n",
+    );
   });
 });

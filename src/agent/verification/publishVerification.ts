@@ -144,6 +144,7 @@ async function recoverVerificationMutation(params: {
   readonly marker: string;
   readonly rootCommentId: number;
   readonly requiresResolved: boolean;
+  readonly requiresUnresolved?: boolean;
   readonly requiresStub: boolean;
   readonly stubCommentId?: number;
   readonly threadNodeId?: string;
@@ -190,6 +191,7 @@ async function recoverVerificationMutation(params: {
   let stubCommentId: number | undefined;
   let stubProven = !params.requiresStub;
   let resolved = !params.requiresResolved;
+  let unresolved = !params.requiresUnresolved;
   for (const child of rows) {
     const detail = child.detail;
     if (!isRecord(detail)) continue;
@@ -210,6 +212,12 @@ async function recoverVerificationMutation(params: {
       detail.__result === null
     )
       resolved = true;
+    if (
+      method === "unresolveInlineReviewThread" &&
+      detail.threadId === params.threadNodeId &&
+      detail.__result === null
+    )
+      unresolved = true;
     if (detail.operationMarker !== params.marker) continue;
     if (method === "editReviewComment" && detail.commentId === params.stubCommentId) {
       if (detail.__result === true) {
@@ -259,10 +267,20 @@ async function recoverVerificationMutation(params: {
       throw new Error("Verification resolution recovery is unavailable or incomplete");
     }
   }
-  if ((!stubProven || !resolved) && rows.length >= 16) {
+  if (!unresolved) {
+    const threads = await params.prSurface.listInlineReviewThreads();
+    const thread = threads.byRootCommentId.get(params.rootCommentId);
+    unresolved = thread?.isResolved === false && thread.threadNodeId === params.threadNodeId;
+    if (!unresolved && (threads.status !== "ok" || threads.truncated)) {
+      throw new Error("Verification unresolve recovery is unavailable or incomplete");
+    }
+  }
+  if ((!stubProven || !resolved || !unresolved) && rows.length >= 16) {
     throw new Error("Verification child receipt recovery is capped");
   }
-  return stubProven && resolved ? { kind: "reconciled", value: stubCommentId } : { kind: "absent" };
+  return stubProven && resolved && unresolved
+    ? { kind: "reconciled", value: stubCommentId }
+    : { kind: "absent" };
 }
 
 function resolveStubCommentId(
@@ -372,6 +390,7 @@ async function withVerificationThreadOperation(
   requiresResolved: boolean,
   requirements: {
     readonly requiresStub: boolean;
+    readonly requiresUnresolved?: boolean;
     readonly stubCommentId?: number;
     readonly threadNodeId?: string;
     readonly body: (marker: string) => string;
@@ -452,6 +471,7 @@ async function withVerificationThreadOperation(
         marker: operationMarker,
         rootCommentId: verdict.threadRootCommentId,
         requiresResolved,
+        ...(requirements.requiresUnresolved === true ? { requiresUnresolved: true } : {}),
         requiresStub,
         stubCommentId: expectedStubId,
         threadNodeId: requirements.threadNodeId,
@@ -942,6 +962,7 @@ export async function publishVerification(
 ): Promise<VerificationPublishResult> {
   const degradation = new Set<VerificationDegradationReason>();
   const resolutionDeniedRootCommentIds = new Set<number>();
+  let deferredRetryError: unknown = undefined;
   if (params.changedFilePathsTruncated === true) degradation.add("compare_files_truncated");
   let ledger = await loadVerificationThreadLedger(params.pool, {
     resourceKey: params.resourceKey,
@@ -1133,8 +1154,8 @@ export async function publishVerification(
                   marker,
                 ),
             },
-            async (operationMarker) => {
-              const stubId = await upsertStubComment({
+            async (operationMarker) =>
+              upsertStubComment({
                 prSurface: params.prSurface,
                 prNumber: params.prNumber,
                 thread,
@@ -1143,34 +1164,33 @@ export async function publishVerification(
                   redactReviewText(`**Verification**: Still open - ${verdict.reason}`),
                   operationMarker,
                 ),
-              });
-              if (externallyResolved) {
-                try {
-                  await params.prSurface.unresolveInlineReviewThread(resolution.threadNodeId);
-                } catch (error) {
-                  if (
-                    isAppError(error) &&
-                    error.code === "github.review_thread_resolution_denied"
-                  ) {
-                    unresolveState.denied = true;
-                    logWarn("verification_thread_unresolve_denied_degraded", {
-                      workItemId: params.workItemId,
-                      resourceKey: params.resourceKey,
-                      rootCommentId: verdict.threadRootCommentId,
-                      threadNodeId: resolution.threadNodeId,
-                    });
-                  } else {
-                    throw error;
-                  }
-                }
-              }
-              return stubId;
-            },
+              }),
           );
-          return { posted, operation };
+          let unresolveError: unknown = undefined;
+          if (externallyResolved) {
+            try {
+              await params.prSurface.unresolveInlineReviewThread(resolution.threadNodeId);
+            } catch (error) {
+              if (isAppError(error) && error.code === "github.review_thread_resolution_denied") {
+                unresolveState.denied = true;
+                logWarn("verification_thread_unresolve_denied_degraded", {
+                  workItemId: params.workItemId,
+                  resourceKey: params.resourceKey,
+                  rootCommentId: verdict.threadRootCommentId,
+                  threadNodeId: resolution.threadNodeId,
+                });
+              } else {
+                unresolveError = error;
+              }
+            }
+          }
+          return { posted, operation, unresolveError };
         });
         if (locked.posted?.revisionMoved) break;
         if (unresolveState.denied) degradation.add("thread_resolution_denied");
+        if (locked.unresolveError !== undefined) {
+          deferredRetryError ??= locked.unresolveError;
+        }
         if (locked.posted != null) {
           noteObjectionCounts(objectionCounts, locked.posted);
           if (locked.posted.pageIncomplete) degradation.add("objection_detection_incomplete");
@@ -1314,6 +1334,10 @@ export async function publishVerification(
         break;
       }
     }
+  }
+
+  if (deferredRetryError !== undefined) {
+    throw deferredRetryError;
   }
 
   return {

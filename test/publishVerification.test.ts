@@ -455,6 +455,37 @@ describe("publishVerification", () => {
     expect(recordPublishStep).toHaveBeenCalled();
   });
 
+  it("publishes remaining threads before rethrowing a transient unresolve error for retry", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread],
+      resolutionByRootCommentId: new Map([
+        [1, { threadNodeId: "PRRT_1", isResolved: true }],
+        [2, { threadNodeId: "PRRT_2", isResolved: false }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" },
+          { verdict: "fixed", threadRootCommentId: 2, evidence: "fixed", commitSha: "abcdef1" },
+        ],
+      },
+      changedFilePaths: ["src/app.ts", "src/other.ts"],
+    });
+    const transientError = new Error("GitHub 502 during unresolve");
+    vi.spyOn(params.prSurface, "unresolveInlineReviewThread").mockRejectedValueOnce(transientError);
+
+    await expect(publishVerification(params)).rejects.toBe(transientError);
+    expect(controls.events).toContainEqual({
+      kind: "resolveInlineReviewThread",
+      threadId: "PRRT_2",
+    });
+    expect(recordPublishStep).toHaveBeenCalled();
+    await expect(publishVerification(params)).resolves.toEqual({ degradation: [] });
+    expect(controls.events).toContainEqual({
+      kind: "unresolveInlineReviewThread",
+      threadId: "PRRT_1",
+    });
+  });
+
   it("does not reopen a cached terminal legacy intent even if its marker later appears", async () => {
     const params = baseParams({
       inventory: [thread],

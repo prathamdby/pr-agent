@@ -1007,13 +1007,18 @@ function countOpenInventoryFindings(
   return openCount;
 }
 
-function refreshSummaryCommentVerdictBanner(
+const SUMMARY_SUPPRESS_READY_RE = /\b(?:with partial coverage|except [a-z]+|skipped|unread)\b/i;
+
+export function refreshSummaryCommentVerdictBanner(
   body: string,
   openCount: number,
   blockingCount: number,
 ): string | null {
   if (!SUMMARY_ACTION_CLAUSE_RE.test(body)) return null;
-  const replacement = formatFindingCountClause(openCount, blockingCount);
+  const replacement =
+    openCount === 0 && SUMMARY_SUPPRESS_READY_RE.test(body)
+      ? "No findings"
+      : formatFindingCountClause(openCount, blockingCount);
   const updated = body.replace(SUMMARY_ACTION_CLAUSE_RE, `$1${replacement}`);
   return updated !== body ? updated : null;
 }
@@ -1130,38 +1135,57 @@ export async function refreshReviewVerdictAfterVerification(params: {
         hasAccess(prSurface, "checksWrite")
       ) {
         try {
-          let checkRunId = latestReview.checkRunIdForHead;
+          let checkRunId: number | null = latestReview.checkRunIdForHead;
           if (checkRunId == null) {
-            checkRunId = (
+            const startedId = (
               await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary)
             ).id;
+            checkRunId = startedId;
             if (typeof pool.query === "function") {
-              await recordReviewCheckRun(pool, {
-                workItemId,
-                resourceKey,
-                reviewLens: "review",
-                githubId: checkRunId,
-                leaseEpoch: params.leaseEpoch,
-                detail: {
-                  status: "completed",
-                  headSha: params.headSha,
-                  name: reviewCheckRunName(),
-                  externalId: workItemId,
-                  selectedOwnVerdict: {
-                    conclusion,
-                    summary: checkSummary,
+              try {
+                await recordReviewCheckRun(pool, {
+                  workItemId,
+                  resourceKey,
+                  reviewLens: "review",
+                  githubId: startedId,
+                  leaseEpoch: params.leaseEpoch,
+                  detail: {
+                    status: "completed",
+                    headSha: params.headSha,
+                    name: reviewCheckRunName(),
+                    externalId: workItemId,
+                    selectedOwnVerdict: {
+                      conclusion,
+                      summary: checkSummary,
+                    },
                   },
-                },
-              });
+                });
+              } catch (recordError) {
+                logCheckRunWarning("verification_check_run_record_failed", recordError, {
+                  owner: prSurface.owner,
+                  repo: prSurface.repo,
+                  pr: prSurface.prNumber,
+                });
+                await prSurface.finishReviewCheck({
+                  checkRunId: startedId,
+                  conclusion: "cancelled",
+                  summary: "Verification check superseded before recording.",
+                  detailsUrl: inventory.summaryUrl,
+                  name: reviewCheckRunName(),
+                });
+                checkRunId = null;
+              }
             }
           }
-          await prSurface.finishReviewCheck({
-            checkRunId,
-            conclusion,
-            summary: checkSummary,
-            detailsUrl: inventory.summaryUrl,
-            name: reviewCheckRunName(),
-          });
+          if (checkRunId != null) {
+            await prSurface.finishReviewCheck({
+              checkRunId,
+              conclusion,
+              summary: checkSummary,
+              detailsUrl: inventory.summaryUrl,
+              name: reviewCheckRunName(),
+            });
+          }
         } catch (checkError) {
           logCheckRunWarning("verification_check_run_refresh_failed", checkError, {
             owner: prSurface.owner,
