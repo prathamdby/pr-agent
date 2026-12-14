@@ -3832,6 +3832,65 @@ describe("workspace search optimizations", () => {
     }
   });
 
+  it("keeps all ranked terms and excludes sensitive files on under-cap exclude-path search", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ranked-exclude-under-cap-"));
+    try {
+      const files: Record<string, string> = {
+        ".env": "alpha_term SECRET_EXCLUDE\n",
+        "src/both.ts": "alpha_term beta_term\n",
+        "src/only_alpha.ts": "alpha_term\n",
+        "src/only_beta.ts": "beta_term\n",
+      };
+      await writeWorkspaceFiles(root, files);
+      const sortedPaths = Object.keys(files).toSorted();
+      const pinned = createPinnedRepositoryReader({
+        agentCwd: root,
+        privateGitDir: join(root, ".git"),
+        headSha: "e".repeat(40),
+        checkoutPaths: new Set(sortedPaths),
+        sortedCheckoutPaths: sortedPaths,
+        checkoutMode: "full",
+        changedFiles: [],
+        changedFileByPath: new Map(),
+        diffIndex: createCachedPrDiffIndex(),
+        stats: { truncated: false, totalChanges: 0, fileCount: 0 },
+        patchByPath: new Map(),
+        patchOmittedByCapPaths: new Set(),
+        symbolIndex: null,
+      });
+      try {
+        const { executors } = buildWorkspaceTools(pinned.reader, { limits: testLimits() });
+        const out = (await executors.searchWorkspace({
+          query: "alpha_term",
+          terms: ["beta_term"],
+          maxResults: 20,
+        })) as {
+          files: Array<{ path: string; terms: string[] }>;
+          matches: Array<{ path: string; line: number; text: string }>;
+          truncated: boolean;
+        };
+        expect(out.truncated).toBe(false);
+        expect(out.files).toEqual([
+          { path: "src/both.ts", terms: ["alpha_term", "beta_term"] },
+          { path: "src/only_alpha.ts", terms: ["alpha_term"] },
+          { path: "src/only_beta.ts", terms: ["beta_term"] },
+        ]);
+        expect(out.matches).toEqual([
+          { path: "src/both.ts", line: 1, text: "alpha_term beta_term" },
+          { path: "src/only_alpha.ts", line: 1, text: "alpha_term" },
+          { path: "src/only_beta.ts", line: 1, text: "beta_term" },
+        ]);
+        const payload = JSON.stringify(out);
+        expect(payload).not.toContain(".env");
+        expect(payload).not.toContain("SECRET_EXCLUDE");
+      } finally {
+        pinned.dispose();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("falls back to per-term ranked search when combined multi-term matches exceed the cap", async () => {
     const root = await mkdtemp(join(tmpdir(), "ranked-fallback-"));
     try {
