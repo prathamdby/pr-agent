@@ -56,15 +56,15 @@ The CI row on the progress comment and the summary is external checks on the hea
 
 One writer finishes the `PR Agent Review` check and, when `FEATURE_COMMIT_STATUS` is on, the `pr-agent/review` commit status. They share the first verdict. A later cancellation or recovery does not replace it.
 
-| Situation                                                        | Check             | Commit status | GitHub review           |
-| ---------------------------------------------------------------- | ----------------- | ------------- | ----------------------- |
-| Open finding at or above `REVIEW_CHECK_FAIL_SEVERITY`            | `failure`         | `failure`     | `REQUEST_CHANGES`       |
-| No blocking finding, full coverage                               | `success`         | `success`     | `APPROVE`               |
-| Earlier findings could not be loaded, and none is known to block | `neutral`         | `error`       | none as a new approval  |
-| Partial coverage, and no open finding at the fail threshold      | `neutral`         | `error`       | not a failure review    |
-| Partial coverage, and an open finding at the fail threshold      | `failure`         | `failure`     | `REQUEST_CHANGES`       |
-| Cancel, supersede, or a stale head                               | `cancelled`       | `error`       | the cancellation notice |
-| Crash or unpublished                                             | `action_required` | `error`       | the failure notice      |
+| Situation                                                                                | Check             | Commit status | GitHub review           |
+| ---------------------------------------------------------------------------------------- | ----------------- | ------------- | ----------------------- |
+| Open or unreceipted resolved finding at or above `REVIEW_CHECK_FAIL_SEVERITY`            | `failure`         | `failure`     | `REQUEST_CHANGES`       |
+| No blocking finding, full coverage                                                       | `success`         | `success`     | `APPROVE`               |
+| Incomplete finding inventory, and no known open or unreceipted resolved blocking finding | `neutral`         | `error`       | none as a new approval  |
+| Partial coverage, and no open finding at the fail threshold                              | `neutral`         | `error`       | not a failure review    |
+| Partial coverage, and an open finding at the fail threshold                              | `failure`         | `failure`     | `REQUEST_CHANGES`       |
+| Cancel, supersede, or a stale head                                                       | `cancelled`       | `error`       | the cancellation notice |
+| Crash or unpublished                                                                     | `action_required` | `error`       | the failure notice      |
 
 The default fail threshold is `P2`. `P3` fails the check only when the threshold is `P3`. An open copy of the same finding id counts, including a finding this run did not recheck.
 
@@ -261,8 +261,9 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run fmt:check`                                           | Check formatting                                                                                                                     |
 | `npm run check:code`                                          | `typecheck` + `lint` + `fmt:check`                                                                                                   |
 | `npm run check:prod-deps`                                     | Clean installed backend production graph guard                                                                                       |
-| `npm run check`                                               | `check:prod-deps`, `check:code`, `check:guards`, `test`, and `build`                                                                 |
+| `npm run check`                                               | `check:prod-deps`, `check:code`, `check:guards`, `fuzz:ci`, `test`, and `build`                                                      |
 | `npm run check:guards`                                        | Guard ledger, static baseline, domain guards, agent context, and `check:spock`                                                       |
+| `npm run fuzz:ci`                                             | Deterministic Tear + Spock fuzzing (`--runs 20 --seed 2026`)                                                                         |
 | `npm run check:commit-messages`                               | Lint PR commits against /commit conventional rules (`--base`, `--head`)                                                              |
 | `npm run test`                                                | Vitest unit suite (`test/**/*.test.ts` except `test/integration/**`)                                                                 |
 | `npm run test:watch`                                          | Vitest watch mode                                                                                                                    |
