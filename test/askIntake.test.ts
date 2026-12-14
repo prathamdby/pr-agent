@@ -355,7 +355,7 @@ describe("promoteAskFromWebhookEvent", () => {
         const quotaResult = askQuotaQuery(sql, values);
         if (quotaResult) return quotaResult;
         if (sql.includes("INSERT INTO agent_work_items")) {
-          payloadJson = String(values?.[12] ?? "");
+          payloadJson = typeof values?.[12] === "string" ? values[12] : "";
           return { rows: [{ id: "ask-redacted" }] };
         }
         throw new Error(`unexpected: ${sql.slice(0, 80)}`);

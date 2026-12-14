@@ -1225,14 +1225,9 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           ?.status,
       ).toBe("failed");
       expect(fake.controls.replies).toHaveLength(createsStub ? 1 : 0);
-      const replyId = createsStub
-        ? (
-            children.rows.find((child) => child.detail.surfaceMethod === "replyAt")?.detail
-              .__result as {
-              commentId: number;
-            }
-          ).commentId
-        : 555;
+      const replyResult = children.rows.find((child) => child.detail.surfaceMethod === "replyAt")
+        ?.detail.__result as { commentId: number } | undefined;
+      const replyId = createsStub ? replyResult!.commentId : 555;
       fake.controls.setReviewComments([]);
       fake.controls.setThreads(new Map([[9, { threadNodeId: "PRRT_9", isResolved: true }]]));
       await expect(publishVerification(params)).resolves.toEqual({ degradation: [] });

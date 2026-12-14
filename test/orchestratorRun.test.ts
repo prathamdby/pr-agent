@@ -214,7 +214,7 @@ vi.mock("../src/review/orchestrator/specialistRun.ts", () => ({
       testState.specialistEscalations.push(params.escalation);
       if (params.signal) testState.signals.set(params.specialist, params.signal);
       return new Promise<SpecialistOutcome>((resolve) => {
-        outcome.promise.then(resolve);
+        void outcome.promise.then(resolve);
         params.signal?.addEventListener("abort", () => resolve(failed(params.specialist)), {
           once: true,
         });

@@ -2025,7 +2025,7 @@ describe("local workspace tools", () => {
         pages.every(
           (page) =>
             page.total === count &&
-            page.truncated === false &&
+            !page.truncated &&
             page.headSha === FIRST_CHANGED_FILE_HEAD &&
             page.files.length <= 100,
         ),

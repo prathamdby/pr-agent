@@ -152,10 +152,11 @@ describe.skipIf(!hasDatabase)("webhook dedupe (integration)", () => {
       "SELECT delivery_id FROM webhook_events WHERE event_name = $1",
       [EVENT],
     );
-    expect([rows[0]?.delivery_id, accepted.rows[0]?.delivery_id].toSorted()).toEqual([
-      "delivery-body-race-1",
-      "delivery-body-race-2",
-    ]);
+    expect(
+      [rows[0]?.delivery_id, accepted.rows[0]?.delivery_id].toSorted((a, b) =>
+        (a ?? "").localeCompare(b ?? ""),
+      ),
+    ).toEqual(["delivery-body-race-1", "delivery-body-race-2"]);
     const replays = await pool.query(
       `SELECT r.body_sha256 FROM webhook_event_replays r
          JOIN webhook_events e ON e.id = r.webhook_event_id WHERE e.event_name = $1`,

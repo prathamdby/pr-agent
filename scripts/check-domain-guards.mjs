@@ -202,8 +202,131 @@ for (const match of envKeys.matchAll(/"(FEATURE_[A-Z_]+)"/g)) {
     fail(`site drift: ${match[1]} missing from site/lib/llmsKnowledge.ts`);
 }
 
+function walkSourceFiles(dir, predicate) {
+  const results = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".output") {
+      continue;
+    }
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkSourceFiles(full, predicate));
+    } else if (entry.isFile() && predicate(entry.name)) {
+      results.push(path.relative(ROOT, full).replaceAll(path.sep, "/"));
+    }
+  }
+  return results;
+}
+
+function checkSingleOwnerSeams() {
+  const srcFiles = walkSourceFiles(path.join(ROOT, "src"), (name) => name.endsWith(".ts"));
+  const siteFiles = walkSourceFiles(
+    path.join(ROOT, "site"),
+    (name) => name.endsWith(".ts") || name.endsWith(".tsx"),
+  );
+
+  const singleOwnerRules = [
+    {
+      label: "prSurfaceImpl import",
+      pattern: /\bprSurfaceImpl\b/,
+      allow: new Set(["src/github/prSurface.ts", "src/github/prSurfaceImpl.ts"]),
+    },
+    {
+      label: "withWritablePrCheckout reference",
+      pattern: /\bwithWritablePrCheckout\b/,
+      allow: new Set([
+        "src/prWorkspace/writablePrCheckout.ts",
+        "src/agentWork/executors/triageExecutor.ts",
+      ]),
+    },
+    {
+      label: "DESCRIPTION_AGENT_BODY_BEGIN reference",
+      pattern: /\bDESCRIPTION_AGENT_BODY_BEGIN\b|PR_AGENT_DESCRIPTION_BEGIN/,
+      allow: new Set(["src/settings/constants.ts", "src/agent/description/descriptionRender.ts"]),
+    },
+    {
+      label: "boss.send(CI_PROJECTION_QUEUE) enqueue",
+      pattern: /\bboss\.send\s*\(\s*CI_PROJECTION_QUEUE\b/,
+      allow: new Set(["src/agentWork/prHeadCiState.ts"]),
+    },
+    {
+      label: "own review check or status literal",
+      pattern: /"(?:PR Agent Review|pr-agent\/review)"/,
+      allow: new Set([
+        "src/agentWork/reviewVerdict.ts",
+        "src/github/prSurfaceImpl.ts",
+        "src/settings/reviewConstants.ts",
+      ]),
+    },
+  ];
+
+  for (const rel of srcFiles) {
+    const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    for (const rule of singleOwnerRules) {
+      if (!rule.allow.has(rel) && rule.pattern.test(content)) {
+        fail(
+          `single-owner seam violation (${rule.label}) in ${rel}; allowed only in ${[...rule.allow].join(", ")}`,
+        );
+      }
+    }
+    if (/(?:from|import)\s*\(?\s*["'](?:\.\.\/)+site\//.test(content)) {
+      fail(`site isolation violation: ${rel} imports from site/`);
+    }
+  }
+
+  for (const rel of siteFiles) {
+    const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    if (/(?:from|import)\s*\(?\s*["'](?:\.\.\/)+src\//.test(content)) {
+      fail(`site isolation violation: ${rel} imports from src/`);
+    }
+  }
+}
+
+function checkDocLinksAndNpmScripts() {
+  const rootManifest = readJsonObject("package.json");
+  const validScripts =
+    rootManifest !== null && isPlainObject(rootManifest.scripts)
+      ? new Set(Object.keys(rootManifest.scripts))
+      : null;
+
+  const docPaths = [
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTEXT.md",
+    "site/AGENTS.md",
+    "site/DESIGN.md",
+    ...walkSourceFiles(path.join(ROOT, "docs"), (name) => name.endsWith(".md")),
+    ...walkSourceFiles(path.join(ROOT, "skills"), (name) => name.endsWith(".md")),
+    ...walkSourceFiles(path.join(ROOT, ".pr-agent"), (name) => name.endsWith(".mdc")),
+  ].filter((rel) => fs.existsSync(path.join(ROOT, rel)));
+
+  for (const rel of docPaths) {
+    const body = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    for (const match of body.matchAll(/\[[^\]]+\]\(([^)#\s]+)(?:#[^)]+)?\)/g)) {
+      const target = match[1];
+      if (/^(?:https?:|mailto:|#)/.test(target)) continue;
+      const resolved = path.resolve(path.dirname(path.join(ROOT, rel)), target);
+      if (!fs.existsSync(resolved)) {
+        fail(`broken relative markdown link in ${rel}: ${target}`);
+      }
+    }
+    if (validScripts !== null) {
+      for (const match of body.matchAll(/\bnpm run ([a-zA-Z0-9][a-zA-Z0-9:_-]*)\b/g)) {
+        const scriptName = match[1];
+        if (!validScripts.has(scriptName)) {
+          fail(`unknown npm script referenced in ${rel}: npm run ${scriptName}`);
+        }
+      }
+    }
+  }
+}
+
 checkBannedPackages();
 checkDisabledOxlintRules();
+checkSingleOwnerSeams();
+checkDocLinksAndNpmScripts();
 
 if (failures.length > 0) {
   console.error(`Domain guard failures:\n- ${failures.join("\n- ")}`);

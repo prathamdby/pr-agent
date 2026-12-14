@@ -763,12 +763,12 @@ describe("local PR workspace", () => {
           profile: "verification",
           reader: workspace.reader,
         });
-        const verificationRead = (await verification.executors.readWorkspaceFile!({
+        const verificationRead = (await verification.executors.readWorkspaceFile({
           path: "back\\slash",
         })) as { path?: string; content?: string };
         expect(verificationRead).toMatchObject({ path: "back\\slash" });
         expect(verificationRead.content).toContain("backslash-needle");
-        const verificationSearch = (await verification.executors.searchWorkspace!({
+        const verificationSearch = (await verification.executors.searchWorkspace({
           query: "backslash-needle",
         })) as { matches: { path: string }[] };
         expect(verificationSearch.matches.map((match) => match.path)).toEqual(["back\\slash"]);

@@ -34,14 +34,9 @@ import {
 } from "../src/review/run/reviewRunMetrics.ts";
 
 const runAgentLoop = vi.hoisted(() => vi.fn());
-const realAgentLoop = vi.hoisted(
-  () =>
-    ({
-      current: undefined as typeof import("@earendil-works/pi-agent-core").runAgentLoop | undefined,
-    }) as {
-      current: typeof import("@earendil-works/pi-agent-core").runAgentLoop | undefined;
-    },
-);
+const realAgentLoop = vi.hoisted(() => ({
+  current: undefined as typeof import("@earendil-works/pi-agent-core").runAgentLoop | undefined,
+}));
 
 vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@earendil-works/pi-agent-core")>();
@@ -1107,7 +1102,7 @@ describe("native Pi codemode runtime", () => {
         readWorkspaceFile: async (args, ctx) => {
           seenToolCallIds.push(ctx?.toolCallId ?? "");
           seenNestedFlags.push(ctx?.nestedInCodemode);
-          const path = String(args.path ?? "");
+          const path = typeof args.path === "string" ? args.path : "";
           return {
             path,
             content: path === "src/a.ts" ? "export const a = 1;" : "export const b = 2;",
@@ -1376,14 +1371,14 @@ describe("native Pi codemode runtime", () => {
           {
             name: "publish_thread",
             description: "publish",
-            parameters: { type: "object" } as never,
+            parameters: { type: "object" },
           },
           {
             name: "submit_findings_report",
             description: "submit",
-            parameters: { type: "object" } as never,
+            parameters: { type: "object" },
           },
-          { name: "explode", description: "explode", parameters: { type: "object" } as never },
+          { name: "explode", description: "explode", parameters: { type: "object" } },
         ],
         executors: {
           publish_thread: async () => {

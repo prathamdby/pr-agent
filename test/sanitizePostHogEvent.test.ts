@@ -64,7 +64,7 @@ describe("sanitizePostHogEvent", () => {
     };
 
     const sanitized = sanitizePostHogEvent(event);
-    const entry = (sanitized?.properties?.$exception_list as unknown[])[0] as Record<
+    const entry = (sanitized?.properties?.$exception_list as unknown[] | undefined)?.[0] as Record<
       string,
       unknown
     >;
@@ -122,32 +122,14 @@ describe("sanitizePostHogEvent", () => {
     expect(sanitized).not.toBe(event);
     expect(sanitized?.properties).not.toBe(properties);
     expect(sanitized?.properties?.$exception_list).not.toBe(exceptionList);
-    expect((sanitized?.properties?.$exception_list as unknown[])[0]).not.toBe(exceptionEntry);
-    expect(
-      ((sanitized?.properties?.$exception_list as unknown[])[0] as { stacktrace: unknown })
-        .stacktrace,
-    ).not.toBe(stacktrace);
-    expect(
-      (
-        (sanitized?.properties?.$exception_list as unknown[])[0] as {
-          stacktrace: { frames: unknown[] };
-        }
-      ).stacktrace.frames,
-    ).not.toBe(frames);
-    expect(
-      (
-        (sanitized?.properties?.$exception_list as unknown[])[0] as {
-          stacktrace: { frames: unknown[] };
-        }
-      ).stacktrace.frames[0],
-    ).not.toBe(frame);
-    expect(
-      (
-        (sanitized?.properties?.$exception_list as unknown[])[0] as {
-          stacktrace: { frames: Array<{ pre_context: unknown }> };
-        }
-      ).stacktrace.frames[0]!.pre_context,
-    ).not.toBe(preContext);
+    const sanitizedList = sanitized?.properties?.$exception_list as
+      | Array<{ stacktrace: { frames: Array<{ pre_context: unknown }> } }>
+      | undefined;
+    expect(sanitizedList?.[0]).not.toBe(exceptionEntry);
+    expect(sanitizedList?.[0]?.stacktrace).not.toBe(stacktrace);
+    expect(sanitizedList?.[0]?.stacktrace.frames).not.toBe(frames);
+    expect(sanitizedList?.[0]?.stacktrace.frames[0]).not.toBe(frame);
+    expect(sanitizedList?.[0]?.stacktrace.frames[0]?.pre_context).not.toBe(preContext);
 
     expect(event.properties).toBe(properties);
     expect(properties.error_message).toBe(errorMessage);
