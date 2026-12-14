@@ -1,6 +1,6 @@
 import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
-import { createPublishContext } from "../publishOnce.ts";
+import { createPublishContext, operationIntentMarker } from "../publishOnce.ts";
 import type { Pool } from "pg";
 
 import {
@@ -21,6 +21,7 @@ import { logWarn } from "../../evlog.ts";
 import type { BotIdentity } from "../../github/appAuth.ts";
 import { pullRequestBranchInfo } from "../../github/listPullRequestFiles.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
+import { recoverMarkedConversationReply } from "../../github/prSurfaceMutation.ts";
 import type { ReviewThreadResolution } from "../../github/reviewThreadResolution.ts";
 import { warnReviewThreadResolutionDegraded } from "../../github/reviewThreadResolution.ts";
 import {
@@ -730,6 +731,17 @@ export function createTriageWorkExecution({
       });
     }
 
+    if (
+      mode === "bulk" &&
+      (await createPublishContext(pool, {
+        workItemId: item.id,
+        resourceKey: item.resourceKey,
+        reviewLens: TRIAGE_PUBLISH_LENS,
+      }).completed("triage_report"))
+    ) {
+      return undefined;
+    }
+
     const storedPreview =
       mode === "bulk"
         ? parseStoredTriagePreviewDetail(
@@ -934,9 +946,13 @@ export function createTriageWorkExecution({
       ) {
         return;
       }
+      const marker = operationIntentMarker("triage:terminal_failure", item.id);
+      const botLogin = await prSurface.getBotLogin();
+      const existing = await recoverMarkedConversationReply(prSurface, marker, botLogin);
+      if (existing.kind === "reconciled") return;
       await prSurface.replyAt(
         { kind: "prConversation", prNumber: item.prNumber },
-        TRIAGE_FAILURE_MESSAGE,
+        `${TRIAGE_FAILURE_MESSAGE}\n${marker}`,
       );
     },
   };

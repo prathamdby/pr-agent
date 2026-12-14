@@ -193,6 +193,25 @@ describe("buildTriageWorkspaceTools", () => {
     ).rejects.toMatchObject({ code: "triage.file_not_read" });
   });
 
+  it("does not authorize edit after a truncated line-window read", async () => {
+    const { executors } = await setup({
+      files: { "src/app.ts": "const a = 1;\nconst b = 2;\nconst c = 3;\n" },
+    });
+    const out = (await executors.readWorkspaceFile({
+      path: "src/app.ts",
+      startLine: 1,
+      maxLines: 1,
+    })) as { truncated?: boolean };
+    expect(out.truncated).toBe(true);
+    await expect(
+      executors.editWorkspaceFile({
+        path: "src/app.ts",
+        oldText: "const a = 1;",
+        newText: "const a = 2;",
+      }),
+    ).rejects.toMatchObject({ code: "triage.file_not_read" });
+  });
+
   it("rejects edit when the file changed on disk since it was last read", async () => {
     const { root, executors } = await setup();
     await executors.readWorkspaceFile({ path: "src/app.ts" });

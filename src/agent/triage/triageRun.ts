@@ -304,7 +304,13 @@ export function buildTriageWorkspaceTools(params: {
   const baseReadWorkspaceFile = reads.executors.readWorkspaceFile;
   const trackedReadWorkspaceFile: typeof baseReadWorkspaceFile = async (input, ctx) => {
     const out = await baseReadWorkspaceFile(input, ctx);
-    const requestedPath = typeof input.path === "string" ? input.path : undefined;
+    const usableRead =
+      out != null &&
+      typeof out === "object" &&
+      !("refused" in out && out.refused === true) &&
+      !("spilled" in out && out.spilled === true) &&
+      !("truncated" in out && out.truncated === true);
+    const requestedPath = usableRead && typeof input.path === "string" ? input.path : undefined;
     if (requestedPath !== undefined) {
       const normalized = normalizeRepoRelativePath(requestedPath);
       if (implicatedPaths.has(normalized)) {

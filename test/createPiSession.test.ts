@@ -961,6 +961,47 @@ describe("createPiSession terminal provider outcomes", () => {
     expect(secondSendMessages).toEqual([{ role: "system" }]);
   });
 
+  it("restores the pre-send message snapshot without holes when compaction shortens history before a throw", async () => {
+    let sendCount = 0;
+    let thirdSendMessages: Array<{ role: string } | undefined> = [];
+    runAgentLoop.mockImplementation(async (_prompts, context, _config, emit: LoopEmit) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        const a1 = makeAssistant("ok1", { stopReason: "stop" });
+        await emit({ type: "turn_end", toolResults: [], message: a1 });
+        return [a1];
+      }
+      if (sendCount === 2) {
+        context.messages.splice(0, context.messages.length, {
+          role: "system",
+          content: "compacted",
+          timestamp: 2,
+        });
+        throw new Error("transport reset after compaction");
+      }
+      thirdSendMessages = [...context.messages] as Array<{ role: string } | undefined>;
+      await emit({
+        type: "turn_end",
+        toolResults: [],
+        message: makeAssistant("ok3", { stopReason: "stop" }),
+      });
+      return [];
+    });
+    const runnerSession = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "test",
+      tools: [],
+      executors: {},
+    });
+    await runnerSession.send("first", ASK_SEND_OPTS);
+    await expect(runnerSession.send("second", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "provider.request_failed",
+    });
+    await runnerSession.send("third", ASK_SEND_OPTS);
+    expect(thirdSendMessages.every((m) => m !== undefined)).toBe(true);
+    expect(thirdSendMessages.map((m) => m?.role)).toEqual(["system", "user", "assistant"]);
+  });
+
   it("drops trailing error assistant message after a non-retryable failure", async () => {
     let sendCount = 0;
     let secondSendRoles: string[] = [];

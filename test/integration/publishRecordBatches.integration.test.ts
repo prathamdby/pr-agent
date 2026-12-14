@@ -55,7 +55,10 @@ import {
 import * as appAuth from "../../src/github/appAuth.ts";
 import * as surfaceFactory from "../../src/github/prSurface.ts";
 import { withPrSurfaceMutationBoundary } from "../../src/github/prSurfaceMutation.ts";
-import { recoverPrSurfaceMutation } from "../../src/github/prSurfaceMutation.ts";
+import {
+  recoverMarkedConversationReply,
+  recoverPrSurfaceMutation,
+} from "../../src/github/prSurfaceMutation.ts";
 import { findReviewCheckRunByName } from "../../src/github/reviewPublish.ts";
 import { CHECK_RUNS_MAX_PAGES, CHECK_RUNS_PAGE_SIZE } from "../../src/settings/index.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../../src/review/reviewSchema.ts";
@@ -3025,4 +3028,163 @@ try {
       }
     },
   );
+
+  async function insertJudgeWorkItem(resourceKey: string, type: "review" | "triage" = "review") {
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO agent_work_items
+       (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
+     VALUES ($1, $2, 'slash', 'running', 'o', 'r', 1, 42, 'abc1234', $3, $4, '{"mode":"review","source":"slash"}')`,
+      [id, type, type === "triage" ? null : "review", resourceKey],
+    );
+    return id;
+  }
+
+  it("Harness Outside Judge: crash-after-accept reconciles once and fails closed on truncated scans", async () => {
+    const resourceKey = `harness-judge/crash-${randomUUID().slice(0, 8)}#1`;
+    const workItemId = await insertJudgeWorkItem(resourceKey);
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const opKey = "judge:reply";
+    const marker = operationIntentMarker(opKey, workItemId);
+    const botLogin = await surface.getBotLogin();
+
+    try {
+      let crashedOnce = false;
+      await expect(
+        publishOnce({
+          client: pool,
+          workItemId,
+          operationKey: opKey,
+          mutationKind: "reply_comment",
+          fence: fenceForEpoch(null),
+          detail: { surfaceMethod: "reply_at", operationMarker: marker },
+          mutate: async () => {
+            await surface.replyAt({ kind: "prConversation", prNumber: 1 }, `judge body\n${marker}`);
+            if (!crashedOnce) {
+              crashedOnce = true;
+              throw Object.assign(new Error("502 after accept"), { status: 502 });
+            }
+            return { commentId: 999 };
+          },
+          recover: async () => recoverMarkedConversationReply(surface, marker, botLogin),
+        }),
+      ).resolves.toEqual({ commentId: expect.any(Number) });
+      expect(controls.replies).toHaveLength(1);
+
+      const truncKey = "judge:reply:truncated";
+      const truncMarker = operationIntentMarker(truncKey, workItemId);
+      const truncatedSurface = {
+        ...surface,
+        listConversationComments: async () => ({ comments: [], truncated: true }),
+      };
+      await expect(
+        publishOnce({
+          client: pool,
+          workItemId,
+          operationKey: truncKey,
+          mutationKind: "reply_comment",
+          fence: fenceForEpoch(null),
+          detail: { surfaceMethod: "reply_at", operationMarker: truncMarker },
+          mutate: async () => {
+            await surface.replyAt(
+              { kind: "prConversation", prNumber: 1 },
+              `truncated body\n${truncMarker}`,
+            );
+            throw Object.assign(new Error("502 after accept"), { status: 502 });
+          },
+          recover: async () =>
+            recoverMarkedConversationReply(truncatedSurface, truncMarker, botLogin),
+        }),
+      ).rejects.toMatchObject({
+        code: "operation_intent.recovery_failed",
+        cause: expect.objectContaining({ code: "github.recovery_scan_truncated" }),
+      });
+      expect(controls.replies).toHaveLength(2);
+    } finally {
+      await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
+
+  it("Harness Outside Judge: consumes triage_preview once a triage_report lands on Postgres", async () => {
+    const resourceKey = `harness-judge/preview-${randomUUID().slice(0, 8)}#2`;
+    const workItemId = await insertJudgeWorkItem(resourceKey, "triage");
+    const ctx = createPublishContext(pool, {
+      workItemId,
+      resourceKey,
+      reviewLens: "triage",
+      leaseEpoch: null,
+    });
+
+    try {
+      await ctx.record({
+        step: "triage_preview",
+        detail: { headSha: "a".repeat(40), threadRootCommentIds: [1] },
+      });
+      expect(await ctx.withoutNewer("triage_preview", "triage_report")).not.toBeNull();
+
+      await ctx.record({
+        step: "triage_report",
+        detail: { headSha: "a".repeat(40), pushOutcome: "not-needed" },
+      });
+      expect(await ctx.withoutNewer("triage_preview", "triage_report")).toBeNull();
+    } finally {
+      await pool.query("DELETE FROM publish_records WHERE resource_key = $1", [resourceKey]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
+
+  it("Harness Outside Judge: honestly measures Rung 3 rerun gap on pre-acceptance delivery failure", async () => {
+    const resourceKey = `harness-judge/rung3-gap-${randomUUID().slice(0, 8)}#3`;
+    const workItemId = await insertJudgeWorkItem(resourceKey);
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 3 });
+    const opKey = "judge:ask_reply";
+    const marker = operationIntentMarker(opKey, workItemId);
+    const botLogin = await surface.getBotLogin();
+
+    let llmRuns = 0;
+    let attempt = 0;
+    const runWithoutSavedArtifact = async () => {
+      llmRuns += 1;
+      const answer = `answer-${llmRuns}`;
+      attempt += 1;
+      await publishOnce({
+        client: pool,
+        workItemId,
+        operationKey: opKey,
+        mutationKind: "reply_comment",
+        fence: fenceForEpoch(null),
+        detail: { surfaceMethod: "reply_at", operationMarker: marker },
+        isKnownNoAcceptanceError: (err) =>
+          err != null && typeof err === "object" && "status" in err && err.status === 400,
+        mutate: async () => {
+          if (attempt === 1)
+            throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+          return surface.replyAt({ kind: "prConversation", prNumber: 3 }, `${answer}\n${marker}`);
+        },
+        recover: async () => recoverMarkedConversationReply(surface, marker, botLogin),
+      });
+    };
+
+    try {
+      await expect(runWithoutSavedArtifact()).rejects.toMatchObject({
+        code: "operation_intent.mutation_failed",
+      });
+      await runWithoutSavedArtifact();
+      expect(controls.replies).toHaveLength(1);
+      expect(llmRuns).toBe(2);
+      console.log(
+        "harness-judge-rung3-gap",
+        JSON.stringify({
+          executor: "ask/description/verification/review",
+          githubWrites: controls.replies.length,
+          llmRuns,
+          expectedWithRung3: 1,
+        }),
+      );
+    } finally {
+      await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
 });

@@ -1288,15 +1288,19 @@ describe("triage work definition", () => {
     expect(executeResult).toMatchObject({ kind: "completed" });
   });
 
-  it("posts terminal failure comment when no report exists", async () => {
+  it("posts terminal failure comment once via publishOnce with an operation marker", async () => {
+    const workItem = item();
     configureExecution(async (spec) => {
-      await spec.onTerminalFailure?.(item(), fakeDurablePrSurface(), new Error("boom"));
+      const surface = fakeDurablePrSurface();
+      await spec.onTerminalFailure?.(workItem, surface, new Error("boom"));
+      await spec.onTerminalFailure?.(workItem, surface, new Error("boom"));
     });
 
     await runExecution();
 
     expect(durablePrSurfaceControls().replies).toHaveLength(1);
-    expect(durablePrSurfaceControls().replies[0]?.body).toBe(TRIAGE_FAILURE_MESSAGE);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain(TRIAGE_FAILURE_MESSAGE);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain("pr-agent:operation-intent");
   });
 
   it("preview publishes a conversation comment and never pushes or mutates threads", async () => {
@@ -1371,6 +1375,17 @@ describe("triage work definition", () => {
         (event) => event.kind === "resolveInlineReviewThread",
       ),
     ).toHaveLength(resolveBefore);
+  });
+
+  it("bulk retry after a completed triage_report short-circuits without overwriting the report", async () => {
+    mockDurableExecution(item({ payload: { mode: "bulk" } }));
+    mocks.done.mockResolvedValue(true);
+    mocks.withoutNewer.mockResolvedValue(null);
+
+    await runExecution();
+
+    expect(mocks.publishTriageReportOnly).not.toHaveBeenCalled();
+    expect(mocks.withWritablePrCheckout).not.toHaveBeenCalled();
   });
 
   it("bulk without a preview refuses report-only and never checks out", async () => {
