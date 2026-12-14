@@ -21,6 +21,7 @@ import {
   REVIEW_FINDING_SEVERITY_RATIONALE_MAX_CHARS,
   REVIEW_RISK_PATH_PATTERNS,
   REVIEW_SEVERITY_RANK,
+  SLICE_IO_CONCURRENCY,
   SURROUNDING_CONTEXT_MAX_FILES,
   SURROUNDING_CONTEXT_MAX_LINES_PER_FILE,
   SURROUNDING_CONTEXT_MAX_TOTAL_BYTES,
@@ -75,7 +76,7 @@ import {
   findingIdScope,
   publishFindingBatch,
   reconciledFindingKey,
-  resolveBoundPolicyFooters,
+  resolveBoundPolicyFootersWithStatus,
   type DeclaredDuplicate,
   type FindingBatchInput,
   type FindingBatchResult,
@@ -686,8 +687,6 @@ function mergeSliceRequests(
   return mergedAll;
 }
 
-const SLICE_IO_CONCURRENCY = 8;
-
 const GENERIC_SURROUNDING_SYMBOLS = new Set([
   "init",
   "main",
@@ -923,6 +922,29 @@ function collectRoundRobinSymbols(
   return { symbols, sourceByName };
 }
 
+function isIdentChar(ch: string | undefined): boolean {
+  if (ch == null) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function matchesSymbolToken(line: string, token: string): boolean {
+  let index = line.indexOf(token);
+  while (index !== -1) {
+    const before = index > 0 ? line[index - 1] : undefined;
+    const after = index + token.length < line.length ? line[index + token.length] : undefined;
+    if (!isIdentChar(before) && !isIdentChar(after)) return true;
+    index = line.indexOf(token, index + 1);
+  }
+  return false;
+}
+
 export async function buildSurroundingContextSlices(params: {
   readonly reader: PinnedRepositoryReader;
   readonly changedFileSeed: ChangedFileSeed;
@@ -1084,10 +1106,11 @@ export async function buildSurroundingContextSlices(params: {
         })
         .catch(() => null);
       if (grepResult && grepResult.matches.length > 0) {
+        const symbolNamesByLength = [...symbolNames].toSorted((a, b) => b.length - a.length);
         const hitsByPath = new Map<
           string,
           {
-            minLine: number;
+            anchorLine: number;
             symbol?: string;
             source?: string;
             viaImport?: boolean;
@@ -1096,32 +1119,39 @@ export async function buildSurroundingContextSlices(params: {
         for (const match of grepResult.matches) {
           const normalized = normalizeEvidencePath(match.path);
           if (!isEligibleSurroundingPath(normalized)) continue;
-          const matchedSymbol = symbolNames.find((name) => match.text.includes(name));
+          const matchedSymbol = symbolNamesByLength.find((name) =>
+            matchesSymbolToken(match.text, name),
+          );
           const matchedImport =
             matchedSymbol == null
               ? importTokens.find((token) => match.text.toLowerCase().includes(token))
               : undefined;
+          if (matchedSymbol == null && matchedImport == null) continue;
           const slot = hitsByPath.get(normalized);
           if (slot == null) {
             hitsByPath.set(normalized, {
-              minLine: match.line,
+              anchorLine: match.line,
               ...(matchedSymbol != null
                 ? { symbol: matchedSymbol, source: symbolSourceByName.get(matchedSymbol) }
                 : matchedImport != null
                   ? { source: importSourceByToken.get(matchedImport), viaImport: true }
                   : {}),
             });
-          } else {
-            slot.minLine = Math.min(slot.minLine, match.line);
-            if (slot.symbol == null && matchedSymbol != null) {
+          } else if (matchedSymbol != null) {
+            if (slot.symbol == null || matchedSymbol.length > slot.symbol.length) {
               slot.symbol = matchedSymbol;
               slot.source = symbolSourceByName.get(matchedSymbol);
               slot.viaImport = false;
+              slot.anchorLine = match.line;
+            } else if (matchedSymbol === slot.symbol) {
+              slot.anchorLine = Math.min(slot.anchorLine, match.line);
             }
+          } else if (slot.symbol == null) {
+            slot.anchorLine = Math.min(slot.anchorLine, match.line);
           }
         }
         for (const [callerPath, hit] of hitsByPath) {
-          const startLine = Math.max(1, hit.minLine - CALLER_CONTEXT_BEFORE_LINES);
+          const startLine = Math.max(1, hit.anchorLine - CALLER_CONTEXT_BEFORE_LINES);
           const endLine = startLine + maxLinesPerFile - 1;
           const isTest = REVIEW_RISK_PATH_PATTERNS.test.some((pattern) => pattern.test(callerPath));
           recordCandidate({
@@ -2203,7 +2233,7 @@ export function buildPublishThreadTool(params: {
               !preRepeated.has(index) && Boolean(session.cachedDiffIndex?.files.has(finding.file)),
           );
           if (candidateInline.length > 0) {
-            const boundByKey = await resolveBoundPolicyFooters({
+            const precomputed = await resolveBoundPolicyFootersWithStatus({
               policy: params.policy.repoPolicy,
               findings: candidateInline,
               judge: params.policy.boundPolicyJudge,
@@ -2211,10 +2241,12 @@ export function buildPublishThreadTool(params: {
               isPathInCheckout: params.policy.isPathInCheckout,
               readCheckoutFile: params.policy.readCheckoutFile,
             });
-            precomputedBoundByKey = {
-              judgedKeys: new Set(candidateInline.map(reviewFindingPlacementKey)),
-              boundByKey,
-            };
+            if (precomputed.ok) {
+              precomputedBoundByKey = {
+                judgedKeys: new Set(candidateInline.map(reviewFindingPlacementKey)),
+                boundByKey: precomputed.boundByKey,
+              };
+            }
           }
         }
       }

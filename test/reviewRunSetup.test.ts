@@ -22,6 +22,7 @@ import {
   changedFileReviewPriority,
   isEmptyChangedFileSeed,
   isGeneratedOrLockfilePath,
+  reviewSeedByteBudgetForModelWindow,
 } from "../src/review/run/reviewRunSetup.ts";
 import type { PathSymbolEntry } from "../src/prWorkspace/workspaceSearch.ts";
 import { buildReviewRunSetup, ledgerForFindingSource } from "../src/review/run/reviewRunSetup.ts";
@@ -843,6 +844,107 @@ describe("buildChangedFileSeed", () => {
       expect(seed.files.map((file) => file.path)).toEqual(["src/boom.ts", "src/blank.ts"]);
       expect(seed.excerpts).toEqual([]);
       expect(isEmptyChangedFileSeed(seed)).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the higher-priority diff when it resolves later than a lower-priority diff", async () => {
+    const authDiff = "@@ -1,1 +1,1 @@\n-export const gate = 0;\n+export const gate = 1;\n";
+    const appDiff = "@@ -1,1 +1,1 @@\n-export const app0 = 0;\n+export const app0 = 1;\n";
+    const { root, reader } = await materializeChangedFiles(
+      [
+        { path: "src/app.ts", status: "modified", content: "export const app0 = 1;\n" },
+        { path: "src/auth/gate.ts", status: "modified", content: "export const gate = 1;\n" },
+      ],
+      {
+        diffs: {
+          "src/auth/gate.ts": authDiff,
+          "src/app.ts": appDiff,
+        },
+      },
+    );
+    try {
+      const delayedReader: PinnedRepositoryReader = {
+        ...reader,
+        getDiffForPath: async (filePath) => {
+          if (filePath === "src/auth/gate.ts") {
+            await new Promise((resolve) => setTimeout(resolve, 40));
+          }
+          return reader.getDiffForPath(filePath);
+        },
+      };
+      const seed = await buildChangedFileSeed({
+        reader: delayedReader,
+        headSha: SEED_HEAD,
+        read: createGovernedReviewEvidenceReader(delayedReader, SEED_HEAD),
+        maxDiffBytes: Buffer.byteLength(authDiff, "utf8"),
+      });
+      expect(seed.diffs.map((entry) => entry.path)).toEqual(["src/auth/gate.ts"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("scales the review seed byte budget to fit smaller model context windows", () => {
+    const small = reviewSeedByteBudgetForModelWindow({
+      contextWindow: 128_000,
+      maxTokens: 16_384,
+    });
+    expect(small).toBeGreaterThan(150_000);
+    expect(small).toBeLessThan(200_000);
+
+    const tiny = reviewSeedByteBudgetForModelWindow({
+      contextWindow: 32_000,
+      maxTokens: 16_384,
+    });
+    expect(tiny).toBe(0);
+
+    const nearWindowOutput = reviewSeedByteBudgetForModelWindow({
+      contextWindow: 500_000,
+      maxTokens: 450_000,
+    });
+    expect(nearWindowOutput).toBe(712_000);
+
+    const large = reviewSeedByteBudgetForModelWindow({
+      contextWindow: 1_000_000,
+      maxTokens: 16_384,
+    });
+    expect(large).toBe(712_000);
+  });
+
+  it("stops reading excerpt windows once the seed byte or file cap is exhausted", async () => {
+    const files = Array.from({ length: 24 }, (_, idx) => ({
+      path: `src/file-${String(idx).padStart(2, "0")}.ts`,
+      status: "modified" as const,
+      content: `export const v${idx} = "${"x".repeat(40)}";\n`,
+    }));
+    const { root, reader } = await materializeChangedFiles(files);
+    try {
+      let readCalls = 0;
+      const baseRead = createGovernedReviewEvidenceReader(reader, SEED_HEAD);
+      const countingRead: typeof baseRead = async (window) => {
+        readCalls += 1;
+        return baseRead(window);
+      };
+      const seed = await buildChangedFileSeed({
+        reader,
+        headSha: SEED_HEAD,
+        read: countingRead,
+        maxFilesForExcerpts: 2,
+      });
+      expect(seed.excerpts).toHaveLength(2);
+      expect(readCalls).toBe(2);
+
+      readCalls = 0;
+      const byteCapped = await buildChangedFileSeed({
+        reader,
+        headSha: SEED_HEAD,
+        read: countingRead,
+        maxTotalBytes: 120,
+      });
+      expect(byteCapped.excerpts.length).toBeGreaterThanOrEqual(1);
+      expect(readCalls).toBeLessThanOrEqual(8);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -17,7 +17,12 @@ import {
   runValidationRepairLoop,
   type createFeaturePiSession,
 } from "../../agent/runtime/featureSession.ts";
-import type { PiSession, PiSessionSendOptions } from "../../agent/runtime/types.ts";
+import {
+  modelAssignmentForRole,
+  resolveModelPolicy,
+  type PiSession,
+  type PiSessionSendOptions,
+} from "../../agent/runtime/types.ts";
 import {
   createGovernedReviewEvidenceReader,
   type GovernedReadWindow,
@@ -50,11 +55,15 @@ import {
 } from "../../prompts/orchestratorPrompt.ts";
 import { assertWorkspacePath } from "../../prWorkspace/repositoryReader.ts";
 import {
+  BRIEF_SLICE_MAX_TOTAL_BYTES,
   MAX_TOOL_ROUNDS,
   ORCHESTRATOR_JUDGMENT_MAX_SESSIONS,
   ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS,
   PUBLISH_RECOVERY_ROUNDS,
+  REVIEW_SEED_MAX_DIFF_BYTES,
+  REVIEW_SEED_MAX_TOTAL_BYTES,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,
+  SURROUNDING_CONTEXT_MAX_TOTAL_BYTES,
   VALIDATION_REPAIR_ROUNDS,
   type AnyReviewLens,
   type ReviewCancelAttribution,
@@ -98,8 +107,10 @@ import {
 import {
   buildChangedFileSeed,
   buildReviewRunSetup,
+  changedFileSeedByteSize,
   ledgerForFindingSource,
   recordChangedFileSeed,
+  reviewSeedByteBudgetForModelWindow,
   type ReviewRunParams,
   type ReviewRunResult,
 } from "../run/reviewRunSetup.ts";
@@ -526,6 +537,29 @@ async function loadReviewFindingInventory(
   return loadFindingInventoryOrUnavailable(params.prSurface, { renames, deletedPaths });
 }
 
+async function resolveReviewSeedByteBudget(
+  cfg: OrchestratedReviewRunParams["cfg"],
+  attemptModel?: { readonly provider: string; readonly model: string },
+): Promise<number> {
+  const { createSessionModels } = await import("../../agent/runtime/modelsCatalog.ts");
+  const sessionModels = await createSessionModels(cfg).catch(() => null);
+  if (!sessionModels) return reviewSeedByteBudgetForModelWindow(undefined);
+  const policy = resolveModelPolicy(cfg);
+  const assignments = [
+    attemptModel ?? modelAssignmentForRole(policy, "orchestrator"),
+    attemptModel ?? modelAssignmentForRole(policy, "specialist"),
+  ];
+  let narrowest: { readonly contextWindow: number; readonly maxTokens: number } | undefined;
+  for (const assignment of assignments) {
+    const resolved = sessionModels.models.getModel(assignment.provider, assignment.model);
+    if (!resolved) continue;
+    if (narrowest == null || resolved.contextWindow < narrowest.contextWindow) {
+      narrowest = { contextWindow: resolved.contextWindow, maxTokens: resolved.maxTokens };
+    }
+  }
+  return reviewSeedByteBudgetForModelWindow(narrowest);
+}
+
 export async function runOrchestratedPrReview(
   params: OrchestratedReviewRunParams,
 ): Promise<ReviewRunResult> {
@@ -560,27 +594,46 @@ export async function runOrchestratedPrReview(
     params.workspace.reader,
     params.headSha,
   );
+  const rawSeedReadEvidence = createGovernedReviewEvidenceReader(
+    params.workspace.reader,
+    params.headSha,
+  );
   const readEvidenceCache = new Map<string, Promise<DeliveredFileRead | null>>();
-  const readEvidence = (window: GovernedReadWindow): Promise<DeliveredFileRead | null> => {
-    const key = `${window.path}\0${window.startLine}\0${window.endLine}\0${window.allowLineWindowTruncation ? 1 : 0}`;
-    let pending = readEvidenceCache.get(key);
-    if (pending == null) {
-      pending = rawReadEvidence(window);
-      readEvidenceCache.set(key, pending);
-    }
-    return pending;
-  };
+  const cachedRead =
+    (readerFn: (window: GovernedReadWindow) => Promise<DeliveredFileRead | null>) =>
+    (window: GovernedReadWindow): Promise<DeliveredFileRead | null> => {
+      const key = `${window.path}\0${window.startLine}\0${window.endLine}\0${window.allowLineWindowTruncation ? 1 : 0}`;
+      let pending = readEvidenceCache.get(key);
+      if (pending == null) {
+        pending = readerFn(window);
+        readEvidenceCache.set(key, pending);
+      }
+      return pending;
+    };
+  const readEvidence = cachedRead(rawReadEvidence);
+  const seedReadEvidence = cachedRead(rawSeedReadEvidence);
   const findingInventoryPromise = loadReviewFindingInventory(params);
+  const modelSeedByteBudget = await resolveReviewSeedByteBudget(
+    params.cfg,
+    params.escalation?.model,
+  );
   const changedFileSeed = await buildChangedFileSeed({
     reader: params.workspace.reader,
     headSha: params.headSha,
-    read: readEvidence,
+    read: seedReadEvidence,
+    maxDiffBytes: Math.min(REVIEW_SEED_MAX_DIFF_BYTES, Math.floor(modelSeedByteBudget * 0.45)),
+    maxTotalBytes: Math.min(REVIEW_SEED_MAX_TOTAL_BYTES, Math.floor(modelSeedByteBudget * 0.45)),
   });
+  const remainingSeedBytes = Math.max(
+    0,
+    modelSeedByteBudget - changedFileSeedByteSize(changedFileSeed),
+  );
   const surroundingSlices = await buildSurroundingContextSlices({
     reader: params.workspace.reader,
     changedFileSeed,
     read: readEvidence,
     headSha: params.headSha,
+    maxTotalBytes: Math.min(SURROUNDING_CONTEXT_MAX_TOTAL_BYTES, remainingSeedBytes),
   });
   recordChangedFileSeed(setup.evidenceLedger, changedFileSeed);
   recordMaterializedBriefSlices(setup.evidenceLedger, surroundingSlices);
@@ -1447,6 +1500,7 @@ export async function runOrchestratedPrReview(
                 headSha: params.headSha,
                 reconReads,
                 extraSlices: surroundingSlices,
+                maxTotalBytes: Math.min(BRIEF_SLICE_MAX_TOTAL_BYTES, remainingSeedBytes),
               }),
             ] as const,
         ),

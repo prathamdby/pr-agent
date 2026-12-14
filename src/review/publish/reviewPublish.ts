@@ -801,19 +801,26 @@ export type NumberedPolicyPair = {
   readonly rule: RepoPolicyRule;
 };
 
+function tryParseBoundPolicyYesIds(
+  text: string,
+  askedIds: ReadonlySet<string>,
+): readonly string[] | null {
+  try {
+    const value = parseEmbeddedJsonObject(text);
+    if (value === undefined) return null;
+    const parsed = v.safeParse(yesIdsSchema, value);
+    if (!parsed.success) return null;
+    return parsed.output.yes.filter((id) => askedIds.has(id));
+  } catch {
+    return null;
+  }
+}
+
 export function parseBoundPolicyYesIds(
   text: string,
   askedIds: ReadonlySet<string>,
 ): readonly string[] {
-  try {
-    const value = parseEmbeddedJsonObject(text);
-    if (value === undefined) return [];
-    const parsed = v.safeParse(yesIdsSchema, value);
-    if (!parsed.success) return [];
-    return parsed.output.yes.filter((id) => askedIds.has(id));
-  } catch {
-    return [];
-  }
+  return tryParseBoundPolicyYesIds(text, askedIds) ?? [];
 }
 
 export function numberCandidatePairs(
@@ -880,18 +887,24 @@ export function attachJudgedBoundPaths(params: {
   return byFinding;
 }
 
-export async function resolveBoundPolicyFooters(params: {
+export type ResolvedBoundPolicyFooters = {
+  readonly ok: boolean;
+  readonly boundByKey: ReadonlyMap<string, readonly string[]>;
+};
+
+export async function resolveBoundPolicyFootersWithStatus(params: {
   readonly policy: RepoPolicyResult;
   readonly findings: readonly ReviewFinding[];
   readonly judge?: BoundPolicyJudge;
   readonly evidenceLedger?: EvidenceLedger;
   readonly isPathInCheckout?: (path: string) => boolean;
   readonly readCheckoutFile?: (path: string) => Promise<string | undefined>;
-}): Promise<ReadonlyMap<string, readonly string[]>> {
+}): Promise<ResolvedBoundPolicyFooters> {
   const numbered = numberCandidatePairs(
     candidatePolicyPairs({ policy: params.policy, findings: params.findings }),
   );
-  if (numbered.length === 0 || params.judge == null) return new Map();
+  if (numbered.length === 0) return { ok: true, boundByKey: new Map() };
+  if (params.judge == null) return { ok: false, boundByKey: new Map() };
 
   const snippetEntries = await Promise.all(
     numbered.map(async (pair) => {
@@ -910,9 +923,20 @@ export async function resolveBoundPolicyFooters(params: {
     yesIds = await params.judge(judgePairs);
   } catch (error) {
     logWarn("bound_policy_judge_failed", { message: errorMessage(error) });
-    return new Map();
+    return { ok: false, boundByKey: new Map() };
   }
-  return attachJudgedBoundPaths({ pairs: numbered, yesIds });
+  return { ok: true, boundByKey: attachJudgedBoundPaths({ pairs: numbered, yesIds }) };
+}
+
+export async function resolveBoundPolicyFooters(params: {
+  readonly policy: RepoPolicyResult;
+  readonly findings: readonly ReviewFinding[];
+  readonly judge?: BoundPolicyJudge;
+  readonly evidenceLedger?: EvidenceLedger;
+  readonly isPathInCheckout?: (path: string) => boolean;
+  readonly readCheckoutFile?: (path: string) => Promise<string | undefined>;
+}): Promise<ReadonlyMap<string, readonly string[]>> {
+  return (await resolveBoundPolicyFootersWithStatus(params)).boundByKey;
 }
 
 export function createBoundPolicyJudge(cfg: Config): BoundPolicyJudge {
@@ -935,10 +959,11 @@ export function createBoundPolicyJudge(cfg: Config): BoundPolicyJudge {
         deadlineMs: BOUND_POLICY_JUDGE_TIMEOUT_MS,
         wallClockTimeoutMs: BOUND_POLICY_JUDGE_TIMEOUT_MS,
       });
-      return parseBoundPolicyYesIds(turn.text, askedIds);
-    } catch (error) {
-      logWarn("bound_policy_judge_failed", { message: errorMessage(error) });
-      return [];
+      const parsed = tryParseBoundPolicyYesIds(turn.text, askedIds);
+      if (parsed == null) {
+        throw new Error("unparsable bound policy judge reply");
+      }
+      return parsed;
     } finally {
       await session.dispose();
     }
