@@ -124,6 +124,32 @@ describe("feature map", () => {
     expect(edges).not.toContain("AskedQuestion --> Rejected: submit_continues");
     expect(edges).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_continues");
   });
+
+  it("produces a structured SDLC meta-loop audit report", () => {
+    const raw = execFileSync(
+      process.execPath,
+      ["scripts/audit-sdlc-loop.mjs", "--days", "30", "--json"],
+      {
+        cwd: process.cwd(),
+        encoding: "utf8",
+      },
+    );
+    const report = JSON.parse(raw) as {
+      windowDays: number;
+      hotspots: { totalFixCommits: number; subsystems: unknown[] };
+      guardAllowlists: unknown[];
+      baselines: unknown[];
+      policyRules: unknown[];
+      actions: unknown[];
+    };
+    expect(report.windowDays).toBe(30);
+    expect(typeof report.hotspots.totalFixCommits).toBe("number");
+    expect(Array.isArray(report.hotspots.subsystems)).toBe(true);
+    expect(report.guardAllowlists.length).toBeGreaterThan(0);
+    expect(Array.isArray(report.baselines)).toBe(true);
+    expect(Array.isArray(report.policyRules)).toBe(true);
+    expect(Array.isArray(report.actions)).toBe(true);
+  });
 });
 
 describe("ci gate", () => {

@@ -39,6 +39,7 @@
     "gen:migration": "node scripts/gen-migration.mjs",
     "verify": "node scripts/verify.mjs",
     "replay:webhook": "node scripts/replay-webhook.mjs",
+    "audit:sdlc": "node scripts/audit-sdlc-loop.mjs",
     "dump-prompt": "node scripts/dump-prompt.ts"
   },
   "dependencies": {
