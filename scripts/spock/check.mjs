@@ -347,6 +347,56 @@ function checkAnchors() {
   const workState = readRepo("src/agentWork/workItemStateRepository.ts");
   requireIncludes("workItemStateRepository", workState, "UPDATE agent_work_items AS w");
   requireIncludes("workItemStateRepository", workState, "w.cancel_requested_at IS NULL");
+
+  const verifLedger = readRepo("src/agentWork/verificationThreadLedger.ts");
+  requireIncludes(
+    "verificationHeadFreshness",
+    sliceExport(verifLedger, "export function verificationHeadFreshness"),
+    "boundHeadSha === latestHeadSha",
+  );
+  requireIncludes(
+    "STALE_VERIFICATION_RESULT",
+    sliceExport(verifLedger, "export const STALE_VERIFICATION_RESULT"),
+    '"stale_head"',
+  );
+
+  const pubVerif = readRepo("src/agent/verification/publishVerification.ts");
+  requireOrder(
+    "publishVerification",
+    sliceExport(pubVerif, "export async function publishVerification"),
+    [
+      "appendRootResolutionReceipt(",
+      "resolveThreadOrDegrade(",
+      "resolutionDeniedRootCommentIds.add(verdict.threadRootCommentId);",
+      "unresolveInlineReviewThread(resolution.threadNodeId)",
+    ],
+  );
+
+  const delivery = readRepo("src/agentWork/intake/delivery.ts");
+  const deliveryTx = sliceExport(delivery, "export class DeliveryTx");
+  requireOrder("DeliveryTx.insert", deliveryTx, [
+    "INSERT INTO webhook_events",
+    "ON CONFLICT (dedupe_key) DO NOTHING RETURNING id",
+    "INSERT INTO webhook_event_replays",
+    "DELETE FROM webhook_events WHERE id = $1",
+    'recordDup(bodyDedupeKey, "body_replay")',
+  ]);
+  const runDeliverySrc = sliceExport(delivery, "export async function runDelivery");
+  requireOrder("runDelivery verification_reply", runDeliverySrc, [
+    'case "verification_reply":',
+    'acquireAutoWorkIntakeLock(client, { kind: "verification", resourceKey })',
+    "coalesceQueuedVerificationWorkItem(",
+    "countRecentAutoReplyVerifications(",
+    "VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW",
+    "createVerificationWorkItem(",
+  ]);
+
+  const parseGh = readRepo("src/webhook/parseGithubPayload.ts");
+  requireIncludes(
+    "verifyGithubWebhookSignature",
+    sliceExport(parseGh, "export function verifyGithubWebhookSignature"),
+    "crypto.timingSafeEqual(",
+  );
 }
 
 function resolveSpockBin() {

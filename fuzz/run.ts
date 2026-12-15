@@ -12,7 +12,10 @@ import { rateLimitCircuitTarget } from "./targets/rateLimitCircuit.ts";
 import { reviewAdmissionTarget } from "./targets/reviewAdmission.ts";
 import { reviewVerdictTarget } from "./targets/reviewVerdict.ts";
 import { saveThenPublishTarget } from "./targets/saveThenPublish.ts";
+import { securitySanitizationTarget } from "./targets/securitySanitization.ts";
+import { verificationEngineTarget } from "./targets/verificationEngine.ts";
 import { viewCacheTarget } from "./targets/viewCache.ts";
+import { webhookIntakeTarget } from "./targets/webhookIntake.ts";
 import { workItemLifecycleTarget } from "./targets/workItemLifecycle.ts";
 import type { FuzzTarget } from "./types.ts";
 
@@ -30,6 +33,9 @@ const ALL_TARGETS: readonly FuzzTarget[] = [
   reviewAdmissionTarget,
   workItemLifecycleTarget,
   diffIndexTarget,
+  verificationEngineTarget,
+  webhookIntakeTarget,
+  securitySanitizationTarget,
 ];
 
 function parseCliArgs(argv: readonly string[]): {

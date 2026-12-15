@@ -1,0 +1,272 @@
+// Formal model of Verification Engine v2: receipt-backed thread closure,
+// external resolution handling, thread_resolution_denied degradation,
+// stale-head degradation, and queued verification coalescing + auto-reply rate cap
+// (src/agent/verification/publishVerification.ts, src/agentWork/verificationThreadLedger.ts,
+//  src/agentWork/intake/delivery.ts).
+
+type HeadFreshness =
+    | Fresh
+    | Stale
+
+type VerdictState =
+    | Pending
+    | Fixed
+    | Dismissed
+    | StillOpen
+    | StaleDegraded
+
+type TriggerOutcome =
+    | Idle
+    | Enqueued
+    | Coalesced
+    | RateLimited
+
+const MAX_AUTO_REPLIES: Int;
+const REQUIRE_RECEIPT_FOR_CLOSURE: Bool;
+const ENFORCE_RATE_CAP: Bool;
+
+struct State {
+    head: HeadFreshness,
+    thread_resolved: Bool,
+    has_own_receipt: Bool,
+    resolution_denied: Bool,
+    verdict: VerdictState,
+    queued_work_items: 0..=2,
+    recent_auto_triggers: 0..=4,
+    reply_over_cap: Bool,
+    trigger_outcome: TriggerOutcome,
+    check_blocking: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            head: Fresh,
+            thread_resolved: false,
+            has_own_receipt: false,
+            resolution_denied: false,
+            verdict: Pending,
+            queued_work_items: 0,
+            recent_auto_triggers: 0,
+            reply_over_cap: false,
+            trigger_outcome: Idle,
+            check_blocking: true,
+        }
+    }
+
+    // Human or external actor resolves the review thread without a bot receipt.
+    action external_resolve(self) -> State {
+        require !self.thread_resolved;
+        let next_blocking = if REQUIRE_RECEIPT_FOR_CLOSURE {
+            self.check_blocking && !self.has_own_receipt
+        } else {
+            false
+        };
+        Self {
+            ..self,
+            thread_resolved: true,
+            check_blocking: next_blocking,
+        }
+    }
+
+    // Verification confirms the finding is fixed or already-resolved on a fresh head:
+    // appends receipt first, then resolves thread (or degrades on thread_resolution_denied).
+    action publish_fixed(self, denied: Bool) -> State {
+        require self.head == Fresh;
+        require self.verdict == Pending || self.verdict == StillOpen;
+        let next_resolved = if self.thread_resolved { true } else { !denied };
+        Self {
+            ..self,
+            has_own_receipt: true,
+            thread_resolved: next_resolved,
+            resolution_denied:
+                if !self.thread_resolved && denied { true } else { self.resolution_denied },
+            verdict: Fixed,
+            check_blocking: false,
+        }
+    }
+
+    // Verification confirms an authorized maintainer dismissed the finding on a fresh head.
+    action publish_dismissed(self, denied: Bool) -> State {
+        require self.head == Fresh;
+        require self.verdict == Pending || self.verdict == StillOpen;
+        let next_resolved = if self.thread_resolved { true } else { !denied };
+        Self {
+            ..self,
+            has_own_receipt: true,
+            thread_resolved: next_resolved,
+            resolution_denied:
+                if !self.thread_resolved && denied { true } else { self.resolution_denied },
+            verdict: Dismissed,
+            check_blocking: false,
+        }
+    }
+
+    // Verification finds the issue still open ("skipped"): keeps blocking and attempts
+    // to unresolve if externally resolved without a bot receipt.
+    action publish_still_open(self, unresolve_denied: Bool) -> State {
+        require self.head == Fresh;
+        require !self.has_own_receipt;
+        require self.verdict == Pending || self.verdict == StillOpen;
+        let next_resolved = if self.thread_resolved { unresolve_denied } else { false };
+        Self {
+            ..self,
+            thread_resolved: next_resolved,
+            resolution_denied:
+                if self.thread_resolved && unresolve_denied {
+                    true
+                } else {
+                    self.resolution_denied
+                },
+            verdict: StillOpen,
+            check_blocking: true,
+        }
+    }
+
+    // PR head moves before verification finishes: completes degraded with stale_head
+    // without mutating threads or unblocking findings.
+    action detect_stale_head(self) -> State {
+        require self.head == Fresh;
+        require self.verdict == Pending || self.verdict == StillOpen;
+        Self {
+            ..self,
+            head: Stale,
+            verdict: StaleDegraded,
+        }
+    }
+
+    // Auto thread_reply trigger: coalesces into an existing queued work item,
+    // otherwise enforces the per-window auto-reply rate cap against recent auto triggers.
+    action trigger_reply(self) -> State {
+        if self.queued_work_items > 0 {
+            Self {
+                ..self,
+                trigger_outcome: Coalesced,
+            }
+        } else if ENFORCE_RATE_CAP && self.recent_auto_triggers >= MAX_AUTO_REPLIES {
+            Self {
+                ..self,
+                trigger_outcome: RateLimited,
+            }
+        } else {
+            require self.recent_auto_triggers < 4;
+            Self {
+                ..self,
+                queued_work_items: self.queued_work_items + 1,
+                recent_auto_triggers: self.recent_auto_triggers + 1,
+                reply_over_cap:
+                    self.reply_over_cap || self.recent_auto_triggers >= MAX_AUTO_REPLIES,
+                trigger_outcome: Enqueued,
+            }
+        }
+    }
+
+    // thread_resolved / thread_unresolved trigger: coalesces when queued,
+    // otherwise enqueues regardless of the thread_reply rate cap (while still
+    // contributing to the window's recent auto triggers).
+    action trigger_thread_state(self) -> State {
+        if self.queued_work_items > 0 {
+            Self {
+                ..self,
+                trigger_outcome: Coalesced,
+            }
+        } else {
+            let next_recent = if self.recent_auto_triggers < 4 {
+                self.recent_auto_triggers + 1
+            } else {
+                4
+            };
+            Self {
+                ..self,
+                queued_work_items: self.queued_work_items + 1,
+                recent_auto_triggers: next_recent,
+                trigger_outcome: Enqueued,
+            }
+        }
+    }
+
+    // Worker claims the queued verification work item.
+    action claim_queued(self) -> State {
+        require self.queued_work_items > 0;
+        Self {
+            ..self,
+            queued_work_items: self.queued_work_items - 1,
+            trigger_outcome: Idle,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.external_resolve(),
+            self.publish_fixed(false),
+            self.publish_fixed(true),
+            self.publish_dismissed(false),
+            self.publish_dismissed(true),
+            self.publish_still_open(false),
+            self.publish_still_open(true),
+            self.detect_stale_head(),
+            self.trigger_reply(),
+            self.trigger_thread_state(),
+            self.claim_queued(),
+        }
+    }
+
+    // An externally resolved thread without our own bot receipt must remain blocking.
+    fn unreceipted_external_resolve_stays_blocking(self) -> Bool {
+        self.thread_resolved && !self.has_own_receipt ==> self.check_blocking
+    }
+
+    // A finding never becomes non-blocking without our own resolution receipt.
+    fn receipt_before_unblocking(self) -> Bool {
+        !self.check_blocking ==> self.has_own_receipt
+    }
+
+    // Coalescing guarantees at most one queued verification work item per PR.
+    fn at_most_one_queued_verification(self) -> Bool {
+        self.queued_work_items <= 1
+    }
+
+    // Auto thread_reply triggers never enqueue once the per-window cap is reached.
+    fn auto_reply_bounded(self) -> Bool {
+        !self.reply_over_cap
+    }
+
+    // Stale-head completion never clears a blocking finding without a receipt.
+    fn stale_head_never_clears_blocking(self) -> Bool {
+        self.verdict == StaleDegraded ==> (self.check_blocking || self.has_own_receipt)
+    }
+}
+
+model safe {
+    const MAX_AUTO_REPLIES = 2;
+    const REQUIRE_RECEIPT_FOR_CLOSURE = true;
+    const ENFORCE_RATE_CAP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::unreceipted_external_resolve_stays_blocking,
+        State::receipt_before_unblocking,
+        State::at_most_one_queued_verification,
+        State::auto_reply_bounded,
+        State::stale_head_never_clears_blocking,
+    ];
+    deadlock = false;
+}
+
+// Negative model: trusting GitHub's isResolved flag without a bot receipt lets
+// an external actor silence a blocking finding.
+model bug_trust_external_resolve {
+    ..safe;
+    const REQUIRE_RECEIPT_FOR_CLOSURE = false;
+    invariants = [State::unreceipted_external_resolve_stays_blocking];
+    expect = invariant(State::unreceipted_external_resolve_stays_blocking);
+}
+
+// Negative model: dropping the auto-reply window rate cap lets reply storms
+// enqueue past MAX_AUTO_REPLIES.
+model bug_unbounded_auto_replies {
+    ..safe;
+    const ENFORCE_RATE_CAP = false;
+    invariants = [State::auto_reply_bounded];
+    expect = invariant(State::auto_reply_bounded);
+}
