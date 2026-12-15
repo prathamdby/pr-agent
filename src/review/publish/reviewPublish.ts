@@ -553,6 +553,7 @@ export type DeclaredDuplicate =
 
 export type ReviewDuplicateCleanup = {
   readonly declare: (ids: readonly FindingId[]) => DeclaredDuplicate;
+  readonly declaredGroups: () => readonly (readonly FindingId[])[];
   readonly clean: (session: ReviewPublishSession) => Promise<readonly CleanedDuplicate[]>;
 };
 
@@ -670,6 +671,7 @@ export function createReviewDuplicateCleanup(inventory: FindingInventory): Revie
           .map((entry) => entry.finding.id),
       };
     },
+    declaredGroups: () => accepted.map(planIds),
     clean: (session) => {
       cleaned ??= runCleanup(session, [...accepted, ...planSameIdCleanup(inventory)]);
       return cleaned;
@@ -714,6 +716,7 @@ export type ReviewPublishSession = {
     readonly ledger: FindingLedger;
     readonly coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>;
     readonly policyAlert?: string;
+    readonly declaredDuplicateGroups?: readonly (readonly FindingId[])[];
   }) => Promise<void>;
 };
 

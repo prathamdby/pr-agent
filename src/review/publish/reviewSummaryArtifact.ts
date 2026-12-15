@@ -97,6 +97,9 @@ const reviewSummaryArtifactSchema = v.strictObject({
   coverage: reviewCoverageSchema,
   policyAlert: v.optional(v.string()),
   policyUnavailable: v.boolean(),
+  renames: v.optional(v.array(v.tuple([v.string(), v.string()]))),
+  deletedPaths: v.optional(v.array(v.string())),
+  declaredDuplicateGroups: v.optional(v.array(v.array(findingIdSchema))),
 });
 
 export type SavedReviewSummaryArtifact = {
@@ -105,6 +108,9 @@ export type SavedReviewSummaryArtifact = {
   readonly coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>;
   readonly policyAlert?: string;
   readonly policyUnavailable: boolean;
+  readonly renames?: readonly (readonly [string, string])[];
+  readonly deletedPaths?: readonly string[];
+  readonly declaredDuplicateGroups?: readonly (readonly FindingId[])[];
 };
 
 export function reviewSummaryArtifactInputFingerprint(params: {
@@ -129,5 +135,12 @@ export function decodeReviewSummaryArtifact(raw: unknown): SavedReviewSummaryArt
     coverage: parsed.output.coverage,
     ...(parsed.output.policyAlert === undefined ? {} : { policyAlert: parsed.output.policyAlert }),
     policyUnavailable: parsed.output.policyUnavailable,
+    ...(parsed.output.renames === undefined ? {} : { renames: parsed.output.renames }),
+    ...(parsed.output.deletedPaths === undefined
+      ? {}
+      : { deletedPaths: parsed.output.deletedPaths }),
+    ...(parsed.output.declaredDuplicateGroups === undefined
+      ? {}
+      : { declaredDuplicateGroups: parsed.output.declaredDuplicateGroups }),
   };
 }

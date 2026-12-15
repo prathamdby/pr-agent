@@ -26,6 +26,8 @@ import {
   getWorkOutputArtifact,
   saveWorkOutputArtifact,
 } from "../../src/agentWork/workOutputArtifactRepository.ts";
+import type { FindingId } from "../../src/review/findingMarker.ts";
+import { reviewSummaryArtifactInputFingerprint } from "../../src/review/publish/reviewSummaryArtifact.ts";
 import { createFindingLedger } from "../../src/review/orchestrator/orchestratorTypes.ts";
 import * as orchestratorRunModule from "../../src/review/orchestrator/orchestratorRun.ts";
 import { reviewPayloadFromFindings } from "../../src/review/reviewSchema.ts";
@@ -4280,6 +4282,162 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       });
       expect(llmRuns).toBe(1);
       expect(controls.replies).toHaveLength(11);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("review executor probe: replays saved review_summary with workspace renames, deleted paths, and declared duplicate cleanup", async () => {
+    const headSha = "e".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/review-inv-${id.slice(0, 8)}#13`;
+    await insertWorkItem({ id, type: "review", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "review",
+      workItemId: id,
+      holderId: "holder-review-inv",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeReviewWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 13,
+      resourceKey,
+      headSha,
+      reviewLens: "review",
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 13 },
+      { headSha },
+    );
+    const canonicalId = "f_01ARZ3NDEKTSV4RRFFQ69G5FAV" as FindingId;
+    const duplicateId = "f_01ARZ3NDEKTSV4RRFFQ69G5FAW" as FindingId;
+    const deletedId = "f_01ARZ3NDEKTSV4RRFFQ69G5FAX" as FindingId;
+    controls.setPullRequestReviews([
+      {
+        id: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "COMMENTED",
+        htmlUrl: "https://github.com/o/r/pull/13#pullrequestreview-101",
+      },
+    ]);
+    controls.setReviewComments([
+      {
+        id: 701,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=${canonicalId} lens=correctness sev=P1 -->\n**P1** · **Canonical finding**\n\nBody`,
+        path: "src/old.ts",
+        line: 10,
+        originalLine: 10,
+        htmlUrl: "https://github.com/o/r/pull/13#discussion_r701",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: 702,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=${duplicateId} lens=correctness sev=P1 -->\n**P1** · **Duplicate finding**\n\nBody`,
+        path: "src/old.ts",
+        line: 11,
+        originalLine: 11,
+        htmlUrl: "https://github.com/o/r/pull/13#discussion_r702",
+        createdAt: "2026-01-01T00:01:00Z",
+      },
+      {
+        id: 703,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=${deletedId} lens=correctness sev=P2 -->\n**P2** · **Deleted file finding**\n\nBody`,
+        path: "src/gone.ts",
+        line: 5,
+        originalLine: 5,
+        htmlUrl: "https://github.com/o/r/pull/13#discussion_r703",
+        createdAt: "2026-01-01T00:02:00Z",
+      },
+    ]);
+    controls.setThreads(
+      new Map([
+        [701, { threadNodeId: "PRRT_canon", isResolved: false }],
+        [702, { threadNodeId: "PRRT_dup", isResolved: false }],
+        [703, { threadNodeId: "PRRT_del", isResolved: false }],
+      ]),
+    );
+
+    let summaryBody = "";
+    const baseUpsert = surface.upsertProgressComment.bind(surface);
+    surface.upsertProgressComment = async (body, sentinel, hintId) => {
+      summaryBody = body;
+      return baseUpsert(body, sentinel, hintId);
+    };
+    await saveWorkOutputArtifact(pool, {
+      workItemId: id,
+      artifactKind: "review_summary",
+      headSha,
+      inputFingerprint: reviewSummaryArtifactInputFingerprint({
+        workItemId: id,
+        headSha,
+        reviewLens: "review",
+      }),
+      payload: {
+        payload: reviewPayloadFromFindings([]),
+        ledger: createFindingLedger(),
+        coverage: { kind: "full" },
+        policyUnavailable: false,
+        renames: [["src/old.ts", "src/new.ts"]],
+        deletedPaths: ["src/gone.ts"],
+        declaredDuplicateGroups: [[canonicalId, duplicateId]],
+      },
+      fence: fenceForEpoch(lease.leaseEpoch),
+      attemptCount: 1,
+    });
+
+    const orchSpy = vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview");
+    const execution = createReviewWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      const result = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+        }),
+      );
+      expect(result).toMatchObject({ kind: "completed" });
+      expect(orchSpy).not.toHaveBeenCalled();
+      expect(summaryBody).toContain("src/new.ts");
+      expect(summaryBody).not.toContain("src/old.ts");
+      expect(summaryBody).toContain("src/gone.ts");
+      expect(summaryBody.toLowerCase()).toContain("deleted");
+      expect(
+        controls.events.some(
+          (event) => event.kind === "resolveInlineReviewThread" && event.threadId === "PRRT_dup",
+        ),
+      ).toBe(true);
       expect(await artifactCount(id)).toBe(0);
     } finally {
       await cleanupWorkItem(id, resourceKey);

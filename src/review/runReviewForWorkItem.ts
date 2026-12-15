@@ -678,6 +678,13 @@ async function runFullReviewAgainstRepositoryView(
       return false;
     },
     saveSummaryArtifact: async (artifact) => {
+      const renames: Array<readonly [string, string]> = [];
+      const deletedPaths: string[] = [];
+      for (const file of repositoryView.workspace.reader.changedFiles) {
+        if (file.status === "renamed" && file.oldPath != null)
+          renames.push([file.oldPath, file.path]);
+        if (file.status === "deleted") deletedPaths.push(file.path);
+      }
       await postgresWorkOutputArtifactStore.saveWorkOutputArtifact(ctx.pool, {
         workItemId: ctx.item.id,
         artifactKind: "review_summary",
@@ -693,6 +700,12 @@ async function runFullReviewAgainstRepositoryView(
           coverage: artifact.coverage,
           ...(artifact.policyAlert === undefined ? {} : { policyAlert: artifact.policyAlert }),
           policyUnavailable: repositoryView.workspace.policySnapshot.kind === "unavailable",
+          ...(renames.length > 0 ? { renames } : {}),
+          ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
+          ...(artifact.declaredDuplicateGroups != null &&
+          artifact.declaredDuplicateGroups.length > 0
+            ? { declaredDuplicateGroups: artifact.declaredDuplicateGroups }
+            : {}),
         },
         fence: fenceForEpoch(ctx.leaseEpoch),
         attemptCount: ctx.env.claim?.attemptCount ?? ctx.item.attemptCount,
@@ -866,8 +879,8 @@ async function tryReplaySavedReviewSummary(
     },
   );
   const findingInventory = await loadFindingInventoryOrUnavailable(ctx.prSurface, {
-    renames: new Map(),
-    deletedPaths: new Set(),
+    renames: new Map(saved.renames ?? []),
+    deletedPaths: new Set(saved.deletedPaths ?? []),
   });
   const publishSession = createReviewPublishSession({
     cfg: ctx.cfg,
@@ -910,6 +923,9 @@ async function tryReplaySavedReviewSummary(
     publishAbortState,
     ...(saved.policyAlert === undefined ? {} : { policyAlert: saved.policyAlert }),
   });
+  for (const group of saved.declaredDuplicateGroups ?? []) {
+    publishSession.duplicateCleanup.declare(group);
+  }
 
   const published = await publishReviewSummaryOnly(publishSession, {
     payload: saved.payload,

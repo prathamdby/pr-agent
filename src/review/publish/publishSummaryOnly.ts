@@ -99,11 +99,13 @@ export async function publishReviewSummaryOnly(
     });
   }
   if (session.saveSummaryArtifact) {
+    const declaredDuplicateGroups = session.duplicateCleanup.declaredGroups();
     await session.saveSummaryArtifact({
       payload: input.payload,
       ledger: input.ledger,
       coverage,
       ...(session.policyAlert === undefined ? {} : { policyAlert: session.policyAlert }),
+      ...(declaredDuplicateGroups.length > 0 ? { declaredDuplicateGroups } : {}),
     });
   }
   const duplicates = await session.duplicateCleanup.clean(session);
