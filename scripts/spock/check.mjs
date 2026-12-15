@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { renderStatechartsMarkdown } from "./render-statecharts.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..", "..");
@@ -424,8 +425,21 @@ function runSpock(bin, args, label) {
   return output;
 }
 
+function checkStatecharts() {
+  const docPath = join(repoRoot, "docs", "statecharts.md");
+  if (!existsSync(docPath)) {
+    fail("docs/statecharts.md is missing. Run: npm run gen:statecharts");
+  }
+  const expected = renderStatechartsMarkdown(repoRoot);
+  const actual = readFileSync(docPath, "utf8");
+  if (actual !== expected) {
+    fail("docs/statecharts.md is out of sync with spec/*.spock. Run: npm run gen:statecharts");
+  }
+}
+
 checkSpecs();
 checkAnchors();
+checkStatecharts();
 
 const spockBin = resolveSpockBin();
 runSpock(spockBin, ["fmt", "--check", "spec"], "fmt --check");

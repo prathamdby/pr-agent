@@ -35,6 +35,7 @@
     "check:guards": "node scripts/check-guard-ledger.mjs && node scripts/check-static-baseline.mjs && node scripts/check-domain-guards.mjs && node scripts/check-agent-context.mjs && npm run check:spock",
     "check:commit-messages": "node scripts/check-commit-messages.mjs",
     "gen:feature-map": "node scripts/gen-feature-map.mjs",
+    "gen:statecharts": "node scripts/spock/render-statecharts.mjs",
     "gen:migration": "node scripts/gen-migration.mjs",
     "verify": "node scripts/verify.mjs",
     "replay:webhook": "node scripts/replay-webhook.mjs",

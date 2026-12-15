@@ -69,6 +69,61 @@ describe("feature map", () => {
       expect(["leased", "unleased"]).toContain(lease);
     }
   });
+
+  it("keeps generated protocol statecharts synced with spec/*.spock", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "statecharts-"));
+    const out = path.join(tmp, "statecharts.md");
+    execFileSync(process.execPath, ["scripts/spock/render-statecharts.mjs", out], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+    });
+    const expected = fs.readFileSync(path.join(process.cwd(), "docs", "statecharts.md"), "utf8");
+    const actual = fs.readFileSync(out, "utf8");
+    expect(actual).toBe(expected);
+    expect(actual).toContain("```mermaid\nstateDiagram-v2");
+    expect(actual).toContain("Awaiting --> Approved: slash_review");
+    expect(actual).toContain("Pending --> AskedQuestion: submit_new");
+    expect(actual).toContain("Pending --> PostThread: submit_new");
+    expect(actual).toContain("Pending --> ReopenThread: submit_continues");
+    expect(actual).toContain("AskedQuestion --> SummaryOnlyUnanswered: submit_new");
+    expect(actual).toContain("AskedQuestion --> PostThread: submit_distinct");
+    expect(actual).not.toContain("Pending --> SummaryOnlyUnanswered: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> AskedQuestion: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> PostThread: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> Rejected: submit_distinct");
+    expect(actual).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_distinct");
+    expect(actual).not.toContain("AskedQuestion --> Rejected: submit_continues");
+    expect(actual).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_continues");
+    expect(actual).not.toContain("OutcomeUnknown --> Pending: start_mutation");
+  });
+
+  it("extracts only reachable finding_lifecycle transitions independently of docs/statecharts.md", () => {
+    const raw = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        'import { STATECHART_SPECS, extractStatechart } from "./scripts/spock/render-statecharts.mjs"; const meta = STATECHART_SPECS.find((s) => s.spec === "spec/finding_lifecycle.spock"); console.log(JSON.stringify(extractStatechart(meta).edges));',
+      ],
+      { cwd: process.cwd(), encoding: "utf8" },
+    );
+    const edges = (JSON.parse(raw) as Array<{ from: string; to: string; action: string }>).map(
+      (e) => `${e.from} --> ${e.to}: ${e.action}`,
+    );
+    expect(edges).toContain("Pending --> AskedQuestion: submit_new");
+    expect(edges).toContain("Pending --> PostThread: submit_new");
+    expect(edges).toContain("AskedQuestion --> SummaryOnlyUnanswered: submit_new");
+    expect(edges).toContain("AskedQuestion --> PostThread: submit_distinct");
+    expect(edges).not.toContain("AskedQuestion --> PostThread: submit_new");
+    expect(edges).not.toContain("Pending --> SummaryOnlyUnanswered: submit_new");
+    expect(edges).not.toContain("AskedQuestion --> AskedQuestion: submit_new");
+    expect(edges).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_new");
+    expect(edges).not.toContain("AskedQuestion --> Rejected: submit_distinct");
+    expect(edges).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_distinct");
+    expect(edges).not.toContain("AskedQuestion --> Rejected: submit_continues");
+    expect(edges).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_continues");
+  });
 });
 
 describe("ci gate", () => {
