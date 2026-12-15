@@ -102,17 +102,27 @@ function createLifecycleDb() {
       if (sql.includes("INSERT INTO pr_review_lifecycle")) {
         const nextState = toSpockLifecycle(values?.[1] as "open" | "closed" | "merged");
         const observedAt = Number(String(values?.[2]).slice(-2, -1));
-        const accepted =
-          prLifecycle === "Unknown"
-            ? true
-            : prLifecycle === "Merged"
-              ? false
-              : prLifecycle === "Closed"
-                ? observedAt > prObservedAt ||
-                  (observedAt === prObservedAt && nextState === "Merged")
-                : observedAt > prObservedAt ||
-                  (observedAt === prObservedAt &&
-                    (nextState === "Merged" || nextState === "Closed"));
+        const guardsMerged = /pr_review_lifecycle\.state\s*<>\s*'merged'/i.test(sql);
+        const guardsNewer = /EXCLUDED\.observed_at\s*>\s*pr_review_lifecycle\.observed_at/i.test(
+          sql,
+        );
+        const guardsTieMerged =
+          /EXCLUDED\.observed_at\s*=\s*pr_review_lifecycle\.observed_at[\s\S]*EXCLUDED\.state\s*=\s*'merged'/i.test(
+            sql,
+          );
+        const guardsTieClosedFromOpen =
+          /EXCLUDED\.state\s*=\s*'closed'\s+AND\s+pr_review_lifecycle\.state\s*=\s*'open'/i.test(
+            sql,
+          );
+        const hasTimestampPredicate = guardsNewer || guardsTieMerged || guardsTieClosedFromOpen;
+        const passesMergedGuard = !guardsMerged || prLifecycle !== "Merged";
+        const passesTimeGuard =
+          !hasTimestampPredicate ||
+          (guardsNewer && observedAt > prObservedAt) ||
+          (observedAt === prObservedAt &&
+            ((guardsTieMerged && nextState === "Merged") ||
+              (guardsTieClosedFromOpen && nextState === "Closed" && prLifecycle === "Open")));
+        const accepted = prLifecycle === "Unknown" || (passesMergedGuard && passesTimeGuard);
         if (!accepted) return { rows: [], rowCount: 0 };
         prLifecycle = nextState;
         prObservedAt = observedAt;

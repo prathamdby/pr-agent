@@ -114,16 +114,19 @@ impl State {
         }
     }
 
-    // releaseAskQuotaReservation: idempotent release of outstanding slot and remaining reservation.
+    // releaseAskQuotaReservation: idempotent release of outstanding slot and remaining reservation;
+    // charges unknown provider usage when released before usage is recorded.
     action release(self, a: Ask) -> State {
         require self.ask_state[a] == Reserved || self.ask_state[a] == Recorded;
         let res = self.ask_reserved[a];
+        require self.provider_used + res <= 12;
         Self {
             ..self,
             ask_state: self.ask_state.update(a, Released),
             ask_reserved: self.ask_reserved.update(a, 0),
             outstanding: self.outstanding - 1,
             provider_reserved: self.provider_reserved - res,
+            provider_used: self.provider_used + res,
         }
     }
 

@@ -265,19 +265,26 @@ function createAskQuotaDb(burst: number) {
     releaseReservation(workItemId: string) {
       const res = reservations.get(workItemId);
       if (!res || res.releasedAt !== null) return false;
+      const inst = buckets.get(bKey("installation", res.installationScopeKey));
+      const reservedBefore = res.reservedProviderTokens;
+      const providerCharge = res.providerUsageKnown ? 0 : reservedBefore;
       res.releasedAt = new Date();
-      for (const [scope, key, reserved] of [
-        ["installation", res.installationScopeKey, res.reservedProviderTokens],
-        ["repository", res.repositoryScopeKey, 0],
-        ["actor", res.actorScopeKey, 0],
+      res.reservedProviderTokens = 0;
+      res.unknownUsageCharged = providerCharge;
+      res.unknownUsageWindowStartedAt =
+        providerCharge > 0 && inst ? inst.providerWindowStartedAt : null;
+      for (const [scope, key, reserved, charge] of [
+        ["installation", res.installationScopeKey, reservedBefore, providerCharge],
+        ["repository", res.repositoryScopeKey, 0, 0],
+        ["actor", res.actorScopeKey, 0, 0],
       ] as const) {
         const row = buckets.get(bKey(scope, key));
         if (row) {
           row.outstandingCount = Math.max(0, row.outstandingCount - 1);
           row.providerTokensReserved = Math.max(0, row.providerTokensReserved - reserved);
+          row.providerTokensUsed += charge;
         }
       }
-      reservations.delete(workItemId);
       return true;
     },
   };

@@ -77,8 +77,16 @@ function createInMemoryLeaseDb() {
     async query(sql: string, values?: readonly unknown[]) {
       if (sql.includes("INSERT INTO pr_actor_leases")) {
         const workItemId = values?.[2] as ItemId;
-        if (leaseItem === null || leaseExpired) {
-          leaseEpoch += 1;
+        const checksFree = /l\.work_item_id\s+IS\s+NULL/i.test(sql);
+        const checksExpired = /l\.expires_at\s*<=\s*now\(\)/i.test(sql);
+        const incrementsEpoch = /SET\s+lease_epoch\s*=\s*l\.lease_epoch\s*\+\s*1/i.test(sql);
+        const hasConflictGuard = checksFree || checksExpired;
+        const conflictAllowed =
+          !hasConflictGuard ||
+          (checksFree && leaseItem === null) ||
+          (checksExpired && leaseExpired);
+        if (leaseEpoch === 0 || conflictAllowed) {
+          leaseEpoch = leaseEpoch === 0 ? 1 : incrementsEpoch ? leaseEpoch + 1 : leaseEpoch;
           leaseItem = workItemId;
           leaseExpired = false;
           return { rows: [{ lease_epoch: leaseEpoch }], rowCount: 1 };
@@ -94,7 +102,9 @@ function createInMemoryLeaseDb() {
       if (sql.includes("SET renewed_at = now()")) {
         const epoch = Number(values?.[2]);
         const workItemId = values?.[4] as ItemId;
-        if (leaseEpoch === epoch && leaseItem === workItemId) {
+        const checksEpoch = /AND\s+lease_epoch\s*=\s*\$3/i.test(sql);
+        const checksItem = /AND\s+work_item_id\s*=\s*\$5/i.test(sql);
+        if ((!checksEpoch || leaseEpoch === epoch) && (!checksItem || leaseItem === workItemId)) {
           leaseExpired = false;
           return { rows: [], rowCount: 1 };
         }
@@ -103,7 +113,12 @@ function createInMemoryLeaseDb() {
       if (sql.includes("FROM unnest(")) {
         const ids = (values?.[2] as readonly ItemId[]) ?? [];
         const epochs = (values?.[3] as readonly number[]) ?? [];
-        const matched = ids.some((id, idx) => id === leaseItem && epochs[idx] === leaseEpoch);
+        const checksItem = /p\.id\s*=\s*l\.work_item_id/i.test(sql);
+        const checksEpoch = /p\.epoch\s*=\s*l\.lease_epoch/i.test(sql);
+        const matched = ids.some(
+          (id, idx) =>
+            (!checksItem || id === leaseItem) && (!checksEpoch || epochs[idx] === leaseEpoch),
+        );
         if (matched) {
           leaseItem = null;
           leaseExpired = true;
@@ -113,7 +128,8 @@ function createInMemoryLeaseDb() {
       }
       if (sql.includes("UPDATE pr_actor_leases") && sql.includes("SET work_item_id = NULL")) {
         const epoch = Number(values?.[2]);
-        if (leaseEpoch === epoch) {
+        const checksEpoch = /AND\s+lease_epoch\s*=\s*\$3/i.test(sql);
+        if (!checksEpoch || leaseEpoch === epoch) {
           leaseItem = null;
           leaseExpired = true;
           return { rows: [], rowCount: 1 };
@@ -123,7 +139,13 @@ function createInMemoryLeaseDb() {
       if (sql.includes("SELECT 1 AS ok") && sql.includes("FROM pr_actor_leases")) {
         const workItemId = values?.[0] as ItemId;
         const epoch = Number(values?.[1]);
-        const held = leaseItem === workItemId && leaseEpoch === epoch && !leaseExpired;
+        const checksItem = /work_item_id\s*=\s*\$1/i.test(sql);
+        const checksEpoch = /lease_epoch\s*=\s*\$2/i.test(sql);
+        const checksExpiry = /expires_at\s*>\s*now\(\)/i.test(sql);
+        const held =
+          (!checksItem || leaseItem === workItemId) &&
+          (!checksEpoch || leaseEpoch === epoch) &&
+          (!checksExpiry || !leaseExpired);
         return { rows: held ? [{ ok: 1 }] : [], rowCount: held ? 1 : 0 };
       }
       return { rows: [], rowCount: 0 };
