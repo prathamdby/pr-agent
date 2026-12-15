@@ -1,15 +1,19 @@
 import os from "node:os";
 import path from "node:path";
 import { parseSeedString, type PropertyOptions } from "@anomaly/tear/pbt";
+import { askQuotaTarget } from "./targets/askQuota.ts";
 import { ciRollupTarget } from "./targets/ciRollup.ts";
 import { diffIndexTarget } from "./targets/diffIndex.ts";
 import { evidenceLedgerTarget } from "./targets/evidenceLedger.ts";
 import { findingLifecycleTarget } from "./targets/findingLifecycle.ts";
 import { operationIntentTarget } from "./targets/operationIntent.ts";
+import { prActorLeaseTarget } from "./targets/prActorLease.ts";
 import { rateLimitCircuitTarget } from "./targets/rateLimitCircuit.ts";
+import { reviewAdmissionTarget } from "./targets/reviewAdmission.ts";
 import { reviewVerdictTarget } from "./targets/reviewVerdict.ts";
 import { saveThenPublishTarget } from "./targets/saveThenPublish.ts";
 import { viewCacheTarget } from "./targets/viewCache.ts";
+import { workItemLifecycleTarget } from "./targets/workItemLifecycle.ts";
 import type { FuzzTarget } from "./types.ts";
 
 const ALL_TARGETS: readonly FuzzTarget[] = [
@@ -21,6 +25,10 @@ const ALL_TARGETS: readonly FuzzTarget[] = [
   saveThenPublishTarget,
   viewCacheTarget,
   reviewVerdictTarget,
+  prActorLeaseTarget,
+  askQuotaTarget,
+  reviewAdmissionTarget,
+  workItemLifecycleTarget,
   diffIndexTarget,
 ];
 
