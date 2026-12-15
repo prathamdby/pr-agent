@@ -74,6 +74,16 @@ PBT_REPLAY=<token> npm run fuzz -- <target>
 
 You can also pass `FUZZ_REPLAY=<token>` as an alias for `PBT_REPLAY`.
 
+## Visual statecharts
+
+Generated Mermaid statecharts for the core protocol state machines live in [docs/statecharts.md](statecharts.md). Regenerate them after changing a Spock specification:
+
+```bash
+npm run gen:statecharts
+```
+
+`npm run check:spock` fails if `docs/statecharts.md` drifts from `spec/*.spock`.
+
 ## Keeping specs and code aligned
 
-When a protocol changes, update the matching `spec/*.spock` file, code anchors in `scripts/spock/check.mjs`, and fuzz target in `fuzz/targets/` in the same change. A counterexample is a finding about the code or its contract; never weaken an invariant to make a check pass.
+When a protocol changes, update the matching `spec/*.spock` file, code anchors in `scripts/spock/check.mjs`, generated [docs/statecharts.md](statecharts.md), and fuzz target in `fuzz/targets/` in the same change. A counterexample is a finding about the code or its contract; never weaken an invariant to make a check pass.

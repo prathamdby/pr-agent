@@ -69,6 +69,22 @@ describe("feature map", () => {
       expect(["leased", "unleased"]).toContain(lease);
     }
   });
+
+  it("keeps generated protocol statecharts synced with spec/*.spock", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "statecharts-"));
+    const out = path.join(tmp, "statecharts.md");
+    execFileSync(process.execPath, ["scripts/spock/render-statecharts.mjs", out], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+    });
+    const expected = fs.readFileSync(path.join(process.cwd(), "docs", "statecharts.md"), "utf8");
+    const actual = fs.readFileSync(out, "utf8");
+    expect(actual).toBe(expected);
+    expect(actual).toContain("```mermaid\nstateDiagram-v2");
+    expect(actual).toContain("Awaiting --> Approved: slash_review");
+    expect(actual).toContain("Pending --> ReopenThread: submit_continues");
+    expect(actual).not.toContain("OutcomeUnknown --> Pending: start_mutation");
+  });
 });
 
 describe("ci gate", () => {
