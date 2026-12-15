@@ -248,6 +248,85 @@ jobs:
           cloudflared_web = dev["services"]["cloudflared"]["depends_on"]["pr-agent-web"]
           assert cloudflared_web["condition"] == "service_healthy"
           PY
+      - name: Boot web runtime smoke test
+        run: |
+          set -euo pipefail
+          NET_NAME="pr-agent-ci-smoke-net"
+          PG_NAME="pr-agent-ci-smoke-pg"
+          WEB_NAME="pr-agent-ci-smoke-web"
+          KEY_FILE="$(mktemp)"
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs "$WEB_NAME" 2>&1 || true
+            fi
+            docker rm -f "$WEB_NAME" "$PG_NAME" >/dev/null 2>&1 || true
+            docker network rm "$NET_NAME" >/dev/null 2>&1 || true
+            rm -f "$KEY_FILE"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          openssl genrsa 2048 > "$KEY_FILE" 2>/dev/null
+          APP_KEY_B64="$(base64 -w0 "$KEY_FILE")"
+          WEBHOOK_SECRET="ci-docker-smoke-secret"
+
+          docker network create "$NET_NAME" >/dev/null
+          docker run -d --name "$PG_NAME" --network "$NET_NAME" \
+            -e POSTGRES_DB=pr_agent \
+            -e POSTGRES_USER=pr_agent \
+            -e POSTGRES_PASSWORD=pr_agent \
+            postgres:18.7-alpine >/dev/null
+
+          for _ in $(seq 1 30); do
+            if docker exec "$PG_NAME" pg_isready -U pr_agent -d pr_agent >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$PG_NAME" pg_isready -U pr_agent -d pr_agent >/dev/null
+
+          docker run -d --name "$WEB_NAME" --network "$NET_NAME" \
+            -p 127.0.0.1:18080:3000 \
+            -e ROLE=web \
+            -e PORT=3000 \
+            -e DATABASE_URL="postgres://pr_agent:pr_agent@${PG_NAME}:5432/pr_agent" \
+            -e GITHUB_APP_ID=1 \
+            -e GITHUB_APP_PRIVATE_KEY="$APP_KEY_B64" \
+            -e WEBHOOK_SECRET="$WEBHOOK_SECRET" \
+            pr-agent:ci >/dev/null
+
+          for _ in $(seq 1 30); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/health || true)" = "200" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          test "$(curl -sf http://127.0.0.1:18080/health)" = "ok"
+          test "$(curl -sf http://127.0.0.1:18080/ready)" = "ready"
+
+          BAD_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/webhooks \
+            -H 'content-type: application/json' \
+            -H 'x-github-event: ping' \
+            -H 'x-github-delivery: ci-smoke-bad' \
+            -H 'x-hub-signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000' \
+            -d '{"zen":"smoke"}')"
+          test "$BAD_STATUS" = "401"
+
+          PING_BODY='{"zen":"smoke"}'
+          PING_SIG="sha256=$(printf '%s' "$PING_BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')"
+          GOOD_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/webhooks \
+            -H 'content-type: application/json' \
+            -H 'x-github-event: ping' \
+            -H 'x-github-delivery: ci-smoke-good' \
+            -H "x-hub-signature-256: $PING_SIG" \
+            -d "$PING_BODY")"
+          test "$GOOD_STATUS" = "200"
+
+          docker stop -t 10 "$WEB_NAME" >/dev/null
+          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "$WEB_NAME")"
+          test "$EXIT_CODE" = "0"
 
   site:
     needs: changes

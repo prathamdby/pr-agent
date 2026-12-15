@@ -76,7 +76,12 @@ import {
   ownVerdictCloseOperationKey,
 } from "../../src/agentWork/publishRecordRepository.ts";
 import { type PublishStep } from "../../src/agentWork/publishOnce.ts";
-import { saveVerificationThreadLedger } from "../../src/agentWork/verificationThreadLedger.ts";
+import { publishVerification } from "../../src/agent/verification/publishVerification.ts";
+import {
+  loadVerificationThreadLedger,
+  saveVerificationThreadLedger,
+} from "../../src/agentWork/verificationThreadLedger.ts";
+import { legacyFindingId } from "../../src/review/findingMarker.ts";
 import { WORKER_CONSUMER_QUEUES, WORKER_DLQ_QUEUES } from "../../src/agentWork/workerHealth.ts";
 import * as analytics from "../../src/analytics/index.ts";
 import * as evlog from "../../src/evlog.ts";
@@ -3251,6 +3256,222 @@ try {
     } finally {
       await pool.query("DELETE FROM work_output_artifacts WHERE work_item_id = $1", [workItemId]);
       await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
+
+  it("publishes receipt-backed verification thread closure once across retries on Postgres", async () => {
+    const resourceKey = `integration/verif-fixed-${randomUUID().slice(0, 8)}#41`;
+    const workItemId = randomUUID();
+    const headSha = "c".repeat(40);
+    await pool.query(
+      `INSERT INTO agent_work_items
+         (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
+       VALUES ($1, 'verification', 'auto', 'running', 'o', 'r', 41, 42, $3, NULL, $2, '{"triggerKind":"push"}')`,
+      [workItemId, resourceKey, headSha],
+    );
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 41 },
+      { headSha },
+    );
+    const resolutionByRootCommentId = new Map([
+      [701, { threadNodeId: "PRRT_701", isResolved: false }],
+    ]);
+    controls.setThreads(new Map(resolutionByRootCommentId));
+    controls.setReviewComments([
+      {
+        id: 701,
+        inReplyToId: null,
+        pullRequestReviewId: null,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        authorAssociation: null,
+        authorType: "Bot",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        body: "**P1** · **Missing guard**",
+        path: "src/app.ts",
+        line: 12,
+        originalLine: 12,
+        htmlUrl: "",
+      },
+    ]);
+    const params = {
+      pool,
+      workItemId,
+      resourceKey,
+      installationId: 42,
+      prSurface: surface,
+      owner: "o",
+      repo: "r",
+      prNumber: 41,
+      headSha,
+      inventory: [
+        {
+          rootCommentId: 701,
+          findingId: legacyFindingId("PRRT_701"),
+          lens: "review" as const,
+          path: "src/app.ts",
+          line: 12,
+          severity: "P1" as const,
+          titleSnippet: "P1 · Missing guard",
+          humanReplies: [],
+          threadUrl: "https://github.test/pr/41#discussion_r701",
+        },
+      ],
+      resolutionByRootCommentId,
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed" as const,
+            threadRootCommentId: 701,
+            commitSha: headSha.slice(0, 7),
+            evidence: "Guard added in src/app.ts",
+          },
+        ],
+      },
+      changedFilePaths: ["src/app.ts"],
+      changedMembershipComplete: true,
+      policyResult: { kind: "absent" as const },
+      leaseEpoch: null,
+    };
+
+    try {
+      const first = await publishVerification(params);
+      expect(first.degradation).toEqual([]);
+      expect(
+        controls.events.filter((event) => event.kind === "resolveInlineReviewThread"),
+      ).toHaveLength(1);
+
+      const ledger = await loadVerificationThreadLedger(pool, { resourceKey });
+      expect(ledger.threads["701"]).toMatchObject({
+        lastVerdict: "fixed",
+        lastHeadSha: headSha,
+        terminal: true,
+      });
+
+      const publishRows = await pool.query<{ step: string; status: string }>(
+        "SELECT step, status FROM publish_records WHERE work_item_id = $1 AND review_lens = 'verification'",
+        [workItemId],
+      );
+      expect(publishRows.rows).toContainEqual({
+        step: "verification_thread_actions",
+        status: "completed",
+      });
+
+      const eventsAfterFirst = controls.events.length;
+      const second = await publishVerification(params);
+      expect(second.degradation).toEqual([]);
+      expect(controls.events).toHaveLength(eventsAfterFirst);
+    } finally {
+      await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
+      await pool.query("DELETE FROM publish_records WHERE resource_key = $1", [resourceKey]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
+
+  it("degrades verification thread closure on thread_resolution_denied and records terminal receipt on Postgres", async () => {
+    const resourceKey = `integration/verif-denied-${randomUUID().slice(0, 8)}#42`;
+    const workItemId = randomUUID();
+    const headSha = "d".repeat(40);
+    await pool.query(
+      `INSERT INTO agent_work_items
+         (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
+       VALUES ($1, 'verification', 'auto', 'running', 'o', 'r', 42, 42, $3, NULL, $2, '{"triggerKind":"push"}')`,
+      [workItemId, resourceKey, headSha],
+    );
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 42 },
+      { headSha },
+    );
+    const resolutionByRootCommentId = new Map([
+      [702, { threadNodeId: "PRRT_702", isResolved: false }],
+    ]);
+    controls.setThreads(new Map(resolutionByRootCommentId));
+    controls.setReviewComments([
+      {
+        id: 702,
+        inReplyToId: null,
+        pullRequestReviewId: null,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        authorAssociation: null,
+        authorType: "Bot",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        body: "**P1** · **Missing guard**",
+        path: "src/app.ts",
+        line: 22,
+        originalLine: 22,
+        htmlUrl: "",
+      },
+    ]);
+    vi.spyOn(surface, "resolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Resource not accessible by integration",
+      }),
+    );
+
+    try {
+      const outcome = await publishVerification({
+        pool,
+        workItemId,
+        resourceKey,
+        installationId: 42,
+        prSurface: surface,
+        owner: "o",
+        repo: "r",
+        prNumber: 42,
+        headSha,
+        inventory: [
+          {
+            rootCommentId: 702,
+            findingId: legacyFindingId("PRRT_702"),
+            lens: "review" as const,
+            path: "src/app.ts",
+            line: 22,
+            severity: "P1" as const,
+            titleSnippet: "P1 · Missing guard",
+            humanReplies: [],
+            threadUrl: "https://github.test/pr/42#discussion_r702",
+          },
+        ],
+        resolutionByRootCommentId,
+        payload: {
+          verdicts: [
+            {
+              verdict: "fixed" as const,
+              threadRootCommentId: 702,
+              commitSha: headSha.slice(0, 7),
+              evidence: "Guard added in src/app.ts",
+            },
+          ],
+        },
+        changedFilePaths: ["src/app.ts"],
+        changedMembershipComplete: true,
+        policyResult: { kind: "absent" as const },
+        leaseEpoch: null,
+      });
+      expect(outcome.degradation).toEqual(["thread_resolution_denied"]);
+      expect(outcome.resolutionDeniedRootCommentIds).toEqual([702]);
+
+      const ledger = await loadVerificationThreadLedger(pool, { resourceKey });
+      expect(ledger.threads["702"]).toMatchObject({
+        lastVerdict: "fixed",
+        lastHeadSha: headSha,
+        terminal: true,
+      });
+      expect(
+        controls.events.filter(
+          (event) => event.kind === "editReviewComment" || event.kind === "replyAt",
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      vi.restoreAllMocks();
+      await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
+      await pool.query("DELETE FROM publish_records WHERE resource_key = $1", [resourceKey]);
       await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
     }
   });
