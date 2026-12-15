@@ -217,9 +217,10 @@ export const securitySanitizationTarget: FuzzTarget = {
         assert.equal(sanitizedLog.includes(fixture.needle), false);
         assert.equal(sanitizedLog.length <= MAX_LOG_MESSAGE_LEN, true);
 
-        const hugePrefix = "a".repeat(MAX_LOG_REDACTION_SCAN_LEN - 10);
-        const truncatedPem = `${hugePrefix}-----BEGIN RSA PRIVATE KEY-----\n${customSecret}`;
+        const hugeTail = "a".repeat(MAX_LOG_REDACTION_SCAN_LEN);
+        const truncatedPem = `${safePrefix}-----BEGIN RSA PRIVATE KEY-----\n${customSecret}${hugeTail}\n-----END RSA PRIVATE KEY-----`;
         const sanitizedHuge = sanitizeLogMessage(truncatedPem);
+        assert.equal(sanitizedHuge.includes("[redacted]"), true);
         assert.equal(sanitizedHuge.includes(customSecret), false);
         assert.equal(sanitizedHuge.includes("BEGIN RSA PRIVATE KEY"), false);
 
