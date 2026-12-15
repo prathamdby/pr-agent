@@ -276,7 +276,7 @@ Always enforce this rule.
     const drops = result.drops ?? [];
     expect(drops.filter((drop) => drop.reason === "body-cut")).toEqual([]);
     expect(drops.filter((drop) => drop.reason === "file-skipped")).toEqual([]);
-    expect(result.policy.rules).toHaveLength(20);
+    expect(result.policy.rules).toHaveLength(18);
     const trackedFiles = trackedRepoFiles();
     for (const rule of result.policy.rules) {
       expect(rule.body.length).toBeLessThanOrEqual(MAX_REPO_POLICY_INSTRUCTION_CHARS);

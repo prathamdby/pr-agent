@@ -915,6 +915,21 @@ export function buildThing(
     ).toEqual([]);
   });
 
+  it("keeps tsconfig files free of path aliases", () => {
+    const configs = ["tsconfig.json", "tsconfig.base.json", "tsconfig.build.json"];
+    const offending: string[] = [];
+    for (const rel of configs) {
+      const parsed = JSON.parse(readFileSync(join(process.cwd(), rel), "utf8")) as {
+        compilerOptions?: { paths?: unknown };
+      };
+      if (parsed.compilerOptions?.paths != null) offending.push(rel);
+    }
+    expect(
+      offending,
+      "Do not add compilerOptions.paths aliases; import concrete relative .ts modules instead",
+    ).toEqual([]);
+  });
+
   it("checks relative import syntax instead of quoted fixture text", () => {
     expect(
       relativeImportViolations(

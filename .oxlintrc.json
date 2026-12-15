@@ -38,7 +38,10 @@
     "typescript/consistent-type-imports": "error",
     "typescript/no-deprecated": "error",
     "typescript/prefer-readonly": "error",
-    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/switch-exhaustiveness-check": [
+      "error",
+      { "considerDefaultExhaustiveForUnions": false }
+    ],
     "typescript/no-array-delete": "error",
     "typescript/no-base-to-string": "error",
     "typescript/no-duplicate-type-constituents": "error",
