@@ -37,7 +37,7 @@
     "gen:feature-map": "node scripts/gen-feature-map.mjs",
     "gen:migration": "node scripts/gen-migration.mjs",
     "verify": "node scripts/verify.mjs",
-    "replay:webhook": "node --env-file-if-exists=.env scripts/replay-webhook.mjs",
+    "replay:webhook": "node scripts/replay-webhook.mjs",
     "dump-prompt": "node scripts/dump-prompt.ts"
   },
   "dependencies": {

@@ -22,18 +22,29 @@ export function signWebhookBody(secret, rawBody) {
   return `sha256=${crypto.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
 }
 
-function readWebhookSecretFromEnvFile(filePath) {
-  if (!fs.existsSync(filePath)) return undefined;
-  const raw = fs.readFileSync(filePath, "utf8");
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-    const match = /^WEBHOOK_SECRET\s*=\s*(.*)$/.exec(trimmed);
-    if (!match) continue;
-    const value = match[1].trim().replace(/^["']|["']$/g, "");
-    if (value.length > 0) return value;
+function loadWebhookSecretFromEnvFile(filePath) {
+  const snapshot = { ...process.env };
+  delete process.env.WEBHOOK_SECRET;
+  try {
+    process.loadEnvFile(filePath);
+    return process.env.WEBHOOK_SECRET?.trim() ?? "";
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in snapshot)) delete process.env[key];
+    }
+    Object.assign(process.env, snapshot);
   }
-  return undefined;
+}
+
+function requireWebhookSecretFromEnvFile(filePath, sourceLabel) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`${sourceLabel} "${filePath}" does not exist.`);
+  }
+  const found = loadWebhookSecretFromEnvFile(filePath);
+  if (found.length === 0) {
+    throw new Error(`${sourceLabel} "${filePath}" does not set WEBHOOK_SECRET.`);
+  }
+  return found;
 }
 
 function isLoopbackUrl(rawUrl) {
@@ -45,19 +56,29 @@ function isLoopbackUrl(rawUrl) {
   }
 }
 
-function resolveWebhookSecret(options, env = process.env) {
+export function resolveWebhookSecret(options, env = process.env) {
   if (options.secret) return options.secret;
-  if (env.WEBHOOK_SECRET) return env.WEBHOOK_SECRET;
-  const candidates = [];
-  if (options.envFile) candidates.push(path.resolve(options.envFile));
-  if (env.PR_AGENT_ENV_FILE) candidates.push(path.resolve(REPO_ROOT, env.PR_AGENT_ENV_FILE));
-  candidates.push(path.join(REPO_ROOT, ".env"));
-  if (isLoopbackUrl(options.url ?? DEFAULT_URL)) {
-    candidates.push(path.join(REPO_ROOT, "dev", "mock.env"));
+  if (options.envFile) {
+    return requireWebhookSecretFromEnvFile(path.resolve(options.envFile), "--env-file");
   }
-  for (const candidate of candidates) {
-    const found = readWebhookSecretFromEnvFile(candidate);
-    if (found) return found;
+  if (env.PR_AGENT_ENV_FILE) {
+    return requireWebhookSecretFromEnvFile(
+      path.resolve(REPO_ROOT, env.PR_AGENT_ENV_FILE),
+      "PR_AGENT_ENV_FILE",
+    );
+  }
+  if (isLoopbackUrl(options.url ?? DEFAULT_URL)) {
+    const mockEnvPath = path.join(REPO_ROOT, "dev", "mock.env");
+    if (fs.existsSync(mockEnvPath)) {
+      const found = loadWebhookSecretFromEnvFile(mockEnvPath);
+      if (found.length > 0) return found;
+    }
+  }
+  if (env.WEBHOOK_SECRET) return env.WEBHOOK_SECRET;
+  const dotEnvPath = path.join(REPO_ROOT, ".env");
+  if (fs.existsSync(dotEnvPath)) {
+    const found = loadWebhookSecretFromEnvFile(dotEnvPath);
+    if (found.length > 0) return found;
   }
   return "";
 }
@@ -163,7 +184,10 @@ async function fetchText(url, init = {}) {
 
 export async function replayWebhook(options) {
   const baseUrl = (options.url ?? DEFAULT_URL).replace(/\/+$/, "");
-  const secret = resolveWebhookSecret({ ...options, url: baseUrl });
+  const secret =
+    options.badSignature || options.dryRun
+      ? ""
+      : resolveWebhookSecret({ ...options, url: baseUrl });
   if (secret.length === 0 && !options.badSignature && !options.dryRun) {
     throw new Error("Missing webhook secret. Pass --secret or set WEBHOOK_SECRET.");
   }
@@ -227,10 +251,9 @@ function parseIntArg(flag, raw) {
   return value;
 }
 
-export function parseCliArgs(argv, env = process.env) {
+export function parseCliArgs(argv) {
   const options = {
-    url: env.PR_AGENT_URL ?? `http://127.0.0.1:${env.PORT ?? DEFAULT_PORT}`,
-    secret: env.WEBHOOK_SECRET ?? "",
+    url: DEFAULT_URL,
     scenario: "ping",
     json: false,
     probe: false,
@@ -284,7 +307,7 @@ function usage() {
     "  --payload <file.json>  Replay a custom JSON payload file (requires --event)",
     "  --event <name>         Override X-GitHub-Event header",
     `  --url <base-url>       Target server base URL [default: ${DEFAULT_URL}]`,
-    "  --secret <secret>      Webhook signing secret (or WEBHOOK_SECRET / .env / dev/mock.env)",
+    "  --secret <secret>      Webhook signing secret (or --env-file / dev/mock.env / WEBHOOK_SECRET)",
     "  --env-file <path>      Explicit env file containing WEBHOOK_SECRET",
     "  --owner <login>        Repository owner [default: octo]",
     "  --repo <name>          Repository name [default: demo]",

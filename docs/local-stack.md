@@ -23,7 +23,7 @@ npm run replay:webhook -- --scenario slash-review --delivery dedupe-1 --secret "
 npm run replay:webhook -- --scenario ping --bad-signature --json
 ```
 
-Pass `--list` to inspect built-in scenarios, `--comment-id <id>` to reuse a comment id, or `--payload <file.json> --event <github_event>` to replay a captured delivery. By default the CLI targets `http://127.0.0.1:7224` (matching `docker-compose.dev.yml`) and reads `WEBHOOK_SECRET` from the environment, `.env`, or `dev/mock.env` on loopback targets without printing the secret.
+Pass `--list` to inspect built-in scenarios, `--comment-id <id>` to reuse a comment id, or `--payload <file.json> --event <github_event>` to replay a captured delivery. By default the CLI targets `http://127.0.0.1:7224` (matching `docker-compose.dev.yml`). For signing, an explicit `--secret` wins; otherwise the CLI reads `--env-file`, `PR_AGENT_ENV_FILE`, `dev/mock.env` on loopback targets, and finally `WEBHOOK_SECRET` or `.env` without printing the secret.
 
 ## Test data and external systems
 
