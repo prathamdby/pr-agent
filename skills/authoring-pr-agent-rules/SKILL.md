@@ -80,6 +80,23 @@ Always handle async errors properly and follow best practices.
 
 </Bad>
 
+## Ablation and bankruptcy
+
+Promote any rule whose invariant can be enforced by `tsrs`, `oxlint`,
+`scripts/check-domain-guards.mjs`, or `test/architectureRules.test.ts`, then
+delete the `.mdc` file. Rules with broad globs (`src/**/*.ts`) pay token and
+precision cost on every pull request and must periodically survive ablation:
+
+1. Pick 1 to 3 broad-glob rules (such as `.pr-agent/settings-knobs.mdc`,
+   `.pr-agent/structured-errors.mdc`, or `.pr-agent/module-layout.mdc`).
+2. Run 3 representative tasks per rule (add a new config knob, wrap an external
+   failure path, add a new module in an existing subsystem) twice: once with the
+   `.mdc` file present and once with it removed.
+3. Score whether removing the rule causes a missed defect that `npm run check`
+   did not already catch.
+4. Declare bankruptcy and delete the `.mdc` file if `npm run check` catches the
+   defect on its own or if both runs score identically across all tasks.
+
 ## Finish
 
 Seed: every emitted rule is new and clears the bar above. Refresh: every
