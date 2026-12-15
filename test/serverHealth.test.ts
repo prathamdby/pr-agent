@@ -3,6 +3,7 @@ import net from "node:net";
 import crypto from "node:crypto";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import type { IntakeCommand } from "../src/agentWork/intake/delivery.ts";
 import type { WebhookHeaders } from "../src/agentWork/types.ts";
 import type { Config } from "../src/settings/index.ts";
 import { initEvlog } from "../src/evlog.ts";
@@ -190,16 +191,20 @@ function startEffectServer({
   pingResult = true,
   cfg = testCfg,
   recordIgnored = async () => undefined,
+  onSubmit,
 }: {
   readonly pingResult?: boolean;
   readonly cfg?: Config;
   readonly recordIgnored?: (headers: WebhookHeaders) => Promise<void>;
+  readonly onSubmit?: (command: IntakeCommand) => Promise<void>;
 } = {}): Promise<Handle> {
   return startWebhookServerWithScheduler(
     { ...cfg, runtime: { ...cfg.runtime, port: 0 } },
     {
-      submit: (command) =>
-        recordIgnored(command.kind === "slash" ? command.input.headers : command.headers),
+      submit: async (command) => {
+        if (onSubmit) await onSubmit(command);
+        await recordIgnored(command.kind === "slash" ? command.input.headers : command.headers);
+      },
       ping: async () => pingResult,
     },
   );
@@ -452,5 +457,270 @@ describe("effect webhook server (end-to-end)", () => {
     });
     expect(res.status).toBe(503);
     expect(res.body).toBe("service unavailable");
+  });
+
+  it("replays built-in webhook fixtures via scripts/replay-webhook.mjs", async () => {
+    const { execFile } = await import("node:child_process");
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { promisify } = await import("node:util");
+    const { parseGithubPayload } = await import("../src/webhook/parseGithubPayload.ts");
+    const { toIntakeCommand } = await import("../src/webhook/intakeCommand.ts");
+    const execFileAsync = promisify(execFile);
+    const submitted = new Map<string, IntakeCommand>();
+    handle = await startEffectServer({
+      pingResult: true,
+      onSubmit: async (command) => {
+        const delivery =
+          command.kind === "slash" ? command.input.headers.delivery : command.headers.delivery;
+        if (delivery) submitted.set(delivery, command);
+      },
+    });
+    const addr = handle.server.address();
+    if (typeof addr !== "object" || !addr?.port) throw new Error("no port");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    for (const scenario of ["ping", "pull_request", "check_run"]) {
+      const deliveryId = `cli-${scenario}`;
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "scripts/replay-webhook.mjs",
+          "--url",
+          baseUrl,
+          "--secret",
+          testCfg.webhook.secret,
+          "--scenario",
+          scenario,
+          "--delivery",
+          deliveryId,
+          "--probe",
+          "--json",
+        ],
+        { cwd: process.cwd() },
+      );
+      const report = JSON.parse(stdout) as {
+        scenario: string;
+        deliveryId: string;
+        health: { status: number; body: string };
+        ready: { status: number; body: string };
+        webhook: { status: number; ok: boolean };
+      };
+      expect(report.scenario).toBe(scenario);
+      expect(report.deliveryId).toBe(deliveryId);
+      expect(report.health.status).toBe(200);
+      expect(report.ready.status).toBe(200);
+      expect(report.webhook.status).toBe(200);
+      expect(report.webhook.ok).toBe(true);
+    }
+
+    const pingCmd = submitted.get("cli-ping");
+    expect(pingCmd?.kind).toBe("ignored");
+
+    const prCmd = submitted.get("cli-pull_request");
+    expect(prCmd?.kind).toBe("pull_request");
+    if (prCmd?.kind === "pull_request") {
+      expect(prCmd.action).toBe("opened");
+    }
+
+    const ciCmd = submitted.get("cli-check_run");
+    expect(ciCmd?.kind).toBe("ci_state");
+    if (ciCmd?.kind === "ci_state") {
+      expect(ciCmd.data.fact).toMatchObject({
+        name: "ci/check",
+        status: "completed",
+        conclusion: "success",
+      });
+    }
+
+    for (const [scenario, expectedCommand] of [
+      ["slash-review", "review"],
+      ["slash-ask", "ask"],
+      ["slash-describe", "describe"],
+      ["slash-triage", "triage"],
+    ] as const) {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", scenario, "--dry-run", "--json"],
+        { cwd: process.cwd() },
+      );
+      const dry = JSON.parse(stdout) as { event: string; deliveryId: string; payload: unknown };
+      const parsed = parseGithubPayload(dry.event, dry.payload);
+      const command = toIntakeCommand(
+        testCfg,
+        {
+          event: dry.event,
+          delivery: dry.deliveryId,
+          rawBody: Buffer.from(JSON.stringify(dry.payload)),
+        },
+        parsed,
+        { login: "pr-agent", userId: 999 },
+      );
+      expect(command.kind).toBe("slash");
+      if (command.kind === "slash") {
+        expect(command.input.command).toBe(expectedCommand);
+      }
+    }
+
+    const badSig = await execFileAsync(
+      process.execPath,
+      [
+        "scripts/replay-webhook.mjs",
+        "--url",
+        baseUrl,
+        "--scenario",
+        "ping",
+        "--bad-signature",
+        "--json",
+      ],
+      { cwd: process.cwd() },
+    );
+    const badReport = JSON.parse(badSig.stdout) as {
+      signatureMode: string;
+      webhook: { status: number; body: string };
+    };
+    expect(badReport.signatureMode).toBe("invalid");
+    expect(badReport.webhook.status).toBe(401);
+    expect(badReport.webhook.body).toBe("invalid signature");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "replay-env-"));
+    try {
+      const quotedEnvFile = path.join(tmpDir, "quoted.env");
+      const emptyEnvFile = path.join(tmpDir, "empty.env");
+      fs.writeFileSync(quotedEnvFile, `export WEBHOOK_SECRET="${testCfg.webhook.secret}" # note\n`);
+      fs.writeFileSync(emptyEnvFile, "PI_PROVIDER=openai\n");
+
+      const envFileRun = await execFileAsync(
+        process.execPath,
+        [
+          "scripts/replay-webhook.mjs",
+          "--url",
+          baseUrl,
+          "--env-file",
+          quotedEnvFile,
+          "--scenario",
+          "ping",
+          "--json",
+        ],
+        {
+          cwd: process.cwd(),
+          env: { ...process.env, WEBHOOK_SECRET: "ambient-ignored-secret" },
+        },
+      );
+      const envFileReport = JSON.parse(envFileRun.stdout) as { webhook: { status: number } };
+      expect(envFileReport.webhook.status).toBe(200);
+
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [
+            "scripts/replay-webhook.mjs",
+            "--url",
+            baseUrl,
+            "--env-file",
+            emptyEnvFile,
+            "--scenario",
+            "ping",
+            "--json",
+          ],
+          { cwd: process.cwd() },
+        ),
+      ).rejects.toThrow(/does not set WEBHOOK_SECRET/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    await stopEffectServer(handle);
+    handle = await startEffectServer({
+      cfg: makeTestConfig({ webhook: { secret: "local-dev-webhook-secret" } }),
+    });
+    const mockAddr = handle.server.address();
+    if (typeof mockAddr !== "object" || !mockAddr?.port) throw new Error("no port");
+    const mockEnvPrecedenceRun = await execFileAsync(
+      process.execPath,
+      [
+        "scripts/replay-webhook.mjs",
+        "--url",
+        `http://127.0.0.1:${mockAddr.port}`,
+        "--scenario",
+        "ping",
+        "--json",
+      ],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PR_AGENT_ENV_FILE: "",
+          WEBHOOK_SECRET: "ambient-dot-env-secret",
+        },
+      },
+    );
+    const mockReport = JSON.parse(mockEnvPrecedenceRun.stdout) as { webhook: { status: number } };
+    expect(mockReport.webhook.status).toBe(200);
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.PORT;
+    delete cleanEnv.PR_AGENT_URL;
+
+    const [askOne, askTwo, askFixed, askWithEnvPort, askExplicitUrl] = await Promise.all([
+      execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", "slash-ask", "--dry-run", "--json"],
+        { cwd: process.cwd(), env: cleanEnv },
+      ),
+      execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", "slash-ask", "--dry-run", "--json"],
+        { cwd: process.cwd(), env: cleanEnv },
+      ),
+      execFileAsync(
+        process.execPath,
+        [
+          "scripts/replay-webhook.mjs",
+          "--scenario",
+          "slash-ask",
+          "--comment-id",
+          "777",
+          "--dry-run",
+          "--json",
+        ],
+        { cwd: process.cwd(), env: cleanEnv },
+      ),
+      execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", "slash-ask", "--dry-run", "--json"],
+        {
+          cwd: process.cwd(),
+          env: { ...cleanEnv, PORT: "3000", PR_AGENT_URL: "http://127.0.0.1:3999" },
+        },
+      ),
+      execFileAsync(
+        process.execPath,
+        [
+          "scripts/replay-webhook.mjs",
+          "--url",
+          "http://127.0.0.1:3999",
+          "--scenario",
+          "slash-ask",
+          "--dry-run",
+          "--json",
+        ],
+        { cwd: process.cwd(), env: cleanEnv },
+      ),
+    ]);
+    const idOne = JSON.parse(askOne.stdout) as {
+      target: string;
+      payload: { comment: { id: number } };
+    };
+    const idTwo = JSON.parse(askTwo.stdout) as { payload: { comment: { id: number } } };
+    const idFixed = JSON.parse(askFixed.stdout) as { payload: { comment: { id: number } } };
+    const envPortRes = JSON.parse(askWithEnvPort.stdout) as { target: string };
+    const explicitUrlRes = JSON.parse(askExplicitUrl.stdout) as { target: string };
+    expect(idOne.target).toBe("http://127.0.0.1:7224");
+    expect(envPortRes.target).toBe("http://127.0.0.1:7224");
+    expect(explicitUrlRes.target).toBe("http://127.0.0.1:3999");
+    expect(idOne.payload.comment.id).not.toBe(idTwo.payload.comment.id);
+    expect(idFixed.payload.comment.id).toBe(777);
   });
 });
