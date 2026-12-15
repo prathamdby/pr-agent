@@ -18,39 +18,100 @@ if (process.env.DATABASE_URL && !process.argv.includes("--use-env")) {
 }
 
 const useEnvDatabase = Boolean(process.env.DATABASE_URL);
+const runFullSuite = process.argv.includes("--full");
+const DATABASE_URL_PATTERN = /\bpostgres(?:ql)?:\/\/[^\s"'`]+/gi;
 
-function runIntegration(databaseUrl, describeDatabase) {
-  const started = new Date().toISOString();
-  let result = "";
+function redactSecrets(output) {
+  return output.replace(DATABASE_URL_PATTERN, "postgres://[REDACTED]");
+}
+
+function formatFailureOutput(error) {
+  const parts = [];
+  if (typeof error?.stdout === "string" && error.stdout.length > 0) parts.push(error.stdout);
+  if (typeof error?.stderr === "string" && error.stderr.length > 0) parts.push(error.stderr);
+  if (parts.length === 0) parts.push(String(error));
+  return parts.join("\n");
+}
+
+function runNpmStep(scriptName, env) {
   try {
-    result = execFileSync(process.execPath, [npmCli, "run", "test:integration"], {
+    const output = execFileSync(process.execPath, [npmCli, "run", scriptName], {
       cwd: ROOT,
       encoding: "utf8",
       maxBuffer: 100 * 1024 * 1024,
-      env: { ...process.env, DATABASE_URL: databaseUrl },
+      env,
     });
-    console.log(result.slice(-2000));
-  } catch (e) {
-    result = e.stdout ?? String(e);
-    console.log(result.slice(-2000));
-    throw e;
+    return { scriptName, ok: true, output: redactSecrets(output) };
+  } catch (error) {
+    return { scriptName, ok: false, output: redactSecrets(formatFailureOutput(error)), error };
+  }
+}
+
+function runVerification(databaseUrl, describeDatabase) {
+  const started = new Date().toISOString();
+  const steps = runFullSuite ? ["check", "test:integration", "build"] : ["test:integration"];
+  const env = { ...process.env, DATABASE_URL: databaseUrl };
+  const results = [];
+
+  try {
+    for (const step of steps) {
+      const outcome = runNpmStep(step, env);
+      results.push(outcome);
+      console.log(`=== npm run ${step}: ${outcome.ok ? "PASS" : "FAIL"} ===`);
+      console.log(outcome.output.slice(-2000));
+      if (!outcome.ok) {
+        throw outcome.error;
+      }
+    }
   } finally {
     const stamp = started.replace(/[:.]/g, "-");
     const dir = path.join(ROOT, "verify-artifacts");
     fs.mkdirSync(dir, { recursive: true });
     const artifact = path.join(dir, `${stamp}.md`);
+    const summary = results
+      .map((entry) => `- \`npm run ${entry.scriptName}\`: ${entry.ok ? "PASS" : "FAIL"}`)
+      .join("\n");
+    const combinedOutput = results
+      .map((entry) => `## npm run ${entry.scriptName}\n\n${entry.output.slice(-4000)}`)
+      .join("\n\n");
     fs.writeFileSync(
       artifact,
-      `# Verify ${started}\n\nDATABASE_URL: ${describeDatabase}\n\n\`\`\`\n${result.slice(-8000)}\n\`\`\`\n`,
+      `# Verify ${started}\n\nDATABASE_URL: ${describeDatabase}\n\n${summary}\n\n\`\`\`\n${combinedOutput.slice(-8000)}\n\`\`\`\n`,
     );
     console.log(`Artifact: ${path.relative(ROOT, artifact)}`);
   }
 }
 
+function ensureDockerAvailable() {
+  try {
+    execFileSync("docker", ["info"], { encoding: "utf8", stdio: "pipe", timeout: 5_000 });
+  } catch {
+    console.error(
+      "Docker daemon is not available for disposable Postgres. Start Docker, or set DATABASE_URL and pass --use-env.",
+    );
+    process.exit(1);
+  }
+}
+
 if (useEnvDatabase) {
-  runIntegration(process.env.DATABASE_URL, "provided via --use-env");
+  runVerification(process.env.DATABASE_URL, "provided via --use-env");
 } else {
+  ensureDockerAvailable();
   const name = `pr-agent-verify-${process.pid}`;
+  let cleanedUp = false;
+  const cleanupContainer = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try {
+      execFileSync("docker", ["rm", "-f", name], { encoding: "utf8", stdio: "pipe" });
+    } catch {}
+  };
+  const onSignal = (signal) => {
+    cleanupContainer();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
   let mappedPort = "";
   try {
     execFileSync(
@@ -91,10 +152,10 @@ if (useEnvDatabase) {
     }
 
     const databaseUrl = `postgres://pr_agent:pr_agent@127.0.0.1:${mappedPort}/pr_agent`;
-    runIntegration(databaseUrl, `disposable container ${name} (127.0.0.1:${mappedPort})`);
+    runVerification(databaseUrl, `disposable container ${name} (127.0.0.1:${mappedPort})`);
   } finally {
-    try {
-      execFileSync("docker", ["rm", "-f", name], { encoding: "utf8", stdio: "pipe" });
-    } catch {}
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    cleanupContainer();
   }
 }
