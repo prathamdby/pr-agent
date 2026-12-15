@@ -749,7 +749,7 @@ describe("architecture rules", () => {
     expect(missed).toEqual([]);
   });
 
-  it("keeps review summary progress writes inside the allowlist", () => {
+  it("keeps review summary progress writes inside the single-writer seam", () => {
     const violations = SOURCE_RULES.flatMap(checkSourceRule);
     expect(violations).toEqual([]);
   });
@@ -782,6 +782,16 @@ describe("architecture rules", () => {
       dead,
       "Remove deleted or unused entries from scripts/guards/*.json allowlists so retired exceptions stay closed",
     ).toEqual([]);
+  });
+
+  it("enforces process.env reads through the code-row guard ledger", () => {
+    const rows = loadCodeRows();
+    const processEnvRow = rows.find((row) => row.id === "process-env");
+    if (!processEnvRow) throw new Error("missing process-env guard row");
+    expect(
+      sourceMatchesCodeRow(processEnvRow, "src/banned/probe.ts", "const x = process.env.FOO;"),
+    ).toBe(true);
+    expect(isCodeRowAllowed("src/banned/probe.ts", processEnvRow.allow)).toBe(false);
   });
 
   it("flags multi-line exported token parameters", () => {
