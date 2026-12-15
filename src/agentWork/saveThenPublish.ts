@@ -3,6 +3,7 @@ import { errorMessage } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import * as postgresArtifactRepo from "./workOutputArtifactRepository.ts";
 import {
+  redactWorkOutputArtifactPayload,
   sha256Hex,
   type WorkOutputArtifactKind,
   type WorkOutputArtifactRow,
@@ -179,12 +180,13 @@ export async function runSaveThenPublish<TOutput extends Record<string, unknown>
     return produced.result;
   }
 
-  await store.saveWorkOutputArtifact(params.client, {
+  const redactedOutput = redactWorkOutputArtifactPayload(produced.output);
+  const savedRow = await store.saveWorkOutputArtifact(params.client, {
     workItemId: params.workItemId,
     artifactKind: params.artifactKind,
     headSha: params.headSha,
     inputFingerprint: params.inputFingerprint,
-    payload: produced.output,
+    payload: redactedOutput,
     fence: params.fence,
     attemptCount: params.attemptCount,
   });
@@ -194,7 +196,16 @@ export async function runSaveThenPublish<TOutput extends Record<string, unknown>
     return postSaveFreshness.result;
   }
 
-  const result = await params.publish(produced.output, { fromArtifact: false });
+  let outputToPublish: TOutput = redactedOutput;
+  if (savedRow != null) {
+    const decoded = params.decode(JSON.parse(savedRow.envelope) as unknown);
+    if (decoded != null) outputToPublish = decoded;
+  } else {
+    const decoded = params.decode(redactedOutput);
+    if (decoded != null) outputToPublish = decoded;
+  }
+
+  const result = await params.publish(outputToPublish, { fromArtifact: false });
   if (shouldCleanup(result)) {
     await cleanupWorkOutputArtifactBestEffort({
       store,

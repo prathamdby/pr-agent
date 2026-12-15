@@ -45,8 +45,11 @@ import { REVIEW_SUMMARY_SENTINEL, type ReviewPayload } from "../reviewSchema.ts"
 import { createReviewSummaryComment } from "./reviewPublish.ts";
 import type { PublishStopReason, ReviewPublishSession } from "./reviewPublish.ts";
 import { errorMessage } from "../../errors/appError.ts";
+import { redactWorkOutputArtifactPayload } from "../../agentWork/workOutputArtifactRepository.ts";
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
+import { redactOutboundSecrets } from "../../security/redact.ts";
 import { buildFindingView, findingCheck, type FindingCheck } from "../findingLifecycle.ts";
+import { redactReviewPayloadSecrets } from "../findingPipeline.ts";
 
 export type PublishSummaryOnlyResult =
   | {
@@ -99,14 +102,20 @@ export async function publishReviewSummaryOnly(
       context: { failedSpecialists: coverage.failed },
     });
   }
+  const redactedPayload = redactReviewPayloadSecrets(
+    redactWorkOutputArtifactPayload(input.payload),
+  );
+  const redactedLedger = redactWorkOutputArtifactPayload(input.ledger);
+  const redactedPolicyAlert =
+    session.policyAlert === undefined ? undefined : redactOutboundSecrets(session.policyAlert);
   if (session.saveSummaryArtifact) {
     const declaredDuplicateGroups = session.duplicateCleanup.declaredGroups();
     const runStartedAtMs = input.startedAtMs ?? snapshotReviewRunMetrics()?.startedAtMs;
     await session.saveSummaryArtifact({
-      payload: input.payload,
-      ledger: input.ledger,
+      payload: redactedPayload,
+      ledger: redactedLedger,
       coverage,
-      ...(session.policyAlert === undefined ? {} : { policyAlert: session.policyAlert }),
+      ...(redactedPolicyAlert === undefined ? {} : { policyAlert: redactedPolicyAlert }),
       ...(declaredDuplicateGroups.length > 0 ? { declaredDuplicateGroups } : {}),
       ...(runStartedAtMs === undefined ? {} : { startedAtMs: runStartedAtMs }),
     });
@@ -116,7 +125,7 @@ export async function publishReviewSummaryOnly(
     session.findingInventory,
     {
       kind: "reviewed",
-      ledger: input.ledger,
+      ledger: redactedLedger,
       duplicates,
     },
     session.cfg.review.checkFailSeverity,
@@ -155,8 +164,8 @@ export async function publishReviewSummaryOnly(
   const mode = session.mode;
   const summarySentinel = REVIEW_SUMMARY_SENTINEL;
   const summaryPlacements = [
-    ...input.ledger.accepted.map(summaryPlacement),
-    ...carriedReaffirmedFindings(input.ledger).map(reaffirmedSummaryPlacement),
+    ...redactedLedger.accepted.map(summaryPlacement),
+    ...carriedReaffirmedFindings(redactedLedger).map(reaffirmedSummaryPlacement),
   ];
   const placementsNeedingUrls = summaryPlacements.some(
     (placement) => placement.inlinePosted && placement.inlineCommentUrl == null,
@@ -202,7 +211,7 @@ export async function publishReviewSummaryOnly(
     metricsStartedAtMs: input.startedAtMs ?? metricsSnapshot?.startedAtMs,
     endedAtMs: Date.now(),
   });
-  const summaryBody = renderReviewSummaryComment(input.payload, {
+  const summaryBody = renderReviewSummaryComment(redactedPayload, {
     ...session.ctx,
     summarySentinel,
     placements: enrichedPlacements,
@@ -217,7 +226,7 @@ export async function publishReviewSummaryOnly(
       durationMs,
       model: session.cfg.models.model,
     },
-    policyAlert: session.policyAlert,
+    policyAlert: redactedPolicyAlert,
   });
 
   const stopReason = await session.stopReason();

@@ -78,6 +78,10 @@ function redactArtifactValue(value: unknown): unknown {
   return value;
 }
 
+export function redactWorkOutputArtifactPayload<T extends Record<string, unknown>>(payload: T): T {
+  return redactArtifactValue(payload) as T;
+}
+
 export async function saveWorkOutputArtifact(
   client: Pool | PoolClient,
   params: {

@@ -4537,4 +4537,107 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       await cleanupWorkItem(id, resourceKey);
     }
   });
+
+  it("description executor probe: first attempt and replay publish byte-identical redacted title and body", async () => {
+    const headSha = "c".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/desc-parity-${id.slice(0, 8)}#15`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-desc-parity",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeDescriptionWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 15,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 15 }, { headSha });
+    const capturedUpdates: Array<{ title?: string; body?: string }> = [];
+    const baseUpdate = surface.updatePullRequest.bind(surface);
+    surface.updatePullRequest = async (input, marker) => {
+      capturedUpdates.push({ title: input.title, body: input.body });
+      if (capturedUpdates.length === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseUpdate(input, marker);
+    };
+
+    const leakedToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+    let llmRuns = 0;
+    vi.spyOn(descriptionRunModule, "runFullPrDescription").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        published: false,
+        publishSuperseded: false,
+        mapMode: "omit",
+        payload: {
+          title: `Rotate ${leakedToken} key`,
+          type: ["Enhancement"],
+          description: `Body with ${leakedToken} secret.`,
+        },
+      };
+    });
+
+    const titleRewriteCfg = {
+      ...cfg,
+      features: { ...cfg.features, titleRewrite: true },
+    };
+    const execution = createDescriptionWorkExecution({
+      cfg: titleRewriteCfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      await expect(
+        execution.execute(
+          item,
+          makeEnv({
+            item,
+            prSurface: surface,
+            headSha,
+            leaseEpoch: lease.leaseEpoch,
+            attemptCount: 1,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "operation_intent.mutation_failed" });
+      expect(llmRuns).toBe(1);
+
+      const second = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+        }),
+      );
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({ kind: "description", outcome: "published" }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(capturedUpdates).toHaveLength(2);
+      expect(capturedUpdates[0]?.title).not.toContain(leakedToken);
+      expect(capturedUpdates[0]?.title).toContain("[redacted]");
+      expect(capturedUpdates[0]).toEqual(capturedUpdates[1]);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
 });
