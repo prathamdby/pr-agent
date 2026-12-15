@@ -123,13 +123,23 @@ describe("sanitizePostHogEvent", () => {
     expect(sanitized?.properties).not.toBe(properties);
     expect(sanitized?.properties?.$exception_list).not.toBe(exceptionList);
     const sanitizedList = sanitized?.properties?.$exception_list as
-      | Array<{ stacktrace: { frames: Array<{ pre_context: unknown }> } }>
+      | Array<{ stacktrace?: { frames?: Array<{ pre_context?: unknown }> } }>
       | undefined;
-    expect(sanitizedList?.[0]).not.toBe(exceptionEntry);
-    expect(sanitizedList?.[0]?.stacktrace).not.toBe(stacktrace);
-    expect(sanitizedList?.[0]?.stacktrace.frames).not.toBe(frames);
-    expect(sanitizedList?.[0]?.stacktrace.frames[0]).not.toBe(frame);
-    expect(sanitizedList?.[0]?.stacktrace.frames[0]?.pre_context).not.toBe(preContext);
+    const sanitizedEntry = sanitizedList?.[0];
+    const sanitizedStacktrace = sanitizedEntry?.stacktrace;
+    const sanitizedFrames = sanitizedStacktrace?.frames;
+    const sanitizedFrame = sanitizedFrames?.[0];
+    const sanitizedPreContext = sanitizedFrame?.pre_context;
+    expect(sanitizedEntry).toBeDefined();
+    expect(sanitizedStacktrace).toBeDefined();
+    expect(sanitizedFrames).toBeDefined();
+    expect(sanitizedFrame).toBeDefined();
+    expect(sanitizedPreContext).toBeDefined();
+    expect(sanitizedEntry).not.toBe(exceptionEntry);
+    expect(sanitizedStacktrace).not.toBe(stacktrace);
+    expect(sanitizedFrames).not.toBe(frames);
+    expect(sanitizedFrame).not.toBe(frame);
+    expect(sanitizedPreContext).not.toBe(preContext);
 
     expect(event.properties).toBe(properties);
     expect(properties.error_message).toBe(errorMessage);

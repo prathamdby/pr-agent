@@ -219,6 +219,24 @@ function walkSourceFiles(dir, predicate) {
   return results;
 }
 
+function extractRelativeImportSpecifiers(content) {
+  const specifiers = [];
+  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'`])([^"'`\r\n]+)\1/g;
+  for (const match of content.matchAll(importRe)) {
+    const spec = match[2];
+    if (spec.startsWith("./") || spec.startsWith("../")) {
+      specifiers.push(spec);
+    }
+  }
+  return specifiers;
+}
+
+function resolvesIntoTree(relFile, specifier, forbiddenTree) {
+  const resolved = path.resolve(path.dirname(path.join(ROOT, relFile)), specifier);
+  const relTarget = path.relative(ROOT, resolved).split(path.sep).join("/");
+  return relTarget === forbiddenTree || relTarget.startsWith(`${forbiddenTree}/`);
+}
+
 function checkSingleOwnerSeams() {
   const srcFiles = walkSourceFiles(path.join(ROOT, "src"), (name) => name.endsWith(".ts"));
   const siteFiles = walkSourceFiles(
@@ -241,13 +259,13 @@ function checkSingleOwnerSeams() {
       ]),
     },
     {
-      label: "DESCRIPTION_AGENT_BODY_BEGIN reference",
-      pattern: /\bDESCRIPTION_AGENT_BODY_BEGIN\b|PR_AGENT_DESCRIPTION_BEGIN/,
+      label: "DESCRIPTION_AGENT_BODY marker reference",
+      pattern: /\b(?:DESCRIPTION_AGENT_BODY_(?:BEGIN|END)|PR_AGENT_DESCRIPTION_(?:BEGIN|END))\b/,
       allow: new Set(["src/settings/constants.ts", "src/agent/description/descriptionRender.ts"]),
     },
     {
-      label: "boss.send(CI_PROJECTION_QUEUE) enqueue",
-      pattern: /\bboss\.send\s*\(\s*CI_PROJECTION_QUEUE\b/,
+      label: "CI_PROJECTION_QUEUE enqueue",
+      pattern: /\bboss\.send(?:Debounced)?\s*\(\s*CI_PROJECTION_QUEUE\b/,
       allow: new Set(["src/agentWork/prHeadCiState.ts"]),
     },
     {
@@ -270,17 +288,64 @@ function checkSingleOwnerSeams() {
         );
       }
     }
-    if (/(?:from|import)\s*\(?\s*["'](?:\.\.\/)+site\//.test(content)) {
-      fail(`site isolation violation: ${rel} imports from site/`);
+    for (const spec of extractRelativeImportSpecifiers(content)) {
+      if (resolvesIntoTree(rel, spec, "site")) {
+        fail(`site isolation violation: ${rel} imports from site/ via ${spec}`);
+      }
     }
   }
 
   for (const rel of siteFiles) {
     const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
-    if (/(?:from|import)\s*\(?\s*["'](?:\.\.\/)+src\//.test(content)) {
-      fail(`site isolation violation: ${rel} imports from src/`);
+    for (const spec of extractRelativeImportSpecifiers(content)) {
+      if (resolvesIntoTree(rel, spec, "src")) {
+        fail(`site isolation violation: ${rel} imports from src/ via ${spec}`);
+      }
     }
   }
+}
+
+function loadWorkspaceScripts(rootManifest) {
+  const byWorkspace = new Map();
+  if (rootManifest === null || !Array.isArray(rootManifest.workspaces)) {
+    return byWorkspace;
+  }
+  for (const wsDir of rootManifest.workspaces) {
+    if (typeof wsDir !== "string") continue;
+    const manifestRel = path.posix.join(wsDir, "package.json");
+    if (!fs.existsSync(path.join(ROOT, manifestRel))) continue;
+    const wsManifest = readJsonObject(manifestRel);
+    if (wsManifest === null || !isPlainObject(wsManifest.scripts)) continue;
+    const scripts = new Set(Object.keys(wsManifest.scripts));
+    byWorkspace.set(wsDir, scripts);
+    if (typeof wsManifest.name === "string" && wsManifest.name.length > 0) {
+      byWorkspace.set(wsManifest.name, scripts);
+    }
+  }
+  return byWorkspace;
+}
+
+function parseNpmRunInvocation(rest) {
+  const tokens = rest.trim().split(/\s+/).filter(Boolean);
+  let workspace = null;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === "--") return null;
+    if (token.startsWith("--workspace=")) {
+      workspace = token.slice("--workspace=".length);
+      continue;
+    }
+    if (token === "--workspace" || token === "-w") {
+      workspace = tokens[i + 1] ?? "";
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    const scriptName = token.replace(/[^a-zA-Z0-9:_-]+$/, "");
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9:_-]*$/.test(scriptName)) return null;
+    return { workspace, scriptName };
+  }
+  return null;
 }
 
 function checkDocLinksAndNpmScripts() {
@@ -289,6 +354,7 @@ function checkDocLinksAndNpmScripts() {
     rootManifest !== null && isPlainObject(rootManifest.scripts)
       ? new Set(Object.keys(rootManifest.scripts))
       : null;
+  const workspaceScripts = loadWorkspaceScripts(rootManifest);
 
   const docPaths = [
     "README.md",
@@ -307,16 +373,37 @@ function checkDocLinksAndNpmScripts() {
     for (const match of body.matchAll(/\[[^\]]+\]\(([^)#\s]+)(?:#[^)]+)?\)/g)) {
       const target = match[1];
       if (/^(?:https?:|mailto:|#)/.test(target)) continue;
+      if (target.startsWith("/") || path.isAbsolute(target)) {
+        fail(`broken relative markdown link in ${rel}: ${target} (absolute path outside repo)`);
+        continue;
+      }
       const resolved = path.resolve(path.dirname(path.join(ROOT, rel)), target);
+      const relToRoot = path.relative(ROOT, resolved);
+      if (relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
+        fail(`broken relative markdown link in ${rel}: ${target} (escapes repo root)`);
+        continue;
+      }
       if (!fs.existsSync(resolved)) {
         fail(`broken relative markdown link in ${rel}: ${target}`);
       }
     }
     if (validScripts !== null) {
-      for (const match of body.matchAll(/\bnpm run ([a-zA-Z0-9][a-zA-Z0-9:_-]*)\b/g)) {
-        const scriptName = match[1];
-        if (!validScripts.has(scriptName)) {
-          fail(`unknown npm script referenced in ${rel}: npm run ${scriptName}`);
+      for (const match of body.matchAll(/\bnpm run[ \t]+([^`"'\r\n)&|;]+)/g)) {
+        const parsed = parseNpmRunInvocation(match[1]);
+        if (parsed === null) continue;
+        if (parsed.workspace !== null) {
+          const wsScripts = workspaceScripts.get(parsed.workspace);
+          if (wsScripts === undefined) {
+            fail(
+              `unknown workspace in npm script reference in ${rel}: npm run --workspace=${parsed.workspace} ${parsed.scriptName}`,
+            );
+          } else if (!wsScripts.has(parsed.scriptName)) {
+            fail(
+              `unknown workspace npm script referenced in ${rel}: npm run --workspace=${parsed.workspace} ${parsed.scriptName}`,
+            );
+          }
+        } else if (!validScripts.has(parsed.scriptName)) {
+          fail(`unknown npm script referenced in ${rel}: npm run ${parsed.scriptName}`);
         }
       }
     }
