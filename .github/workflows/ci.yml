@@ -116,6 +116,7 @@ jobs:
       - run: npm run check:prod-deps
       - run: npm run check:code
       - run: npm run check:guards
+      - run: npm run fuzz:ci
       - run: npm run test
       - run: npm run build
 
