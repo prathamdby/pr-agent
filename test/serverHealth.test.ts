@@ -453,4 +453,99 @@ describe("effect webhook server (end-to-end)", () => {
     expect(res.status).toBe(503);
     expect(res.body).toBe("service unavailable");
   });
+
+  it("replays built-in webhook fixtures via scripts/replay-webhook.mjs", async () => {
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const { parseGithubPayload } = await import("../src/webhook/parseGithubPayload.ts");
+    const { toIntakeCommand } = await import("../src/webhook/intakeCommand.ts");
+    const execFileAsync = promisify(execFile);
+    const deliveries: string[] = [];
+    handle = await startEffectServer({
+      pingResult: true,
+      recordIgnored: async (headers) => {
+        if (headers.delivery) deliveries.push(headers.delivery);
+      },
+    });
+    const addr = handle.server.address();
+    if (typeof addr !== "object" || !addr?.port) throw new Error("no port");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    for (const scenario of ["ping", "pull_request", "check_run"]) {
+      const deliveryId = `cli-${scenario}`;
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "scripts/replay-webhook.mjs",
+          "--url",
+          baseUrl,
+          "--secret",
+          testCfg.webhook.secret,
+          "--scenario",
+          scenario,
+          "--delivery",
+          deliveryId,
+          "--probe",
+          "--json",
+        ],
+        { cwd: process.cwd() },
+      );
+      const report = JSON.parse(stdout) as {
+        scenario: string;
+        deliveryId: string;
+        health: { status: number; body: string };
+        ready: { status: number; body: string };
+        webhook: { status: number; ok: boolean };
+      };
+      expect(report.scenario).toBe(scenario);
+      expect(report.deliveryId).toBe(deliveryId);
+      expect(report.health.status).toBe(200);
+      expect(report.ready.status).toBe(200);
+      expect(report.webhook.status).toBe(200);
+      expect(report.webhook.ok).toBe(true);
+    }
+    expect(deliveries).toEqual(["cli-ping", "cli-pull_request", "cli-check_run"]);
+
+    for (const scenario of ["slash-review", "slash-ask", "slash-describe", "slash-triage"]) {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", scenario, "--dry-run", "--json"],
+        { cwd: process.cwd() },
+      );
+      const dry = JSON.parse(stdout) as { event: string; deliveryId: string; payload: unknown };
+      const parsed = parseGithubPayload(dry.event, dry.payload);
+      const command = toIntakeCommand(
+        testCfg,
+        {
+          event: dry.event,
+          delivery: dry.deliveryId,
+          rawBody: Buffer.from(JSON.stringify(dry.payload)),
+        },
+        parsed,
+        { login: "pr-agent", userId: 999 },
+      );
+      expect(command.kind).toBe("slash");
+    }
+
+    const badSig = await execFileAsync(
+      process.execPath,
+      [
+        "scripts/replay-webhook.mjs",
+        "--url",
+        baseUrl,
+        "--scenario",
+        "ping",
+        "--bad-signature",
+        "--json",
+      ],
+      { cwd: process.cwd() },
+    );
+    const badReport = JSON.parse(badSig.stdout) as {
+      signatureMode: string;
+      webhook: { status: number; body: string };
+    };
+    expect(badReport.signatureMode).toBe("invalid");
+    expect(badReport.webhook.status).toBe(401);
+    expect(badReport.webhook.body).toBe("invalid signature");
+  });
 });

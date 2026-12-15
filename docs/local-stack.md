@@ -13,6 +13,18 @@ node dev/print-public-webhook-url.cjs
 
 Paste the printed `https://<id>.trycloudflare.com/webhooks` URL on the GitHub App. The hostname changes when `cloudflared` is recreated. GitHub will not trust the Caddy certificate on `web.localhost`.
 
+## Replay webhooks without a tunnel
+
+Sign and replay built-in GitHub webhook fixtures (`ping`, `pull_request`, `slash-review`, `slash-ask`, `slash-describe`, `slash-triage`, `check_run`) or a captured JSON file directly against a local server:
+
+```bash
+npm run replay:webhook -- --probe --scenario pull_request --secret "$GITHUB_WEBHOOK_SECRET" --json
+npm run replay:webhook -- --scenario slash-review --delivery dedupe-1 --secret "$GITHUB_WEBHOOK_SECRET"
+npm run replay:webhook -- --scenario ping --bad-signature --json
+```
+
+Pass `--list` to inspect built-in scenarios, or `--payload <file.json> --event <github_event>` to replay a captured delivery. The CLI reads `GITHUB_WEBHOOK_SECRET` and `PR_AGENT_URL` when flags are omitted and never prints the secret.
+
 ## Test data and external systems
 
 Use a test GitHub App installation and a disposable pull request repository. Use a dedicated local Postgres database. Do not reuse an operator database, and do not delete a shared schema.
