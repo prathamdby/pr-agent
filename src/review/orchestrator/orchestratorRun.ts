@@ -87,6 +87,7 @@ import {
   createBoundPolicyJudge,
   createReviewPublishSession,
   createReviewSummaryComment,
+  type ReviewPublishSession,
 } from "../publish/reviewPublish.ts";
 import { recordedPolicyBaseSha, reviewPolicySummaryAlert } from "../repoPolicy.ts";
 import { reviewPayloadFromFindings, type WorkSource } from "../reviewSchema.ts";
@@ -164,6 +165,7 @@ export type OrchestratedReviewRunParams = ReviewRunParams & {
   readonly prTitle: string;
   readonly prBody: string | null;
   readonly escalation?: EscalationPlan;
+  readonly saveSummaryArtifact?: ReviewPublishSession["saveSummaryArtifact"];
   readonly createSession: typeof createFeaturePiSession;
 };
 
@@ -719,6 +721,9 @@ export async function runOrchestratedPrReview(
       params.workspace.policySnapshot,
       params.workspace.reader.changedFiles,
     ),
+    ...(params.saveSummaryArtifact === undefined
+      ? {}
+      : { saveSummaryArtifact: params.saveSummaryArtifact }),
   });
   const publishMutex = createAsyncMutex();
   const publishThread = buildPublishThreadTool({

@@ -9,6 +9,36 @@ import {
   postgresPublishRecords,
   postgresPublishStore,
 } from "../../src/agentWork/publishOnce.ts";
+import * as askRunModule from "../../src/agent/ask/askRun.ts";
+import * as descriptionRunModule from "../../src/agent/description/descriptionRun.ts";
+import * as verificationRunModule from "../../src/agent/verification/verificationRun.ts";
+import { createDurableExecutionContext } from "../../src/agentWork/durableJob.ts";
+import { createAskWorkExecution } from "../../src/agentWork/executors/askExecutor.ts";
+import { createDescriptionWorkExecution } from "../../src/agentWork/executors/descriptionExecutor.ts";
+import { createVerificationWorkExecution } from "../../src/agentWork/executors/verificationExecutor.ts";
+import type { InstallationSurface } from "../../src/agentWork/installationSurface.ts";
+import {
+  runSaveThenPublish,
+  workOutputInputFingerprint,
+} from "../../src/agentWork/saveThenPublish.ts";
+import type { WorkType } from "../../src/agentWork/types.ts";
+import {
+  getWorkOutputArtifact,
+  saveWorkOutputArtifact,
+} from "../../src/agentWork/workOutputArtifactRepository.ts";
+import type { FindingId } from "../../src/review/findingMarker.ts";
+import { reviewSummaryArtifactInputFingerprint } from "../../src/review/publish/reviewSummaryArtifact.ts";
+import { createFindingLedger } from "../../src/review/orchestrator/orchestratorTypes.ts";
+import * as orchestratorRunModule from "../../src/review/orchestrator/orchestratorRun.ts";
+import { reviewPayloadFromFindings } from "../../src/review/reviewSchema.ts";
+import {
+  makeAskWorkItem,
+  makeDescriptionWorkItem,
+  makeReviewWorkItem,
+  makeVerificationWorkItem,
+} from "../helpers/agentWorkItems.ts";
+import { makeDurableJobMetadata, mockWorkClaim } from "../helpers/executorDurableHarness.ts";
+import { mockLocalPrWorkspace } from "../helpers/mockWorkspace.ts";
 import { createFakePublishRecords, createFakePublishStore } from "../helpers/fakePublishStore.ts";
 import { isRecord } from "../../src/util/typeGuards.ts";
 import { randomUUID } from "node:crypto";
@@ -33,7 +63,11 @@ import {
   loadReviewExecutorPublishContext,
   recordReviewCheckRun,
 } from "../../src/agentWork/publishRecordRepository.ts";
-import { retryDispositionFor } from "../../src/agentWork/retryPolicy.ts";
+import {
+  escalationForAttempt,
+  retryDispositionFor,
+  type EscalationPlan,
+} from "../../src/agentWork/retryPolicy.ts";
 import { AppError } from "../../src/errors/appError.ts";
 import type { ReviewJobData } from "../../src/agentWork/types.ts";
 import { prResourceKey } from "../../src/agentWork/types.ts";
@@ -566,7 +600,7 @@ try {
         );
         expect(resumedOutcome.kind).toBe(atCap ? "failed" : "completed");
         expect(resumedOutcome.admissions).toBe(1);
-        expect(resumedOutcome.views).toBe(atCap ? 0 : 1);
+        expect(resumedOutcome.views).toBe(atCap || summaryCrash ? 0 : 1);
         if (atCap) {
           expect(resumedOutcome.code).toBe("agent_work.attempts_exhausted");
         } else {
@@ -580,8 +614,12 @@ try {
             sessions.filter((event) => event.pid === boundary.pid).map((event) => event.sessionId),
           );
           const newSessions = sessions.filter((event) => event.pid === resumedOutcome.pid);
-          expect(newSessions.length).toBeGreaterThan(0);
-          expect(newSessions.every((event) => !originalIds.has(event.sessionId))).toBe(true);
+          if (summaryCrash) {
+            expect(newSessions).toHaveLength(0);
+          } else {
+            expect(newSessions.length).toBeGreaterThan(0);
+            expect(newSessions.every((event) => !originalIds.has(event.sessionId))).toBe(true);
+          }
           expect(
             remote.upserts.filter((body: string) => body.includes("Mergeability")),
           ).toHaveLength(1);
@@ -3134,7 +3172,7 @@ try {
     }
   });
 
-  it("Harness Outside Judge: honestly measures Rung 3 rerun gap on pre-acceptance delivery failure", async () => {
+  it("Harness Outside Judge: Rung 3 save-then-publish avoids LLM rerun on pre-acceptance delivery failure", async () => {
     const resourceKey = `harness-judge/rung3-gap-${randomUUID().slice(0, 8)}#3`;
     const workItemId = await insertJudgeWorkItem(resourceKey);
     const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 3 });
@@ -3142,39 +3180,67 @@ try {
     const marker = operationIntentMarker(opKey, workItemId);
     const botLogin = await surface.getBotLogin();
 
+    const headSha = "a".repeat(40);
+    const inputFingerprint = workOutputInputFingerprint({ workItemId, headSha, opKey });
     let llmRuns = 0;
     let attempt = 0;
-    const runWithoutSavedArtifact = async () => {
-      llmRuns += 1;
-      const answer = `answer-${llmRuns}`;
+    const runWithSavedArtifact = async () => {
       attempt += 1;
-      await publishOnce({
+      await runSaveThenPublish<{ readonly answer: string }, void>({
         client: pool,
         workItemId,
-        operationKey: opKey,
-        mutationKind: "reply_comment",
+        artifactKind: "ask_reply",
+        headSha,
+        inputFingerprint,
         fence: fenceForEpoch(null),
-        detail: { surfaceMethod: "reply_at", operationMarker: marker },
-        isKnownNoAcceptanceError: (err) =>
-          err != null && typeof err === "object" && "status" in err && err.status === 400,
-        mutate: async () => {
-          if (attempt === 1)
-            throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
-          return surface.replyAt({ kind: "prConversation", prNumber: 3 }, `${answer}\n${marker}`);
+        attemptCount: attempt,
+        decode: (raw) =>
+          isRecord(raw) && typeof raw.answer === "string" && raw.answer.length > 0
+            ? { answer: raw.answer }
+            : null,
+        produce: async () => {
+          llmRuns += 1;
+          return { kind: "output", output: { answer: `answer-${llmRuns}` } };
         },
-        recover: async () => recoverMarkedConversationReply(surface, marker, botLogin),
+        publish: async (output) => {
+          await publishOnce({
+            client: pool,
+            workItemId,
+            operationKey: opKey,
+            mutationKind: "reply_comment",
+            fence: fenceForEpoch(null),
+            detail: { surfaceMethod: "reply_at", operationMarker: marker },
+            isKnownNoAcceptanceError: (err) =>
+              err != null && typeof err === "object" && "status" in err && err.status === 400,
+            mutate: async () => {
+              if (attempt === 1)
+                throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+              return surface.replyAt(
+                { kind: "prConversation", prNumber: 3 },
+                `${output.answer}\n${marker}`,
+              );
+            },
+            recover: async () => recoverMarkedConversationReply(surface, marker, botLogin),
+          });
+        },
       });
     };
 
     try {
-      await expect(runWithoutSavedArtifact()).rejects.toMatchObject({
+      await expect(runWithSavedArtifact()).rejects.toMatchObject({
         code: "operation_intent.mutation_failed",
       });
-      await runWithoutSavedArtifact();
+      await runWithSavedArtifact();
       expect(controls.replies).toHaveLength(1);
-      expect(llmRuns).toBe(2);
+      expect(controls.replies[0]?.body).toContain("answer-1");
+      expect(llmRuns).toBe(1);
+      const remainingArtifacts = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM work_output_artifacts WHERE work_item_id = $1",
+        [workItemId],
+      );
+      expect(Number(remainingArtifacts.rows[0]?.count ?? 0)).toBe(0);
       console.log(
-        "harness-judge-rung3-gap",
+        "harness-judge-rung3",
         JSON.stringify({
           executor: "ask/description/verification/review",
           githubWrites: controls.replies.length,
@@ -3183,8 +3249,1395 @@ try {
         }),
       );
     } finally {
+      await pool.query("DELETE FROM work_output_artifacts WHERE work_item_id = $1", [workItemId]);
       await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
       await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
+});
+
+describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", () => {
+  let pool: Pool;
+  const cfg = makeTestConfig({ models: { model: "test-model" } });
+  const fakeBoss = {
+    send: vi.fn().mockResolvedValue("boss-job-id"),
+    sendDebounced: vi.fn().mockResolvedValue("boss-job-id"),
+    findJobs: vi.fn().mockResolvedValue([]),
+  } as unknown as PgBoss;
+  const installationSurface = {
+    botIdentity: async () => ({ login: "pr-agent[bot]", userId: 1 }),
+    token: async () => ({
+      token: "test-token",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+    create: async () => {
+      throw new Error("unexpected installationSurface.create");
+    },
+    preflight: async () => {
+      throw new Error("unexpected installationSurface.preflight");
+    },
+  } as unknown as InstallationSurface;
+
+  beforeAll(async () => {
+    pool = integrationPool();
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function insertWorkItem(params: {
+    readonly id: string;
+    readonly type: WorkType;
+    readonly resourceKey: string;
+    readonly headSha: string;
+    readonly reviewLens?: "review" | null;
+  }) {
+    await pool.query(
+      `INSERT INTO agent_work_items
+         (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
+       VALUES ($1, $2, 'slash', 'running', 'o', 'r', 7, 1, $3, $4, $5, '{}'::jsonb)`,
+      [
+        params.id,
+        params.type,
+        params.headSha,
+        params.reviewLens ?? (params.type === "review" ? "review" : null),
+        params.resourceKey,
+      ],
+    );
+  }
+
+  async function cleanupWorkItem(workItemId: string, resourceKey: string) {
+    await pool.query("DELETE FROM work_output_artifacts WHERE work_item_id = $1", [workItemId]);
+    await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);
+    await pool.query("DELETE FROM publish_records WHERE work_item_id = $1 OR resource_key = $2", [
+      workItemId,
+      resourceKey,
+    ]);
+    await pool.query("DELETE FROM pr_actor_leases WHERE resource_key = $1", [resourceKey]);
+    await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+  }
+
+  async function artifactCount(workItemId: string): Promise<number> {
+    const res = await pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM work_output_artifacts WHERE work_item_id = $1",
+      [workItemId],
+    );
+    return Number(res.rows[0]?.count ?? 0);
+  }
+
+  function makeView(headSha: string) {
+    const workspace = mockLocalPrWorkspace("/tmp/fake-repo", {
+      changedFiles: [{ path: "src/app.ts", status: "modified" }],
+    });
+    return {
+      agentCwd: "/tmp/fake-repo",
+      workspace,
+      preflight: {
+        headSha,
+        files: [{ filename: "src/app.ts", status: "modified", additions: 4, deletions: 1 }],
+        truncated: false,
+      },
+      lease: { release: async () => undefined },
+    };
+  }
+
+  function makeEnv(params: {
+    readonly item:
+      | ReturnType<typeof makeAskWorkItem>
+      | ReturnType<typeof makeDescriptionWorkItem>
+      | ReturnType<typeof makeVerificationWorkItem>
+      | ReturnType<typeof makeReviewWorkItem>;
+    readonly prSurface: ReturnType<typeof createFakePrSurface>["surface"];
+    readonly headSha: string;
+    readonly leaseEpoch: number | null;
+    readonly attemptCount: number;
+    readonly escalation?: EscalationPlan;
+  }) {
+    const claim = mockWorkClaim({ attemptCount: params.attemptCount });
+    const base = createDurableExecutionContext({
+      pool,
+      item: params.item,
+      prSurface: params.prSurface,
+      headSha: params.headSha,
+      leaseEpoch: params.leaseEpoch,
+      signal: new AbortController().signal,
+      job: { ...makeDurableJobMetadata(), retryCount: params.attemptCount - 1 },
+      beginAttempt: async () => claim,
+      getClaim: () => claim,
+      getEscalation: () => params.escalation,
+    });
+    return {
+      ...base,
+      withAdmittedRepositoryView: async <T>(
+        _opts: Parameters<typeof base.withAdmittedRepositoryView>[0],
+        fn: Parameters<typeof base.withAdmittedRepositoryView<T>>[1],
+      ) => fn(makeView(params.headSha) as never),
+      shouldAbortPublish: async () => false,
+    };
+  }
+
+  it("ask executor probe: resends saved artifact on pre-acceptance delivery failure with llmRuns === 1", async () => {
+    const headSha = "a".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/ask-${id.slice(0, 8)}#7`;
+    await insertWorkItem({ id, type: "ask", resourceKey, headSha });
+    const item = makeAskWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      resourceKey,
+      headSha,
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 7 },
+      { headSha },
+    );
+    let replyAttempt = 0;
+    const baseReplyAt = surface.replyAt.bind(surface);
+    surface.replyAt = async (target, body) => {
+      replyAttempt += 1;
+      if (replyAttempt === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseReplyAt(target, body);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(askRunModule, "runAskRun").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        answer: `Ask answer from run ${llmRuns}`,
+        replied: false,
+        lastAssistant: {} as never,
+        usage: {
+          input: 10,
+          output: 10,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 20,
+          estimated: false,
+        },
+      };
+    });
+
+    const execution = createAskWorkExecution({ cfg, pool, boss: fakeBoss, installationSurface });
+    const runAttempt = (attemptCount: number) =>
+      execution.execute(
+        item,
+        makeEnv({ item, prSurface: surface, headSha, leaseEpoch: null, attemptCount }),
+      );
+
+    try {
+      await expect(runAttempt(1)).rejects.toMatchObject({
+        code: "operation_intent.mutation_failed",
+      });
+      expect(llmRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await runAttempt(2);
+      expect(second).toMatchObject({ kind: "completed" });
+      expect(llmRuns).toBe(1);
+      expect(controls.replies).toHaveLength(1);
+      expect(controls.replies[0]?.body).toContain("Ask answer from run 1");
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("description executor probe: resends saved artifact on pre-acceptance delivery failure with llmRuns === 1", async () => {
+    const headSha = "b".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/desc-${id.slice(0, 8)}#7`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-desc",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeDescriptionWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 7 }, { headSha });
+    let updateAttempt = 0;
+    const updateBodies: string[] = [];
+    const baseUpdate = surface.updatePullRequest.bind(surface);
+    surface.updatePullRequest = async (input, marker) => {
+      updateAttempt += 1;
+      if (updateAttempt === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      if (input.body) updateBodies.push(input.body);
+      return baseUpdate(input, marker);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(descriptionRunModule, "runFullPrDescription").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        published: false,
+        publishSuperseded: false,
+        mapMode: "omit",
+        payload: {
+          title: "Add durable artifact persistence",
+          type: ["Enhancement"],
+          description: `Saved description from run ${llmRuns}.`,
+        },
+      };
+    });
+
+    const execution = createDescriptionWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    const runAttempt = (attemptCount: number) =>
+      execution.execute(
+        item,
+        makeEnv({ item, prSurface: surface, headSha, leaseEpoch: lease.leaseEpoch, attemptCount }),
+      );
+
+    try {
+      await expect(runAttempt(1)).rejects.toMatchObject({
+        code: "operation_intent.mutation_failed",
+      });
+      expect(llmRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await runAttempt(2);
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({ kind: "description", outcome: "published" }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(updateBodies).toHaveLength(1);
+      expect(updateBodies[0]).toContain("Saved description from run 1.");
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("verification executor probe: resends saved artifact on pre-acceptance delivery failure with llmRuns === 1", async () => {
+    const headSha = "c".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/verify-${id.slice(0, 8)}#7`;
+    await insertWorkItem({ id, type: "verification", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "verification",
+      workItemId: id,
+      holderId: "holder-verify",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeVerificationWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 7 },
+      { headSha },
+    );
+    controls.setPushedCommits([{ sha: headSha, subject: "fix finding" }]);
+    controls.setPullRequestReviews([
+      {
+        id: 88,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "COMMENTED",
+        htmlUrl: "https://github.com/o/r/pull/7#pullrequestreview-88",
+      },
+    ]);
+    controls.setReviewComments([
+      {
+        id: 500,
+        inReplyToId: null,
+        pullRequestReviewId: 88,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
+        path: "src/app.ts",
+        line: 10,
+        originalLine: 10,
+        htmlUrl: "https://github.com/o/r/pull/7#discussion_r500",
+      },
+    ]);
+    controls.setThreads(
+      new Map([
+        [
+          500,
+          {
+            threadNodeId: "PRRT_1",
+            rootCommentId: 500,
+            isResolved: false,
+            isOutdated: false,
+            diffSide: "RIGHT",
+            path: "src/app.ts",
+            line: 10,
+            startLine: null,
+            originalLine: 10,
+            originalStartLine: null,
+            commentsComplete: true,
+            comments: [
+              {
+                databaseId: 500,
+                authorLogin: "pr-agent[bot]",
+                body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
+                createdAt: "2026-01-01T00:00:00Z",
+                updatedAt: "2026-01-01T00:00:00Z",
+                url: "https://github.com/o/r/pull/7#discussion_r500",
+              },
+            ],
+          },
+        ],
+      ]),
+    );
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, detail)
+       VALUES ($1, $2, $3, 'review', 'inline_review', '88', 'completed', '{"reviewIds":[88]}'::jsonb)`,
+      [randomUUID(), id, resourceKey],
+    );
+
+    let replyAttempt = 0;
+    const baseReplyAt = surface.replyAt.bind(surface);
+    surface.replyAt = async (target, body) => {
+      replyAttempt += 1;
+      if (replyAttempt === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseReplyAt(target, body);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(verificationRunModule, "runVerification").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        submitted: true,
+        payload: {
+          verdicts: [
+            {
+              threadRootCommentId: 500,
+              verdict: "skipped",
+              reason: `Still open in run ${llmRuns}`,
+            },
+          ],
+        },
+      };
+    });
+
+    const execution = createVerificationWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    const runAttempt = (attemptCount: number) =>
+      execution.execute(
+        item,
+        makeEnv({ item, prSurface: surface, headSha, leaseEpoch: lease.leaseEpoch, attemptCount }),
+      );
+
+    try {
+      await expect(runAttempt(1)).rejects.toMatchObject({
+        code: "operation_intent.mutation_failed",
+      });
+      expect(llmRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await runAttempt(2);
+      expect(second).toMatchObject({ kind: "completed" });
+      expect(llmRuns).toBe(1);
+      expect(controls.replies).toHaveLength(1);
+      expect(controls.replies[0]?.body).toContain("Still open in run 1");
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("review executor probe: resends saved review_summary artifact on pre-acceptance delivery failure with llmRuns === 1", async () => {
+    const headSha = "d".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/review-${id.slice(0, 8)}#7`;
+    await insertWorkItem({ id, type: "review", resourceKey, headSha, reviewLens: "review" });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "review",
+      workItemId: id,
+      holderId: "holder-review",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeReviewWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      resourceKey,
+      headSha,
+      reviewLens: "review",
+      source: "slash",
+    });
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 7 }, { headSha });
+    let summaryUpsertCalls = 0;
+    const baseUpsert = surface.upsertProgressComment.bind(surface);
+    surface.upsertProgressComment = async (body, sentinel, hintId) => {
+      summaryUpsertCalls += 1;
+      return baseUpsert(body, sentinel, hintId);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview").mockImplementation(
+      async (params) => {
+        llmRuns += 1;
+        const payload = reviewPayloadFromFindings([]);
+        const ledger = createFindingLedger();
+        await params.saveSummaryArtifact?.({
+          payload,
+          ledger,
+          coverage: { kind: "full" },
+        });
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      },
+    );
+
+    const execution = createReviewWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    const runAttempt = (attemptCount: number) =>
+      execution.execute(
+        item,
+        makeEnv({ item, prSurface: surface, headSha, leaseEpoch: lease.leaseEpoch, attemptCount }),
+      );
+
+    try {
+      await expect(runAttempt(1)).rejects.toThrow("400 transient pre-accept");
+      expect(llmRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await runAttempt(2);
+      expect(second).toMatchObject({ kind: "completed" });
+      expect(llmRuns).toBe(1);
+      expect(summaryUpsertCalls).toBe(1);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("fault-injection matrix: crash-at-every-step, stale head, lease takeover, and tampered payload", async () => {
+    const head1 = "1".repeat(40);
+    const head2 = "2".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/faults-${id.slice(0, 8)}#9`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha: head1 });
+    const lease1 = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "worker-A",
+      ttlSeconds: 60,
+    });
+    expect(lease1.acquired).toBe(true);
+    if (!lease1.acquired) return;
+
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 9 },
+      { headSha: head1 },
+    );
+    const botLogin = await surface.getBotLogin();
+
+    try {
+      let crashBeforeSaveRuns = 0;
+      const fp1 = workOutputInputFingerprint({ case: "crash-before-save", headSha: head1 });
+      await expect(
+        runSaveThenPublish<{ readonly text: string }, void>({
+          client: pool,
+          workItemId: id,
+          artifactKind: "description_payload",
+          headSha: head1,
+          inputFingerprint: fp1,
+          fence: fenceForEpoch(lease1.leaseEpoch),
+          attemptCount: 1,
+          decode: (raw) =>
+            isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+          produce: async () => {
+            crashBeforeSaveRuns += 1;
+            throw new Error("crash before save");
+          },
+          publish: async () => undefined,
+        }),
+      ).rejects.toThrow("crash before save");
+      expect(crashBeforeSaveRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(0);
+
+      let afterSaveRuns = 0;
+      let publishCalls = 0;
+      const fp2 = workOutputInputFingerprint({ case: "crash-after-save", headSha: head1 });
+      await expect(
+        runSaveThenPublish<{ readonly text: string }, void>({
+          client: pool,
+          workItemId: id,
+          artifactKind: "description_payload",
+          headSha: head1,
+          inputFingerprint: fp2,
+          fence: fenceForEpoch(lease1.leaseEpoch),
+          attemptCount: 1,
+          decode: (raw) =>
+            isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+          produce: async () => {
+            afterSaveRuns += 1;
+            return { kind: "output", output: { text: "saved-output" } };
+          },
+          publish: async () => {
+            publishCalls += 1;
+            throw new Error("crash before github write");
+          },
+        }),
+      ).rejects.toThrow("crash before github write");
+      expect(afterSaveRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      let reusedFromArtifact = false;
+      await runSaveThenPublish<{ readonly text: string }, void>({
+        client: pool,
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head1,
+        inputFingerprint: fp2,
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 2,
+        decode: (raw) =>
+          isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+        produce: async () => {
+          afterSaveRuns += 1;
+          return { kind: "output", output: { text: "should-not-run" } };
+        },
+        publish: async (output, meta) => {
+          reusedFromArtifact = meta.fromArtifact;
+          expect(output.text).toBe("saved-output");
+          publishCalls += 1;
+        },
+      });
+      expect(afterSaveRuns).toBe(1);
+      expect(publishCalls).toBe(2);
+      expect(reusedFromArtifact).toBe(true);
+      expect(await artifactCount(id)).toBe(0);
+
+      const opKey = "fault:crash-after-accept";
+      const marker = operationIntentMarker(opKey, id);
+      const fp3 = workOutputInputFingerprint({ case: "crash-after-accept", headSha: head1 });
+      let acceptRuns = 0;
+      await expect(
+        runSaveThenPublish<{ readonly text: string }, void>({
+          client: pool,
+          workItemId: id,
+          artifactKind: "description_payload",
+          headSha: head1,
+          inputFingerprint: fp3,
+          fence: fenceForEpoch(lease1.leaseEpoch),
+          attemptCount: 1,
+          decode: (raw) =>
+            isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+          produce: async () => {
+            acceptRuns += 1;
+            return { kind: "output", output: { text: "accepted-once" } };
+          },
+          publish: async (output) => {
+            await publishOnce({
+              client: pool,
+              workItemId: id,
+              operationKey: opKey,
+              mutationKind: "reply_comment",
+              leaseEpoch: lease1.leaseEpoch,
+              fence: fenceForEpoch(lease1.leaseEpoch),
+              detail: { operationMarker: marker },
+              mutate: async () => {
+                await surface.replyAt(
+                  { kind: "prConversation", prNumber: 9 },
+                  `${output.text}\n${marker}`,
+                );
+                throw Object.assign(new Error("502 after accept"), { status: 502 });
+              },
+            });
+          },
+        }),
+      ).rejects.toMatchObject({ code: "operation_intent.mutation_outcome_unknown" });
+      expect(acceptRuns).toBe(1);
+      expect(controls.replies).toHaveLength(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      await runSaveThenPublish<{ readonly text: string }, void>({
+        client: pool,
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head1,
+        inputFingerprint: fp3,
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 2,
+        decode: (raw) =>
+          isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+        produce: async () => {
+          acceptRuns += 1;
+          return { kind: "output", output: { text: "must-not-rerun" } };
+        },
+        publish: async (output) => {
+          await publishOnce({
+            client: pool,
+            workItemId: id,
+            operationKey: opKey,
+            mutationKind: "reply_comment",
+            leaseEpoch: lease1.leaseEpoch,
+            fence: fenceForEpoch(lease1.leaseEpoch),
+            detail: { operationMarker: marker },
+            mutate: async () => {
+              throw new Error("must reconcile instead of re-mutating");
+            },
+            recover: async () => recoverMarkedConversationReply(surface, marker, botLogin),
+          });
+          expect(output.text).toBe("accepted-once");
+        },
+      });
+      expect(acceptRuns).toBe(1);
+      expect(controls.replies).toHaveLength(1);
+      expect(await artifactCount(id)).toBe(0);
+
+      const fpHead1 = workOutputInputFingerprint({ case: "stale-head", headSha: head1 });
+      const fpHead2 = workOutputInputFingerprint({ case: "stale-head", headSha: head2 });
+      await saveWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head1,
+        inputFingerprint: fpHead1,
+        payload: { text: "stale-head-1" },
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 1,
+      });
+      let head2Runs = 0;
+      let publishedText = "";
+      await runSaveThenPublish<{ readonly text: string }, void>({
+        client: pool,
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head2,
+        inputFingerprint: fpHead2,
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 2,
+        decode: (raw) =>
+          isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+        produce: async () => {
+          head2Runs += 1;
+          return { kind: "output", output: { text: "fresh-head-2" } };
+        },
+        publish: async (output) => {
+          publishedText = output.text;
+        },
+      });
+      expect(head2Runs).toBe(1);
+      expect(publishedText).toBe("fresh-head-2");
+
+      const fpTamper = workOutputInputFingerprint({ case: "tamper", headSha: head2 });
+      await saveWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head2,
+        inputFingerprint: fpTamper,
+        payload: { text: "original" },
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 1,
+      });
+      await pool.query(
+        `UPDATE work_output_artifacts SET envelope = '{"text":"tampered"}' WHERE work_item_id = $1`,
+        [id],
+      );
+      let tamperRuns = 0;
+      let tamperPublished = "";
+      await runSaveThenPublish<{ readonly text: string }, void>({
+        client: pool,
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head2,
+        inputFingerprint: fpTamper,
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 2,
+        decode: (raw) =>
+          isRecord(raw) && typeof raw.text === "string" ? { text: raw.text } : null,
+        produce: async () => {
+          tamperRuns += 1;
+          return { kind: "output", output: { text: "recomputed-after-tamper" } };
+        },
+        publish: async (output) => {
+          tamperPublished = output.text;
+        },
+      });
+      expect(tamperRuns).toBe(1);
+      expect(tamperPublished).toBe("recomputed-after-tamper");
+
+      await saveWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head2,
+        inputFingerprint: fpHead2,
+        payload: { text: "worker-A-artifact" },
+        fence: fenceForEpoch(lease1.leaseEpoch),
+        attemptCount: 1,
+      });
+      await pool.query(
+        "UPDATE pr_actor_leases SET expires_at = now() - interval '1 second' WHERE resource_key = $1",
+        [resourceKey],
+      );
+      const lease2 = await acquirePrActorLease(pool, {
+        resourceKey,
+        workType: "description",
+        workItemId: id,
+        holderId: "worker-B",
+        ttlSeconds: 60,
+      });
+      expect(lease2.acquired).toBe(true);
+      if (!lease2.acquired) return;
+      expect(lease2.leaseEpoch).toBeGreaterThan(lease1.leaseEpoch);
+
+      await saveWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha: head2,
+        inputFingerprint: fpHead2,
+        payload: { text: "worker-B-artifact" },
+        fence: fenceForEpoch(lease2.leaseEpoch),
+        attemptCount: 2,
+      });
+
+      await expect(
+        getWorkOutputArtifact(pool, {
+          workItemId: id,
+          artifactKind: "description_payload",
+          fence: fenceForEpoch(lease1.leaseEpoch),
+        }),
+      ).rejects.toMatchObject({ code: "agent_work.pr_actor_lease_lost" });
+
+      await expect(
+        saveWorkOutputArtifact(pool, {
+          workItemId: id,
+          artifactKind: "description_payload",
+          headSha: head2,
+          inputFingerprint: fpHead2,
+          payload: { text: "stale-worker-A-overwrite" },
+          fence: fenceForEpoch(lease1.leaseEpoch),
+          attemptCount: 1,
+        }),
+      ).rejects.toMatchObject({ code: "agent_work.pr_actor_lease_lost" });
+
+      const activeRow = await getWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        fence: fenceForEpoch(lease2.leaseEpoch),
+      });
+      expect(activeRow?.envelope).toContain("worker-B-artifact");
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("redacts outbound secrets before persisting work_output_artifacts rows", async () => {
+    const headSha = "e".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/redact-${id.slice(0, 8)}#11`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-redact",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const leakedToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+    try {
+      await saveWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha,
+        inputFingerprint: workOutputInputFingerprint({ id, headSha }),
+        payload: {
+          payload: {
+            title: "Redact test",
+            type: ["Enhancement"],
+            description: `Token ${leakedToken} must not be persisted`,
+          },
+          nested: { policyBody: `Bearer ${leakedToken}` },
+        },
+        fence: fenceForEpoch(lease.leaseEpoch),
+        attemptCount: 1,
+      });
+      const row = await getWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(row).not.toBeNull();
+      expect(row?.envelope).not.toContain(leakedToken);
+      expect(row?.envelope).toContain("[redacted]");
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("verification executor probe: replays saved 11-finding artifact when attempt 2 retry escalation narrows inventory", async () => {
+    const headSha = "f".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/verify-esc-${id.slice(0, 8)}#12`;
+    await insertWorkItem({ id, type: "verification", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "verification",
+      workItemId: id,
+      holderId: "holder-verify-esc",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeVerificationWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 12,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 12 },
+      { headSha },
+    );
+    controls.setPushedCommits([{ sha: headSha, subject: "update" }]);
+    controls.setPullRequestReviews([
+      {
+        id: 99,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "COMMENTED",
+        htmlUrl: "https://github.com/o/r/pull/12#pullrequestreview-99",
+      },
+    ]);
+    const alphabet = "0123456789ABCDEFGHJKMNPQRS";
+    const commentIds = Array.from({ length: 11 }, (_, idx) => 600 + idx);
+    controls.setReviewComments(
+      commentIds.map((commentId, idx) => ({
+        id: commentId,
+        inReplyToId: null,
+        pullRequestReviewId: 99,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=f_${alphabet[idx]}1ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Finding ${idx}`,
+        path: "src/app.ts",
+        line: 10 + idx,
+        originalLine: 10 + idx,
+        htmlUrl: `https://github.com/o/r/pull/12#discussion_r${commentId}`,
+      })),
+    );
+    controls.setThreads(
+      new Map(
+        commentIds.map((commentId, idx) => [
+          commentId,
+          {
+            threadNodeId: `PRRT_${commentId}`,
+            rootCommentId: commentId,
+            isResolved: false,
+            isOutdated: false,
+            diffSide: "RIGHT",
+            path: "src/app.ts",
+            line: 10 + idx,
+            startLine: null,
+            originalLine: 10 + idx,
+            originalStartLine: null,
+            commentsComplete: true,
+            comments: [
+              {
+                databaseId: commentId,
+                authorLogin: "pr-agent[bot]",
+                body: `<!-- pr-agent:finding v=1 id=f_${alphabet[idx]}1ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Finding ${idx}`,
+                createdAt: "2026-01-01T00:00:00Z",
+                updatedAt: "2026-01-01T00:00:00Z",
+                url: `https://github.com/o/r/pull/12#discussion_r${commentId}`,
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, detail)
+       VALUES ($1, $2, $3, 'review', 'inline_review', '99', 'completed', '{"reviewIds":[99]}'::jsonb)`,
+      [randomUUID(), id, resourceKey],
+    );
+
+    let replyAttempt = 0;
+    const baseReplyAt = surface.replyAt.bind(surface);
+    surface.replyAt = async (target, body) => {
+      replyAttempt += 1;
+      if (replyAttempt === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseReplyAt(target, body);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(verificationRunModule, "runVerification").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        submitted: true,
+        payload: {
+          verdicts: commentIds.map((commentId) => ({
+            threadRootCommentId: commentId,
+            verdict: "skipped" as const,
+            reason: `Still open in run ${llmRuns}`,
+          })),
+        },
+      };
+    });
+
+    const execution = createVerificationWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      await expect(
+        execution.execute(
+          item,
+          makeEnv({
+            item,
+            prSurface: surface,
+            headSha,
+            leaseEpoch: lease.leaseEpoch,
+            attemptCount: 1,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "operation_intent.mutation_failed" });
+      expect(llmRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+          escalation: escalationForAttempt(2, cfg),
+        }),
+      );
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({
+          kind: "verification",
+          outcome: "published",
+          inventoryNarrowed: false,
+        }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(controls.replies).toHaveLength(11);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("review executor probe: replays saved review_summary with workspace renames, deleted paths, and declared duplicate cleanup", async () => {
+    const headSha = "e".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/review-inv-${id.slice(0, 8)}#13`;
+    await insertWorkItem({ id, type: "review", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "review",
+      workItemId: id,
+      holderId: "holder-review-inv",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeReviewWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 13,
+      resourceKey,
+      headSha,
+      reviewLens: "review",
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 13 },
+      { headSha },
+    );
+    const canonicalId = "f_01ARZ3NDEKTSV4RRFFQ69G5FAV" as FindingId;
+    const duplicateId = "f_01ARZ3NDEKTSV4RRFFQ69G5FAW" as FindingId;
+    const deletedId = "f_01ARZ3NDEKTSV4RRFFQ69G5FAX" as FindingId;
+    controls.setPullRequestReviews([
+      {
+        id: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "COMMENTED",
+        htmlUrl: "https://github.com/o/r/pull/13#pullrequestreview-101",
+      },
+    ]);
+    controls.setReviewComments([
+      {
+        id: 701,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=${canonicalId} lens=correctness sev=P1 -->\n**P1** · **Canonical finding**\n\nBody`,
+        path: "src/old.ts",
+        line: 10,
+        originalLine: 10,
+        htmlUrl: "https://github.com/o/r/pull/13#discussion_r701",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: 702,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=${duplicateId} lens=correctness sev=P1 -->\n**P1** · **Duplicate finding**\n\nBody`,
+        path: "src/old.ts",
+        line: 11,
+        originalLine: 11,
+        htmlUrl: "https://github.com/o/r/pull/13#discussion_r702",
+        createdAt: "2026-01-01T00:01:00Z",
+      },
+      {
+        id: 703,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=${deletedId} lens=correctness sev=P2 -->\n**P2** · **Deleted file finding**\n\nBody`,
+        path: "src/gone.ts",
+        line: 5,
+        originalLine: 5,
+        htmlUrl: "https://github.com/o/r/pull/13#discussion_r703",
+        createdAt: "2026-01-01T00:02:00Z",
+      },
+    ]);
+    controls.setThreads(
+      new Map([
+        [701, { threadNodeId: "PRRT_canon", isResolved: false }],
+        [702, { threadNodeId: "PRRT_dup", isResolved: false }],
+        [703, { threadNodeId: "PRRT_del", isResolved: false }],
+      ]),
+    );
+
+    let summaryBody = "";
+    const baseUpsert = surface.upsertProgressComment.bind(surface);
+    surface.upsertProgressComment = async (body, sentinel, hintId) => {
+      summaryBody = body;
+      return baseUpsert(body, sentinel, hintId);
+    };
+    await saveWorkOutputArtifact(pool, {
+      workItemId: id,
+      artifactKind: "review_summary",
+      headSha,
+      inputFingerprint: reviewSummaryArtifactInputFingerprint({
+        workItemId: id,
+        headSha,
+        reviewLens: "review",
+      }),
+      payload: {
+        payload: reviewPayloadFromFindings([]),
+        ledger: createFindingLedger(),
+        coverage: { kind: "full" },
+        policyUnavailable: false,
+        renames: [["src/old.ts", "src/new.ts"]],
+        deletedPaths: ["src/gone.ts"],
+        declaredDuplicateGroups: [[canonicalId, duplicateId]],
+        startedAtMs: Date.now() - 42_000,
+      },
+      fence: fenceForEpoch(lease.leaseEpoch),
+      attemptCount: 1,
+    });
+
+    const orchSpy = vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview");
+    const execution = createReviewWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      const result = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+        }),
+      );
+      expect(result).toMatchObject({ kind: "completed" });
+      expect(orchSpy).not.toHaveBeenCalled();
+      expect(summaryBody).toContain("src/new.ts");
+      expect(summaryBody).not.toContain("src/old.ts");
+      expect(summaryBody).toContain("src/gone.ts");
+      expect(summaryBody.toLowerCase()).toContain("deleted");
+      expect(
+        controls.events.some(
+          (event) => event.kind === "resolveInlineReviewThread" && event.threadId === "PRRT_dup",
+        ),
+      ).toBe(true);
+      expect(summaryBody).toMatch(/\b4[2-9]s\b/);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("description executor probe: job signal abort after save throws and preserves saved artifact for retry", async () => {
+    const headSha = "d".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/desc-abort-${id.slice(0, 8)}#14`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-desc-abort",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeDescriptionWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 14,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 14 },
+      { headSha },
+    );
+    const controller = new AbortController();
+    let llmRuns = 0;
+    vi.spyOn(descriptionRunModule, "runFullPrDescription").mockImplementation(async () => {
+      llmRuns += 1;
+      controller.abort(new Error("job signal aborted"));
+      return {
+        lastAssistant: {} as never,
+        published: false,
+        publishSuperseded: false,
+        payload: {
+          title: "Abort retry title",
+          type: ["Enhancement"],
+          description: "Saved before signal abort",
+        },
+        mapMode: "omit",
+      };
+    });
+
+    const execution = createDescriptionWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    const firstEnv = {
+      ...makeEnv({
+        item,
+        prSurface: surface,
+        headSha,
+        leaseEpoch: lease.leaseEpoch,
+        attemptCount: 1,
+      }),
+      signal: controller.signal,
+      shouldAbortPublish: async () => controller.signal.aborted,
+    };
+
+    try {
+      await expect(execution.execute(item, firstEnv)).rejects.toThrow();
+      expect(llmRuns).toBe(1);
+      expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(0);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+        }),
+      );
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({ kind: "description", outcome: "published" }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(1);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("description executor probe: first attempt and replay publish byte-identical redacted title and body", async () => {
+    const headSha = "c".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/desc-parity-${id.slice(0, 8)}#15`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-desc-parity",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeDescriptionWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 15,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 15 }, { headSha });
+    const capturedUpdates: Array<{ title?: string; body?: string }> = [];
+    const baseUpdate = surface.updatePullRequest.bind(surface);
+    surface.updatePullRequest = async (input, marker) => {
+      capturedUpdates.push({ title: input.title, body: input.body });
+      if (capturedUpdates.length === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseUpdate(input, marker);
+    };
+
+    const leakedToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+    let llmRuns = 0;
+    vi.spyOn(descriptionRunModule, "runFullPrDescription").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        published: false,
+        publishSuperseded: false,
+        mapMode: "omit",
+        payload: {
+          title: `Rotate ${leakedToken} key`,
+          type: ["Enhancement"],
+          description: `Body with ${leakedToken} secret.`,
+        },
+      };
+    });
+
+    const titleRewriteCfg = {
+      ...cfg,
+      features: { ...cfg.features, titleRewrite: true },
+    };
+    const execution = createDescriptionWorkExecution({
+      cfg: titleRewriteCfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      await expect(
+        execution.execute(
+          item,
+          makeEnv({
+            item,
+            prSurface: surface,
+            headSha,
+            leaseEpoch: lease.leaseEpoch,
+            attemptCount: 1,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "operation_intent.mutation_failed" });
+      expect(llmRuns).toBe(1);
+
+      const second = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+        }),
+      );
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({ kind: "description", outcome: "published" }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(capturedUpdates).toHaveLength(2);
+      expect(capturedUpdates[0]?.title).not.toContain(leakedToken);
+      expect(capturedUpdates[0]?.title).toContain("[redacted]");
+      expect(capturedUpdates[0]).toEqual(capturedUpdates[1]);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
     }
   });
 });

@@ -1,3 +1,4 @@
+import * as v from "valibot";
 import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
 
@@ -5,13 +6,67 @@ import { AppError } from "../../errors/appError.ts";
 import { logInfo, logWarn } from "../../evlog.ts";
 import { warnReviewThreadResolutionDegraded } from "../../github/reviewThreadResolution.ts";
 import { loadFindingInventoryFromThreads } from "../../review/findingMarker.ts";
-import { loadRepoPolicy } from "../../review/repoPolicy.ts";
+import { loadRepoPolicy, type RepoPolicyResult } from "../../review/repoPolicy.ts";
 import { extractPullRequestBaseSha } from "../../github/prSurface.ts";
 import {
   fetchBotFindingThreads,
+  hasAuthorizedMaintainerDecision,
   type BotFindingThread,
   type FindingObjection,
 } from "../../review/run/reviewPriorFeedback.ts";
+import {
+  validateVerificationVerdicts,
+  VerificationPayloadSchema,
+  type VerificationPayload,
+} from "../../review/triageSchema.ts";
+import {
+  cleanupWorkOutputArtifactBestEffort,
+  loadValidatedWorkOutputArtifact,
+  runSaveThenPublish,
+  workOutputInputFingerprint,
+} from "../saveThenPublish.ts";
+import { fenceForEpoch } from "../writeFence.ts";
+
+const repoPolicyDropSchema = v.strictObject({
+  filename: v.string(),
+  reason: v.picklist(["body-cut", "file-skipped"]),
+  omittedChars: v.optional(v.number()),
+});
+
+const repoPolicyRuleSchema = v.strictObject({
+  filename: v.string(),
+  relativePath: v.string(),
+  alwaysApply: v.boolean(),
+  globs: v.array(v.string()),
+  body: v.string(),
+});
+
+const repoPolicyResultSchema = v.variant("kind", [
+  v.strictObject({
+    kind: v.literal("absent"),
+    drops: v.optional(v.array(repoPolicyDropSchema)),
+  }),
+  v.strictObject({
+    kind: v.literal("invalid"),
+    reason: v.string(),
+    drops: v.optional(v.array(repoPolicyDropSchema)),
+  }),
+  v.strictObject({
+    kind: v.literal("ok"),
+    policy: v.strictObject({ rules: v.array(repoPolicyRuleSchema) }),
+    drops: v.optional(v.array(repoPolicyDropSchema)),
+  }),
+]);
+
+const verificationArtifactSchema = v.strictObject({
+  payload: VerificationPayloadSchema,
+  policyResult: repoPolicyResultSchema,
+});
+
+type SavedVerificationArtifact = {
+  readonly payload: VerificationPayload;
+  readonly policyResult: RepoPolicyResult;
+};
 import { loadPullRequestDiscussion } from "../../agent/discussion/pullRequestDiscussion.ts";
 import { runVerification } from "../../agent/verification/verificationRun.ts";
 import { publishVerification } from "../../agent/verification/publishVerification.ts";
@@ -373,145 +428,245 @@ export function createVerificationWorkExecution({
         return STALE_VERIFICATION_RESULT;
       }
       const baseSha = extractPullRequestBaseSha(resolvedHead.pullRequest);
-      const result = await env.withAdmittedRepositoryView(
-        {
-          repositorySizeKb: payload.repositorySizeKb,
-          prFiles,
-          ...(baseSha ? { baseSha } : {}),
-        },
-        async (view) => {
-          const snapshot = view.workspace.policySnapshot;
-          const policyResult =
-            snapshot.kind === "ok"
-              ? await loadRepoPolicy(
-                  snapshot.files
-                    .filter((file) => file.path.endsWith(".mdc"))
-                    .map((file) => ({ path: file.path, body: file.body })),
-                  MAX_REPO_POLICY_BYTES,
-                )
-              : { kind: "absent" as const };
-          if (baseSha == null || snapshot.kind === "unavailable") {
-            logWarn("verification_repo_policy_unavailable", {
-              owner: item.owner,
-              repo: item.repo,
-              pr: item.prNumber,
-              reason: snapshot.kind === "unavailable" ? snapshot.reason : "missing_base_sha",
-            });
-          }
-          const groundedPolicy =
-            snapshot.kind === "ok" ? policyResult : { kind: "absent" as const };
-          const prFilePatches = new Map<string, string>();
-          for (const file of prFiles.files) {
-            if (typeof file.patch === "string" && file.patch.length > 0) {
-              prFilePatches.set(file.filename, file.patch);
-            }
-          }
-          const runResult = await runVerification({
-            cfg,
-            owner: item.owner,
-            repo: item.repo,
-            prNumber: item.prNumber,
-            headSha,
-            workspace: view.workspace,
-            inventory,
-            pushedCommits,
-            discussion,
-            prFilePatches,
-            compareFilesTruncated,
-            escalation: env.escalation,
-            sessionContext: env.durability,
-            signal: env.signal,
+      const fence = fenceForEpoch(env.leaseEpoch);
+      const pushedShas = pushedCommits.map((commit) => commit.sha);
+      const sortedChangedFilePaths = [...changedFilePaths].toSorted();
+      const fingerprintForInventory = (threadsForRun: readonly BotFindingThread[]) =>
+        workOutputInputFingerprint({
+          workItemId: item.id,
+          headSha,
+          inventoryIds: threadsForRun.map((thread) => thread.rootCommentId),
+          objectionKeys: threadsForRun.flatMap((thread) =>
+            (thread.objections ?? []).map(
+              (objection) =>
+                `${thread.rootCommentId}:${objection.commentId}:${objection.updatedAt}`,
+            ),
+          ),
+          changedFilePaths: sortedChangedFilePaths,
+        });
+      const decodeForInventory =
+        (threadsForRun: readonly BotFindingThread[]) =>
+        (raw: unknown): SavedVerificationArtifact | null => {
+          const parsed = v.safeParse(verificationArtifactSchema, raw);
+          if (!parsed.success) return null;
+          const issues = validateVerificationVerdicts({
+            payload: parsed.output.payload,
+            inventory: threadsForRun.map((thread) => ({
+              threadRootCommentId: thread.rootCommentId,
+              hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
+              ...(thread.objections?.length ? { objections: thread.objections } : {}),
+            })),
+            pushedShas,
           });
-          if (!runResult.submitted || !runResult.payload) {
-            throw new AppError({
-              domain: "verification",
-              kind: "missing_submit",
-              message: "Verification run ended without submitVerification",
-            });
-          }
-          return { payload: runResult.payload, policyResult: groundedPolicy };
-        },
-      );
+          if (issues.length > 0) return null;
+          return {
+            payload: parsed.output.payload,
+            policyResult: parsed.output.policyResult,
+          };
+        };
 
-      const terminal = await checkCompletionGate();
-      if (terminal) return terminal;
-
-      const publish = await publishVerification({
-        pool,
-        workItemId: item.id,
-        resourceKey: item.resourceKey,
-        installationId: item.installationId,
-        prSurface,
-        owner: item.owner,
-        repo: item.repo,
-        prNumber: item.prNumber,
-        headSha,
-        inventory,
-        resolutionByRootCommentId,
-        payload: result.payload,
-        changedFilePaths,
-        changedFilePathsTruncated: compareFilesTruncated,
-        changedMembershipComplete,
-        policyResult: result.policyResult,
-        leaseEpoch: env.leaseEpoch,
-      });
-      await clearVerificationFailureSignal({
-        pool,
-        workItemId: item.id,
-        resourceKey: item.resourceKey,
-        prSurface,
-        headSha,
-        leaseEpoch: env.leaseEpoch,
-        boss,
-        installationId: item.installationId,
-      });
-
-      const degradation = new Set<VerificationDegradationReason>(publish.degradation);
-      if (resolutionDegraded) degradation.add("thread_resolution_degraded");
-      if (compareFilesTruncated) degradation.add("compare_files_truncated");
-      if (inventoryNarrowed) degradation.add("inventory_narrowed");
-      if (reviewCommentsTruncated) degradation.add("objection_detection_incomplete");
-      if (capped.deferred > 0) degradation.add("objection_answers_capped");
-      const reasons = [...degradation];
-      await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
-      const objectionFields = objectionCompletionFields({
-        presented: objectionCount(inventory),
-        answered: publish.objectionsAnswered ?? 0,
-        notObjection: publish.objectionsNotObjection ?? 0,
-        deferred: capped.deferred,
-        skippedIncomplete: objectionsSkippedIncomplete + (publish.objectionsSkippedIncomplete ?? 0),
-      });
-      const primaryReason = reasons[0];
-      if (primaryReason != null) {
-        logWarn("verification_publish_degraded", {
+      const publishSavedArtifact = async (
+        artifact: SavedVerificationArtifact,
+        publishThreads: readonly BotFindingThread[],
+        publishDeferred: number,
+        publishNarrowed: boolean,
+      ): Promise<DurableExecutionResult> => {
+        const publish = await publishVerification({
+          pool,
+          workItemId: item.id,
+          resourceKey: item.resourceKey,
+          installationId: item.installationId,
+          prSurface,
           owner: item.owner,
           repo: item.repo,
-          pr: item.prNumber,
-          resolutionStatus: resolutionResult.status,
-          inventoryCompleteness: findingInventory.completeness,
-          degradation: reasons,
+          prNumber: item.prNumber,
+          headSha,
+          inventory: publishThreads,
+          resolutionByRootCommentId,
+          payload: artifact.payload,
+          changedFilePaths,
+          changedFilePathsTruncated: compareFilesTruncated,
+          changedMembershipComplete,
+          policyResult: artifact.policyResult,
+          leaseEpoch: env.leaseEpoch,
         });
+        await clearVerificationFailureSignal({
+          pool,
+          workItemId: item.id,
+          resourceKey: item.resourceKey,
+          prSurface,
+          headSha,
+          leaseEpoch: env.leaseEpoch,
+          boss,
+          installationId: item.installationId,
+        });
+
+        const degradation = new Set<VerificationDegradationReason>(publish.degradation);
+        if (resolutionDegraded) degradation.add("thread_resolution_degraded");
+        if (compareFilesTruncated) degradation.add("compare_files_truncated");
+        if (publishNarrowed) degradation.add("inventory_narrowed");
+        if (reviewCommentsTruncated) degradation.add("objection_detection_incomplete");
+        if (publishDeferred > 0) degradation.add("objection_answers_capped");
+        const reasons = [...degradation];
+        await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
+        const objectionFields = objectionCompletionFields({
+          presented: objectionCount(publishThreads),
+          answered: publish.objectionsAnswered ?? 0,
+          notObjection: publish.objectionsNotObjection ?? 0,
+          deferred: publishDeferred,
+          skippedIncomplete:
+            objectionsSkippedIncomplete + (publish.objectionsSkippedIncomplete ?? 0),
+        });
+        const primaryReason = reasons[0];
+        if (primaryReason != null) {
+          logWarn("verification_publish_degraded", {
+            owner: item.owner,
+            repo: item.repo,
+            pr: item.prNumber,
+            resolutionStatus: resolutionResult.status,
+            inventoryCompleteness: findingInventory.completeness,
+            degradation: reasons,
+          });
+          return {
+            kind: "completed",
+            degradation: reasons,
+            completion: {
+              kind: "verification",
+              outcome: "degraded",
+              inventoryNarrowed: publishNarrowed,
+              durableDegradation: primaryReason,
+              ...objectionFields,
+            },
+          };
+        }
         return {
           kind: "completed",
-          degradation: reasons,
           completion: {
             kind: "verification",
-            outcome: "degraded",
-            inventoryNarrowed,
-            durableDegradation: primaryReason,
+            outcome: "published",
+            inventoryNarrowed: publishNarrowed,
             ...objectionFields,
           },
         };
-      }
-      return {
-        kind: "completed",
-        completion: {
-          kind: "verification",
-          outcome: "published",
-          inventoryNarrowed,
-          ...objectionFields,
-        },
       };
+
+      if (inventoryNarrowed) {
+        const fullCapped = capObjectionAnswers(orderedThreads);
+        const fullSaved = await loadValidatedWorkOutputArtifact({
+          client: pool,
+          workItemId: item.id,
+          artifactKind: "verification_payload",
+          headSha,
+          inputFingerprint: fingerprintForInventory(fullCapped.threads),
+          fence,
+          decode: decodeForInventory(fullCapped.threads),
+        });
+        if (fullSaved != null) {
+          const terminal = await checkCompletionGate();
+          if (terminal) return terminal;
+          logInfo("work_output_artifact_reused", {
+            workItemId: item.id,
+            artifactKind: "verification_payload",
+            headSha,
+            attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+          });
+          const publishedFull = await publishSavedArtifact(
+            fullSaved,
+            fullCapped.threads,
+            fullCapped.deferred,
+            false,
+          );
+          await cleanupWorkOutputArtifactBestEffort({
+            client: pool,
+            workItemId: item.id,
+            artifactKind: "verification_payload",
+            fence,
+          });
+          return publishedFull;
+        }
+      }
+
+      const inputFingerprint = fingerprintForInventory(inventory);
+
+      return runSaveThenPublish<SavedVerificationArtifact, DurableExecutionResult>({
+        client: pool,
+        workItemId: item.id,
+        artifactKind: "verification_payload",
+        headSha,
+        inputFingerprint,
+        fence,
+        attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+        decode: decodeForInventory(inventory),
+        checkFreshness: async () => {
+          const terminal = await checkCompletionGate();
+          return terminal ? { ok: false, result: terminal } : { ok: true };
+        },
+        produce: async () =>
+          env.withAdmittedRepositoryView(
+            {
+              repositorySizeKb: payload.repositorySizeKb,
+              prFiles,
+              ...(baseSha ? { baseSha } : {}),
+            },
+            async (view) => {
+              const snapshot = view.workspace.policySnapshot;
+              const policyResult =
+                snapshot.kind === "ok"
+                  ? await loadRepoPolicy(
+                      snapshot.files
+                        .filter((file) => file.path.endsWith(".mdc"))
+                        .map((file) => ({ path: file.path, body: file.body })),
+                      MAX_REPO_POLICY_BYTES,
+                    )
+                  : { kind: "absent" as const };
+              if (baseSha == null || snapshot.kind === "unavailable") {
+                logWarn("verification_repo_policy_unavailable", {
+                  owner: item.owner,
+                  repo: item.repo,
+                  pr: item.prNumber,
+                  reason: snapshot.kind === "unavailable" ? snapshot.reason : "missing_base_sha",
+                });
+              }
+              const groundedPolicy =
+                snapshot.kind === "ok" ? policyResult : { kind: "absent" as const };
+              const prFilePatches = new Map<string, string>();
+              for (const file of prFiles.files) {
+                if (typeof file.patch === "string" && file.patch.length > 0) {
+                  prFilePatches.set(file.filename, file.patch);
+                }
+              }
+              const runResult = await runVerification({
+                cfg,
+                owner: item.owner,
+                repo: item.repo,
+                prNumber: item.prNumber,
+                headSha,
+                workspace: view.workspace,
+                inventory,
+                pushedCommits,
+                discussion,
+                prFilePatches,
+                compareFilesTruncated,
+                escalation: env.escalation,
+                sessionContext: env.durability,
+                signal: env.signal,
+              });
+              if (!runResult.submitted || !runResult.payload) {
+                throw new AppError({
+                  domain: "verification",
+                  kind: "missing_submit",
+                  message: "Verification run ended without submitVerification",
+                });
+              }
+              return {
+                kind: "output" as const,
+                output: { payload: runResult.payload, policyResult: groundedPolicy },
+              };
+            },
+          ),
+        publish: async (artifact) =>
+          publishSavedArtifact(artifact, inventory, capped.deferred, inventoryNarrowed),
+      });
     },
     onTerminalFailure: async (item, prSurface, _error, leaseEpoch) => {
       if (!prSurface) return;

@@ -26,6 +26,7 @@ npm run check:spock
 | `spec/finding_lifecycle.spock`        | Review finding lifecycle, blocking conclusion, and inventory completeness                      | `safe`, `bug_post_on_incomplete`                                              |
 | `spec/evidence_ledger.spock`          | Review evidence line-range coverage and atomic descriptor revalidation                         | `safe`, `bug_unatomized_revalidation`                                         |
 | `spec/review_verdict.spock`           | Own-verdict coverage outcomes and GitHub check, commit status, and review event surfaces       | `safe`, `bug_approve_on_partial`                                              |
+| `spec/save_then_publish.spock`        | Uniform save-then-publish artifact reuse, head-SHA staleness, and lease-epoch fencing          | `safe`, `bug_stale_head_publish`, `bug_stale_epoch_publish`                   |
 
 Each behavioural spec includes at least one negative `expect = invariant(...)` model. That model checks that weakening a protocol guard produces a real counterexample. `spec/pr_actor_lease_proof.spock` is the unbounded proof, not a negative model.
 

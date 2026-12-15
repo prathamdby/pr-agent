@@ -358,11 +358,16 @@ before new output admission; optional cleanup cannot invalidate proven completio
 
 Recovery runs on every review that can bind a base commit. Upgrade web and worker together so a denied thread and a recovered publish are handled the same way. A timeout or a rate limit is unknown access, not a missing grant.
 
-Postgres does not keep review briefs, reports, or transcripts. Workers do not
-read or write `review_run_artifacts`. A retry starts in memory. A configured
-PostHog project still keeps credential-redacted prompts and tool arguments.
-An empty `POSTHOG_PROJECT_TOKEN` sends nothing. Ordinary work events stay
-metadata.
+Postgres does not keep review briefs, specialist reports, or session
+transcripts. Workers do not read or write `review_run_artifacts`. Before GitHub
+delivery, `ask`, `description`, `verification`, and `review` persist their
+validated, secret-redacted publication output in `work_output_artifacts`
+(migration 048) bound to work item, head SHA, input fingerprint, and lease
+epoch so pre-acceptance delivery retries resend without rerunning the model.
+Rows are deleted after publication completes and cascade with
+`agent_work_items` retention. A configured PostHog project still keeps
+credential-redacted prompts and tool arguments. An empty
+`POSTHOG_PROJECT_TOKEN` sends nothing. Ordinary work events stay metadata.
 
 Rollback deploys the previous release and keeps the tables. Do not reset
 accepted intents. A lost lease epoch stops writes and publication. Leftover

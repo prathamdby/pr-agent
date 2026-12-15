@@ -8,6 +8,7 @@ import { findingLifecycleTarget } from "./targets/findingLifecycle.ts";
 import { operationIntentTarget } from "./targets/operationIntent.ts";
 import { rateLimitCircuitTarget } from "./targets/rateLimitCircuit.ts";
 import { reviewVerdictTarget } from "./targets/reviewVerdict.ts";
+import { saveThenPublishTarget } from "./targets/saveThenPublish.ts";
 import { viewCacheTarget } from "./targets/viewCache.ts";
 import type { FuzzTarget } from "./types.ts";
 
@@ -17,6 +18,7 @@ const ALL_TARGETS: readonly FuzzTarget[] = [
   evidenceLedgerTarget,
   findingLifecycleTarget,
   operationIntentTarget,
+  saveThenPublishTarget,
   viewCacheTarget,
   reviewVerdictTarget,
   diffIndexTarget,

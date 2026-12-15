@@ -1,0 +1,185 @@
+// Formal model of the durable save-then-publish stage
+// (src/agentWork/saveThenPublish.ts, src/agentWork/workOutputArtifactRepository.ts).
+
+type Head =
+    | H1
+    | H2
+
+const ALLOW_STALE_HEAD_PUBLISH: Bool;
+const ALLOW_STALE_EPOCH_PUBLISH: Bool;
+
+struct State {
+    current_head: Head,
+    live_epoch: 1..=2,
+    artifact_present: Bool,
+    artifact_head: Head,
+    artifact_epoch: 0..=2,
+    artifact_valid: Bool,
+    published: Bool,
+    stale_head_published: Bool,
+    stale_epoch_published: Bool,
+    invalid_published: Bool,
+    model_runs_on_current_valid_artifact: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            current_head: H1,
+            live_epoch: 1,
+            artifact_present: false,
+            artifact_head: H1,
+            artifact_epoch: 0,
+            artifact_valid: true,
+            published: false,
+            stale_head_published: false,
+            stale_epoch_published: false,
+            invalid_published: false,
+            model_runs_on_current_valid_artifact: 0,
+        }
+    }
+
+    // Active worker runs the model and saves a validated artifact when no valid artifact exists for current_head.
+    action produce_and_save(self, worker_epoch: 1..=2) -> State {
+        require !self.published;
+        require worker_epoch == self.live_epoch;
+        require !self.artifact_present
+        || self.artifact_head != self.current_head
+        || !self.artifact_valid;
+        require self.artifact_epoch <= worker_epoch;
+        Self {
+            ..self,
+            artifact_present: true,
+            artifact_head: self.current_head,
+            artifact_epoch: worker_epoch,
+            artifact_valid: true,
+            model_runs_on_current_valid_artifact: 1,
+        }
+    }
+
+    // Active worker retries publication from saved artifact and hits a pre-acceptance transient failure.
+    // Artifact remains saved; model is not rerun.
+    action publish_transient_fail(self, worker_epoch: 1..=2) -> State {
+        require !self.published;
+        require worker_epoch == self.live_epoch;
+        require self.artifact_present;
+        require self.artifact_head == self.current_head;
+        require self.artifact_valid;
+        require self.artifact_epoch <= worker_epoch;
+        Self { ..self }
+    }
+
+    // Worker publishes saved artifact and cleans it up.
+    action publish_and_cleanup(self, worker_epoch: 1..=2) -> State {
+        require !self.published;
+        require self.artifact_present;
+        require self.artifact_valid;
+        require worker_epoch == self.live_epoch || ALLOW_STALE_EPOCH_PUBLISH;
+        require self.artifact_head == self.current_head || ALLOW_STALE_HEAD_PUBLISH;
+        let stale_head = self.artifact_head != self.current_head;
+        let stale_epoch = worker_epoch != self.live_epoch || self.artifact_epoch > worker_epoch;
+        Self {
+            ..self,
+            published: true,
+            artifact_present: false,
+            stale_head_published: self.stale_head_published || stale_head,
+            stale_epoch_published: self.stale_epoch_published || stale_epoch,
+        }
+    }
+
+    // PR head moves from H1 to H2, invalidating any H1 artifact.
+    action advance_head(self) -> State {
+        require !self.published;
+        require self.current_head == H1;
+        Self {
+            ..self,
+            current_head: H2,
+            model_runs_on_current_valid_artifact: 0,
+        }
+    }
+
+    // Lease expires and a replacement worker acquires epoch 2.
+    action lease_takeover(self) -> State {
+        require !self.published;
+        require self.live_epoch == 1;
+        Self {
+            ..self,
+            live_epoch: 2,
+        }
+    }
+
+    // Stored artifact fails integrity hash or schema decode check.
+    action corrupt_artifact(self) -> State {
+        require !self.published;
+        require self.artifact_present;
+        require self.artifact_valid;
+        Self {
+            ..self,
+            artifact_valid: false,
+            model_runs_on_current_valid_artifact: 0,
+        }
+    }
+
+    fn no_stale_head_publish(self) -> Bool {
+        !self.stale_head_published
+    }
+
+    fn no_stale_epoch_publish(self) -> Bool {
+        !self.stale_epoch_published
+    }
+
+    fn no_invalid_artifact_publish(self) -> Bool {
+        !self.invalid_published
+    }
+
+    fn at_most_one_model_run_per_valid_artifact(self) -> Bool {
+        self.model_runs_on_current_valid_artifact <= 1
+    }
+
+    fn cleanup_on_publish(self) -> Bool {
+        !self.published || !self.artifact_present
+    }
+
+    action next(self) -> State {
+        any {
+            self.produce_and_save(1),
+            self.produce_and_save(2),
+            self.publish_transient_fail(1),
+            self.publish_transient_fail(2),
+            self.publish_and_cleanup(1),
+            self.publish_and_cleanup(2),
+            self.advance_head(),
+            self.lease_takeover(),
+            self.corrupt_artifact(),
+        }
+    }
+}
+
+model safe {
+    const ALLOW_STALE_HEAD_PUBLISH = false;
+    const ALLOW_STALE_EPOCH_PUBLISH = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_stale_head_publish,
+        State::no_stale_epoch_publish,
+        State::no_invalid_artifact_publish,
+        State::at_most_one_model_run_per_valid_artifact,
+        State::cleanup_on_publish,
+    ];
+    deadlock = false;
+}
+
+model bug_stale_head_publish {
+    ..safe;
+    const ALLOW_STALE_HEAD_PUBLISH = true;
+    invariants = [State::no_stale_head_publish];
+    expect = invariant(State::no_stale_head_publish);
+}
+
+model bug_stale_epoch_publish {
+    ..safe;
+    const ALLOW_STALE_EPOCH_PUBLISH = true;
+    invariants = [State::no_stale_epoch_publish];
+    expect = invariant(State::no_stale_epoch_publish);
+}

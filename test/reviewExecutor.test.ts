@@ -144,6 +144,16 @@ vi.mock("../src/review/publish/reviewPublish.ts", async (importOriginal) => {
   };
 });
 
+vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/agentWork/workOutputArtifactRepository.ts")>();
+  return {
+    ...actual,
+    saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+  };
+});
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/prActorLease.ts")>()),
   isPrActorLeaseHeld: vi.fn().mockResolvedValue(true),

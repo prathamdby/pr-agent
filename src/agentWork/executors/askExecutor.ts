@@ -1,4 +1,10 @@
+import * as v from "valibot";
 import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
+import {
+  cleanupWorkOutputArtifactBestEffort,
+  runSaveThenPublish,
+  workOutputInputFingerprint,
+} from "../saveThenPublish.ts";
 import type { BotIdentity } from "../../github/appAuth.ts";
 import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
@@ -388,6 +394,10 @@ async function publishNewAskReply(params: {
   } satisfies DurableExecutionResult;
 }
 
+const askArtifactSchema = v.strictObject({
+  answer: v.pipe(v.string(), v.minLength(1)),
+});
+
 export function createAskWorkExecution({
   cfg,
   pool,
@@ -407,7 +417,14 @@ export function createAskWorkExecution({
             reviewLens: ASK_PUBLISH_LENS,
           }).completed("ask_reply"),
         );
+      const fence = fenceForEpoch(env.leaseEpoch);
       if (await askReplyPublished()) {
+        await cleanupWorkOutputArtifactBestEffort({
+          client: pool,
+          workItemId: item.id,
+          artifactKind: "ask_reply",
+          fence,
+        });
         return { kind: "completed" };
       }
 
@@ -424,6 +441,12 @@ export function createAskWorkExecution({
           commentId: recoveredReply.commentId,
           targetKind: recoveredReply.targetKind,
           leaseEpoch: env.leaseEpoch,
+        });
+        await cleanupWorkOutputArtifactBestEffort({
+          client: pool,
+          workItemId: item.id,
+          artifactKind: "ask_reply",
+          fence,
         });
         if (status === "degraded") {
           return {
@@ -459,51 +482,80 @@ export function createAskWorkExecution({
         };
       }
 
-      return env.withAdmittedRepositoryView(
-        {
-          repositorySizeKb: payload.repositorySizeKb,
-          includePolicySnapshot: false,
+      const inputFingerprint = workOutputInputFingerprint({
+        workItemId: item.id,
+        headSha,
+        commentId: payload.commentId,
+        replyTarget: payload.replyTarget,
+      });
+
+      return runSaveThenPublish({
+        client: pool,
+        workItemId: item.id,
+        artifactKind: "ask_reply",
+        headSha,
+        inputFingerprint,
+        fence,
+        attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+        decode: (raw) => {
+          const parsed = v.safeParse(askArtifactSchema, raw);
+          if (!parsed.success) return null;
+          return { answer: sanitizeAskAnswerText(parsed.output.answer) };
         },
-        async (repositoryView) => {
-          const discussion = await loadPullRequestDiscussion(prSurface);
-          const executionId = createAskExecutionId();
-          const result = await runAskRun({
-            cfg,
-            prSurface,
-            owner: item.owner,
-            repo: item.repo,
-            prNumber: item.prNumber,
-            headSha,
-            question: payload.question,
-            replyTarget: payload.replyTarget,
-            codeAnchor: payload.codeAnchor,
-            discussion,
-            discussionTrigger:
-              payload.replyTarget.kind === "inlineReviewThread"
-                ? { kind: "inline", commentId: payload.replyTarget.inReplyToCommentId }
-                : { kind: "conversation", commentId: payload.commentId },
-            cwd: repositoryView.agentCwd,
-            workspace: repositoryView.workspace,
-            sessionContext: env.durability,
-            pool,
-            signal: env.signal,
-          });
-          await recordAskProviderUsage(pool, {
-            workItemId: item.id,
-            executionId,
-            usage: result.usage,
-          });
-          if (await askReplyPublished()) return { kind: "completed" };
+        produce: async () =>
+          env.withAdmittedRepositoryView(
+            {
+              repositorySizeKb: payload.repositorySizeKb,
+              includePolicySnapshot: false,
+            },
+            async (repositoryView) => {
+              const discussion = await loadPullRequestDiscussion(prSurface);
+              const executionId = createAskExecutionId();
+              const result = await runAskRun({
+                cfg,
+                prSurface,
+                owner: item.owner,
+                repo: item.repo,
+                prNumber: item.prNumber,
+                headSha,
+                question: payload.question,
+                replyTarget: payload.replyTarget,
+                codeAnchor: payload.codeAnchor,
+                discussion,
+                discussionTrigger:
+                  payload.replyTarget.kind === "inlineReviewThread"
+                    ? { kind: "inline", commentId: payload.replyTarget.inReplyToCommentId }
+                    : { kind: "conversation", commentId: payload.commentId },
+                cwd: repositoryView.agentCwd,
+                workspace: repositoryView.workspace,
+                sessionContext: env.durability,
+                pool,
+                signal: env.signal,
+              });
+              await recordAskProviderUsage(pool, {
+                workItemId: item.id,
+                executionId,
+                usage: result.usage,
+              });
+              return {
+                kind: "output" as const,
+                output: { answer: sanitizeAskAnswerText(result.answer) },
+              };
+            },
+          ),
+        publish: async (output, meta) => {
+          if (meta.fromArtifact) await env.beginAttempt();
+          if (await askReplyPublished()) return { kind: "completed" as const };
           return publishNewAskReply({
             getBotIdentity,
             pool,
             prSurface,
             item,
-            answer: result.answer,
+            answer: output.answer,
             leaseEpoch: env.leaseEpoch,
           });
         },
-      );
+      });
     },
     onTerminalFailure: async (item, prSurface) => {
       if (!prSurface) return;

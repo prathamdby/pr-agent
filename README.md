@@ -393,12 +393,18 @@ Agent sessions keep computation in memory. Retries start fresh sessions; saved
 work and publication evidence still protect recovery. Unused encrypted session
 snapshots and phase checkpoints are removed by migration 036.
 
-Review retries restart in memory. GitHub writes are reconciled from publish
-records and operation intents. Postgres does not keep review briefs, reports,
-or transcripts. Workers do not read or write the historical
-`review_run_artifacts` table from migration 037. Work-item retention still
-cascades leftover rows. Disabling scheduled retention leaves those rows. A
-configured PostHog project still keeps credential-redacted prompts and tool
+Agent sessions keep computation in memory and reconcile GitHub writes from
+publish records and operation intents. Postgres does not keep review briefs,
+specialist reports, or session transcripts. Before GitHub delivery, `ask`,
+`description`, `verification`, and `review` temporarily persist their validated,
+secret-redacted publication payload in `work_output_artifacts` (migration 048,
+bound to work item, head SHA, input fingerprint, and lease epoch, capped at
+1 MiB) so transient pre-acceptance delivery failures resend without rerunning
+the model. Rows are deleted after publication completes, and any leftover rows
+cascade with `agent_work_items` retention. Workers do not read or write the
+historical `review_run_artifacts` table from migration 037; work-item retention
+still cascades leftover rows. Disabling scheduled retention leaves those rows.
+A configured PostHog project still keeps credential-redacted prompts and tool
 arguments. Leave `POSTHOG_PROJECT_TOKEN` empty and nothing is sent.
 
 | Topic         | Rule                                                                                                                              |

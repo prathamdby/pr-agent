@@ -67,6 +67,7 @@ const EXPECTED_MIGRATIONS = [
   "045_source_qualified_ci_facts.sql",
   "046_relight_unknown_ci_rollup.sql",
   "047_ci_state_checks_trigger_scope.sql",
+  "048_work_output_artifacts.sql",
 ].toSorted();
 
 function migrationFilesOnDisk(): string[] {

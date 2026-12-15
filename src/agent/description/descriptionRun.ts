@@ -1,16 +1,8 @@
 import type { AssistantMessage, Tool as PiTool } from "@earendil-works/pi-ai";
-import * as v from "valibot";
-import {
-  descriptionPrBodyOperationKey,
-  operationIntentMarker,
-  publishOnce,
-  type OperationIntentContext,
-} from "../../agentWork/publishOnce.ts";
+import { type OperationIntentContext } from "../../agentWork/publishOnce.ts";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
-import { fenceForEpoch } from "../../agentWork/writeFence.ts";
 import { AppError } from "../../errors/appError.ts";
 import { logDebug, logInfo } from "../../evlog.ts";
-import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import {
   buildDescriptionUserContent,
@@ -22,7 +14,6 @@ import {
 import type { LocalPrWorkspace } from "../../prWorkspace/localPrWorkspace.ts";
 import {
   DESCRIPTION_PRE_SUBMIT_NUDGE_ROUNDS,
-  DESCRIPTION_PUBLISH_LENS,
   DESCRIPTION_VALIDATION_REPAIR_ROUNDS,
   MAX_TOOL_ROUNDS_DESCRIBE,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,
@@ -37,10 +28,10 @@ import {
 } from "../runtime/featureSession.ts";
 import { parseToolInput, toToolParameters } from "../tools/toolHelpers.ts";
 import { buildWorkspaceTools } from "../tools/workspaceToolset.ts";
+import { publishDescriptionPayload } from "./descriptionPublish.ts";
 import {
   enforceDescriptionVisualPayload,
   formatDescriptionVisualValidationError,
-  planDescriptionPublish,
   validateDescriptionVisuals,
 } from "./descriptionRender.ts";
 import {
@@ -50,23 +41,25 @@ import {
   enforceDescriptionTitle,
   resolveDescriptionWritingPolicy,
   type DescriptionMapMode,
+  type DescriptionPayload,
 } from "./descriptionSchema.ts";
-
-const descriptionPublishResultSchema = v.object({
-  prNumber: v.number(),
-  bodyUpdated: v.boolean(),
-  titleUpdated: v.optional(v.boolean()),
-});
-type DescriptionPublishResult = Readonly<v.InferOutput<typeof descriptionPublishResultSchema>>;
 
 export type SubmitDescriptionState = {
   published: boolean;
+  submitted: boolean;
+  payload: DescriptionPayload | null;
   lastValidationError: string | null;
   publishSuperseded: boolean;
 };
 
 export function createSubmitDescriptionState(): SubmitDescriptionState {
-  return { published: false, lastValidationError: null, publishSuperseded: false };
+  return {
+    published: false,
+    submitted: false,
+    payload: null,
+    lastValidationError: null,
+    publishSuperseded: false,
+  };
 }
 
 const SUBMIT_DESCRIPTION_DESCRIPTION = [
@@ -91,6 +84,7 @@ export function buildSubmitDescriptionTool(params: {
   shouldAbortPublish?: () => Promise<boolean>;
   recordPublishStep?: (detail?: Record<string, unknown>) => Promise<void>;
   operationIntent?: OperationIntentContext;
+  deferPublish?: boolean;
 }): { piTool: PiTool; executor: AgentRunnerToolExecutor } {
   const piTool: PiTool = {
     name: "submitDescription",
@@ -99,7 +93,7 @@ export function buildSubmitDescriptionTool(params: {
   };
 
   const executor: AgentRunnerToolExecutor = async (args) => {
-    if (params.state.published) {
+    if (params.state.published || params.state.submitted) {
       logDebug("description_submit_duplicate_ignored", {
         owner: params.owner,
         repo: params.repo,
@@ -164,83 +158,25 @@ export function buildSubmitDescriptionTool(params: {
       });
     }
     params.state.lastValidationError = null;
+    params.state.payload = payload;
+    params.state.submitted = true;
+    if (params.deferPublish) {
+      return { ok: true, submitted: true };
+    }
 
-    const intent = params.operationIntent;
-    const operationKey = intent == null ? null : descriptionPrBodyOperationKey(intent.resourceKey);
-    const operationMarker =
-      intent == null || operationKey == null
-        ? null
-        : operationIntentMarker(operationKey, intent.workItemId);
-    const publish = async (): Promise<DescriptionPublishResult> => {
-      const { pullRequest } = await params.prSurface.getHead();
-      const plan = planDescriptionPublish({
-        cfg: params.cfg,
-        pullRequest,
-        resource: { owner: params.owner, repo: params.repo, prNumber: params.prNumber },
-        payload,
-        operationMarker: operationMarker ?? undefined,
-      });
-      if (plan.titleUpdated || plan.bodyUpdated) {
-        await params.prSurface.updatePullRequest(
-          { title: plan.title, body: plan.body },
-          operationMarker ?? undefined,
-        );
-      }
-      return {
-        prNumber: params.prNumber,
-        titleUpdated: plan.titleUpdated,
-        bodyUpdated: plan.bodyUpdated,
-      };
-    };
-
-    const result =
-      intent == null
-        ? await publish()
-        : await publishOnce<DescriptionPublishResult>({
-            decodeResult: (value) => {
-              v.assert(descriptionPublishResultSchema, value);
-              return value;
-            },
-            fence: fenceForEpoch(intent.leaseEpoch),
-            client: intent.client,
-            workItemId: intent.workItemId,
-            operationKey: operationKey ?? descriptionPrBodyOperationKey(intent.resourceKey),
-            mutationKind: "github.pr_body",
-            leaseEpoch: intent.leaseEpoch,
-            detail: {
-              step: "pr_body",
-              resourceKey: intent.resourceKey,
-              reviewLens: DESCRIPTION_PUBLISH_LENS,
-              ...(operationMarker == null ? {} : { operationMarker }),
-            },
-            recover: async () => {
-              const { pullRequest } = await params.prSurface.getHead();
-              return pullRequest.body?.includes(operationMarker ?? "\u0000")
-                ? {
-                    kind: "reconciled" as const,
-                    value: { prNumber: params.prNumber, bodyUpdated: true },
-                  }
-                : { kind: "absent" as const };
-            },
-            isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
-            mutate: publish,
-          });
-
-    params.state.published = true;
-    logInfo("description_published", {
+    const result = await publishDescriptionPayload({
+      cfg: params.cfg,
+      prSurface: params.prSurface,
       owner: params.owner,
       repo: params.repo,
-      pr: params.prNumber,
-      titleUpdated: result.titleUpdated,
-      bodyUpdated: result.bodyUpdated,
+      prNumber: params.prNumber,
+      payload,
       mapMode: params.mapMode,
-      mapEntries: payload.prFiles?.length ?? 0,
-      visualCount: payload.visuals?.length ?? 0,
+      recordPublishStep: params.recordPublishStep,
+      operationIntent: params.operationIntent,
     });
-    await params.recordPublishStep?.({
-      titleUpdated: result.titleUpdated,
-      bodyUpdated: result.bodyUpdated,
-    });
+
+    params.state.published = true;
     return { ok: true, ...result };
   };
 
@@ -251,6 +187,8 @@ export type DescriptionRunResult = {
   lastAssistant: AssistantMessage;
   published: boolean;
   publishSuperseded: boolean;
+  payload?: DescriptionPayload;
+  mapMode?: DescriptionMapMode;
   lastEnd?: TurnEnd;
   validationFailed?: true;
 };
@@ -268,6 +206,7 @@ export async function runFullPrDescription(params: {
   shouldAbortPublish?: () => Promise<boolean>;
   recordPublishStep?: (detail?: Record<string, unknown>) => Promise<void>;
   operationIntent?: OperationIntentContext;
+  deferPublish?: boolean;
   sessionContext?: FeatureSessionContext;
   escalation?: EscalationPlan;
   signal?: AbortSignal;
@@ -290,6 +229,7 @@ export async function runFullPrDescription(params: {
       shouldAbortPublish: params.shouldAbortPublish,
       recordPublishStep: params.recordPublishStep,
       operationIntent: params.operationIntent,
+      deferPublish: params.deferPublish,
     });
   let submitBundle = buildSubmit();
   const executors: Record<string, AgentRunnerToolExecutor> = {
@@ -300,7 +240,8 @@ export async function runFullPrDescription(params: {
   const { lastText, lastEnd } = await runFeatureAgent(
     {
       state: submitState,
-      shouldContinue: () => !submitState.published && !submitState.publishSuperseded,
+      shouldContinue: () =>
+        !submitState.published && !submitState.submitted && !submitState.publishSuperseded,
       userContent: buildDescriptionUserContent({
         owner,
         repo,
@@ -355,6 +296,9 @@ export async function runFullPrDescription(params: {
     lastAssistant: assistantFromText(cfg, lastText, cfg.models.provider),
     published: submitState.published,
     publishSuperseded: submitState.publishSuperseded,
+    ...(submitState.payload == null
+      ? {}
+      : { payload: submitState.payload, mapMode: policy.mapMode }),
     ...(lastEnd === undefined ? {} : { lastEnd }),
     ...(submitState.lastValidationError == null ? {} : { validationFailed: true }),
   };

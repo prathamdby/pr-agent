@@ -237,6 +237,28 @@ function checkAnchors() {
     "if (startLine > endLine) return [];",
     "if (!excluded || excluded.length === 0)",
   ]);
+
+  const artifactRepo = readRepo("src/agentWork/workOutputArtifactRepository.ts");
+  const saveArtifact = sliceExport(artifactRepo, "export async function saveWorkOutputArtifact");
+  requireIncludes("saveWorkOutputArtifact", saveArtifact, "fencedWrite(");
+  requireIncludes(
+    "saveWorkOutputArtifact",
+    saveArtifact,
+    "work_output_artifacts.lease_epoch <= EXCLUDED.lease_epoch",
+  );
+  const getArtifact = sliceExport(artifactRepo, "export async function getWorkOutputArtifact");
+  requireIncludes("getWorkOutputArtifact", getArtifact, "assertPrActorLeaseHeld(");
+  requireIncludes("getWorkOutputArtifact", getArtifact, "mapped.leaseEpoch > leaseEpoch");
+
+  const saveThenPublish = readRepo("src/agentWork/saveThenPublish.ts");
+  const runStp = sliceExport(saveThenPublish, "export async function runSaveThenPublish");
+  requireOrder("runSaveThenPublish", runStp, [
+    "loadValidatedWorkOutputArtifact(",
+    "params.produce()",
+    "store.saveWorkOutputArtifact(",
+    "params.publish(",
+    "cleanupWorkOutputArtifactBestEffort(",
+  ]);
 }
 
 function resolveSpockBin() {
