@@ -48,7 +48,7 @@ The files to edit when you add a setting are in [Development](development.md#add
 ## Tuning
 
 `REVIEW_RECOVERY_ENABLED` is not a setting. A process that still has the name
-in its environment boots, and the name is not read. Review retries restart cleanly in memory and reconcile GitHub writes from `publish_records` and `operation_intents`. Workers no longer read or write the historical `review_run_artifacts` table from migration 037; work-item retention still cascades any leftover rows. See [rollout](operations.md#review-reliability-rollout).
+in its environment boots, and the name is not read. Retries reconcile GitHub writes from `publish_records` and `operation_intents`, and `ask`, `description`, `verification`, and `review` resend validated outputs saved in `work_output_artifacts` (migration 048) when a transient pre-acceptance delivery failure retries on the same head SHA. Rows are deleted after publication completes and cascade with work-item retention. Workers no longer read or write the historical `review_run_artifacts` table from migration 037; work-item retention still cascades any leftover rows. See [rollout](operations.md#review-reliability-rollout).
 
 `REVIEW_TESTS_EVIDENCE` defaults to `false`. Set it to `true` or `false`. Empty uses the default. `1`, `yes`, and `TRUE` fail startup with `config.invalid_enum`. It is not a `FEATURE_*` mode. `true` makes a tests coverage gap name files that specialist opened. Path checks apply either way. A sensitive path is rejected even when the pull request changes it.
 

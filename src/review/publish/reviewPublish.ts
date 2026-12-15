@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import type { PgBoss } from "pg-boss";
 import * as v from "valibot";
+import type { ReviewCoverage } from "../orchestrator/orchestratorTypes.ts";
+import type { ReviewPayload } from "../reviewSchema.ts";
 import { safeEmitPublishEvent, type AgentEventsContext } from "../../agent/runtime/agentEvents.ts";
 import { createFeaturePiSession } from "../../agent/runtime/featureSession.ts";
 import {
@@ -707,6 +709,12 @@ export type ReviewPublishSession = {
   readonly resolveProgressCommentUrl: () => Promise<string | undefined>;
   readonly stopReason: () => Promise<PublishStopReason | undefined>;
   readonly policyAlert?: string;
+  readonly saveSummaryArtifact?: (input: {
+    readonly payload: ReviewPayload;
+    readonly ledger: FindingLedger;
+    readonly coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>;
+    readonly policyAlert?: string;
+  }) => Promise<void>;
 };
 
 export type ReviewPublishSessionInput = {
@@ -732,6 +740,7 @@ export type ReviewPublishSessionInput = {
   readonly shouldAbortPublish?: () => Promise<boolean>;
   readonly publishAbortState?: { readonly staleHead?: boolean };
   readonly policyAlert?: string;
+  readonly saveSummaryArtifact?: ReviewPublishSession["saveSummaryArtifact"];
 };
 
 export function createReviewPublishSession(input: ReviewPublishSessionInput): ReviewPublishSession {
@@ -767,6 +776,9 @@ export function createReviewPublishSession(input: ReviewPublishSessionInput): Re
         : undefined,
     resolveProgressCommentUrl: input.resolveProgressCommentUrl ?? (async () => undefined),
     policyAlert: input.policyAlert,
+    ...(input.saveSummaryArtifact === undefined
+      ? {}
+      : { saveSummaryArtifact: input.saveSummaryArtifact }),
     stopReason: async () => {
       if (!((await input.shouldAbortPublish?.()) ?? false)) return undefined;
       return input.publishAbortState?.staleHead === true ? "stale_head" : "superseded";

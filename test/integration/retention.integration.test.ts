@@ -111,6 +111,27 @@ describe.skipIf(!hasDatabase)("retention (integration)", () => {
     ).toEqual([{ work_item_id: fresh }]);
   });
 
+  it("cascades an aged work item's work_output_artifacts row and keeps the fresh row", async () => {
+    const aged = await insertWorkItem("completed", daysAgo(60));
+    const fresh = await insertWorkItem("completed", daysAgo(1));
+    await pool.query(
+      `INSERT INTO work_output_artifacts
+         (work_item_id, artifact_kind, head_sha, input_fingerprint, payload_hash, envelope, attempt_count)
+       VALUES ($1, 'ask_reply', repeat('a', 40), repeat('a', 64), repeat('b', 64), '{"answer":"old"}', 1),
+              ($2, 'ask_reply', repeat('a', 40), repeat('a', 64), repeat('b', 64), '{"answer":"new"}', 1)`,
+      [aged, fresh],
+    );
+    await runRetention(pool, RETENTION);
+    expect(
+      (
+        await pool.query(
+          "SELECT work_item_id FROM work_output_artifacts WHERE work_item_id = ANY($1::uuid[])",
+          [[aged, fresh]],
+        )
+      ).rows,
+    ).toEqual([{ work_item_id: fresh }]);
+  });
+
   it("deletes aged webhook events but keeps fresh ones", async () => {
     const agedId = randomUUID();
     const freshId = randomUUID();

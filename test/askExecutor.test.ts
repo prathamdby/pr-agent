@@ -91,6 +91,16 @@ vi.mock("../src/evlog.ts", async (importOriginal) => ({
   logWarn: vi.fn(),
 }));
 
+vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/agentWork/workOutputArtifactRepository.ts")>();
+  return {
+    ...actual,
+    saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+  };
+});
 vi.mock("../src/agentWork/askQuota.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/askQuota.ts")>()),
   recordAskProviderUsage: mocks.recordAskProviderUsage,

@@ -98,6 +98,14 @@ export async function publishReviewSummaryOnly(
       context: { failedSpecialists: coverage.failed },
     });
   }
+  if (session.saveSummaryArtifact) {
+    await session.saveSummaryArtifact({
+      payload: input.payload,
+      ledger: input.ledger,
+      coverage,
+      ...(session.policyAlert === undefined ? {} : { policyAlert: session.policyAlert }),
+    });
+  }
   const duplicates = await session.duplicateCleanup.clean(session);
   const findingView = buildFindingView(
     session.findingInventory,

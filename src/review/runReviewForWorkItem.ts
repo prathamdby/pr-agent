@@ -3,6 +3,7 @@ import type { Pool } from "pg";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
 import { prBodyHasDescriptionReviewMap } from "../agent/description/descriptionRender.ts";
 import { resolveAgentEventsContext, safeEmitCoverageEvent } from "../agent/runtime/agentEvents.ts";
+import { assistantFromText } from "../agent/runtime/featureSession.ts";
 import {
   openRunRateLimitCircuit,
   type createFeaturePiSession,
@@ -75,9 +76,22 @@ import {
   buildReviewPreflightMetadataFromPullRequestFiles,
 } from "./placement.ts";
 import {
+  cleanupWorkOutputArtifactBestEffort,
+  loadValidatedWorkOutputArtifact,
+  postgresWorkOutputArtifactStore,
+} from "../agentWork/saveThenPublish.ts";
+import { fenceForEpoch } from "../agentWork/writeFence.ts";
+import { loadFindingInventoryOrUnavailable } from "./findingMarker.ts";
+import { publishReviewSummaryOnly } from "./publish/publishSummaryOnly.ts";
+import {
   attachSummaryCommentCoordination,
+  createReviewPublishSession,
   tryPublishCloseOutcomeReview,
 } from "./publish/reviewPublish.ts";
+import {
+  decodeReviewSummaryArtifact,
+  reviewSummaryArtifactInputFingerprint,
+} from "./publish/reviewSummaryArtifact.ts";
 import {
   loadAgentInstructionFiles,
   loadRepoPolicy,
@@ -663,6 +677,27 @@ async function runFullReviewAgainstRepositoryView(
       }
       return false;
     },
+    saveSummaryArtifact: async (artifact) => {
+      await postgresWorkOutputArtifactStore.saveWorkOutputArtifact(ctx.pool, {
+        workItemId: ctx.item.id,
+        artifactKind: "review_summary",
+        headSha: ctx.headSha,
+        inputFingerprint: reviewSummaryArtifactInputFingerprint({
+          workItemId: ctx.item.id,
+          headSha: ctx.headSha,
+          reviewLens: ctx.reviewLens,
+        }),
+        payload: {
+          payload: artifact.payload,
+          ledger: artifact.ledger,
+          coverage: artifact.coverage,
+          ...(artifact.policyAlert === undefined ? {} : { policyAlert: artifact.policyAlert }),
+          policyUnavailable: repositoryView.workspace.policySnapshot.kind === "unavailable",
+        },
+        fence: fenceForEpoch(ctx.leaseEpoch),
+        attemptCount: ctx.env.claim?.attemptCount ?? ctx.item.attemptCount,
+      });
+    },
     boss: ctx.boss,
     sessionContext: ctx.env.durability,
     signal: ctx.env.signal,
@@ -684,6 +719,14 @@ async function runFullReviewAgainstRepositoryView(
       closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
     );
     if (reschedule) return reschedule;
+  }
+  if (result.published) {
+    await cleanupWorkOutputArtifactBestEffort({
+      client: ctx.pool,
+      workItemId: ctx.item.id,
+      artifactKind: "review_summary",
+      fence: fenceForEpoch(ctx.leaseEpoch),
+    });
   }
   return handleReviewPublishResult(
     ctx,
@@ -744,6 +787,12 @@ async function tryCompleteFromPublishedReceipt(
       (await ctx.prSurface.getHeadSha()) === ctx.headSha;
   }
   if (!usable) return false;
+  await cleanupWorkOutputArtifactBestEffort({
+    client: ctx.pool,
+    workItemId: ctx.item.id,
+    artifactKind: "review_summary",
+    fence: fenceForEpoch(ctx.leaseEpoch),
+  });
   try {
     await closeStoredReviewVerdict(ctx, {
       outcome: ownVerdictFromSummaryDetail(summaryDetail),
@@ -757,6 +806,157 @@ async function tryCompleteFromPublishedReceipt(
     });
   }
   return true;
+}
+
+async function tryReplaySavedReviewSummary(
+  ctx: ReviewWorkCtx,
+  publishContext: ReviewExecutorPublishContext,
+): Promise<DurableExecutionResult | null> {
+  const fence = fenceForEpoch(ctx.leaseEpoch);
+  const inputFingerprint = reviewSummaryArtifactInputFingerprint({
+    workItemId: ctx.item.id,
+    headSha: ctx.headSha,
+    reviewLens: ctx.reviewLens,
+  });
+  const saved = await loadValidatedWorkOutputArtifact({
+    client: ctx.pool,
+    workItemId: ctx.item.id,
+    artifactKind: "review_summary",
+    headSha: ctx.headSha,
+    inputFingerprint,
+    fence,
+    decode: decodeReviewSummaryArtifact,
+  });
+  if (saved == null) return null;
+
+  await ctx.env.beginAttempt();
+  logInfo("work_output_artifact_reused", {
+    workItemId: ctx.item.id,
+    artifactKind: "review_summary",
+    headSha: ctx.headSha,
+    attemptCount: ctx.env.claim?.attemptCount ?? ctx.item.attemptCount,
+  });
+
+  if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
+    if (ctx.payload.staleHeadRescheduled) throw staleHeadReplacementExhaustedError(ctx.item);
+    const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
+      closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
+    );
+    if (reschedule) return reschedule;
+  }
+
+  const staleHeadAtPublish = { value: false };
+  const publishAbortState: { staleHead?: boolean } = {};
+  const recordPublishStep = attachSummaryCommentCoordination(
+    (step, detail) =>
+      createPublishContext(ctx.pool, {
+        workItemId: ctx.item.id,
+        resourceKey: ctx.item.resourceKey,
+        reviewLens: ctx.reviewLens,
+        step,
+        githubId: detail?.githubId,
+        detail: detail?.meta,
+        leaseEpoch: ctx.leaseEpoch,
+      }).record(),
+    {
+      pool: ctx.pool,
+      workItemId: ctx.item.id,
+      resourceKey: ctx.item.resourceKey,
+      leaseEpoch: ctx.leaseEpoch,
+    },
+  );
+  const findingInventory = await loadFindingInventoryOrUnavailable(ctx.prSurface, {
+    renames: new Map(),
+    deletedPaths: new Set(),
+  });
+  const publishSession = createReviewPublishSession({
+    cfg: ctx.cfg,
+    ctx: {
+      owner: ctx.item.owner,
+      repo: ctx.item.repo,
+      prNumber: ctx.item.prNumber,
+      headSha: ctx.headSha,
+      hasDescriptionReviewMap: prBodyHasDescriptionReviewMap(ctx.env.pullRequest?.body),
+    },
+    prSurface: ctx.prSurface,
+    findingInventory,
+    mode: ctx.reviewLens,
+    shouldLinkToSummary: publishContext.shouldLinkToSummary,
+    progressCommentIdHint: publishContext.progressCommentGithubId,
+    recordPublishStep,
+    agentEvents: resolveAgentEventsContext(ctx.cfg, ctx.env.durability) ?? undefined,
+    workItemId: ctx.item.id,
+    operationIntent: {
+      client: ctx.pool,
+      workItemId: ctx.item.id,
+      resourceKey: ctx.item.resourceKey,
+      leaseEpoch: ctx.leaseEpoch,
+    },
+    pool: ctx.pool,
+    installationId: ctx.item.installationId,
+    boss: ctx.boss,
+    verdictWorkItemId: ctx.item.id,
+    verdictResourceKey: ctx.item.resourceKey,
+    verdictLeaseEpoch: ctx.leaseEpoch,
+    shouldAbortPublish: async () => {
+      if (await ctx.env.shouldAbortPublish()) return true;
+      if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
+        staleHeadAtPublish.value = true;
+        publishAbortState.staleHead = true;
+        return true;
+      }
+      return false;
+    },
+    publishAbortState,
+    ...(saved.policyAlert === undefined ? {} : { policyAlert: saved.policyAlert }),
+  });
+
+  const published = await publishReviewSummaryOnly(publishSession, {
+    payload: saved.payload,
+    ledger: saved.ledger,
+    coverage: saved.coverage,
+  });
+  if (published.kind === "stopped") {
+    if (staleHeadAtPublish.value || published.reason === "stale_head") {
+      if (ctx.payload.staleHeadRescheduled) throw staleHeadReplacementExhaustedError(ctx.item);
+      const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
+        closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
+      );
+      if (reschedule) return reschedule;
+    }
+    return handleReviewPublishResult(
+      ctx,
+      {
+        lastAssistant: assistantFromText(ctx.cfg, "", ctx.cfg.models.provider),
+        published: false,
+        publishSuperseded: true,
+        publishAttempts: 1,
+        publishStepCount: 0,
+        coverage: saved.coverage,
+      },
+      saved.policyUnavailable,
+    );
+  }
+
+  await cleanupWorkOutputArtifactBestEffort({
+    client: ctx.pool,
+    workItemId: ctx.item.id,
+    artifactKind: "review_summary",
+    fence,
+  });
+  return handleReviewPublishResult(
+    ctx,
+    {
+      lastAssistant: assistantFromText(ctx.cfg, "", ctx.cfg.models.provider),
+      published: true,
+      publishSuperseded: false,
+      publishAttempts: 1,
+      publishStepCount: 1,
+      coverage: saved.coverage,
+      findingCheck: published.check,
+    },
+    saved.policyUnavailable,
+  );
 }
 
 async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionResult> {
@@ -774,6 +974,9 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
 
   await ctx.env.ensureReviewAccess?.();
   await verdictFor(ctx, { headSha: ctx.headSha, signal: ctx.env.signal }).pending();
+
+  const replayed = await tryReplaySavedReviewSummary(ctx, publishContext);
+  if (replayed != null) return replayed;
 
   const lightweight = await runLightweightCompletionOrSkip(ctx);
   if (lightweight.done) return lightweight.result;
