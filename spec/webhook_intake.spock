@@ -1,0 +1,219 @@
+// Formal model of webhook intake signature gating, delivery-id and body-hash
+// deduplication, and cross-delivery body replay rollback
+// (src/agentWork/intake/delivery.ts: DeliveryTx.insert,
+//  src/webhook/parseGithubPayload.ts: verifyGithubWebhookSignature).
+
+type DeliveryId =
+    | D1
+    | D2
+    | D3
+
+type BodyHash =
+    | B1
+    | B2
+
+type IntakeOutcome =
+    | None
+    | Accepted
+    | DupDeliveryKey
+    | DupBodyKey
+    | DupBodyReplay
+    | RejectedSig
+
+const CHECK_BODY_REPLAY: Bool;
+const ROLLBACK_EVENT_ON_BODY_REPLAY: Bool;
+
+struct State {
+    seen_delivery: Map<DeliveryId, Bool>,
+    seen_body_key: Map<BodyHash, Bool>,
+    seen_body: Map<BodyHash, Bool>,
+    webhook_events_count: 0..=6,
+    replay_rows_count: 0..=6,
+    duplicate_records_count: 0..=6,
+    work_items_created: 0..=6,
+    last_outcome: IntakeOutcome,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            seen_delivery: {d -> false for d: DeliveryId},
+            seen_body_key: {b -> false for b: BodyHash},
+            seen_body: {b -> false for b: BodyHash},
+            webhook_events_count: 0,
+            replay_rows_count: 0,
+            duplicate_records_count: 0,
+            work_items_created: 0,
+            last_outcome: None,
+        }
+    }
+
+    fn distinct_bodies_seen(self) -> Set<BodyHash> {
+        {b for b: BodyHash if self.seen_body[b]}
+    }
+
+    // Webhook with invalid HMAC signature is rejected before any DB write.
+    action deliver_invalid_sig(self) -> State {
+        Self {
+            ..self,
+            last_outcome: RejectedSig,
+        }
+    }
+
+    // Webhook carrying an X-GitHub-Delivery header (dedupeKey = delivery:<d>).
+    action deliver_with_id(self, d: DeliveryId, b: BodyHash) -> State {
+        if self.seen_delivery[d] {
+            require self.duplicate_records_count < 6;
+            Self {
+                ..self,
+                duplicate_records_count: self.duplicate_records_count + 1,
+                last_outcome: DupDeliveryKey,
+            }
+        } else if CHECK_BODY_REPLAY && self.seen_body[b] {
+            require self.duplicate_records_count < 6;
+            require self.webhook_events_count < 6;
+            Self {
+                ..self,
+                seen_delivery:
+                    if ROLLBACK_EVENT_ON_BODY_REPLAY {
+                        self.seen_delivery
+                    } else {
+                        self.seen_delivery.update(d, true)
+                    },
+                webhook_events_count:
+                    if ROLLBACK_EVENT_ON_BODY_REPLAY {
+                        self.webhook_events_count
+                    } else {
+                        self.webhook_events_count + 1
+                    },
+                duplicate_records_count: self.duplicate_records_count + 1,
+                last_outcome: DupBodyReplay,
+            }
+        } else {
+            require self.webhook_events_count < 6;
+            require self.replay_rows_count < 6;
+            require self.work_items_created < 6;
+            Self {
+                ..self,
+                seen_delivery: self.seen_delivery.update(d, true),
+                seen_body: self.seen_body.update(b, true),
+                webhook_events_count: self.webhook_events_count + 1,
+                replay_rows_count:
+                    if self.seen_body[b] {
+                        self.replay_rows_count
+                    } else {
+                        self.replay_rows_count + 1
+                    },
+                work_items_created: self.work_items_created + 1,
+                last_outcome: Accepted,
+            }
+        }
+    }
+
+    // Webhook missing X-GitHub-Delivery falls back to dedupeKey = body:<b>.
+    action deliver_without_id(self, b: BodyHash) -> State {
+        if self.seen_body_key[b] {
+            require self.duplicate_records_count < 6;
+            Self {
+                ..self,
+                duplicate_records_count: self.duplicate_records_count + 1,
+                last_outcome: DupBodyKey,
+            }
+        } else if CHECK_BODY_REPLAY && self.seen_body[b] {
+            require self.duplicate_records_count < 6;
+            require self.webhook_events_count < 6;
+            Self {
+                ..self,
+                seen_body_key:
+                    if ROLLBACK_EVENT_ON_BODY_REPLAY {
+                        self.seen_body_key
+                    } else {
+                        self.seen_body_key.update(b, true)
+                    },
+                webhook_events_count:
+                    if ROLLBACK_EVENT_ON_BODY_REPLAY {
+                        self.webhook_events_count
+                    } else {
+                        self.webhook_events_count + 1
+                    },
+                duplicate_records_count: self.duplicate_records_count + 1,
+                last_outcome: DupBodyReplay,
+            }
+        } else {
+            require self.webhook_events_count < 6;
+            require self.replay_rows_count < 6;
+            require self.work_items_created < 6;
+            Self {
+                ..self,
+                seen_body_key: self.seen_body_key.update(b, true),
+                seen_body: self.seen_body.update(b, true),
+                webhook_events_count: self.webhook_events_count + 1,
+                replay_rows_count:
+                    if self.seen_body[b] {
+                        self.replay_rows_count
+                    } else {
+                        self.replay_rows_count + 1
+                    },
+                work_items_created: self.work_items_created + 1,
+                last_outcome: Accepted,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.deliver_invalid_sig(),
+            any b: BodyHash {
+                self.deliver_without_id(b),
+                any d: DeliveryId { self.deliver_with_id(d, b), },
+            },
+        }
+    }
+
+    // At most one work item is ever created per distinct payload body hash.
+    fn no_duplicate_work_items(self) -> Bool {
+        self.work_items_created <= self.distinct_bodies_seen().len()
+    }
+
+    // Every committed webhook_events row has a matching webhook_event_replays row
+    // (no orphan rows left behind after a body replay conflict).
+    fn events_match_replays(self) -> Bool {
+        self.webhook_events_count == self.replay_rows_count
+    }
+
+    // Accepted webhook events correspond 1:1 with created work items.
+    fn work_items_match_accepted_events(self) -> Bool {
+        self.work_items_created == self.webhook_events_count
+    }
+}
+
+model safe {
+    const CHECK_BODY_REPLAY = true;
+    const ROLLBACK_EVENT_ON_BODY_REPLAY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_duplicate_work_items,
+        State::events_match_replays,
+        State::work_items_match_accepted_events,
+    ];
+    deadlock = false;
+}
+
+// Negative model: omitting DELETE FROM webhook_events on body replay leaves an
+// orphan webhook_events row without a replay entry.
+model bug_orphan_event_on_replay {
+    ..safe;
+    const ROLLBACK_EVENT_ON_BODY_REPLAY = false;
+    invariants = [State::events_match_replays];
+    expect = invariant(State::events_match_replays);
+}
+
+// Negative model: skipping webhook_event_replays lets the same body under a new
+// X-GitHub-Delivery create duplicate work items.
+model bug_no_body_replay_dedupe {
+    ..safe;
+    const CHECK_BODY_REPLAY = false;
+    invariants = [State::no_duplicate_work_items];
+    expect = invariant(State::no_duplicate_work_items);
+}
