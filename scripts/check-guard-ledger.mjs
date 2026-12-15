@@ -1,11 +1,10 @@
 import { execFileSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { countEscapeCalls } from "./count-escape-calls.mjs";
-import { forcedOxlintConfig } from "./forcedOxlintConfig.mjs";
+import { countOxRulesBatch } from "./forcedOxlintConfig.mjs";
 
 const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROWS_DIR = path.join(SCRIPT_ROOT, "scripts", "guards");
@@ -109,58 +108,27 @@ function countFiles(tree, row) {
   return count;
 }
 
-function countOxRule(tree, row) {
-  const root = scopePath(tree, row.scope);
-  if (!fs.existsSync(root)) return 0;
-  const oxlint = path.join(
-    SCRIPT_ROOT,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "oxlint.cmd" : "oxlint",
-  );
-  const forced = forcedOxlintConfig(SCRIPT_ROOT, row.rule);
-  const config = path.join(tree, `.guard-oxlint-${process.pid}-${crypto.randomUUID()}.json`);
-  fs.writeFileSync(config, JSON.stringify(forced), { flag: "wx" });
-  let raw = "";
-  try {
-    raw = execFileSync(oxlint, ["--format", "json", "-c", config, "--deny", row.rule, root], {
-      cwd: SCRIPT_ROOT,
-      encoding: "utf8",
-      maxBuffer: 50 * 1024 * 1024,
-    });
-  } catch (error) {
-    raw = typeof error.stdout === "string" ? error.stdout : "";
-    if (!raw.trim().startsWith("{") && !raw.trim().startsWith("[")) {
-      const stderr = typeof error.stderr === "string" ? error.stderr : "";
-      throw new Error(`oxlint failed for ${row.id}: ${stderr || raw || error.message}`, {
-        cause: error,
-      });
-    }
-  } finally {
-    fs.unlinkSync(config);
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return 0;
-  const parsed = trimmed.startsWith("{") ? JSON.parse(trimmed) : null;
-  const diagnostics = parsed
-    ? parsed.diagnostics
-    : trimmed
-        .split("\n")
-        .filter((line) => line.trim().startsWith("{"))
-        .map((line) => JSON.parse(line));
-  return diagnostics.filter((item) => item.code === row.lintCode).length;
-}
-
 const COUNT_KINDS = new Set(["pattern", "files", "oxlint-deny", "escape-calls"]);
 
 function measure(tree, rows) {
   const counts = {};
+  const oxByScope = new Map();
   for (const row of rows) {
     if (!COUNT_KINDS.has(row.kind)) continue;
     if (row.kind === "escape-calls") counts[row.id] = countEscapeCalls(scopePath(tree, row.scope));
     else if (row.kind === "pattern") counts[row.id] = countPattern(tree, row);
     else if (row.kind === "files") counts[row.id] = countFiles(tree, row);
-    else counts[row.id] = countOxRule(tree, row);
+    else {
+      const group = oxByScope.get(row.scope) ?? [];
+      group.push(row);
+      oxByScope.set(row.scope, group);
+    }
+  }
+  for (const [scope, scopeRows] of oxByScope) {
+    Object.assign(
+      counts,
+      countOxRulesBatch(SCRIPT_ROOT, tree, [scopePath(tree, scope)], scopeRows),
+    );
   }
   return counts;
 }
