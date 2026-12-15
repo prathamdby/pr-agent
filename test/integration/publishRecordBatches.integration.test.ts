@@ -3370,7 +3370,7 @@ try {
     }
   });
 
-  it("degrades verification thread closure on thread_resolution_denied without marking terminal on Postgres", async () => {
+  it("degrades verification thread closure on thread_resolution_denied and records terminal receipt on Postgres", async () => {
     const resourceKey = `integration/verif-denied-${randomUUID().slice(0, 8)}#42`;
     const workItemId = randomUUID();
     const headSha = "d".repeat(40);
@@ -3458,7 +3458,16 @@ try {
       expect(outcome.resolutionDeniedRootCommentIds).toEqual([702]);
 
       const ledger = await loadVerificationThreadLedger(pool, { resourceKey });
-      expect(ledger.threads["702"]?.terminal).not.toBe(true);
+      expect(ledger.threads["702"]).toMatchObject({
+        lastVerdict: "fixed",
+        lastHeadSha: headSha,
+        terminal: true,
+      });
+      expect(
+        controls.events.filter(
+          (event) => event.kind === "editReviewComment" || event.kind === "replyAt",
+        ).length,
+      ).toBeGreaterThan(0);
     } finally {
       vi.restoreAllMocks();
       await pool.query("DELETE FROM operation_intents WHERE work_item_id = $1", [workItemId]);

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,34 +20,47 @@ if (process.env.DATABASE_URL && !process.argv.includes("--use-env")) {
 const useEnvDatabase = Boolean(process.env.DATABASE_URL);
 const runFullSuite = process.argv.includes("--full");
 const DATABASE_URL_PATTERN = /\bpostgres(?:ql)?:\/\/[^\s"'`]+/gi;
+let activeChild = null;
 
 function redactSecrets(output) {
   return output.replace(DATABASE_URL_PATTERN, "postgres://[REDACTED]");
 }
 
-function formatFailureOutput(error) {
-  const parts = [];
-  if (typeof error?.stdout === "string" && error.stdout.length > 0) parts.push(error.stdout);
-  if (typeof error?.stderr === "string" && error.stderr.length > 0) parts.push(error.stderr);
-  if (parts.length === 0) parts.push(String(error));
-  return parts.join("\n");
-}
-
 function runNpmStep(scriptName, env) {
-  try {
-    const output = execFileSync(process.execPath, [npmCli, "run", scriptName], {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [npmCli, "run", scriptName], {
       cwd: ROOT,
-      encoding: "utf8",
-      maxBuffer: 100 * 1024 * 1024,
       env,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    return { scriptName, ok: true, output: redactSecrets(output) };
-  } catch (error) {
-    return { scriptName, ok: false, output: redactSecrets(formatFailureOutput(error)), error };
-  }
+    activeChild = child;
+    const chunks = [];
+    child.stdout.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+    child.stderr.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+    child.on("error", (error) => {
+      if (activeChild === child) activeChild = null;
+      const combined = chunks.join("") || String(error);
+      resolve({ scriptName, ok: false, output: redactSecrets(combined), error });
+    });
+    child.on("close", (code, signal) => {
+      if (activeChild === child) activeChild = null;
+      const output = redactSecrets(chunks.join(""));
+      if (code === 0) {
+        resolve({ scriptName, ok: true, output });
+        return;
+      }
+      const reason = signal ? `signal ${signal}` : `exit code ${code ?? 1}`;
+      resolve({
+        scriptName,
+        ok: false,
+        output,
+        error: new Error(`npm run ${scriptName} failed (${reason})`),
+      });
+    });
+  });
 }
 
-function runVerification(databaseUrl, describeDatabase) {
+async function runVerification(databaseUrl, describeDatabase) {
   const started = new Date().toISOString();
   const steps = runFullSuite ? ["check", "test:integration", "build"] : ["test:integration"];
   const env = { ...process.env, DATABASE_URL: databaseUrl };
@@ -55,7 +68,7 @@ function runVerification(databaseUrl, describeDatabase) {
 
   try {
     for (const step of steps) {
-      const outcome = runNpmStep(step, env);
+      const outcome = await runNpmStep(step, env);
       results.push(outcome);
       console.log(`=== npm run ${step}: ${outcome.ok ? "PASS" : "FAIL"} ===`);
       console.log(outcome.output.slice(-2000));
@@ -94,7 +107,7 @@ function ensureDockerAvailable() {
 }
 
 if (useEnvDatabase) {
-  runVerification(process.env.DATABASE_URL, "provided via --use-env");
+  await runVerification(process.env.DATABASE_URL, "provided via --use-env");
 } else {
   ensureDockerAvailable();
   const name = `pr-agent-verify-${process.pid}`;
@@ -107,6 +120,10 @@ if (useEnvDatabase) {
     } catch {}
   };
   const onSignal = (signal) => {
+    const child = activeChild;
+    if (child && child.exitCode === null) {
+      child.kill(signal);
+    }
     cleanupContainer();
     process.exit(signal === "SIGINT" ? 130 : 143);
   };
@@ -152,7 +169,7 @@ if (useEnvDatabase) {
     }
 
     const databaseUrl = `postgres://pr_agent:pr_agent@127.0.0.1:${mappedPort}/pr_agent`;
-    runVerification(databaseUrl, `disposable container ${name} (127.0.0.1:${mappedPort})`);
+    await runVerification(databaseUrl, `disposable container ${name} (127.0.0.1:${mappedPort})`);
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
