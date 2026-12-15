@@ -61,7 +61,11 @@ import {
   loadReviewExecutorPublishContext,
   recordReviewCheckRun,
 } from "../../src/agentWork/publishRecordRepository.ts";
-import { retryDispositionFor } from "../../src/agentWork/retryPolicy.ts";
+import {
+  escalationForAttempt,
+  retryDispositionFor,
+  type EscalationPlan,
+} from "../../src/agentWork/retryPolicy.ts";
 import { AppError } from "../../src/errors/appError.ts";
 import type { ReviewJobData } from "../../src/agentWork/types.ts";
 import { prResourceKey } from "../../src/agentWork/types.ts";
@@ -3351,6 +3355,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
     readonly headSha: string;
     readonly leaseEpoch: number | null;
     readonly attemptCount: number;
+    readonly escalation?: EscalationPlan;
   }) {
     const claim = mockWorkClaim({ attemptCount: params.attemptCount });
     const base = createDurableExecutionContext({
@@ -3363,7 +3368,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       job: { ...makeDurableJobMetadata(), retryCount: params.attemptCount - 1 },
       beginAttempt: async () => claim,
       getClaim: () => claim,
-      getEscalation: () => undefined,
+      getEscalation: () => params.escalation,
     });
     return {
       ...base,
@@ -4062,6 +4067,220 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         fence: fenceForEpoch(lease2.leaseEpoch),
       });
       expect(activeRow?.envelope).toContain("worker-B-artifact");
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("redacts outbound secrets before persisting work_output_artifacts rows", async () => {
+    const headSha = "e".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/redact-${id.slice(0, 8)}#11`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-redact",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const leakedToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+    try {
+      await saveWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        headSha,
+        inputFingerprint: workOutputInputFingerprint({ id, headSha }),
+        payload: {
+          payload: {
+            title: "Redact test",
+            type: ["Enhancement"],
+            description: `Token ${leakedToken} must not be persisted`,
+          },
+          nested: { policyBody: `Bearer ${leakedToken}` },
+        },
+        fence: fenceForEpoch(lease.leaseEpoch),
+        attemptCount: 1,
+      });
+      const row = await getWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "description_payload",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(row).not.toBeNull();
+      expect(row?.envelope).not.toContain(leakedToken);
+      expect(row?.envelope).toContain("[redacted]");
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("verification executor probe: replays saved 11-finding artifact when attempt 2 retry escalation narrows inventory", async () => {
+    const headSha = "f".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/verify-esc-${id.slice(0, 8)}#12`;
+    await insertWorkItem({ id, type: "verification", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "verification",
+      workItemId: id,
+      holderId: "holder-verify-esc",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeVerificationWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 12,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 12 },
+      { headSha },
+    );
+    controls.setPushedCommits([{ sha: headSha, subject: "update" }]);
+    controls.setPullRequestReviews([
+      {
+        id: 99,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "COMMENTED",
+        htmlUrl: "https://github.com/o/r/pull/12#pullrequestreview-99",
+      },
+    ]);
+    const alphabet = "0123456789ABCDEFGHJKMNPQRS";
+    const commentIds = Array.from({ length: 11 }, (_, idx) => 600 + idx);
+    controls.setReviewComments(
+      commentIds.map((commentId, idx) => ({
+        id: commentId,
+        inReplyToId: null,
+        pullRequestReviewId: 99,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=f_${alphabet[idx]}1ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Finding ${idx}`,
+        path: "src/app.ts",
+        line: 10 + idx,
+        originalLine: 10 + idx,
+        htmlUrl: `https://github.com/o/r/pull/12#discussion_r${commentId}`,
+      })),
+    );
+    controls.setThreads(
+      new Map(
+        commentIds.map((commentId, idx) => [
+          commentId,
+          {
+            threadNodeId: `PRRT_${commentId}`,
+            rootCommentId: commentId,
+            isResolved: false,
+            isOutdated: false,
+            diffSide: "RIGHT",
+            path: "src/app.ts",
+            line: 10 + idx,
+            startLine: null,
+            originalLine: 10 + idx,
+            originalStartLine: null,
+            commentsComplete: true,
+            comments: [
+              {
+                databaseId: commentId,
+                authorLogin: "pr-agent[bot]",
+                body: `<!-- pr-agent:finding v=1 id=f_${alphabet[idx]}1ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Finding ${idx}`,
+                createdAt: "2026-01-01T00:00:00Z",
+                updatedAt: "2026-01-01T00:00:00Z",
+                url: `https://github.com/o/r/pull/12#discussion_r${commentId}`,
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, detail)
+       VALUES ($1, $2, $3, 'review', 'inline_review', '99', 'completed', '{"reviewIds":[99]}'::jsonb)`,
+      [randomUUID(), id, resourceKey],
+    );
+
+    let replyAttempt = 0;
+    const baseReplyAt = surface.replyAt.bind(surface);
+    surface.replyAt = async (target, body) => {
+      replyAttempt += 1;
+      if (replyAttempt === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseReplyAt(target, body);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(verificationRunModule, "runVerification").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        submitted: true,
+        payload: {
+          verdicts: commentIds.map((commentId) => ({
+            threadRootCommentId: commentId,
+            verdict: "skipped" as const,
+            reason: `Still open in run ${llmRuns}`,
+          })),
+        },
+      };
+    });
+
+    const execution = createVerificationWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      await expect(
+        execution.execute(
+          item,
+          makeEnv({
+            item,
+            prSurface: surface,
+            headSha,
+            leaseEpoch: lease.leaseEpoch,
+            attemptCount: 1,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "operation_intent.mutation_failed" });
+      expect(llmRuns).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+          escalation: escalationForAttempt(2, cfg),
+        }),
+      );
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({
+          kind: "verification",
+          outcome: "published",
+          inventoryNarrowed: false,
+        }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(controls.replies).toHaveLength(11);
+      expect(await artifactCount(id)).toBe(0);
     } finally {
       await cleanupWorkItem(id, resourceKey);
     }

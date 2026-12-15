@@ -19,7 +19,12 @@ import {
   VerificationPayloadSchema,
   type VerificationPayload,
 } from "../../review/triageSchema.ts";
-import { runSaveThenPublish, workOutputInputFingerprint } from "../saveThenPublish.ts";
+import {
+  cleanupWorkOutputArtifactBestEffort,
+  loadValidatedWorkOutputArtifact,
+  runSaveThenPublish,
+  workOutputInputFingerprint,
+} from "../saveThenPublish.ts";
 import { fenceForEpoch } from "../writeFence.ts";
 
 const repoPolicyDropSchema = v.strictObject({
@@ -423,38 +428,34 @@ export function createVerificationWorkExecution({
         return STALE_VERIFICATION_RESULT;
       }
       const baseSha = extractPullRequestBaseSha(resolvedHead.pullRequest);
-      const inputFingerprint = workOutputInputFingerprint({
-        workItemId: item.id,
-        headSha,
-        inventoryIds: inventory.map((thread) => thread.rootCommentId),
-        objectionKeys: inventory.flatMap((thread) =>
-          (thread.objections ?? []).map(
-            (objection) => `${thread.rootCommentId}:${objection.commentId}:${objection.updatedAt}`,
-          ),
-        ),
-        changedFilePaths: [...changedFilePaths].toSorted(),
-      });
+      const fence = fenceForEpoch(env.leaseEpoch);
       const pushedShas = pushedCommits.map((commit) => commit.sha);
-      const verificationInventory = inventory.map((thread) => ({
-        threadRootCommentId: thread.rootCommentId,
-        hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
-        ...(thread.objections?.length ? { objections: thread.objections } : {}),
-      }));
-
-      return runSaveThenPublish<SavedVerificationArtifact, DurableExecutionResult>({
-        client: pool,
-        workItemId: item.id,
-        artifactKind: "verification_payload",
-        headSha,
-        inputFingerprint,
-        fence: fenceForEpoch(env.leaseEpoch),
-        attemptCount: env.claim?.attemptCount ?? item.attemptCount,
-        decode: (raw) => {
+      const sortedChangedFilePaths = [...changedFilePaths].toSorted();
+      const fingerprintForInventory = (threadsForRun: readonly BotFindingThread[]) =>
+        workOutputInputFingerprint({
+          workItemId: item.id,
+          headSha,
+          inventoryIds: threadsForRun.map((thread) => thread.rootCommentId),
+          objectionKeys: threadsForRun.flatMap((thread) =>
+            (thread.objections ?? []).map(
+              (objection) =>
+                `${thread.rootCommentId}:${objection.commentId}:${objection.updatedAt}`,
+            ),
+          ),
+          changedFilePaths: sortedChangedFilePaths,
+        });
+      const decodeForInventory =
+        (threadsForRun: readonly BotFindingThread[]) =>
+        (raw: unknown): SavedVerificationArtifact | null => {
           const parsed = v.safeParse(verificationArtifactSchema, raw);
           if (!parsed.success) return null;
           const issues = validateVerificationVerdicts({
             payload: parsed.output.payload,
-            inventory: verificationInventory,
+            inventory: threadsForRun.map((thread) => ({
+              threadRootCommentId: thread.rootCommentId,
+              hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
+              ...(thread.objections?.length ? { objections: thread.objections } : {}),
+            })),
             pushedShas,
           });
           if (issues.length > 0) return null;
@@ -462,7 +463,140 @@ export function createVerificationWorkExecution({
             payload: parsed.output.payload,
             policyResult: parsed.output.policyResult,
           };
-        },
+        };
+
+      const publishSavedArtifact = async (
+        artifact: SavedVerificationArtifact,
+        publishThreads: readonly BotFindingThread[],
+        publishDeferred: number,
+        publishNarrowed: boolean,
+      ): Promise<DurableExecutionResult> => {
+        const publish = await publishVerification({
+          pool,
+          workItemId: item.id,
+          resourceKey: item.resourceKey,
+          installationId: item.installationId,
+          prSurface,
+          owner: item.owner,
+          repo: item.repo,
+          prNumber: item.prNumber,
+          headSha,
+          inventory: publishThreads,
+          resolutionByRootCommentId,
+          payload: artifact.payload,
+          changedFilePaths,
+          changedFilePathsTruncated: compareFilesTruncated,
+          changedMembershipComplete,
+          policyResult: artifact.policyResult,
+          leaseEpoch: env.leaseEpoch,
+        });
+        await clearVerificationFailureSignal({
+          pool,
+          workItemId: item.id,
+          resourceKey: item.resourceKey,
+          prSurface,
+          headSha,
+          leaseEpoch: env.leaseEpoch,
+          boss,
+          installationId: item.installationId,
+        });
+
+        const degradation = new Set<VerificationDegradationReason>(publish.degradation);
+        if (resolutionDegraded) degradation.add("thread_resolution_degraded");
+        if (compareFilesTruncated) degradation.add("compare_files_truncated");
+        if (publishNarrowed) degradation.add("inventory_narrowed");
+        if (reviewCommentsTruncated) degradation.add("objection_detection_incomplete");
+        if (publishDeferred > 0) degradation.add("objection_answers_capped");
+        const reasons = [...degradation];
+        await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
+        const objectionFields = objectionCompletionFields({
+          presented: objectionCount(publishThreads),
+          answered: publish.objectionsAnswered ?? 0,
+          notObjection: publish.objectionsNotObjection ?? 0,
+          deferred: publishDeferred,
+          skippedIncomplete:
+            objectionsSkippedIncomplete + (publish.objectionsSkippedIncomplete ?? 0),
+        });
+        const primaryReason = reasons[0];
+        if (primaryReason != null) {
+          logWarn("verification_publish_degraded", {
+            owner: item.owner,
+            repo: item.repo,
+            pr: item.prNumber,
+            resolutionStatus: resolutionResult.status,
+            inventoryCompleteness: findingInventory.completeness,
+            degradation: reasons,
+          });
+          return {
+            kind: "completed",
+            degradation: reasons,
+            completion: {
+              kind: "verification",
+              outcome: "degraded",
+              inventoryNarrowed: publishNarrowed,
+              durableDegradation: primaryReason,
+              ...objectionFields,
+            },
+          };
+        }
+        return {
+          kind: "completed",
+          completion: {
+            kind: "verification",
+            outcome: "published",
+            inventoryNarrowed: publishNarrowed,
+            ...objectionFields,
+          },
+        };
+      };
+
+      if (inventoryNarrowed) {
+        const fullCapped = capObjectionAnswers(orderedThreads);
+        const fullSaved = await loadValidatedWorkOutputArtifact({
+          client: pool,
+          workItemId: item.id,
+          artifactKind: "verification_payload",
+          headSha,
+          inputFingerprint: fingerprintForInventory(fullCapped.threads),
+          fence,
+          decode: decodeForInventory(fullCapped.threads),
+        });
+        if (fullSaved != null) {
+          const terminal = await checkCompletionGate();
+          if (terminal) return terminal;
+          logInfo("work_output_artifact_reused", {
+            workItemId: item.id,
+            artifactKind: "verification_payload",
+            headSha,
+            attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+          });
+          const publishedFull = await publishSavedArtifact(
+            fullSaved,
+            fullCapped.threads,
+            fullCapped.deferred,
+            false,
+          );
+          await cleanupWorkOutputArtifactBestEffort({
+            client: pool,
+            workItemId: item.id,
+            artifactKind: "verification_payload",
+            fence,
+          });
+          return publishedFull;
+        }
+      }
+
+      const inputFingerprint = fingerprintForInventory(inventory);
+
+      return runSaveThenPublish<SavedVerificationArtifact, DurableExecutionResult>({
+        client: pool,
+        workItemId: item.id,
+        artifactKind: "verification_payload",
+        headSha,
+        inputFingerprint,
+        fence,
+        attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+        decode: decodeForInventory(inventory),
         checkFreshness: async () => {
           const terminal = await checkCompletionGate();
           return terminal ? { ok: false, result: terminal } : { ok: true };
@@ -530,85 +664,8 @@ export function createVerificationWorkExecution({
               };
             },
           ),
-        publish: async (artifact) => {
-          const publish = await publishVerification({
-            pool,
-            workItemId: item.id,
-            resourceKey: item.resourceKey,
-            installationId: item.installationId,
-            prSurface,
-            owner: item.owner,
-            repo: item.repo,
-            prNumber: item.prNumber,
-            headSha,
-            inventory,
-            resolutionByRootCommentId,
-            payload: artifact.payload,
-            changedFilePaths,
-            changedFilePathsTruncated: compareFilesTruncated,
-            changedMembershipComplete,
-            policyResult: artifact.policyResult,
-            leaseEpoch: env.leaseEpoch,
-          });
-          await clearVerificationFailureSignal({
-            pool,
-            workItemId: item.id,
-            resourceKey: item.resourceKey,
-            prSurface,
-            headSha,
-            leaseEpoch: env.leaseEpoch,
-            boss,
-            installationId: item.installationId,
-          });
-
-          const degradation = new Set<VerificationDegradationReason>(publish.degradation);
-          if (resolutionDegraded) degradation.add("thread_resolution_degraded");
-          if (compareFilesTruncated) degradation.add("compare_files_truncated");
-          if (inventoryNarrowed) degradation.add("inventory_narrowed");
-          if (reviewCommentsTruncated) degradation.add("objection_detection_incomplete");
-          if (capped.deferred > 0) degradation.add("objection_answers_capped");
-          const reasons = [...degradation];
-          await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
-          const objectionFields = objectionCompletionFields({
-            presented: objectionCount(inventory),
-            answered: publish.objectionsAnswered ?? 0,
-            notObjection: publish.objectionsNotObjection ?? 0,
-            deferred: capped.deferred,
-            skippedIncomplete:
-              objectionsSkippedIncomplete + (publish.objectionsSkippedIncomplete ?? 0),
-          });
-          const primaryReason = reasons[0];
-          if (primaryReason != null) {
-            logWarn("verification_publish_degraded", {
-              owner: item.owner,
-              repo: item.repo,
-              pr: item.prNumber,
-              resolutionStatus: resolutionResult.status,
-              inventoryCompleteness: findingInventory.completeness,
-              degradation: reasons,
-            });
-            return {
-              kind: "completed",
-              degradation: reasons,
-              completion: {
-                kind: "verification",
-                outcome: "degraded",
-                inventoryNarrowed,
-                durableDegradation: primaryReason,
-                ...objectionFields,
-              },
-            };
-          }
-          return {
-            kind: "completed",
-            completion: {
-              kind: "verification",
-              outcome: "published",
-              inventoryNarrowed,
-              ...objectionFields,
-            },
-          };
-        },
+        publish: async (artifact) =>
+          publishSavedArtifact(artifact, inventory, capped.deferred, inventoryNarrowed),
       });
     },
     onTerminalFailure: async (item, prSurface, _error, leaseEpoch) => {

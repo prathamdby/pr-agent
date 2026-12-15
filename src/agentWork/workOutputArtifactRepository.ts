@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { queryOne } from "../db/postgres.ts";
 import { logWarn } from "../evlog.ts";
+import { redactOutboundSecrets } from "../security/redact.ts";
+import { isRecord } from "../util/typeGuards.ts";
 import { assertPrActorLeaseHeld } from "./prActorLease.ts";
 import { fencedWrite, type WriteFence } from "./writeFence.ts";
 
@@ -63,6 +65,19 @@ function leaseEpochOf(fence: WriteFence): number | null {
   return fence.kind === "lease" ? fence.epoch : null;
 }
 
+function redactArtifactValue(value: unknown): unknown {
+  if (typeof value === "string") return redactOutboundSecrets(value);
+  if (Array.isArray(value)) return value.map(redactArtifactValue);
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = redactArtifactValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
 export async function saveWorkOutputArtifact(
   client: Pool | PoolClient,
   params: {
@@ -75,7 +90,7 @@ export async function saveWorkOutputArtifact(
     readonly attemptCount: number;
   },
 ): Promise<WorkOutputArtifactRow | null> {
-  const envelope = JSON.stringify(params.payload);
+  const envelope = JSON.stringify(redactArtifactValue(params.payload));
   const encodedBytes = Buffer.byteLength(envelope, "utf8");
   if (encodedBytes > WORK_OUTPUT_ARTIFACT_MAX_BYTES) {
     logWarn("work_output_artifact_oversized", {
