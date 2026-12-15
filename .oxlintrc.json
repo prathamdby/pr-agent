@@ -96,17 +96,10 @@
         "vitest/no-conditional-expect": "off",
         "vitest/expect-expect": "off",
         "vitest/require-to-throw-message": "off",
-        "eslint/no-unsafe-optional-chaining": "off",
         "eslint/no-underscore-dangle": "off",
         "eslint/no-shadow": "off",
         "unicorn/consistent-function-scoping": "off",
-        "typescript/no-base-to-string": "off",
-        "typescript/no-floating-promises": "off",
         "typescript/no-misused-promises": "off",
-        "typescript/no-redundant-type-constituents": "off",
-        "typescript/no-unnecessary-boolean-literal-compare": "off",
-        "typescript/no-unnecessary-type-assertion": "off",
-        "typescript/require-array-sort-compare": "off",
         "typescript/unbound-method": "off",
         "typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }]
       }

@@ -653,7 +653,7 @@ describe("runDurableWorkItem", () => {
     vi.mocked(appAuth.mintInstallationAuth).mockImplementation(
       () =>
         new Promise((resolve) => {
-          mintGate.then(() =>
+          void mintGate.then(() =>
             resolve({
               type: "token",
               tokenType: "installation",

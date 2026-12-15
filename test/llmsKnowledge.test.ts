@@ -295,7 +295,9 @@ describe("offering layer documents", () => {
     const writes: string[] = [];
     const plugin = llmsTxtServePlugin({
       writeFileSync: (_path, data) => {
-        writes.push(String(data));
+        writes.push(
+          typeof data === "string" ? data : Buffer.from(data as Uint8Array).toString("utf8"),
+        );
       },
       render: () => "rendered",
     });
@@ -307,7 +309,7 @@ describe("offering layer documents", () => {
     }
     const watched: string[] = [];
     const changes: Array<(file: string) => void> = [];
-    configure.call(
+    void configure.call(
       {} as never,
       {
         watcher: {

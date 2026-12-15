@@ -311,9 +311,9 @@ describe("promptCachePolicy", () => {
         messages: [{ role: "user", content: "hello", timestamp: 1 }],
         tools: [],
       });
-    session.streamFn({} as never, context("alpha"), undefined);
+    void session.streamFn({} as never, context("alpha"), undefined);
     expect(recorded).toEqual([]);
-    session.streamFn({} as never, context("alXha"), undefined);
+    void session.streamFn({} as never, context("alXha"), undefined);
     expect(recorded).toEqual([{ section: "role_body", byte: 2 }]);
     expect(JSON.stringify(recorded)).not.toContain("alXha");
     expect(JSON.stringify(recorded)).not.toContain(specialistSharedPrefix);

@@ -653,9 +653,11 @@ describe("publishReviewSummaryOnly", () => {
         ),
       }),
     );
-    expect(dismissPullRequestReview.mock.calls.map((call) => call[0]?.reviewId).toSorted()).toEqual(
-      [11, 12, 13],
-    );
+    expect(
+      dismissPullRequestReview.mock.calls
+        .map((call) => call[0]?.reviewId)
+        .toSorted((a, b) => (a ?? 0) - (b ?? 0)),
+    ).toEqual([11, 12, 13]);
     expect(dismissPullRequestReview).not.toHaveBeenCalledWith(
       expect.objectContaining({ reviewId: 14 }),
     );

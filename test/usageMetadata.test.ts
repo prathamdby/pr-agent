@@ -130,7 +130,7 @@ describe("usageMetadata", () => {
       output: 5,
       totalTokens: 15,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    } as unknown as Parameters<typeof exactUsageFromProviderUsage>[0]);
+    });
     expect(usage).toStrictEqual({
       estimated: false,
       inputTokens: 10,
