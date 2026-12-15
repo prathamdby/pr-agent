@@ -5,8 +5,7 @@
   "allow": [
     "src/agentWork/writeFence.ts",
     "src/agentWork/workItemStateRepository.ts",
-    "src/agentWork/intake/workItemRepository.ts",
-    "src/agentWork/autoWorkEnqueue.ts"
+    "src/agentWork/intake/workItemRepository.ts"
   ],
   "mustCatch": ["unleasedFence();"]
 }

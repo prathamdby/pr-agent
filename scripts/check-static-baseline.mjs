@@ -1,4 +1,4 @@
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,13 +53,60 @@ function scopeRoots(scope) {
   return ["."];
 }
 
+function countLiteral(line, needle) {
+  if (needle.length === 0) return 0;
+  let count = 0;
+  let from = 0;
+  while (from <= line.length) {
+    const at = line.indexOf(needle, from);
+    if (at === -1) return count;
+    count += 1;
+    from = at + needle.length;
+  }
+  return count;
+}
+
 function countPattern(pattern, scope, flags) {
-  const roots = scopeRoots(scope).map((r) => path.join(ROOT, r));
-  const out = execSync(
-    `rg --no-messages -o --no-filename ${flags} -e ${JSON.stringify(pattern)} ${roots.map((r) => JSON.stringify(r)).join(" ")} || true`,
-    { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 },
-  );
-  return out.split("\n").filter((line) => line.length > 0).length;
+  const flagList = flags ? flags.split(" ").filter(Boolean) : [];
+  const unknown = flagList.filter((flag) => flag !== "--fixed-strings");
+  if (unknown.length > 0) {
+    throw new Error(`unsupported pattern flag ${unknown.join(" ")}`);
+  }
+  const fixed = flagList.includes("--fixed-strings");
+  const expression = fixed ? null : new RegExp(pattern, "g");
+  const matchLine = fixed
+    ? (line) => countLiteral(line, pattern)
+    : (line) => {
+        expression.lastIndex = 0;
+        let count = 0;
+        while (true) {
+          const match = expression.exec(line);
+          if (match == null) return count;
+          count += 1;
+          if (match[0].length === 0) expression.lastIndex += 1;
+        }
+      };
+  let count = 0;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const bytes = fs.readFileSync(full);
+      if (bytes.includes(0)) continue;
+      for (const line of bytes.toString("utf8").split("\n")) count += matchLine(line);
+    }
+  };
+  for (const rel of scopeRoots(scope)) {
+    const root = path.join(ROOT, rel);
+    if (fs.existsSync(root)) walk(root);
+  }
+  return count;
 }
 
 const RULES = [

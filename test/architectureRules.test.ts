@@ -749,9 +749,39 @@ describe("architecture rules", () => {
     expect(missed).toEqual([]);
   });
 
-  it("keeps process.env reads inside the allowlist", () => {
+  it("keeps review summary progress writes inside the allowlist", () => {
     const violations = SOURCE_RULES.flatMap(checkSourceRule);
     expect(violations).toEqual([]);
+  });
+
+  it("keeps every code guard allowlist entry existing and live", () => {
+    const rows = loadCodeRows();
+    const files = walkTsFiles(SRC_ROOT).map((file) => ({
+      file,
+      rel: relative(process.cwd(), file).replace(/\\/g, "/"),
+      text: readFileSync(file, "utf8"),
+    }));
+    const dead: string[] = [];
+    for (const row of rows) {
+      for (const entry of row.allow) {
+        const clean = entry.replace(/\/$/, "");
+        if (!existsSync(join(process.cwd(), clean))) {
+          dead.push(`${row.id}: missing path ${entry}`);
+          continue;
+        }
+        const matched = files.some(
+          ({ file, rel, text }) =>
+            isCodeRowAllowed(rel, [entry]) && sourceMatchesCodeRow(row, file, text),
+        );
+        if (!matched) {
+          dead.push(`${row.id}: unused allowlist entry ${entry}`);
+        }
+      }
+    }
+    expect(
+      dead,
+      "Remove deleted or unused entries from scripts/guards/*.json allowlists so retired exceptions stay closed",
+    ).toEqual([]);
   });
 
   it("flags multi-line exported token parameters", () => {

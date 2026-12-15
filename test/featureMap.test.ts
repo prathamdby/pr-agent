@@ -45,6 +45,29 @@ describe("feature map", () => {
     const expected = fs.readFileSync(path.join(process.cwd(), "docs", "feature-map.md"), "utf8");
     const actual = fs.readFileSync(out, "utf8");
     expect(actual).toBe(expected);
+
+    const dataRows = actual
+      .split("\n")
+      .filter((line) => line.startsWith("|"))
+      .slice(2)
+      .map((line) =>
+        line
+          .split("|")
+          .slice(1, -1)
+          .map((cell) => cell.trim()),
+      );
+    expect(dataRows.length).toBeGreaterThanOrEqual(5);
+    const workTypes = new Set(dataRows.map((cells) => cells[0]));
+    for (const workType of ["review", "ask", "description", "triage", "verification"]) {
+      expect(workTypes.has(workType), `missing work type ${workType} in docs/feature-map.md`).toBe(
+        true,
+      );
+    }
+    for (const [workType, queue, executor, lease] of dataRows) {
+      expect(queue, `unresolved queue constant for ${workType}`).toMatch(/^agent-work-[a-z-]+$/);
+      expect(executor, `unresolved executor for ${workType}`).not.toContain("(unknown)");
+      expect(["leased", "unleased"]).toContain(lease);
+    }
   });
 });
 

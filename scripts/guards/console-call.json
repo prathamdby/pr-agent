@@ -1,6 +1,6 @@
 {
   "id": "console-call",
   "kind": "console-call",
-  "allow": ["src/index.ts"],
+  "allow": [],
   "mustCatch": ["console.error(error);"]
 }
