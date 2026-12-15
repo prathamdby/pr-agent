@@ -18,12 +18,12 @@ Paste the printed `https://<id>.trycloudflare.com/webhooks` URL on the GitHub Ap
 Sign and replay built-in GitHub webhook fixtures (`ping`, `pull_request`, `slash-review`, `slash-ask`, `slash-describe`, `slash-triage`, `check_run`) or a captured JSON file directly against a local server:
 
 ```bash
-npm run replay:webhook -- --probe --scenario pull_request --secret "$GITHUB_WEBHOOK_SECRET" --json
-npm run replay:webhook -- --scenario slash-review --delivery dedupe-1 --secret "$GITHUB_WEBHOOK_SECRET"
+npm run replay:webhook -- --probe --scenario pull_request --json
+npm run replay:webhook -- --scenario slash-review --delivery dedupe-1 --secret "$WEBHOOK_SECRET"
 npm run replay:webhook -- --scenario ping --bad-signature --json
 ```
 
-Pass `--list` to inspect built-in scenarios, or `--payload <file.json> --event <github_event>` to replay a captured delivery. The CLI reads `GITHUB_WEBHOOK_SECRET` and `PR_AGENT_URL` when flags are omitted and never prints the secret.
+Pass `--list` to inspect built-in scenarios, `--comment-id <id>` to reuse a comment id, or `--payload <file.json> --event <github_event>` to replay a captured delivery. By default the CLI targets `http://127.0.0.1:7224` (matching `docker-compose.dev.yml`) and reads `WEBHOOK_SECRET` from the environment, `.env`, or `dev/mock.env` on loopback targets without printing the secret.
 
 ## Test data and external systems
 

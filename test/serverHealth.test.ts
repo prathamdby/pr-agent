@@ -547,5 +547,51 @@ describe("effect webhook server (end-to-end)", () => {
     expect(badReport.signatureMode).toBe("invalid");
     expect(badReport.webhook.status).toBe(401);
     expect(badReport.webhook.body).toBe("invalid signature");
+
+    const envSecretRun = await execFileAsync(
+      process.execPath,
+      ["scripts/replay-webhook.mjs", "--url", baseUrl, "--scenario", "ping", "--json"],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, WEBHOOK_SECRET: testCfg.webhook.secret },
+      },
+    );
+    const envReport = JSON.parse(envSecretRun.stdout) as { webhook: { status: number } };
+    expect(envReport.webhook.status).toBe(200);
+
+    const [askOne, askTwo, askFixed] = await Promise.all([
+      execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", "slash-ask", "--dry-run", "--json"],
+        { cwd: process.cwd() },
+      ),
+      execFileAsync(
+        process.execPath,
+        ["scripts/replay-webhook.mjs", "--scenario", "slash-ask", "--dry-run", "--json"],
+        { cwd: process.cwd() },
+      ),
+      execFileAsync(
+        process.execPath,
+        [
+          "scripts/replay-webhook.mjs",
+          "--scenario",
+          "slash-ask",
+          "--comment-id",
+          "777",
+          "--dry-run",
+          "--json",
+        ],
+        { cwd: process.cwd() },
+      ),
+    ]);
+    const idOne = JSON.parse(askOne.stdout) as {
+      target: string;
+      payload: { comment: { id: number } };
+    };
+    const idTwo = JSON.parse(askTwo.stdout) as { payload: { comment: { id: number } } };
+    const idFixed = JSON.parse(askFixed.stdout) as { payload: { comment: { id: number } } };
+    expect(idOne.target).toBe("http://127.0.0.1:7224");
+    expect(idOne.payload.comment.id).not.toBe(idTwo.payload.comment.id);
+    expect(idFixed.payload.comment.id).toBe(777);
   });
 });

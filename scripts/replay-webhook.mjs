@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const DEFAULT_URL = "http://127.0.0.1:3000";
+const DEFAULT_PORT = "7224";
+const DEFAULT_URL = `http://127.0.0.1:${DEFAULT_PORT}`;
 const DEFAULT_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const REPLAY_SCENARIOS = [
   "ping",
@@ -20,6 +22,46 @@ export function signWebhookBody(secret, rawBody) {
   return `sha256=${crypto.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
 }
 
+function readWebhookSecretFromEnvFile(filePath) {
+  if (!fs.existsSync(filePath)) return undefined;
+  const raw = fs.readFileSync(filePath, "utf8");
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    const match = /^WEBHOOK_SECRET\s*=\s*(.*)$/.exec(trimmed);
+    if (!match) continue;
+    const value = match[1].trim().replace(/^["']|["']$/g, "");
+    if (value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function isLoopbackUrl(rawUrl) {
+  try {
+    const { hostname } = new URL(rawUrl);
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function resolveWebhookSecret(options, env = process.env) {
+  if (options.secret) return options.secret;
+  if (env.WEBHOOK_SECRET) return env.WEBHOOK_SECRET;
+  const candidates = [];
+  if (options.envFile) candidates.push(path.resolve(options.envFile));
+  if (env.PR_AGENT_ENV_FILE) candidates.push(path.resolve(REPO_ROOT, env.PR_AGENT_ENV_FILE));
+  candidates.push(path.join(REPO_ROOT, ".env"));
+  if (isLoopbackUrl(options.url ?? DEFAULT_URL)) {
+    candidates.push(path.join(REPO_ROOT, "dev", "mock.env"));
+  }
+  for (const candidate of candidates) {
+    const found = readWebhookSecretFromEnvFile(candidate);
+    if (found) return found;
+  }
+  return "";
+}
+
 export function buildFixture(scenario, options = {}) {
   const owner = options.owner ?? "octo";
   const repo = options.repo ?? "demo";
@@ -27,7 +69,7 @@ export function buildFixture(scenario, options = {}) {
   const sha = options.sha ?? DEFAULT_SHA;
   const installationId = options.installationId ?? 1001;
   const actorLogin = options.actorLogin ?? "octo-dev";
-  const commentId = options.commentId ?? 9001;
+  const commentId = options.commentId ?? crypto.randomInt(1000, 1_000_000_000);
   const repository = { owner: { login: owner }, name: repo };
   const installation = { id: installationId };
 
@@ -121,9 +163,9 @@ async function fetchText(url, init = {}) {
 
 export async function replayWebhook(options) {
   const baseUrl = (options.url ?? DEFAULT_URL).replace(/\/+$/, "");
-  const secret = options.secret ?? "";
+  const secret = resolveWebhookSecret({ ...options, url: baseUrl });
   if (secret.length === 0 && !options.badSignature && !options.dryRun) {
-    throw new Error("Missing webhook secret. Pass --secret or set GITHUB_WEBHOOK_SECRET.");
+    throw new Error("Missing webhook secret. Pass --secret or set WEBHOOK_SECRET.");
   }
 
   let event;
@@ -187,8 +229,8 @@ function parseIntArg(flag, raw) {
 
 export function parseCliArgs(argv, env = process.env) {
   const options = {
-    url: env.PR_AGENT_URL ?? DEFAULT_URL,
-    secret: env.GITHUB_WEBHOOK_SECRET ?? "",
+    url: env.PR_AGENT_URL ?? `http://127.0.0.1:${env.PORT ?? DEFAULT_PORT}`,
+    secret: env.WEBHOOK_SECRET ?? "",
     scenario: "ping",
     json: false,
     probe: false,
@@ -213,6 +255,7 @@ export function parseCliArgs(argv, env = process.env) {
     else if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--url") options.url = next();
     else if (arg === "--secret") options.secret = next();
+    else if (arg === "--env-file") options.envFile = next();
     else if (arg === "--scenario") options.scenario = next();
     else if (arg === "--event") options.event = next();
     else if (arg === "--payload") options.payloadPath = next();
@@ -223,6 +266,7 @@ export function parseCliArgs(argv, env = process.env) {
     else if (arg === "--installation")
       options.installationId = parseIntArg("--installation", next());
     else if (arg === "--comment") options.comment = next();
+    else if (arg === "--comment-id") options.commentId = parseIntArg("--comment-id", next());
     else if (arg === "--delivery") options.deliveryId = next();
     else throw new Error(`Unknown flag "${arg}". Run with --help for usage.`);
   }
@@ -240,13 +284,15 @@ function usage() {
     "  --payload <file.json>  Replay a custom JSON payload file (requires --event)",
     "  --event <name>         Override X-GitHub-Event header",
     `  --url <base-url>       Target server base URL [default: ${DEFAULT_URL}]`,
-    "  --secret <secret>      Webhook signing secret (or GITHUB_WEBHOOK_SECRET env)",
+    "  --secret <secret>      Webhook signing secret (or WEBHOOK_SECRET / .env / dev/mock.env)",
+    "  --env-file <path>      Explicit env file containing WEBHOOK_SECRET",
     "  --owner <login>        Repository owner [default: octo]",
     "  --repo <name>          Repository name [default: demo]",
     "  --pr <number>          Pull request number [default: 1]",
     "  --sha <hex>            Head commit SHA",
     "  --installation <id>    GitHub App installation id [default: 1001]",
     "  --comment <text>       Comment body for slash-* scenarios",
+    "  --comment-id <id>      Explicit comment id (defaults to a fresh random id per run)",
     "  --delivery <id>        Explicit X-GitHub-Delivery id (reuse to test dedupe)",
     "  --bad-signature        Send an invalid X-Hub-Signature-256 (expect HTTP 401)",
     "  --dry-run              Build and print the fixture without sending HTTP",
