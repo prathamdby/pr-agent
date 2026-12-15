@@ -40,6 +40,7 @@ export const STATECHART_SPECS = [
     owner: "src/review/findingLifecycle.ts",
     enumName: "StepOutcome",
     fieldName: "outcome",
+    exactBfs: true,
     summary:
       "Per-finding reconciliation outcomes covering overlap disambiguation, thread posting, promotion, reopening, and dismissal suppression.",
   },
@@ -70,14 +71,23 @@ function extractBalancedBlock(source, openBraceIndex) {
   throw new Error("Unbalanced brace block in Spock specification");
 }
 
+function parseAllEnums(source) {
+  const enums = new Map();
+  const re =
+    /\btype\s+([A-Z][A-Za-z0-9_]*)\s*=([\s\S]*?)(?=\n\n|\n(?:type|const|struct|impl|model)\b|$)/g;
+  for (const match of source.matchAll(re)) {
+    const variants = [...match[2].matchAll(/\|\s*([A-Z][A-Za-z0-9_]*)/g)].map((m) => m[1]);
+    if (variants.length > 0) enums.set(match[1], variants);
+  }
+  return enums;
+}
+
 function parseEnumVariants(source, enumName) {
-  const match = new RegExp(
-    `\\btype\\s+${enumName}\\s*=([\\s\\S]*?)(?=\\n\\n|\\n(?:type|const|struct|impl|model)\\b|$)`,
-  ).exec(source);
-  if (!match) {
+  const variants = parseAllEnums(source).get(enumName);
+  if (!variants) {
     throw new Error(`Could not find enum type ${enumName}`);
   }
-  return [...match[1].matchAll(/\|\s*([A-Z][A-Za-z0-9_]*)/g)].map((m) => m[1]);
+  return variants;
 }
 
 function parseActions(source) {
@@ -98,6 +108,7 @@ function parseActions(source) {
 function parseModelsAndInvariants(source) {
   const models = [];
   const invariants = new Set();
+  const safeConsts = new Map();
   const safeFalseConsts = new Set();
   const modelRe = /\bmodel\s+([a-zA-Z0-9_]+)\s*\{/g;
   let match = modelRe.exec(source);
@@ -108,8 +119,10 @@ function parseModelsAndInvariants(source) {
     const isNegative = /\bexpect\s*=\s*invariant\s*\(/.test(body);
     models.push({ name, isNegative });
     if (!isNegative) {
-      for (const c of body.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*false\s*;/g)) {
-        safeFalseConsts.add(c[1]);
+      for (const c of body.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*(true|false|-?\d+)\s*;/g)) {
+        const parsedVal = c[2] === "true" ? true : c[2] === "false" ? false : Number(c[2]);
+        safeConsts.set(c[1], parsedVal);
+        if (parsedVal === false) safeFalseConsts.add(c[1]);
       }
     }
     const invBlock = /\binvariants\s*=\s*\[([\s\S]*?)\]/.exec(body);
@@ -121,7 +134,297 @@ function parseModelsAndInvariants(source) {
     modelRe.lastIndex = openBrace + body.length + 2;
     match = modelRe.exec(source);
   }
-  return { models, invariants: [...invariants], safeFalseConsts };
+  return { models, invariants: [...invariants], safeConsts, safeFalseConsts };
+}
+
+function splitTopLevel(text, delimiter) {
+  const parts = [];
+  let depthParen = 0;
+  let depthBrace = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") depthParen += 1;
+    else if (ch === ")") depthParen -= 1;
+    else if (ch === "{") depthBrace += 1;
+    else if (ch === "}") depthBrace -= 1;
+    else if (depthParen === 0 && depthBrace === 0 && text.startsWith(delimiter, i)) {
+      parts.push(text.slice(start, i));
+      start = i + delimiter.length;
+      i += delimiter.length - 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function evalScalarExpr(rawExpr, state, env, consts) {
+  const expr = rawExpr.trim();
+  if (expr === "true") return true;
+  if (expr === "false") return false;
+  if (/^-?\d+$/.test(expr)) return Number(expr);
+
+  const orParts = splitTopLevel(expr, "||");
+  if (orParts.length > 1) {
+    return orParts.some((part) => Boolean(evalScalarExpr(part, state, env, consts)));
+  }
+  const andParts = splitTopLevel(expr, "&&");
+  if (andParts.length > 1) {
+    return andParts.every((part) => Boolean(evalScalarExpr(part, state, env, consts)));
+  }
+
+  if (expr.startsWith("(") && expr.endsWith(")")) {
+    let depth = 0;
+    let wrapsWhole = true;
+    for (let i = 0; i < expr.length - 1; i += 1) {
+      if (expr[i] === "(") depth += 1;
+      else if (expr[i] === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          wrapsWhole = false;
+          break;
+        }
+      }
+    }
+    if (wrapsWhole) return evalScalarExpr(expr.slice(1, -1), state, env, consts);
+  }
+
+  if (expr.startsWith("!")) {
+    return !evalScalarExpr(expr.slice(1), state, env, consts);
+  }
+
+  for (const op of ["==", "!=", ">=", "<=", ">", "<"]) {
+    const cmp = splitTopLevel(expr, op);
+    if (cmp.length === 2) {
+      const lhs = evalScalarExpr(cmp[0], state, env, consts);
+      const rhs = evalScalarExpr(cmp[1], state, env, consts);
+      if (op === "==") return lhs === rhs;
+      if (op === "!=") return lhs !== rhs;
+      if (op === ">=") return lhs >= rhs;
+      if (op === "<=") return lhs <= rhs;
+      if (op === ">") return lhs > rhs;
+      return lhs < rhs;
+    }
+  }
+
+  for (const op of ["+", "-"]) {
+    const arith = splitTopLevel(expr, ` ${op} `);
+    if (arith.length === 2) {
+      const lhs = Number(evalScalarExpr(arith[0], state, env, consts));
+      const rhs = Number(evalScalarExpr(arith[1], state, env, consts));
+      return op === "+" ? lhs + rhs : lhs - rhs;
+    }
+  }
+
+  if (expr.startsWith("self.")) {
+    return state[expr.slice("self.".length)];
+  }
+  if (Object.hasOwn(env, expr)) return env[expr];
+  if (consts.has(expr)) return consts.get(expr);
+  return expr;
+}
+
+function parseStructAssignments(blockBody, baseState, env, consts) {
+  const next = { ...baseState };
+  const cleaned = blockBody.replace(/^\s*\.\.self\s*,?/m, "").trim();
+  for (const part of splitTopLevel(cleaned, ",")) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon === -1) continue;
+    const key = trimmed.slice(0, colon).trim();
+    const valExpr = trimmed.slice(colon + 1).trim();
+    next[key] = evalScalarExpr(valExpr, baseState, env, consts);
+  }
+  return next;
+}
+
+function evalBlockExpr(rawBlock, state, env, consts) {
+  let cursor = 0;
+  const text = rawBlock.trim();
+  const localEnv = { ...env };
+
+  while (cursor < text.length) {
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+    if (cursor >= text.length) break;
+
+    if (text.startsWith("require ", cursor)) {
+      const semi = text.indexOf(";", cursor);
+      const cond = text.slice(cursor + "require ".length, semi);
+      if (!evalScalarExpr(cond, state, localEnv, consts)) return null;
+      cursor = semi + 1;
+      continue;
+    }
+
+    if (text.startsWith("let ", cursor)) {
+      const eq = text.indexOf("=", cursor);
+      const name = text.slice(cursor + "let ".length, eq).trim();
+      let rhsStart = eq + 1;
+      while (rhsStart < text.length && /\s/.test(text[rhsStart])) rhsStart += 1;
+      let depth = 0;
+      let semi = rhsStart;
+      while (semi < text.length) {
+        if (text[semi] === "{") depth += 1;
+        else if (text[semi] === "}") depth -= 1;
+        else if (text[semi] === ";" && depth === 0) break;
+        semi += 1;
+      }
+      const rhs = text.slice(rhsStart, semi).trim();
+      localEnv[name] = rhs.startsWith("if ")
+        ? evalBlockExpr(rhs, state, localEnv, consts)
+        : evalScalarExpr(rhs, state, localEnv, consts);
+      cursor = semi + 1;
+      continue;
+    }
+
+    if (text.startsWith("if ", cursor)) {
+      let pos = cursor;
+      while (pos < text.length) {
+        while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+        if (text.startsWith("if ", pos) || text.startsWith("else if ", pos)) {
+          const isElseIf = text.startsWith("else if ", pos);
+          const condStart = pos + (isElseIf ? "else if ".length : "if ".length);
+          const brace = text.indexOf("{", condStart);
+          const cond = text.slice(condStart, brace).trim();
+          const branchBody = extractBalancedBlock(text, brace);
+          pos = brace + branchBody.length + 2;
+          if (evalScalarExpr(cond, state, localEnv, consts)) {
+            return evalBlockExpr(branchBody, state, localEnv, consts);
+          }
+          continue;
+        }
+        if (text.startsWith("else", pos)) {
+          const brace = text.indexOf("{", pos + "else".length);
+          const branchBody = extractBalancedBlock(text, brace);
+          return evalBlockExpr(branchBody, state, localEnv, consts);
+        }
+        break;
+      }
+      return null;
+    }
+
+    if (text.startsWith("match ", cursor)) {
+      const brace = text.indexOf("{", cursor + "match ".length);
+      const discExpr = text.slice(cursor + "match ".length, brace).trim();
+      const discVal = evalScalarExpr(discExpr, state, localEnv, consts);
+      const matchBody = extractBalancedBlock(text, brace);
+      let pos = 0;
+      while (pos < matchBody.length) {
+        while (pos < matchBody.length && /[\s,]/.test(matchBody[pos])) pos += 1;
+        if (pos >= matchBody.length) break;
+        const arrow = matchBody.indexOf("=>", pos);
+        if (arrow === -1) break;
+        const pattern = matchBody.slice(pos, arrow).trim();
+        let armStart = arrow + 2;
+        while (armStart < matchBody.length && /\s/.test(matchBody[armStart])) armStart += 1;
+        let armExpr;
+        if (matchBody.startsWith("Self", armStart) || matchBody[armStart] === "{") {
+          const open = matchBody.indexOf("{", armStart);
+          const inner = extractBalancedBlock(matchBody, open);
+          armExpr = matchBody.slice(armStart, open + inner.length + 2);
+          pos = open + inner.length + 2;
+        } else {
+          const comma = matchBody.indexOf(",", armStart);
+          armExpr = comma === -1 ? matchBody.slice(armStart) : matchBody.slice(armStart, comma);
+          pos = comma === -1 ? matchBody.length : comma + 1;
+        }
+        if (pattern === discVal || pattern === "_") {
+          const trimmedArm = armExpr.trim();
+          const unwrapped =
+            trimmedArm.startsWith("{") && trimmedArm.endsWith("}")
+              ? trimmedArm.slice(1, -1)
+              : trimmedArm;
+          return evalBlockExpr(unwrapped, state, localEnv, consts);
+        }
+      }
+      return null;
+    }
+
+    if (text.startsWith("Self", cursor) || text.startsWith("State", cursor)) {
+      const open = text.indexOf("{", cursor);
+      const inner = extractBalancedBlock(text, open);
+      return parseStructAssignments(inner, state, localEnv, consts);
+    }
+
+    return evalScalarExpr(text.slice(cursor), state, localEnv, consts);
+  }
+  return null;
+}
+
+function buildInitialStates(initBody, enums, consts) {
+  const anyHeader = /^\s*any\s+([\s\S]*?)\{/.exec(initBody);
+  if (!anyHeader) {
+    const open = initBody.indexOf("{");
+    const inner = extractBalancedBlock(initBody, open);
+    return [parseStructAssignments(inner, {}, {}, consts)];
+  }
+  const bindings = [...anyHeader[1].matchAll(/([a-zA-Z0-9_]+)\s*:\s*([A-Z][A-Za-z0-9_]*)/g)].map(
+    (m) => ({ name: m[1], values: enums.get(m[2]) ?? [] }),
+  );
+  const block = extractBalancedBlock(initBody, anyHeader.index + anyHeader[0].length - 1);
+  const structOpen = block.indexOf("{");
+  const structInner = extractBalancedBlock(block, structOpen);
+
+  let envs = [{}];
+  for (const binding of bindings) {
+    envs = envs.flatMap((env) => binding.values.map((val) => ({ ...env, [binding.name]: val })));
+  }
+  return envs.map((env) => parseStructAssignments(structInner, {}, env, consts));
+}
+
+function extractExactBfsStatechart(clean, specMeta) {
+  const enums = parseAllEnums(clean);
+  const variants = parseEnumVariants(clean, specMeta.enumName);
+  const actions = parseActions(clean);
+  const initAction = actions.find((a) => a.name === "init");
+  if (!initAction) throw new Error(`Missing action init() in ${specMeta.spec}`);
+
+  const { models, invariants, safeConsts } = parseModelsAndInvariants(clean);
+  const initialStates = buildInitialStates(initAction.body, enums, safeConsts);
+  const stepActions = actions.filter((a) => a.name !== "init" && a.name !== "next");
+
+  const visited = new Set();
+  const queue = [];
+  const initStates = new Set();
+  for (const state of initialStates) {
+    initStates.add(state[specMeta.fieldName]);
+    const key = JSON.stringify(state);
+    if (!visited.has(key)) {
+      visited.add(key);
+      queue.push(state);
+    }
+  }
+
+  const edgeKeys = new Set();
+  const edges = [];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const action of stepActions) {
+      const next = evalBlockExpr(action.body, current, {}, safeConsts);
+      if (next == null) continue;
+      const from = current[specMeta.fieldName];
+      const to = next[specMeta.fieldName];
+      const edgeKey = `${from}->${to}:${action.name}`;
+      if (!edgeKeys.has(edgeKey)) {
+        edgeKeys.add(edgeKey);
+        edges.push({ from, to, action: action.name });
+      }
+      const nextKey = JSON.stringify(next);
+      if (!visited.has(nextKey)) {
+        visited.add(nextKey);
+        queue.push(next);
+      }
+    }
+  }
+
+  return {
+    ...specMeta,
+    variants,
+    initStates: [...initStates],
+    edges,
+    models,
+    invariants,
+  };
 }
 
 function parseConditionalSelfTransitions(body, fieldName, variantSet) {
@@ -230,6 +533,9 @@ function parseSources(body, fieldName, variants, variantSet, flagStates, safeFal
 export function extractStatechart(specMeta, repoRoot = REPO_ROOT) {
   const raw = fs.readFileSync(path.join(repoRoot, specMeta.spec), "utf8");
   const clean = stripLineComments(raw);
+  if (specMeta.exactBfs) {
+    return extractExactBfsStatechart(clean, specMeta);
+  }
   const variants = parseEnumVariants(clean, specMeta.enumName);
   const variantSet = new Set(variants);
   const actions = parseActions(clean);

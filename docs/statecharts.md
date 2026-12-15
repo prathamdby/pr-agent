@@ -88,31 +88,23 @@ Per-finding reconciliation outcomes covering overlap disambiguation, thread post
 ```mermaid
 stateDiagram-v2
   [*] --> Pending
-  Pending --> SummaryOnlyIncomplete: submit_new
-  Pending --> AskedQuestion: submit_new
-  Pending --> SummaryOnlyUnanswered: submit_new
   Pending --> PostThread: submit_new
-  AskedQuestion --> SummaryOnlyIncomplete: submit_new
-  AskedQuestion --> AskedQuestion: submit_new
-  AskedQuestion --> SummaryOnlyUnanswered: submit_new
-  AskedQuestion --> PostThread: submit_new
   Pending --> Rejected: submit_distinct
-  Pending --> SummaryOnlyIncomplete: submit_distinct
-  Pending --> PostThread: submit_distinct
-  AskedQuestion --> Rejected: submit_distinct
-  AskedQuestion --> SummaryOnlyIncomplete: submit_distinct
-  AskedQuestion --> PostThread: submit_distinct
   Pending --> Rejected: submit_continues
+  Pending --> AskedQuestion: submit_new
+  Pending --> PostThread: submit_distinct
   Pending --> Reaffirm: submit_continues
   Pending --> PromoteSummary: submit_continues
   Pending --> ReopenThread: submit_continues
-  Pending --> SummaryOnlyIncomplete: submit_continues
   Pending --> SuppressedDismissed: submit_continues
-  AskedQuestion --> Rejected: submit_continues
+  Pending --> SummaryOnlyIncomplete: submit_new
+  Pending --> SummaryOnlyIncomplete: submit_distinct
+  Pending --> SummaryOnlyIncomplete: submit_continues
+  AskedQuestion --> SummaryOnlyUnanswered: submit_new
+  AskedQuestion --> PostThread: submit_distinct
   AskedQuestion --> Reaffirm: submit_continues
   AskedQuestion --> PromoteSummary: submit_continues
   AskedQuestion --> ReopenThread: submit_continues
-  AskedQuestion --> SummaryOnlyIncomplete: submit_continues
   AskedQuestion --> SuppressedDismissed: submit_continues
 ```
 

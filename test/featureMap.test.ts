@@ -83,6 +83,16 @@ describe("feature map", () => {
     expect(actual).toContain("```mermaid\nstateDiagram-v2");
     expect(actual).toContain("Awaiting --> Approved: slash_review");
     expect(actual).toContain("Pending --> ReopenThread: submit_continues");
+    expect(actual).toContain("AskedQuestion --> SummaryOnlyUnanswered: submit_new");
+    expect(actual).toContain("AskedQuestion --> PostThread: submit_distinct");
+    expect(actual).not.toContain("Pending --> SummaryOnlyUnanswered: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> AskedQuestion: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> PostThread: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_new");
+    expect(actual).not.toContain("AskedQuestion --> Rejected: submit_distinct");
+    expect(actual).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_distinct");
+    expect(actual).not.toContain("AskedQuestion --> Rejected: submit_continues");
+    expect(actual).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_continues");
     expect(actual).not.toContain("OutcomeUnknown --> Pending: start_mutation");
   });
 });
