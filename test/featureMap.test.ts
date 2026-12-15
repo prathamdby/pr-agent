@@ -124,6 +124,93 @@ describe("feature map", () => {
     expect(edges).not.toContain("AskedQuestion --> Rejected: submit_continues");
     expect(edges).not.toContain("AskedQuestion --> SummaryOnlyIncomplete: submit_continues");
   });
+
+  it("produces a structured SDLC meta-loop audit report", () => {
+    const raw = execFileSync(
+      process.execPath,
+      ["scripts/audit-sdlc-loop.mjs", "--days", "30", "--json"],
+      {
+        cwd: process.cwd(),
+        encoding: "utf8",
+      },
+    );
+    const report = JSON.parse(raw) as {
+      windowDays: number;
+      hotspots: {
+        totalFixCommits: number;
+        subsystems: Array<{ subsystem: string; fuzzTargets: string[] }>;
+      };
+      guardAllowlists: unknown[];
+      baselines: unknown[];
+      policyRules: Array<{ file: string; hasGuardRef: boolean }>;
+      actions: Array<{ kind: string; target: string }>;
+    };
+    expect(report.windowDays).toBe(30);
+    expect(typeof report.hotspots.totalFixCommits).toBe("number");
+    expect(Array.isArray(report.hotspots.subsystems)).toBe(true);
+    expect(report.guardAllowlists.length).toBeGreaterThan(0);
+    expect(Array.isArray(report.baselines)).toBe(true);
+    expect(Array.isArray(report.policyRules)).toBe(true);
+    expect(Array.isArray(report.actions)).toBe(true);
+
+    const settingsSub = report.hotspots.subsystems.find((s) => s.subsystem === "src/settings");
+    if (settingsSub) {
+      expect(settingsSub.fuzzTargets).not.toContain("fuzz/targets/viewCache.ts");
+    }
+    const errorsSub = report.hotspots.subsystems.find((s) => s.subsystem === "src/errors");
+    if (errorsSub) {
+      expect(errorsSub.fuzzTargets).not.toContain("fuzz/targets/operationIntent.ts");
+    }
+
+    const actionTargets = new Set(report.actions.map((a) => a.target));
+    for (const rule of report.policyRules) {
+      expect(actionTargets.has(rule.file)).toBe(true);
+    }
+
+    const tmpGit = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-audit-git-"));
+    try {
+      execFileSync("git", ["init"], { cwd: tmpGit, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpGit });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: tmpGit });
+      fs.mkdirSync(path.join(tmpGit, "src", "solo"), { recursive: true });
+      fs.writeFileSync(path.join(tmpGit, "src", "solo", "one.ts"), "export const x = 1;\n");
+      execFileSync("git", ["add", "."], { cwd: tmpGit });
+      execFileSync("git", ["commit", "-m", "fix: handle single-file hotspot"], {
+        cwd: tmpGit,
+        stdio: "ignore",
+      });
+      const soloRaw = execFileSync(
+        process.execPath,
+        ["scripts/audit-sdlc-loop.mjs", "--root", tmpGit, "--days", "30", "--json"],
+        { cwd: process.cwd(), encoding: "utf8" },
+      );
+      const soloReport = JSON.parse(soloRaw) as {
+        hotspots: {
+          totalFixCommits: number;
+          subsystems: Array<{ subsystem: string; fixCommits: number }>;
+        };
+      };
+      expect(soloReport.hotspots.totalFixCommits).toBe(1);
+      expect(soloReport.hotspots.subsystems).toEqual([
+        expect.objectContaining({ subsystem: "src/solo", fixCommits: 1 }),
+      ]);
+    } finally {
+      fs.rmSync(tmpGit, { recursive: true, force: true });
+    }
+
+    const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-audit-nogit-"));
+    try {
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          ["scripts/audit-sdlc-loop.mjs", "--root", nonGit, "--days", "30", "--json"],
+          { cwd: process.cwd(), stdio: "pipe" },
+        ),
+      ).toThrow();
+    } finally {
+      fs.rmSync(nonGit, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ci gate", () => {
