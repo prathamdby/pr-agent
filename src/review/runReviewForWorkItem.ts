@@ -706,6 +706,7 @@ async function runFullReviewAgainstRepositoryView(
           artifact.declaredDuplicateGroups.length > 0
             ? { declaredDuplicateGroups: artifact.declaredDuplicateGroups }
             : {}),
+          ...(artifact.startedAtMs === undefined ? {} : { startedAtMs: artifact.startedAtMs }),
         },
         fence: fenceForEpoch(ctx.leaseEpoch),
         attemptCount: ctx.env.claim?.attemptCount ?? ctx.item.attemptCount,
@@ -931,6 +932,7 @@ async function tryReplaySavedReviewSummary(
     payload: saved.payload,
     ledger: saved.ledger,
     coverage: saved.coverage,
+    ...(saved.startedAtMs === undefined ? {} : { startedAtMs: saved.startedAtMs }),
   });
   if (published.kind === "stopped") {
     if (staleHeadAtPublish.value || published.reason === "stale_head") {

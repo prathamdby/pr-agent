@@ -4403,6 +4403,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         renames: [["src/old.ts", "src/new.ts"]],
         deletedPaths: ["src/gone.ts"],
         declaredDuplicateGroups: [[canonicalId, duplicateId]],
+        startedAtMs: Date.now() - 42_000,
       },
       fence: fenceForEpoch(lease.leaseEpoch),
       attemptCount: 1,
@@ -4438,6 +4439,99 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
           (event) => event.kind === "resolveInlineReviewThread" && event.threadId === "PRRT_dup",
         ),
       ).toBe(true);
+      expect(summaryBody).toMatch(/\b4[2-9]s\b/);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("description executor probe: job signal abort after save throws and preserves saved artifact for retry", async () => {
+    const headSha = "d".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `rung3/desc-abort-${id.slice(0, 8)}#14`;
+    await insertWorkItem({ id, type: "description", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "description",
+      workItemId: id,
+      holderId: "holder-desc-abort",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeDescriptionWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 14,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 14 },
+      { headSha },
+    );
+    const controller = new AbortController();
+    let llmRuns = 0;
+    vi.spyOn(descriptionRunModule, "runFullPrDescription").mockImplementation(async () => {
+      llmRuns += 1;
+      controller.abort(new Error("job signal aborted"));
+      return {
+        lastAssistant: {} as never,
+        published: false,
+        publishSuperseded: false,
+        payload: {
+          title: "Abort retry title",
+          type: ["Enhancement"],
+          description: "Saved before signal abort",
+        },
+        mapMode: "omit",
+      };
+    });
+
+    const execution = createDescriptionWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    const firstEnv = {
+      ...makeEnv({
+        item,
+        prSurface: surface,
+        headSha,
+        leaseEpoch: lease.leaseEpoch,
+        attemptCount: 1,
+      }),
+      signal: controller.signal,
+      shouldAbortPublish: async () => controller.signal.aborted,
+    };
+
+    try {
+      await expect(execution.execute(item, firstEnv)).rejects.toThrow();
+      expect(llmRuns).toBe(1);
+      expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(0);
+      expect(await artifactCount(id)).toBe(1);
+
+      const second = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 2,
+        }),
+      );
+      expect(second).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({ kind: "description", outcome: "published" }),
+      });
+      expect(llmRuns).toBe(1);
+      expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(1);
       expect(await artifactCount(id)).toBe(0);
     } finally {
       await cleanupWorkItem(id, resourceKey);

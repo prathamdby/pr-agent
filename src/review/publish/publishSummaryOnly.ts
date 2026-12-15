@@ -87,6 +87,7 @@ export async function publishReviewSummaryOnly(
     readonly ledger: FindingLedger;
     readonly coverage?: ReviewCoverage;
     readonly staleReview?: boolean;
+    readonly startedAtMs?: number;
   },
 ): Promise<PublishSummaryOnlyResult> {
   const coverage = input.coverage ?? { kind: "full" };
@@ -100,12 +101,14 @@ export async function publishReviewSummaryOnly(
   }
   if (session.saveSummaryArtifact) {
     const declaredDuplicateGroups = session.duplicateCleanup.declaredGroups();
+    const runStartedAtMs = input.startedAtMs ?? snapshotReviewRunMetrics()?.startedAtMs;
     await session.saveSummaryArtifact({
       payload: input.payload,
       ledger: input.ledger,
       coverage,
       ...(session.policyAlert === undefined ? {} : { policyAlert: session.policyAlert }),
       ...(declaredDuplicateGroups.length > 0 ? { declaredDuplicateGroups } : {}),
+      ...(runStartedAtMs === undefined ? {} : { startedAtMs: runStartedAtMs }),
     });
   }
   const duplicates = await session.duplicateCleanup.clean(session);
@@ -196,7 +199,7 @@ export async function publishReviewSummaryOnly(
       : await loadRenderableHeadCi(ciPool, owner, repo, headSha, session.installationId);
   const ciSummary = renderedCi.summary;
   const durationMs = resolveReviewWallClockMs({
-    metricsStartedAtMs: metricsSnapshot?.startedAtMs,
+    metricsStartedAtMs: input.startedAtMs ?? metricsSnapshot?.startedAtMs,
     endedAtMs: Date.now(),
   });
   const summaryBody = renderReviewSummaryComment(input.payload, {

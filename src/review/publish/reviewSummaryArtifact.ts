@@ -100,6 +100,7 @@ const reviewSummaryArtifactSchema = v.strictObject({
   renames: v.optional(v.array(v.tuple([v.string(), v.string()]))),
   deletedPaths: v.optional(v.array(v.string())),
   declaredDuplicateGroups: v.optional(v.array(v.array(findingIdSchema))),
+  startedAtMs: v.optional(v.pipe(v.number(), v.finite())),
 });
 
 export type SavedReviewSummaryArtifact = {
@@ -111,6 +112,7 @@ export type SavedReviewSummaryArtifact = {
   readonly renames?: readonly (readonly [string, string])[];
   readonly deletedPaths?: readonly string[];
   readonly declaredDuplicateGroups?: readonly (readonly FindingId[])[];
+  readonly startedAtMs?: number;
 };
 
 export function reviewSummaryArtifactInputFingerprint(params: {
@@ -142,5 +144,6 @@ export function decodeReviewSummaryArtifact(raw: unknown): SavedReviewSummaryArt
     ...(parsed.output.declaredDuplicateGroups === undefined
       ? {}
       : { declaredDuplicateGroups: parsed.output.declaredDuplicateGroups }),
+    ...(parsed.output.startedAtMs === undefined ? {} : { startedAtMs: parsed.output.startedAtMs }),
   };
 }

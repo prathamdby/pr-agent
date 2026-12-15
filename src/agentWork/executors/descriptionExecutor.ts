@@ -6,6 +6,9 @@ import type {
 } from "../durableJob.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import type { DescriptionWorkItem } from "../types.ts";
+import { AppError } from "../../errors/appError.ts";
+import { isPrActorLeaseHeld } from "../prActorLease.ts";
+import { shouldSkipWork } from "../workItemStateRepository.ts";
 import {
   createPublishContext,
   descriptionFailureReplyOperationKey,
@@ -13,6 +16,7 @@ import {
   operationIntentMarker,
   OPERATION_INTENT_MUTATING_KEY,
   OPERATION_INTENT_RESULT_KEY,
+  throwIfExecutionAborted,
 } from "../publishOnce.ts";
 import { publishDescriptionPayload } from "../../agent/description/descriptionPublish.ts";
 import { runFullPrDescription } from "../../agent/description/descriptionRun.ts";
@@ -149,7 +153,8 @@ export function createDescriptionWorkExecution({
           };
         },
         checkFreshness: async () => {
-          if (await env.shouldAbortPublish()) {
+          throwIfExecutionAborted(env.signal, { workItemId: item.id });
+          if (await shouldSkipWork(pool, item)) {
             return {
               ok: false,
               result: {
@@ -157,6 +162,26 @@ export function createDescriptionWorkExecution({
                 completion: { kind: "description", outcome: "superseded", source: payload.source },
               },
             };
+          }
+          if (
+            env.leaseEpoch != null &&
+            !(await isPrActorLeaseHeld(pool, item.id, env.leaseEpoch))
+          ) {
+            throw new AppError({
+              domain: "agent_work",
+              kind: "pr_actor_lease_lost",
+              message: "PR actor lease is no longer held by this execution",
+              context: { workItemId: item.id, leaseEpoch: env.leaseEpoch },
+            });
+          }
+          if (await env.shouldAbortPublish()) {
+            throwIfExecutionAborted(env.signal, { workItemId: item.id });
+            throw new AppError({
+              domain: "agent_work",
+              kind: "pr_actor_lease_lost",
+              message: "Description publish was aborted before completion",
+              context: { workItemId: item.id },
+            });
           }
           return { ok: true };
         },

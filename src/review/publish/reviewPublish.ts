@@ -717,6 +717,7 @@ export type ReviewPublishSession = {
     readonly coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>;
     readonly policyAlert?: string;
     readonly declaredDuplicateGroups?: readonly (readonly FindingId[])[];
+    readonly startedAtMs?: number;
   }) => Promise<void>;
 };
 
