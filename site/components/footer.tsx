@@ -52,10 +52,10 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
   const year = new Date().getFullYear();
   return (
     <footer className={continuesSky ? "sky-fold sky-fold-continued" : "sky-fold"}>
-      <div className="container-x pt-12 pb-5 sm:pt-16 sm:pb-6">
-        <div className="grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-3 lg:grid-cols-[minmax(0,4fr)_minmax(0,2fr)_minmax(0,2fr)_minmax(0,3fr)] lg:gap-12">
-          <div className="col-span-2 pb-2 sm:col-span-3 lg:col-span-1 lg:pb-0">
-            <a href="/" className="inline-flex items-center gap-2.5 rounded-sm text-text">
+      <div className="container-x pt-region pb-inset-md sm:pt-section-sm sm:pb-inset-md">
+        <div className="grid grid-cols-2 gap-x-cluster gap-y-block sm:grid-cols-3 lg:grid-cols-[minmax(0,4fr)_minmax(0,2fr)_minmax(0,2fr)_minmax(0,3fr)] lg:gap-region">
+          <div className="col-span-2 pb-inline sm:col-span-3 lg:col-span-1 lg:pb-0">
+            <a href="/" className="inline-flex items-center gap-inline rounded-sm text-text">
               <img
                 src="/logo.png"
                 alt=""
@@ -65,7 +65,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
               />
               <span className="text-ui font-semibold tracking-[-0.01em]">{PRODUCT_NAME}</span>
             </a>
-            <p className="mt-4 max-w-md text-sm leading-body text-text-secondary lg:max-w-xs">
+            <p className="mt-group max-w-md text-sm leading-body text-text-secondary lg:max-w-xs">
               AI pull request reviews on servers you run. MIT licensed, no per-seat fee, your GitHub
               credentials and model keys stay with you.
             </p>
@@ -73,7 +73,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
 
           <div>
             <p className="text-sm font-medium text-text">Product</p>
-            <ul className="mt-2 flex flex-col">
+            <ul className="mt-inline flex flex-col">
               {PRODUCT_LINKS.map((link) => (
                 <li key={link.href}>
                   <a href={link.href} className={linkClassName}>
@@ -85,7 +85,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
           </div>
           <div>
             <p className="text-sm font-medium text-text">For agents</p>
-            <ul className="mt-2 flex flex-col">
+            <ul className="mt-inline flex flex-col">
               {AGENT_FILES.map((resource) => (
                 <li key={resource.path}>
                   <a
@@ -101,7 +101,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
           </div>
           <div className="col-span-2 sm:col-span-1">
             <p className="text-sm font-medium text-text">Documentation</p>
-            <ul className="mt-2 flex flex-col">
+            <ul className="mt-inline flex flex-col">
               {DOC_LINKS.map((doc) => (
                 <li key={doc.url}>
                   <a
@@ -118,7 +118,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
           </div>
         </div>
 
-        <div className="mt-24 flex flex-wrap items-center justify-between gap-x-6 gap-y-4 border-t border-on-accent/40 pt-5 text-label text-on-accent sm:mt-28 lg:justify-start">
+        <div className="mt-section-lg flex flex-wrap items-center justify-between gap-x-cluster gap-y-group border-t border-on-accent/40 pt-inset-md text-label text-on-accent sm:mt-section-xl lg:justify-start">
           <p className="tabular">
             © {year} {PRODUCT_NAME}. MIT licensed.
           </p>
@@ -126,7 +126,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
             aria-hidden="true"
             className="hidden h-4 w-px bg-on-accent/40 lg:order-last lg:block"
           />
-          <ul className="flex items-center gap-3 lg:order-last lg:gap-2.5">
+          <ul className="flex items-center gap-related lg:order-last lg:gap-inline">
             {SOCIAL_LINKS.map(({ href, label, Icon }) => (
               <li key={href}>
                 <a
@@ -142,7 +142,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
               </li>
             ))}
           </ul>
-          <ul className="flex w-full flex-wrap items-center gap-x-5 gap-y-2 lg:ml-auto lg:w-auto lg:gap-x-6">
+          <ul className="flex w-full flex-wrap items-center gap-x-group gap-y-inline lg:ml-auto lg:w-auto lg:gap-x-cluster">
             <li>
               <a
                 href={LICENSE_URL}

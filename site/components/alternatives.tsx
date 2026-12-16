@@ -25,7 +25,7 @@ function Mark({ value }: { readonly value: ComparisonMark }) {
       );
     case "partial":
       return (
-        <span className="inline-flex h-6 items-center gap-1.5 text-xs text-text-secondary">
+        <span className="inline-flex h-6 items-center gap-hair text-xs text-text-secondary">
           <Minus className="size-3.5" />
           Partial
         </span>
@@ -60,14 +60,14 @@ function ComparisonTable() {
           <tr className="border-b border-line">
             <th
               scope="col"
-              className="px-5 pt-5 pb-4 text-xs font-medium text-text-tertiary"
+              className="px-inset-md pt-inset-md pb-group text-xs font-medium text-text-tertiary"
               style={{ width: `${CRITERIA_COLUMN_PERCENT}%` }}
             >
               Criteria
             </th>
             {ALTERNATIVE_ROWS.map((tool) => (
-              <th key={tool.id} scope="col" className="px-3 pt-5 pb-4 text-center">
-                <span className="inline-flex flex-col items-center gap-2.5 text-text">
+              <th key={tool.id} scope="col" className="px-related pt-inset-md pb-group text-center">
+                <span className="inline-flex flex-col items-center gap-inline text-text">
                   <BrandLogo name={tool.id} className="size-6" />
                   <span className="text-label font-medium">{tool.name}</span>
                 </span>
@@ -78,11 +78,14 @@ function ComparisonTable() {
         <tbody className="divide-y divide-line">
           {COMPARISON_CRITERIA.map((criterion) => (
             <tr key={criterion.label}>
-              <th scope="row" className="px-5 py-3.5 text-ui leading-snug font-heading text-text">
+              <th
+                scope="row"
+                className="px-inset-md py-group text-ui leading-snug font-heading text-text"
+              >
                 {criterion.label}
               </th>
               {ALTERNATIVE_ROWS.map((tool) => (
-                <td key={tool.id} className="px-3 py-3.5 text-center">
+                <td key={tool.id} className="px-related py-group text-center">
                   <Mark value={criterion.marks[tool.id]} />
                 </td>
               ))}
@@ -96,11 +99,11 @@ function ComparisonTable() {
 
 function ComparisonCards() {
   return (
-    <ul className="space-y-4 md:hidden">
+    <ul className="space-y-cluster md:hidden">
       {COMPARISON_CRITERIA.map((criterion) => (
-        <li key={criterion.label} className="card px-5 pt-5 pb-2">
+        <li key={criterion.label} className="card px-inset-md pt-inset-md pb-related">
           <h3 className="text-ui leading-snug font-heading text-text">{criterion.label}</h3>
-          <ul className="mt-2 divide-y divide-line">
+          <ul className="mt-inline divide-y divide-line">
             {ALTERNATIVE_ROWS.map((tool) => {
               const self = tool.id === SELF;
               return (
@@ -108,15 +111,15 @@ function ComparisonCards() {
                   key={tool.id}
                   className={
                     self
-                      ? "-mx-3 flex min-h-12 items-center justify-between gap-4 rounded-sm bg-linear-to-b/oklab from-wash-soft to-wash-mid px-3 py-2"
-                      : "flex min-h-12 items-center justify-between gap-4 py-2"
+                      ? "-mx-related flex min-h-12 items-center justify-between gap-group rounded-sm bg-linear-to-b/oklab from-wash-soft to-wash-mid px-related py-inline"
+                      : "flex min-h-12 items-center justify-between gap-group py-inline"
                   }
                 >
                   <span
                     className={
                       self
-                        ? "inline-flex items-center gap-2.5 text-ui font-heading text-text"
-                        : "inline-flex items-center gap-2.5 text-ui text-text-secondary"
+                        ? "inline-flex items-center gap-inline text-ui font-heading text-text"
+                        : "inline-flex items-center gap-inline text-ui text-text-secondary"
                     }
                   >
                     <BrandLogo name={tool.id} className="size-4.5 shrink-0" />
@@ -142,7 +145,7 @@ export function Alternatives() {
         title="Pick PR Agent when hosted review is the problem"
         description="CodeRabbit, Greptile, Cursor Bugbot, and Macroscope sell hosted review. PR Agent is for teams that want the reviewer, the AI keys, and the review data in their own account."
       />
-      <div className="mt-10 sm:mt-12">
+      <div className="mt-block sm:mt-region">
         <ComparisonTable />
         <ComparisonCards />
       </div>

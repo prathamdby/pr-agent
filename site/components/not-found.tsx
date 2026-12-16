@@ -10,18 +10,18 @@ export function NotFound() {
   return (
     <>
       <Header />
-      <main id="main-content" className="container-x py-16 sm:py-24">
-        <div className="grid gap-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-20">
+      <main id="main-content" className="container-x py-section-sm sm:py-section-lg">
+        <div className="grid gap-region lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-section-md">
           <div>
             <Eyebrow>404</Eyebrow>
-            <h1 className="mt-5 text-[clamp(2rem,4vw,3rem)] font-display leading-display tracking-display text-text">
+            <h1 className="mt-group text-[clamp(2rem,4vw,3rem)] font-display leading-display tracking-display text-text">
               This page does not exist
             </h1>
-            <p className="mt-3 max-w-[46ch] text-base leading-description text-text-secondary sm:text-lead">
+            <p className="mt-related max-w-[46ch] text-base leading-description text-text-secondary sm:text-lead">
               The PR Agent site is one landing page plus a few machine-readable files. Everything it
               publishes is listed here.
             </p>
-            <div className="mt-8 flex flex-wrap gap-3">
+            <div className="mt-block flex flex-wrap gap-related">
               <ButtonLink href="/" trailingIcon={<ChevronRight className="size-4" />}>
                 Go to the landing page
               </ButtonLink>
@@ -36,11 +36,11 @@ export function NotFound() {
             </div>
           </div>
 
-          <ul className="divide-y divide-line card px-5 sm:px-6">
+          <ul className="divide-y divide-line card px-inset-md">
             {AGENT_RESOURCES.map((resource) => (
               <li
                 key={resource.path}
-                className="flex flex-col gap-1 py-4 sm:flex-row sm:items-baseline sm:gap-5"
+                className="flex flex-col gap-hair py-group sm:flex-row sm:items-baseline sm:gap-cluster"
               >
                 <a
                   href={resource.path}

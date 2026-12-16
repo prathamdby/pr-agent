@@ -106,6 +106,26 @@
   --weight-heading: 530;
   --toggle-track: 45%;
 
+  /*
+    4-pt spacing primitives. Every value is a multiple of 4px (0.25rem). Nothing outside @theme
+    reads these directly; components reach them through the Gestalt relationship tokens below.
+  */
+  --space-0: 0px;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+  --space-20: 5rem;
+  --space-24: 6rem;
+  --space-28: 7rem;
+  --space-32: 8rem;
+
   &[data-theme="dark"] {
     color-scheme: dark;
     --palette-backdrop: #05080f;
@@ -265,6 +285,52 @@
   --radius-2xl: 24px;
 
   /*
+    Semantic 4-pt spacing tokens assigned by Gestalt relationships (proximity, common region,
+    and nesting). Proximity steps grow from tightly bound pairs to macro section rhythm; insets
+    step down monotonically as containers nest.
+  */
+  /* 4px: micro proximity for label/value pairs, compact chips, and toggle chrome */
+  --spacing-hair: var(--space-1);
+  /* 8px: inline proximity for icon-to-label pairs, button gaps, and tight subtext */
+  --spacing-inline: var(--space-2);
+  /* 12px: related siblings, heading-to-description, button-to-button, and compact rows */
+  --spacing-related: var(--space-3);
+  /* 16px: within a group, eyebrow-to-heading, and default control inline padding */
+  --spacing-group: var(--space-4);
+  /* 24px: between sibling groups, copy-to-list, and card-to-card stack/grid gaps */
+  --spacing-cluster: var(--space-6);
+  /* 32px: between major blocks, description-to-CTA, and mobile heading-to-body */
+  --spacing-block: var(--space-8);
+  /* 48px: section heading-to-body on sm+, wide column splits, and desktop footer columns */
+  --spacing-region: var(--space-12);
+  /* 8px: outer shell framing a nested panel (tabs shell, code figure, pricing shell, menu) */
+  --spacing-inset-xs: var(--space-2);
+  /* 16px: compact container inset (mock windows, code pre, mobile wash panels) */
+  --spacing-inset-sm: var(--space-4);
+  /* 24px: standard card and medium wash container inset */
+  --spacing-inset-md: var(--space-6);
+  /* 32px: spacious container inset (quickstart cards on sm+, desktop wash panels) */
+  --spacing-inset-lg: var(--space-8);
+  /* 40px: feature panel inset (desktop tab copy column) and mobile step rhythm */
+  --spacing-inset-xl: var(--space-10);
+  /* 20px: mobile page horizontal gutter and section anchor scroll-margin */
+  --spacing-page-sm: var(--space-5);
+  /* 32px: tablet page horizontal gutter from sm */
+  --spacing-page-md: var(--space-8);
+  /* 48px: desktop page horizontal gutter from lg */
+  --spacing-page-lg: var(--space-12);
+  /* 64px: mobile section vertical rhythm, sticky header clearance, and hero stage offset */
+  --spacing-section-sm: var(--space-16);
+  /* 80px: tablet section vertical rhythm, root scroll-padding-top, and wide feature split */
+  --spacing-section-md: var(--space-20);
+  /* 96px: desktop section vertical rhythm and mobile footer legal bar separation */
+  --spacing-section-lg: var(--space-24);
+  /* 112px: sticky column top offset, CTA lead top on sm+, and desktop footer legal bar */
+  --spacing-section-xl: var(--space-28);
+  /* 128px: featured sky band vertical breathing room on desktop */
+  --spacing-section-2xl: var(--space-32);
+
+  /*
     Depth comes from layered shadows. Each layer doubles its distance at a low alpha, so the edge
     stays crisp while the falloff is long and soft, the way light from above actually behaves. The
     first layer is a hairline that stands in for a border.
@@ -388,7 +454,7 @@
     interpolate-size: allow-keywords;
     scroll-behavior: smooth;
     /* Clears the 64px sticky header, so focus scrolled into view is never hidden under it. */
-    scroll-padding-top: 80px;
+    scroll-padding-top: var(--spacing-section-md);
     /* The press scale is the tap feedback; the grey mobile tap flash would double it. */
     -webkit-tap-highlight-color: transparent;
   }
@@ -465,10 +531,10 @@
 
   .skip-link {
     position: fixed;
-    left: 1rem;
-    top: 1rem;
+    left: var(--spacing-group);
+    top: var(--spacing-group);
     z-index: 100;
-    padding: 0.625rem 0.875rem;
+    padding: var(--spacing-related) var(--spacing-group);
     background: var(--color-surface);
     color: var(--color-text);
     border-radius: var(--radius-sm);
@@ -517,9 +583,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 0.375rem;
+    gap: var(--spacing-inline);
     height: 2.5rem;
-    padding-inline: 1rem;
+    padding-inline: var(--spacing-group);
     border-radius: var(--radius-sm);
     font-size: 0.875rem;
     font-weight: 500;
@@ -544,11 +610,11 @@
 
   /* An icon on the right needs less padding on that side to look centred. */
   .btn-trailing {
-    padding-inline: 1rem 0.75rem;
+    padding-inline: var(--spacing-group) var(--spacing-related);
   }
 
   .btn-leading {
-    padding-inline: 0.75rem 1rem;
+    padding-inline: var(--spacing-related) var(--spacing-group);
   }
 
   .btn-trailing > svg {
@@ -744,7 +810,7 @@
 
   /* Small raised tag for a label or a command. Colour and font family stay with the caller. */
   .chip {
-    @apply rounded-xs bg-surface-raised px-2 py-1 text-xs shadow-ring;
+    @apply rounded-xs bg-surface-raised px-inline py-hair text-xs shadow-ring;
   }
 
   /*
@@ -754,8 +820,8 @@
   */
   .tabs-shell {
     --tabs-radius: var(--radius-2xl);
-    --tabs-pad: 8px;
-    --tabs-panel-pad: 6px;
+    --tabs-pad: var(--spacing-inset-xs);
+    --tabs-panel-pad: var(--spacing-hair);
     padding: var(--tabs-pad);
     border-radius: var(--tabs-radius);
     background: var(--color-surface-raised);
@@ -850,18 +916,18 @@
   }
 
   .site-header nav a.nav-link {
-    padding-inline: 0.75rem;
+    padding-inline: var(--spacing-related);
   }
 
   .menu-theme {
     display: none;
     justify-content: center;
-    padding: 0.25rem 0.75rem 0.375rem;
+    padding: var(--spacing-hair) var(--spacing-related) var(--spacing-inline);
   }
 
   @container site-header (max-width: 49.9375rem) {
     .site-header nav a.nav-link {
-      padding-inline: 0.5rem;
+      padding-inline: var(--spacing-inline);
     }
   }
 
@@ -877,9 +943,9 @@
 
   .menu-panel {
     position: fixed;
-    inset: 4.5rem 0.75rem auto;
+    inset: calc(var(--spacing-section-sm) + var(--spacing-inline)) var(--spacing-related) auto;
     z-index: 50;
-    padding: 0.5rem;
+    padding: var(--spacing-inset-xs);
     border-radius: var(--radius-lg);
     background: var(--color-overlay);
     @apply shadow-menu;
@@ -899,7 +965,7 @@
   .menu-panel[data-open="true"] {
     display: flex;
     flex-direction: column;
-    gap: 0.125rem;
+    gap: var(--spacing-hair);
     opacity: 1;
     scale: 1;
     transition-duration: 180ms;
@@ -912,7 +978,7 @@
 
   .menu-scrim {
     position: fixed;
-    inset: 4rem 0 0;
+    inset: var(--spacing-section-sm) 0 0;
     z-index: 30;
     background: var(--color-scrim);
     backdrop-filter: blur(2px);
@@ -984,7 +1050,7 @@
     align-items: center;
     justify-content: space-between;
     height: 3rem;
-    padding-inline: 0.75rem;
+    padding-inline: var(--spacing-related);
     border-radius: 0.625rem;
     font-size: 1rem;
     font-weight: var(--font-weight-heading);
@@ -1008,9 +1074,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 0.5rem;
+    gap: var(--spacing-inline);
     height: 2.75rem;
-    margin: 0.125rem 0.25rem 0.25rem;
+    margin: var(--spacing-hair);
     border-radius: 0.625rem;
     background: var(--color-overlay-well);
     @apply shadow-well;
@@ -1025,8 +1091,8 @@
     position: relative;
     display: flex;
     flex-shrink: 0;
-    gap: 2px;
-    padding: 3px;
+    gap: var(--spacing-hair);
+    padding: var(--spacing-hair);
     border-radius: 9999px;
     background: color-mix(in oklab, var(--color-surface) var(--toggle-track), transparent);
     @apply shadow-track;
@@ -1035,7 +1101,7 @@
 
   .theme-thumb {
     position: absolute;
-    inset: 3px auto 3px 3px;
+    inset: var(--spacing-hair) auto var(--spacing-hair) var(--spacing-hair);
     width: 28px;
     border-radius: 9999px;
     background: var(--color-surface);
@@ -1046,7 +1112,7 @@
   }
 
   :root[data-theme="dark"] .theme-thumb {
-    translate: 30px 0;
+    translate: 32px 0;
     background: var(--color-line);
   }
 
@@ -1158,8 +1224,8 @@
     position: relative;
     isolation: isolate;
     overflow: clip;
-    margin-top: -4rem;
-    padding-top: 4rem;
+    margin-top: calc(var(--spacing-section-sm) * -1);
+    padding-top: var(--spacing-section-sm);
     background: linear-gradient(
       to bottom in oklab,
       var(--color-wash-strong) 0%,
@@ -1379,7 +1445,7 @@
   .sky-fold::after {
     content: "";
     position: absolute;
-    inset: auto -10% -2rem;
+    inset: auto -10% calc(var(--spacing-block) * -1);
     height: 14rem;
     z-index: -1;
     pointer-events: none;
@@ -1450,18 +1516,18 @@
     width: 100%;
     max-width: 72rem;
     margin-inline: auto;
-    padding-inline: 1.25rem;
+    padding-inline: var(--spacing-page-sm);
   }
 
   @media (min-width: 40rem) {
     .container-x {
-      padding-inline: 2rem;
+      padding-inline: var(--spacing-page-md);
     }
   }
 
   @media (min-width: 64rem) {
     .container-x {
-      padding-inline: 3rem;
+      padding-inline: var(--spacing-page-lg);
     }
   }
 
@@ -1480,7 +1546,7 @@
   .hit-area::after {
     content: "";
     position: absolute;
-    inset: -4px -6px;
+    inset: calc(var(--spacing-hair) * -1) calc(var(--spacing-inline) * -1);
   }
 
   .text-balance {

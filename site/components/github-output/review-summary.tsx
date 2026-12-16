@@ -52,7 +52,7 @@ export function ReviewSummaryMock({ compact = false, frame = "inline" }: ReviewS
     ...FINDINGS.map((finding) => ({
       label: `${finding.severity} · ${finding.confidence}`,
       value: (
-        <div className="space-y-0.5">
+        <div className="space-y-hair">
           <p className="font-medium text-text">{finding.title}</p>
           <p className="text-meta text-text-tertiary italic">
             {finding.marker} · <GhCode>{finding.file}</GhCode> · {finding.lines}
@@ -74,7 +74,7 @@ export function ReviewSummaryMock({ compact = false, frame = "inline" }: ReviewS
           {
             label: "Follow-ups",
             value: (
-              <div className="space-y-0.5">
+              <div className="space-y-hair">
                 {FOLLOW_UPS.map((item) => (
                   <p key={item}>{item}</p>
                 ))}

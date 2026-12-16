@@ -51,15 +51,15 @@ function highlight(code: string, language: Language) {
 
 export function CodeBlock({ label, code, language }: CodeBlockProps) {
   return (
-    <figure className="rounded-md bg-surface-raised p-1.5 shadow-ring">
-      <figcaption className="flex items-center justify-between gap-3 pt-0.5 pr-0.5 pb-1.5 pl-2">
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary">
+    <figure className="rounded-md bg-surface-raised p-inset-xs shadow-ring">
+      <figcaption className="flex items-center justify-between gap-related px-inline pt-hair pb-inline">
+        <span className="inline-flex items-center gap-inline text-xs font-medium text-text-secondary">
           <Terminal className="size-3.5" />
           {label}
         </span>
         <CopyButton text={code} target={`${label} snippet`} />
       </figcaption>
-      <pre className="overflow-x-auto rounded-xs bg-surface p-4 text-label leading-body shadow-soft">
+      <pre className="overflow-x-auto rounded-xs bg-surface p-inset-sm text-label leading-body shadow-soft">
         <code>{highlight(code, language)}</code>
       </pre>
     </figure>

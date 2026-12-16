@@ -42,19 +42,19 @@ function GhGfmTable({ rows }: { readonly rows: readonly TriageRow[] }) {
     <table className="w-full border-collapse text-left text-meta leading-snug">
       <thead>
         <tr className="border-b border-line text-text">
-          <th scope="col" className="py-1.5 pr-2 font-semibold">
+          <th scope="col" className="py-inline pr-inline font-semibold">
             Severity
           </th>
-          <th scope="col" className="py-1.5 pr-2 font-semibold">
+          <th scope="col" className="py-inline pr-inline font-semibold">
             Finding
           </th>
-          <th scope="col" className="py-1.5 pr-2 font-semibold">
+          <th scope="col" className="py-inline pr-inline font-semibold">
             Location
           </th>
-          <th scope="col" className="py-1.5 pr-2 font-semibold">
+          <th scope="col" className="py-inline pr-inline font-semibold">
             Verdict
           </th>
-          <th scope="col" className="py-1.5 font-semibold">
+          <th scope="col" className="py-inline font-semibold">
             Thread
           </th>
         </tr>
@@ -65,14 +65,16 @@ function GhGfmTable({ rows }: { readonly rows: readonly TriageRow[] }) {
             key={`${row.path}-${row.line}`}
             className="border-b border-line align-top last:border-b-0"
           >
-            <td className="py-1.5 pr-2 font-semibold text-text">{row.severity}</td>
-            <td className="py-1.5 pr-2 text-text-secondary">{row.finding}</td>
-            <td className="py-1.5 pr-2 whitespace-nowrap text-text-secondary">
+            <td className="py-inline pr-inline font-semibold text-text">{row.severity}</td>
+            <td className="py-inline pr-inline text-text-secondary">{row.finding}</td>
+            <td className="py-inline pr-inline whitespace-nowrap text-text-secondary">
               <GhCode>{row.path}</GhCode> L{row.line}
             </td>
-            <td className="py-1.5 pr-2 whitespace-nowrap text-text-secondary">{row.verdict}</td>
+            <td className="py-inline pr-inline whitespace-nowrap text-text-secondary">
+              {row.verdict}
+            </td>
 
-            <td className="py-1.5">
+            <td className="py-inline">
               <span className="text-accent-text underline decoration-line">thread</span>
             </td>
           </tr>
@@ -86,7 +88,7 @@ export function TriageReportMock() {
   return (
     <GhComment surface="Pull request conversation" frame="window">
       <GhTitle>PR Agent Triage</GhTitle>
-      <div className="space-y-2.5 text-text-secondary">
+      <div className="space-y-related text-text-secondary">
         <p>
           Full PR triage.
           <br />
@@ -96,8 +98,8 @@ export function TriageReportMock() {
           1 Fixed · 1 Already resolved · 0 Skipped · 1 Dismissed · 0 Previously resolved
         </p>
         <div>
-          <p className="mb-1 text-text">Pushed commits:</p>
-          <ul className="space-y-0.5">
+          <p className="mb-hair text-text">Pushed commits:</p>
+          <ul className="space-y-hair">
             <li>
               <GhCode>a1b2c3d</GhCode> Fix webhook ack race (1 file, +12 −3)
             </li>
@@ -106,7 +108,7 @@ export function TriageReportMock() {
         <div className="overflow-x-auto">
           <GhGfmTable rows={ROWS} />
         </div>
-        <section className="space-y-1.5">
+        <section className="space-y-inline">
           <GhLabel>Policy suggestions for dismissed findings</GhLabel>
           <p>
             Commit these to <GhCode>.pr-agent/*.mdc</GhCode> to steer future reviews:

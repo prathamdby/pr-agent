@@ -14,13 +14,14 @@ The page is a TanStack Start app (React 19, Tailwind v4). Tailwind’s stock pal
 6. [Radii](#radii)
 7. [Depth](#depth)
 8. [Motion](#motion)
-9. [Layout](#layout)
-10. [Components](#components)
-11. [Icons and marks](#icons-and-marks)
-12. [Content and voice](#content-and-voice)
-13. [Do and don’t](#do-and-dont)
-14. [Verification](#verification)
-15. [File map](#file-map)
+9. [Spacing](#spacing)
+10. [Layout](#layout)
+11. [Components](#components)
+12. [Icons and marks](#icons-and-marks)
+13. [Content and voice](#content-and-voice)
+14. [Do and don’t](#do-and-dont)
+15. [Verification](#verification)
+16. [File map](#file-map)
 
 ## Reference and mood
 
@@ -409,11 +410,67 @@ Recipes, all in `globals.css`:
 - **Skip link.** `transition: transform 150ms var(--ease-out-quart)` from `translateY(-200%)` to `0` on `:focus-visible`.
 - **Reduced motion.** `html { scroll-behavior: auto }`; `.btn` keeps only its colour and shadow transitions; the lift, press, chevron slide, sheen, copy ring, menu scale, thumb travel, and icon rotation are removed; and `.skip-link, .disclosure-icon, .menu-panel, .menu-scrim, .theme-thumb, .swap > *, .site-header > header::before { transition-duration: 0ms }`. Utility transitions that move something (the hero pill press, the `GhDetails` chevron) add `motion-reduce:transition-none`. Keyframe entrances are applied with the `motion-safe:` variant, so they never run for readers who asked for less motion.
 
+## Spacing
+
+Every margin, padding, gap, and scroll inset on the site sits on a single global **4-pt scale** (multiples of `4px` / `0.25rem`). Raw scale primitives (`--space-0` through `--space-32`) live in `:root` and are never read directly by components; `@theme` exposes semantic `--spacing-*` aliases named for the **Gestalt relationship** between elements.
+
+### Primitives
+
+| Primitive    | Value     | Pixels |
+| ------------ | --------- | ------ |
+| `--space-0`  | `0px`     | 0px    |
+| `--space-1`  | `0.25rem` | 4px    |
+| `--space-2`  | `0.5rem`  | 8px    |
+| `--space-3`  | `0.75rem` | 12px   |
+| `--space-4`  | `1rem`    | 16px   |
+| `--space-5`  | `1.25rem` | 20px   |
+| `--space-6`  | `1.5rem`  | 24px   |
+| `--space-8`  | `2rem`    | 32px   |
+| `--space-10` | `2.5rem`  | 40px   |
+| `--space-12` | `3rem`    | 48px   |
+| `--space-16` | `4rem`    | 64px   |
+| `--space-20` | `5rem`    | 80px   |
+| `--space-24` | `6rem`    | 96px   |
+| `--space-28` | `7rem`    | 112px  |
+| `--space-32` | `8rem`    | 128px  |
+
+### Semantic tokens
+
+| Token                   | Value                     | Purpose                                                                                                                    |
+| ----------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `--spacing-hair`        | `var(--space-1)` (4px)    | Micro proximity: tightly bound label/value pairs, compact chips, badge padding, menu item gap, toggle chrome               |
+| `--spacing-inline`      | `var(--space-2)` (8px)    | Inline proximity: icon-to-label pairs, button inner gap, heading-to-tight-subtext, compact row vertical padding            |
+| `--spacing-related`     | `var(--space-3)` (12px)   | Related siblings: heading-to-description, button-to-button gap, compact row spacing, icon-side button padding              |
+| `--spacing-group`       | `var(--space-4)` (16px)   | Within a group: eyebrow-to-heading, paragraph-to-cue, default button inline padding, inner list spacing                    |
+| `--spacing-cluster`     | `var(--space-6)` (24px)   | Between sibling groups: copy-to-list, card-to-card bento and stack gaps, mobile footer column gap                          |
+| `--spacing-block`       | `var(--space-8)` (32px)   | Between major blocks: description-to-CTA, hero copy-to-actions, mobile section heading-to-body                             |
+| `--spacing-region`      | `var(--space-12)` (48px)  | Section heading-to-body on `sm+`, wide column splits, desktop footer columns                                               |
+| `--spacing-inset-xs`    | `var(--space-2)` (8px)    | Tight frame inset: outer shell around a nested panel (`.tabs-shell`, `CodeBlock` figure, pricing shell, mobile menu panel) |
+| `--spacing-inset-sm`    | `var(--space-4)` (16px)   | Compact container inset: mock windows, code `<pre>`, mobile wash panels                                                    |
+| `--spacing-inset-md`    | `var(--space-6)` (24px)   | Standard card inset: `.card` padding, FAQ card, comparison table header/cell inline padding, medium wash                   |
+| `--spacing-inset-lg`    | `var(--space-8)` (32px)   | Spacious container inset: quickstart step cards on `sm+`, tab copy column on `sm`, desktop wash panels                     |
+| `--spacing-inset-xl`    | `var(--space-10)` (40px)  | Feature panel inset: desktop tab copy column (`lg:p-inset-xl`), hero top offset on mobile, step-to-step timeline rhythm    |
+| `--spacing-page-sm`     | `var(--space-5)` (20px)   | Mobile page horizontal gutter (`.container-x`) and section anchor `scroll-margin-top`                                      |
+| `--spacing-page-md`     | `var(--space-8)` (32px)   | Tablet page horizontal gutter (`.container-x` from `40rem`)                                                                |
+| `--spacing-page-lg`     | `var(--space-12)` (48px)  | Desktop page horizontal gutter (`.container-x` from `64rem`)                                                               |
+| `--spacing-section-sm`  | `var(--space-16)` (64px)  | Mobile section vertical rhythm, sticky header clearance, and hero stage separation on `sm+`                                |
+| `--spacing-section-md`  | `var(--space-20)` (80px)  | Tablet section vertical rhythm (`sm`), root `scroll-padding-top`, and wide desktop feature split                           |
+| `--spacing-section-lg`  | `var(--space-24)` (96px)  | Desktop section vertical rhythm (`lg`) and mobile footer legal bar separation                                              |
+| `--spacing-section-xl`  | `var(--space-28)` (112px) | Sticky column top offset under the header, CTA lead top on `sm+`, and desktop footer legal bar separation                  |
+| `--spacing-section-2xl` | `var(--space-32)` (128px) | Featured sky band vertical breathing room on desktop (`Pricing`)                                                           |
+
+### Gestalt principles
+
+- **Proximity.** Related elements sit closer than unrelated ones: label-to-value (`hair` 4px) < icon-to-label (`inline` 8px) < heading-to-description (`related` 12px) < eyebrow-to-heading (`group` 16px) < copy-to-list (`cluster` 24px) < description-to-CTA (`block` 32px) < section heading-to-content (`region` 48px) < section-to-section (`section-sm/md/lg` 64/80/96px).
+- **Common region and nesting.** Spacing inside a container never exceeds the container's own padding or the separation between sibling containers. Each level of nesting steps down the scale monotonically (for example, in the capabilities bento: section `96px` → heading-to-grid `48px` → card-to-card `24px` → card inset `24px` → header-to-copy `16px` → paragraph-to-paragraph `12px` → title-to-trigger `8px` → chip inner padding `4px`).
+- **Heading hierarchy.** Heading-to-its-content (`related` 12px or `inline` 8px) is always tighter than content-to-the-next-heading (`cluster` 24px to `inset-xl` 40px).
+- **No off-grid or non-token spacing.** `npm run check:site-design` rejects raw numeric, fractional, `px`, or arbitrary spacing utilities in TSX and raw `px`/`rem` spacing literals in `globals.css`.
+
 ## Layout
 
-- **Container.** `.container-x`: `max-width: 72rem`, `padding-inline` `1.25rem`, then `2rem` from `40rem`, then `3rem` from `64rem`.
+- **Container.** `.container-x`: `max-width: 72rem`, `padding-inline` `--spacing-page-sm` (20px), then `--spacing-page-md` (32px) from `40rem`, then `--spacing-page-lg` (48px) from `64rem`.
 - **Breakpoints.** Tailwind defaults: `sm` 40rem, `md` 48rem, `lg` 64rem. `.page-frame` uses `min-width: 84rem`. `.site-header` is an inline-size container with queries at `23.5rem` and `49.9375rem`.
-- **Section rhythm.** `Section` renders a `py-16 sm:py-20 lg:py-24` band around a `container-x scroll-mt-5` that carries the anchor `id`. Content under a `SectionHeading` starts at `mt-10 sm:mt-12`.
+- **Section rhythm.** `Section` renders a `py-section-sm sm:py-section-md lg:py-section-lg` band around a `container-x scroll-mt-page-sm` that carries the anchor `id`. Content under a `SectionHeading` starts at `mt-block sm:mt-region`.
 - **Anchors.** Every section the header or footer links to is a `Section` (pricing builds the same band by hand, see [Section, heading, eyebrow](#section-heading-eyebrow)), and the `id` sits on its inner container, not the padded band, so the band's `py-16`/`py-20`/`py-24` never shifts where the content lands. The container's `scroll-mt-5` (20px) plus the root `scroll-padding-top` of 80px puts the first line 100px down at every breakpoint, clearing the 64px header with room to spare. `aria-labelledby` stays on the `<section>`. The providers strip sets `scroll-mt-5` on its unpadded `<section>` by hand because it is not a `Section`; its top rule lands at the same 100px.
 - **Sticky header.** `sticky top-0 z-40`, 64px tall, transparent at the top of the page so the hero sky runs behind it. A 1px sentinel above it (`absolute inset-x-0 top-0 h-px`) feeds an `IntersectionObserver`; when the sentinel leaves the viewport the header gets `data-stuck="true"`. `data-open="true"` (the mobile menu) uses the same fill, so the menu never sits on bare sky or page content. The fill, blur, and `shadow-header` live on `header::before` and fade in (see [Motion](#motion)). `shadow-header-edge` stays only while the bar is at rest.
 - **Sticky side columns.** Features and FAQ pin their copy column at `lg:sticky lg:top-28 lg:self-start` (112px, under the header).
@@ -542,17 +599,17 @@ Both labels occupy the same grid cell, so the button keeps the width of the long
 
 `site/components/github-output/primitives.tsx` renders bot output the way GitHub’s light theme does, so the examples look like the real thing.
 
-| Primitive   | Recipe                                                                                                                                                                                                                                                                                                                                                                                |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GhComment` | `overflow-hidden text-xs leading-mock text-text` on an `<article>`, in a `window` frame or the inline `rounded-sm bg-surface shadow-soft`; header `border-b border-line bg-surface-raised px-3 py-2` with the logo, `pr-agent`, a `bot` badge (`rounded-xs px-1 py-px text-badge font-medium text-text-secondary shadow-ring`), “commented just now”, and the `surface` label on `sm` |
-| `GhTitle`   | `border-b border-line pb-1.5 text-sm font-semibold text-text`, a markdown `##` as GitHub renders it                                                                                                                                                                                                                                                                                   |
-| `GhNote`    | `border-l-[3px] border-accent-solid py-0.5 pl-3 text-text-secondary` with an `Info` icon and “Note” in `text-accent-text`                                                                                                                                                                                                                                                             |
-| `GhCode`    | `rounded-xs bg-surface-raised px-1 py-px font-mono text-meta text-text`                                                                                                                                                                                                                                                                                                               |
-| `GhLabel`   | `font-semibold text-text`                                                                                                                                                                                                                                                                                                                                                             |
-| `GhKvTable` | `w-full border-collapse text-left`, rows `border-b border-line align-top last:border-b-0`, `th` `w-24 py-2 pr-3 font-semibold text-text sm:w-28`, no header row                                                                                                                                                                                                                       |
-| `GhDetails` | `disclosure group` on a `<details>`, with a `ChevronRight size-3.5` that rotates 90° on open                                                                                                                                                                                                                                                                                          |
-| `GhPill`    | `inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-meta font-medium whitespace-nowrap` plus a tone                                                                                                                                                                                                                                                                         |
-| `GhPre`     | `overflow-x-auto rounded-xs bg-surface-raised p-2.5 font-mono text-meta leading-mock text-text`                                                                                                                                                                                                                                                                                       |
+| Primitive   | Recipe                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GhComment` | `overflow-hidden text-xs leading-mock text-text` on an `<article>`, in a `window` frame or the inline `rounded-sm bg-surface shadow-soft`; header `border-b border-line bg-surface-raised px-related py-inline` with the logo, `pr-agent`, a `bot` badge (`rounded-xs px-hair py-0 text-badge font-medium text-text-secondary shadow-ring`), “commented just now”, and the `surface` label on `sm` |
+| `GhTitle`   | `border-b border-line pb-inline text-sm font-semibold text-text`, a markdown `##` as GitHub renders it                                                                                                                                                                                                                                                                                             |
+| `GhNote`    | `border-l-[3px] border-accent-solid py-hair pl-related text-text-secondary` with an `Info` icon and “Note” in `text-accent-text`                                                                                                                                                                                                                                                                   |
+| `GhCode`    | `rounded-xs bg-surface-raised px-hair py-0 font-mono text-meta text-text`                                                                                                                                                                                                                                                                                                                          |
+| `GhLabel`   | `font-semibold text-text`                                                                                                                                                                                                                                                                                                                                                                          |
+| `GhKvTable` | `w-full border-collapse text-left`, rows `border-b border-line align-top last:border-b-0`, `th` `w-24 py-inline pr-related font-semibold text-text sm:w-28`, no header row                                                                                                                                                                                                                         |
+| `GhDetails` | `disclosure group` on a `<details>`, with a `ChevronRight size-3.5` that rotates 90° on open                                                                                                                                                                                                                                                                                                       |
+| `GhPill`    | `inline-flex h-5 items-center gap-hair rounded-full px-inline text-meta font-medium whitespace-nowrap` plus a tone                                                                                                                                                                                                                                                                                 |
+| `GhPre`     | `overflow-x-auto rounded-xs bg-surface-raised p-related font-mono text-meta leading-mock text-text`                                                                                                                                                                                                                                                                                                |
 
 Pill tones: `success` is `bg-success-soft text-success`, `danger` is `bg-danger-soft text-danger`, `warning` is `bg-warning-soft text-warning`, `neutral` is `bg-surface-raised text-text-secondary shadow-ring`, `accent` is `bg-accent-soft text-accent-text`. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `triage-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
 

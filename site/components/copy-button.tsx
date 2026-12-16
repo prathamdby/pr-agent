@@ -38,8 +38,8 @@ export function CopyButton({
 
   const chassis = {
     primary: "btn btn-primary btn-leading h-9 rounded-xs text-label",
-    secondary: prefix ? "btn btn-secondary px-3" : "btn btn-secondary btn-trailing",
-    ghost: "btn btn-ghost h-7 gap-1.5 rounded-xs pr-2 pl-1.5 text-xs",
+    secondary: prefix ? "btn btn-secondary px-related" : "btn btn-secondary btn-trailing",
+    ghost: "btn btn-ghost h-7 gap-hair rounded-xs px-inline text-xs",
   }[variant];
 
   const icon = (
