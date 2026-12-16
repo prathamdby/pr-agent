@@ -37,7 +37,7 @@ export function CopyButton({
   };
 
   const chassis = {
-    primary: "btn btn-primary btn-leading h-9 rounded-xs text-label",
+    primary: "btn btn-primary btn-leading h-9 rounded-sm text-label",
     secondary: prefix ? "btn btn-secondary px-related" : "btn btn-secondary btn-trailing",
     ghost: "btn btn-ghost h-7 gap-hair rounded-xs px-inline text-xs",
   }[variant];

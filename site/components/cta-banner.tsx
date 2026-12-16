@@ -27,7 +27,7 @@ export function CtaBanner() {
           Clone the repository, fill one env file, and start the stack with Compose. The first
           review lands on your next pull request.
         </p>
-        <div className="mx-auto mt-cluster flex max-w-full flex-col gap-inline rounded-md bg-surface p-inset-xs shadow-card sm:mt-block sm:w-fit sm:flex-row sm:items-center sm:gap-inline">
+        <div className="mx-auto mt-cluster flex max-w-full flex-col gap-inline card p-inset-xs sm:mt-block sm:w-fit sm:flex-row sm:items-center sm:gap-inline">
           <code
             className="min-w-0 overflow-hidden px-related pt-related pb-inline text-left text-sm whitespace-nowrap text-text-secondary mask-r-from-80% sm:truncate sm:py-0 sm:pr-inline sm:pl-related sm:mask-none"
             title={CLONE_COMMAND}

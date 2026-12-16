@@ -358,7 +358,7 @@ Worked example, the tabs shell in `globals.css`:
 }
 ```
 
-Worked example, the CTA command box in `site/components/cta-banner.tsx`: the box is `rounded-md bg-surface p-1.5 shadow-card` (12px radius, 6px padding), so the primary `CopyButton` inside it is `rounded-xs` (6px). The same maths puts `rounded-xs` chips inside `py-1` code captions and `rounded-sm` tiles inside `p-6` cards.
+Worked example, the CTA command box in `site/components/cta-banner.tsx`: the box is `card p-inset-xs` (16px radius, 8px padding), so the primary `CopyButton` inside it is `rounded-sm` (8px). The same maths puts `rounded-xs` chips inside `py-1` code captions and `rounded-sm` tiles inside `p-6` cards.
 
 ## Depth
 
