@@ -24,6 +24,7 @@ import {
   FULL_WORKSPACE_TOOL_NAMES,
   neutralizeForgedTrustHeaders,
   noToolsTurnGuidance,
+  reasoningDisciplineGuidance,
   renderWorkspaceHarness,
   scopePushbackGuidance,
   severityRubric,
@@ -259,6 +260,7 @@ export const orchestratorSystemPrompt = [
     "- blastRadius: required. One plain-text sentence (25 words or fewer; same plain-text rules as followUps) on impact spread if the change is wrong. Lead with the stance (narrow vs wide), then the why. Treat changes touching auth, permissions, payments, personal data, secrets, migrations, dependency bumps, infra or config, weakened validation, sensitive logging, silent failure paths, UI or consumer breaks, or missing proof/profile/coverage on user-visible, performance, or edge-case behavior as wide spread even on small diffs; name the highest-impact touched area or gap first without copying secret or personal values. Omit scores, emojis, category headings, and links.",
     "- Set `category` to `security` on every finding that names a security risk, because the security label depends on it.",
   ].join("\n"),
+  reasoningDisciplineGuidance,
 ].join("\n\n");
 
 const reconRiskMapGuidance = [
@@ -595,6 +597,8 @@ export const BOUND_POLICY_JUDGE_SYSTEM_PROMPT = [
   "Each asked pair is self-contained: one finding and one always-apply rule. Most findings do not violate a given rule.",
   'The reply is {"yes":["p0"]}, listing only ids from the asked list.',
   "Include an id in yes only when the finding's own text and snippet clearly break that pair's rule; when unclear, leave it out and the finding still publishes without a policy path.",
+  "",
+  reasoningDisciplineGuidance,
 ].join("\n");
 
 export function buildBoundPolicyJudgeUserMessage(pairs: readonly BoundPolicyJudgePair[]): string {
