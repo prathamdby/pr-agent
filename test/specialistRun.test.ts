@@ -24,6 +24,7 @@ import {
   highStakesTrivialTrapGuidance,
   outOfScopeFilesGuidance,
   readOnlyReviewGuidance,
+  reasoningDisciplineGuidance,
   scopePushbackGuidance,
   severityRubric,
 } from "../src/prompts/shared.ts";
@@ -485,6 +486,7 @@ describe("runSpecialist", () => {
       scopePushbackGuidance,
       communicationGuidance,
       specialistFindingsReportContract,
+      reasoningDisciplineGuidance,
     ] as const;
     expect(new Set(prompts).size).toBe(prompts.length);
     for (const sentence of identities) {
@@ -554,6 +556,24 @@ describe("runSpecialist", () => {
       BOUND_POLICY_JUDGE_SYSTEM_PROMPT,
     ]) {
       expect(prompt.includes(scopePushbackGuidance)).toBe(false);
+    }
+  });
+
+  it("appends reasoning discipline once in every system prompt", () => {
+    const prompts = [
+      specialistSharedPrefix,
+      orchestratorSystemPrompt,
+      buildAskSystemPrompt(),
+      CI_SUMMARY_SYSTEM_PROMPT,
+      SUMMARIZATION_SYSTEM_PROMPT,
+      descriptionSystemPrompt,
+      triageSystemPrompt,
+      verificationSystemPrompt,
+      BOUND_POLICY_JUDGE_SYSTEM_PROMPT,
+    ];
+    for (const prompt of prompts) {
+      expect(prompt.split(reasoningDisciplineGuidance).length - 1).toBe(1);
+      expect(prompt.endsWith(reasoningDisciplineGuidance)).toBe(true);
     }
   });
 

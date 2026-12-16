@@ -18,6 +18,11 @@ export const scopePushbackGuidance = [
   "Do the work this prompt assigns and push back on scope creep. Leave out unrelated rewrites and wish lists; state a real problem directly with its proving code.",
 ].join("\n");
 
+export const reasoningDisciplineGuidance = [
+  "## Reasoning discipline",
+  "Minimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate settled conclusions, or generate long theoretical discussions. Prefer direct inspection and verification over endless deliberation, and submit or reply once settled. Be concise in both thinking and final output.",
+].join("\n");
+
 export const SEVERITY_DEFINITIONS = [
   "P0: a demonstrated, reachable path to a consequential production failure (data loss or corruption, security breach, crash or outage, or money movement) proved in code read this session. Sensitive file names, style or policy issues, and speculative chains are never P0. Missing tests are P0 only for a `coverage_gap` setting `criticalPath` (`money`, `data_integrity`, or `correctness`) with closed `testEvidence`.",
   "P1: a high-confidence defect with a concrete trigger and an observable consequence for a caller, user, persisted record, security boundary, or operator; or a `coverage_gap` with closed `testEvidence` outside a critical path.",
@@ -673,4 +678,6 @@ export const specialistSharedPrefix = [
   communicationGuidance,
   "",
   specialistFindingsReportContract,
+  "",
+  reasoningDisciplineGuidance,
 ].join("\n");
