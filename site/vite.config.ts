@@ -47,6 +47,49 @@ function conditionalFromNode(request: IncomingMessage) {
   });
 }
 
+const DEFERRED_SECTION =
+  /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.[jt]sx?$/;
+
+function collapseClientSharedChunks(): Plugin {
+  return {
+    name: "collapse-client-shared-chunks",
+    apply: "build",
+    configEnvironment(name, options) {
+      if (name !== "client") {
+        return;
+      }
+      options.build ??= {};
+      options.build.modulePreload = false;
+      const current = options.build.rolldownOptions ?? {};
+      const output = current.output;
+      const group = {
+        name: "critical",
+        priority: 30,
+        minSize: 0,
+        test: (id: string) =>
+          id.includes("/site/") && !id.includes("node_modules") && !DEFERRED_SECTION.test(id),
+      };
+      const applySplit = (item: Exclude<typeof output, readonly unknown[] | undefined>) => {
+        const splitting = item.codeSplitting;
+        const previous = typeof splitting === "object" && splitting !== null ? splitting : {};
+        return {
+          ...item,
+          codeSplitting: {
+            ...previous,
+            groups: [...(previous.groups ?? []), group],
+          },
+        };
+      };
+      options.build.rolldownOptions = {
+        ...current,
+        output: Array.isArray(output)
+          ? output.map((item) => applySplit(item))
+          : applySplit(output ?? {}),
+      };
+    },
+  };
+}
+
 function serveMarkdownRoutesInDev() {
   const routes = new Map<string, (request: IncomingMessage) => Response>([
     [
@@ -103,6 +146,7 @@ export default defineConfig({
     llmsTxtBuildPlugin(),
     llmsTxtServePlugin(),
     contentRevisionBuildPlugin(),
+    collapseClientSharedChunks(),
     serveMarkdownRoutesInDev(),
     tailwindcss(),
     tanstackStart({

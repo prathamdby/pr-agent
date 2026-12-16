@@ -1,4 +1,5 @@
 import { HeadContent, Outlet, Scripts, createRootRoute } from "@tanstack/react-router";
+import { SectionPrefetch } from "@/components/deferred-sections";
 import { NotFound } from "@/components/not-found";
 import {
   AI_CATALOG,
@@ -161,12 +162,12 @@ function RootLayout() {
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };",
+              'window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)};function loadInsights(){var script=document.createElement("script");script.src="/_vercel/insights/script.js";script.defer=!0;document.head.appendChild(script)}if(document.readyState==="complete")loadInsights();else addEventListener("load",loadInsights,{once:!0});',
           }}
         />
-        <script defer src="/_vercel/insights/script.js" />
       </head>
       <body className="min-h-svh bg-bg text-text">
+        <SectionPrefetch />
         <a href="#main-content" className="skip-link">
           Skip to content
         </a>

@@ -1,5 +1,6 @@
 import { BrandLogo } from "@/components/brand-logos";
-import { Check, Minus, X } from "@/components/icons";
+import { Check, X } from "@/components/icons";
+import { Minus } from "@/components/icons-deferred";
 import { Section, SectionHeading } from "@/components/section";
 import { ALTERNATIVE_ROWS, COMPARISON_CRITERIA, type ComparisonMark } from "@/lib/content";
 import { PRODUCT_NAME } from "@/lib/seo";

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { CopyButton } from "@/components/copy-button";
-import { Terminal } from "@/components/icons";
+import { Terminal } from "@/components/icons-deferred";
 
 type Language = "bash" | "dotenv";
 

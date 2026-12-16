@@ -1,6 +1,7 @@
 import type { ComponentType, ReactNode } from "react";
 import { GhPill } from "@/components/github-output/primitives";
-import { Document, Eye, Info, Question, Refresh, Wrench } from "@/components/icons";
+import { Info } from "@/components/icons";
+import { Document, Eye, Question, Refresh, Wrench } from "@/components/icons-deferred";
 import { Section, SectionHeading } from "@/components/section";
 import { CAPABILITIES, type CapabilityId } from "@/lib/content";
 

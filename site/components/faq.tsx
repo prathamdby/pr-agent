@@ -1,5 +1,6 @@
 import { ButtonLink } from "@/components/button";
-import { ArrowUpRight, Plus } from "@/components/icons";
+import { ArrowUpRight } from "@/components/icons";
+import { Plus } from "@/components/icons-deferred";
 import { Section, SectionTitle } from "@/components/section";
 import { FAQ_ITEMS } from "@/lib/content";
 import { REPO_URL } from "@/lib/site";

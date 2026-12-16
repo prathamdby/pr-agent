@@ -1,5 +1,6 @@
 import { ButtonLink } from "@/components/button";
-import { ArrowUpRight, Comment, Gauge, PullRequest, Scan, Server } from "@/components/icons";
+import { ArrowUpRight } from "@/components/icons";
+import { Comment, Gauge, PullRequest, Scan, Server } from "@/components/icons-deferred";
 import { Section, SectionTitle } from "@/components/section";
 import { FEATURES } from "@/lib/content";
 import { DOCS_URL } from "@/lib/site";

@@ -4,6 +4,7 @@
 
 The repository docs are written for the person who installs and runs PR Agent. This file is the same facts for an agent.
 The human landing page is sparse by design. This file is the full offering layer.
+Below-fold landing sections load their JavaScript after hover, focus, touch, or a nearby viewport. The initial page does not wait on those chunks. The insights script starts after the window load event.
 Read `When to use PR Agent` first if you are deciding whether to bring PR Agent up at all.
 Queryable knowledge: GET /llms?query=your_question (plain text) or GET /llms/json?query=your_question (JSON).
 Broad queries such as all or everything return this whole file. Specific queries return matching sections.
