@@ -1,4 +1,5 @@
-import { GitHubMark, LinkedInMark, XMark } from "@/components/icons";
+import { GitHubMark } from "@/components/icons";
+import { LinkedInMark, XMark } from "@/components/icons-deferred";
 import { AGENT_RESOURCES, DOC_LINKS } from "@/lib/agentResources";
 import { llmsNudgeTitle } from "@/lib/llmsNudge";
 import { LICENSE_URL, LINKEDIN_URL, REPO_URL, X_URL } from "@/lib/site";

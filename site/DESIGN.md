@@ -720,7 +720,7 @@ The banner ends on `wash-mid` and the footer picks it up there: the landing page
 
 ### Hugeicons
 
-Every UI icon comes from `site/components/icons.tsx`, which wraps `@hugeicons/react` with glyphs from `@hugeicons/core-free-icons` (stroke-rounded set):
+Every UI icon comes from `site/components/icons.tsx` or `site/components/icons-deferred.tsx`. Above-the-fold glyphs stay in the first file. Glyphs used only below the fold stay in the second. Both wrap `@hugeicons/react` with glyphs from `@hugeicons/core-free-icons` (stroke-rounded set):
 
 ```tsx
 <HugeiconsIcon
@@ -733,7 +733,7 @@ Every UI icon comes from `site/components/icons.tsx`, which wraps `@hugeicons/re
 />
 ```
 
-The 1.5 stroke matches Allo at 400–500, so an icon beside a label reads as the same ink. Every icon is decorative and hidden from assistive tech; the text beside it carries the meaning. Exported names: `ChevronRight`, `ArrowUpRight`, `Plus`, `Minus`, `Check`, `Copy`, `Menu`, `X`, `Sun`, `Moon`, `GitHubMark`, `XMark` (the X logo; `X` is the close icon), `LinkedInMark`, `Terminal`, `Server`, `PullRequest`, `Scan`, `Comment`, `Gauge`, `Eye`, `Document`, `Question`, `Refresh`, `Wrench`, `Feather`, `Wallet`, `Shield`, `CheckCircle`, `XCircle`, `Info`. Add a new one by importing the glyph and calling `fromGlyph`; never paste a hand-drawn UI icon. Usual sizes: `size-5` in tiles, `size-4` in buttons, `size-3.5` in chips and small labels.
+The 1.5 stroke matches Allo at 400–500, so an icon beside a label reads as the same ink. Every icon is decorative and hidden from assistive tech; the text beside it carries the meaning. Exported names: `ChevronRight`, `ArrowUpRight`, `Plus`, `Minus`, `Check`, `Copy`, `Menu`, `X`, `Sun`, `Moon`, `GitHubMark`, `XMark` (the X logo; `X` is the close icon), `LinkedInMark`, `Terminal`, `Server`, `PullRequest`, `Scan`, `Comment`, `Gauge`, `Eye`, `Document`, `Question`, `Refresh`, `Wrench`, `Feather`, `Wallet`, `Shield`, `CheckCircle`, `XCircle`, `Info`. Add a new one by importing the glyph and calling `fromGlyph` from `site/components/icon.tsx`, in the above-the-fold module or the below-fold module. Never paste a hand-drawn UI icon. Usual sizes: `size-5` in tiles, `size-4` in buttons, `size-3.5` in chips and small labels.
 
 The only hand-drawn SVGs on the page are illustration, not icons: the dashed rails in the commands bento.
 

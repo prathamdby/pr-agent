@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import { Server, Shield, Wallet } from "@/components/icons";
+import { Server, Shield, Wallet } from "@/components/icons-deferred";
 import { SectionTitle } from "@/components/section";
 import { PRICING_PLANS } from "@/lib/content";
 

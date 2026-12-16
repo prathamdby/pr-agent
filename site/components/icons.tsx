@@ -1,61 +1,20 @@
-import {
-  ArrowRight01Icon,
-  ArrowUpRight01Icon,
-  Bug01Icon,
-  Cancel01Icon,
-  CancelCircleIcon,
-  CheckmarkCircle02Icon,
-  Comment01Icon,
-  Copy01Icon,
-  DashboardSpeed01Icon,
-  FeatherIcon,
-  GitPullRequestIcon,
-  GithubIcon,
-  HelpCircleIcon,
-  InformationCircleIcon,
-  Linkedin02Icon,
-  Menu01Icon,
-  MinusSignIcon,
-  Moon02Icon,
-  NewTwitterIcon,
-  NoteEditIcon,
-  PlusSignIcon,
-  RefreshIcon,
-  SecurityCheckIcon,
-  ServerStack01Icon,
-  StarIcon,
-  Sun03Icon,
-  TerminalIcon,
-  Tick02Icon,
-  ViewIcon,
-  Wallet01Icon,
-  Wrench01Icon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
-
-type IconProps = {
-  readonly className?: string;
-};
-
-function fromGlyph(glyph: IconSvgElement) {
-  return function Icon({ className }: IconProps) {
-    return (
-      <HugeiconsIcon
-        icon={glyph}
-        strokeWidth={1.5}
-        color="currentColor"
-        className={className}
-        aria-hidden="true"
-        focusable="false"
-      />
-    );
-  };
-}
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
+import ArrowUpRight01Icon from "@hugeicons/core-free-icons/ArrowUpRight01Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import CancelCircleIcon from "@hugeicons/core-free-icons/CancelCircleIcon";
+import CheckmarkCircle02Icon from "@hugeicons/core-free-icons/CheckmarkCircle02Icon";
+import Copy01Icon from "@hugeicons/core-free-icons/Copy01Icon";
+import GithubIcon from "@hugeicons/core-free-icons/GithubIcon";
+import InformationCircleIcon from "@hugeicons/core-free-icons/InformationCircleIcon";
+import Menu01Icon from "@hugeicons/core-free-icons/Menu01Icon";
+import Moon02Icon from "@hugeicons/core-free-icons/Moon02Icon";
+import StarIcon from "@hugeicons/core-free-icons/StarIcon";
+import Sun03Icon from "@hugeicons/core-free-icons/Sun03Icon";
+import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
+import { fromGlyph } from "@/components/icon";
 
 export const ChevronRight = fromGlyph(ArrowRight01Icon);
 export const ArrowUpRight = fromGlyph(ArrowUpRight01Icon);
-export const Plus = fromGlyph(PlusSignIcon);
-export const Minus = fromGlyph(MinusSignIcon);
 export const Check = fromGlyph(Tick02Icon);
 export const Copy = fromGlyph(Copy01Icon);
 export const Menu = fromGlyph(Menu01Icon);
@@ -63,22 +22,6 @@ export const X = fromGlyph(Cancel01Icon);
 export const Sun = fromGlyph(Sun03Icon);
 export const Moon = fromGlyph(Moon02Icon);
 export const GitHubMark = fromGlyph(GithubIcon);
-export const XMark = fromGlyph(NewTwitterIcon);
-export const LinkedInMark = fromGlyph(Linkedin02Icon);
-export const Terminal = fromGlyph(TerminalIcon);
-export const Server = fromGlyph(ServerStack01Icon);
-export const PullRequest = fromGlyph(GitPullRequestIcon);
-export const Scan = fromGlyph(Bug01Icon);
-export const Comment = fromGlyph(Comment01Icon);
-export const Gauge = fromGlyph(DashboardSpeed01Icon);
-export const Eye = fromGlyph(ViewIcon);
-export const Document = fromGlyph(NoteEditIcon);
-export const Question = fromGlyph(HelpCircleIcon);
-export const Refresh = fromGlyph(RefreshIcon);
-export const Wrench = fromGlyph(Wrench01Icon);
-export const Feather = fromGlyph(FeatherIcon);
-export const Wallet = fromGlyph(Wallet01Icon);
-export const Shield = fromGlyph(SecurityCheckIcon);
 export const Star = fromGlyph(StarIcon);
 export const CheckCircle = fromGlyph(CheckmarkCircle02Icon);
 export const XCircle = fromGlyph(CancelCircleIcon);
