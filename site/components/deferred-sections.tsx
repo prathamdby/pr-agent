@@ -88,6 +88,7 @@ function ClientIsland({
   const [Comp, setComp] = useState<SectionComponent | null>(null);
   const pending = useRef<PendingAction | null>(null);
   const replaying = useRef(false);
+  const giveUp = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -120,7 +121,10 @@ function ClientIsland({
             setComp(() => next);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          giveUp.current = true;
+          pending.current = null;
+        });
     };
     if (isSectionOpen(sectionId)) {
       mount();
@@ -133,7 +137,7 @@ function ClientIsland({
     const root = rootRef.current;
     if (root !== null) {
       const hold = (event: Event) => {
-        if (replaying.current || (alive && Comp !== null)) {
+        if (giveUp.current || replaying.current || (alive && Comp !== null)) {
           return;
         }
         if (event instanceof KeyboardEvent && event.key !== "Enter" && event.key !== " ") {
@@ -149,6 +153,11 @@ function ClientIsland({
         }
         const path = pathWithin(root, control);
         if (path === null) {
+          return;
+        }
+        const label = control.textContent ?? "";
+        if (label.includes("Copy")) {
+          void prefetchSection(sectionId);
           return;
         }
         event.preventDefault();
@@ -293,7 +302,14 @@ export function SectionPrefetch() {
                 () => {
                   observer?.unobserve(entry.target);
                 },
-                () => {},
+                () => {
+                  if (entry.target.getAttribute("data-section-retried") === "true") {
+                    return;
+                  }
+                  entry.target.setAttribute("data-section-retried", "true");
+                  observer?.unobserve(entry.target);
+                  observer?.observe(entry.target);
+                },
               );
             }
           }
