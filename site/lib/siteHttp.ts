@@ -294,6 +294,29 @@ function withHeaders(response: Response, apply: (headers: Headers) => void) {
   );
 }
 
+export async function withoutModulePreload(response: Response) {
+  const type = response.headers.get("content-type") ?? "";
+  if (!type.includes("text/html")) {
+    return response;
+  }
+  const html = await response.text();
+  const next = html.replace(/<link rel="modulepreload" href="[^"]+"\/>/g, "");
+  if (next === html) {
+    return new Response(html, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  return new Response(next, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export function decorateHtmlResponse(response: Response) {
   return ((pinnedReturn: Response) => pinnedReturn)(
     withHeaders(response, (headers) => {

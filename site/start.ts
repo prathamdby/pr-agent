@@ -2,6 +2,7 @@ import { createMiddleware, createStart } from "@tanstack/react-start";
 import {
   conditionalHeaders,
   decorateHtmlResponse,
+  withoutModulePreload,
   landingHtmlConditional,
   negotiateHomeRequest,
   notFoundResponse,
@@ -56,7 +57,10 @@ const contentNegotiation = createMiddleware({ type: "request" }).server(
       return { ...result, response: notFoundResponse(pathname, accept, result.response) };
     }
     if (isHome) {
-      return { ...result, response: decorateHtmlResponse(result.response) };
+      return {
+        ...result,
+        response: await withoutModulePreload(decorateHtmlResponse(result.response)),
+      };
     }
     return result;
   },

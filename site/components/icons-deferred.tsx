@@ -4,9 +4,7 @@ import Comment01Icon from "@hugeicons/core-free-icons/Comment01Icon";
 import DashboardSpeed01Icon from "@hugeicons/core-free-icons/DashboardSpeed01Icon";
 import GitPullRequestIcon from "@hugeicons/core-free-icons/GitPullRequestIcon";
 import HelpCircleIcon from "@hugeicons/core-free-icons/HelpCircleIcon";
-import Linkedin02Icon from "@hugeicons/core-free-icons/Linkedin02Icon";
 import MinusSignIcon from "@hugeicons/core-free-icons/MinusSignIcon";
-import NewTwitterIcon from "@hugeicons/core-free-icons/NewTwitterIcon";
 import NoteEditIcon from "@hugeicons/core-free-icons/NoteEditIcon";
 import PlusSignIcon from "@hugeicons/core-free-icons/PlusSignIcon";
 import RefreshIcon from "@hugeicons/core-free-icons/RefreshIcon";
@@ -20,8 +18,6 @@ import { fromGlyph } from "@/components/icon";
 
 export const Plus = fromGlyph(PlusSignIcon);
 export const Minus = fromGlyph(MinusSignIcon);
-export const XMark = fromGlyph(NewTwitterIcon);
-export const LinkedInMark = fromGlyph(Linkedin02Icon);
 export const Terminal = fromGlyph(TerminalIcon);
 export const Server = fromGlyph(ServerStack01Icon);
 export const PullRequest = fromGlyph(GitPullRequestIcon);

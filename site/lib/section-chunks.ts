@@ -8,7 +8,6 @@ export const sectionLoaders = {
   faq: () => import("@/components/faq"),
   usage: () => import("@/components/quickstart"),
   cta: () => import("@/components/cta-banner"),
-  footer: () => import("@/components/footer"),
 } as const;
 
 export type SectionId = keyof typeof sectionLoaders;

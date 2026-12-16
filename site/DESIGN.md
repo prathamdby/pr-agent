@@ -720,7 +720,7 @@ The banner ends on `wash-mid` and the footer picks it up there: the landing page
 
 ### Hugeicons
 
-Every UI icon comes from `site/components/icons.tsx` or `site/components/icons-deferred.tsx`. Above-the-fold glyphs stay in the first file. Glyphs used only below the fold stay in the second. Both wrap `@hugeicons/react` with glyphs from `@hugeicons/core-free-icons` (stroke-rounded set):
+Every UI icon comes from `site/components/icons.tsx` or `site/components/icons-deferred.tsx`. Above-the-fold glyphs, and the footer marks, stay in the first file. Other glyphs used only below the fold stay in the second. Both wrap `@hugeicons/react` with glyphs from `@hugeicons/core-free-icons` (stroke-rounded set):
 
 ```tsx
 <HugeiconsIcon

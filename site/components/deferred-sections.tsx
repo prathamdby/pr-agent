@@ -1,4 +1,11 @@
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   isLandingHref,
   isSectionId,
@@ -24,11 +31,49 @@ const loaded = import.meta.env.SSR
       sectionLoaders.faq(),
       sectionLoaders.usage(),
       sectionLoaders.cta(),
-      sectionLoaders.footer(),
     ])
   : null;
 
 type SectionComponent = ComponentType<{ continuesSky?: boolean }>;
+
+const CONTROL = "button, summary, [role='tab'], input, select, textarea";
+
+type PendingAction = {
+  readonly path: readonly number[];
+};
+
+function pathWithin(root: Element, target: Element) {
+  const path: number[] = [];
+  let node: Element | null = target;
+  while (node !== null && node !== root) {
+    const parent: Element | null = node.parentElement;
+    if (parent === null) {
+      return null;
+    }
+    path.unshift(Array.prototype.indexOf.call(parent.children, node));
+    node = parent;
+  }
+  return node === root ? path : null;
+}
+
+function elementAt(root: Element, path: readonly number[]) {
+  let node: Element = root;
+  for (const index of path) {
+    const next = node.children.item(index);
+    if (next === null) {
+      return null;
+    }
+    node = next;
+  }
+  return node;
+}
+
+function controlFrom(target: Element) {
+  if (target.closest("a[href]") !== null) {
+    return null;
+  }
+  return target.closest(CONTROL);
+}
 
 function ClientIsland({
   id,
@@ -41,19 +86,41 @@ function ClientIsland({
 }) {
   const [html] = useState(() => document.getElementById(id)?.innerHTML ?? "");
   const [Comp, setComp] = useState<SectionComponent | null>(null);
+  const pending = useRef<PendingAction | null>(null);
+  const replaying = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const action = pending.current;
+    const root = rootRef.current;
+    if (Comp === null || action === null || root === null) {
+      return;
+    }
+    pending.current = null;
+    const node = elementAt(root, action.path);
+    if (!(node instanceof HTMLElement)) {
+      return;
+    }
+    node.focus();
+    replaying.current = true;
+    node.click();
+    replaying.current = false;
+  }, [Comp]);
 
   useEffect(() => {
     let alive = true;
     const mount = () => {
-      void sectionLoaders[sectionId]().then((mod) => {
-        if (!alive) {
-          return;
-        }
-        const next = componentFrom(sectionId, mod);
-        if (next !== null) {
-          setComp(() => next);
-        }
-      });
+      void sectionLoaders[sectionId]()
+        .then((mod) => {
+          if (!alive) {
+            return;
+          }
+          const next = componentFrom(sectionId, mod);
+          if (next !== null) {
+            setComp(() => next);
+          }
+        })
+        .catch(() => {});
     };
     if (isSectionOpen(sectionId)) {
       mount();
@@ -63,15 +130,57 @@ function ClientIsland({
         mount();
       }
     });
+    const root = rootRef.current;
+    if (root !== null) {
+      const hold = (event: Event) => {
+        if (replaying.current || (alive && Comp !== null)) {
+          return;
+        }
+        if (event instanceof KeyboardEvent && event.key !== "Enter" && event.key !== " ") {
+          return;
+        }
+        const target = event.target;
+        if (!(target instanceof Element) || !root.contains(target)) {
+          return;
+        }
+        const control = controlFrom(target);
+        if (control === null) {
+          return;
+        }
+        const path = pathWithin(root, control);
+        if (path === null) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        pending.current = { path };
+        void prefetchSection(sectionId);
+      };
+      root.addEventListener("click", hold, true);
+      root.addEventListener("keydown", hold, true);
+      const warmup = () => {
+        void prefetchSection(sectionId);
+      };
+      root.addEventListener("pointerdown", warmup, true);
+      root.addEventListener("focusin", warmup);
+      return () => {
+        alive = false;
+        unsubscribe();
+        root.removeEventListener("click", hold, true);
+        root.removeEventListener("keydown", hold, true);
+        root.removeEventListener("pointerdown", warmup, true);
+        root.removeEventListener("focusin", warmup);
+      };
+    }
     return () => {
       alive = false;
       unsubscribe();
     };
-  }, [sectionId]);
+  }, [sectionId, Comp]);
 
   if (Comp !== null) {
     return (
-      <div id={id} style={{ display: "contents" }}>
+      <div id={id} ref={rootRef} style={{ display: "contents" }}>
         <Comp continuesSky={continuesSky} />
       </div>
     );
@@ -79,6 +188,7 @@ function ClientIsland({
   return (
     <div
       id={id}
+      ref={rootRef}
       style={{ display: "contents" }}
       suppressHydrationWarning
       dangerouslySetInnerHTML={{ __html: html }}
@@ -99,7 +209,6 @@ function componentFrom(
   if (id === "faq" && "Faq" in mod) return mod.Faq;
   if (id === "usage" && "Quickstart" in mod) return mod.Quickstart;
   if (id === "cta" && "CtaBanner" in mod) return mod.CtaBanner;
-  if (id === "footer" && "Footer" in mod) return mod.Footer;
   return null;
 }
 
@@ -136,7 +245,6 @@ const OBSERVE: ReadonlyArray<readonly [string, SectionId]> = [
   ["#faq", "faq"],
   ["#usage", "usage"],
   ["#cta-heading", "cta"],
-  ["footer", "footer"],
 ];
 
 export function SectionPrefetch() {
@@ -181,8 +289,12 @@ export function SectionPrefetch() {
             }
             const id = entry.target.getAttribute("data-section-chunk");
             if (id !== null && isSectionId(id)) {
-              void prefetchSection(id);
-              observer?.unobserve(entry.target);
+              void prefetchSection(id).then(
+                () => {
+                  observer?.unobserve(entry.target);
+                },
+                () => {},
+              );
             }
           }
         },
@@ -290,15 +402,6 @@ export function DeferredCta() {
   return (
     <Island id="island-cta" sectionId="cta">
       {CtaBanner ? <CtaBanner /> : null}
-    </Island>
-  );
-}
-
-export function DeferredFooter() {
-  const Footer = loaded?.[9].Footer;
-  return (
-    <Island id="island-footer" sectionId="footer" continuesSky>
-      {Footer ? <Footer continuesSky /> : null}
     </Island>
   );
 }

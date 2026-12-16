@@ -20,6 +20,7 @@ import {
   DOCUMENT_CACHE_CONTROL,
   agentInstructionsResponse,
   decorateHtmlResponse,
+  withoutModulePreload,
   homeMarkdownDocumentResponse,
   homeMarkdownResponse,
   landingHtmlConditional,
@@ -183,6 +184,16 @@ describe("decorateHtmlResponse", () => {
 
   it("keeps the body the router produced", async () => {
     expect(await decorateHtmlResponse(rendered(200)).text()).toContain("<body>page</body>");
+  });
+
+  it("drops modulepreload links so they do not compete with first paint", async () => {
+    const response = new Response(
+      '<link rel="modulepreload" href="/assets/app.js"/><body>page</body>',
+      { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+    );
+    const html = await (await withoutModulePreload(response)).text();
+    expect(html).not.toContain("modulepreload");
+    expect(html).toContain("<body>page</body>");
   });
 
   it("does not overwrite a Cache-Control the route already set", () => {

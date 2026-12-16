@@ -1,6 +1,6 @@
 import { HeadContent, Outlet, Scripts, createRootRoute } from "@tanstack/react-router";
 import { SectionPrefetch } from "@/components/deferred-sections";
-import { DeferredNotFound } from "@/components/not-found-boundary";
+import { NotFound } from "@/components/not-found";
 import {
   AI_CATALOG,
   API_CATALOG,
@@ -150,7 +150,7 @@ export const Route = createRootRoute({
     ],
   }),
   component: RootLayout,
-  notFoundComponent: DeferredNotFound,
+  notFoundComponent: NotFound,
 });
 
 function RootLayout() {

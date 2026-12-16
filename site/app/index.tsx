@@ -6,11 +6,11 @@ import {
   DeferredExamples,
   DeferredFaq,
   DeferredFeatures,
-  DeferredFooter,
   DeferredPricing,
   DeferredProviders,
   DeferredUsage,
 } from "@/components/deferred-sections";
+import { Footer } from "@/components/footer";
 import { Header } from "@/components/header";
 import { Hero } from "@/components/hero";
 import { JsonLd } from "@/components/json-ld";
@@ -36,7 +36,7 @@ function Home() {
         <DeferredUsage />
         <DeferredCta />
       </main>
-      <DeferredFooter />
+      <Footer continuesSky />
     </>
   );
 }
