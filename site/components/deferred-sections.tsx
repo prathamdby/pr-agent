@@ -155,11 +155,6 @@ function ClientIsland({
         if (path === null) {
           return;
         }
-        const label = control.textContent ?? "";
-        if (label.includes("Copy")) {
-          void prefetchSection(sectionId);
-          return;
-        }
         event.preventDefault();
         event.stopPropagation();
         pending.current = { path };
