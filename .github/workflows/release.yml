@@ -164,10 +164,10 @@ jobs:
                 } >> "$GITHUB_OUTPUT"
 
                 {
-                  echo "## Release plan: resume $LATEST_TAG"
+                  echo "## Resume release $LATEST_TAG"
                   echo ""
-                  echo "Tag \`$LATEST_TAG\` exists on \`main\` (\`$RESUME_SHA\`) without a published GitHub Release."
-                  echo "Resuming verification and publication from the tagged commit."
+                  echo "Tag \`$LATEST_TAG\` at \`$RESUME_SHA\` exists on \`main\` without a published GitHub Release."
+                  echo "The workflow resumes verification and publication from the tagged commit."
                   echo ""
                   echo "- Dry run: \`$DRY_RUN\`"
                 } >> "$GITHUB_STEP_SUMMARY"
@@ -200,7 +200,7 @@ jobs:
             } >> "$GITHUB_OUTPUT"
 
             {
-              echo "## Release plan: skip"
+              echo "## Skip release"
               echo ""
               echo "$REASON"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -228,10 +228,10 @@ jobs:
             const fs = require("node:fs");
             const plan = JSON.parse(fs.readFileSync(0, "utf8"));
             const lines = [
-              `## Release plan: ${plan.tag}`,
+              `## Release plan for ${plan.tag}`,
               "",
               `- Mode: \`${plan.mode}\``,
-              `- Version: \`${plan.version}\` (\`${plan.bump}\`)`,
+              `- Version: \`${plan.version}\`, bump \`${plan.bump}\``,
               `- Range: \`${plan.previousRef}..${plan.candidateSha}\``,
               `- Release date: \`${plan.releaseDate}\``,
               `- Dry run: \`${process.env.DRY_RUN}\``,

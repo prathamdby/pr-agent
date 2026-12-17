@@ -927,7 +927,7 @@ describe("release automation engine", () => {
     try {
       fixture.commitFiles(
         { "src/unsafe.ts": "export const u = 1;\n" },
-        "feat: escape <script>alert(1)</script> [link](https://evil.test) \\[trick\\](https://evil.test) @someone \x07 end",
+        "feat: escape <script>alert(1)</script> [link](https://evil.test) \\[trick\\](https://evil.test) \u201cquoted\u201d \u2018ok\u2019 @someone \x07 end",
       );
 
       const firstPlan = callReleaseModule<{
@@ -948,6 +948,7 @@ describe("release automation engine", () => {
       expect(firstPlan.value.notes).not.toContain("<script>");
       expect(firstPlan.value.notes).not.toContain("[link](https://evil.test)");
       expect(firstPlan.value.notes).toContain("\\\\\\[trick\\\\\\](https://evil.test)");
+      expect(firstPlan.value.notes).toContain(`"quoted" 'ok'`);
       expect(firstPlan.value.notes).toContain("`@someone`");
       expect(firstPlan.value.notes).not.toContain("\x07");
 

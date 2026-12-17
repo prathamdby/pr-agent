@@ -150,11 +150,11 @@ Postgres is `postgres:18.7-alpine`. The data volume mounts at `/var/lib/postgres
 
 Migrations run when each process opens its Postgres pool.
 
-Official multi-architecture images (`linux/amd64` and `linux/arm64`) are also published to GitHub Container Registry at `ghcr.io/prathamdby/pr-agent`:
+Weekly releases also publish `linux/amd64` and `linux/arm64` images to GitHub Container Registry at `ghcr.io/prathamdby/pr-agent`:
 
-- Pin an exact version tag (`vX.Y.Z`) or digest (`@sha256:...`) in production.
+- Pin an exact version tag such as `vX.Y.Z` or a digest such as `@sha256:...` in production.
 - `X.Y` tracks the latest release in that minor line. `latest` tracks the latest stable release.
-- Source-based `docker compose build` stays the default. See [prebuilt release images](docs/operations.md#prebuilt-release-images) and [upgrades and rollback](docs/operations.md#upgrades-and-rollback) for the Compose override and upgrade sequence.
+- Source-based `docker compose build` stays the default. See [prebuilt release images](docs/operations.md#prebuilt-release-images) and [upgrades and rollback](docs/operations.md#upgrades-and-rollback) for the Compose override and upgrade steps.
 
 <details>
 <summary>Compose overrides and the production overlay</summary>
@@ -462,7 +462,7 @@ Env catalog: [docs/configuration.md](docs/configuration.md).
 | [Formal verification](docs/formal-verification.md)   | Spock specs and the fuzz harness       |
 | [Feature map](docs/feature-map.md)                   | Generated queue and executor map       |
 | [Domain terms](CONTEXT.md)                           | Product vocabulary                     |
-| [Changelog](CHANGELOG.md)                            | Automatically generated release notes  |
+| [Changelog](CHANGELOG.md)                            | Generated release notes                |
 | [Releasing](docs/releasing.md)                       | Weekly release workflow and recovery   |
 | [Contributing](CONTRIBUTING.md)                      | Local setup, checks, and commit rules  |
 | [Security policy](SECURITY.md)                       | Supported releases and private reports |

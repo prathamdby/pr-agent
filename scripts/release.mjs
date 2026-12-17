@@ -986,6 +986,10 @@ export function sanitizeMarkdownText(raw, options = {}) {
   )
     .replaceAll("\u2014", ", ")
     .replaceAll("\u2013", "-")
+    .replaceAll("\u2018", "'")
+    .replaceAll("\u2019", "'")
+    .replaceAll("\u201c", '"')
+    .replaceAll("\u201d", '"')
     .replace(/^#+\s+/, "")
     .replace(/\s+/g, " ")
     .trim();

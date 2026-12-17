@@ -1,23 +1,13 @@
-## Problem
+## Why the change
 
-Describe the concrete problem or gap this pull request addresses.
+<!-- Write one sentence stating the observable change this diff proves. -->
 
-## Change
+## Special things to note
 
-Summarize the behavior or contract change introduced by this diff.
+<!-- List 1 to 3 hazards proved by the diff, such as breaks, migrations, constraints, or omissions, or keep `- None.`. Leave `CHANGELOG.md` untouched and put `- Breaking:`, `- Upgrade:`, or `- Security:` bullets in commit bodies when operators need release callouts. -->
 
-## Verification
+- None.
 
-- [ ] `npm run check`
-- [ ] `npm run check:commit-messages -- --base origin/main --head HEAD`
-- [ ] `npm run test:integration` (when touching webhooks, durable work, or migrations)
-- [ ] `npm run check:site-design` and `npm run site:build` (when touching `site/` or shared manifests)
+## Change outline
 
-Record exact commands run and any environment checks that could not run.
-
-## Upgrade or compatibility implications
-
-Describe any breaking changes, migrations, or operator actions required on upgrade, or write `None.`.
-
-- Do not edit `CHANGELOG.md` by hand; the weekly release workflow generates release notes from commits.
-- When a commit needs explicit release callouts, add `- Breaking:`, `- Upgrade:`, or `- Security:` bullets to its commit body.
+<!-- Group the diff by theme using short captions and fenced views in `text`, `diff`, code, or `mermaid`. Omit tests and rollout steps. -->

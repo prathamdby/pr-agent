@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to PR Agent are documented in this file.
+The weekly release workflow records every shipped PR Agent release in this file.
 
 ## [Unreleased]
 

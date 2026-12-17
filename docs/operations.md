@@ -179,7 +179,7 @@ PR_AGENT_ENV_FILE=/abs/path/to/.env docker compose up
 
 ### Prebuilt release images
 
-The base [docker-compose.yml](../docker-compose.yml) builds locally as `pr-agent:local` with `pull_policy: never`. To deploy an official multi-architecture release from `ghcr.io/prathamdby/pr-agent` (`linux/amd64` and `linux/arm64`), override both `image` and `pull_policy` on both `pr-agent-web` and `pr-agent-worker`:
+The base [docker-compose.yml](../docker-compose.yml) builds locally as `pr-agent:local` with `pull_policy: never`. To deploy an official `linux/amd64` or `linux/arm64` release from `ghcr.io/prathamdby/pr-agent`, override both `image` and `pull_policy` on `pr-agent-web` and `pr-agent-worker`:
 
 ```yaml
 # docker-compose.release.yml
@@ -193,33 +193,33 @@ services:
     pull_policy: always
 ```
 
-Pull the release explicitly and start without rebuilding:
+Pull the release image and start without rebuilding:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.release.yml pull
 docker compose -f docker-compose.yml -f docker-compose.release.yml up -d --no-build
 ```
 
-- Pin an exact version tag (`vX.Y.Z`) or immutable digest (`ghcr.io/prathamdby/pr-agent@sha256:...`) in production.
-- Minor aliases (`X.Y`) and `latest` are promoted by digest from verified releases. Pre-1.0 releases do not publish a floating `0` alias because pre-1.0 minor releases may include breaking changes.
-- Official release images never contain a bundled `models.json`, `.env`, or runtime state. Mount a custom model catalog read-only at runtime on both roles (see the `models.json` fragment above) or set `MODELS_JSON_PATH`.
-- Inspect the deployed version from the container OCI labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision`) or from the `boot` log event (`appVersion` and structured `version`).
+- Pin an exact version tag such as `vX.Y.Z` or an immutable digest such as `ghcr.io/prathamdby/pr-agent@sha256:...` in production.
+- The release workflow promotes `X.Y` minor aliases and `latest` by digest from verified releases. Pre-1.0 releases omit a floating `0` alias because pre-1.0 minor releases may include breaking changes.
+- Official release images never bundle `models.json`, `.env`, or runtime state. Mount a custom model catalog read-only at runtime on both roles using the `models.json` fragment above, or set `MODELS_JSON_PATH`.
+- Check the deployed version from the OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision`, or from the `boot` log event fields `appVersion` and `version`.
 
 ### Upgrades and rollback
 
-Follow this sequence when upgrading an existing deployment:
+Follow these steps when upgrading an existing deployment:
 
-1. Read the target release notes in [CHANGELOG.md](../CHANGELOG.md) or the GitHub Release, especially `Breaking changes` and `Upgrade notes`.
-2. Record the currently deployed image tag and digest for both `pr-agent-web` and `pr-agent-worker`.
+1. Read the target release notes in [CHANGELOG.md](../CHANGELOG.md) or the GitHub Release, focusing on `Breaking changes` and `Upgrade notes`.
+2. Record the deployed image tag and digest for `pr-agent-web` and `pr-agent-worker`.
 3. Back up Postgres before starting the new image if the release adds migrations or breaking changes.
-4. Pull the target release image explicitly (`docker compose ... pull`).
-5. Drain or stop workers before the switch when upgrade notes require no mixed-version execution.
+4. Pull the target release image with `docker compose pull`.
+5. Drain or stop workers before the switch when upgrade notes forbid mixed-version execution.
 6. Upgrade `pr-agent-web` and `pr-agent-worker` together to the same image reference without `--build`.
-7. Let startup migrations complete when the processes open Postgres (protected by the migration advisory lock).
-8. Verify web readiness (`GET /ready` on web) and worker readiness (`GET /ready` inside the worker container) separately.
-9. Confirm `boot` logs show the expected `appVersion` and the containers run the expected digest.
+7. Let startup migrations complete when the processes open Postgres under the migration advisory lock.
+8. Verify `GET /ready` on web and `GET /ready` inside the worker container separately.
+9. Confirm `boot` logs report the expected `appVersion` and both containers run the expected digest.
 
-Rolling back means redeploying a known-compatible previous image tag or digest for both roles. Application rollback does not reverse database migrations already recorded in `schema_migrations`. Keep existing queue records, publish receipts, and migration history intact. If a release introduces an incompatible schema change, follow the release's upgrade notes or restore the pre-upgrade Postgres backup.
+To roll back, redeploy a compatible previous image tag or digest for both roles. Application rollback does not reverse database migrations recorded in `schema_migrations`. Keep queue records, publish receipts, and migration history intact. If a release adds an incompatible schema change, follow the release upgrade notes or restore the pre-upgrade Postgres backup.
 
 ### Process model
 
@@ -353,7 +353,7 @@ The rest of this section is what gets redacted, and which log fields you can que
 - **Webhook received.** Web intake emits `"webhook received"` with `outcome` in `{accepted, duplicate, rejected}` and a `reason`. Duplicate reasons are `delivery_duplicate` and `body_duplicate`. Rejected reasons include `invalid_signature`, `invalid_json`, `parse_error`, `timeout`, and `handler_failed`. An ignored-but-200 delivery is `accepted`.
 
 - **Prompt cache.** `review_run_completed` includes raw `cacheReadTokens` / `cacheWriteTokens` / optional `cacheWrite1hTokens`, plus derived `cacheHitRate` = `cacheRead / (providerInput + cacheRead + cacheWrite)` and `cacheWriteAmplification` = `cacheWrite / max(cacheRead, 1)`. It also names `cacheBreakSection`, `cacheBreakByte`, and `cacheBreakSession`. `cacheBreakSection` is `shared_prefix`, `role_body`, `tool_definitions`, `history`, or `append_only`. The byte is the first differing UTF-8 offset, and it is null for `append_only` or when the run sent one request. The session is the role of that request. The log keeps the first break that is not `append_only` and does not include prompt text or tool JSON. Read `review_run_completed`. `cacheHitRate` null means the provider never reported cache usage for the run. `cacheWriteAmplification` null means the same. A high hit rate with low write amplification means the shared prefix is being reused. A high write amplification means the prefix changed. The hit rate mixes every role in the run.
-- Structured logging uses [evlog](https://www.evlog.dev) with `service: pr-agent` and packaged application `version` from root `package.json`. Both roles also emit `appVersion` on the `boot` event for visibility in pretty logs, while preserving explicit event-specific `version` fields such as migration filenames. `LOG_LEVEL` maps to evlog `minLevel` (default `info`). `LOG_MAX_WIDE_EVENTS` (code constant, default `128`) caps sub-events per webhook/worker operation. `LOG_REDACT` (default true) redacts secret-shaped substrings from logs. `LOG_PRETTY` defaults to off in production (JSON lines).
+- Structured logging uses [evlog](https://www.evlog.dev) with `service: pr-agent` and packaged application `version` from root `package.json`. Both roles also emit `appVersion` on the `boot` event for visibility in pretty logs. Explicit event-specific `version` fields such as migration filenames stay intact. `LOG_LEVEL` maps to evlog `minLevel` (default `info`). `LOG_MAX_WIDE_EVENTS` (code constant, default `128`) caps sub-events per webhook/worker operation. `LOG_REDACT` (default true) redacts secret-shaped substrings from logs. `LOG_PRETTY` defaults to off in production (JSON lines).
 - Production logging should stay at `info` unless debugging a specific review run (`LOG_LEVEL=debug`).
 
 ## Agent session upgrade
