@@ -1,6 +1,11 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
+import { APP_VERSION, readAppVersion } from "../src/version.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
 
@@ -371,5 +376,85 @@ describe("runWithOperationLogger", () => {
         throw new Error("original");
       }),
     ).rejects.toThrow("original");
+  });
+});
+
+describe("application version metadata", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    evlog.initEvlog("error", { silent: true, suppressDrainWarning: true });
+  });
+
+  it("reads APP_VERSION from the root package manifest and rejects missing or invalid manifests", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(APP_VERSION).toBe(pkg.version);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-version-"));
+    try {
+      const missingUrl = pathToFileURL(path.join(tmpDir, "missing.json"));
+      expect(() => readAppVersion(missingUrl)).toThrow();
+
+      const invalidPath = path.join(tmpDir, "invalid.json");
+      fs.writeFileSync(invalidPath, JSON.stringify({ version: "not-a-semver" }), "utf8");
+      expect(() => readAppVersion(pathToFileURL(invalidPath))).toThrow();
+
+      const validPath = path.join(tmpDir, "valid.json");
+      fs.writeFileSync(validPath, JSON.stringify({ version: "1.2.3" }), "utf8");
+      expect(readAppVersion(pathToFileURL(validPath))).toBe("1.2.3");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("includes application version on global structured logs and preserves explicit event version fields", () => {
+    evlog.initEvlog("info", { silent: false, pretty: false, suppressDrainWarning: true });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+    evlog.logInfo("boot", { appVersion: APP_VERSION, role: "worker" });
+    evlog.logInfo("schema_migration_applied", { version: "048_work_output_artifacts.sql" });
+
+    expect(info).toHaveBeenCalledTimes(2);
+    const bootLine = JSON.parse(String(info.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(bootLine).toMatchObject({
+      service: "pr-agent",
+      version: APP_VERSION,
+      event: "boot",
+      appVersion: APP_VERSION,
+      role: "worker",
+    });
+
+    const migrationLine = JSON.parse(String(info.mock.calls[1]?.[0])) as Record<string, unknown>;
+    expect(migrationLine).toMatchObject({
+      service: "pr-agent",
+      event: "schema_migration_applied",
+      version: "048_work_output_artifacts.sql",
+    });
+  });
+
+  it("includes application version on wide operation events and retains it after reinitialization", () => {
+    evlog.initEvlog("info", { silent: true, pretty: false, suppressDrainWarning: true });
+    const firstWide = evlog.createOperationLogger({ method: "JOB", path: "/first" }).emit();
+    expect(firstWide).toMatchObject({ service: "pr-agent", version: APP_VERSION });
+
+    evlog.initEvlog("debug", { silent: true, pretty: false, suppressDrainWarning: true });
+    const secondWide = evlog.createOperationLogger({ method: "JOB", path: "/second" }).emit();
+    expect(secondWide).toMatchObject({ service: "pr-agent", version: APP_VERSION });
+  });
+
+  it("keeps boot appVersion visible in pretty output", () => {
+    evlog.initEvlog("info", { silent: false, pretty: true, suppressDrainWarning: true });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+    evlog.logInfo("boot", { appVersion: APP_VERSION, role: "web" });
+
+    const rendered = [...log.mock.calls, ...info.mock.calls]
+      .flat()
+      .map((item) => String(item))
+      .join("\n");
+    expect(rendered).toContain("appVersion");
+    expect(rendered).toContain(APP_VERSION);
   });
 });

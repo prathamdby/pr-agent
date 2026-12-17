@@ -1,0 +1,35 @@
+name: Feature request
+description: Propose a new capability or operational improvement for PR Agent.
+title: "feat: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the workflow gap or operational issue you hit.
+    validations:
+      required: true
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Current workaround
+      description: How you handle this today, if at all.
+    validations:
+      required: false
+
+  - type: textarea
+    id: desired
+    attributes:
+      label: Desired behavior
+      description: Describe the concrete behavior or operator interface you want.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Compatibility and deployment constraints
+      description: Relevant GitHub permissions, database, provider, or self-hosting constraints.
+    validations:
+      required: false

@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a reproducible bug in PR Agent.
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include secrets, GitHub App private keys, webhook secrets, provider API keys, or database credentials. For security vulnerabilities, follow [SECURITY.md](../../SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: PR Agent version or image digest
+      description: Release tag such as v0.2.0, commit SHA, or ghcr.io image digest.
+      placeholder: "v0.2.0 or sha256:..."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker Compose (prebuilt GHCR image)
+        - Docker Compose (built from source)
+        - PaaS (Dokploy, Coolify, or similar)
+        - Direct Node.js process
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: Affected role
+      options:
+        - Both web and worker
+        - Web (ROLE=web)
+        - Worker (ROLE=worker)
+        - Release or packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Redacted configuration
+      description: Feature flags, provider and model names, and deployment overrides without credentials.
+      placeholder: |
+        FEATURE_REVIEW=approval
+        PI_PROVIDER=openai
+        PI_MODEL=gpt-4o-mini
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps or webhook sequence needed to trigger the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Relevant structured log lines with all secrets and internal URLs redacted.
+      render: text
+    validations:
+      required: false

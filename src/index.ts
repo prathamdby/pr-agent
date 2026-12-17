@@ -2,6 +2,7 @@ import { LOG_MAX_WIDE_EVENTS, loadConfig } from "./settings/index.ts";
 import { initAnalytics } from "./analytics/index.ts";
 import { initEvlog, logError, logInfo } from "./evlog.ts";
 import { sanitizeErrorForTelemetry } from "./errors/appError.ts";
+import { APP_VERSION } from "./version.ts";
 
 async function boot(): Promise<void> {
   const cfg = await loadConfig();
@@ -12,6 +13,7 @@ async function boot(): Promise<void> {
   });
   await initAnalytics({ projectToken: cfg.posthog.projectToken, host: cfg.posthog.host });
   logInfo("boot", {
+    appVersion: APP_VERSION,
     role: cfg.runtime.role,
     provider: cfg.models.provider,
     model: cfg.models.model,
