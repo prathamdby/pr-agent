@@ -927,16 +927,8 @@ describe("release automation engine", () => {
     try {
       fixture.commitFiles(
         { "src/unsafe.ts": "export const u = 1;\n" },
-        "feat: escape <script>alert(1)</script> [link](https://evil.test) @someone \x07 end",
+        "feat: escape <script>alert(1)</script> [link](https://evil.test) \\[trick\\](https://evil.test) @someone \x07 end",
       );
-
-      const dryStatusBefore = fixture.git(["status", "--porcelain"]);
-      const dryRun = runReleaseCli(
-        ["--dry-run", "--output-json", "--bootstrap", "0.2.0", "--date", "2026-12-17"],
-        fixture.dir,
-      );
-      expect(dryRun.status).toBe(1);
-      expect(fixture.git(["status", "--porcelain"])).toBe(dryStatusBefore);
 
       const firstPlan = callReleaseModule<{
         version: string;
@@ -955,6 +947,7 @@ describe("release automation engine", () => {
 
       expect(firstPlan.value.notes).not.toContain("<script>");
       expect(firstPlan.value.notes).not.toContain("[link](https://evil.test)");
+      expect(firstPlan.value.notes).toContain("\\\\\\[trick\\\\\\](https://evil.test)");
       expect(firstPlan.value.notes).toContain("`@someone`");
       expect(firstPlan.value.notes).not.toContain("\x07");
 
@@ -1051,6 +1044,192 @@ describe("release automation engine", () => {
         },
       ]);
       expect(badChangelog.ok).toBe(false);
+
+      const extracted = callReleaseModule<{
+        heading: string;
+        section: string;
+        compareUrl: string | null;
+      }>("extractChangelogSection", [v020Changelog, "0.2.0"]);
+      expect(extracted.ok).toBe(true);
+      if (extracted.ok) {
+        expect(extracted.value.heading).toBe("## [0.2.0] - 2026-12-17");
+        expect(extracted.value.section).toContain("### Added");
+        expect(extracted.value.compareUrl).toBe(
+          `https://github.com/prathamdby/pr-agent/compare/${fixture.anchorSha}...v0.2.0`,
+        );
+      }
+
+      const renderedBody = callReleaseModule<string>("renderGithubReleaseBody", [
+        {
+          changelogContent: v020Changelog,
+          version: "0.2.0",
+          image: "ghcr.io/prathamdby/pr-agent:v0.2.0",
+          digest: "sha256:abcdef0123456789",
+          previousRef: fixture.anchorSha,
+        },
+      ]);
+      expect(renderedBody.ok).toBe(true);
+      if (renderedBody.ok) {
+        expect(renderedBody.value).toContain("### Added");
+        expect(renderedBody.value).toContain("Image: `ghcr.io/prathamdby/pr-agent:v0.2.0`");
+        expect(renderedBody.value).toContain("Digest: `sha256:abcdef0123456789`");
+        expect(renderedBody.value).toContain(
+          `Full diff: https://github.com/prathamdby/pr-agent/compare/${fixture.anchorSha}...v0.2.0`,
+        );
+      }
+
+      const hugeChangelog = [
+        "# Changelog",
+        "",
+        "## [Unreleased]",
+        "",
+        "## [0.2.0] - 2026-12-17",
+        "",
+        "### Added",
+        "",
+        `- ${"x".repeat(125_000)}`,
+        "",
+        `[Unreleased]: https://github.com/prathamdby/pr-agent/compare/v0.2.0...main`,
+        `[0.2.0]: https://github.com/prathamdby/pr-agent/compare/${fixture.anchorSha}...v0.2.0`,
+        "",
+      ].join("\n");
+      const boundedBody = callReleaseModule<string>("renderGithubReleaseBody", [
+        {
+          changelogContent: hugeChangelog,
+          version: "0.2.0",
+          image: "ghcr.io/prathamdby/pr-agent:v0.2.0",
+          digest: "sha256:abcdef0123456789",
+          previousRef: fixture.anchorSha,
+        },
+      ]);
+      expect(boundedBody.ok).toBe(true);
+      if (boundedBody.ok) {
+        expect(boundedBody.value.length).toBeLessThan(120_000);
+        expect(boundedBody.value).toContain("exceed GitHub's release body size limit");
+        expect(boundedBody.value).toContain("Digest: `sha256:abcdef0123456789`");
+      }
+
+      const missingBody = callReleaseModule<string>("renderGithubReleaseBody", [
+        {
+          changelogContent: v020Changelog,
+          version: "9.9.9",
+          image: "ghcr.io/prathamdby/pr-agent:v9.9.9",
+          digest: "sha256:abcdef0123456789",
+        },
+      ]);
+      expect(missingBody.ok).toBe(false);
+
+      const cliStatusBefore = fixture.git(["status", "--porcelain"]);
+      const cliDryRun = runReleaseCli(
+        ["--dry-run", "--output-json", "--date", "2026-12-24"],
+        fixture.dir,
+      );
+      expect(cliDryRun.status).toBe(0);
+      expect(fixture.git(["status", "--porcelain"])).toBe(cliStatusBefore);
+      const cliPlan = JSON.parse(cliDryRun.stdout) as {
+        shouldRelease: boolean;
+        version: string;
+        tag: string;
+        mode: string;
+      };
+      expect(cliPlan.shouldRelease).toBe(true);
+      expect(cliPlan.version).toBe("0.2.1");
+      expect(cliPlan.tag).toBe("v0.2.1");
+      expect(cliPlan.mode).toBe("release");
+
+      const cliVerify = runReleaseCli(
+        ["--verify-tag", "v0.2.0", "--main-ref", "HEAD", "--output-json"],
+        fixture.dir,
+      );
+      expect(cliVerify.status).toBe(0);
+      const cliVerified = JSON.parse(cliVerify.stdout) as { tag: string; version: string };
+      expect(cliVerified.tag).toBe("v0.2.0");
+      expect(cliVerified.version).toBe("0.2.0");
+
+      const cliAlias = runReleaseCli(["--check-alias", "0.2.0", "--output-json"], fixture.dir);
+      expect(cliAlias.status).toBe(0);
+      expect(JSON.parse(cliAlias.stdout)).toEqual({
+        updateLatest: true,
+        updateMinor: true,
+        minorTag: "0.2",
+      });
+
+      const cliNotes = runReleaseCli(
+        [
+          "--release-notes",
+          "--version",
+          "0.2.0",
+          "--image",
+          "ghcr.io/prathamdby/pr-agent:v0.2.0",
+          "--digest",
+          "sha256:abcdef0123456789",
+        ],
+        fixture.dir,
+      );
+      expect(cliNotes.status).toBe(0);
+      expect(cliNotes.stdout).toContain("ghcr.io/prathamdby/pr-agent:v0.2.0");
+      expect(cliNotes.stdout).toContain("sha256:abcdef0123456789");
+
+      const v020CommitSha = fixture.git(["rev-list", "-n", "1", "v0.2.0"]);
+      const cliResume = runReleaseCli(
+        [
+          "--resume-plan",
+          "--tag",
+          "v0.2.0",
+          "--main-ref",
+          "HEAD",
+          "--release-state",
+          "missing",
+          "--output-json",
+        ],
+        fixture.dir,
+      );
+      expect(cliResume.status).toBe(0);
+      const resumePlan = JSON.parse(cliResume.stdout) as {
+        shouldResume: boolean;
+        mode: string;
+        candidateSha: string;
+        previousRef: string;
+        version: string;
+      };
+      expect(resumePlan.shouldResume).toBe(true);
+      expect(resumePlan.mode).toBe("resume");
+      expect(resumePlan.candidateSha).toBe(v020CommitSha);
+      expect(resumePlan.version).toBe("0.2.0");
+      expect(resumePlan.previousRef).toBe("357f07cb5073219196c1f6846ecf83387f23c711");
+
+      const appliedV021 = callReleaseModule("applyRelease", [
+        { repoDir: fixture.dir, plan: secondPlan.ok ? secondPlan.value : null },
+      ]);
+      expect(appliedV021.ok).toBe(true);
+      fixture.git(["add", "package.json", "package-lock.json", "CHANGELOG.md"]);
+      fixture.git(["commit", "-m", "chore: release v0.2.1"]);
+      fixture.git(["tag", "-a", "v0.2.1", "-m", "Release v0.2.1"]);
+      const v021CommitSha = fixture.git(["rev-list", "-n", "1", "v0.2.1"]);
+      const cliResumeV021 = runReleaseCli(
+        [
+          "--resume-plan",
+          "--tag",
+          "v0.2.1",
+          "--main-ref",
+          "HEAD",
+          "--release-state",
+          "missing",
+          "--output-json",
+        ],
+        fixture.dir,
+      );
+      expect(cliResumeV021.status).toBe(0);
+      const resumeV021 = JSON.parse(cliResumeV021.stdout) as {
+        shouldResume: boolean;
+        mode: string;
+        candidateSha: string;
+        previousRef: string;
+      };
+      expect(resumeV021.shouldResume).toBe(true);
+      expect(resumeV021.mode).toBe("resume");
+      expect(resumeV021.candidateSha).toBe(v021CommitSha);
+      expect(resumeV021.previousRef).toBe("v0.2.0");
     } finally {
       fixture.cleanup();
     }

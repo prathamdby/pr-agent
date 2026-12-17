@@ -29,13 +29,13 @@ GitHub Actions schedules are best-effort. Runs can be delayed during peak load, 
 
 ## Versioning rules
 
-The root `package.json` is the single application version source of truth. Every release updates exactly three JSON version fields:
+The root `package.json` is the single backend runtime version source of truth. Every release updates exactly three JSON version fields:
 
 - `package.json` (`version`)
 - `package-lock.json` (`version`)
 - `package-lock.json` (`packages[""].version`)
 
-`site/package.json` and dependency versions remain unchanged.
+`site/package.json`, `site/lib/seo.ts`, and dependency versions remain unchanged.
 
 Stable versions follow `X.Y.Z` with Git tags `vX.Y.Z`. The highest bump signal across the release range wins:
 

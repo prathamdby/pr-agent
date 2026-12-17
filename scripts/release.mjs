@@ -161,6 +161,9 @@ export function parseReleaseArgs(argv) {
     platforms: "linux/amd64,linux/arm64",
     previousRef: null,
     checkAliasVersion: null,
+    resumeTag: null,
+    releaseState: "missing",
+    imageState: "missing",
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -251,6 +254,20 @@ export function parseReleaseArgs(argv) {
       if (!val || val.startsWith("--")) throw new Error("Missing value for --check-alias");
       parsed.action = "check-alias";
       parsed.checkAliasVersion = val;
+    } else if (flag === "--resume-plan") {
+      parsed.action = "resume-plan";
+    } else if (flag === "--tag") {
+      const val = argv[++i];
+      if (!val || val.startsWith("--")) throw new Error("Missing value for --tag");
+      parsed.resumeTag = val;
+    } else if (flag === "--release-state") {
+      const val = argv[++i];
+      if (!val || val.startsWith("--")) throw new Error("Missing value for --release-state");
+      parsed.releaseState = val;
+    } else if (flag === "--image-state") {
+      const val = argv[++i];
+      if (!val || val.startsWith("--")) throw new Error("Missing value for --image-state");
+      parsed.imageState = val;
     } else {
       throw new Error(`Unknown argument: ${flag}`);
     }
@@ -940,6 +957,7 @@ export function computeNextVersion({
 
 function escapePlainSegment(segment) {
   let out = segment
+    .replaceAll("\\", "\\\\")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -1493,6 +1511,53 @@ export function decideRecoveryAction({
   throw new Error(`Unrecognized recovery state: ${String(githubReleaseState)}`);
 }
 
+export function planResumeRelease({
+  repoDir,
+  tag,
+  mainRef = "HEAD",
+  githubReleaseState = "missing",
+  imageState = "missing",
+  bootstrapAnchor = BOOTSTRAP_ANCHOR,
+}) {
+  if (!tag) {
+    throw new Error("--resume-plan requires --tag");
+  }
+  const verified = verifyTaggedReleaseCommit({
+    repoDir,
+    tag,
+    mainRef,
+  });
+  const decision = decideRecoveryAction({
+    tagExists: true,
+    tagMatchesRelease: true,
+    imageState,
+    aliasesComplete: githubReleaseState === "matching",
+    githubReleaseState,
+  });
+  if (decision.action === "noop_complete") {
+    return {
+      shouldResume: false,
+      action: decision.action,
+      tag: verified.tag,
+      version: verified.version,
+      candidateSha: verified.commitSha,
+    };
+  }
+  const priorTags = listMergedStableTags(repoDir, verified.parentSha);
+  const previousRef = priorTags.length > 0 ? priorTags[priorTags.length - 1] : bootstrapAnchor;
+  return {
+    shouldResume: true,
+    mode: "resume",
+    action: decision.action,
+    tag: verified.tag,
+    version: verified.version,
+    candidateSha: verified.commitSha,
+    previousRef,
+    releaseDate: verified.commitTimestamp.slice(0, 10),
+    bump: "resume",
+  };
+}
+
 export function shouldUpdateFloatingAlias(version, stableTags) {
   const target = parseSemver(version);
   if (!target) {
@@ -1556,6 +1621,24 @@ function main() {
       args.outputJson
         ? `${JSON.stringify(verified)}\n`
         : `Verified ${verified.tag} (${verified.commitSha})\n`,
+    );
+    return;
+  }
+
+  if (args.action === "resume-plan") {
+    const resume = planResumeRelease({
+      repoDir: args.repoDir,
+      tag: args.resumeTag,
+      mainRef: args.mainRef,
+      githubReleaseState: args.releaseState,
+      imageState: args.imageState,
+    });
+    process.stdout.write(
+      args.outputJson
+        ? `${JSON.stringify(resume)}\n`
+        : resume.shouldResume
+          ? `Resume ${resume.tag} (${resume.candidateSha}) from ${resume.previousRef}\n`
+          : `Complete ${resume.tag} (${resume.candidateSha})\n`,
     );
     return;
   }

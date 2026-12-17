@@ -143,46 +143,36 @@ jobs:
 
             RELEASE_STATE="$(printf '%s' "$RELEASE_CHECK" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.state)')"
             if [ "$RELEASE_STATE" = "missing" ]; then
-              VERIFIED_JSON="$(node scripts/release.mjs --verify-tag "$LATEST_TAG" --main-ref "$CANDIDATE_SHA" --output-json)"
-              RESUME_SHA="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.commitSha)')"
-              RESUME_VERSION="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.version)')"
-              RESUME_DATE="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.commitTimestamp.slice(0, 10))')"
-              PREV_REF="$(node -e '
-                const { execFileSync } = require("node:child_process");
-                const raw = execFileSync("git", ["tag", "--merged", `${process.argv[1]}^`], { encoding: "utf8" }).trim();
-                const tags = raw ? raw.split("\n").map((t) => t.trim()).filter((t) => /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(t)) : [];
-                tags.sort((a, b) => {
-                  const pa = a.slice(1).split(".").map(Number);
-                  const pb = b.slice(1).split(".").map(Number);
-                  for (let i = 0; i < 3; i += 1) {
-                    if (pa[i] !== pb[i]) return pa[i] - pb[i];
-                  }
-                  return 0;
-                });
-                process.stdout.write(tags.length > 0 ? tags[tags.length - 1] : "357f07cb5073219196c1f6846ecf83387f23c711");
-              ' "$RESUME_SHA")"
+              RESUME_JSON="$(node scripts/release.mjs --resume-plan --tag "$LATEST_TAG" --main-ref "$CANDIDATE_SHA" --release-state "$RELEASE_STATE" --output-json)"
+              SHOULD_RESUME="$(printf '%s' "$RESUME_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(Boolean(d.shouldResume)))')"
+              if [ "$SHOULD_RESUME" = "true" ]; then
+                RESUME_SHA="$(printf '%s' "$RESUME_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.candidateSha)')"
+                RESUME_VERSION="$(printf '%s' "$RESUME_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.version)')"
+                RESUME_DATE="$(printf '%s' "$RESUME_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.releaseDate)')"
+                PREV_REF="$(printf '%s' "$RESUME_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.previousRef)')"
 
-              {
-                echo "mode=resume"
-                echo "should_release=true"
-                echo "candidate_sha=$RESUME_SHA"
-                echo "previous_ref=$PREV_REF"
-                echo "version=$RESUME_VERSION"
-                echo "tag=$LATEST_TAG"
-                echo "bump=resume"
-                echo "release_date=$RESUME_DATE"
-                echo "dry_run=$DRY_RUN"
-              } >> "$GITHUB_OUTPUT"
+                {
+                  echo "mode=resume"
+                  echo "should_release=true"
+                  echo "candidate_sha=$RESUME_SHA"
+                  echo "previous_ref=$PREV_REF"
+                  echo "version=$RESUME_VERSION"
+                  echo "tag=$LATEST_TAG"
+                  echo "bump=resume"
+                  echo "release_date=$RESUME_DATE"
+                  echo "dry_run=$DRY_RUN"
+                } >> "$GITHUB_OUTPUT"
 
-              {
-                echo "## Release plan: resume $LATEST_TAG"
-                echo ""
-                echo "Tag \`$LATEST_TAG\` exists on \`main\` (\`$RESUME_SHA\`) without a published GitHub Release."
-                echo "Resuming verification and publication from the tagged commit."
-                echo ""
-                echo "- Dry run: \`$DRY_RUN\`"
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+                {
+                  echo "## Release plan: resume $LATEST_TAG"
+                  echo ""
+                  echo "Tag \`$LATEST_TAG\` exists on \`main\` (\`$RESUME_SHA\`) without a published GitHub Release."
+                  echo "Resuming verification and publication from the tagged commit."
+                  echo ""
+                  echo "- Dry run: \`$DRY_RUN\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
             fi
           fi
 
@@ -286,6 +276,7 @@ jobs:
       DATABASE_URL: postgres://pr_agent:pr_agent@localhost:5432/pr_agent
     outputs:
       verified_tree: ${{ steps.candidate.outputs.verified_tree }}
+      artifact_name: ${{ steps.candidate.outputs.artifact_name }}
       artifact_id: ${{ steps.upload_candidate.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -350,6 +341,7 @@ jobs:
           cp package.json package-lock.json CHANGELOG.md "$RUNNER_TEMP/release-candidate/"
 
           echo "verified_tree=$VERIFIED_TREE" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=release-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - run: npm run check
       - run: npm run test:integration
@@ -406,7 +398,7 @@ jobs:
         if: needs.plan.outputs.mode != 'resume' && needs.plan.outputs.dry_run != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.candidate.outputs.artifact_name }}
           path: ${{ runner.temp }}/release-candidate
           retention-days: 1
           if-no-files-found: error
@@ -439,7 +431,7 @@ jobs:
         if: needs.plan.outputs.mode != 'resume'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.verify.outputs.artifact_name }}
           path: ${{ runner.temp }}/release-candidate
 
       - name: Revalidate remote state and publish Git commit and tag atomically

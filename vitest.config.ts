@@ -5,6 +5,7 @@ const excluded = [...configDefaults.exclude, "test/integration/**"];
 const slowFiles = [
   "test/agentWorkerShutdown.test.ts",
   "test/createPiSession.test.ts",
+  "test/featureMap.test.ts",
   "test/localPrWorkspace.test.ts",
   "test/workspaceToolset.test.ts",
   "test/writablePrCheckout.test.ts",

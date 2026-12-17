@@ -260,6 +260,19 @@ describe("settings inventory", () => {
     expect(verifyCheckout?.with?.["fetch-depth"]).toBe(0);
     expect(verifyCheckout?.with?.["persist-credentials"]).toBe(false);
 
+    const uploadStep = verifyJob?.steps?.find((s) =>
+      s.uses?.startsWith("actions/upload-artifact@"),
+    );
+    const downloadStep = publishJob?.steps?.find((s) =>
+      s.uses?.startsWith("actions/download-artifact@"),
+    );
+    expect(uploadStep?.with?.name).toBe("${{ steps.candidate.outputs.artifact_name }}");
+    expect(downloadStep?.with?.name).toBe("${{ needs.verify.outputs.artifact_name }}");
+
+    const releaseYamlText = fs.readFileSync(releasePath, "utf8");
+    expect(releaseYamlText).toContain("scripts/release.mjs --resume-plan");
+    expect(releaseYamlText).toContain('if [ "$PLAN_MODE" = "resume" ]; then');
+
     for (const job of Object.values(workflow.jobs ?? {})) {
       for (const step of job.steps ?? []) {
         if (!step.uses) continue;
