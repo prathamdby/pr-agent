@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ChevronRight, Info } from "@/components/icons";
+import { ScrollArea } from "@/components/scroll-area";
 
 type Frame = "inline" | "window";
 
@@ -129,8 +130,12 @@ export function GhPill({ tone, children }: { readonly tone: Tone; readonly child
 
 export function GhPre({ children }: { readonly children: string }) {
   return (
-    <pre className="overflow-x-auto rounded-xs bg-surface-raised p-related font-mono text-meta leading-mock text-text">
+    <ScrollArea
+      axis="x"
+      as="pre"
+      viewportClassName="rounded-xs bg-surface-raised p-related pb-group font-mono text-meta leading-mock text-text"
+    >
       <code>{children}</code>
-    </pre>
+    </ScrollArea>
   );
 }

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { CopyButton } from "@/components/copy-button";
 import { Terminal } from "@/components/icons-deferred";
+import { ScrollArea } from "@/components/scroll-area";
 
 type Language = "bash" | "dotenv";
 
@@ -59,9 +60,13 @@ export function CodeBlock({ label, code, language }: CodeBlockProps) {
         </span>
         <CopyButton text={code} target={`${label} snippet`} />
       </figcaption>
-      <pre className="overflow-x-auto rounded-sm bg-surface p-inset-sm text-label leading-body shadow-soft">
+      <ScrollArea
+        axis="x"
+        as="pre"
+        viewportClassName="rounded-sm bg-surface p-inset-sm text-label leading-body shadow-soft"
+      >
         <code>{highlight(code, language)}</code>
-      </pre>
+      </ScrollArea>
     </figure>
   );
 }
