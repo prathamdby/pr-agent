@@ -288,7 +288,9 @@ function tick(now: number) {
       continue;
     }
 
-    if (posChanged) {
+    if (!entry.initialized) {
+      entry.lastPos = metrics.scrollPos;
+    } else if (posChanged) {
       entry.lastPos = metrics.scrollPos;
       showBriefly(entry);
     }
@@ -304,6 +306,7 @@ function tick(now: number) {
       entry.initialized = true;
     } else if (Math.abs(targetLen - entry.currentLen) > 0.25) {
       entry.currentLen += (targetLen - entry.currentLen) * (1 - Math.exp(-LENGTH_EASE_RATE * dt));
+      entry.dirty = true;
       keepRunning = true;
     } else {
       entry.currentLen = targetLen;
@@ -387,7 +390,7 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
   };
 
   const onPointerDown = (event: PointerEvent) => {
-    if (event.button !== 0 || !entry.overflows) {
+    if (event.button !== 0 || !entry.overflows || entry.barEl.dataset.shown !== "true") {
       return;
     }
     event.preventDefault();
@@ -468,6 +471,24 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
     }
   };
 
+  const onWheel =
+    entry.target === "document"
+      ? null
+      : (event: WheelEvent) => {
+          if (!entry.overflows || entry.target === "document") {
+            return;
+          }
+          event.preventDefault();
+          entry.pageAnim = null;
+          if (entry.axis === "y") {
+            entry.target.scrollTop += event.deltaY;
+          } else {
+            entry.target.scrollLeft += event.deltaX !== 0 ? event.deltaX : event.deltaY;
+          }
+          entry.dirty = true;
+          scheduleLoop();
+        };
+
   const scrollSource: Window | HTMLElement = entry.target === "document" ? window : entry.target;
   scrollSource.addEventListener("scroll", onScroll, { passive: true });
   entry.barEl.addEventListener("pointerenter", onPointerEnter);
@@ -476,6 +497,9 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
   entry.barEl.addEventListener("pointermove", onPointerMove);
   entry.barEl.addEventListener("pointerup", endDrag);
   entry.barEl.addEventListener("pointercancel", endDrag);
+  if (onWheel !== null) {
+    entry.barEl.addEventListener("wheel", onWheel, { passive: false });
+  }
 
   const observer = getResizeObserver();
   if (observer !== null) {
@@ -505,6 +529,9 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
     entry.barEl.removeEventListener("pointermove", onPointerMove);
     entry.barEl.removeEventListener("pointerup", endDrag);
     entry.barEl.removeEventListener("pointercancel", endDrag);
+    if (onWheel !== null) {
+      entry.barEl.removeEventListener("wheel", onWheel);
+    }
     if (observer !== null) {
       if (entry.target === "document") {
         observer.unobserve(document.documentElement);

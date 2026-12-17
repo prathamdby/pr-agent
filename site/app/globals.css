@@ -1531,7 +1531,6 @@
     position: absolute;
     z-index: 20;
     user-select: none;
-    touch-action: none;
     opacity: 0;
     pointer-events: none;
     transition: opacity 200ms ease;
@@ -1554,16 +1553,14 @@
     height: 16px;
   }
 
-  .scroll-bar[data-overflow="true"] {
-    pointer-events: auto;
-  }
-
   .scroll-bar[data-mode="scrolling"] {
     --thumb-alpha: 30%;
   }
 
   .scroll-bar[data-overflow="true"][data-shown="true"] {
     opacity: 1;
+    pointer-events: auto;
+    touch-action: none;
   }
 
   .scroll-bar-track {
@@ -1611,6 +1608,10 @@
   }
 
   @media (hover: hover) {
+    .scroll-bar[data-overflow="true"] {
+      pointer-events: auto;
+    }
+
     .scroll-bar[data-overflow="true"]:hover > .scroll-bar-track {
       background-color: color-mix(in srgb, var(--bar-ink) 6%, transparent);
     }
@@ -1812,6 +1813,11 @@
   .scroll-root,
   .scroll-area-viewport {
     scrollbar-width: auto;
+  }
+
+  .scroll-root::-webkit-scrollbar,
+  .scroll-area-viewport::-webkit-scrollbar {
+    display: initial;
   }
 
   .scroll-bar {
