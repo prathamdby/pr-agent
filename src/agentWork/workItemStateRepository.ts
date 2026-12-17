@@ -644,6 +644,39 @@ export async function shouldSkipWork(
   );
 }
 
+export async function observeWorkCancelAndLease(
+  pool: Pool,
+  workItemId: string,
+  leaseEpoch: number,
+): Promise<{ readonly skip: boolean; readonly held: boolean }> {
+  const row = await queryOne<{
+    active: boolean;
+    lease_held: boolean;
+  }>(
+    pool,
+    `SELECT
+       EXISTS (
+         SELECT 1
+           FROM agent_work_items
+          WHERE id = $1
+            AND status NOT IN ('superseded', 'cancelled')
+            AND cancel_requested_at IS NULL
+       ) AS active,
+       EXISTS (
+         SELECT 1
+           FROM pr_actor_leases
+          WHERE work_item_id = $1
+            AND lease_epoch = $2
+            AND expires_at > now()
+       ) AS lease_held`,
+    [workItemId, leaseEpoch],
+  );
+  return {
+    skip: !(row?.active ?? false),
+    held: row?.lease_held ?? false,
+  };
+}
+
 export function liveQueueJobSql(): string {
   return `AND NOT EXISTS (
             SELECT 1 FROM pgboss.job j
