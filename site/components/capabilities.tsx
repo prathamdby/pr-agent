@@ -41,8 +41,8 @@ function Copy({ id }: { readonly id: CapabilityId }) {
   return (
     <>
       <h3 className="text-lead leading-snug font-title tracking-title text-text">{item.title}</h3>
-      <p className="mt-2 text-sm leading-body text-text-secondary">{item.trigger}.</p>
-      <p className="mt-3 text-sm leading-body text-text-tertiary">{item.detail}</p>
+      <p className="mt-inline text-sm leading-body text-text-secondary">{item.trigger}.</p>
+      <p className="mt-related text-sm leading-body text-text-tertiary">{item.detail}</p>
     </>
   );
 }
@@ -60,12 +60,12 @@ function Card({
 }) {
   const item = capability(id);
   return (
-    <li className={`flex flex-col card p-6 ${className ?? ""}`}>
-      <div className="flex items-start justify-between gap-3">
+    <li className={`flex flex-col card p-inset-md ${className ?? ""}`}>
+      <div className="flex items-start justify-between gap-related">
         <IconTile icon={icon} />
         <CommandChip value={command(item.trigger)} />
       </div>
-      <div className="mt-5">
+      <div className="mt-group">
         <Copy id={id} />
       </div>
       {children}
@@ -87,10 +87,10 @@ function ReviewLoopCard() {
   const review = capability("review");
   const verify = capability("verify");
   return (
-    <li className="flex flex-col card p-6 sm:row-span-2">
-      <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] gap-x-4">
+    <li className="flex flex-col card p-inset-md sm:row-span-2">
+      <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] gap-x-group">
         <div className="relative">
-          <Rail className="top-5 bottom-0" />
+          <Rail className="top-page-sm bottom-0" />
           <div className="relative z-10">
             <IconTile icon={Eye} />
           </div>
@@ -99,7 +99,7 @@ function ReviewLoopCard() {
           <div className="flex h-10 items-center">
             <CommandChip value={command(review.trigger)} />
           </div>
-          <div className="mt-3">
+          <div className="mt-related">
             <Copy id="review" />
           </div>
         </div>
@@ -133,7 +133,7 @@ function ReviewLoopCard() {
           <div className="flex h-10 items-center">
             <CommandChip value={command(verify.trigger)} />
           </div>
-          <div className="mt-3">
+          <div className="mt-related">
             <Copy id="verify" />
           </div>
         </div>
@@ -157,14 +157,17 @@ const VERDICTS: readonly Verdict[] = [
 
 function TriageVerdicts() {
   return (
-    <div className="wash wash-clouds flex items-center rounded-md p-4 sm:p-5" aria-hidden="true">
+    <div className="wash wash-clouds flex items-center rounded-md p-inset-sm" aria-hidden="true">
       <div className="window w-full overflow-hidden rounded-sm text-xs leading-snug text-text">
-        <div className="border-b border-line bg-surface-raised px-3 py-2 font-semibold">
+        <div className="border-b border-line bg-surface-raised px-related py-inline font-semibold">
           PR Agent Triage
         </div>
         <ul className="divide-y divide-line">
           {VERDICTS.map((row) => (
-            <li key={row.finding} className="flex items-center justify-between gap-3 px-3 py-2.5">
+            <li
+              key={row.finding}
+              className="flex items-center justify-between gap-related px-related py-inline"
+            >
               <span className="truncate text-text-secondary">{row.finding}</span>
               <GhPill tone={row.tone}>{row.verdict}</GhPill>
             </li>
@@ -178,14 +181,14 @@ function TriageVerdicts() {
 function TriageCard() {
   const triage = capability("triage");
   return (
-    <li className="card p-6 sm:col-span-2">
-      <div className="grid gap-6 md:grid-cols-2 md:gap-8">
+    <li className="card p-inset-md sm:col-span-2">
+      <div className="grid gap-group md:grid-cols-2 md:gap-group">
         <div className="flex flex-col">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start justify-between gap-related">
             <IconTile icon={Wrench} />
             <CommandChip value={command(triage.trigger)} />
           </div>
-          <div className="mt-5">
+          <div className="mt-group">
             <Copy id="triage" />
           </div>
         </div>
@@ -205,7 +208,7 @@ export function Capabilities() {
         description="Ask from a pull request comment, or let the automatic path run when a pull request opens."
       />
 
-      <ul className="mt-10 grid gap-4 sm:mt-12 sm:grid-cols-2 lg:grid-cols-3">
+      <ul className="mt-block grid gap-cluster sm:mt-region sm:grid-cols-2 lg:grid-cols-3">
         <ReviewLoopCard />
         <Card id="describe" icon={Document} />
         <Card id="ask" icon={Question} />

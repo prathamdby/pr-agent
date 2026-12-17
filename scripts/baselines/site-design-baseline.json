@@ -11,6 +11,15 @@
   "primitive-read": {
     "count": 2
   },
+  "spacing-primitive-read": {
+    "count": 0
+  },
+  "non-token-spacing": {
+    "count": 0
+  },
+  "css-raw-spacing": {
+    "count": 0
+  },
   "shadow-var": {
     "count": 0
   },
@@ -18,7 +27,7 @@
     "count": 0
   },
   "arbitrary-value": {
-    "count": 37
+    "count": 36
   },
   "transition-all": {
     "count": 0

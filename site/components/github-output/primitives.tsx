@@ -13,7 +13,7 @@ export function GhComment({ surface, frame = "inline", children }: GhCommentProp
   const chassis = frame === "window" ? "window" : "rounded-sm bg-surface shadow-soft";
   return (
     <article className={`overflow-hidden text-xs leading-mock text-text ${chassis}`}>
-      <header className="flex items-center gap-2 border-b border-line bg-surface-raised px-3 py-2">
+      <header className="flex items-center gap-inline border-b border-line bg-surface-raised px-related py-inline">
         <img
           src="/logo.png"
           alt=""
@@ -23,7 +23,7 @@ export function GhComment({ surface, frame = "inline", children }: GhCommentProp
         />
         <p className="min-w-0 truncate">
           <span className="font-semibold">pr-agent</span>{" "}
-          <span className="rounded-xs px-1 py-px text-badge font-medium text-text-secondary shadow-ring">
+          <span className="rounded-xs px-hair py-0 text-badge font-medium text-text-secondary shadow-ring">
             bot
           </span>{" "}
           <span className="text-text-secondary">commented just now</span>
@@ -32,19 +32,21 @@ export function GhComment({ surface, frame = "inline", children }: GhCommentProp
           {surface}
         </span>
       </header>
-      <div className="space-y-3 px-3.5 py-3">{children}</div>
+      <div className="space-y-related px-inset-sm py-related">{children}</div>
     </article>
   );
 }
 
 export function GhTitle({ children }: { readonly children: ReactNode }) {
-  return <p className="border-b border-line pb-1.5 text-sm font-semibold text-text">{children}</p>;
+  return (
+    <p className="border-b border-line pb-inline text-sm font-semibold text-text">{children}</p>
+  );
 }
 
 export function GhNote({ children }: { readonly children: ReactNode }) {
   return (
-    <div className="border-l-[3px] border-accent-solid py-0.5 pl-3 text-text-secondary">
-      <p className="mb-0.5 inline-flex items-center gap-1 font-medium text-accent-text">
+    <div className="border-l-[3px] border-accent-solid py-hair pl-related text-text-secondary">
+      <p className="mb-hair inline-flex items-center gap-hair font-medium text-accent-text">
         <Info className="size-3.5" />
         Note
       </p>
@@ -55,7 +57,7 @@ export function GhNote({ children }: { readonly children: ReactNode }) {
 
 export function GhCode({ children }: { readonly children: ReactNode }) {
   return (
-    <code className="rounded-xs bg-surface-raised px-1 py-px font-mono text-meta text-text">
+    <code className="rounded-xs bg-surface-raised px-hair py-0 font-mono text-meta text-text">
       {children}
     </code>
   );
@@ -76,10 +78,10 @@ export function GhKvTable({ rows }: { readonly rows: readonly KvRow[] }) {
       <tbody>
         {rows.map((row, index) => (
           <tr key={index} className="border-b border-line align-top last:border-b-0">
-            <th scope="row" className="w-24 py-2 pr-3 font-semibold text-text sm:w-28">
+            <th scope="row" className="w-24 py-inline pr-related font-semibold text-text sm:w-28">
               {row.label}
             </th>
-            <td className="py-2 text-text-secondary">{row.value}</td>
+            <td className="py-inline text-text-secondary">{row.value}</td>
           </tr>
         ))}
       </tbody>
@@ -96,11 +98,11 @@ export function GhDetails({
 }) {
   return (
     <details className="disclosure group">
-      <summary className="hit-area inline-flex items-center gap-1.5 text-text-secondary">
+      <summary className="hit-area inline-flex items-center gap-hair text-text-secondary">
         <ChevronRight className="size-3.5 transition-transform duration-200 ease-out-quart group-open:rotate-90 motion-reduce:transition-none" />
         {summary}
       </summary>
-      <div className="mt-2 text-text-secondary">{children}</div>
+      <div className="mt-inline text-text-secondary">{children}</div>
     </details>
   );
 }
@@ -118,7 +120,7 @@ const TONES: Record<Tone, string> = {
 export function GhPill({ tone, children }: { readonly tone: Tone; readonly children: ReactNode }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-meta font-medium whitespace-nowrap ${TONES[tone]}`}
+      className={`inline-flex h-5 items-center gap-hair rounded-full px-inline text-meta font-medium whitespace-nowrap ${TONES[tone]}`}
     >
       {children}
     </span>
@@ -127,7 +129,7 @@ export function GhPill({ tone, children }: { readonly tone: Tone; readonly child
 
 export function GhPre({ children }: { readonly children: string }) {
   return (
-    <pre className="overflow-x-auto rounded-xs bg-surface-raised p-2.5 font-mono text-meta leading-mock text-text">
+    <pre className="overflow-x-auto rounded-xs bg-surface-raised p-related font-mono text-meta leading-mock text-text">
       <code>{children}</code>
     </pre>
   );

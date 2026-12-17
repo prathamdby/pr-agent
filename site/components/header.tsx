@@ -117,10 +117,10 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
       />
       <div className="site-header sticky top-0 z-40">
         <header ref={header} data-stuck={stuck} data-open={open} className="shadow-header-edge">
-          <div className="container-x flex h-16 items-center justify-between gap-4">
+          <div className="container-x flex h-16 items-center justify-between gap-group">
             <Link
               to="/"
-              className="flex min-w-0 items-center gap-2.5 rounded-sm text-text"
+              className="flex min-w-0 items-center gap-inline rounded-sm text-text"
               aria-label={`${PRODUCT_NAME} home`}
             >
               <img
@@ -135,7 +135,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
               </span>
             </Link>
 
-            <nav aria-label="Primary" className="hidden items-center gap-1 md:flex">
+            <nav aria-label="Primary" className="hidden items-center gap-hair md:flex">
               {NAV.map((item) => (
                 <a
                   key={item.href}
@@ -147,7 +147,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
               ))}
             </nav>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-inline">
               <span className="header-theme">
                 <ThemeToggle />
               </span>
@@ -225,7 +225,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
               <ChevronRight className="size-4 text-text-tertiary" />
             </a>
           ))}
-          <div aria-hidden="true" className="mx-3 my-1.5 h-px bg-line" />
+          <div aria-hidden="true" className="mx-related my-inline h-px bg-line" />
           <div className="menu-theme">
             <ThemeToggle />
           </div>

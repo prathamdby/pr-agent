@@ -24,7 +24,13 @@ const COLOR_UTILITY =
   /^-?(?:bg|text|border(?:-[xytblrse])?|ring(?:-offset)?|outline|divide|fill|stroke|from|via|to|decoration|caret|accent|placeholder|shadow|inset-shadow|inset-ring)-[a-z][a-z0-9-]*(?:\/\d+)?$/;
 const SECTION_TITLE_SIZE = /text-\[clamp\(1\.875rem,3\.4vw,2\.625rem\)\]/;
 const CARD_RECIPE = ["rounded-lg", "bg-surface", "shadow-card"];
-const CHIP_RECIPE = ["rounded-xs", "bg-surface-raised", "px-2", "py-1", "shadow-ring"];
+const CHIP_RECIPE = ["rounded-xs", "bg-surface-raised", "px-inline", "py-hair", "shadow-ring"];
+const SPACING_UTILITY =
+  /^-?(?:scroll-[mp](?:[xytrblse])?|[mp](?:[xytrblse])?|gap-[xy]|gap|space-[xy]|inset-[xy]|inset|top|right|bottom|left)-(.+)$/;
+const NON_TOKEN_SPACING_VALUE = /^(?:(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)|px|\[[^\]]+\])$/;
+const CSS_SPACING_DECL =
+  /^(?:margin|padding|scroll-margin|scroll-padding)(?:-[a-z-]+)?\s*:|^(?:row-|column-)?gap\s*:/;
+const CSS_RAW_SPACING_VALUE = /(?:^|[\s,(])-?(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)(?:px|rem)\b/;
 
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -329,6 +335,27 @@ async function collect() {
       ...inTsx(/--palette-/),
       ...inDecls(outside(":root", "@theme"), /var\(--palette-[a-z0-9-]+\)/),
     ],
+    "spacing-primitive-read": [
+      ...inTsx(/--space-(?:0|[1-9][0-9]*)\b/),
+      ...inDecls(outside(":root", "@theme"), /var\(--space-(?:0|[1-9][0-9]*)\)/),
+    ],
+    "non-token-spacing": tsx.flatMap(({ file, text }) =>
+      stringLiterals(text).flatMap((literal) =>
+        [...literal.body.matchAll(/\S+/g)].flatMap((m) => {
+          const utility = utilityOf(m[0]);
+          const sm = SPACING_UTILITY.exec(utility);
+          if (!sm || !NON_TOKEN_SPACING_VALUE.test(sm[1])) return [];
+          return [{ file, line: lineAt(text, literal.index), match: m[0] }];
+        }),
+      ),
+    ),
+    "css-raw-spacing": outside(":root", "@theme").flatMap((d) => {
+      if (!CSS_SPACING_DECL.test(d.text)) return [];
+      const value = d.text.slice(d.text.indexOf(":") + 1);
+      const m = CSS_RAW_SPACING_VALUE.exec(value);
+      if (!m) return [];
+      return [{ file: cssFile, line: lineAt(cssText, d.index), match: d.text }];
+    }),
     "shadow-var": [
       ...inTsx(/var\(--shadow-(?!ink\b)/),
       ...inDecls(outside("@theme"), /var\(--shadow-(?!ink\b)[a-z0-9-]+\)/),
@@ -364,6 +391,11 @@ const HINTS = {
   "raw-color":
     "Add a `--palette-*` primitive and a semantic `--color-*` token, then use the utility.",
   "primitive-read": "Read a semantic `--color-*` token, not a `--palette-*` primitive.",
+  "spacing-primitive-read": "Read a semantic `--spacing-*` token, not a raw `--space-*` primitive.",
+  "non-token-spacing":
+    "Use a semantic `--spacing-*` token (hair, inline, related, group, cluster, block, region, inset-*, page-*, section-*) or 0/auto instead of raw or off-grid spacing.",
+  "css-raw-spacing":
+    "Use a `var(--spacing-*)` token instead of a raw `px` or `rem` spacing literal in globals.css.",
   "shadow-var":
     "Use a `shadow-*` utility or `@apply shadow-*`; `var(--shadow-*)` loses the wash ink.",
   "arbitrary-type-size": "Use a stock size or a `--text-*` token (badge, meta, label, ui, lead).",

@@ -9,8 +9,11 @@ type SectionProps = {
 
 export function Section({ id, labelledBy, className, children }: SectionProps) {
   return (
-    <section aria-labelledby={labelledBy} className={`py-16 sm:py-20 lg:py-24 ${className ?? ""}`}>
-      <div id={id} className="container-x scroll-mt-5">
+    <section
+      aria-labelledby={labelledBy}
+      className={`py-section-sm sm:py-section-md lg:py-section-lg ${className ?? ""}`}
+    >
+      <div id={id} className="container-x scroll-mt-page-sm">
         {children}
       </div>
     </section>
@@ -19,7 +22,7 @@ export function Section({ id, labelledBy, className, children }: SectionProps) {
 
 export function Eyebrow({ children }: { readonly children: ReactNode }) {
   return (
-    <p className="inline-flex -rotate-2 items-center gap-2 rounded-full sky-tint py-1.5 pr-3.5 pl-2.5 text-label font-title tracking-label text-accent-text shadow-soft">
+    <p className="inline-flex -rotate-2 items-center gap-inline rounded-full sky-tint py-hair pr-related pl-inline text-label font-title tracking-label text-accent-text shadow-soft">
       <span aria-hidden="true" className="h-1.5 w-3.5 rounded-full bg-accent-solid" />
       {children}
     </p>
@@ -40,7 +43,7 @@ export function SectionTitle({ id, eyebrow, figure, children }: SectionTitleProp
       {figure}
       <h2
         id={id}
-        className="mt-5 text-[clamp(1.875rem,3.4vw,2.625rem)] font-display leading-[1.12] tracking-[-0.025em] text-text"
+        className="mt-group text-[clamp(1.875rem,3.4vw,2.625rem)] font-display leading-[1.12] tracking-[-0.025em] text-text"
       >
         {children}
       </h2>
@@ -58,13 +61,13 @@ type SectionHeadingProps = {
 
 export function SectionHeading({ id, eyebrow, title, description, action }: SectionHeadingProps) {
   return (
-    <div className="flex flex-col gap-7 md:flex-row md:items-end md:justify-between md:gap-12">
+    <div className="flex flex-col gap-cluster md:flex-row md:items-end md:justify-between md:gap-region">
       <div className="max-w-2xl">
         <SectionTitle id={id} eyebrow={eyebrow}>
           {title}
         </SectionTitle>
         {description ? (
-          <p className="mt-3 max-w-[58ch] text-base leading-description text-text-secondary sm:text-lead">
+          <p className="mt-related max-w-[58ch] text-base leading-description text-text-secondary sm:text-lead">
             {description}
           </p>
         ) : null}

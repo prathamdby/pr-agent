@@ -10,16 +10,16 @@ const STEP_ICONS = [Server, PullRequest, Scan, Comment, Gauge] as const;
 export function Features() {
   return (
     <Section id="features" labelledBy="features-heading">
-      <div className="grid gap-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-20">
-        <div className="lg:sticky lg:top-28 lg:self-start">
+      <div className="grid gap-region lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-section-md">
+        <div className="lg:sticky lg:top-section-xl lg:self-start">
           <SectionTitle id="features-heading" eyebrow="How it works">
             How a pull request gets its first pass
           </SectionTitle>
-          <p className="mt-3 max-w-[52ch] text-base leading-description text-text-secondary sm:text-lead">
+          <p className="mt-related max-w-[52ch] text-base leading-description text-text-secondary sm:text-lead">
             One deploy. After that, every pull request follows the same path inside GitHub. No extra
             dashboard, no per-seat bill from PR Agent.
           </p>
-          <div className="mt-8">
+          <div className="mt-block">
             <ButtonLink
               href={DOCS_URL}
               external
@@ -38,26 +38,28 @@ export function Features() {
             return (
               <li
                 key={feature.title}
-                className="relative grid grid-cols-[2.75rem_minmax(0,1fr)] gap-x-5 pb-10 last:pb-0 sm:gap-x-6"
+                className="relative grid grid-cols-[3rem_minmax(0,1fr)] gap-x-group pb-inset-xl last:pb-0 sm:gap-x-cluster"
               >
                 {last ? null : (
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-12 bottom-0 left-[1.375rem] w-px -translate-x-1/2 bg-line"
+                    className="pointer-events-none absolute top-region bottom-0 left-cluster w-px -translate-x-1/2 bg-line"
                   />
                 )}
-                <span className="grid size-11 place-items-center rounded-full sky-tint text-accent-text shadow-soft">
+                <span className="grid size-12 place-items-center rounded-full sky-tint text-accent-text shadow-soft">
                   <Icon className="size-5" />
                 </span>
-                <div className="min-w-0 pt-1.5">
+                <div className="min-w-0 pt-hair">
                   <p className="tabular text-xs font-pill tracking-pill text-text-tertiary">
                     Step {index + 1}
                   </p>
-                  <h3 className="mt-1 text-lg leading-snug font-title text-text sm:text-xl">
+                  <h3 className="mt-hair text-lg leading-snug font-title text-text sm:text-xl">
                     {feature.title}
                   </h3>
-                  <p className="mt-2 text-ui leading-body text-text-secondary">{feature.detail}</p>
-                  <p className="mt-4 inline-flex max-w-full items-center chip font-mono text-text-secondary">
+                  <p className="mt-inline text-ui leading-body text-text-secondary">
+                    {feature.detail}
+                  </p>
+                  <p className="mt-group inline-flex max-w-full items-center chip font-mono text-text-secondary">
                     {feature.cue}
                   </p>
                 </div>

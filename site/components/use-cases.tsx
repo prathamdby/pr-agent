@@ -138,12 +138,12 @@ export function UseCases() {
         description="The same summary, description, ask, and triage formats PR Agent posts on a real pull request. Pick a command to see what lands."
       />
 
-      <div className="tabs-shell mt-10 sm:mt-12">
+      <div className="tabs-shell mt-block sm:mt-region">
         <div
           role="tablist"
           aria-label="Output examples"
           onKeyDown={onKeyDown}
-          className="grid grid-cols-2 gap-1 sm:grid-cols-4"
+          className="grid grid-cols-2 gap-hair sm:grid-cols-4"
         >
           {CASES.map((item) => {
             const selected = item.kind === active;
@@ -188,34 +188,36 @@ export function UseCases() {
             id={`${baseId}-panel-${item.kind}`}
             aria-labelledby={`${baseId}-tab-${item.kind}`}
             hidden={item.kind !== active}
-            className="tabs-panel grid gap-1.5 lg:h-[39rem] lg:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] lg:overflow-hidden"
+            className="tabs-panel grid gap-inline lg:h-[39rem] lg:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] lg:overflow-hidden"
           >
             <div
               key={pointerPick?.kind === item.kind ? pointerPick.n : item.kind}
-              className={`flex flex-col p-5 sm:p-8 lg:p-10 ${pointerPick?.kind === item.kind ? "motion-safe:animate-panel-in" : ""}`}
+              className={`flex flex-col p-inset-md sm:p-inset-lg lg:p-inset-xl ${pointerPick?.kind === item.kind ? "motion-safe:animate-panel-in" : ""}`}
             >
-              <code className="inline-flex w-fit rounded-xs bg-accent-soft px-2 py-1 font-mono text-xs font-medium text-accent-text">
+              <code className="inline-flex w-fit rounded-xs bg-accent-soft px-inline py-hair font-mono text-xs font-medium text-accent-text">
                 {item.command}
               </code>
-              <h3 className="mt-4 text-2xl font-display tracking-[-0.02em] text-text">
+              <h3 className="mt-group text-2xl font-display tracking-[-0.02em] text-text">
                 {item.title}
               </h3>
-              <p className="mt-3 text-ui leading-body text-text-secondary">{item.description}</p>
-              <ul className="mt-6 divide-y divide-line">
+              <p className="mt-related text-ui leading-body text-text-secondary">
+                {item.description}
+              </p>
+              <ul className="mt-cluster divide-y divide-line">
                 {item.bullets.map((bullet) => (
                   <li
                     key={bullet}
-                    className="flex items-start gap-3 py-3 text-ui leading-snug text-pretty text-text"
+                    className="flex items-start gap-related py-related text-ui leading-snug text-pretty text-text"
                   >
                     <span
                       aria-hidden="true"
-                      className="mt-2 size-1.5 shrink-0 rounded-full bg-accent-solid"
+                      className="mt-inline size-1.5 shrink-0 rounded-full bg-accent-solid"
                     />
                     {bullet}
                   </li>
                 ))}
               </ul>
-              <div className="mt-auto pt-8">
+              <div className="mt-auto pt-block">
                 <ButtonLink
                   href={FEATURES_DOC_URL}
                   external
@@ -227,8 +229,8 @@ export function UseCases() {
               </div>
             </div>
 
-            <div className="wash wash-clouds tabs-media p-4 sm:p-6 lg:p-8">
-              <div className="h-[24rem] [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] sm:h-[27rem] lg:absolute lg:inset-8 lg:h-auto">
+            <div className="wash wash-clouds tabs-media p-inset-sm sm:p-inset-md lg:p-inset-lg">
+              <div className="h-[24rem] [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] sm:h-[27rem] lg:absolute lg:inset-inset-lg lg:h-auto">
                 <div
                   role="region"
                   aria-label={`${item.tab} example output`}
