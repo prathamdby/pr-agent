@@ -478,12 +478,34 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
           if (!entry.overflows || entry.target === "document") {
             return;
           }
-          event.preventDefault();
-          entry.pageAnim = null;
-          if (entry.axis === "y") {
-            entry.target.scrollTop += event.deltaY;
+          const rawDelta = entry.axis === "y" ? event.deltaY : event.deltaX;
+          if (rawDelta === 0) {
+            return;
+          }
+          const unit =
+            event.deltaMode === WheelEvent.DOM_DELTA_LINE
+              ? 16
+              : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+                ? entry.axis === "y"
+                  ? entry.target.clientHeight
+                  : entry.target.clientWidth
+                : 1;
+          const delta = rawDelta * unit;
+          if (entry.axis === "x") {
+            const maxLeft = entry.target.scrollWidth - entry.target.clientWidth;
+            const canMove =
+              (delta < 0 && entry.target.scrollLeft > 0) ||
+              (delta > 0 && entry.target.scrollLeft < maxLeft);
+            if (!canMove) {
+              return;
+            }
+            event.preventDefault();
+            entry.pageAnim = null;
+            entry.target.scrollLeft += delta;
           } else {
-            entry.target.scrollLeft += event.deltaX !== 0 ? event.deltaX : event.deltaY;
+            event.preventDefault();
+            entry.pageAnim = null;
+            entry.target.scrollTop += delta;
           }
           entry.dirty = true;
           scheduleLoop();
