@@ -302,6 +302,14 @@ function createProgressTickQueue(tickBase: ProgressTickBase | null) {
       pending = tick;
       kick();
     },
+    async drain() {
+      for (;;) {
+        if (inFlight == null && !closed && pending != null) kick();
+        const active = inFlight;
+        if (active == null) return;
+        await active;
+      }
+    },
     close() {
       closed = true;
       pending = null;
@@ -729,6 +737,7 @@ export async function runOrchestratedPrReview(
     : null;
   const tickQueue = createProgressTickQueue(tickBase);
   const resolveProgressCommentUrl = async (): Promise<string | undefined> => {
+    await tickQueue.drain();
     let commentId: number | null | undefined = params.progressCommentIdHint;
     if (coordination) {
       try {

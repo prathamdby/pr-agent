@@ -98,6 +98,7 @@ function mockWorkspace(
     getBlameForPath?: (path: string) => Promise<string>;
     lookupSymbol?: LocalPrWorkspace["reader"]["lookupSymbol"];
     getSymbolIndexStatus?: LocalPrWorkspace["reader"]["getSymbolIndexStatus"];
+    whenSymbolIndexReady?: LocalPrWorkspace["reader"]["whenSymbolIndexReady"];
   },
 ): LocalPrWorkspace {
   const paths = new Set(checkoutPaths);
@@ -145,6 +146,7 @@ function mockWorkspace(
         }),
       lookupSymbol: overrides?.lookupSymbol ?? (() => []),
       getSymbolIndexStatus: overrides?.getSymbolIndexStatus ?? (() => ({ available: false })),
+      whenSymbolIndexReady: overrides?.whenSymbolIndexReady,
     },
     cleanup: async () => {},
   };
@@ -1506,6 +1508,50 @@ describe("local workspace tools", () => {
 
       expect(evidenceLedger.covers("src/symbols.ts", 1, 1)).toBe(false);
       expect(evidenceLedger.snapshot()).toHaveLength(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolveSymbol awaits whenSymbolIndexReady before querying symbols", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-tools-symbol-ready-"));
+    try {
+      await writeWorkspaceFiles(root, {
+        "src/changed.ts": "export const changed = true;\n",
+        "src/symbols.ts": "export function foo() {\n  return 1;\n}\n",
+      });
+      const index = await buildSymbolIndex(["src/symbols.ts"], async (path) => {
+        if (path === "src/symbols.ts") return "export function foo() {\n  return 1;\n}\n";
+        return null;
+      });
+      let ready = false;
+      let releaseReady!: () => void;
+      const readyPromise = new Promise<void>((resolve) => {
+        releaseReady = () => {
+          ready = true;
+          resolve();
+        };
+      });
+      const workspace = mockWorkspace(root, ["src/changed.ts", "src/symbols.ts"], {
+        lookupSymbol: (name, maxResults) =>
+          ready ? querySymbolIndex(index, name, maxResults) : [],
+        getSymbolIndexStatus: () =>
+          ready ? symbolIndexStatus(index) : { available: false, building: true },
+        whenSymbolIndexReady: async () => {
+          await readyPromise;
+          return symbolIndexStatus(index);
+        },
+      });
+      const { executors } = buildWorkspaceTools(workspace.reader, { limits: testLimits() });
+      const callPromise = executors.resolveSymbol?.({ name: "foo" }) as Promise<{
+        available: boolean;
+        matches: Array<{ path: string; line: number; kind: string }>;
+      }>;
+      await Promise.resolve();
+      releaseReady();
+      const out = await callPromise;
+      expect(out.available).toBe(true);
+      expect(out.matches).toEqual([{ path: "src/symbols.ts", line: 1, kind: "function" }]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

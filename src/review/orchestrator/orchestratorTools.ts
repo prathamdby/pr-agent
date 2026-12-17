@@ -1077,6 +1077,7 @@ export async function buildSurroundingContextSlices(params: {
       const parsed = parseCommentableRightLineRanges(diff.diff);
       if (parsed.length > 0) diffRangesByPath.set(diff.path, parsed);
     }
+    await params.reader.whenSymbolIndexReady?.();
     const { symbols: symbolNames, sourceByName: symbolSourceByName } = collectRoundRobinSymbols(
       changedSourceFiles,
       params.reader,

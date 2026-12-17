@@ -1031,6 +1031,49 @@ describe("local PR workspace", () => {
         await asyncWorkspace.cleanup();
       }
 
+      let abortBuildSignal: AbortSignal | undefined;
+      let releaseAbortedBuild!: () => void;
+      const abortedBuildSpy = vi
+        .spyOn(symbolIndexModule, "buildSymbolIndex")
+        .mockImplementationOnce(async (_paths, _readFile, options) => {
+          abortBuildSignal = options?.signal;
+          await new Promise<void>((resolve) => {
+            releaseAbortedBuild = resolve;
+          });
+          return {
+            byName: new Map([["foo", [{ path: "src.ts", line: 1, kind: "function" as const }]]]),
+            byPath: new Map([["src.ts", [{ name: "foo", line: 1, kind: "function" as const }]]]),
+            fileCount: 1,
+            symbolCount: 1,
+          };
+        });
+      const abortedWorkspace = await prepareLocalPrWorkspace({
+        owner: "owner",
+        repo: "repo",
+        prNumber: 1,
+        headSha,
+        installationToken: "unused",
+        prFiles,
+        remoteUrlOverride: remote,
+      });
+      try {
+        let cleanupSettled = false;
+        const cleanupPromise = abortedWorkspace.cleanup().then(() => {
+          cleanupSettled = true;
+        });
+        await Promise.resolve();
+        expect(abortBuildSignal?.aborted).toBe(true);
+        expect(cleanupSettled).toBe(false);
+        releaseAbortedBuild();
+        await cleanupPromise;
+        expect(cleanupSettled).toBe(true);
+        expect(await abortedWorkspace.reader.whenSymbolIndexReady?.()).toEqual({
+          available: false,
+        });
+      } finally {
+        abortedBuildSpy.mockRestore();
+      }
+
       const skippedSpy = vi.spyOn(symbolIndexModule, "buildSymbolIndex");
       const skippedWorkspace = await prepareLocalPrWorkspace({
         owner: "owner",
