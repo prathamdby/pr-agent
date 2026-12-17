@@ -150,6 +150,12 @@ Postgres is `postgres:18.7-alpine`. The data volume mounts at `/var/lib/postgres
 
 Migrations run when each process opens its Postgres pool.
 
+Official multi-architecture images (`linux/amd64` and `linux/arm64`) are also published to GitHub Container Registry at `ghcr.io/prathamdby/pr-agent`:
+
+- Pin an exact version tag (`vX.Y.Z`) or digest (`@sha256:...`) in production.
+- `X.Y` tracks the latest release in that minor line. `latest` tracks the latest stable release.
+- Source-based `docker compose build` stays the default. See [prebuilt release images](docs/operations.md#prebuilt-release-images) and [upgrades and rollback](docs/operations.md#upgrades-and-rollback) for the Compose override and upgrade sequence.
+
 <details>
 <summary>Compose overrides and the production overlay</summary>
 
@@ -425,7 +431,7 @@ Coalesced CI deliveries keep their identities on your retained projection job. W
 
 If a replacement review owns the progress comment, late specialist ticks from the earlier run are skipped or rejected with an ownership warning.
 
-Structured logs use [evlog](https://www.evlog.dev) on your hosts. `LOG_REDACT` defaults to true and strips secret-shaped substrings. AppError messages, contexts, raw values, causes, arrays, objects, and circular references are recursively sanitized at log and analytics boundaries; safe codes and identifiers remain available. See [the telemetry redaction policy](docs/operations.md#security).
+Structured logs use [evlog](https://www.evlog.dev) on your hosts. Every structured JSON event includes `service: "pr-agent"` and the packaged application `version` from the root `package.json`, without overwriting event-specific `version` fields such as migration filenames. Both web and worker also log `appVersion` on their `boot` event so the installed version stays visible in pretty logs. `LOG_REDACT` defaults to true and strips secret-shaped substrings. AppError messages, contexts, raw values, causes, arrays, objects, and circular references are recursively sanitized at log and analytics boundaries; safe codes and identifiers remain available. See [the telemetry redaction policy](docs/operations.md#security).
 
 </details>
 
@@ -456,3 +462,7 @@ Env catalog: [docs/configuration.md](docs/configuration.md).
 | [Formal verification](docs/formal-verification.md)   | Spock specs and the fuzz harness       |
 | [Feature map](docs/feature-map.md)                   | Generated queue and executor map       |
 | [Domain terms](CONTEXT.md)                           | Product vocabulary                     |
+| [Changelog](CHANGELOG.md)                            | Automatically generated release notes  |
+| [Releasing](docs/releasing.md)                       | Weekly release workflow and recovery   |
+| [Contributing](CONTRIBUTING.md)                      | Local setup, checks, and commit rules  |
+| [Security policy](SECURITY.md)                       | Supported releases and private reports |

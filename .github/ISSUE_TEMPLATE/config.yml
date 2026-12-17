@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security policy
+    url: https://github.com/prathamdby/pr-agent/blob/main/SECURITY.md
+    about: Read how to report security vulnerabilities privately without posting sensitive details.
+  - name: Operations and troubleshooting documentation
+    url: https://github.com/prathamdby/pr-agent/blob/main/docs/operations.md
+    about: Check deployment, queue, and troubleshooting guides before opening an issue.

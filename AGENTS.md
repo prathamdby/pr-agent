@@ -9,6 +9,7 @@ Install and run the app from [README.md](README.md). Open the page that matches 
 - [docs/runtime-surfaces.md](docs/runtime-surfaces.md) is every place a behaviour change can show up.
 - [docs/local-stack.md](docs/local-stack.md) is local Compose, `DATABASE_URL`, a webhook tunnel, or test data.
 - [docs/ship.md](docs/ship.md) is proof before push, or a pull request.
+- [docs/releasing.md](docs/releasing.md) is the automated weekly release engine, workflow, and recovery runbook.
 - [docs/public-voice.md](docs/public-voice.md) is the voice of README, docs, and `llms.txt`.
 - Operator pages: [features](docs/features.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [queue runbook](docs/agent-work-ops.md).
 
