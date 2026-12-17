@@ -9,6 +9,7 @@ import {
   sanitizeTelemetryString,
 } from "./security/redact.ts";
 import { isRecord } from "./util/typeGuards.ts";
+import { APP_VERSION } from "./version.ts";
 
 export type { RequestLogger };
 export type WideEventLevel = "debug" | "info" | "warn" | "error";
@@ -205,7 +206,11 @@ export function initEvlog(
     redactEpoch += 1;
   }
   initLogger({
-    env: { service: "pr-agent", environment: process.env.NODE_ENV ?? "development" },
+    env: {
+      service: "pr-agent",
+      environment: process.env.NODE_ENV ?? "development",
+      version: APP_VERSION,
+    },
     minLevel: logLevel,
     pretty: options?.pretty ?? !isProd,
     redact: false,

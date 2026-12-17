@@ -18,6 +18,12 @@ COPY src ./src
 RUN npm run build
 
 FROM node:24.22.1-bookworm-slim AS runtime
+LABEL org.opencontainers.image.title="PR Agent" \
+  org.opencontainers.image.description="Self-hosted GitHub App for AI pull request reviews" \
+  org.opencontainers.image.source="https://github.com/prathamdby/pr-agent" \
+  org.opencontainers.image.url="https://github.com/prathamdby/pr-agent" \
+  org.opencontainers.image.documentation="https://github.com/prathamdby/pr-agent#installation" \
+  org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 
 ENV NODE_ENV=production
