@@ -578,7 +578,9 @@ async function assembleTrustedReviewContext(
         : undefined,
     proposedPolicyChangeBlock,
     checkoutCoverage,
-    symbolIndexStatus: repositoryView.workspace.reader.getSymbolIndexStatus(),
+    symbolIndexStatus:
+      (await repositoryView.workspace.reader.whenSymbolIndexReady?.()) ??
+      repositoryView.workspace.reader.getSymbolIndexStatus(),
   });
   return { repoPolicy, trustedContext };
 }

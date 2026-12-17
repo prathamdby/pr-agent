@@ -812,6 +812,10 @@ describe("verification work definition", () => {
     await runExecution();
 
     expect(mocks.withPrRepositoryView).toHaveBeenCalledTimes(1);
+    expect(mocks.withPrRepositoryView).toHaveBeenCalledWith(
+      expect.objectContaining({ includeSymbolIndex: false }),
+      expect.any(Function),
+    );
     expect(mocks.runVerification).toHaveBeenCalledTimes(1);
     expect(mocks.publishVerification).toHaveBeenCalledTimes(1);
   });

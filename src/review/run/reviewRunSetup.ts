@@ -470,6 +470,7 @@ export async function buildChangedFileSeed(params: {
       !isSensitivePath(file.path) &&
       !isGeneratedOrLockfilePath(file.path),
   );
+  await params.reader.whenSymbolIndexReady?.();
   const maxExcerptFiles = params.maxFilesForExcerpts;
   const excerptPlans = eligibleExcerptFiles.map((file) => {
     const indexedRanges = params.reader.diffIndex.files.get(file.path)?.commentableRightLineRanges;
