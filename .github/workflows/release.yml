@@ -1,0 +1,779 @@
+name: Release
+
+on:
+  schedule:
+    - cron: "17 9 * * 2"
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify without publishing
+        type: boolean
+        default: true
+
+      bump:
+        description: Minimum version bump
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+      bootstrap:
+        description: Create the initial v0.2.0 release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'prathamdby/pr-agent' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      should_release: ${{ steps.plan.outputs.should_release }}
+      candidate_sha: ${{ steps.plan.outputs.candidate_sha }}
+      previous_ref: ${{ steps.plan.outputs.previous_ref }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      bump: ${{ steps.plan.outputs.bump }}
+      release_date: ${{ steps.plan.outputs.release_date }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+
+      - name: Plan release or detect interrupted publication
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_BOOTSTRAP: ${{ inputs.bootstrap }}
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REPO_NAME" != "prathamdby/pr-agent" ] || [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "Release workflow is restricted to prathamdby/pr-agent on refs/heads/main." >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            DRY_RUN="false"
+            BUMP="auto"
+            BOOTSTRAP="false"
+          else
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+            BUMP="${INPUT_BUMP:-auto}"
+            BOOTSTRAP="${INPUT_BOOTSTRAP:-false}"
+          fi
+
+          RELEASE_DATE="$(date -u +%Y-%m-%d)"
+          CANDIDATE_SHA="$(git rev-parse HEAD)"
+
+          LATEST_TAG="$(node -e '
+            const { execFileSync } = require("node:child_process");
+            const raw = execFileSync("git", ["tag", "--merged", process.argv[1]], { encoding: "utf8" }).trim();
+            const tags = raw ? raw.split("\n").map((t) => t.trim()).filter((t) => /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(t)) : [];
+            tags.sort((a, b) => {
+              const pa = a.slice(1).split(".").map(Number);
+              const pb = b.slice(1).split(".").map(Number);
+              for (let i = 0; i < 3; i += 1) {
+                if (pa[i] !== pb[i]) return pa[i] - pb[i];
+              }
+              return 0;
+            });
+            process.stdout.write(tags.length > 0 ? tags[tags.length - 1] : "");
+          ' "$CANDIDATE_SHA")"
+
+          if [ -n "$LATEST_TAG" ]; then
+            RELEASE_CHECK="$(node -e '
+              (async () => {
+                const repo = process.env.REPO_NAME;
+                const tag = process.argv[1];
+                const token = process.env.GH_TOKEN;
+                const res = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, {
+                  headers: {
+                    Accept: "application/vnd.github+json",
+                    Authorization: `Bearer ${token}`,
+                    "X-GitHub-Api-Version": "2022-11-28",
+                  },
+                });
+                if (res.status === 404) {
+                  process.stdout.write(JSON.stringify({ state: "missing" }));
+                  return;
+                }
+                if (!res.ok) {
+                  console.error(`GitHub release lookup failed with HTTP ${res.status}`);
+                  process.exit(1);
+                }
+                const body = await res.json();
+                if (body.draft || body.prerelease || body.tag_name !== tag) {
+                  console.error(`Conflicting GitHub Release metadata for ${tag}`);
+                  process.exit(1);
+                }
+                process.stdout.write(JSON.stringify({ state: "matching" }));
+              })().catch((err) => {
+                console.error(err);
+                process.exit(1);
+              });
+            ' "$LATEST_TAG")"
+
+            RELEASE_STATE="$(printf '%s' "$RELEASE_CHECK" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.state)')"
+            if [ "$RELEASE_STATE" = "missing" ]; then
+              VERIFIED_JSON="$(node scripts/release.mjs --verify-tag "$LATEST_TAG" --main-ref "$CANDIDATE_SHA" --output-json)"
+              RESUME_SHA="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.commitSha)')"
+              RESUME_VERSION="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.version)')"
+              RESUME_DATE="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.commitTimestamp.slice(0, 10))')"
+              PREV_REF="$(node -e '
+                const { execFileSync } = require("node:child_process");
+                const raw = execFileSync("git", ["tag", "--merged", `${process.argv[1]}^`], { encoding: "utf8" }).trim();
+                const tags = raw ? raw.split("\n").map((t) => t.trim()).filter((t) => /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(t)) : [];
+                tags.sort((a, b) => {
+                  const pa = a.slice(1).split(".").map(Number);
+                  const pb = b.slice(1).split(".").map(Number);
+                  for (let i = 0; i < 3; i += 1) {
+                    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+                  }
+                  return 0;
+                });
+                process.stdout.write(tags.length > 0 ? tags[tags.length - 1] : "357f07cb5073219196c1f6846ecf83387f23c711");
+              ' "$RESUME_SHA")"
+
+              {
+                echo "mode=resume"
+                echo "should_release=true"
+                echo "candidate_sha=$RESUME_SHA"
+                echo "previous_ref=$PREV_REF"
+                echo "version=$RESUME_VERSION"
+                echo "tag=$LATEST_TAG"
+                echo "bump=resume"
+                echo "release_date=$RESUME_DATE"
+                echo "dry_run=$DRY_RUN"
+              } >> "$GITHUB_OUTPUT"
+
+              {
+                echo "## Release plan: resume $LATEST_TAG"
+                echo ""
+                echo "Tag \`$LATEST_TAG\` exists on \`main\` (\`$RESUME_SHA\`) without a published GitHub Release."
+                echo "Resuming verification and publication from the tagged commit."
+                echo ""
+                echo "- Dry run: \`$DRY_RUN\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          PLAN_ARGS=(--dry-run --output-json --candidate "$CANDIDATE_SHA" --date "$RELEASE_DATE" --bump "$BUMP")
+          if [ "$BOOTSTRAP" = "true" ]; then
+            PLAN_ARGS+=(--bootstrap 0.2.0)
+          fi
+
+          PLAN_JSON="$(node scripts/release.mjs "${PLAN_ARGS[@]}")"
+          SHOULD_RELEASE="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(Boolean(d.shouldRelease)))')"
+          MODE="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.mode || "skip")')"
+
+          if [ "$SHOULD_RELEASE" != "true" ]; then
+            REASON="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.reason || "No releasable backend changes")')"
+            {
+              echo "mode=skip"
+              echo "should_release=false"
+              echo "candidate_sha=$CANDIDATE_SHA"
+              echo "previous_ref="
+              echo "version="
+              echo "tag="
+              echo "bump=none"
+              echo "release_date=$RELEASE_DATE"
+              echo "dry_run=$DRY_RUN"
+            } >> "$GITHUB_OUTPUT"
+
+            {
+              echo "## Release plan: skip"
+              echo ""
+              echo "$REASON"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          PREV_REF="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.previousRef)')"
+          VERSION="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.version)')"
+          TAG="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.tag)')"
+          EFFECTIVE_BUMP="$(printf '%s' "$PLAN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.bump)')"
+
+          {
+            echo "mode=$MODE"
+            echo "should_release=true"
+            echo "candidate_sha=$CANDIDATE_SHA"
+            echo "previous_ref=$PREV_REF"
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "bump=$EFFECTIVE_BUMP"
+            echo "release_date=$RELEASE_DATE"
+            echo "dry_run=$DRY_RUN"
+          } >> "$GITHUB_OUTPUT"
+
+          printf '%s' "$PLAN_JSON" | DRY_RUN="$DRY_RUN" node -e '
+            const fs = require("node:fs");
+            const plan = JSON.parse(fs.readFileSync(0, "utf8"));
+            const lines = [
+              `## Release plan: ${plan.tag}`,
+              "",
+              `- Mode: \`${plan.mode}\``,
+              `- Version: \`${plan.version}\` (\`${plan.bump}\`)`,
+              `- Range: \`${plan.previousRef}..${plan.candidateSha}\``,
+              `- Release date: \`${plan.releaseDate}\``,
+              `- Dry run: \`${process.env.DRY_RUN}\``,
+              `- Relevant commits: \`${plan.relevantCommitCount}\``,
+              `- New migrations: \`${plan.newMigrations.length === 0 ? "none" : plan.newMigrations.join(", ")}\``,
+            ];
+            if (Array.isArray(plan.unclassifiedCommits) && plan.unclassifiedCommits.length > 0) {
+              lines.push("", "### Unclassified commits", "");
+              for (const item of plan.unclassifiedCommits) {
+                lines.push(`- \`${item.sha.slice(0, 7)}\`: ${item.subject}`);
+              }
+            }
+            lines.push("", "### Proposed changelog", "", plan.notes, "");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
+          '
+
+  verify:
+    needs: plan
+    if: >-
+      github.repository == 'prathamdby/pr-agent' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_DB: pr_agent
+          POSTGRES_USER: pr_agent
+          POSTGRES_PASSWORD: pr_agent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pr_agent -d pr_agent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://pr_agent:pr_agent@localhost:5432/pr_agent
+    outputs:
+      verified_tree: ${{ steps.candidate.outputs.verified_tree }}
+      artifact_id: ${{ steps.upload_candidate.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.candidate_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          cache: npm
+          node-version-file: .node-version
+
+      - name: Install Z3 for unbounded Spock proofs
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - run: npm ci
+
+      - name: Prepare and validate release candidate
+        id: candidate
+        env:
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
+          PLAN_CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+          PLAN_BUMP: ${{ needs.plan.outputs.bump }}
+          PLAN_DATE: ${{ needs.plan.outputs.release_date }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_MODE" = "resume" ]; then
+            node scripts/release.mjs --verify-tag "$PLAN_TAG" --main-ref "$PLAN_CANDIDATE_SHA" --output-json >/dev/null
+            VERIFIED_TREE="$(git rev-parse HEAD^{tree})"
+            echo "verified_tree=$VERIFIED_TREE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          WRITE_ARGS=(--write --output-json --candidate "$PLAN_CANDIDATE_SHA" --date "$PLAN_DATE")
+          if [ "$PLAN_MODE" = "bootstrap" ]; then
+            WRITE_ARGS+=(--bootstrap 0.2.0 --bump auto)
+          else
+            WRITE_ARGS+=(--bump "$PLAN_BUMP")
+          fi
+
+          WRITTEN_JSON="$(node scripts/release.mjs "${WRITE_ARGS[@]}")"
+          WRITTEN_VERSION="$(printf '%s' "$WRITTEN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.version)')"
+          WRITTEN_TAG="$(printf '%s' "$WRITTEN_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.tag)')"
+          test "$WRITTEN_VERSION" = "$PLAN_VERSION"
+          test "$WRITTEN_TAG" = "$PLAN_TAG"
+
+          ./node_modules/.bin/oxfmt package.json package-lock.json CHANGELOG.md
+
+          CHANGED="$(git status --porcelain | awk '{print $2}' | LC_ALL=C sort)"
+          EXPECTED="$(printf 'CHANGELOG.md\npackage-lock.json\npackage.json')"
+          test "$CHANGED" = "$EXPECTED"
+
+          git add package.json package-lock.json CHANGELOG.md
+          VERIFIED_TREE="$(git write-tree)"
+          git reset --quiet
+
+          mkdir -p "$RUNNER_TEMP/release-candidate"
+          cp package.json package-lock.json CHANGELOG.md "$RUNNER_TEMP/release-candidate/"
+
+          echo "verified_tree=$VERIFIED_TREE" >> "$GITHUB_OUTPUT"
+
+      - run: npm run check
+      - run: npm run test:integration
+      - run: npm run check:site-design
+      - run: npm run site:build
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: pr-agent:release-verify
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify container runtime layout and packaged version
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh pr-agent:release-verify -c '
+            test -f /app/package.json &&
+            test -f /app/dist/index.js &&
+            test -f /app/migrations/001_agent_work.sql &&
+            test ! -e /app/models.json &&
+            test "$(id -u)" != "0"
+          '
+          PACKAGED_VERSION="$(docker run --rm --entrypoint node pr-agent:release-verify -e 'import("./dist/version.js").then(m => process.stdout.write(m.APP_VERSION))')"
+          test "$PACKAGED_VERSION" = "$PLAN_VERSION"
+
+      - name: Confirm verification introduced no unexpected tracked changes
+        env:
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
+          VERIFIED_TREE: ${{ steps.candidate.outputs.verified_tree }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_MODE" = "resume" ]; then
+            test -z "$(git status --porcelain)"
+            test "$(git rev-parse HEAD^{tree})" = "$VERIFIED_TREE"
+            exit 0
+          fi
+          CHANGED="$(git status --porcelain | awk '{print $2}' | LC_ALL=C sort)"
+          EXPECTED="$(printf 'CHANGELOG.md\npackage-lock.json\npackage.json')"
+          test "$CHANGED" = "$EXPECTED"
+          git add package.json package-lock.json CHANGELOG.md
+          CURRENT_TREE="$(git write-tree)"
+          git reset --quiet
+          test "$CURRENT_TREE" = "$VERIFIED_TREE"
+
+      - name: Upload verified release candidate artifact
+        id: upload_candidate
+        if: needs.plan.outputs.mode != 'resume' && needs.plan.outputs.dry_run != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, verify]
+    if: >-
+      github.repository == 'prathamdby/pr-agent' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.should_release == 'true' &&
+      needs.plan.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.candidate_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+
+      - name: Download verified release candidate artifact
+        if: needs.plan.outputs.mode != 'resume'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate
+
+      - name: Revalidate remote state and publish Git commit and tag atomically
+        id: git_publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
+          PLAN_CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+          VERIFIED_TREE: ${{ needs.verify.outputs.verified_tree }}
+        run: |
+          set -euo pipefail
+          git fetch --prune origin +refs/heads/main:refs/remotes/origin/main +refs/tags/*:refs/tags/*
+
+          if git rev-parse --verify --quiet "refs/tags/$PLAN_TAG" >/dev/null; then
+            VERIFY_ARGS=(--verify-tag "$PLAN_TAG" --main-ref origin/main --output-json)
+            if [ "$PLAN_MODE" != "resume" ]; then
+              VERIFY_ARGS+=(--expected-parent "$PLAN_CANDIDATE_SHA" --expected-tree "$VERIFIED_TREE")
+            fi
+            VERIFIED_JSON="$(node scripts/release.mjs "${VERIFY_ARGS[@]}")"
+            RELEASE_SHA="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.commitSha)')"
+            RELEASE_TS="$(printf '%s' "$VERIFIED_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.commitTimestamp)')"
+            git checkout --detach "$RELEASE_SHA"
+            echo "release_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+            echo "release_timestamp=$RELEASE_TS" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$PLAN_MODE" = "resume" ]; then
+            echo "Resume expected existing tag $PLAN_TAG, but it was not found on origin." >&2
+            exit 1
+          fi
+
+          ORIGIN_MAIN_SHA="$(git rev-parse origin/main)"
+          if [ "$ORIGIN_MAIN_SHA" != "$PLAN_CANDIDATE_SHA" ]; then
+            echo "origin/main advanced from $PLAN_CANDIDATE_SHA to $ORIGIN_MAIN_SHA during verification; aborting without publishing." >&2
+            exit 1
+          fi
+
+          node -e '
+            (async () => {
+              const res = await fetch(`https://api.github.com/repos/${process.env.REPO_NAME}/releases/tags/${encodeURIComponent(process.env.PLAN_TAG)}`, {
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                  "X-GitHub-Api-Version": "2022-11-28",
+                },
+              });
+              if (res.status === 404) return;
+              console.error(`Expected absent GitHub Release for ${process.env.PLAN_TAG}, received HTTP ${res.status}`);
+              process.exit(1);
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
+
+          cp "$RUNNER_TEMP/release-candidate/package.json" ./package.json
+          cp "$RUNNER_TEMP/release-candidate/package-lock.json" ./package-lock.json
+          cp "$RUNNER_TEMP/release-candidate/CHANGELOG.md" ./CHANGELOG.md
+
+          CHANGED="$(git status --porcelain | awk '{print $2}' | LC_ALL=C sort)"
+          EXPECTED="$(printf 'CHANGELOG.md\npackage-lock.json\npackage.json')"
+          test "$CHANGED" = "$EXPECTED"
+
+          git add package.json package-lock.json CHANGELOG.md
+          STAGED_TREE="$(git write-tree)"
+          if [ "$STAGED_TREE" != "$VERIFIED_TREE" ]; then
+            echo "Staged tree $STAGED_TREE does not match verified tree $VERIFIED_TREE." >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: release $PLAN_TAG"
+
+          node scripts/check-commit-messages.mjs --base HEAD^ --head HEAD
+
+          git tag -a "$PLAN_TAG" -m "Release $PLAN_TAG"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$PLAN_TAG:refs/tags/$PLAN_TAG"
+
+          git fetch --tags origin
+          REMOTE_TAG_SHA="$(git rev-parse "refs/tags/$PLAN_TAG^{commit}")"
+          RELEASE_SHA="$(git rev-parse HEAD)"
+          test "$REMOTE_TAG_SHA" = "$RELEASE_SHA"
+
+          RELEASE_TS="$(node -e 'process.stdout.write(new Date(process.argv[1]).toISOString())' "$(git show -s --format=%cI HEAD)")"
+          echo "release_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "release_timestamp=$RELEASE_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Verify clean release checkout matches version
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SHA: ${{ steps.git_publish.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          PKG_VERSION="$(node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync("package.json","utf8")).version)')"
+          test "$PKG_VERSION" = "$PLAN_VERSION"
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check existing versioned GHCR image
+        id: check_image
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ steps.git_publish.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="ghcr.io/prathamdby/pr-agent:$PLAN_TAG"
+          INSPECT_ERR="$RUNNER_TEMP/imagetools-err.txt"
+          INSPECT_OUT="$RUNNER_TEMP/imagetools-out.json"
+
+          if docker buildx imagetools inspect --raw "$IMAGE_REF" >"$INSPECT_OUT" 2>"$INSPECT_ERR"; then
+            INDEX_DIGEST="$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            CONFIG_JSON="$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Image}}')"
+            node -e '
+              const fs = require("node:fs");
+              const rawIndex = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              const imageConfig = JSON.parse(process.argv[2]);
+              const expectedVersion = process.env.PLAN_VERSION;
+              const expectedRev = process.env.RELEASE_SHA;
+              const manifests = Array.isArray(rawIndex.manifests) ? rawIndex.manifests : [];
+              const platforms = new Set(
+                manifests
+                  .filter((m) => m.platform && m.platform.os === "linux")
+                  .map((m) => `${m.platform.os}/${m.platform.architecture}`),
+              );
+              if (!platforms.has("linux/amd64") || !platforms.has("linux/arm64")) {
+                console.error(`Existing image ${process.env.PLAN_TAG} does not provide both linux/amd64 and linux/arm64`);
+                process.exit(1);
+              }
+              const requiredPlatforms = ["linux/amd64", "linux/arm64"];
+              for (const plat of requiredPlatforms) {
+                const entry = imageConfig?.[plat];
+                const labels = entry?.config?.Labels ?? {};
+                if (
+                  labels["org.opencontainers.image.version"] !== expectedVersion ||
+                  labels["org.opencontainers.image.revision"] !== expectedRev ||
+                  labels["org.opencontainers.image.source"] !== "https://github.com/prathamdby/pr-agent"
+                ) {
+                  console.error(`Existing versioned image labels for ${plat} do not match verified release commit`);
+                  process.exit(1);
+                }
+              }
+            ' "$INSPECT_OUT" "$CONFIG_JSON"
+            echo "reuse_image=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ERR_TEXT="$(cat "$INSPECT_ERR")"
+          if printf '%s' "$ERR_TEXT" | grep -Eqi "not found|manifest unknown|name unknown"; then
+            echo "reuse_image=false" >> "$GITHUB_OUTPUT"
+            echo "digest=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Registry lookup failed unexpectedly: $ERR_TEXT" >&2
+          exit 1
+
+      - name: Build and push multi-architecture versioned container image
+        id: build_push
+        if: steps.check_image.outputs.reuse_image != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/prathamdby/pr-agent:${{ needs.plan.outputs.tag }}
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.git_publish.outputs.release_sha }}
+            org.opencontainers.image.created=${{ steps.git_publish.outputs.release_timestamp }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Inspect published multi-architecture index, labels, and attestations
+        id: verify_image
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ steps.git_publish.outputs.release_sha }}
+          EXISTING_DIGEST: ${{ steps.check_image.outputs.digest }}
+          PUSHED_DIGEST: ${{ steps.build_push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="ghcr.io/prathamdby/pr-agent:$PLAN_TAG"
+          INDEX_DIGEST="${PUSHED_DIGEST:-$EXISTING_DIGEST}"
+          if [ -z "$INDEX_DIGEST" ]; then
+            INDEX_DIGEST="$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          fi
+          RAW_INDEX="$(docker buildx imagetools inspect --raw "ghcr.io/prathamdby/pr-agent@$INDEX_DIGEST")"
+          CONFIG_JSON="$(docker buildx imagetools inspect "ghcr.io/prathamdby/pr-agent@$INDEX_DIGEST" --format '{{json .Image}}')"
+
+          node -e '
+            const rawIndex = JSON.parse(process.argv[1]);
+            const imageConfig = JSON.parse(process.argv[2]);
+            const manifests = Array.isArray(rawIndex.manifests) ? rawIndex.manifests : [];
+            const platforms = new Set(
+              manifests
+                .filter((m) => m.platform && m.platform.os === "linux")
+                .map((m) => `${m.platform.os}/${m.platform.architecture}`),
+            );
+            if (!platforms.has("linux/amd64") || !platforms.has("linux/arm64")) {
+              console.error("Published index is missing linux/amd64 or linux/arm64");
+              process.exit(1);
+            }
+            const hasAttestations = manifests.some(
+              (m) => m.annotations && m.annotations["vnd.docker.reference.type"] === "attestation-manifest",
+            );
+            if (!hasAttestations) {
+              console.error("Published index is missing OCI provenance/SBOM attestation manifests");
+              process.exit(1);
+            }
+            for (const plat of ["linux/amd64", "linux/arm64"]) {
+              const entry = imageConfig?.[plat];
+              const labels = entry?.config?.Labels ?? {};
+              if (
+                labels["org.opencontainers.image.version"] !== process.env.PLAN_VERSION ||
+                labels["org.opencontainers.image.revision"] !== process.env.RELEASE_SHA ||
+                labels["org.opencontainers.image.source"] !== "https://github.com/prathamdby/pr-agent"
+              ) {
+                console.error(`Published image labels for ${plat} do not match release metadata`);
+                process.exit(1);
+              }
+            }
+          ' "$RAW_INDEX" "$CONFIG_JSON"
+
+          echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Promote mutable aliases by digest
+        id: promote_aliases
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.verify_image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          ALIAS_JSON="$(node scripts/release.mjs --check-alias "$PLAN_VERSION" --output-json)"
+          UPDATE_MINOR="$(printf '%s' "$ALIAS_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(Boolean(d.updateMinor)))')"
+          UPDATE_LATEST="$(printf '%s' "$ALIAS_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(Boolean(d.updateLatest)))')"
+          MINOR_TAG="$(printf '%s' "$ALIAS_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.minorTag)')"
+
+          DIGEST_REF="ghcr.io/prathamdby/pr-agent@$IMAGE_DIGEST"
+          if [ "$UPDATE_MINOR" = "true" ]; then
+            docker buildx imagetools create -t "ghcr.io/prathamdby/pr-agent:$MINOR_TAG" "$DIGEST_REF"
+            RESOLVED_MINOR="$(docker buildx imagetools inspect "ghcr.io/prathamdby/pr-agent:$MINOR_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            test "$RESOLVED_MINOR" = "$IMAGE_DIGEST"
+          fi
+          if [ "$UPDATE_LATEST" = "true" ]; then
+            docker buildx imagetools create -t "ghcr.io/prathamdby/pr-agent:latest" "$DIGEST_REF"
+            RESOLVED_LATEST="$(docker buildx imagetools inspect "ghcr.io/prathamdby/pr-agent:latest" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            test "$RESOLVED_LATEST" = "$IMAGE_DIGEST"
+          fi
+          echo "is_latest=$UPDATE_LATEST" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+          PLAN_PREVIOUS_REF: ${{ needs.plan.outputs.previous_ref }}
+          IMAGE_DIGEST: ${{ steps.verify_image.outputs.digest }}
+          IS_LATEST: ${{ steps.promote_aliases.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          EXISTING_STATE="$(node -e '
+            (async () => {
+              const res = await fetch(`https://api.github.com/repos/${process.env.REPO_NAME}/releases/tags/${encodeURIComponent(process.env.PLAN_TAG)}`, {
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                  "X-GitHub-Api-Version": "2022-11-28",
+                },
+              });
+              if (res.status === 404) {
+                process.stdout.write("missing");
+                return;
+              }
+              if (!res.ok) {
+                console.error(`GitHub release lookup failed with HTTP ${res.status}`);
+                process.exit(1);
+              }
+              const body = await res.json();
+              if (body.draft || body.prerelease || body.tag_name !== process.env.PLAN_TAG) {
+                console.error(`Conflicting existing GitHub Release for ${process.env.PLAN_TAG}`);
+                process.exit(1);
+              }
+              process.stdout.write("matching");
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          ')"
+
+          if [ "$EXISTING_STATE" = "matching" ]; then
+            echo "GitHub Release $PLAN_TAG is already published."
+            exit 0
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          node scripts/release.mjs \
+            --release-notes \
+            --version "$PLAN_VERSION" \
+            --image "ghcr.io/prathamdby/pr-agent:$PLAN_TAG" \
+            --digest "$IMAGE_DIGEST" \
+            --platforms "linux/amd64,linux/arm64" \
+            --previous-ref "$PLAN_PREVIOUS_REF" > "$NOTES_FILE"
+
+          if [ "$IS_LATEST" = "true" ]; then
+            gh release create "$PLAN_TAG" \
+              --verify-tag \
+              --title "PR Agent $PLAN_TAG" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          else
+            gh release create "$PLAN_TAG" \
+              --verify-tag \
+              --title "PR Agent $PLAN_TAG" \
+              --notes-file "$NOTES_FILE" \
+              --latest=false
+          fi

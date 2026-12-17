@@ -16,6 +16,9 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
       site: ${{ steps.filter.outputs.site }}
@@ -27,6 +30,7 @@ jobs:
           filters: |
             backend:
               - ".github/workflows/ci.yml"
+              - ".github/workflows/release.yml"
               - ".dockerignore"
               - ".env.example"
               - ".gitignore"
@@ -36,14 +40,17 @@ jobs:
               - ".oxlintrc.json"
               - ".pr-agent/**"
               - "AGENTS.md"
+              - "CHANGELOG.md"
               - "CLAUDE.md"
               - "CODEOWNERS"
               - "CONTEXT.md"
+              - "CONTRIBUTING.md"
               - "Dockerfile"
               - "docker-compose.dev.yml"
               - "docker-compose.prod.yml"
               - "docker-compose.yml"
               - "README.md"
+              - "SECURITY.md"
               - "docs/**"
               - "fuzz/**"
               - "migrations/**"

@@ -184,4 +184,112 @@ describe("settings inventory", () => {
     expect(lock.packages.site?.engines?.node).toBe(range);
     expect(workflow.jobs?.check?.strategy?.matrix?.node).toContain("22.22.0");
   });
+
+  it("enforces release workflow triggers, permissions, pinning, and safety contracts", () => {
+    const releasePath = path.join(process.cwd(), ".github", "workflows", "release.yml");
+    const workflow = parseYaml(fs.readFileSync(releasePath, "utf8")) as {
+      on?: {
+        schedule?: Array<{ cron?: string }>;
+        workflow_dispatch?: {
+          inputs?: {
+            dry_run?: { type?: string; default?: unknown };
+            bump?: { type?: string; default?: unknown; options?: string[] };
+            bootstrap?: { type?: string; default?: unknown };
+          };
+        };
+      };
+      permissions?: Record<string, string>;
+      concurrency?: { group?: string; "cancel-in-progress"?: boolean };
+      jobs?: Record<
+        string,
+        {
+          if?: string;
+          needs?: string | string[];
+          permissions?: Record<string, string>;
+          steps?: Array<{ uses?: string; with?: Record<string, unknown> }>;
+        }
+      >;
+    };
+
+    expect(workflow.on?.schedule).toEqual([{ cron: "17 9 * * 2" }]);
+    expect(workflow.on?.workflow_dispatch?.inputs?.dry_run?.type).toBe("boolean");
+    expect(workflow.on?.workflow_dispatch?.inputs?.dry_run?.default).toBe(true);
+    expect(workflow.on?.workflow_dispatch?.inputs?.bump?.type).toBe("choice");
+    expect(workflow.on?.workflow_dispatch?.inputs?.bump?.default).toBe("auto");
+    expect(workflow.on?.workflow_dispatch?.inputs?.bump?.options).toEqual([
+      "auto",
+      "patch",
+      "minor",
+      "major",
+    ]);
+    expect(workflow.on?.workflow_dispatch?.inputs?.bootstrap?.type).toBe("boolean");
+    expect(workflow.on?.workflow_dispatch?.inputs?.bootstrap?.default).toBe(false);
+
+    expect(workflow.permissions).toEqual({ contents: "read" });
+    expect(workflow.concurrency).toEqual({
+      group: "release-main",
+      "cancel-in-progress": false,
+    });
+
+    const planJob = workflow.jobs?.plan;
+    const verifyJob = workflow.jobs?.verify;
+    const publishJob = workflow.jobs?.publish;
+    expect(planJob).toBeDefined();
+    expect(verifyJob).toBeDefined();
+    expect(publishJob).toBeDefined();
+
+    for (const job of [planJob, verifyJob, publishJob]) {
+      expect(job?.if).toContain("github.repository == 'prathamdby/pr-agent'");
+      expect(job?.if).toContain("github.ref == 'refs/heads/main'");
+    }
+
+    expect(planJob?.permissions).toEqual({ contents: "read" });
+    expect(verifyJob?.permissions).toEqual({ contents: "read" });
+    expect(publishJob?.permissions).toEqual({ contents: "write", packages: "write" });
+
+    expect(verifyJob?.needs).toBe("plan");
+    expect(publishJob?.needs).toEqual(["plan", "verify"]);
+    expect(publishJob?.if).toContain("needs.plan.outputs.should_release == 'true'");
+    expect(publishJob?.if).toContain("needs.plan.outputs.dry_run != 'true'");
+
+    const planCheckout = planJob?.steps?.find((s) => s.uses?.startsWith("actions/checkout@"));
+    expect(planCheckout?.with?.["fetch-depth"]).toBe(0);
+    expect(planCheckout?.with?.["persist-credentials"]).toBe(false);
+
+    const verifyCheckout = verifyJob?.steps?.find((s) => s.uses?.startsWith("actions/checkout@"));
+    expect(verifyCheckout?.with?.["fetch-depth"]).toBe(0);
+    expect(verifyCheckout?.with?.["persist-credentials"]).toBe(false);
+
+    for (const job of Object.values(workflow.jobs ?? {})) {
+      for (const step of job.steps ?? []) {
+        if (!step.uses) continue;
+        expect(step.uses, `action must be pinned by full commit SHA: ${step.uses}`).toMatch(
+          /^[^@]+@[0-9a-f]{40}$/,
+        );
+      }
+    }
+
+    const ci = parseYaml(fs.readFileSync(CI_PATH, "utf8")) as {
+      jobs?: {
+        changes?: {
+          permissions?: Record<string, string>;
+          steps?: Array<{ id?: string; with?: { filters?: string } }>;
+        };
+      };
+    };
+    expect(ci.jobs?.changes?.permissions).toEqual({
+      contents: "read",
+      "pull-requests": "read",
+    });
+    const filterStep = ci.jobs?.changes?.steps?.find((s) => s.id === "filter");
+    const filters = filterStep?.with?.filters ?? "";
+    for (const relPath of [
+      ".github/workflows/release.yml",
+      "CHANGELOG.md",
+      "CONTRIBUTING.md",
+      "SECURITY.md",
+    ]) {
+      expect(filters, `CI backend filter must include ${relPath}`).toContain(relPath);
+    }
+  });
 });
