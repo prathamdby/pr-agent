@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { GhCode, GhComment, GhLabel, GhPre, GhTitle } from "@/components/github-output/primitives";
+import { ScrollArea } from "@/components/scroll-area";
 
 type TriageRow = {
   readonly severity: string;
@@ -105,9 +106,9 @@ export function TriageReportMock() {
             </li>
           </ul>
         </div>
-        <div className="overflow-x-auto">
+        <ScrollArea axis="x" viewportClassName="pb-group">
           <GhGfmTable rows={ROWS} />
-        </div>
+        </ScrollArea>
         <section className="space-y-inline">
           <GhLabel>Policy suggestions for dismissed findings</GhLabel>
           <p>

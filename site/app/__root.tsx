@@ -1,6 +1,7 @@
 import { HeadContent, Outlet, Scripts, createRootRoute } from "@tanstack/react-router";
 import { SectionPrefetch } from "@/components/deferred-sections";
 import { NotFound } from "@/components/not-found";
+import { DocumentScrollBar } from "@/components/scroll-area";
 import {
   AI_CATALOG,
   API_CATALOG,
@@ -155,7 +156,7 @@ export const Route = createRootRoute({
 
 function RootLayout() {
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" className="scroll-root" suppressHydrationWarning>
       <head>
         <HeadContent />
         <script dangerouslySetInnerHTML={{ __html: renderThemeScript() }} />
@@ -174,6 +175,7 @@ function RootLayout() {
         <div className="page-frame">
           <Outlet />
         </div>
+        <DocumentScrollBar />
         <script dangerouslySetInnerHTML={{ __html: renderWebMcpScript() }} />
         <Scripts />
       </body>
