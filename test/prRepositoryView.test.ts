@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   prepareCalls: 0,
   failNext: false,
   cleanup: vi.fn(async () => {}),
+  warmSymbolIndex: vi.fn(),
   pullsGetCalls: 0,
   listedFiles: [] as ListedFile[],
   changedFilesCount: 0,
@@ -111,6 +112,7 @@ vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
               }
             : { kind: "unavailable" as const, reason: "missing_base_sha" as const },
       cleanup: state.cleanup,
+      warmSymbolIndex: state.warmSymbolIndex,
       reader: {
         changedFiles,
         stats: {
@@ -237,6 +239,7 @@ describe("prRepositoryView cache", () => {
     state.additions = 0;
     state.deletions = 0;
     state.cleanup.mockClear();
+    state.warmSymbolIndex.mockClear();
   });
 
   it("shares one clone across concurrent holders and cleans up once", async () => {
@@ -487,5 +490,15 @@ describe("prRepositoryView cache", () => {
     expect(state.cleanup).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(PR_REPOSITORY_VIEW_RELEASE_GRACE_MS);
     expect(state.cleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms the symbol index when a reused view upgrades from includeSymbolIndex: false", async () => {
+    await withPrRepositoryView({ ...params, includeSymbolIndex: false }, async () => "ask");
+    expect(state.prepareCalls).toBe(1);
+    expect(state.warmSymbolIndex).not.toHaveBeenCalled();
+
+    await withPrRepositoryView(params, async () => "review");
+    expect(state.prepareCalls).toBe(1);
+    expect(state.warmSymbolIndex).toHaveBeenCalledTimes(1);
   });
 });

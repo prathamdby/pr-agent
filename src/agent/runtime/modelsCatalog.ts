@@ -27,6 +27,8 @@ import {
 } from "@earendil-works/pi-ai/providers/all";
 import { AppError, isAppError } from "../../errors/appError.ts";
 import {
+  MAX_MODELS_CATALOG_CACHE_ENTRIES,
+  MAX_SESSION_MODELS_CACHE_ENTRIES,
   MODELS_JSON_FILENAME,
   defaultModelsJsonCandidatePath,
   resolveModelsJsonPath,
@@ -198,9 +200,6 @@ function invalidSchema(detail: string): AppError {
 
 type ValidatedCatalog = v.InferOutput<typeof catalogSchema>;
 
-const MAX_CATALOG_CACHE_ENTRIES = 16;
-const MAX_SESSION_MODELS_CACHE_ENTRIES = 16;
-
 const parsedCatalogCache = new Map<
   string,
   { readonly rawText: string; readonly validated: ValidatedCatalog }
@@ -274,7 +273,7 @@ async function readAndValidateCatalog(
     const rawText = await readFile(path, "utf8");
     const cached = parsedCatalogCache.get(path);
     if (cached && cached.rawText === rawText) {
-      setBoundedCacheEntry(parsedCatalogCache, path, cached, MAX_CATALOG_CACHE_ENTRIES);
+      setBoundedCacheEntry(parsedCatalogCache, path, cached, MAX_MODELS_CATALOG_CACHE_ENTRIES);
       return { rawText, catalog: materializeCatalog(cached.validated) };
     }
     const validated = validateModelsJsonText(rawText);
@@ -282,7 +281,7 @@ async function readAndValidateCatalog(
       parsedCatalogCache,
       path,
       { rawText, validated },
-      MAX_CATALOG_CACHE_ENTRIES,
+      MAX_MODELS_CATALOG_CACHE_ENTRIES,
     );
     return { rawText, catalog: materializeCatalog(validated) };
   } catch (error) {
