@@ -479,4 +479,47 @@ describe("loadConfig models.json", () => {
     expect(third).not.toBe(first);
     expect(third.models.getProvider("custom")?.name).toBe("bravo");
   });
+
+  it("invalidates createSessionModels cache when providerKeys change", async () => {
+    const dir = tempDir();
+    const path = join(dir, "models.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        providers: {
+          custom: {
+            baseUrl: "http://127.0.0.1:11434/v1",
+            api: "openai-completions",
+            apiKey: "catalog-key",
+            models: [{ id: "model" }],
+          },
+        },
+      }),
+    );
+    const firstCfg = makeTestConfig({
+      models: {
+        jsonPath: path,
+        provider: "custom",
+        model: "model",
+        providerKeys: { openai: "key-one" },
+      },
+    });
+    const secondCfg = makeTestConfig({
+      models: {
+        jsonPath: path,
+        provider: "custom",
+        model: "model",
+        providerKeys: { openai: "key-two" },
+      },
+    });
+
+    const first = await createSessionModels(firstCfg);
+    const second = await createSessionModels(secondCfg);
+    const secondRepeat = await createSessionModels(secondCfg);
+
+    expect(second).not.toBe(first);
+    expect(secondRepeat).toBe(second);
+    expect(await first.credentials.read("openai")).toEqual({ type: "api_key", key: "key-one" });
+    expect(await second.credentials.read("openai")).toEqual({ type: "api_key", key: "key-two" });
+  });
 });

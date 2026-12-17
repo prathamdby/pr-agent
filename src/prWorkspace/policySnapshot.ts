@@ -6,6 +6,8 @@ import {
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_LIMIT_BYTES,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS,
   MAX_AGENT_INSTRUCTION_FILE_BYTES,
+  MAX_POLICY_SNAPSHOT_CACHE_BYTES,
+  MAX_POLICY_SNAPSHOT_CACHE_ENTRIES,
   MAX_REPO_POLICY_FILE_BYTES,
   REPO_POLICY_DIRNAME,
 } from "../settings/index.ts";
@@ -111,26 +113,51 @@ export type PolicySnapshotCacheKey = {
 
 type CacheablePolicySnapshot = Extract<PolicySnapshot, { readonly kind: "ok" | "absent" }>;
 
-const MAX_POLICY_SNAPSHOT_CACHE_ENTRIES = 256;
-const policySnapshotCache = new Map<string, CacheablePolicySnapshot>();
-const policySnapshotInFlight = new Map<string, Promise<PolicySnapshot>>();
+type CachedPolicySnapshotEntry = {
+  readonly snapshot: CacheablePolicySnapshot;
+  readonly bytes: number;
+};
+
+const policySnapshotCache = new Map<string, CachedPolicySnapshotEntry>();
+let policySnapshotCacheBytes = 0;
 
 function policySnapshotCacheKeyString(cacheKey: PolicySnapshotCacheKey, baseSha: string): string {
   return `${cacheKey.repoKey}\0${baseSha.toLowerCase()}\0${cacheKey.maxFetchBytes}`;
 }
 
-function setPolicySnapshotCache(key: string, value: CacheablePolicySnapshot): void {
-  if (policySnapshotCache.has(key)) policySnapshotCache.delete(key);
-  else if (policySnapshotCache.size >= MAX_POLICY_SNAPSHOT_CACHE_ENTRIES) {
-    const oldest = policySnapshotCache.keys().next().value;
-    if (oldest !== undefined) policySnapshotCache.delete(oldest);
+function estimatePolicySnapshotBytes(snapshot: CacheablePolicySnapshot): number {
+  if (snapshot.kind === "absent") return 0;
+  let bytes = 0;
+  for (const file of snapshot.files) {
+    bytes += Buffer.byteLength(file.path, "utf8") + Buffer.byteLength(file.body, "utf8");
   }
-  policySnapshotCache.set(key, value);
+  return bytes;
+}
+
+function setPolicySnapshotCache(key: string, value: CacheablePolicySnapshot): void {
+  const bytes = estimatePolicySnapshotBytes(value);
+  if (bytes > MAX_POLICY_SNAPSHOT_CACHE_BYTES) return;
+  const existing = policySnapshotCache.get(key);
+  if (existing) {
+    policySnapshotCache.delete(key);
+    policySnapshotCacheBytes -= existing.bytes;
+  }
+  while (
+    policySnapshotCache.size >= MAX_POLICY_SNAPSHOT_CACHE_ENTRIES ||
+    policySnapshotCacheBytes + bytes > MAX_POLICY_SNAPSHOT_CACHE_BYTES
+  ) {
+    const oldest = policySnapshotCache.entries().next().value;
+    if (oldest === undefined) break;
+    policySnapshotCache.delete(oldest[0]);
+    policySnapshotCacheBytes -= oldest[1].bytes;
+  }
+  policySnapshotCache.set(key, { snapshot: value, bytes });
+  policySnapshotCacheBytes += bytes;
 }
 
 export function clearBasePolicySnapshotCache(): void {
   policySnapshotCache.clear();
-  policySnapshotInFlight.clear();
+  policySnapshotCacheBytes = 0;
 }
 
 export async function readBasePolicySnapshot(params: {
@@ -145,28 +172,19 @@ export async function readBasePolicySnapshot(params: {
   if (key != null) {
     const cached = policySnapshotCache.get(key);
     if (cached) {
-      setPolicySnapshotCache(key, cached);
-      return cached;
+      setPolicySnapshotCache(key, cached.snapshot);
+      return cached.snapshot;
     }
-    const pending = policySnapshotInFlight.get(key);
-    if (pending) return pending;
   }
-  const load = loadBasePolicySnapshot({ baseSha, git: params.git, timeoutMs: params.timeoutMs });
-  if (key == null) return load;
-  const tracked = load.then((snapshot) => {
-    if (snapshot.kind === "ok" || snapshot.kind === "absent") {
-      setPolicySnapshotCache(key, snapshot);
-    }
-    return snapshot;
+  const snapshot = await loadBasePolicySnapshot({
+    baseSha,
+    git: params.git,
+    timeoutMs: params.timeoutMs,
   });
-  policySnapshotInFlight.set(key, tracked);
-  try {
-    return await tracked;
-  } finally {
-    if (policySnapshotInFlight.get(key) === tracked) {
-      policySnapshotInFlight.delete(key);
-    }
+  if (key != null && (snapshot.kind === "ok" || snapshot.kind === "absent")) {
+    setPolicySnapshotCache(key, snapshot);
   }
+  return snapshot;
 }
 
 async function loadBasePolicySnapshot(params: {

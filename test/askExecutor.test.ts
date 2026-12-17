@@ -778,4 +778,90 @@ describe("ask work definition", () => {
     expect(discussionStartedBeforeViewReady).toBe(true);
     expect(mocks.runAskRun).toHaveBeenCalledTimes(1);
   });
+
+  it("propagates discussion load rejection while repository view is gated", async () => {
+    let releaseView!: () => void;
+    const viewGate = new Promise<void>((resolve) => {
+      releaseView = resolve;
+    });
+    const baseSurface = fakeDurablePrSurface();
+    const failingSurface = {
+      ...baseSurface,
+      listInlineReviewThreads: async () => {
+        queueMicrotask(() => releaseView());
+        throw new Error("discussion fetch failed");
+      },
+    };
+    mocks.withPrRepositoryView.mockImplementationOnce(async (_params, run) => {
+      await viewGate;
+      return run({
+        agentCwd: "/tmp/pr-agent",
+        workspace: mockLocalPrWorkspace(),
+      });
+    });
+
+    const item = askItem();
+    await expect(
+      createWorkDefinitions({
+        cfg,
+        pool,
+        boss,
+        installationSurface: openInstallationSurface(),
+      }).ask.execute(
+        item,
+        createDurableExecutionContext({
+          pool,
+          item,
+          prSurface: failingSurface,
+          headSha: "head",
+          leaseEpoch: null,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: new AbortController().signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    ).rejects.toThrow("discussion fetch failed");
+    expect(mocks.runAskRun).not.toHaveBeenCalled();
+  });
+
+  it("blocks discussion fetch and workspace setup when beginAttempt rejects with attempts_exhausted", async () => {
+    const baseSurface = fakeDurablePrSurface();
+    const listConversationComments = vi.fn(baseSurface.listConversationComments.bind(baseSurface));
+    const guardedSurface = {
+      ...baseSurface,
+      listConversationComments,
+    };
+    mocks.withPrRepositoryView.mockClear();
+
+    const item = askItem();
+    await expect(
+      createWorkDefinitions({
+        cfg,
+        pool,
+        boss,
+        installationSurface: openInstallationSurface(),
+      }).ask.execute(
+        item,
+        createDurableExecutionContext({
+          pool,
+          item,
+          prSurface: guardedSurface,
+          headSha: "head",
+          leaseEpoch: null,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => {
+            throw new Error("attempts_exhausted");
+          },
+          signal: new AbortController().signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    ).rejects.toThrow("attempts_exhausted");
+    expect(listConversationComments).not.toHaveBeenCalled();
+    expect(mocks.withPrRepositoryView).not.toHaveBeenCalled();
+    expect(mocks.runAskRun).not.toHaveBeenCalled();
+  });
 });

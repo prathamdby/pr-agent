@@ -1348,6 +1348,7 @@ async function downloadCiJobLogsBounded(
   let nextIndex = 0;
   let stopLaunching = false;
   const workerCount = Math.min(CI_LOG_DOWNLOAD_CONCURRENCY, targets.length);
+  const errors: unknown[] = [];
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (!stopLaunching) {
@@ -1355,15 +1356,22 @@ async function downloadCiJobLogsBounded(
         nextIndex += 1;
         const target = targets[index];
         if (!target) return;
-        const downloaded = await prSurface.downloadActionsJobLogs(target.jobId);
-        results[index] = downloaded;
-        if (!downloaded.ok && downloaded.reason === "actions_permission") {
+        try {
+          const downloaded = await prSurface.downloadActionsJobLogs(target.jobId);
+          results[index] = downloaded;
+          if (!downloaded.ok && downloaded.reason === "actions_permission") {
+            stopLaunching = true;
+            return;
+          }
+        } catch (error) {
           stopLaunching = true;
+          errors.push(error);
           return;
         }
       }
     }),
   );
+  if (errors.length > 0) throw errors[0];
 
   const jobs: CondensedJobLog[] = [];
   let actionsPermissionMissing = false;

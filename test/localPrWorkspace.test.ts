@@ -1575,26 +1575,35 @@ describe("local PR workspace", () => {
     expect(commands).toEqual(["fetch", "ls-tree"]);
   });
 
-  it("caches immutable ok/absent base policy snapshots and does not cache unavailable", async () => {
+  it("caches immutable ok/absent base policy snapshots, isolates failures/keys, and bounds bytes", async () => {
     clearBasePolicySnapshotCache();
     const baseSha = "c".repeat(40);
     const cacheKey = { repoKey: "https://github.com/o/policy-cache.git", maxFetchBytes: 1_000_000 };
-    let gitCalls = 0;
-    const absentGit = async (args: readonly string[]) => {
-      gitCalls += 1;
-      if (args.includes("ls-tree")) return { stdout: "" };
+    let releaseHealthyFetch!: () => void;
+    const healthyGate = new Promise<void>((resolve) => {
+      releaseHealthyFetch = resolve;
+    });
+    const failingGit = async () => {
+      releaseHealthyFetch();
+      throw new AppError({
+        domain: "pr_workspace",
+        kind: "fetch_too_large",
+        message: "object store exceeds cap",
+      });
+    };
+    const healthyGit = async () => {
+      await healthyGate;
       return { stdout: "" };
     };
 
-    const [first, second] = await Promise.all([
-      readBasePolicySnapshot({ baseSha, git: absentGit, timeoutMs: 5_000, cacheKey }),
-      readBasePolicySnapshot({ baseSha, git: absentGit, timeoutMs: 5_000, cacheKey }),
+    const [failedConcurrent, healthyConcurrent] = await Promise.allSettled([
+      readBasePolicySnapshot({ baseSha, git: failingGit, timeoutMs: 5_000, cacheKey }),
+      readBasePolicySnapshot({ baseSha, git: healthyGit, timeoutMs: 5_000, cacheKey }),
     ]);
-    expect(first).toEqual({ kind: "absent", baseSha });
-    expect(second).toEqual({ kind: "absent", baseSha });
-    expect(gitCalls).toBe(2);
+    expect(failedConcurrent.status).toBe("rejected");
+    expect(healthyConcurrent).toEqual({ status: "fulfilled", value: { kind: "absent", baseSha } });
 
-    const third = await readBasePolicySnapshot({
+    const cachedHit = await readBasePolicySnapshot({
       baseSha,
       git: async () => {
         throw new Error("cache hit must not invoke git");
@@ -1602,7 +1611,33 @@ describe("local PR workspace", () => {
       timeoutMs: 5_000,
       cacheKey,
     });
-    expect(third).toEqual({ kind: "absent", baseSha });
+    expect(cachedHit).toEqual({ kind: "absent", baseSha });
+
+    let otherRepoCalls = 0;
+    const otherRepo = await readBasePolicySnapshot({
+      baseSha,
+      git: async () => {
+        otherRepoCalls += 1;
+        return { stdout: "" };
+      },
+      timeoutMs: 5_000,
+      cacheKey: { repoKey: "https://github.com/o/other-repo.git", maxFetchBytes: 1_000_000 },
+    });
+    expect(otherRepo).toEqual({ kind: "absent", baseSha });
+    expect(otherRepoCalls).toBe(2);
+
+    let otherCapCalls = 0;
+    const otherCap = await readBasePolicySnapshot({
+      baseSha,
+      git: async () => {
+        otherCapCalls += 1;
+        return { stdout: "" };
+      },
+      timeoutMs: 5_000,
+      cacheKey: { repoKey: cacheKey.repoKey, maxFetchBytes: 500_000 },
+    });
+    expect(otherCap).toEqual({ kind: "absent", baseSha });
+    expect(otherCapCalls).toBe(2);
 
     const retrySha = "d".repeat(40);
     let failOnce = true;
@@ -1628,6 +1663,57 @@ describe("local PR workspace", () => {
       cacheKey,
     });
     expect(recovered).toEqual({ kind: "absent", baseSha: retrySha });
+
+    clearBasePolicySnapshotCache();
+    const bodyBytes = Buffer.from("x".repeat(32 * 1024), "utf8");
+    const blobSha = "b".repeat(40);
+    const treeLine = `100644 blob ${blobSha}\tAGENTS.md\0`;
+    const batchOut = Buffer.concat([
+      Buffer.from(`${blobSha} blob ${bodyBytes.length}\n`, "utf8"),
+      bodyBytes,
+      Buffer.from("\n", "utf8"),
+    ]);
+    const makeOkGit = () => async (args: readonly string[]) => {
+      if (args.includes("ls-tree")) return { stdout: treeLine };
+      if (args.includes("cat-file")) {
+        return args.includes("--batch-check=%(objectname) %(objecttype) %(objectsize)")
+          ? { stdout: `${blobSha} blob ${bodyBytes.length}\n` }
+          : { stdout: "", stdoutBuffer: batchOut };
+      }
+      return { stdout: "" };
+    };
+    const shaFor = (index: number) => index.toString(16).padStart(40, "0");
+    for (let i = 0; i < 140; i += 1) {
+      const snap = await readBasePolicySnapshot({
+        baseSha: shaFor(i),
+        git: makeOkGit(),
+        timeoutMs: 5_000,
+        cacheKey,
+      });
+      expect(snap.kind).toBe("ok");
+    }
+    let evictedRefetchCalls = 0;
+    const refetchedOldest = await readBasePolicySnapshot({
+      baseSha: shaFor(0),
+      git: async (args) => {
+        evictedRefetchCalls += 1;
+        return makeOkGit()(args);
+      },
+      timeoutMs: 5_000,
+      cacheKey,
+    });
+    expect(refetchedOldest.kind).toBe("ok");
+    expect(evictedRefetchCalls).toBeGreaterThan(0);
+
+    const newestHit = await readBasePolicySnapshot({
+      baseSha: shaFor(139),
+      git: async () => {
+        throw new Error("newest snapshot should remain cached");
+      },
+      timeoutMs: 5_000,
+      cacheKey,
+    });
+    expect(newestHit.kind).toBe("ok");
   });
 });
 

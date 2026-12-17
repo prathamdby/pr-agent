@@ -716,4 +716,87 @@ describe("fetchCiAuthorContext", () => {
       context.condensedLogs.indexOf("Job: job-c"),
     );
   });
+
+  it("sets permissionNote and truncates at actions_permission across concurrent downloads", async () => {
+    const fake = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    let listCalled = false;
+    const surface = {
+      ...fake.surface,
+      downloadActionsJobLogs: async (jobId: number) => {
+        if (jobId === 102) {
+          return { ok: false as const, reason: "actions_permission" as const };
+        }
+        return { ok: true as const, text: `Error: failure in job ${jobId}` };
+      },
+      listFailingActionsJobs: async () => {
+        listCalled = true;
+        return { ok: true as const, jobs: [] };
+      },
+    };
+    const makeFact = (name: string, id: number) => ({
+      name,
+      source: "check_run" as const,
+      status: "completed",
+      conclusion: "failure",
+      url: `https://github.com/o/r/actions/runs/${id}`,
+      external_id: null,
+      app_id: 1,
+      check_run_id: id,
+      observed_at: "2026-01-01T00:00:00.000Z",
+    });
+
+    const context = await fetchCiAuthorContext({
+      prSurface: surface,
+      headSha: "abc",
+      checks: {
+        a: makeFact("job-a", 101),
+        b: makeFact("job-b", 102),
+        c: makeFact("job-c", 103),
+      },
+    });
+
+    expect(context.permissionNote).toBeDefined();
+    expect(context.condensedLogs).toContain("Job: job-a");
+    expect(context.condensedLogs).not.toContain("Job: job-c");
+    expect(listCalled).toBe(false);
+  });
+
+  it("propagates download errors cleanly after settling concurrent workers", async () => {
+    const fake = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    let settledOther = false;
+    const surface = {
+      ...fake.surface,
+      downloadActionsJobLogs: async (jobId: number) => {
+        if (jobId === 101) {
+          throw new Error("network reset");
+        }
+        await Promise.resolve();
+        settledOther = true;
+        return { ok: true as const, text: `Error: failure in job ${jobId}` };
+      },
+    };
+    const makeFact = (name: string, id: number) => ({
+      name,
+      source: "check_run" as const,
+      status: "completed",
+      conclusion: "failure",
+      url: `https://github.com/o/r/actions/runs/${id}`,
+      external_id: null,
+      app_id: 1,
+      check_run_id: id,
+      observed_at: "2026-01-01T00:00:00.000Z",
+    });
+
+    await expect(
+      fetchCiAuthorContext({
+        prSurface: surface,
+        headSha: "abc",
+        checks: {
+          a: makeFact("job-a", 101),
+          b: makeFact("job-b", 102),
+        },
+      }),
+    ).rejects.toThrow("network reset");
+    expect(settledOther).toBe(true);
+  });
 });
