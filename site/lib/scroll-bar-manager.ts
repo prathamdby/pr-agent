@@ -472,41 +472,29 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
   };
 
   const onWheel =
-    entry.target === "document"
+    entry.target === "document" || entry.axis !== "x"
       ? null
       : (event: WheelEvent) => {
-          if (!entry.overflows || entry.target === "document") {
-            return;
-          }
-          const rawDelta = entry.axis === "y" ? event.deltaY : event.deltaX;
-          if (rawDelta === 0) {
+          if (!entry.overflows || entry.target === "document" || event.deltaX === 0) {
             return;
           }
           const unit =
             event.deltaMode === WheelEvent.DOM_DELTA_LINE
               ? 16
               : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-                ? entry.axis === "y"
-                  ? entry.target.clientHeight
-                  : entry.target.clientWidth
+                ? entry.target.clientWidth
                 : 1;
-          const delta = rawDelta * unit;
-          if (entry.axis === "x") {
-            const maxLeft = entry.target.scrollWidth - entry.target.clientWidth;
-            const canMove =
-              (delta < 0 && entry.target.scrollLeft > 0) ||
-              (delta > 0 && entry.target.scrollLeft < maxLeft);
-            if (!canMove) {
-              return;
-            }
-            event.preventDefault();
-            entry.pageAnim = null;
-            entry.target.scrollLeft += delta;
-          } else {
-            event.preventDefault();
-            entry.pageAnim = null;
-            entry.target.scrollTop += delta;
+          const delta = event.deltaX * unit;
+          const maxLeft = entry.target.scrollWidth - entry.target.clientWidth;
+          const canMove =
+            (delta < 0 && entry.target.scrollLeft > 0) ||
+            (delta > 0 && entry.target.scrollLeft < maxLeft);
+          if (!canMove) {
+            return;
           }
+          event.preventDefault();
+          entry.pageAnim = null;
+          entry.target.scrollLeft += delta;
           entry.dirty = true;
           scheduleLoop();
         };

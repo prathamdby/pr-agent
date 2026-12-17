@@ -645,7 +645,7 @@ Every wash deepens towards the bottom, the way the skies around it do. `.wash-cl
 - Strip: `role="tablist"` in `grid grid-cols-2 gap-1 sm:grid-cols-4`. Selected tab is `btn tabs-tab h-11 bg-surface text-ui text-text shadow-soft`, the same depth as the panel below it; the rest are `btn btn-ghost tabs-tab h-11 text-ui font-normal`. Roving `tabIndex` (`0` on the selected tab, `-1` elsewhere) with ArrowLeft, ArrowRight, Home, and End handled on the list.
 - Panel: `tabs-panel grid gap-1.5 lg:h-[39rem] lg:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] lg:overflow-hidden`. The height is fixed at `lg` so switching tabs never moves the page.
 - Copy column: `flex flex-col p-5 sm:p-8 lg:p-10`, plus `motion-safe:animate-panel-in` after a pointer pick. Each pointer pick remounts that column so the keyframe plays again; arrowing through the strip does not. It holds the command chip, the `h3`, the description, a `divide-y divide-line` bullet list, and a `mt-auto pt-8` button so the CTA sits on the same baseline in every tab.
-- Preview: `wash wash-clouds tabs-media p-inset-sm sm:p-inset-md lg:p-inset-lg`, then a `ScrollArea` (`axis="y"`) at `h-[24rem] sm:h-[27rem] lg:absolute lg:inset-inset-lg lg:h-auto`. At `lg` the preview is taken out of flow, so its content can never stretch the row. Its viewport (`role="region"`, `aria-label="{tab} example output"`, `tabIndex={0}`) carries `h-full overscroll-contain rounded-md pr-group [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] focus-visible:outline-offset-[-3px]`: long outputs scroll behind the bottom fade with the shared thin overlay scrollbar.
+- Preview: `wash wash-clouds tabs-media p-4 sm:p-6 lg:p-8`, then a frame at `h-[24rem] [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] sm:h-[27rem] lg:absolute lg:inset-8 lg:h-auto`. At `lg` the preview is taken out of flow, so its content can never stretch the row. Inside it, `role="region"` with `aria-label="{tab} example output"` and `tabIndex={0}` is `scrollbar-none h-full overflow-y-auto overscroll-contain rounded-md focus-visible:outline-offset-[-3px]`: long outputs scroll behind the bottom fade with no visible scrollbar.
 - Every panel is rendered and toggled with `hidden`, so each keeps its scroll position and the DOM order matches the strip.
 
 ### Commands bento
@@ -827,7 +827,7 @@ Learned over the design session. Treat these as review criteria for any site cha
 - Keep copy short. One sentence where one sentence works.
 - Keep small marks small: the loop card’s info dot is 18px and its label is 12px subtext.
 - Fix heights that would otherwise move: the tab panel is `lg:h-[39rem]`, the preview frame `h-[24rem] sm:h-[27rem]`, and the loop card rows `h-10` and `h-20`, so nothing shifts between tabs or states.
-- Hide native scrollbars and render the shared thin overlay bar (`ScrollArea` / `DocumentScrollBar`, or `scrollbar-none` plus `.scroll-hint` on decorative mock chrome).
+- Hide native scrollbars and render the shared thin overlay bar on the page and horizontal code/table scrollers (`DocumentScrollBar` / `ScrollArea`), keeping `scrollbar-none` with fades on the preview and decorative mock chrome.
 - Merge logos with their text: flat, monochrome, `currentColor`, no tile behind them.
 - Merge the tab strip into its card: one shell, one shadow.
 - Use soft, realistic, layered shadows everywhere depth is needed. Never a border for depth.

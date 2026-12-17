@@ -5,7 +5,6 @@ import { DescriptionBlockMock } from "@/components/github-output/description-blo
 import { ReviewSummaryMock } from "@/components/github-output/review-summary";
 import { TriageReportMock } from "@/components/github-output/triage-report";
 import { ArrowUpRight } from "@/components/icons";
-import { ScrollArea } from "@/components/scroll-area";
 import { Section, SectionHeading } from "@/components/section";
 import { REPO_URL } from "@/lib/site";
 
@@ -231,18 +230,16 @@ export function UseCases() {
             </div>
 
             <div className="wash wash-clouds tabs-media p-inset-sm sm:p-inset-md lg:p-inset-lg">
-              <ScrollArea
-                axis="y"
-                className="h-[24rem] sm:h-[27rem] lg:absolute lg:inset-inset-lg lg:h-auto"
-                viewportClassName="h-full overscroll-contain rounded-md pr-group [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] focus-visible:outline-offset-[-3px]"
-                viewportProps={{
-                  role: "region",
-                  "aria-label": `${item.tab} example output`,
-                  tabIndex: 0,
-                }}
-              >
-                <CaseMock kind={item.kind} />
-              </ScrollArea>
+              <div className="h-[24rem] [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] sm:h-[27rem] lg:absolute lg:inset-inset-lg lg:h-auto">
+                <div
+                  role="region"
+                  aria-label={`${item.tab} example output`}
+                  tabIndex={0}
+                  className="scrollbar-none h-full overflow-y-auto overscroll-contain rounded-md focus-visible:outline-offset-[-3px]"
+                >
+                  <CaseMock kind={item.kind} />
+                </div>
+              </div>
             </div>
           </div>
         ))}

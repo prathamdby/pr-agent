@@ -1,21 +1,17 @@
-import { useEffect, useRef, type HTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { registerScrollArea, type ScrollAxis } from "@/lib/scroll-bar-manager";
 
 type ScrollAreaProps = {
   readonly axis?: ScrollAxis;
   readonly as?: "div" | "pre";
-  readonly className?: string;
   readonly viewportClassName?: string;
-  readonly viewportProps?: HTMLAttributes<HTMLElement>;
   readonly children: ReactNode;
 };
 
 export function ScrollArea({
-  axis = "y",
+  axis = "x",
   as = "div",
-  className = "",
   viewportClassName = "",
-  viewportProps,
   children,
 }: ScrollAreaProps) {
   const viewportRef = useRef<HTMLElement | null>(null);
@@ -41,13 +37,12 @@ export function ScrollArea({
   const mergedViewportClass = `scroll-area-viewport ${overflowClass} ${viewportClassName}`.trim();
 
   return (
-    <div className={`scroll-area ${className}`.trim()}>
+    <div className="scroll-area">
       {as === "pre" ? (
         <pre
           ref={(node) => {
             viewportRef.current = node;
           }}
-          {...viewportProps}
           className={mergedViewportClass}
         >
           {children}
@@ -57,7 +52,6 @@ export function ScrollArea({
           ref={(node) => {
             viewportRef.current = node;
           }}
-          {...viewportProps}
           className={mergedViewportClass}
         >
           {children}
