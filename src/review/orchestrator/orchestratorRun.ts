@@ -267,6 +267,58 @@ export async function tickProgressComment(args: TickProgressCommentArgs) {
   }
 }
 
+type PendingProgressTick = {
+  readonly progressRevision: 1 | 2 | 3 | 4 | 5 | 6;
+  readonly tickState: Extract<SpecialistTickState, { readonly kind: "specialists" }>;
+};
+
+function createProgressTickQueue(tickBase: ProgressTickBase | null) {
+  let closed = false;
+  let pending: PendingProgressTick | null = null;
+  let inFlight: Promise<void> | null = null;
+
+  const drain = async () => {
+    while (pending != null) {
+      if (closed) break;
+      const next = pending;
+      pending = null;
+      if (tickBase) {
+        await tickProgressComment({ ...tickBase, ...next });
+      }
+    }
+  };
+
+  const kick = () => {
+    if (inFlight != null || closed || pending == null || !tickBase) return;
+    inFlight = drain().finally(() => {
+      inFlight = null;
+      if (!closed && pending != null) kick();
+    });
+  };
+
+  return {
+    schedule(tick: PendingProgressTick) {
+      if (closed || !tickBase) return;
+      pending = tick;
+      kick();
+    },
+    close() {
+      closed = true;
+      pending = null;
+    },
+    async closeAndDrain(deadlineMs?: number) {
+      closed = true;
+      pending = null;
+      if (inFlight == null) return;
+      if (deadlineMs == null) {
+        await inFlight;
+        return;
+      }
+      await settleBefore(inFlight, deadlineMs);
+    },
+  };
+}
+
 export async function writeCancelledProgressComment(args: WriteCancelledProgressCommentArgs) {
   try {
     await createReviewSummaryComment({
@@ -658,6 +710,24 @@ export async function runOrchestratedPrReview(
     );
   const agentEvents = resolveAgentEventsContext(params.cfg, params.sessionContext);
   const coordination = params.recordPublishStep?.summaryCommentCoordination;
+  const tickBase: ProgressTickBase | null = coordination
+    ? {
+        pool: coordination.pool,
+        workItemId: coordination.workItemId,
+        resourceKey: coordination.resourceKey,
+        owner: params.owner,
+        repo: params.repo,
+        prNumber: params.prNumber,
+        mode: reviewMode,
+        headSha: params.headSha,
+        source: params.reviewSource ?? "auto",
+        prSurface: setup.prSurface,
+        hintCommentId: params.progressCommentIdHint,
+        installationId: params.sessionContext?.installationId,
+        boss: params.boss,
+      }
+    : null;
+  const tickQueue = createProgressTickQueue(tickBase);
   const resolveProgressCommentUrl = async (): Promise<string | undefined> => {
     let commentId: number | null | undefined = params.progressCommentIdHint;
     if (coordination) {
@@ -805,7 +875,10 @@ export async function runOrchestratedPrReview(
         submit_specialist_brief: briefTool.executor,
         publish_thread: publishThread.executor,
         declare_duplicate: declareDuplicate.executor,
-        publish_summary: publishSummary.executor,
+        publish_summary: async (args) => {
+          await tickQueue.closeAndDrain();
+          return publishSummary.executor(args);
+        },
       },
       attemptModel: params.escalation?.model,
       sessionContext: params.sessionContext,
@@ -956,6 +1029,7 @@ export async function runOrchestratedPrReview(
 
   const haltRun = async (lifecycle: OrchestratedRunLifecycle) => {
     state.lifecycle = lifecycle;
+    tickQueue.close();
     for (const controller of specialistControllers.values()) controller.abort();
     void judgmentPool.abortAll(params.timing.returnByMs);
     await retireSession();
@@ -1132,24 +1206,6 @@ export async function runOrchestratedPrReview(
     return { kind: "failed", error: terminalError };
   };
 
-  const tickBase: ProgressTickBase | null = coordination
-    ? {
-        pool: coordination.pool,
-        workItemId: coordination.workItemId,
-        resourceKey: coordination.resourceKey,
-        owner: params.owner,
-        repo: params.repo,
-        prNumber: params.prNumber,
-        mode: reviewMode,
-        headSha: params.headSha,
-        source: params.reviewSource ?? "auto",
-        prSurface: setup.prSurface,
-        hintCommentId: params.progressCommentIdHint,
-        installationId: params.sessionContext?.installationId,
-        boss: params.boss,
-      }
-    : null;
-
   const snapshotSpecialists = (): OrchestratedRunState["specialists"] => ({
     correctness: state.specialists.correctness,
     security: state.specialists.security,
@@ -1157,11 +1213,10 @@ export async function runOrchestratedPrReview(
     tests: state.specialists.tests,
   });
 
-  const writeTick = async () => {
+  const scheduleTick = () => {
     const revision = state.progressRevision;
     if (!tickBase || revision === 0 || revision === 7) return;
-    await tickProgressComment({
-      ...tickBase,
+    tickQueue.schedule({
       progressRevision: revision,
       tickState: { kind: "specialists", recon: state.recon, specialists: snapshotSpecialists() },
     });
@@ -1171,6 +1226,7 @@ export async function runOrchestratedPrReview(
     stopped: Extract<OrchestratedRunLifecycle, { kind: "stopped" }>,
   ) => {
     if (!tickBase) return;
+    await tickQueue.closeAndDrain();
     const progressRevision =
       stopped.reason === "host_abort" ? nextProgressRevision(state.progressRevision) : 7;
     state.progressRevision = progressRevision;
@@ -1202,7 +1258,7 @@ export async function runOrchestratedPrReview(
       if (outcome.kind === "empty") {
         state.progressRevision = nextProgressRevision(state.progressRevision);
         state.specialists[outcome.specialist] = { phase: "no_findings" };
-        await writeTick();
+        scheduleTick();
       } else if (outcome.kind === "error") {
         state.progressRevision = nextProgressRevision(state.progressRevision);
         state.specialists[outcome.specialist] = { phase: "failed" };
@@ -1220,7 +1276,7 @@ export async function runOrchestratedPrReview(
           ...errorLogFields(outcome.error),
           ...classifiedFailureLogFields(failure),
         });
-        await writeTick();
+        scheduleTick();
       }
     });
   };
@@ -1276,12 +1332,13 @@ export async function runOrchestratedPrReview(
     if (cause.reason === "judgment_unavailable") await retireSession();
     await publishMutex.run(async () => {
       state.progressRevision = nextProgressRevision(state.progressRevision);
-      await writeTick();
+      scheduleTick();
     });
   };
 
   const publishDeterministicSummary = async () => {
     if (summaryState.published) return;
+    await tickQueue.closeAndDrain();
     const ledger = publishThread.getLedger();
     let result: Awaited<ReturnType<typeof publishReviewSummaryOnly>>;
     try {
@@ -1304,6 +1361,7 @@ export async function runOrchestratedPrReview(
   };
 
   const publishFailureNotice = async () => {
+    await tickQueue.closeAndDrain();
     const lastFailure = snapshotReviewRunMetrics()?.lastFailure ?? undefined;
     await publishReviewRunFailureNotice({
       cfg: params.cfg,
@@ -1437,7 +1495,7 @@ export async function runOrchestratedPrReview(
             publishThread.getLedger(),
             outcome.specialist,
           );
-          await writeTick();
+          scheduleTick();
         });
       } finally {
         judgmentPool.release(lane);
@@ -1479,7 +1537,7 @@ export async function runOrchestratedPrReview(
     }
     if (state.progressRevision === 0 || state.progressRevision === 1) {
       state.progressRevision = state.progressRevision === 0 ? 1 : 2;
-      await writeTick();
+      scheduleTick();
     }
 
     const threadsAtDispatch = openReviewThreads(
@@ -1744,7 +1802,7 @@ export async function runOrchestratedPrReview(
   try {
     if (state.progressRevision === 0) {
       state.progressRevision = 1;
-      await writeTick();
+      scheduleTick();
     }
     let step = nextStep(null, stepFacts());
     while (step.kind !== "done") {
@@ -1761,6 +1819,7 @@ export async function runOrchestratedPrReview(
       context: { owner: params.owner, repo: params.repo, pr: params.prNumber },
     });
   } finally {
+    await tickQueue.closeAndDrain(params.timing.returnByMs);
     await judgmentPool.abortAll(params.timing.returnByMs);
     await judgmentPool.disposeAll();
     if (session) {

@@ -61,7 +61,7 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
 vi.mock("../src/github/listPullRequestFiles.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/github/listPullRequestFiles.ts")>();
   return {
-    assertPullRequestFilesHeadSha: actual.assertPullRequestFilesHeadSha,
+    ...actual,
     fetchPullRequestFiles: (...args: Parameters<typeof actual.fetchPullRequestFiles>) =>
       actual.fetchPullRequestFiles(...args),
   };
@@ -140,6 +140,8 @@ import {
 import * as listPullRequestFiles from "../src/github/listPullRequestFiles.ts";
 import {
   LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB,
+  MAX_PR_FILES_LISTED,
+  MAX_PR_FILES_PATCH_BYTES,
   PR_REPOSITORY_VIEW_RELEASE_GRACE_MS,
 } from "../src/settings/index.ts";
 
@@ -313,6 +315,52 @@ describe("prRepositoryView cache", () => {
     const incompleteButUnflagged = fileListResult(["src/a.ts"]);
 
     await withPrRepositoryView({ ...params, prFiles: incompleteButUnflagged }, async (view) => {
+      expectCompleteCoverage(view);
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(state.prepareCalls).toBe(1);
+    fetchSpy.mockRestore();
+  });
+
+  it("reuses a canonical prefetched file list without calling fetchPullRequestFiles again", async () => {
+    const prefetched = await listPullRequestFiles.fetchPullRequestFiles(
+      "t",
+      params.owner,
+      params.repo,
+      params.prNumber,
+      {
+        maxPrFilesListed: MAX_PR_FILES_LISTED,
+        maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
+      },
+    );
+    const fetchSpy = vi.spyOn(listPullRequestFiles, "fetchPullRequestFiles");
+    const pullsBefore = state.pullsGetCalls;
+
+    await withPrRepositoryView({ ...params, prFiles: prefetched }, async (view) => {
+      expectCompleteCoverage(view);
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(state.pullsGetCalls).toBe(pullsBefore);
+    expect(state.prepareCalls).toBe(1);
+    fetchSpy.mockRestore();
+  });
+
+  it("refetches when a prefetched file list used non-canonical caps", async () => {
+    const capped = await listPullRequestFiles.fetchPullRequestFiles(
+      "t",
+      params.owner,
+      params.repo,
+      params.prNumber,
+      {
+        maxPrFilesListed: 1,
+        maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
+      },
+    );
+    const fetchSpy = vi.spyOn(listPullRequestFiles, "fetchPullRequestFiles");
+
+    await withPrRepositoryView({ ...params, prFiles: capped }, async (view) => {
       expectCompleteCoverage(view);
     });
 

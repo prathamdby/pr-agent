@@ -101,7 +101,7 @@ export type DurableExecutionContext = {
   withAdmittedRepositoryView: <T>(
     options: Pick<
       PreparePrRepositoryViewParams,
-      "repositorySizeKb" | "prFiles" | "baseSha" | "includePolicySnapshot"
+      "repositorySizeKb" | "prFiles" | "baseSha" | "includePolicySnapshot" | "includeSymbolIndex"
     >,
     run: (view: PrRepositoryView) => Promise<T>,
   ) => Promise<T>;

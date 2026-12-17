@@ -980,12 +980,77 @@ describe("local PR workspace", () => {
         remoteUrlOverride: remote,
       });
       try {
+        await workspace.reader.whenSymbolIndexReady?.();
         expect(workspace.reader.getSymbolIndexStatus().available).toBe(true);
         expect(workspace.reader.lookupSymbol("foo")).toEqual([
           { path: "src.ts", line: 1, kind: "function" },
         ]);
       } finally {
         await workspace.cleanup();
+      }
+
+      let releaseSlowBuild!: () => void;
+      let slowBuildSignal: AbortSignal | undefined;
+      const slowBuildSpy = vi
+        .spyOn(symbolIndexModule, "buildSymbolIndex")
+        .mockImplementationOnce(async (_paths, _readFile, options) => {
+          slowBuildSignal = options?.signal;
+          await new Promise<void>((resolve) => {
+            releaseSlowBuild = resolve;
+            options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return {
+            byName: new Map([["foo", [{ path: "src.ts", line: 1, kind: "function" as const }]]]),
+            byPath: new Map([["src.ts", [{ name: "foo", line: 1, kind: "function" as const }]]]),
+            symbolCount: 1,
+          };
+        });
+      const asyncWorkspace = await prepareLocalPrWorkspace({
+        owner: "owner",
+        repo: "repo",
+        prNumber: 1,
+        headSha,
+        installationToken: "unused",
+        prFiles,
+        remoteUrlOverride: remote,
+      });
+      try {
+        expect(asyncWorkspace.reader.getSymbolIndexStatus()).toEqual({
+          available: false,
+          building: true,
+        });
+        releaseSlowBuild();
+        await asyncWorkspace.reader.whenSymbolIndexReady?.();
+        expect(asyncWorkspace.reader.getSymbolIndexStatus()).toEqual({
+          available: true,
+          symbolCount: 1,
+        });
+        expect(slowBuildSignal?.aborted).toBe(false);
+      } finally {
+        slowBuildSpy.mockRestore();
+        await asyncWorkspace.cleanup();
+      }
+
+      const skippedSpy = vi.spyOn(symbolIndexModule, "buildSymbolIndex");
+      const skippedWorkspace = await prepareLocalPrWorkspace({
+        owner: "owner",
+        repo: "repo",
+        prNumber: 1,
+        headSha,
+        installationToken: "unused",
+        prFiles,
+        remoteUrlOverride: remote,
+        includeSymbolIndex: false,
+      });
+      try {
+        expect(skippedSpy).not.toHaveBeenCalled();
+        expect(skippedWorkspace.reader.getSymbolIndexStatus()).toEqual({ available: false });
+        await skippedWorkspace.reader.whenSymbolIndexReady?.();
+        expect(skippedSpy).toHaveBeenCalledTimes(1);
+        expect(skippedWorkspace.reader.getSymbolIndexStatus().available).toBe(true);
+      } finally {
+        skippedSpy.mockRestore();
+        await skippedWorkspace.cleanup();
       }
 
       const buildSpy = vi
@@ -1001,6 +1066,7 @@ describe("local PR workspace", () => {
         remoteUrlOverride: remote,
       });
       try {
+        await failedWorkspace.reader.whenSymbolIndexReady?.();
         expect(failedWorkspace.reader.getSymbolIndexStatus()).toEqual({ available: false });
         expect(failedWorkspace.reader.lookupSymbol("foo")).toEqual([]);
       } finally {
@@ -2312,6 +2378,40 @@ describe("workspace git process ownership", () => {
       );
       expect(error.code).toBe("pr_workspace.fetch_too_large");
       expect(error.context).toMatchObject({ operation: "grep", maxFetchBytes: 1 });
+
+      const fullModeResult = await gitGrepWorkspace(
+        { privateGitDir: join(root, ".git"), agentCwd: root },
+        {
+          query: "pinned grep",
+          maxResults: 10,
+          timeoutMs: 1_000,
+          checkoutMode: "full",
+          objectStoreByteLimit: {
+            objectsDir: join(root, ".git", "objects"),
+            maxBytes: 1,
+          },
+        },
+      );
+      expect(fullModeResult.matches).toEqual([{ path: "new.txt", line: 1, text: "pinned grep" }]);
+
+      const sparseError = appErrorOf(
+        await rejectionOf(
+          gitGrepWorkspace(
+            { privateGitDir: join(root, ".git"), agentCwd: root },
+            {
+              query: "pinned grep",
+              maxResults: 10,
+              timeoutMs: 1_000,
+              checkoutMode: "sparse",
+              objectStoreByteLimit: {
+                objectsDir: join(root, ".git", "objects"),
+                maxBytes: 1,
+              },
+            },
+          ),
+        ),
+      );
+      expect(sparseError.code).toBe("pr_workspace.fetch_too_large");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

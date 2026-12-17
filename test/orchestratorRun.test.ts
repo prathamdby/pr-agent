@@ -64,6 +64,7 @@ const testState = vi.hoisted(() => ({
   failureNotices: 0,
   refreshes: 0,
   briefMessages: [] as string[],
+  onBriefMessage: [] as Array<() => void>,
   signals: new Map<string, AbortSignal>(),
   sessionAborts: 0,
   sessionDisposals: 0,
@@ -84,6 +85,7 @@ const testState = vi.hoisted(() => ({
     readonly recon?: string;
     readonly specialists?: Record<string, { phase: string }>;
   }>,
+  onTick: null as ((revision: number) => Promise<void>) | null,
   createError: null as Error | null,
   createDelayMs: 0,
   sendDelay: null as {
@@ -211,6 +213,7 @@ vi.mock("../src/review/orchestrator/specialistRun.ts", () => ({
       const outcome = testState.outcomes.get(params.specialist);
       if (!outcome) throw new Error(`Missing ${params.specialist} outcome`);
       testState.briefMessages.push(params.briefMessage);
+      for (const notify of testState.onBriefMessage) notify();
       testState.specialistEscalations.push(params.escalation);
       if (params.signal) testState.signals.set(params.specialist, params.signal);
       return new Promise<SpecialistOutcome>((resolve) => {
@@ -363,7 +366,9 @@ vi.mock("../src/agentWork/prHeadCiState.ts", async (importOriginal) => ({
 vi.mock("../src/review/publish/reviewPublish.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/review/publish/reviewPublish.ts")>()),
   createReviewSummaryComment: vi.fn(() => ({
-    tick: vi.fn(async () => undefined),
+    tick: vi.fn(async (input: { readonly progressRevision?: number }) => {
+      if (testState.onTick) await testState.onTick(input.progressRevision ?? 0);
+    }),
     conclude: vi.fn(async () => undefined),
   })),
 }));
@@ -765,6 +770,7 @@ describe("runOrchestratedPrReview", () => {
     testState.failureNotices = 0;
     testState.refreshes = 0;
     testState.briefMessages.length = 0;
+    testState.onBriefMessage.length = 0;
     testState.signals.clear();
     testState.sessionAborts = 0;
     testState.sessionDisposals = 0;
@@ -781,6 +787,7 @@ describe("runOrchestratedPrReview", () => {
     testState.specialistEscalations.length = 0;
     testState.deterministicSummaries.length = 0;
     testState.ticks.length = 0;
+    testState.onTick = null;
     testState.createError = null;
     testState.createDelayMs = 0;
     testState.sendDelay = null;
@@ -2876,6 +2883,63 @@ describe("runOrchestratedPrReview", () => {
     testState.outcomes.get("tests")?.resolve(empty("tests"));
     await superseded;
     expect(testState.sessionDisposals).toBeGreaterThanOrEqual(2);
+  });
+
+  it("coalesces background progress ticks off the critical path and drains before final publish", async () => {
+    const events: string[] = [];
+    const firstTickStarted = deferred<void>();
+    const releaseFirstTick = deferred<void>();
+    const coalescedTickDone = deferred<void>();
+    let tickCalls = 0;
+    testState.onTick = async (revision) => {
+      tickCalls += 1;
+      events.push(`tick_start:${revision}`);
+      if (tickCalls === 1) {
+        firstTickStarted.resolve();
+        await releaseFirstTick.promise;
+      }
+      events.push(`tick_end:${revision}`);
+      if (tickCalls === 2) coalescedTickDone.resolve();
+    };
+
+    const run = runOrchestratedPrReview({
+      ...params(),
+      recordPublishStep: coordinatedRecordPublishStep(),
+    });
+
+    await firstTickStarted.promise;
+    await whenCount(testState.briefMessages, 4, testState.onBriefMessage);
+    expect(tickCalls).toBe(1);
+
+    testState.outcomes.get("correctness")?.resolve(empty("correctness"));
+    testState.outcomes.get("security")?.resolve(empty("security"));
+    testState.outcomes.get("quality")?.resolve(empty("quality"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(tickCalls).toBe(1);
+
+    releaseFirstTick.resolve();
+    await coalescedTickDone.promise;
+    expect(testState.ticks.map((tick) => tick.progressRevision)).toEqual([1, 5]);
+
+    const holdFinalTick = deferred<void>();
+    const finalTickStarted = deferred<void>();
+    testState.onTick = async (revision) => {
+      tickCalls += 1;
+      events.push(`tick_start:${revision}`);
+      finalTickStarted.resolve();
+      await holdFinalTick.promise;
+      events.push(`tick_end:${revision}`);
+    };
+
+    testState.outcomes.get("tests")?.resolve(empty("tests"));
+    await finalTickStarted.promise;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(testState.publishOrder).toEqual([]);
+
+    holdFinalTick.resolve();
+    await expect(run).resolves.toMatchObject({ published: true });
+    expect(testState.publishOrder).toEqual(["summary"]);
+    expect(events.at(-1)).toBe("tick_end:6");
   });
 });
 

@@ -507,6 +507,7 @@ export function createAskWorkExecution({
             {
               repositorySizeKb: payload.repositorySizeKb,
               includePolicySnapshot: false,
+              includeSymbolIndex: false,
             },
             async (repositoryView) => {
               const discussion = await loadPullRequestDiscussion(prSurface);

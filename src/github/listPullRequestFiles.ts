@@ -28,6 +28,39 @@ export type ListPullRequestFilesLimits = {
   readonly maxPrFilesPatchBytes: number;
 };
 
+type PullRequestFilesProvenance = {
+  readonly owner: string;
+  readonly repo: string;
+  readonly pullNumber: number;
+  readonly maxPrFilesListed: number;
+  readonly maxPrFilesPatchBytes: number;
+};
+
+const canonicalPullRequestFiles = new WeakMap<
+  ListPullRequestFilesResult,
+  PullRequestFilesProvenance
+>();
+
+export function isCanonicalPullRequestFiles(
+  prFiles: ListPullRequestFilesResult,
+  expected: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly pullNumber: number;
+    readonly limits: ListPullRequestFilesLimits;
+  },
+): boolean {
+  const meta = canonicalPullRequestFiles.get(prFiles);
+  if (!meta) return false;
+  return (
+    meta.owner === expected.owner &&
+    meta.repo === expected.repo &&
+    meta.pullNumber === expected.pullNumber &&
+    meta.maxPrFilesListed === expected.limits.maxPrFilesListed &&
+    meta.maxPrFilesPatchBytes === expected.limits.maxPrFilesPatchBytes
+  );
+}
+
 type Octokit = ReturnType<typeof installationOctokit>;
 type GithubFile = RestEndpointMethodTypes["pulls"]["listFiles"]["response"]["data"][number];
 export type PullRequestForFileList = {
@@ -209,7 +242,7 @@ export async function listPullRequestFilesPaginated(
   }
   const warning = warnings.length > 0 ? warnings.join(" ") : undefined;
 
-  return {
+  const result: ListPullRequestFilesResult = {
     files,
     truncated,
     omittedCountLowerBound,
@@ -217,6 +250,14 @@ export async function listPullRequestFilesPaginated(
     headSha,
     warning,
   };
+  canonicalPullRequestFiles.set(result, {
+    owner,
+    repo,
+    pullNumber,
+    maxPrFilesListed: limits.maxPrFilesListed,
+    maxPrFilesPatchBytes: limits.maxPrFilesPatchBytes,
+  });
+  return result;
 }
 
 function mapGithubFile(

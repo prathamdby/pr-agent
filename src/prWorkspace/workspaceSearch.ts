@@ -38,7 +38,7 @@ export type SymbolIndex = {
 };
 export type SymbolIndexStatus =
   | { readonly available: true; readonly symbolCount: number }
-  | { readonly available: false };
+  | { readonly available: false; readonly building?: boolean };
 export type SymbolIndexReadFile = (path: string) => Promise<string | null>;
 
 type WorkspaceSearchMatch = GitGrepWorkspaceResult["matches"][number];
@@ -142,8 +142,12 @@ export function querySymbolsInFile(
   return index.byPath.get(path.replace(/^\.\//, "")) ?? [];
 }
 
-export function symbolIndexStatus(index: SymbolIndex | null | undefined): SymbolIndexStatus {
-  return index ? { available: true, symbolCount: index.symbolCount } : { available: false };
+export function symbolIndexStatus(
+  index: SymbolIndex | null | undefined,
+  building = false,
+): SymbolIndexStatus {
+  if (index) return { available: true, symbolCount: index.symbolCount };
+  return building ? { available: false, building: true } : { available: false };
 }
 
 export function rankPathsByQuery(query: string, paths: readonly string[]): string[] {

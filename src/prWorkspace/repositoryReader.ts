@@ -144,6 +144,13 @@ export type PinnedRepositoryReader = RepositoryReader & {
   readonly lookupSymbol: (name: string, maxResults?: number) => readonly SymbolIndexEntry[];
   readonly lookupSymbolsInFile?: (path: string) => readonly PathSymbolEntry[];
   readonly getSymbolIndexStatus: () => SymbolIndexStatus;
+  readonly whenSymbolIndexReady?: () => Promise<SymbolIndexStatus>;
+};
+
+export type SymbolIndexSource = {
+  readonly get: () => SymbolIndex | null;
+  readonly isBuilding: () => boolean;
+  readonly whenReady: () => Promise<SymbolIndexStatus>;
 };
 
 const WORKSPACE_GIT_OPERATIONS = [
@@ -195,17 +202,27 @@ export type WorkspaceGitDiagnostics = {
   readonly timeoutSource: WorkspaceGitTimeoutSource | null;
 };
 
-const BYTE_LIMIT_OPS: ReadonlySet<WorkspaceGitOperation> = new Set([
+const WRITE_OR_FETCH_BYTE_LIMIT_OPS: ReadonlySet<WorkspaceGitOperation> = new Set([
   "add",
-  "blame",
-  "cat-file",
   "checkout",
   "commit",
-  "diff",
   "fetch",
+]);
+const SPARSE_READ_BYTE_LIMIT_OPS: ReadonlySet<WorkspaceGitOperation> = new Set([
+  "blame",
+  "cat-file",
+  "diff",
   "grep",
   "ls-tree",
 ]);
+
+function requiresObjectStoreByteLimit(
+  operation: WorkspaceGitOperation,
+  checkoutMode: LocalPrWorkspaceCheckoutMode | undefined,
+): boolean {
+  if (WRITE_OR_FETCH_BYTE_LIMIT_OPS.has(operation)) return true;
+  return SPARSE_READ_BYTE_LIMIT_OPS.has(operation) && checkoutMode !== "full";
+}
 const GIT_LOW_SPEED_RE = /Operation too slow|Operation timed out|curl 28\b/i;
 const GIT_AUTH_RE =
   /Authentication failed|could not read (?:Username|Password)|terminal prompts disabled|Invalid username or password|returned error: 40[13]\b|Permission denied \(publickey|Write access to repository not granted|repository '[^']*' not found/i;
@@ -421,6 +438,9 @@ function startWorkspaceGit(args: readonly string[], opts: WorkspaceGitOptions) {
       GIT_TERMINAL_PROMPT: "0",
       GIT_LFS_SKIP_SMUDGE: "1",
       LC_ALL: "C",
+      ...(SPARSE_READ_BYTE_LIMIT_OPS.has(op) && opts.checkoutMode === "full"
+        ? { GIT_NO_LAZY_FETCH: "1" }
+        : {}),
       ...(opts.gitDir ? { GIT_DIR: opts.gitDir } : {}),
       ...(opts.workTree ? { GIT_WORK_TREE: opts.workTree } : {}),
       ...(opts.askpass ? { GIT_ASKPASS: opts.askpass, GIT_TOKEN_FILE: opts.tokenFile ?? "" } : {}),
@@ -429,7 +449,9 @@ function startWorkspaceGit(args: readonly string[], opts: WorkspaceGitOptions) {
     timeoutMs: opts.timeoutMs,
     maxBufferBytes: opts.maxBufferBytes ?? LOCAL_WORKSPACE_GIT_MAX_BUFFER_BYTES,
     stdin: opts.stdin,
-    objectStoreByteLimit: BYTE_LIMIT_OPS.has(op) ? opts.objectStoreByteLimit : undefined,
+    objectStoreByteLimit: requiresObjectStoreByteLimit(op, opts.checkoutMode)
+      ? opts.objectStoreByteLimit
+      : undefined,
   });
 }
 
@@ -538,6 +560,7 @@ export async function gitGrepWorkspace(
   workspace: { readonly privateGitDir: string; readonly agentCwd: string },
   params: GitGrepWorkspaceParams & {
     readonly timeoutMs: number;
+    readonly checkoutMode?: LocalPrWorkspaceCheckoutMode;
     readonly objectStoreByteLimit?: GitObjectStoreByteLimit;
     readonly runLimited?: ConcurrencyLimiter;
   },
@@ -577,6 +600,7 @@ export async function gitGrepWorkspace(
         params.maxOutputBytes == null
           ? undefined
           : Math.max(params.maxOutputBytes - outputBytes, 1),
+      checkoutMode: params.checkoutMode,
       objectStoreByteLimit: params.objectStoreByteLimit,
     };
     const result = await runLimited(() =>
@@ -661,7 +685,8 @@ export function createPinnedRepositoryReader(params: {
   readonly patchByPath: ReadonlyMap<string, string>;
   readonly patchOmittedByCapPaths: ReadonlySet<string>;
   readonly objectStoreByteLimit?: GitObjectStoreByteLimit;
-  readonly symbolIndex: SymbolIndex | null;
+  readonly symbolIndex?: SymbolIndex | null;
+  readonly symbolIndexSource?: SymbolIndexSource;
 }): { readonly reader: PinnedRepositoryReader; readonly dispose: () => void } {
   const {
     agentCwd,
@@ -678,7 +703,18 @@ export function createPinnedRepositoryReader(params: {
     patchOmittedByCapPaths,
     objectStoreByteLimit,
   } = params;
-  let symbolIndex = params.symbolIndex;
+  let disposed = false;
+  let staticSymbolIndex = params.symbolIndex ?? null;
+  const symbolIndexSource = params.symbolIndexSource;
+  const currentSymbolIndex = () =>
+    disposed ? null : symbolIndexSource ? symbolIndexSource.get() : staticSymbolIndex;
+  const currentSymbolIndexStatus = (): SymbolIndexStatus => {
+    if (disposed) return { available: false };
+    if (symbolIndexSource) {
+      return symbolIndexStatus(symbolIndexSource.get(), symbolIndexSource.isBuilding());
+    }
+    return symbolIndexStatus(staticSymbolIndex);
+  };
   const blameCache = new Map<string, Promise<string>>();
   const isPathInCheckout = (path: string) => checkoutPaths.has(path);
 
@@ -724,6 +760,7 @@ export function createPinnedRepositoryReader(params: {
       gitDir: privateGitDir,
       workTree: agentCwd,
       timeoutMs: LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
+      checkoutMode,
       objectStoreByteLimit,
     }).then(({ stdout }) =>
       stdout.length > LOCAL_WORKSPACE_MAX_DIFF_BYTES
@@ -744,7 +781,12 @@ export function createPinnedRepositoryReader(params: {
     gitGrep: (grepParams) =>
       gitGrepWorkspace(
         { privateGitDir, agentCwd },
-        { ...grepParams, timeoutMs: LOCAL_WORKSPACE_FETCH_TIMEOUT_MS, objectStoreByteLimit },
+        {
+          ...grepParams,
+          timeoutMs: LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
+          checkoutMode,
+          objectStoreByteLimit,
+        },
       ),
   });
   multiQueryGrepFns.add(workspaceSearch.search);
@@ -774,12 +816,17 @@ export function createPinnedRepositoryReader(params: {
         }),
       findFiles: workspaceSearch.findFiles,
       lookupSymbol: (name, maxResults = LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS) =>
-        querySymbolIndex(symbolIndex, name, maxResults),
-      lookupSymbolsInFile: (path) => querySymbolsInFile(symbolIndex, path),
-      getSymbolIndexStatus: () => symbolIndexStatus(symbolIndex),
+        querySymbolIndex(currentSymbolIndex(), name, maxResults),
+      lookupSymbolsInFile: (path) => querySymbolsInFile(currentSymbolIndex(), path),
+      getSymbolIndexStatus: currentSymbolIndexStatus,
+      whenSymbolIndexReady: async () => {
+        if (disposed) return { available: false };
+        return symbolIndexSource ? symbolIndexSource.whenReady() : currentSymbolIndexStatus();
+      },
     },
     dispose: () => {
-      symbolIndex = null;
+      disposed = true;
+      staticSymbolIndex = null;
       blameCache.clear();
     },
   };
