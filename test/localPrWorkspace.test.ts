@@ -34,7 +34,10 @@ import {
   enforceObjectStoreByteCap,
   objectStoreAllocatedBytes as scanObjectStoreAllocatedBytes,
 } from "../src/prWorkspace/workspaceResource.ts";
-import { readBasePolicySnapshot } from "../src/prWorkspace/policySnapshot.ts";
+import {
+  clearBasePolicySnapshotCache,
+  readBasePolicySnapshot,
+} from "../src/prWorkspace/policySnapshot.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
 const credentialHooks = { failAfterWrite: false };
@@ -1527,6 +1530,61 @@ describe("local PR workspace", () => {
       drops: [{ path: ".pr-agent/link.mdc", reason: "non_regular_mode" }],
     });
     expect(commands).toEqual(["fetch", "ls-tree"]);
+  });
+
+  it("caches immutable ok/absent base policy snapshots and does not cache unavailable", async () => {
+    clearBasePolicySnapshotCache();
+    const baseSha = "c".repeat(40);
+    const cacheKey = { repoKey: "https://github.com/o/policy-cache.git", maxFetchBytes: 1_000_000 };
+    let gitCalls = 0;
+    const absentGit = async (args: readonly string[]) => {
+      gitCalls += 1;
+      if (args.includes("ls-tree")) return { stdout: "" };
+      return { stdout: "" };
+    };
+
+    const [first, second] = await Promise.all([
+      readBasePolicySnapshot({ baseSha, git: absentGit, timeoutMs: 5_000, cacheKey }),
+      readBasePolicySnapshot({ baseSha, git: absentGit, timeoutMs: 5_000, cacheKey }),
+    ]);
+    expect(first).toEqual({ kind: "absent", baseSha });
+    expect(second).toEqual({ kind: "absent", baseSha });
+    expect(gitCalls).toBe(2);
+
+    const third = await readBasePolicySnapshot({
+      baseSha,
+      git: async () => {
+        throw new Error("cache hit must not invoke git");
+      },
+      timeoutMs: 5_000,
+      cacheKey,
+    });
+    expect(third).toEqual({ kind: "absent", baseSha });
+
+    const retrySha = "d".repeat(40);
+    let failOnce = true;
+    const flakyGit = async (args: readonly string[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient network error");
+      }
+      if (args.includes("ls-tree")) return { stdout: "" };
+      return { stdout: "" };
+    };
+    const failed = await readBasePolicySnapshot({
+      baseSha: retrySha,
+      git: flakyGit,
+      timeoutMs: 5_000,
+      cacheKey,
+    });
+    expect(failed).toEqual({ kind: "unavailable", reason: "fetch_failed", baseSha: retrySha });
+    const recovered = await readBasePolicySnapshot({
+      baseSha: retrySha,
+      git: flakyGit,
+      timeoutMs: 5_000,
+      cacheKey,
+    });
+    expect(recovered).toEqual({ kind: "absent", baseSha: retrySha });
   });
 });
 

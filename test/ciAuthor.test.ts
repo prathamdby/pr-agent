@@ -662,4 +662,58 @@ describe("fetchCiAuthorContext", () => {
       true,
     );
   });
+
+  it("downloads multiple failing job logs concurrently while preserving order", async () => {
+    const fake = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolvers = new Map<number, () => void>();
+    const surface = {
+      ...fake.surface,
+      downloadActionsJobLogs: async (jobId: number) => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise<void>((resolve) => {
+          resolvers.set(jobId, resolve);
+          if (resolvers.size === 3) {
+            for (const release of resolvers.values()) release();
+          }
+        });
+        inFlight -= 1;
+        return {
+          ok: true as const,
+          text: `Error: failure in job ${jobId}`,
+        };
+      },
+    };
+    const makeFact = (name: string, id: number) => ({
+      name,
+      source: "check_run" as const,
+      status: "completed",
+      conclusion: "failure",
+      url: `https://github.com/o/r/actions/runs/${id}`,
+      external_id: null,
+      app_id: 1,
+      check_run_id: id,
+      observed_at: "2026-01-01T00:00:00.000Z",
+    });
+
+    const context = await fetchCiAuthorContext({
+      prSurface: surface,
+      headSha: "abc",
+      checks: {
+        a: makeFact("job-a", 101),
+        b: makeFact("job-b", 102),
+        c: makeFact("job-c", 103),
+      },
+    });
+
+    expect(peakInFlight).toBe(3);
+    expect(context.condensedLogs.indexOf("Job: job-a")).toBeLessThan(
+      context.condensedLogs.indexOf("Job: job-b"),
+    );
+    expect(context.condensedLogs.indexOf("Job: job-b")).toBeLessThan(
+      context.condensedLogs.indexOf("Job: job-c"),
+    );
+  });
 });

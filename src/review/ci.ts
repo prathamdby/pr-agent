@@ -1326,6 +1326,66 @@ export function ciAuthorInputFromFacts(
   };
 }
 
+const CI_LOG_DOWNLOAD_CONCURRENCY = REVIEW_CI_SUMMARY_LOG_MAX_JOBS;
+
+type CiLogDownloadTarget = {
+  readonly jobId: number;
+  readonly name: string;
+  readonly url?: string;
+};
+
+async function downloadCiJobLogsBounded(
+  prSurface: PrSurface,
+  targets: readonly CiLogDownloadTarget[],
+): Promise<{
+  readonly jobs: readonly CondensedJobLog[];
+  readonly actionsPermissionMissing: boolean;
+}> {
+  if (targets.length === 0) return { jobs: [], actionsPermissionMissing: false };
+  const results = Array.from<Awaited<ReturnType<PrSurface["downloadActionsJobLogs"]>> | undefined>({
+    length: targets.length,
+  });
+  let nextIndex = 0;
+  let stopLaunching = false;
+  const workerCount = Math.min(CI_LOG_DOWNLOAD_CONCURRENCY, targets.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!stopLaunching) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const target = targets[index];
+        if (!target) return;
+        const downloaded = await prSurface.downloadActionsJobLogs(target.jobId);
+        results[index] = downloaded;
+        if (!downloaded.ok && downloaded.reason === "actions_permission") {
+          stopLaunching = true;
+          return;
+        }
+      }
+    }),
+  );
+
+  const jobs: CondensedJobLog[] = [];
+  let actionsPermissionMissing = false;
+  for (let i = 0; i < targets.length; i += 1) {
+    const downloaded = results[i];
+    if (!downloaded) continue;
+    if (!downloaded.ok && downloaded.reason === "actions_permission") {
+      actionsPermissionMissing = true;
+      break;
+    }
+    if (!downloaded.ok) continue;
+    const target = targets[i];
+    if (!target) continue;
+    jobs.push({
+      name: target.name,
+      ...(target.url != null ? { url: target.url } : {}),
+      text: condenseJobLogText(downloaded.text),
+    });
+  }
+  return { jobs, actionsPermissionMissing };
+}
+
 export async function fetchCiAuthorContext(params: {
   readonly prSurface: PrSurface;
   readonly headSha: string;
@@ -1334,42 +1394,32 @@ export async function fetchCiAuthorContext(params: {
   const facts = Object.values(params.checks);
   const displayNames = ciCheckFactDisplayNames(facts);
   const failing = facts.filter(isCheckFactFailing);
-  const jobs: CondensedJobLog[] = [];
-  let actionsPermissionMissing = false;
 
-  const byCheckRunId = failing.filter((fact) => fact.check_run_id != null);
-  for (const fact of byCheckRunId.slice(0, REVIEW_CI_SUMMARY_LOG_MAX_JOBS)) {
-    const downloaded = await params.prSurface.downloadActionsJobLogs(fact.check_run_id ?? 0);
-    if (!downloaded.ok && downloaded.reason === "actions_permission") {
-      actionsPermissionMissing = true;
-      break;
-    }
-    if (!downloaded.ok) continue;
-    jobs.push({
+  const byCheckRunId = failing
+    .filter((fact) => fact.check_run_id != null)
+    .slice(0, REVIEW_CI_SUMMARY_LOG_MAX_JOBS)
+    .map((fact) => ({
+      jobId: fact.check_run_id ?? 0,
       name: displayNames.get(fact) ?? fact.name,
       ...(fact.url != null ? { url: fact.url } : {}),
-      text: condenseJobLogText(downloaded.text),
-    });
-  }
+    }));
+  const firstPass = await downloadCiJobLogsBounded(params.prSurface, byCheckRunId);
+  let jobs = firstPass.jobs;
+  let actionsPermissionMissing = firstPass.actionsPermissionMissing;
 
   if (jobs.length === 0 && !actionsPermissionMissing) {
     const listed = await params.prSurface.listFailingActionsJobs(params.headSha);
     if (!listed.ok) {
       actionsPermissionMissing = true;
     } else {
-      for (const job of listed.jobs.slice(0, REVIEW_CI_SUMMARY_LOG_MAX_JOBS)) {
-        const downloaded = await params.prSurface.downloadActionsJobLogs(job.id);
-        if (!downloaded.ok && downloaded.reason === "actions_permission") {
-          actionsPermissionMissing = true;
-          break;
-        }
-        if (!downloaded.ok) continue;
-        jobs.push({
-          name: job.name,
-          ...(job.htmlUrl != null ? { url: job.htmlUrl } : {}),
-          text: condenseJobLogText(downloaded.text),
-        });
-      }
+      const listedTargets = listed.jobs.slice(0, REVIEW_CI_SUMMARY_LOG_MAX_JOBS).map((job) => ({
+        jobId: job.id,
+        name: job.name,
+        ...(job.htmlUrl != null ? { url: job.htmlUrl } : {}),
+      }));
+      const secondPass = await downloadCiJobLogsBounded(params.prSurface, listedTargets);
+      jobs = secondPass.jobs;
+      actionsPermissionMissing = secondPass.actionsPermissionMissing;
     }
   }
 

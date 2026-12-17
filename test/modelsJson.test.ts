@@ -1,8 +1,10 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import {
+  createSessionModels,
   loadModelsJsonCatalog,
   parseModelsJsonCatalog,
 } from "../src/agent/runtime/modelsCatalog.ts";
+import { makeTestConfig } from "./helpers/config.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -445,5 +447,36 @@ describe("loadConfig models.json", () => {
         PI_MODEL: "missing-model",
       }),
     ).rejects.toThrow(/not found/);
+  });
+
+  it("caches createSessionModels for unchanged catalogs and reloads on same-size edits", async () => {
+    const dir = tempDir();
+    const path = join(dir, "models.json");
+    const render = (name: string) =>
+      JSON.stringify({
+        providers: {
+          custom: {
+            name,
+            baseUrl: "http://127.0.0.1:11434/v1",
+            api: "openai-completions",
+            apiKey: "key",
+            models: [{ id: "model" }],
+          },
+        },
+      });
+    writeFileSync(path, render("alpha"));
+    const modified = new Date("2020-01-01T00:00:00Z");
+    utimesSync(path, modified, modified);
+    const cfg = makeTestConfig({ models: { jsonPath: path, provider: "custom", model: "model" } });
+
+    const first = await createSessionModels(cfg);
+    const second = await createSessionModels(cfg);
+    expect(second).toBe(first);
+
+    writeFileSync(path, render("bravo"));
+    utimesSync(path, modified, modified);
+    const third = await createSessionModels(cfg);
+    expect(third).not.toBe(first);
+    expect(third.models.getProvider("custom")?.name).toBe("bravo");
   });
 });

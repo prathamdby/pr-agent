@@ -104,13 +104,77 @@ function parseBatchBodies(stdout: Buffer, oids: readonly string[]): Map<string, 
   return bodies;
 }
 
+export type PolicySnapshotCacheKey = {
+  readonly repoKey: string;
+  readonly maxFetchBytes: number;
+};
+
+type CacheablePolicySnapshot = Extract<PolicySnapshot, { readonly kind: "ok" | "absent" }>;
+
+const MAX_POLICY_SNAPSHOT_CACHE_ENTRIES = 256;
+const policySnapshotCache = new Map<string, CacheablePolicySnapshot>();
+const policySnapshotInFlight = new Map<string, Promise<PolicySnapshot>>();
+
+function policySnapshotCacheKeyString(cacheKey: PolicySnapshotCacheKey, baseSha: string): string {
+  return `${cacheKey.repoKey}\0${baseSha.toLowerCase()}\0${cacheKey.maxFetchBytes}`;
+}
+
+function setPolicySnapshotCache(key: string, value: CacheablePolicySnapshot): void {
+  if (policySnapshotCache.has(key)) policySnapshotCache.delete(key);
+  else if (policySnapshotCache.size >= MAX_POLICY_SNAPSHOT_CACHE_ENTRIES) {
+    const oldest = policySnapshotCache.keys().next().value;
+    if (oldest !== undefined) policySnapshotCache.delete(oldest);
+  }
+  policySnapshotCache.set(key, value);
+}
+
+export function clearBasePolicySnapshotCache(): void {
+  policySnapshotCache.clear();
+  policySnapshotInFlight.clear();
+}
+
 export async function readBasePolicySnapshot(params: {
   readonly baseSha: string | undefined;
   readonly git: WorkspaceGit;
   readonly timeoutMs: number;
+  readonly cacheKey?: PolicySnapshotCacheKey;
 }): Promise<PolicySnapshot> {
   const baseSha = params.baseSha;
   if (!baseSha || !BASE_SHA.test(baseSha)) return unavailable("missing_base_sha", undefined);
+  const key = params.cacheKey ? policySnapshotCacheKeyString(params.cacheKey, baseSha) : null;
+  if (key != null) {
+    const cached = policySnapshotCache.get(key);
+    if (cached) {
+      setPolicySnapshotCache(key, cached);
+      return cached;
+    }
+    const pending = policySnapshotInFlight.get(key);
+    if (pending) return pending;
+  }
+  const load = loadBasePolicySnapshot({ baseSha, git: params.git, timeoutMs: params.timeoutMs });
+  if (key == null) return load;
+  const tracked = load.then((snapshot) => {
+    if (snapshot.kind === "ok" || snapshot.kind === "absent") {
+      setPolicySnapshotCache(key, snapshot);
+    }
+    return snapshot;
+  });
+  policySnapshotInFlight.set(key, tracked);
+  try {
+    return await tracked;
+  } finally {
+    if (policySnapshotInFlight.get(key) === tracked) {
+      policySnapshotInFlight.delete(key);
+    }
+  }
+}
+
+async function loadBasePolicySnapshot(params: {
+  readonly baseSha: string;
+  readonly git: WorkspaceGit;
+  readonly timeoutMs: number;
+}): Promise<PolicySnapshot> {
+  const baseSha = params.baseSha;
   try {
     await params.git(
       [

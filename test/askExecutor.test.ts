@@ -728,4 +728,54 @@ describe("ask work definition", () => {
     expect(mocks.runAskRun).toHaveBeenCalledTimes(1);
     expect(durablePrSurfaceControls().replies).toHaveLength(1);
   });
+
+  it("overlaps loading PR discussion with workspace preparation", async () => {
+    let discussionStartedBeforeViewReady = false;
+    let releaseView!: () => void;
+    const viewGate = new Promise<void>((resolve) => {
+      releaseView = resolve;
+    });
+    const baseSurface = fakeDurablePrSurface();
+    const listConversationComments = baseSurface.listConversationComments.bind(baseSurface);
+    const overlappedSurface = {
+      ...baseSurface,
+      listConversationComments: async () => {
+        discussionStartedBeforeViewReady = true;
+        releaseView();
+        return listConversationComments();
+      },
+    };
+    mocks.withPrRepositoryView.mockImplementationOnce(async (_params, run) => {
+      await viewGate;
+      return run({
+        agentCwd: "/tmp/pr-agent",
+        workspace: mockLocalPrWorkspace(),
+      });
+    });
+
+    const item = askItem();
+    await createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).ask.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: overlappedSurface,
+        headSha: "head",
+        leaseEpoch: null,
+        job: makeDurableJobMetadata(),
+        beginAttempt: async () => mockWorkClaim(),
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    expect(discussionStartedBeforeViewReady).toBe(true);
+    expect(mocks.runAskRun).toHaveBeenCalledTimes(1);
+  });
 });

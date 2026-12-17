@@ -581,6 +581,7 @@ async function buildLocalWorkspace(
           baseSha: params.baseSha,
           git,
           timeoutMs: fetchTimeoutMs,
+          cacheKey: { repoKey: remoteUrl, maxFetchBytes },
         });
   await enforceObjectStoreByteCap(join(privateGitDir, "objects"), maxFetchBytes);
   await resource.credentials.cleanup();
