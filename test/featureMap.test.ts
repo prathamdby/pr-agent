@@ -263,3 +263,1061 @@ describe("ci gate", () => {
     },
   );
 });
+
+type ReleaseFixtureRepo = {
+  dir: string;
+  anchorSha: string;
+  commitFiles: (files: Record<string, string | null>, subject: string, body?: string) => string;
+  git: (args: string[], cwd?: string) => string;
+  cleanup: () => void;
+};
+
+const RELEASE_SCRIPT = path.join(process.cwd(), "scripts", "release.mjs");
+const COMMIT_CHECKER_SCRIPT = path.join(process.cwd(), "scripts", "check-commit-messages.mjs");
+
+function runGit(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test Maintainer",
+      GIT_AUTHOR_EMAIL: "maintainer@example.com",
+      GIT_COMMITTER_NAME: "Test Maintainer",
+      GIT_COMMITTER_EMAIL: "maintainer@example.com",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function makeBasePackageJson(version = "0.1.0"): string {
+  return `${JSON.stringify(
+    {
+      name: "pr-agent",
+      version,
+      private: true,
+      workspaces: ["site"],
+      type: "module",
+      scripts: { check: "echo ok" },
+      dependencies: { evlog: "2.28.1", pg: "^8.23.0" },
+      devDependencies: { vitest: "^4.1.11" },
+      overrides: { undici: "6.24.0" },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+function makeBaseLockfile(version = "0.1.0", siteDepVersion = "1.0.0"): string {
+  return `${JSON.stringify(
+    {
+      name: "pr-agent",
+      version,
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        "": {
+          name: "pr-agent",
+          version,
+          workspaces: ["site"],
+          dependencies: { evlog: "2.28.1", pg: "^8.23.0" },
+          devDependencies: { vitest: "^4.1.11" },
+        },
+        site: {
+          name: "pr-agent-landing",
+          version: "0.0.1",
+          dependencies: { "site-only-ui": siteDepVersion },
+        },
+        "node_modules/pr-agent-landing": {
+          resolved: "site",
+          link: true,
+        },
+        "node_modules/evlog": {
+          version: "2.28.1",
+          resolved: "https://registry.npmjs.org/evlog/-/evlog-2.28.1.tgz",
+        },
+        "node_modules/pg": {
+          version: "8.23.0",
+          resolved: "https://registry.npmjs.org/pg/-/pg-8.23.0.tgz",
+          dependencies: { "pg-pool": "3.10.0" },
+        },
+        "node_modules/pg-pool": {
+          version: "3.10.0",
+          resolved: "https://registry.npmjs.org/pg-pool/-/pg-pool-3.10.0.tgz",
+        },
+        "node_modules/vitest": {
+          version: "4.1.11",
+          dev: true,
+        },
+        "node_modules/site-only-ui": {
+          version: siteDepVersion,
+          resolved: `https://registry.npmjs.org/site-only-ui/-/site-only-ui-${siteDepVersion}.tgz`,
+        },
+      },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+function makeBaseChangelog(anchorSha: string): string {
+  return [
+    "# Changelog",
+    "",
+    "All notable changes to PR Agent are documented in this file.",
+    "",
+    "## [Unreleased]",
+    "",
+    `[Unreleased]: https://github.com/prathamdby/pr-agent/compare/${anchorSha}...main`,
+    "",
+  ].join("\n");
+}
+
+function createReleaseFixture(options?: {
+  version?: string;
+  withPreAnchor?: boolean;
+}): ReleaseFixtureRepo {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-release-"));
+  const version = options?.version ?? "0.1.0";
+  runGit(dir, ["init", "-b", "main"]);
+  runGit(dir, ["config", "user.name", "Test Maintainer"]);
+  runGit(dir, ["config", "user.email", "maintainer@example.com"]);
+
+  const writeFiles = (files: Record<string, string | null>) => {
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = path.join(dir, rel);
+      if (content === null) {
+        fs.rmSync(abs, { force: true });
+      } else {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, "utf8");
+      }
+    }
+  };
+
+  const commitFiles = (
+    files: Record<string, string | null>,
+    subject: string,
+    body?: string,
+  ): string => {
+    writeFiles(files);
+    runGit(dir, ["add", "-A"]);
+    const args = ["commit", "-m", subject];
+    if (body !== undefined && body.length > 0) {
+      args.push("-m", body);
+    }
+    runGit(dir, args);
+    return runGit(dir, ["rev-parse", "HEAD"]);
+  };
+
+  if (options?.withPreAnchor) {
+    commitFiles(
+      {
+        "src/legacy.ts": "export const legacy = true;\n",
+      },
+      "feat: ship legacy feature before anchor",
+    );
+  }
+
+  const anchorSha = commitFiles(
+    {
+      "package.json": makeBasePackageJson(version),
+      "package-lock.json": makeBaseLockfile(version),
+      "site/package.json": `${JSON.stringify({ name: "pr-agent-landing", version: "0.0.1", dependencies: { "site-only-ui": "1.0.0" } }, null, 2)}\n`,
+      "src/index.ts": "export const ok = true;\n",
+      "migrations/001_init.sql": "CREATE TABLE t1 (id int);\n",
+      "README.md": "# PR Agent\n",
+      "docs/operations.md": "# Operations\n",
+    },
+    "chore: seed baseline",
+  );
+
+  writeFiles({ "CHANGELOG.md": makeBaseChangelog(anchorSha) });
+  runGit(dir, ["add", "CHANGELOG.md"]);
+  runGit(dir, ["commit", "--amend", "--no-edit"]);
+  const finalAnchorSha = runGit(dir, ["rev-parse", "HEAD"]);
+  writeFiles({ "CHANGELOG.md": makeBaseChangelog(finalAnchorSha) });
+  runGit(dir, ["add", "CHANGELOG.md"]);
+  runGit(dir, ["commit", "--amend", "--no-edit"]);
+  const resolvedAnchor = runGit(dir, ["rev-parse", "HEAD"]);
+
+  return {
+    dir,
+    anchorSha: resolvedAnchor,
+    commitFiles,
+    git: (args: string[], cwd = dir) => runGit(cwd, args),
+    cleanup: () => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function callReleaseModule<T>(
+  fnName: string,
+  args: unknown[],
+): { ok: true; value: T } | { ok: false; error: string } {
+  const code = `
+    import fs from "node:fs";
+    import * as release from ${JSON.stringify(RELEASE_SCRIPT)};
+    const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+    try {
+      const result = await release[payload.fnName](...payload.args);
+      process.stdout.write(JSON.stringify({ ok: true, value: result }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stdout.write(JSON.stringify({ ok: false, error: message }));
+    }
+  `;
+  const raw = execFileSync(process.execPath, ["--input-type=module", "-e", code], {
+    cwd: process.cwd(),
+    input: JSON.stringify({ fnName, args }),
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  return JSON.parse(raw) as { ok: true; value: T } | { ok: false; error: string };
+}
+
+function runReleaseCli(
+  args: string[],
+  cwd: string,
+): { status: number; stdout: string; stderr: string } {
+  try {
+    const stdout = execFileSync(process.execPath, [RELEASE_SCRIPT, ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { status: 0, stdout, stderr: "" };
+  } catch (error) {
+    const err = error as { status?: number; stdout?: string; stderr?: string };
+    return {
+      status: typeof err.status === "number" ? err.status : 1,
+      stdout: err.stdout ?? "",
+      stderr: err.stderr ?? "",
+    };
+  }
+}
+
+describe("release automation engine", () => {
+  it("handles bootstrap anchor validation, historical exclusion, and empty bootstrap baseline", () => {
+    const fixture = createReleaseFixture({ withPreAnchor: true });
+    try {
+      const missingAnchor = callReleaseModule("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: "0000000000000000000000000000000000000000",
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(missingAnchor.ok).toBe(false);
+
+      fixture.git(["checkout", "--orphan", "unrelated"]);
+      fixture.git(["rm", "-rf", "."]);
+      const unrelatedSha = fixture.commitFiles({ "other.txt": "x\n" }, "chore: unrelated root");
+      fixture.git(["checkout", "main"]);
+
+      const unrelatedAnchor = callReleaseModule("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: unrelatedSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(unrelatedAnchor.ok).toBe(false);
+
+      const emptyBootstrap = callReleaseModule<{
+        shouldRelease: boolean;
+        mode: string;
+        version: string;
+        tag: string;
+        notes: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: fixture.anchorSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(emptyBootstrap.ok).toBe(true);
+      if (emptyBootstrap.ok) {
+        expect(emptyBootstrap.value.shouldRelease).toBe(true);
+        expect(emptyBootstrap.value.mode).toBe("bootstrap");
+        expect(emptyBootstrap.value.version).toBe("0.2.0");
+        expect(emptyBootstrap.value.tag).toBe("v0.2.0");
+        expect(emptyBootstrap.value.notes).not.toContain("legacy feature before anchor");
+        expect(emptyBootstrap.value.notes).toContain("first versioned");
+      }
+
+      const pendingSkip = callReleaseModule<{
+        shouldRelease: boolean;
+        mode: string;
+        reason: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: false,
+          bootstrapAnchor: fixture.anchorSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(pendingSkip.ok).toBe(true);
+      if (pendingSkip.ok) {
+        expect(pendingSkip.value.shouldRelease).toBe(false);
+        expect(pendingSkip.value.mode).toBe("skip");
+        expect(pendingSkip.value.reason.toLowerCase()).toContain("bootstrap");
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("collects constituent commits across GitHub merge commits once in deterministic order and handles renames and deletions", () => {
+    const fixture = createReleaseFixture();
+    try {
+      fixture.git(["checkout", "-b", "pr-one"]);
+      const c1 = fixture.commitFiles(
+        { "src/a.ts": "export const a = 1;\n" },
+        "feat: add first module",
+      );
+      fixture.git(["checkout", "main"]);
+      fixture.git([
+        "merge",
+        "--no-ff",
+        "pr-one",
+        "-m",
+        "Merge pull request #1 from prathamdby/pr-one",
+      ]);
+
+      fixture.git(["checkout", "-b", "pr-two"]);
+      const c2 = fixture.commitFiles(
+        { "src/a.ts": null, "src/b.ts": "export const b = 2;\n" },
+        "fix: rename runtime module",
+      );
+      fixture.git(["checkout", "-b", "pr-three", "pr-one"]);
+      const c3 = fixture.commitFiles(
+        { "src/c.ts": "export const c = 3;\n" },
+        "perf: speed up lookup",
+      );
+      fixture.git(["checkout", "main"]);
+      fixture.git([
+        "merge",
+        "--no-ff",
+        "pr-two",
+        "-m",
+        "Merge pull request #2 from prathamdby/pr-two",
+      ]);
+      fixture.git([
+        "merge",
+        "--no-ff",
+        "pr-three",
+        "-m",
+        "Merge pull request #3 from prathamdby/pr-three",
+      ]);
+
+      fixture.git(["tag", "unrelated-tag"]);
+
+      const planned = callReleaseModule<{
+        shouldRelease: boolean;
+        relevantCommitCount: number;
+        notes: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: fixture.anchorSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(planned.ok).toBe(true);
+      if (planned.ok) {
+        expect(planned.value.shouldRelease).toBe(true);
+        expect(planned.value.relevantCommitCount).toBe(3);
+        expect(planned.value.notes).toContain(c1.slice(0, 7));
+        expect(planned.value.notes).toContain(c2.slice(0, 7));
+        expect(planned.value.notes).toContain(c3.slice(0, 7));
+        expect(planned.value.notes).not.toContain("Merge pull request");
+        const c1Matches = planned.value.notes.split(c1).length - 1;
+        expect(c1Matches).toBe(1);
+      }
+
+      const planAgain = callReleaseModule<{ notes: string }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: fixture.anchorSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(planAgain.ok && planned.ok && planAgain.value.notes === planned.value.notes).toBe(
+        true,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("filters internal, site-only, workspace lockfile, and script-only commits while including mixed and runtime dependency commits", () => {
+    const fixture = createReleaseFixture({ version: "0.2.0" });
+    try {
+      fixture.git(["tag", "-a", "v0.2.0", "-m", "Release v0.2.0"]);
+
+      fixture.commitFiles({ "site/index.ts": "export const s = 1;\n" }, "feat: add landing hero");
+      fixture.commitFiles(
+        {
+          "site/package.json": `${JSON.stringify({ name: "pr-agent-landing", version: "0.0.1", dependencies: { "site-only-ui": "2.0.0" } }, null, 2)}\n`,
+          "package-lock.json": makeBaseLockfile("0.2.0", "2.0.0"),
+        },
+        "chore: upgrade site dependency",
+      );
+      fixture.commitFiles(
+        { "scripts/helper.mjs": "export const x = 1;\n" },
+        "feat: add internal script",
+      );
+      const scriptPkg = JSON.parse(makeBasePackageJson("0.2.0")) as {
+        scripts: Record<string, string>;
+      };
+      scriptPkg.scripts.extra = "echo hi";
+      fixture.commitFiles(
+        { "package.json": `${JSON.stringify(scriptPkg, null, 2)}\n` },
+        "chore: add helper npm script",
+      );
+
+      const skipped = callReleaseModule<{
+        shouldRelease: boolean;
+        mode: string;
+        relevantCommitCount: number;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          releaseDate: "2026-12-24",
+        },
+      ]);
+      expect(skipped.ok).toBe(true);
+      if (skipped.ok) {
+        expect(skipped.value.shouldRelease).toBe(false);
+        expect(skipped.value.mode).toBe("skip");
+        expect(skipped.value.relevantCommitCount).toBe(0);
+      }
+
+      const prodDepPkg = JSON.parse(
+        fs.readFileSync(path.join(fixture.dir, "package.json"), "utf8"),
+      ) as { dependencies: Record<string, string> };
+      prodDepPkg.dependencies.pg = "^8.24.0";
+      fixture.commitFiles(
+        { "package.json": `${JSON.stringify(prodDepPkg, null, 2)}\n` },
+        "chore: bump pg dependency",
+      );
+
+      const depRelease = callReleaseModule<{
+        shouldRelease: boolean;
+        version: string;
+        bump: string;
+        notes: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          releaseDate: "2026-12-24",
+        },
+      ]);
+      expect(depRelease.ok).toBe(true);
+      if (depRelease.ok) {
+        expect(depRelease.value.shouldRelease).toBe(true);
+        expect(depRelease.value.version).toBe("0.2.1");
+        expect(depRelease.value.bump).toBe("patch");
+        expect(depRelease.value.notes).toContain("### Maintenance");
+        expect(depRelease.value.notes).not.toContain("landing hero");
+        expect(depRelease.value.notes).not.toContain("internal script");
+      }
+
+      fixture.commitFiles(
+        {
+          "src/mixed.ts": "export const m = 1;\n",
+          "assets/banner.png": "binary-placeholder\n",
+          "site/footer.ts": "export const f = 1;\n",
+        },
+        "feat: add mixed runtime feature",
+      );
+
+      const mixedRelease = callReleaseModule<{
+        shouldRelease: boolean;
+        version: string;
+        bump: string;
+        notes: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          releaseDate: "2026-12-24",
+        },
+      ]);
+      expect(mixedRelease.ok).toBe(true);
+      if (mixedRelease.ok) {
+        expect(mixedRelease.value.shouldRelease).toBe(true);
+        expect(mixedRelease.value.version).toBe("0.3.0");
+        expect(mixedRelease.value.bump).toBe("minor");
+        expect(mixedRelease.value.notes).toContain("Add mixed runtime feature");
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("applies pre-1.0 vs 1.0+ semver rules, special bullets with continuations, deferred commits, nonconforming commits, and manual bump bounds", () => {
+    const fixture = createReleaseFixture({ version: "0.3.0" });
+    try {
+      fixture.git(["tag", "-a", "v0.3.0", "-m", "Release v0.3.0"]);
+
+      fixture.commitFiles({ "src/r.ts": "export const r = 1;\n" }, "refactor: simplify state");
+      fixture.commitFiles(
+        { "docs/operations.md": "# Operations\nUpdated.\n" },
+        "docs: clarify worker drain",
+      );
+      fixture.commitFiles({ "src/misc.ts": "export const x = 1;\n" }, "unconventional direct push");
+
+      const deferredSkip = callReleaseModule<{
+        shouldRelease: boolean;
+        unclassifiedCommits: Array<{ sha: string; subject: string }>;
+      }>("planRelease", [{ repoDir: fixture.dir, releaseDate: "2026-12-24" }]);
+      expect(deferredSkip.ok).toBe(true);
+      if (deferredSkip.ok) {
+        expect(deferredSkip.value.shouldRelease).toBe(false);
+        expect(deferredSkip.value.unclassifiedCommits).toHaveLength(1);
+      }
+
+      const manualDeferred = callReleaseModule<{
+        shouldRelease: boolean;
+        version: string;
+        bump: string;
+        notes: string;
+      }>("planRelease", [{ repoDir: fixture.dir, bump: "patch", releaseDate: "2026-12-24" }]);
+      expect(manualDeferred.ok).toBe(true);
+      if (manualDeferred.ok) {
+        expect(manualDeferred.value.shouldRelease).toBe(true);
+        expect(manualDeferred.value.version).toBe("0.3.1");
+        expect(manualDeferred.value.notes).toContain("### Changed");
+        expect(manualDeferred.value.notes).toContain("### Documentation");
+        expect(manualDeferred.value.notes).toContain("Unconventional direct push");
+      }
+
+      fixture.commitFiles(
+        { "src/breaking.ts": "export const b = 1;\n" },
+        "feat: replace worker format",
+        [
+          "- Breaking: Remove the old worker configuration",
+          "  across web and worker processes",
+          "- Upgrade: Restart both processes together",
+          "- Security: Redact nested token fields",
+        ].join("\n"),
+      );
+
+      const pre1Breaking = callReleaseModule<{
+        version: string;
+        bump: string;
+        notes: string;
+      }>("planRelease", [{ repoDir: fixture.dir, bump: "patch", releaseDate: "2026-12-24" }]);
+      expect(pre1Breaking.ok).toBe(true);
+      if (pre1Breaking.ok) {
+        expect(pre1Breaking.value.version).toBe("0.4.0");
+        expect(pre1Breaking.value.bump).toBe("minor");
+        const notes = pre1Breaking.value.notes;
+        expect(notes).toContain(
+          "Remove the old worker configuration across web and worker processes",
+        );
+        expect(notes.indexOf("### Breaking changes")).toBeLessThan(notes.indexOf("### Security"));
+        expect(notes.indexOf("### Security")).toBeLessThan(notes.indexOf("### Upgrade notes"));
+        expect(notes.indexOf("### Upgrade notes")).toBeLessThan(notes.indexOf("### Added"));
+        expect(notes.indexOf("### Added")).toBeLessThan(notes.indexOf("### Changed"));
+        expect(notes.indexOf("### Changed")).toBeLessThan(notes.indexOf("### Documentation"));
+      }
+
+      const explicitMajor = callReleaseModule<{ version: string; bump: string }>("planRelease", [
+        { repoDir: fixture.dir, bump: "major", releaseDate: "2026-12-24" },
+      ]);
+      expect(explicitMajor.ok).toBe(true);
+      if (explicitMajor.ok) {
+        expect(explicitMajor.value.version).toBe("1.0.0");
+        expect(explicitMajor.value.bump).toBe("major");
+      }
+
+      fixture.commitFiles(
+        { "src/bad.ts": "export const bad = 1;\n" },
+        "fix: empty bullet case",
+        "- Security:   ",
+      );
+      const emptyBullet = callReleaseModule("planRelease", [
+        { repoDir: fixture.dir, releaseDate: "2026-12-24" },
+      ]);
+      expect(emptyBullet.ok).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+
+    const post1 = createReleaseFixture({ version: "1.2.3" });
+    try {
+      post1.git(["tag", "-a", "v1.2.3", "-m", "Release v1.2.3"]);
+      post1.commitFiles(
+        { "src/api.ts": "export const v = 2;\n" },
+        "refactor: change public contract",
+        "- Breaking: Drop legacy webhook payload format",
+      );
+      const post1Breaking = callReleaseModule<{ version: string; bump: string }>("planRelease", [
+        { repoDir: post1.dir, releaseDate: "2026-12-24" },
+      ]);
+      expect(post1Breaking.ok).toBe(true);
+      if (post1Breaking.ok) {
+        expect(post1Breaking.value.version).toBe("2.0.0");
+        expect(post1Breaking.value.bump).toBe("major");
+      }
+    } finally {
+      post1.cleanup();
+    }
+  });
+
+  it("detects new migrations in execution order, drops reverted migrations, and rejects modified or deleted released migrations", () => {
+    const fixture = createReleaseFixture({ version: "0.2.0" });
+    try {
+      fixture.git(["tag", "-a", "v0.2.0", "-m", "Release v0.2.0"]);
+      fixture.commitFiles(
+        {
+          "migrations/003_third.sql": "CREATE TABLE t3 (id int);\n",
+          "migrations/002_second.sql": "CREATE TABLE t2 (id int);\n",
+          "migrations/004_reverted.sql": "CREATE TABLE t4 (id int);\n",
+        },
+        "add database tables",
+      );
+      fixture.commitFiles(
+        { "migrations/004_reverted.sql": null },
+        "chore: revert temporary migration",
+      );
+
+      const migPlan = callReleaseModule<{
+        shouldRelease: boolean;
+        version: string;
+        newMigrations: string[];
+        notes: string;
+      }>("planRelease", [{ repoDir: fixture.dir, releaseDate: "2026-12-24" }]);
+      expect(migPlan.ok).toBe(true);
+      if (migPlan.ok) {
+        expect(migPlan.value.shouldRelease).toBe(true);
+        expect(migPlan.value.version).toBe("0.2.1");
+        expect(migPlan.value.newMigrations).toEqual(["002_second.sql", "003_third.sql"]);
+        expect(migPlan.value.notes).toContain("### Upgrade notes");
+        expect(migPlan.value.notes).toContain("`002_second.sql`");
+        expect(migPlan.value.notes).toContain("`003_third.sql`");
+        expect(migPlan.value.notes).not.toContain("004_reverted.sql");
+      }
+
+      fixture.commitFiles(
+        { "migrations/001_init.sql": "CREATE TABLE t1 (id bigint);\n" },
+        "fix: edit old migration",
+      );
+      const modifiedMig = callReleaseModule("planRelease", [
+        { repoDir: fixture.dir, releaseDate: "2026-12-24" },
+      ]);
+      expect(modifiedMig.ok).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("renders safe oxfmt-clean changelogs, preserves prior sections byte-for-byte, applies exact three files, and guards dirty/invalid state", () => {
+    const fixture = createReleaseFixture();
+    try {
+      fixture.commitFiles(
+        { "src/unsafe.ts": "export const u = 1;\n" },
+        "feat: escape <script>alert(1)</script> [link](https://evil.test) @someone \x07 end",
+      );
+
+      const dryStatusBefore = fixture.git(["status", "--porcelain"]);
+      const dryRun = runReleaseCli(
+        ["--dry-run", "--output-json", "--bootstrap", "0.2.0", "--date", "2026-12-17"],
+        fixture.dir,
+      );
+      expect(dryRun.status).toBe(1);
+      expect(fixture.git(["status", "--porcelain"])).toBe(dryStatusBefore);
+
+      const firstPlan = callReleaseModule<{
+        version: string;
+        changelog: string;
+        notes: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: fixture.anchorSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(firstPlan.ok).toBe(true);
+      if (!firstPlan.ok) return;
+
+      expect(firstPlan.value.notes).not.toContain("<script>");
+      expect(firstPlan.value.notes).not.toContain("[link](https://evil.test)");
+      expect(firstPlan.value.notes).toContain("`@someone`");
+      expect(firstPlan.value.notes).not.toContain("\x07");
+
+      const applied = callReleaseModule("applyRelease", [
+        { repoDir: fixture.dir, plan: firstPlan.value },
+      ]);
+      expect(applied.ok).toBe(true);
+
+      const changedFiles = fixture
+        .git(["diff", "--name-only"])
+        .split("\n")
+        .filter(Boolean)
+        .toSorted((a, b) => a.localeCompare(b));
+      expect(changedFiles).toEqual(["CHANGELOG.md", "package-lock.json", "package.json"]);
+
+      const pkg = JSON.parse(fs.readFileSync(path.join(fixture.dir, "package.json"), "utf8")) as {
+        version: string;
+      };
+      const lock = JSON.parse(
+        fs.readFileSync(path.join(fixture.dir, "package-lock.json"), "utf8"),
+      ) as {
+        version: string;
+        packages: Record<string, { version: string }>;
+      };
+      expect(pkg.version).toBe("0.2.0");
+      expect(lock.version).toBe("0.2.0");
+      expect(lock.packages[""]?.version).toBe("0.2.0");
+      expect(lock.packages.site?.version).toBe("0.0.1");
+
+      execFileSync(
+        path.join(process.cwd(), "node_modules", ".bin", "oxfmt"),
+        ["--check", path.join(fixture.dir, "CHANGELOG.md")],
+        { cwd: process.cwd(), encoding: "utf8" },
+      );
+
+      const dirtyRetry = callReleaseModule("applyRelease", [
+        { repoDir: fixture.dir, plan: firstPlan.value },
+      ]);
+      expect(dirtyRetry.ok).toBe(false);
+
+      fixture.git(["add", "package.json", "package-lock.json", "CHANGELOG.md"]);
+      fixture.git(["commit", "-m", "chore: release v0.2.0"]);
+      execFileSync(process.execPath, [COMMIT_CHECKER_SCRIPT, "--base", "HEAD^", "--head", "HEAD"], {
+        cwd: fixture.dir,
+        encoding: "utf8",
+      });
+      fixture.git(["tag", "-a", "v0.2.0", "-m", "Release v0.2.0"]);
+
+      const v020Changelog = fs.readFileSync(path.join(fixture.dir, "CHANGELOG.md"), "utf8");
+      const v020SectionStart = v020Changelog.indexOf("## [0.2.0]");
+      const v020LinksStart = v020Changelog.indexOf("[Unreleased]:");
+      const preservedV020Section = v020Changelog.slice(v020SectionStart, v020LinksStart);
+
+      fixture.commitFiles({ "src/next.ts": "export const n = 1;\n" }, "fix: preserve history");
+      const secondPlan = callReleaseModule<{
+        version: string;
+        changelog: string;
+      }>("planRelease", [{ repoDir: fixture.dir, releaseDate: "2026-12-24" }]);
+      expect(secondPlan.ok).toBe(true);
+      if (secondPlan.ok) {
+        expect(secondPlan.value.version).toBe("0.2.1");
+        expect(secondPlan.value.changelog).toContain(preservedV020Section);
+        expect(secondPlan.value.changelog).toContain(
+          "[Unreleased]: https://github.com/prathamdby/pr-agent/compare/v0.2.1...main",
+        );
+        expect(secondPlan.value.changelog).toContain(
+          "[0.2.1]: https://github.com/prathamdby/pr-agent/compare/v0.2.0...v0.2.1",
+        );
+        expect(secondPlan.value.changelog).toContain(
+          `[0.2.0]: https://github.com/prathamdby/pr-agent/compare/${fixture.anchorSha}...v0.2.0`,
+        );
+      }
+
+      const duplicatePlan = callReleaseModule("renderChangelog", [
+        v020Changelog,
+        {
+          version: "0.2.0",
+          previousRef: fixture.anchorSha,
+          releaseDate: "2026-12-24",
+          notes: "### Fixed\n\n- Duplicate",
+          repoUrl: "https://github.com/prathamdby/pr-agent",
+        },
+      ]);
+      expect(duplicatePlan.ok).toBe(false);
+
+      const badChangelog = callReleaseModule("renderChangelog", [
+        "# Broken\n",
+        {
+          version: "0.2.1",
+          previousRef: "v0.2.0",
+          releaseDate: "2026-12-24",
+          notes: "### Fixed\n\n- Item",
+          repoUrl: "https://github.com/prathamdby/pr-agent",
+        },
+      ]);
+      expect(badChangelog.ok).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("rejects conflicting tags, version disagreement, empty manual bumps, and invalid CLI combinations", () => {
+    const fixture = createReleaseFixture({ version: "0.2.0" });
+    try {
+      fixture.git(["tag", "-a", "v0.2.0", "-m", "Release v0.2.0"]);
+      const emptyManual = callReleaseModule("planRelease", [
+        { repoDir: fixture.dir, bump: "patch", releaseDate: "2026-12-24" },
+      ]);
+      expect(emptyManual.ok).toBe(false);
+
+      fixture.commitFiles({ "src/x.ts": "export const x = 1;\n" }, "fix: trigger patch");
+      fixture.git(["tag", "v0.2.1"]);
+      const conflictingTag = callReleaseModule("planRelease", [
+        { repoDir: fixture.dir, releaseDate: "2026-12-24" },
+      ]);
+      expect(conflictingTag.ok).toBe(false);
+      fixture.git(["tag", "-d", "v0.2.1"]);
+
+      fixture.commitFiles({ "package.json": makeBasePackageJson("0.9.9") }, "chore: drift version");
+      const versionMismatch = callReleaseModule("planRelease", [
+        { repoDir: fixture.dir, releaseDate: "2026-12-24" },
+      ]);
+      expect(versionMismatch.ok).toBe(false);
+
+      const badCliCombo = runReleaseCli(["--dry-run", "--write"], fixture.dir);
+      expect(badCliCombo.status).not.toBe(0);
+      const badBootstrapBump = runReleaseCli(
+        ["--dry-run", "--bootstrap", "0.2.0", "--bump", "minor"],
+        fixture.dir,
+      );
+      expect(badBootstrapBump.status).not.toBe(0);
+      const badUnknownFlag = runReleaseCli(["--unknown-flag"], fixture.dir);
+      expect(badUnknownFlag.status).not.toBe(0);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("enforces atomic detached publication, tree hash matching, interrupted-release recovery, and safe alias promotion", () => {
+    const fixture = createReleaseFixture();
+    const remoteDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-remote-"));
+    try {
+      runGit(remoteDir, ["init", "--bare", "-b", "main"]);
+      fixture.git(["remote", "add", "origin", remoteDir]);
+      fixture.commitFiles({ "src/feat.ts": "export const f = 1;\n" }, "feat: add releaseable work");
+      fixture.git(["push", "-u", "origin", "main"]);
+
+      const candidateSha = fixture.git(["rev-parse", "HEAD"]);
+      const plan = callReleaseModule<{
+        version: string;
+        tag: string;
+      }>("planRelease", [
+        {
+          repoDir: fixture.dir,
+          bootstrap: true,
+          bootstrapAnchor: fixture.anchorSha,
+          candidateSha,
+          releaseDate: "2026-12-17",
+        },
+      ]);
+      expect(plan.ok).toBe(true);
+      if (!plan.ok) return;
+
+      fixture.git(["checkout", "--detach", candidateSha]);
+      const applied = callReleaseModule("applyRelease", [
+        { repoDir: fixture.dir, plan: plan.value },
+      ]);
+      expect(applied.ok).toBe(true);
+      fixture.git(["add", "package.json", "package-lock.json", "CHANGELOG.md"]);
+      const verifiedTree = fixture.git(["write-tree"]);
+      fixture.git(["commit", "-m", `chore: release ${plan.value.tag}`]);
+      const releaseSha = fixture.git(["rev-parse", "HEAD"]);
+      expect(fixture.git(["rev-parse", "HEAD^{tree}"])).toBe(verifiedTree);
+      fixture.git(["tag", "-a", plan.value.tag, "-m", `Release ${plan.value.tag}`]);
+
+      fixture.git([
+        "push",
+        "--atomic",
+        "origin",
+        "HEAD:refs/heads/main",
+        `refs/tags/${plan.value.tag}:refs/tags/${plan.value.tag}`,
+      ]);
+      expect(runGit(remoteDir, ["rev-parse", "refs/heads/main"])).toBe(releaseSha);
+      expect(runGit(remoteDir, ["rev-parse", `refs/tags/${plan.value.tag}^{commit}`])).toBe(
+        releaseSha,
+      );
+
+      fixture.git(["checkout", "main"]);
+      fixture.git(["pull", "--ff-only", "origin", "main"]);
+      const afterReleaseSha = fixture.commitFiles(
+        { "src/later.ts": "export const later = true;\n" },
+        "feat: merge new work after partial release",
+      );
+      fixture.git(["push", "origin", "main"]);
+
+      const verifiedTag = callReleaseModule<{
+        valid: boolean;
+        tag: string;
+        version: string;
+        commitSha: string;
+      }>("verifyTaggedReleaseCommit", [
+        {
+          repoDir: fixture.dir,
+          tag: "v0.2.0",
+          mainRef: afterReleaseSha,
+        },
+      ]);
+      expect(verifiedTag.ok).toBe(true);
+      if (verifiedTag.ok) {
+        expect(verifiedTag.value.valid).toBe(true);
+        expect(verifiedTag.value.commitSha).toBe(releaseSha);
+      }
+
+      fixture.git(["checkout", "--detach", releaseSha]);
+      const competingSha = fixture.commitFiles(
+        { "src/race.ts": "export const race = true;\n" },
+        "chore: release v0.2.1",
+      );
+      fixture.git(["tag", "-a", "v0.2.1", "-m", "Release v0.2.1"]);
+
+      const racingPushFailed = (() => {
+        try {
+          fixture.git([
+            "push",
+            "--atomic",
+            "origin",
+            "HEAD:refs/heads/main",
+            "refs/tags/v0.2.1:refs/tags/v0.2.1",
+          ]);
+          return false;
+        } catch {
+          return true;
+        }
+      })();
+      expect(racingPushFailed).toBe(true);
+      expect(runGit(remoteDir, ["rev-parse", "refs/heads/main"])).toBe(afterReleaseSha);
+      expect(runGit(remoteDir, ["tag", "-l", "v0.2.1"])).toBe("");
+
+      fixture.git(["checkout", "main"]);
+      const tagConflictSha = fixture.commitFiles(
+        { "src/conflict.ts": "export const c = true;\n" },
+        "chore: release v0.2.0",
+      );
+      fixture.git(["tag", "-f", "-a", "v0.2.0", "-m", "Conflicting v0.2.0"]);
+      const tagConflictFailed = (() => {
+        try {
+          fixture.git([
+            "push",
+            "--atomic",
+            "origin",
+            "HEAD:refs/heads/main",
+            "refs/tags/v0.2.0:refs/tags/v0.2.0",
+          ]);
+          return false;
+        } catch {
+          return true;
+        }
+      })();
+      expect(tagConflictFailed).toBe(true);
+      expect(runGit(remoteDir, ["rev-parse", "refs/heads/main"])).toBe(afterReleaseSha);
+      expect(runGit(remoteDir, ["rev-parse", "refs/tags/v0.2.0^{commit}"])).toBe(releaseSha);
+      expect(competingSha).not.toBe(tagConflictSha);
+
+      const resumeMissingImage = callReleaseModule<{ action: string }>("decideRecoveryAction", [
+        {
+          tagExists: true,
+          tagMatchesRelease: true,
+          imageState: "missing",
+          aliasesComplete: false,
+          githubReleaseState: "missing",
+        },
+      ]);
+      expect(resumeMissingImage.ok && resumeMissingImage.value.action).toBe("publish_image");
+
+      const reuseExistingImage = callReleaseModule<{ action: string }>("decideRecoveryAction", [
+        {
+          tagExists: true,
+          tagMatchesRelease: true,
+          imageState: "matching",
+          aliasesComplete: false,
+          githubReleaseState: "missing",
+        },
+      ]);
+      expect(reuseExistingImage.ok && reuseExistingImage.value.action).toBe("promote_aliases");
+
+      const publishMissingRelease = callReleaseModule<{ action: string }>("decideRecoveryAction", [
+        {
+          tagExists: true,
+          tagMatchesRelease: true,
+          imageState: "matching",
+          aliasesComplete: true,
+          githubReleaseState: "missing",
+        },
+      ]);
+      expect(publishMissingRelease.ok && publishMissingRelease.value.action).toBe(
+        "publish_github_release",
+      );
+
+      const alreadyComplete = callReleaseModule<{ action: string }>("decideRecoveryAction", [
+        {
+          tagExists: true,
+          tagMatchesRelease: true,
+          imageState: "matching",
+          aliasesComplete: true,
+          githubReleaseState: "matching",
+        },
+      ]);
+      expect(alreadyComplete.ok && alreadyComplete.value.action).toBe("noop_complete");
+
+      const apiError = callReleaseModule("decideRecoveryAction", [
+        {
+          tagExists: true,
+          tagMatchesRelease: true,
+          imageState: "matching",
+          aliasesComplete: true,
+          githubReleaseState: "api_error",
+        },
+      ]);
+      expect(apiError.ok).toBe(false);
+
+      const conflictImage = callReleaseModule("decideRecoveryAction", [
+        {
+          tagExists: true,
+          tagMatchesRelease: true,
+          imageState: "conflict",
+          aliasesComplete: false,
+          githubReleaseState: "missing",
+        },
+      ]);
+      expect(conflictImage.ok).toBe(false);
+
+      const aliasStale = callReleaseModule<{ updateLatest: boolean; updateMinor: boolean }>(
+        "shouldUpdateFloatingAlias",
+        ["0.2.1", ["v0.2.0", "v0.2.1", "v0.2.2", "v0.3.0"]],
+      );
+      expect(aliasStale.ok).toBe(true);
+      if (aliasStale.ok) {
+        expect(aliasStale.value.updateLatest).toBe(false);
+        expect(aliasStale.value.updateMinor).toBe(false);
+      }
+
+      const aliasLatestMinorNotGlobal = callReleaseModule<{
+        updateLatest: boolean;
+        updateMinor: boolean;
+      }>("shouldUpdateFloatingAlias", ["0.2.2", ["v0.2.0", "v0.2.1", "v0.2.2", "v0.3.0"]]);
+      expect(aliasLatestMinorNotGlobal.ok).toBe(true);
+      if (aliasLatestMinorNotGlobal.ok) {
+        expect(aliasLatestMinorNotGlobal.value.updateLatest).toBe(false);
+        expect(aliasLatestMinorNotGlobal.value.updateMinor).toBe(true);
+      }
+
+      const aliasNewest = callReleaseModule<{ updateLatest: boolean; updateMinor: boolean }>(
+        "shouldUpdateFloatingAlias",
+        ["0.3.0", ["v0.2.0", "v0.2.2", "v0.3.0"]],
+      );
+      expect(aliasNewest.ok).toBe(true);
+      if (aliasNewest.ok) {
+        expect(aliasNewest.value.updateLatest).toBe(true);
+        expect(aliasNewest.value.updateMinor).toBe(true);
+      }
+    } finally {
+      fixture.cleanup();
+      fs.rmSync(remoteDir, { recursive: true, force: true });
+    }
+  });
+});

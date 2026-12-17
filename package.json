@@ -40,7 +40,8 @@
     "verify": "node scripts/verify.mjs",
     "replay:webhook": "node scripts/replay-webhook.mjs",
     "audit:sdlc": "node scripts/audit-sdlc-loop.mjs",
-    "dump-prompt": "node scripts/dump-prompt.ts"
+    "dump-prompt": "node scripts/dump-prompt.ts",
+    "release:dry-run": "node scripts/release.mjs --dry-run"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.8.0",
