@@ -148,7 +148,7 @@ docker compose up -d
 
 Postgres is `postgres:18.7-alpine`. The data volume mounts at `/var/lib/postgresql`. A database created by Postgres 16 does not open on this image. Dump it with the old image and restore it into a new volume.
 
-Migrations run when each process opens its Postgres pool.
+Migrations and index reconciliation finish when each process opens its Postgres pool, before normal HTTP or worker readiness.
 
 Weekly releases also publish `linux/amd64` and `linux/arm64` images to GitHub Container Registry at `ghcr.io/prathamdby/pr-agent`:
 

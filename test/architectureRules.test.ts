@@ -997,3 +997,321 @@ import { foo } from "../agent/foo.ts";
     expect(workerStatic.has("src/agent/runtime/modelsCatalog.ts")).toBe(false);
   });
 });
+
+describe("migration SQL parser and authoring policy", () => {
+  it("accepts ordinary transactional migrations and unconditional same-file table indexes", async () => {
+    const { parseMigrationSql } = await import("../src/db/migrationSql.ts");
+    const plain = parseMigrationSql(
+      "049_plain.sql",
+      `CREATE TABLE example_records (
+  id bigint PRIMARY KEY,
+  created_at timestamptz NOT NULL
+);
+
+CREATE INDEX example_records_created_at_idx
+  ON example_records (created_at);
+`,
+    );
+    expect(plain.ok).toBe(true);
+    if (!plain.ok || plain.migration.mode !== "transactional") return;
+    expect(plain.migration.statementCount).toBe(2);
+
+    const quoted = parseMigrationSql(
+      "050_quoted.sql",
+      `CREATE TABLE "AppSchema"."MixedRecords" (id bigint PRIMARY KEY);
+CREATE INDEX mixed_idx ON "AppSchema"."MixedRecords" (id);`,
+    );
+    expect(quoted.ok).toBe(true);
+  });
+
+  it("rejects ordinary indexes on existing, conditional, mismatched-case, or later-created tables", async () => {
+    const { parseMigrationSql } = await import("../src/db/migrationSql.ts");
+
+    const existing = parseMigrationSql(
+      "049_existing.sql",
+      "CREATE INDEX existing_idx ON agent_work_items (status);",
+    );
+    expect(existing.ok).toBe(false);
+    if (!existing.ok) {
+      expect(existing.diagnostics[0]?.kind).toBe("migration_statement_disallowed");
+      expect(existing.diagnostics[0]?.line).toBe(1);
+    }
+
+    const conditional = parseMigrationSql(
+      "049_conditional.sql",
+      `CREATE TABLE IF NOT EXISTS example_records (id bigint PRIMARY KEY);
+CREATE INDEX example_idx ON example_records (id);`,
+    );
+    expect(conditional.ok).toBe(false);
+
+    const wrongOrder = parseMigrationSql(
+      "049_order.sql",
+      `CREATE INDEX example_idx ON example_records (id);
+CREATE TABLE example_records (id bigint PRIMARY KEY);`,
+    );
+    expect(wrongOrder.ok).toBe(false);
+
+    const wrongCase = parseMigrationSql(
+      "049_case.sql",
+      `CREATE TABLE "MixedRecords" (id bigint PRIMARY KEY);
+CREATE INDEX example_idx ON mixedrecords (id);`,
+    );
+    expect(wrongCase.ok).toBe(false);
+
+    const wrongSchema = parseMigrationSql(
+      "049_schema.sql",
+      `CREATE TABLE app.example_records (id bigint PRIMARY KEY);
+CREATE INDEX example_idx ON other.example_records (id);`,
+    );
+    expect(wrongSchema.ok).toBe(false);
+
+    const dropInTx = parseMigrationSql("049_drop.sql", "DROP INDEX IF EXISTS old_idx;");
+    expect(dropInTx.ok).toBe(false);
+
+    const concurrentInTx = parseMigrationSql(
+      "049_concurrent_no_directive.sql",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON example_records (id);",
+    );
+    expect(concurrentInTx.ok).toBe(false);
+
+    const txControl = parseMigrationSql(
+      "049_tx_control.sql",
+      "BEGIN; CREATE TABLE t (id int); COMMIT;",
+    );
+    expect(txControl.ok).toBe(false);
+
+    const procedural = parseMigrationSql(
+      "049_procedural.sql",
+      `DO $$
+BEGIN
+  EXECUTE 'CREATE INDEX sneaky_idx ON agent_work_items (status)';
+END $$;`,
+    );
+    expect(procedural.ok).toBe(false);
+  });
+
+  it("validates exact directive placement, LF/CRLF, UTF-8 BOM, and empty files", async () => {
+    const { parseMigrationSql } = await import("../src/db/migrationSql.ts");
+
+    const lf = parseMigrationSql(
+      "049_lf.sql",
+      "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON public.items (created_at DESC NULLS LAST) WHERE deleted_at IS NULL;\n",
+    );
+    expect(lf.ok).toBe(true);
+    if (lf.ok && lf.migration.mode === "no-transaction") {
+      expect(lf.migration.statements).toHaveLength(1);
+      expect(lf.migration.statements[0]).toMatchObject({
+        kind: "create_index",
+        unique: false,
+        indexName: "idx_a",
+        tableSchema: "public",
+        tableName: "items",
+        method: "btree",
+        columns: [{ column: "created_at", direction: "desc", nulls: "last" }],
+        predicate: { kind: "null_test", column: "deleted_at", operator: "is_null" },
+      });
+    }
+
+    const crlf = parseMigrationSql(
+      "049_crlf.sql",
+      "-- migration: no-transaction\r\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_u ON items (a, b DESC) WHERE a IS NOT NULL AND b IS NULL;\r\n",
+    );
+    expect(crlf.ok).toBe(true);
+    if (crlf.ok && crlf.migration.mode === "no-transaction") {
+      expect(crlf.migration.statements[0]).toMatchObject({
+        kind: "create_index",
+        unique: true,
+        columns: [
+          { column: "a", direction: "asc", nulls: "last" },
+          { column: "b", direction: "desc", nulls: "first" },
+        ],
+        predicate: {
+          kind: "and",
+          clauses: [
+            { kind: "null_test", column: "a", operator: "is_not_null" },
+            { kind: "null_test", column: "b", operator: "is_null" },
+          ],
+        },
+      });
+    }
+
+    const bom = parseMigrationSql(
+      "049_bom.sql",
+      "\uFEFF-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON items (a);\n",
+    );
+    expect(bom.ok).toBe(false);
+    if (!bom.ok) expect(bom.diagnostics[0]?.kind).toBe("invalid_migration_directive");
+
+    for (const [name, sql] of [
+      ["unknown", "-- migration: unknown-mode\nCREATE TABLE t (id int);"],
+      [
+        "leading-space",
+        " -- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (id);",
+      ],
+      [
+        "trailing-text",
+        "-- migration: no-transaction extra\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (id);",
+      ],
+      [
+        "line-two",
+        "\n-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (id);",
+      ],
+      [
+        "duplicate",
+        "-- migration: no-transaction\n-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (id);",
+      ],
+      [
+        "block-comment",
+        "/* migration: no-transaction */\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (id);",
+      ],
+    ] as const) {
+      const res = parseMigrationSql(`049_${name}.sql`, sql);
+      expect({ name, ok: res.ok }).toEqual({ name, ok: false });
+      if (!res.ok) {
+        expect({ name, kind: res.diagnostics[0]?.kind }).toEqual({
+          name,
+          kind: "invalid_migration_directive",
+        });
+      }
+    }
+
+    expect(parseMigrationSql("049_empty.sql", "   \n-- comment only\n").ok).toBe(false);
+    expect(
+      parseMigrationSql("049_empty_notx.sql", "-- migration: no-transaction\n-- only comment\n").ok,
+    ).toBe(false);
+  });
+
+  it("handles SQL lexical boundaries and rejects unterminated constructs", async () => {
+    const { parseMigrationSql, tokenizeSql } = await import("../src/db/migrationSql.ts");
+
+    const lexComplex = parseMigrationSql(
+      "049_lex.sql",
+      `CREATE TABLE "semi;table" (
+  id bigint PRIMARY KEY,
+  note text DEFAULT 'a; ''b''; -- not a comment'
+);
+/* outer /* nested ; comment */ still comment ; */
+INSERT INTO "semi;table" (id, note) VALUES (1, E'esc\\';still string'), (2, $tag$body; -- migration: no-transaction $tag$);
+CREATE INDEX "semi;idx" ON "semi;table" (id);`,
+    );
+    expect(lexComplex.ok).toBe(true);
+    if (lexComplex.ok && lexComplex.migration.mode === "transactional") {
+      expect(lexComplex.migration.statementCount).toBe(3);
+    }
+
+    expect(tokenizeSql("/* outer /* inner */").ok).toBe(false);
+    expect(tokenizeSql("SELECT 'unterminated").ok).toBe(false);
+    expect(tokenizeSql("SELECT E'unterminated\\'").ok).toBe(false);
+    expect(tokenizeSql('SELECT "unterminated').ok).toBe(false);
+    expect(tokenizeSql('SELECT ""').ok).toBe(false);
+    expect(tokenizeSql("SELECT $tag$unterminated").ok).toBe(false);
+  });
+
+  it("rejects unsupported concurrent syntax, duplicates, conflicts, and partial files", async () => {
+    const { parseMigrationSql } = await import("../src/db/migrationSql.ts");
+
+    const invalidCases: Array<[string, string]> = [
+      [
+        "missing-concurrently",
+        "-- migration: no-transaction\nCREATE INDEX IF NOT EXISTS idx ON t (a);",
+      ],
+      [
+        "missing-if-not-exists",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY idx ON t (a);",
+      ],
+      [
+        "unnamed",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS ON t (a);",
+      ],
+      [
+        "schema-on-index",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS public.idx ON public.t (a);",
+      ],
+      [
+        "on-only",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON ONLY public.t (a);",
+      ],
+      [
+        "expression",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t ((lower(a)));",
+      ],
+      [
+        "func-key",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (lower(a));",
+      ],
+      [
+        "opclass",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a text_pattern_ops);",
+      ],
+      [
+        "gin",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t USING gin (a);",
+      ],
+      [
+        "include",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a) INCLUDE (b);",
+      ],
+      [
+        "with-opt",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a) WITH (fillfactor = 80);",
+      ],
+      [
+        "nulls-not-distinct",
+        "-- migration: no-transaction\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a) NULLS NOT DISTINCT;",
+      ],
+      [
+        "where-eq",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a) WHERE status = 'open';",
+      ],
+      [
+        "where-or",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a) WHERE a IS NOT NULL OR b IS NULL;",
+      ],
+      ["drop-no-concurrently", "-- migration: no-transaction\nDROP INDEX IF EXISTS idx;"],
+      ["drop-no-if-exists", "-- migration: no-transaction\nDROP INDEX CONCURRENTLY idx;"],
+      ["drop-multi", "-- migration: no-transaction\nDROP INDEX CONCURRENTLY IF EXISTS idx1, idx2;"],
+      [
+        "drop-cascade",
+        "-- migration: no-transaction\nDROP INDEX CONCURRENTLY IF EXISTS idx CASCADE;",
+      ],
+      ["session-set", "-- migration: no-transaction\nSET statement_timeout = 0;"],
+      [
+        "tx-begin",
+        "-- migration: no-transaction\nBEGIN;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a);",
+      ],
+      ["alter-table", "-- migration: no-transaction\nALTER TABLE t ADD COLUMN x int;"],
+      [
+        "duplicate-create",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a);\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (b);",
+      ],
+      [
+        "drop-and-recreate",
+        "-- migration: no-transaction\nDROP INDEX CONCURRENTLY IF EXISTS public.idx;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON public.t (a);",
+      ],
+      [
+        "valid-then-invalid",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ok ON t (a);\nALTER TABLE t ADD COLUMN bad int;",
+      ],
+    ];
+
+    for (const [label, sql] of invalidCases) {
+      const res = parseMigrationSql(`049_${label}.sql`, sql);
+      expect({ label, ok: res.ok }).toEqual({ label, ok: false });
+    }
+
+    const validDrop = parseMigrationSql(
+      "049_drop_ok.sql",
+      "-- migration: no-transaction\nDROP INDEX CONCURRENTLY IF EXISTS public.old_idx;\n",
+    );
+    expect(validDrop.ok).toBe(true);
+    if (validDrop.ok && validDrop.migration.mode === "no-transaction") {
+      expect(validDrop.migration.statements).toEqual([
+        expect.objectContaining({
+          kind: "drop_index",
+          indexSchema: "public",
+          indexName: "old_idx",
+        }),
+      ]);
+    }
+  });
+});

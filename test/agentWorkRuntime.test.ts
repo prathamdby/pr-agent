@@ -393,3 +393,329 @@ describe("agent work runtime boot", () => {
     expect(attempts).toBe(1);
   });
 });
+
+describe("pinned advisory sessions and timeout scoping", () => {
+  beforeEach(resetMocks);
+
+  it("polls non-blockingly, releases unacquired clients before sleeping, and unlocks cleanly", async () => {
+    const { withAdvisoryLock } = await import("../src/db/concurrentIndex.ts");
+    const events: string[] = [];
+    const delays: number[] = [];
+    let clock = 0;
+    let lockCalls = 0;
+    const releases: Array<boolean | undefined> = [];
+
+    const pool = {
+      connect: vi.fn(async () => {
+        events.push("connect");
+        return {
+          query: vi.fn(async (sql: string) => {
+            if (sql.includes("pg_try_advisory_lock")) {
+              lockCalls += 1;
+              events.push(`try:${lockCalls}`);
+              return { rows: [{ locked: lockCalls === 3 }] };
+            }
+            if (sql.includes("pg_advisory_unlock")) {
+              events.push("unlock");
+              return { rows: [{ unlocked: true }] };
+            }
+            throw new Error(`unexpected query: ${sql}`);
+          }),
+          release: vi.fn((destroy?: boolean) => {
+            releases.push(destroy);
+            events.push(`release:${destroy === true ? "destroy" : "return"}`);
+          }),
+        };
+      }),
+    } as unknown as import("pg").Pool;
+
+    const waits: number[] = [];
+    const result = await withAdvisoryLock(
+      pool,
+      {
+        lockKey: 4_785_219,
+        waitTimeoutMs: 300_000,
+        pollBaseMs: 250,
+        pollMaxMs: 2_000,
+        now: () => clock,
+        sleep: async (ms) => {
+          events.push(`sleep:${ms}`);
+          delays.push(ms);
+          clock += ms;
+        },
+        onLockWait: ({ attempt }) => {
+          waits.push(attempt);
+        },
+      },
+      async () => {
+        events.push("body");
+        return "done";
+      },
+    );
+
+    expect(result).toBe("done");
+    expect(delays).toEqual([250, 500]);
+    expect(waits).toEqual([1, 2]);
+    expect(releases).toEqual([undefined, undefined, undefined]);
+    expect(events).toEqual([
+      "connect",
+      "try:1",
+      "release:return",
+      "sleep:250",
+      "connect",
+      "try:2",
+      "release:return",
+      "sleep:500",
+      "connect",
+      "try:3",
+      "body",
+      "unlock",
+      "release:return",
+    ]);
+  });
+
+  it("times out after the 5-minute deadline with capped backoff", async () => {
+    const { withAdvisoryLock } = await import("../src/db/concurrentIndex.ts");
+    let clock = 0;
+    const delays: number[] = [];
+    let activeClients = 0;
+
+    const pool = {
+      connect: vi.fn(async () => {
+        activeClients += 1;
+        return {
+          query: vi.fn(async () => ({ rows: [{ locked: false }] })),
+          release: vi.fn(() => {
+            activeClients -= 1;
+          }),
+        };
+      }),
+    } as unknown as import("pg").Pool;
+
+    await expect(
+      withAdvisoryLock(
+        pool,
+        {
+          lockKey: 4_785_219,
+          waitTimeoutMs: 300_000,
+          pollBaseMs: 250,
+          pollMaxMs: 2_000,
+          now: () => clock,
+          sleep: async (ms) => {
+            expect(activeClients).toBe(0);
+            delays.push(ms);
+            clock += ms;
+          },
+        },
+        async () => "never",
+      ),
+    ).rejects.toMatchObject({ code: "db.advisory_lock_timeout" });
+
+    expect(delays.slice(0, 5)).toEqual([250, 500, 1_000, 2_000, 2_000]);
+    expect(clock).toBe(300_000);
+    expect(activeClients).toBe(0);
+  });
+
+  it("unlocks and rejects a late advisory acquisition past the deadline", async () => {
+    const { withAdvisoryLock } = await import("../src/db/concurrentIndex.ts");
+    let clock = 0;
+    const queries: string[] = [];
+    const release = vi.fn();
+
+    const pool = {
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string) => {
+          queries.push(sql);
+          if (sql.includes("pg_try_advisory_lock")) {
+            clock = 300_005;
+            return { rows: [{ locked: true }] };
+          }
+          return { rows: [{ unlocked: true }] };
+        }),
+        release,
+      })),
+    } as unknown as import("pg").Pool;
+
+    await expect(
+      withAdvisoryLock(
+        pool,
+        {
+          lockKey: 4_785_219,
+          waitTimeoutMs: 300_000,
+          now: () => clock,
+        },
+        async () => "never",
+      ),
+    ).rejects.toMatchObject({ code: "db.advisory_lock_timeout" });
+
+    expect(queries.some((q) => q.includes("pg_advisory_unlock"))).toBe(true);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledWith(undefined);
+  });
+
+  it("destroys the client on uncertain acquisition failure, false unlock, or unlock error", async () => {
+    const { withAdvisoryLock } = await import("../src/db/concurrentIndex.ts");
+
+    const releaseUncertain = vi.fn();
+    const uncertainPool = {
+      connect: vi.fn(async () => ({
+        query: vi.fn(async () => {
+          throw new Error("socket reset during try lock");
+        }),
+        release: releaseUncertain,
+      })),
+    } as unknown as import("pg").Pool;
+    await expect(
+      withAdvisoryLock(uncertainPool, { lockKey: 1 }, async () => undefined),
+    ).rejects.toThrow("socket reset during try lock");
+    expect(releaseUncertain).toHaveBeenCalledTimes(1);
+    expect(releaseUncertain).toHaveBeenCalledWith(true);
+
+    const releaseFalseUnlock = vi.fn();
+    const falseUnlockPool = {
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string) =>
+          sql.includes("pg_try_advisory_lock")
+            ? { rows: [{ locked: true }] }
+            : { rows: [{ unlocked: false }] },
+        ),
+        release: releaseFalseUnlock,
+      })),
+    } as unknown as import("pg").Pool;
+    await expect(
+      withAdvisoryLock(falseUnlockPool, { lockKey: 1 }, async () => "ok"),
+    ).rejects.toMatchObject({ code: "db.advisory_unlock_failed" });
+    expect(releaseFalseUnlock).toHaveBeenCalledTimes(1);
+    expect(releaseFalseUnlock).toHaveBeenCalledWith(true);
+
+    const releaseUnlockErr = vi.fn();
+    const primaryErr = new Error("primary failure");
+    const unlockErrPool = {
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string) => {
+          if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+          throw new Error("unlock failed");
+        }),
+        release: releaseUnlockErr,
+      })),
+    } as unknown as import("pg").Pool;
+    await expect(
+      withAdvisoryLock(unlockErrPool, { lockKey: 1 }, async () => {
+        throw primaryErr;
+      }),
+    ).rejects.toBe(primaryErr);
+    expect(releaseUnlockErr).toHaveBeenCalledTimes(1);
+    expect(releaseUnlockErr).toHaveBeenCalledWith(true);
+    expect(runtimeMocks.warnings).toContain("postgres_session_cleanup_failed");
+  });
+
+  it("captures and restores non-default timeouts and poisons the session if restoration fails", async () => {
+    const { withAdvisoryLock, withSessionTimeouts } = await import("../src/db/concurrentIndex.ts");
+    const setConfigCalls: Array<unknown[]> = [];
+    const releaseOk = vi.fn();
+
+    const poolOk = {
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string, values?: unknown[]) => {
+          if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+          if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+          if (sql.includes("current_setting")) {
+            return { rows: [{ statement_timeout: "45s", lock_timeout: "3s" }] };
+          }
+          if (sql.includes("set_config")) {
+            setConfigCalls.push(values ?? []);
+            return { rows: [] };
+          }
+          return { rows: [] };
+        }),
+        release: releaseOk,
+      })),
+    } as unknown as import("pg").Pool;
+
+    await withAdvisoryLock(poolOk, { lockKey: 42 }, async (client, session) => {
+      await withSessionTimeouts(
+        client,
+        session,
+        { statementTimeoutMs: 0, lockTimeoutMs: 10_000 },
+        async () => undefined,
+      );
+    });
+    expect(setConfigCalls).toEqual([
+      ["0", "10000ms"],
+      ["45s", "3s"],
+    ]);
+    expect(releaseOk).toHaveBeenCalledTimes(1);
+    expect(releaseOk).toHaveBeenCalledWith(undefined);
+
+    const releaseFailedRestore = vi.fn();
+    let setConfigCount = 0;
+    const poolRestoreFail = {
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string) => {
+          if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+          if (sql.includes("current_setting")) {
+            return { rows: [{ statement_timeout: "45s", lock_timeout: "3s" }] };
+          }
+          if (sql.includes("set_config")) {
+            setConfigCount += 1;
+            if (setConfigCount === 2) throw new Error("restore failed");
+            return { rows: [] };
+          }
+          return { rows: [] };
+        }),
+        release: releaseFailedRestore,
+      })),
+    } as unknown as import("pg").Pool;
+
+    await expect(
+      withAdvisoryLock(poolRestoreFail, { lockKey: 42 }, async (client, session) => {
+        await withSessionTimeouts(
+          client,
+          session,
+          { statementTimeoutMs: 0, lockTimeoutMs: 10_000 },
+          async () => undefined,
+        );
+      }),
+    ).rejects.toThrow("restore failed");
+    expect(releaseFailedRestore).toHaveBeenCalledTimes(1);
+    expect(releaseFailedRestore).toHaveBeenCalledWith(true);
+  });
+
+  it("preserves the original migration error and destroys the client when ROLLBACK fails", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const actualMigrations =
+      await vi.importActual<typeof import("../src/db/migrations.ts")>("../src/db/migrations.ts");
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-mig-rollback-"));
+    try {
+      fs.writeFileSync(path.join(dir, "049_fail_tx.sql"), "CREATE TABLE broken_tx (id int);\n");
+      const sqlError = Object.assign(new Error("syntax boom"), { code: "42601" });
+      const release = vi.fn();
+      const pool = {
+        connect: vi.fn(async () => ({
+          query: vi.fn(async (sql: string) => {
+            if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+            if (sql.includes("CREATE TABLE IF NOT EXISTS schema_migrations")) return { rows: [] };
+            if (sql.includes("SELECT version FROM schema_migrations")) return { rows: [] };
+            if (sql === "BEGIN") return { rows: [] };
+            if (sql.includes("CREATE TABLE broken_tx")) throw sqlError;
+            if (sql === "ROLLBACK") throw new Error("rollback connection dead");
+            return { rows: [] };
+          }),
+          release,
+        })),
+      } as unknown as import("pg").Pool;
+
+      await expect(actualMigrations.runMigrations(pool, { migrationsDir: dir })).rejects.toBe(
+        sqlError,
+      );
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(true);
+      expect(runtimeMocks.warnings).toContain("postgres_session_cleanup_failed");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

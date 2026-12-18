@@ -729,20 +729,26 @@ idle-in-transaction limits. Its locks use NOWAIT; contention or protected-query
 cancellation leaves the candidate unchanged for a later pass. These private
 limits do not change the pool defaults below or add an environment setting.
 
-| Symbol                                    | Default | Role                                                                                                           |
-| ----------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------- |
-| `POSTGRES_POOL_MAX`                       | 10      | app pool size                                                                                                  |
-| `PG_BOSS_POOL_MAX_WEB`                    | 4       | pg-boss pool size for `ROLE=web`                                                                               |
-| `PG_BOSS_POOL_MAX_WORKER`                 | 8       | pg-boss pool size for `ROLE=worker`                                                                            |
-| `POSTGRES_IDLE_TIMEOUT_MS`                | 30000   | idle client reap                                                                                               |
-| `POSTGRES_CONNECTION_TIMEOUT_MS`          | 5000    | connect timeout                                                                                                |
-| `POSTGRES_STATEMENT_TIMEOUT_MS`           | 60000   | per-statement timeout                                                                                          |
-| `POSTGRES_KEEPALIVE_INITIAL_DELAY_MS`     | 10000   | TCP keepalive initial delay                                                                                    |
-| `POSTGRES_LOCK_TIMEOUT_MS`                | 10000   | per-statement lock acquisition timeout                                                                         |
-| `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS` | 60000   | idle-in-transaction session timeout                                                                            |
-| `PG_BOSS_EVENT_LOG_WINDOW_MS`             | 60000   | one pg-boss error/warning log per key per window; repeats are counted                                          |
-| `SHUTDOWN_SETTLE_TIMEOUT_MS`              | 5000    | wait for in-flight queue handlers after pg-boss drain; also the extra durable-work-only window that follows it |
-| `ANALYTICS_SHUTDOWN_TIMEOUT_MS`           | 5000    | PostHog flush bound during shutdown; on the worker it runs concurrently with the durable dispatch window       |
+| Symbol                                           | Default | Role                                                                                                           |
+| ------------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------- |
+| `POSTGRES_POOL_MAX`                              | 10      | app pool size                                                                                                  |
+| `PG_BOSS_POOL_MAX_WEB`                           | 4       | pg-boss pool size for `ROLE=web`                                                                               |
+| `PG_BOSS_POOL_MAX_WORKER`                        | 8       | pg-boss pool size for `ROLE=worker`                                                                            |
+| `POSTGRES_IDLE_TIMEOUT_MS`                       | 30000   | idle client reap                                                                                               |
+| `POSTGRES_CONNECTION_TIMEOUT_MS`                 | 5000    | connect timeout                                                                                                |
+| `POSTGRES_STATEMENT_TIMEOUT_MS`                  | 60000   | per-statement timeout                                                                                          |
+| `POSTGRES_KEEPALIVE_INITIAL_DELAY_MS`            | 10000   | TCP keepalive initial delay                                                                                    |
+| `POSTGRES_LOCK_TIMEOUT_MS`                       | 10000   | per-statement lock acquisition timeout                                                                         |
+| `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS`        | 60000   | idle-in-transaction session timeout                                                                            |
+| `POSTGRES_MIGRATION_LOCK_WAIT_TIMEOUT_MS`        | 300000  | non-blocking advisory-lock acquisition deadline for startup schema migrations                                  |
+| `POSTGRES_ADVISORY_LOCK_POLL_BASE_MS`            | 250     | initial backoff between non-blocking `pg_try_advisory_lock` probes outside transactions                        |
+| `POSTGRES_ADVISORY_LOCK_POLL_MAX_MS`             | 2000    | maximum backoff between `pg_try_advisory_lock` probes                                                          |
+| `POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS` | 0       | session `statement_timeout` during concurrent index creation, removal, and invalid-index recovery (disabled)   |
+| `POSTGRES_INDEX_CLEANUP_TIMEOUT_MS`              | 10000   | bounded `statement_timeout` for best-effort cleanup after a failed concurrent index build                      |
+| `POSTGRES_METADATA_LOCK_TIMEOUT_MS`              | 2000    | bounded `lock_timeout` for best-effort failed-build cleanup                                                    |
+| `PG_BOSS_EVENT_LOG_WINDOW_MS`                    | 60000   | one pg-boss error/warning log per key per window; repeats are counted                                          |
+| `SHUTDOWN_SETTLE_TIMEOUT_MS`                     | 5000    | wait for in-flight queue handlers after pg-boss drain; also the extra durable-work-only window that follows it |
+| `ANALYTICS_SHUTDOWN_TIMEOUT_MS`                  | 5000    | PostHog flush bound during shutdown; on the worker it runs concurrently with the durable dispatch window       |
 
 ### Other
 
@@ -750,22 +756,22 @@ The `SLASH_*` rows below live in `src/agentWork/intake/slashIntake.ts`.
 The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
 `src/db/migrations.ts`. Both are private owner settings, not barrel exports.
 
-| Symbol                                              | Role                                                          |
-| --------------------------------------------------- | ------------------------------------------------------------- |
-| `MAX_LOG_MESSAGE_LEN`                               | 2000                                                          |
-| `MAX_LOG_REDACTION_SCAN_LEN`                        | 8000                                                          |
-| `SLASH_HELP_BODY`                                   | `/help` text                                                  |
-| `SLASH_CANCEL_NONE_BODY` / `SLASH_CANCEL_DONE_BODY` | `/cancel` ack replies when no review is active / after cancel |
-| `SLASH_REVIEW_ALREADY_IN_PROGRESS_BODY`             | `/review` ack reply when a run is already active              |
-| `SLASH_VERIFY_ALREADY_IN_PROGRESS_BODY`             | `/verify` ack reply when a run is already active              |
-| `SLASH_REVIEW_FORCE_RESTARTED_BODY`                 | `/review force` ack reply after a force restart               |
-| `MIGRATIONS_DIR_NAME`                               | `migrations`                                                  |
-| `MIGRATION_ADVISORY_LOCK_KEY`                       | runMigrations cross-process lock                              |
-| `GITHUB_WEBHOOK_RESPONSE_MARGIN_MS`                 | 2000ms margin before GitHub's webhook timeout                 |
-| `WEBHOOK_MAX_BODY_BYTES`                            | 25000000 (GitHub payload cap)                                 |
-| `WEBHOOK_TIMEOUT_MS`                                | 10000 (intake 503 budget)                                     |
-| `LOG_MAX_WIDE_EVENTS`                               | 128                                                           |
-| `HEALTH_DB_PING_TIMEOUT_MS`                         | 2000 (`/ready` Postgres ping budget)                          |
+| Symbol                                              | Role                                                                            |
+| --------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `MAX_LOG_MESSAGE_LEN`                               | 2000                                                                            |
+| `MAX_LOG_REDACTION_SCAN_LEN`                        | 8000                                                                            |
+| `SLASH_HELP_BODY`                                   | `/help` text                                                                    |
+| `SLASH_CANCEL_NONE_BODY` / `SLASH_CANCEL_DONE_BODY` | `/cancel` ack replies when no review is active / after cancel                   |
+| `SLASH_REVIEW_ALREADY_IN_PROGRESS_BODY`             | `/review` ack reply when a run is already active                                |
+| `SLASH_VERIFY_ALREADY_IN_PROGRESS_BODY`             | `/verify` ack reply when a run is already active                                |
+| `SLASH_REVIEW_FORCE_RESTARTED_BODY`                 | `/review force` ack reply after a force restart                                 |
+| `MIGRATIONS_DIR_NAME`                               | `migrations`                                                                    |
+| `MIGRATION_ADVISORY_LOCK_KEY`                       | runMigrations cross-process lock (`4785219`, polled via `pg_try_advisory_lock`) |
+| `GITHUB_WEBHOOK_RESPONSE_MARGIN_MS`                 | 2000ms margin before GitHub's webhook timeout                                   |
+| `WEBHOOK_MAX_BODY_BYTES`                            | 25000000 (GitHub payload cap)                                                   |
+| `WEBHOOK_TIMEOUT_MS`                                | 10000 (intake 503 budget)                                                       |
+| `LOG_MAX_WIDE_EVENTS`                               | 128                                                                             |
+| `HEALTH_DB_PING_TIMEOUT_MS`                         | 2000 (`/ready` Postgres ping budget)                                            |
 
 Prompt prose lives in `src/prompts/` (`shared.ts`, `orchestratorPrompt.ts`, `specialistPrompts.ts`, `featurePrompts.ts`).
 

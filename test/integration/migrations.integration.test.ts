@@ -1,9 +1,10 @@
 import { createPublishContext } from "../../src/agentWork/publishOnce.ts";
 import { randomUUID } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import { Pool } from "pg";
 import { REPORT_OBSTACLE_NAME } from "../../src/agent/feedback/reportObstacle.ts";
@@ -16,6 +17,7 @@ import { persistOperationIntent } from "../../src/agentWork/operationIntentRepos
 import { runMigrations } from "../../src/db/migrations.ts";
 import { ciCheckFactStorageKey, type CiCheckFact } from "../../src/review/ci.ts";
 import { hasDatabase, integrationPool } from "./db.ts";
+import { connectionStringForDatabase, quoteDatabaseIdent } from "./workerDatabases.ts";
 
 const MIGRATIONS_DIR = join(import.meta.dirname, "../../migrations");
 
@@ -908,5 +910,574 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
       await pool.query("DELETE FROM agent_feedback WHERE work_item_id = $1", [id]);
       await pool.query("DELETE FROM agent_work_items WHERE id = $1", [id]);
     }
+  });
+});
+
+async function withDisposableDatabase<T>(
+  suffix: string,
+  fn: (connectionString: string, dbName: string) => Promise<T>,
+): Promise<T> {
+  const baseUrl = process.env.DATABASE_URL;
+  if (!baseUrl) throw new Error("DATABASE_URL is required");
+  const token = randomUUID().replaceAll("-", "").slice(0, 10);
+  const dbName = `pr_agent_mig_${suffix}_${token}`.slice(0, 60);
+  const adminPool = new Pool({ connectionString: baseUrl, max: 1 });
+  const quoted = quoteDatabaseIdent(dbName);
+  try {
+    await adminPool.query(`CREATE DATABASE ${quoted}`);
+    const dbUrl = connectionStringForDatabase(baseUrl, dbName);
+    return await fn(dbUrl, dbName);
+  } finally {
+    await adminPool.query(`DROP DATABASE IF EXISTS ${quoted} WITH (FORCE)`).catch(() => undefined);
+    await adminPool.end();
+  }
+}
+
+function productionTimeoutPool(connectionString: string, max = 4): Pool {
+  const pool = new Pool({
+    connectionString,
+    max,
+    connectionTimeoutMillis: 5_000,
+    statement_timeout: 60_000,
+    lock_timeout: 10_000,
+    idle_in_transaction_session_timeout: 60_000,
+  });
+  pool.on("error", () => undefined);
+  return pool;
+}
+
+function createFixtureDir(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "pr-agent-mig-fixture-"));
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(dir, name), content);
+  }
+  return dir;
+}
+
+describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () => {
+  it("applies fresh historical migrations, skips recorded versions, and upgrades partial historical state transactionally", async () => {
+    await withDisposableDatabase("hist", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl);
+      try {
+        await runMigrations(dbPool);
+        const appliedFirst = await dbPool.query<{ version: string }>(
+          "SELECT version FROM schema_migrations ORDER BY version",
+        );
+        expect(appliedFirst.rows.map((r) => r.version)).toEqual(EXPECTED_MIGRATIONS);
+
+        const beforeTimestamps = await dbPool.query<{ version: string; applied_at: Date }>(
+          "SELECT version, applied_at FROM schema_migrations ORDER BY version",
+        );
+        await runMigrations(dbPool);
+        const afterTimestamps = await dbPool.query<{ version: string; applied_at: Date }>(
+          "SELECT version, applied_at FROM schema_migrations ORDER BY version",
+        );
+        expect(afterTimestamps.rows).toEqual(beforeTimestamps.rows);
+      } finally {
+        await dbPool.end();
+      }
+    });
+
+    await withDisposableDatabase("partial", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl);
+      const partialDir = mkdtempSync(join(tmpdir(), "pr-agent-mig-partial-"));
+      try {
+        for (const name of EXPECTED_MIGRATIONS.slice(0, -1)) {
+          writeFileSync(join(partialDir, name), await readFile(join(MIGRATIONS_DIR, name), "utf8"));
+        }
+        await runMigrations(dbPool, { migrationsDir: partialDir });
+        expect(
+          (await dbPool.query("SELECT to_regclass('work_output_artifacts') AS rel")).rows[0]?.rel,
+        ).toBeNull();
+
+        await runMigrations(dbPool);
+        expect(
+          (await dbPool.query("SELECT to_regclass('work_output_artifacts') AS rel")).rows[0]?.rel,
+        ).toBe("work_output_artifacts");
+        const count = await dbPool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM schema_migrations",
+        );
+        expect(count.rows[0]?.n).toBe(EXPECTED_MIGRATIONS.length);
+      } finally {
+        rmSync(partialDir, { recursive: true, force: true });
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("rolls back both schema changes and version record when a transactional migration fails", async () => {
+    await withDisposableDatabase("txfail", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl);
+      const dir = createFixtureDir({
+        "049_tx_rollback.sql":
+          "CREATE TABLE tx_rollback_probe (id bigint PRIMARY KEY);\nSELECT 1 / 0;\n",
+      });
+      try {
+        await expect(runMigrations(dbPool, { migrationsDir: dir })).rejects.toMatchObject({
+          code: "22012",
+        });
+        expect(
+          (await dbPool.query("SELECT to_regclass('tx_rollback_probe') AS rel")).rows[0]?.rel,
+        ).toBeNull();
+        expect(
+          (
+            await dbPool.query("SELECT version FROM schema_migrations WHERE version = $1", [
+              "049_tx_rollback.sql",
+            ])
+          ).rows,
+        ).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("validates before execution, resumes partial files, reconciles interrupted version inserts, and works on max:1 pools", async () => {
+    await withDisposableDatabase("notx", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl, 1);
+      const setupDir = createFixtureDir({
+        "049_create_items.sql":
+          "CREATE TABLE fixture_items (id bigint PRIMARY KEY, code text, created_at timestamptz);\n",
+      });
+      const invalidSecondDir = createFixtureDir({
+        "050_invalid_second.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS fixture_items_created_idx ON fixture_items (created_at);",
+          "ALTER TABLE fixture_items ADD COLUMN forbidden text;",
+        ].join("\n"),
+      });
+      const multiDir = createFixtureDir({
+        "050_multi_concurrent.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS fixture_items_created_idx ON fixture_items (created_at DESC NULLS LAST);",
+          "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS fixture_items_code_uidx ON fixture_items (code) WHERE code IS NOT NULL;",
+        ].join("\n"),
+      });
+      try {
+        await runMigrations(dbPool, { migrationsDir: setupDir });
+        await dbPool.query(
+          "INSERT INTO fixture_items (id, code, created_at) VALUES (1, 'dup', now()), (2, 'dup', now())",
+        );
+
+        await expect(
+          runMigrations(dbPool, { migrationsDir: invalidSecondDir }),
+        ).rejects.toMatchObject({ code: "db.migration_statement_disallowed" });
+        expect(
+          (await dbPool.query("SELECT to_regclass('fixture_items_created_idx') AS rel")).rows[0]
+            ?.rel,
+        ).toBeNull();
+
+        await expect(runMigrations(dbPool, { migrationsDir: multiDir })).rejects.toMatchObject({
+          code: "23505",
+        });
+        const survived = await dbPool.query<{ oid: string; indisvalid: boolean }>(
+          `SELECT c.oid::text AS oid, i.indisvalid
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname = 'fixture_items_created_idx'`,
+        );
+        expect(survived.rows).toEqual([{ oid: expect.any(String), indisvalid: true }]);
+        const survivedOid = survived.rows[0]?.oid;
+        expect(
+          (await dbPool.query("SELECT to_regclass('fixture_items_code_uidx') AS rel")).rows[0]?.rel,
+        ).toBeNull();
+        expect(
+          (
+            await dbPool.query("SELECT version FROM schema_migrations WHERE version = $1", [
+              "050_multi_concurrent.sql",
+            ])
+          ).rows,
+        ).toEqual([]);
+
+        await dbPool.query("DELETE FROM fixture_items WHERE id = 2");
+        await runMigrations(dbPool, { migrationsDir: multiDir });
+
+        const afterResume = await dbPool.query<{
+          relname: string;
+          oid: string;
+          indisvalid: boolean;
+          indisready: boolean;
+          indislive: boolean;
+        }>(
+          `SELECT c.relname, c.oid::text AS oid, i.indisvalid, i.indisready, i.indislive
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname IN ('fixture_items_created_idx', 'fixture_items_code_uidx')
+            ORDER BY c.relname`,
+        );
+        expect(afterResume.rows).toEqual([
+          {
+            relname: "fixture_items_code_uidx",
+            oid: expect.any(String),
+            indisvalid: true,
+            indisready: true,
+            indislive: true,
+          },
+          {
+            relname: "fixture_items_created_idx",
+            oid: survivedOid,
+            indisvalid: true,
+            indisready: true,
+            indislive: true,
+          },
+        ]);
+        const uniqueOid = afterResume.rows[0]?.oid;
+
+        await dbPool.query("DELETE FROM schema_migrations WHERE version = $1", [
+          "050_multi_concurrent.sql",
+        ]);
+        await runMigrations(dbPool, { migrationsDir: multiDir });
+
+        const afterReconcile = await dbPool.query<{ relname: string; oid: string }>(
+          `SELECT c.relname, c.oid::text AS oid
+             FROM pg_class c
+            WHERE c.relname IN ('fixture_items_created_idx', 'fixture_items_code_uidx')
+            ORDER BY c.relname`,
+        );
+        expect(afterReconcile.rows).toEqual([
+          { relname: "fixture_items_code_uidx", oid: uniqueOid },
+          { relname: "fixture_items_created_idx", oid: survivedOid },
+        ]);
+        expect(
+          (
+            await dbPool.query("SELECT version FROM schema_migrations WHERE version = $1", [
+              "050_multi_concurrent.sql",
+            ])
+          ).rows,
+        ).toHaveLength(1);
+
+        const client = await dbPool.connect();
+        try {
+          const settings = await client.query<{
+            statement_timeout: string;
+            lock_timeout: string;
+          }>(
+            "SELECT current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout",
+          );
+          expect(settings.rows[0]).toEqual({
+            statement_timeout: "1min",
+            lock_timeout: "10s",
+          });
+          const advisoryLocks = await client.query<{ count: number }>(
+            "SELECT count(*)::int AS count FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'",
+          );
+          expect(advisoryLocks.rows[0]?.count).toBe(0);
+        } finally {
+          client.release();
+        }
+      } finally {
+        rmSync(setupDir, { recursive: true, force: true });
+        rmSync(invalidSecondDir, { recursive: true, force: true });
+        rmSync(multiDir, { recursive: true, force: true });
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("recovers genuine invalid residue, rejects mismatches/protected drops, and supports idempotent concurrent drops", async () => {
+    await withDisposableDatabase("recover", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl);
+      const recoverDir = createFixtureDir({
+        "049_unique_code.sql": [
+          "-- migration: no-transaction",
+          "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS items_code_uidx ON items (code);",
+        ].join("\n"),
+      });
+      const mismatchIndexDir = createFixtureDir({
+        "050_mismatch_idx.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS items_wrong_idx ON items (code);",
+        ].join("\n"),
+      });
+      const mismatchTableDir = createFixtureDir({
+        "051_mismatch_rel.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS colliding_table ON items (code);",
+        ].join("\n"),
+      });
+      const dropDir = createFixtureDir({
+        "052_drop_idx.sql": [
+          "-- migration: no-transaction",
+          "DROP INDEX CONCURRENTLY IF EXISTS public.items_code_uidx;",
+        ].join("\n"),
+      });
+      const dropProtectedDir = createFixtureDir({
+        "053_drop_pk.sql": [
+          "-- migration: no-transaction",
+          "DROP INDEX CONCURRENTLY IF EXISTS public.items_pkey;",
+        ].join("\n"),
+      });
+      try {
+        await dbPool.query("CREATE TABLE items (id bigint PRIMARY KEY, code text, other text)");
+        await dbPool.query("CREATE TABLE colliding_table (id int)");
+        await dbPool.query("CREATE INDEX items_wrong_idx ON items (other)");
+        await dbPool.query("INSERT INTO items (id, code) VALUES (1, 'dup'), (2, 'dup')");
+
+        await expect(
+          dbPool.query("CREATE UNIQUE INDEX CONCURRENTLY items_code_uidx ON items (code)"),
+        ).rejects.toMatchObject({ code: "23505" });
+        const invalidRow = await dbPool.query<{ oid: string; indisvalid: boolean }>(
+          `SELECT c.oid::text AS oid, i.indisvalid
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname = 'items_code_uidx'`,
+        );
+        expect(invalidRow.rows).toEqual([{ oid: expect.any(String), indisvalid: false }]);
+        const invalidOid = invalidRow.rows[0]?.oid;
+
+        await dbPool.query("DELETE FROM items WHERE id = 2");
+        await runMigrations(dbPool, { migrationsDir: recoverDir });
+
+        const recovered = await dbPool.query<{
+          oid: string;
+          indisvalid: boolean;
+          indisready: boolean;
+          indislive: boolean;
+        }>(
+          `SELECT c.oid::text AS oid, i.indisvalid, i.indisready, i.indislive
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname = 'items_code_uidx'`,
+        );
+        expect(recovered.rows).toEqual([
+          {
+            oid: expect.any(String),
+            indisvalid: true,
+            indisready: true,
+            indislive: true,
+          },
+        ]);
+        expect(recovered.rows[0]?.oid).not.toBe(invalidOid);
+
+        const wrongBefore = (
+          await dbPool.query<{ oid: string }>(
+            "SELECT oid::text AS oid FROM pg_class WHERE relname = 'items_wrong_idx'",
+          )
+        ).rows[0]?.oid;
+        await expect(
+          runMigrations(dbPool, { migrationsDir: mismatchIndexDir }),
+        ).rejects.toMatchObject({ code: "db.index_definition_mismatch" });
+        const wrongAfter = (
+          await dbPool.query<{ oid: string }>(
+            "SELECT oid::text AS oid FROM pg_class WHERE relname = 'items_wrong_idx'",
+          )
+        ).rows[0]?.oid;
+        expect(wrongAfter).toBe(wrongBefore);
+
+        await expect(
+          runMigrations(dbPool, { migrationsDir: mismatchTableDir }),
+        ).rejects.toMatchObject({ code: "db.index_definition_mismatch" });
+        expect(
+          (await dbPool.query("SELECT to_regclass('colliding_table') AS rel")).rows[0]?.rel,
+        ).toBe("colliding_table");
+
+        await runMigrations(dbPool, { migrationsDir: dropDir });
+        expect(
+          (await dbPool.query("SELECT to_regclass('items_code_uidx') AS rel")).rows[0]?.rel,
+        ).toBeNull();
+        await dbPool.query("DELETE FROM schema_migrations WHERE version = '052_drop_idx.sql'");
+        await runMigrations(dbPool, { migrationsDir: dropDir });
+        expect(
+          (await dbPool.query("SELECT to_regclass('items_code_uidx') AS rel")).rows[0]?.rel,
+        ).toBeNull();
+
+        await expect(
+          runMigrations(dbPool, { migrationsDir: dropProtectedDir }),
+        ).rejects.toMatchObject({ code: "db.index_recovery_unsafe" });
+        expect((await dbPool.query("SELECT to_regclass('items_pkey') AS rel")).rows[0]?.rel).toBe(
+          "items_pkey",
+        );
+      } finally {
+        rmSync(recoverDir, { recursive: true, force: true });
+        rmSync(mismatchIndexDir, { recursive: true, force: true });
+        rmSync(mismatchTableDir, { recursive: true, force: true });
+        rmSync(dropDir, { recursive: true, force: true });
+        rmSync(dropProtectedDir, { recursive: true, force: true });
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("refuses unsafe automatic removal under active builds and restricted progress visibility, while allowing concurrent writes", async () => {
+    await withDisposableDatabase("active", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl);
+      const restrictedRole = `pr_agent_npriv_${randomUUID().replaceAll("-", "").slice(0, 8)}`;
+      const migDir = createFixtureDir({
+        "049_active_idx.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS active_items_val_idx ON active_items (val);",
+        ].join("\n"),
+      });
+      const snapshotClient = await dbPool.connect();
+      const builderPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const writerPool = productionTimeoutPool(dbUrl, 1);
+      let restrictedPool: Pool | undefined;
+      let buildPromise: Promise<unknown> | undefined;
+      let snapshotOpen = false;
+      try {
+        await dbPool.query(
+          `CREATE ROLE ${quoteDatabaseIdent(restrictedRole)} LOGIN PASSWORD 'restricted_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE`,
+        );
+        await dbPool.query(
+          `GRANT CONNECT ON DATABASE ${quoteDatabaseIdent(new URL(dbUrl).pathname.slice(1))} TO ${quoteDatabaseIdent(restrictedRole)}`,
+        );
+        await dbPool.query(
+          `GRANT USAGE, CREATE ON SCHEMA public TO ${quoteDatabaseIdent(restrictedRole)}`,
+        );
+        await dbPool.query("CREATE TABLE active_items (id bigint PRIMARY KEY, val text)");
+        await dbPool.query(
+          `ALTER TABLE active_items OWNER TO ${quoteDatabaseIdent(restrictedRole)}`,
+        );
+        await dbPool.query("INSERT INTO active_items (id, val) VALUES (1, 'a'), (2, 'b')");
+
+        await snapshotClient.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        snapshotOpen = true;
+        await snapshotClient.query("SELECT count(*) FROM active_items");
+
+        buildPromise = builderPool.query(
+          "CREATE INDEX CONCURRENTLY active_items_val_idx ON active_items (val)",
+        );
+
+        await vi.waitFor(
+          async () => {
+            const prog = await dbPool.query<{ phase: string }>(
+              "SELECT phase FROM pg_stat_progress_create_index WHERE datname = current_database()",
+            );
+            const idx = await dbPool.query<{ indisvalid: boolean }>(
+              `SELECT i.indisvalid
+                 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+                WHERE c.relname = 'active_items_val_idx'`,
+            );
+            expect(prog.rows.length).toBeGreaterThan(0);
+            expect(idx.rows[0]?.indisvalid).toBe(false);
+          },
+          { timeout: 15_000 },
+        );
+
+        await writerPool.query("INSERT INTO active_items (id, val) VALUES (3, 'c')");
+        await writerPool.query("UPDATE active_items SET val = 'updated' WHERE id = 1");
+
+        await expect(runMigrations(dbPool, { migrationsDir: migDir })).rejects.toMatchObject({
+          code: "db.index_build_in_progress",
+        });
+
+        await dbPool.query(
+          `GRANT ALL ON TABLE schema_migrations TO ${quoteDatabaseIdent(restrictedRole)}`,
+        );
+
+        const restrictedUrl = new URL(dbUrl);
+        restrictedUrl.username = restrictedRole;
+        restrictedUrl.password = "restricted_pw";
+        restrictedPool = productionTimeoutPool(restrictedUrl.toString(), 1);
+
+        await expect(
+          runMigrations(restrictedPool, { migrationsDir: migDir }),
+        ).rejects.toMatchObject({ code: "db.index_recovery_unsafe" });
+
+        await snapshotClient.query("COMMIT");
+        snapshotOpen = false;
+        await buildPromise;
+
+        const validBefore = (
+          await dbPool.query<{ oid: string; indisvalid: boolean }>(
+            `SELECT c.oid::text AS oid, i.indisvalid
+               FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+              WHERE c.relname = 'active_items_val_idx'`,
+          )
+        ).rows[0];
+        expect(validBefore?.indisvalid).toBe(true);
+
+        await runMigrations(dbPool, { migrationsDir: migDir });
+        const validAfter = (
+          await dbPool.query<{ oid: string }>(
+            "SELECT oid::text AS oid FROM pg_class WHERE relname = 'active_items_val_idx'",
+          )
+        ).rows[0];
+        expect(validAfter?.oid).toBe(validBefore?.oid);
+      } finally {
+        if (snapshotOpen) {
+          await snapshotClient.query("ROLLBACK").catch(() => undefined);
+        }
+        snapshotClient.release();
+        if (buildPromise !== undefined) {
+          await buildPromise.catch(() => undefined);
+        }
+        await restrictedPool?.end();
+        await writerPool.end();
+        await builderPool.end();
+        await dbPool.query("DROP TABLE IF EXISTS active_items").catch(() => undefined);
+        await dbPool.query("DROP TABLE IF EXISTS schema_migrations").catch(() => undefined);
+        await dbPool
+          .query(`DROP OWNED BY ${quoteDatabaseIdent(restrictedRole)}`)
+          .catch(() => undefined);
+        await dbPool
+          .query(`DROP ROLE IF EXISTS ${quoteDatabaseIdent(restrictedRole)}`)
+          .catch(() => undefined);
+        rmSync(migDir, { recursive: true, force: true });
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("survives advisory lock contention past 10s without holding a blocking snapshot and serializes competing startups", async () => {
+    await withDisposableDatabase("lock", async (dbUrl) => {
+      const holderPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const poolA = productionTimeoutPool(dbUrl, 2);
+      const poolB = productionTimeoutPool(dbUrl, 2);
+      const migDir = createFixtureDir({
+        "049_concurrent_contended.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS contended_items_k_idx ON contended_items (k);",
+        ].join("\n"),
+      });
+      const holder = await holderPool.connect();
+      let lockHeld = false;
+      try {
+        await holder.query("CREATE TABLE contended_items (id bigint PRIMARY KEY, k text)");
+        await holder.query("INSERT INTO contended_items (id, k) VALUES (1, 'x'), (2, 'y')");
+        await holder.query("SELECT pg_advisory_lock(4785219)");
+        lockHeld = true;
+
+        const waiterA = runMigrations(poolA, { migrationsDir: migDir });
+        const waiterB = runMigrations(poolB, { migrationsDir: migDir });
+
+        await holder.query("SELECT pg_sleep(10.5)");
+
+        const blockingSnapshots = await holder.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+             FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+              AND backend_xmin IS NOT NULL`,
+        );
+        expect(blockingSnapshots.rows[0]?.count).toBe(0);
+
+        await holder.query("SELECT pg_advisory_unlock(4785219)");
+        lockHeld = false;
+
+        await Promise.all([waiterA, waiterB]);
+
+        const migRows = await holder.query<{ version: string }>(
+          "SELECT version FROM schema_migrations WHERE version = '049_concurrent_contended.sql'",
+        );
+        expect(migRows.rows).toHaveLength(1);
+        const idx = await holder.query<{
+          indisvalid: boolean;
+          indisready: boolean;
+          indislive: boolean;
+        }>(
+          `SELECT i.indisvalid, i.indisready, i.indislive
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname = 'contended_items_k_idx'`,
+        );
+        expect(idx.rows).toEqual([{ indisvalid: true, indisready: true, indislive: true }]);
+      } finally {
+        if (lockHeld) {
+          await holder.query("SELECT pg_advisory_unlock(4785219)").catch(() => undefined);
+        }
+        holder.release();
+        await holderPool.end();
+        await poolA.end();
+        await poolB.end();
+        rmSync(migDir, { recursive: true, force: true });
+      }
+    });
   });
 });

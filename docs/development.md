@@ -52,6 +52,12 @@ The landing page's Markdown representations at `/index.md` and `/` both send an 
 
 When a change alters runtime topology, update the Mermaid diagram in [docs/topology.md](topology.md) in the same PR. Binding rule: [`.pr-agent/topology-diagram.mdc`](../.pr-agent/topology-diagram.mdc).
 
+## Migrations
+
+Released migrations `001` through `048` are immutable. Never edit, rename, split, or delete them.
+
+Starting at `049`, ordinary migrations run inside one transaction and may create a plain `CREATE INDEX` only on a table created unconditionally (no `IF NOT EXISTS`) earlier in the same file. Existing-table index creation and index removal must live in a separate file with `-- migration: no-transaction` on line 1 (UTF-8 without BOM), using only named `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS` (ordinary B-tree columns, optional ordering, and `IS [NOT] NULL` predicates) or single-target `DROP INDEX CONCURRENTLY IF EXISTS`. Split drop-and-recreate replacements into separate files. Non-transactional statements must be restart-safe; the version row is inserted only after every statement and catalog postcondition succeeds. Update `EXPECTED_MIGRATIONS` in `test/integration/migrations.integration.test.ts` for every real migration.
+
 ## Checks
 
 Run `npm run check` before finishing. The Spock check uses `spock-cli` and needs `z3` on `PATH` for the unbounded lease proof. See [formal-verification.md](formal-verification.md) for the Spock specs and `npm run fuzz`. Counts may shrink; they do not grow without the guard-loosening approval.
