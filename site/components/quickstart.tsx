@@ -42,7 +42,7 @@ export function Quickstart() {
     <Section id="usage" labelledBy="usage-heading">
       <SectionHeading
         id="usage-heading"
-        title="Three steps from a fresh machine to a review"
+        title="From a fresh machine to a review"
         description={QUICKSTART_INTRO}
         action={
           <ButtonLink

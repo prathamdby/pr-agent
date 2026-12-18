@@ -9,7 +9,7 @@ export function Pricing() {
           $0
         </p>
         <div className="lg:col-span-5 lg:col-start-8 lg:pb-cluster">
-          <SectionHeadline id="pricing-heading">No per-seat fee, ever</SectionHeadline>
+          <SectionHeadline id="pricing-heading">The software costs nothing</SectionHeadline>
           <p className="mt-related max-w-measure text-base leading-description text-text-secondary sm:text-lead">
             Know the cost before you connect GitHub or add an AI provider.
           </p>

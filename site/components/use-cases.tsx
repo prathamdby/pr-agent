@@ -68,7 +68,7 @@ const CASES: readonly UseCase[] = [
     kind: "triage",
     command: "/triage",
     tab: "Triage",
-    title: "Revisit earlier findings and push the fixes",
+    title: "Earlier findings, fixed and pushed",
     description:
       "Preview the would-be diff, then apply the approved set. Bare /triage still fixes without a preview.",
     bullets: [
@@ -135,8 +135,8 @@ export function UseCases() {
     <Section id="examples" labelledBy="examples-heading">
       <SectionHeading
         id="examples-heading"
-        title="One App. Every pull request covered."
-        description="The same summary, description, ask, and triage formats PR Agent posts on a real pull request. Pick a command to see what lands."
+        title="What PR Agent posts"
+        description="Each example matches the format PR Agent posts on a real pull request. Pick a command to see it."
       />
 
       <div className="mt-region grid grid-cols-1 gap-cluster lg:grid-cols-12">

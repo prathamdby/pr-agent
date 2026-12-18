@@ -14,8 +14,7 @@ export function Faq() {
         <div className="lg:sticky lg:top-section-xl lg:col-span-5 lg:self-start">
           <SectionHeadline id="faq-heading">Questions teams ask before they deploy</SectionHeadline>
           <p className="mt-related max-w-measure text-base leading-description text-text-secondary sm:text-lead">
-            Find your starting point here. If your question is missing, open an issue and it gets
-            answered in the repository.
+            If your question is not here, open an issue on GitHub.
           </p>
           <div className="mt-cluster">
             <ButtonLink

@@ -9,8 +9,8 @@ export function Features() {
     <Section id="features" labelledBy="features-heading">
       <SectionHeading
         id="features-heading"
-        title="How a pull request gets its first pass"
-        description="One deploy. After that, every pull request follows the same path inside GitHub. No extra dashboard, no per-seat bill from PR Agent."
+        title="The path from deploy to first review"
+        description="Deploy once. After that, every pull request follows the same path inside GitHub."
         action={
           <ButtonLink
             href={DOCS_URL}

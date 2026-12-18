@@ -18,15 +18,15 @@ export const HERO_HEADING = "PR Agent: Every pull request gets a reviewer you ho
 export const HERO_HEADING_PILL = "reviewer";
 
 export const HERO_SUPPORT =
-  "PR Agent reviews, describes, and answers on your pull requests from servers you run. No per-seat fee, and your keys stay with you.";
+  "PR Agent reviews your pull requests, writes their descriptions, and answers questions in the thread, from servers you run. No per-seat fee, and your keys stay with you.";
 
-export const HERO_CTA_NOTE = "MIT licensed. Hosting and AI usage on you.";
+export const HERO_CTA_NOTE = "MIT licensed. You pay only for hosting and AI usage.";
 
 export const FEATURES: FeatureItem[] = [
   {
     title: "Deploy once on servers you control",
     detail:
-      "Install PR Agent beside the rest of your stack. Your GitHub credentials and AI keys stay in your account, not a vendor dashboard.",
+      "Install PR Agent beside the rest of your stack. Your GitHub credentials and AI keys stay in your account.",
     cue: "Your servers · your keys",
     summary: "Self-hosted AI PR reviews",
   },
@@ -38,7 +38,7 @@ export const FEATURES: FeatureItem[] = [
     summary: "Automated AI pull request reviews",
   },
   {
-    title: "It reads what actually changed",
+    title: "It reads the branch and the diff",
     detail:
       "PR Agent looks at the branch and the changes, then hunts for bugs and correctness issues. When risky APIs show up, it also checks for security problems.",
     cue: "Review runs on your servers",
@@ -47,14 +47,14 @@ export const FEATURES: FeatureItem[] = [
   {
     title: "Feedback shows up on the pull request",
     detail:
-      "Notes appear next to the changed lines, plus a short summary in the conversation. Want more? Comment /describe, /ask, /triage, or mention the App bot. Replies stay in the same thread.",
+      "Notes appear next to the changed lines, plus a short summary in the conversation. For more, comment /describe, /ask, or /triage, or mention the App bot. Replies stay in the same thread.",
     cue: "/review · /describe · /ask · /triage",
     summary: "Reviews and replies posted in the pull request",
   },
   {
-    title: "Honest limits when the change is huge",
+    title: "Partial reviews name what they skipped",
     detail:
-      "Docs-only pull requests can take a lighter path. Very large changes may get a partial review, and PR Agent says what it could not cover instead of faking completeness.",
+      "Docs-only pull requests can take a lighter path. Very large changes may get a partial review, and PR Agent lists the parts it could not cover.",
     cue: "Partial review notice when needed",
     summary: "Honest coverage limits on large pull requests",
   },
@@ -89,14 +89,14 @@ export const CAPABILITIES: CapabilityItem[] = [
     title: "Ask code questions without leaving GitHub",
     trigger: "Comment /ask … or mention the GitHub App bot with your question",
     detail:
-      "The word @bot only matches if you named the App that. /ask does not need a mention. Asking the same comment twice posts one answer; post a new comment to ask again.",
+      "Mention the App by the name you gave it. /ask needs no mention. One comment gets one answer, so post a new comment to ask again.",
   },
   {
     id: "verify",
     title: "Recheck open findings after each push",
     trigger: "Runs after each new push when that option is left on, or when you comment /verify",
     detail:
-      "With no open findings, verification skips the agent. An older-head run completes degraded instead of clean. Switch to on-demand to limit token use.",
+      "With no open findings, verification skips the agent. A run on an older commit finishes as degraded. Switch to on-demand to limit token use.",
   },
   {
     id: "triage",
@@ -409,7 +409,7 @@ export const APP_FIELDS = [
 export const SLASH_COMMANDS = [
   {
     cmd: "/review",
-    tip: "Run a full review; repeated commands acknowledge active work, even when cancellation races intake",
+    tip: "Run a full review. Repeating it while a review runs gets an acknowledgement",
   },
   { cmd: "/describe", tip: "Write a readable summary into the PR body" },
   { cmd: "/verify", tip: "Recheck open findings" },

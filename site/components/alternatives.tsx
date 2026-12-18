@@ -133,7 +133,7 @@ export function Alternatives() {
     <Section id="alternatives" labelledBy="alternatives-heading">
       <SectionHeading
         id="alternatives-heading"
-        title="Pick PR Agent when hosted review is the problem"
+        title="When hosted review is the problem"
         description="CodeRabbit, Greptile, Cursor Bugbot, and Macroscope sell hosted review. PR Agent is for teams that want the reviewer, the AI keys, and the review data in their own account."
       />
       <div className="mt-region">

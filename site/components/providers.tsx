@@ -7,7 +7,7 @@ export function Providers() {
         <div className="grid grid-cols-1 gap-cluster border-y border-line py-cluster lg:grid-cols-12 lg:items-center">
           <div className="lg:col-span-5">
             <h2 id="providers-heading" className="text-ui font-heading text-text">
-              Bring your own model keys
+              Pick your model provider
             </h2>
             <p className="mt-hair text-label leading-body text-text-secondary">
               Switch providers by changing one setting. Your GitHub workflow stays the same.

@@ -1,22 +1,22 @@
 {
   "landing": {
-    "hash": "f345985e83f8e053dc19f234f3ca9e2a4bc74f1a78f15657a4327cfb15d0bbf8",
-    "revisedAt": "2026-12-13T00:11:58.401Z"
+    "hash": "24256e8288b2468a7fec4cb8e06cf6d5820c7badac26c1ad1a6f85709c187d2f",
+    "revisedAt": "2026-12-18T09:12:36.296Z"
   },
   "llms": {
-    "hash": "5165eb061c32a620cc43af06dec78dfc16a642a80574e933d4f460df1e54d691",
-    "revisedAt": "2026-12-17T20:09:41.429Z"
+    "hash": "6e8a132192ff88fd29234e7277b263dbcea1fca319cdb3be65bd53111af46e86",
+    "revisedAt": "2026-12-18T09:12:36.296Z"
   },
   "agents": {
-    "hash": "8a65b173e1fd51a1096437837ff859d543800cea215774bd6e9e3aecdca6f028",
-    "revisedAt": "2026-12-07T15:58:03.626Z"
+    "hash": "9be2d7e9747aa147197e856dd4857889848d56159b4d146a3388de53ca3c7ef2",
+    "revisedAt": "2026-12-18T09:12:36.296Z"
   },
   "openapi": {
     "hash": "4a1c8c73618c58276a96ea7f508ec5b251d2d41ce2793bb244686ae6fa7e4355",
     "revisedAt": "2026-11-25T05:37:50.000Z"
   },
   "sitemap": {
-    "hash": "4ce617c1fd2f1199bc4f68f0afc80fdf348080518d4fda6ca3f937d35210f26a",
-    "revisedAt": "2026-12-17T20:09:41.429Z"
+    "hash": "aa1a55173bc24524005f648ac88ca9f3b6a73f95154d6b0a01ade78a1dc20ee7",
+    "revisedAt": "2026-12-18T09:12:44.426Z"
   }
 }
