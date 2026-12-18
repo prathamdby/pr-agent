@@ -54,9 +54,9 @@ When a change alters runtime topology, update the Mermaid diagram in [docs/topol
 
 ## Migrations
 
-Released migrations `001` through `048` are immutable. Never edit, rename, split, or delete them.
+Released migrations `001` through `048` are immutable and pinned by SHA-256 in `scripts/baselines/released-migrations.json`. Never edit, rename, split, or delete them.
 
-Starting at `049`, ordinary migrations run inside one transaction and may create a plain `CREATE INDEX` only on a table created unconditionally (no `IF NOT EXISTS`) earlier in the same file. Existing-table index creation and index removal must live in a separate file with `-- migration: no-transaction` on line 1 (UTF-8 without BOM), using only named `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS` (ordinary B-tree columns, optional ordering, and `IS [NOT] NULL` predicates) or single-target `DROP INDEX CONCURRENTLY IF EXISTS`. Split drop-and-recreate replacements into separate files. Non-transactional statements must be restart-safe; the version row is inserted only after every statement and catalog postcondition succeeds. Update `EXPECTED_MIGRATIONS` in `test/integration/migrations.integration.test.ts` for every real migration.
+Generate a transactional file with `npm run gen:migration -- <slug>` or a concurrent index file with `npm run gen:migration -- --no-transaction <slug>`. Starting at `049`, ordinary migrations run inside one transaction and may create a plain `CREATE INDEX` only on a table created unconditionally (no `IF NOT EXISTS`) earlier in the same file. Existing-table index creation and index removal must live in a separate `-- migration: no-transaction` file (exact line 1, UTF-8 without BOM) using only named `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS` (ordinary B-tree columns, optional ordering, and `IS [NOT] NULL` predicates) or single-target `DROP INDEX CONCURRENTLY IF EXISTS`. Split drop-and-recreate replacements into separate files. `scripts/check-domain-guards.mjs` enforces both migration rules and an AST check that forbids blocking `CREATE INDEX`, `DROP INDEX`, or `REINDEX` in `src/` (except the single `ON ONLY` parent statement in `src/agentWork/boss.ts`). Update `EXPECTED_MIGRATIONS` in `test/integration/migrations.integration.test.ts` for every real migration.
 
 ## Checks
 

@@ -4,8 +4,8 @@
     "revisedAt": "2026-12-13T00:11:58.401Z"
   },
   "llms": {
-    "hash": "63b1f79f447a328aca59d46bda4727a564578a7a1a976d2df7e8bffbb71c1edf",
-    "revisedAt": "2026-12-18T13:40:19.457Z"
+    "hash": "5c2e21900724ecececa335b157c1426c9fa4588fa432146e9e0c2e24d6020fb8",
+    "revisedAt": "2026-12-18T13:47:19.626Z"
   },
   "agents": {
     "hash": "8a65b173e1fd51a1096437837ff859d543800cea215774bd6e9e3aecdca6f028",
@@ -16,7 +16,7 @@
     "revisedAt": "2026-11-25T05:37:50.000Z"
   },
   "sitemap": {
-    "hash": "4a6f5f45bf262d735188f0958fe7c1bd708abddf4221edc1d1c8796edf372001",
-    "revisedAt": "2026-12-18T13:40:19.457Z"
+    "hash": "39f529aada2504323d8688ba3d66d1dbcb81adc66892a0fd990f30408a4c2ca6",
+    "revisedAt": "2026-12-18T13:47:19.626Z"
   }
 }

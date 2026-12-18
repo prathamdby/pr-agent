@@ -1370,3 +1370,275 @@ CREATE INDEX "semi;idx" ON "semi;table" (id);`,
     }
   });
 });
+
+describe("concurrent index domain guards and migration generator", () => {
+  const domainGuardsUrl = pathToFileURL(
+    join(process.cwd(), "scripts", "check-domain-guards.mjs"),
+  ).href;
+  const genMigrationUrl = pathToFileURL(join(process.cwd(), "scripts", "gen-migration.mjs")).href;
+
+  it("enforces released migration immutability, numbering, and 049+ authoring policy on planted fixtures", async () => {
+    const { checkMigrationsGuard } = (await import(domainGuardsUrl)) as {
+      checkMigrationsGuard: (opts?: { migrationsDir?: string; baselinePath?: string }) => string[];
+    };
+    expect(checkMigrationsGuard()).toEqual([]);
+
+    const tmp = mkdtempSync(join(tmpdir(), "mig-guard-"));
+    try {
+      const migDir = join(tmp, "migrations");
+      mkdirSync(migDir, { recursive: true });
+      const realMigDir = join(process.cwd(), "migrations");
+      const baselinePath = join(process.cwd(), "scripts", "baselines", "released-migrations.json");
+      const baselineFiles = Object.keys(
+        JSON.parse(readFileSync(baselinePath, "utf8")) as Record<string, string>,
+      ).toSorted((a, b) => a.localeCompare(b));
+      for (const file of baselineFiles) {
+        writeFileSync(join(migDir, file), readFileSync(join(realMigDir, file)));
+      }
+
+      expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([]);
+
+      writeFileSync(
+        join(migDir, "049_good_concurrent.sql"),
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS good_idx ON public.agent_work_items (status);\n",
+      );
+      expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([]);
+
+      writeFileSync(
+        join(migDir, "049_good_concurrent.sql"),
+        "CREATE INDEX bad_blocking_idx ON public.agent_work_items (status);\n",
+      );
+      expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([
+        expect.stringContaining("049_good_concurrent.sql"),
+      ]);
+
+      writeFileSync(
+        join(migDir, "049_good_concurrent.sql"),
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS good_idx_a ON public.agent_work_items (status);\n",
+      );
+      writeFileSync(
+        join(migDir, "049_second_concurrent.sql"),
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS good_idx_b ON public.agent_work_items (status);\n",
+      );
+      expect(
+        checkMigrationsGuard({ migrationsDir: migDir, baselinePath }).some((m: string) =>
+          m.includes("duplicate migration numbers: 49"),
+        ),
+      ).toBe(true);
+      rmSync(join(migDir, "049_good_concurrent.sql"));
+      rmSync(join(migDir, "049_second_concurrent.sql"));
+
+      writeFileSync(
+        join(migDir, "049_Bad.sql"),
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS bad_name_idx ON public.agent_work_items (status);\n",
+      );
+      expect(
+        checkMigrationsGuard({ migrationsDir: migDir, baselinePath }).some((m: string) =>
+          m.includes("invalid migration filename: 049_Bad.sql"),
+        ),
+      ).toBe(true);
+      rmSync(join(migDir, "049_Bad.sql"));
+
+      const orig001 = readFileSync(join(migDir, "001_agent_work.sql"));
+      writeFileSync(join(migDir, "001_agent_work.sql"), Buffer.concat([orig001, Buffer.from(" ")]));
+      expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([
+        expect.stringContaining("released migration modified (immutable): 001_agent_work.sql"),
+      ]);
+      writeFileSync(join(migDir, "001_agent_work.sql"), orig001);
+
+      const lastHistorical = baselineFiles.at(-1);
+      if (lastHistorical === undefined) throw new Error("expected historical migrations");
+      const origLast = readFileSync(join(migDir, lastHistorical));
+      rmSync(join(migDir, lastHistorical));
+      writeFileSync(join(migDir, "048_renamed.sql"), origLast);
+      const renamedFailures = checkMigrationsGuard({ migrationsDir: migDir, baselinePath });
+      expect(
+        renamedFailures.some((m: string) =>
+          m.includes(`released migration missing or renamed: ${lastHistorical}`),
+        ),
+      ).toBe(true);
+      expect(
+        renamedFailures.some((m: string) =>
+          m.includes("unexpected historical migration outside baseline: 048_renamed.sql"),
+        ),
+      ).toBe(true);
+      rmSync(join(migDir, "048_renamed.sql"));
+
+      writeFileSync(
+        join(migDir, "049_after_gap.sql"),
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS gap_idx ON public.agent_work_items (status);\n",
+      );
+      expect(
+        checkMigrationsGuard({ migrationsDir: migDir, baselinePath }).some((m: string) =>
+          m.includes("migration numbering gap: expected 048"),
+        ),
+      ).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("catches planted blocking index DDL in TypeScript source while allowing only the exact pg-boss ON ONLY statement", async () => {
+    const { checkSourceIndexDdlGuard } = (await import(domainGuardsUrl)) as {
+      checkSourceIndexDdlGuard: (opts?: {
+        rootDir?: string;
+        srcDir?: string;
+        tsconfigPath?: string;
+      }) => string[];
+    };
+    expect(checkSourceIndexDdlGuard()).toEqual([]);
+
+    const tmp = mkdtempSync(join(tmpdir(), "src-ddl-guard-"));
+    try {
+      const srcDir = join(tmp, "src");
+      mkdirSync(join(srcDir, "agentWork"), { recursive: true });
+      const tsconfigPath = join(tmp, "tsconfig.json");
+      writeFileSync(
+        tsconfigPath,
+        JSON.stringify({
+          compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext" },
+          include: ["src/**/*.ts"],
+        }),
+      );
+
+      writeFileSync(
+        join(srcDir, "agentWork", "boss.ts"),
+        `export const okParent = "CREATE INDEX IF NOT EXISTS job_name_singleton_key_idx ON ONLY pgboss.job (name, singleton_key) WHERE singleton_key IS NOT NULL";
+export const okConcurrent = \`CREATE INDEX CONCURRENTLY IF NOT EXISTS c_idx ON pgboss.job (name)\`;
+export const okDrop = "DROP INDEX CONCURRENTLY IF EXISTS c_idx";
+export const okReindex = "REINDEX TABLE CONCURRENTLY pgboss.job";
+export const okReindexOpt = "REINDEX (CONCURRENTLY true) TABLE pgboss.job";
+export const okReindexOptBare = "REINDEX (CONCURRENTLY) TABLE pgboss.job";
+export const okApostropheProse = "it's not SQL at all";
+`,
+      );
+      expect(checkSourceIndexDdlGuard({ rootDir: tmp, srcDir, tsconfigPath })).toEqual([]);
+
+      writeFileSync(
+        join(srcDir, "bad.ts"),
+        `export const s1 = "CREATE INDEX bad_idx ON items (id)";
+export const s2 = \`CREATE UNIQUE INDEX IF NOT EXISTS \${"u_idx"} ON items (id)\`;
+export const s3 = "CREATE " + "INDEX concat_idx ON items (id)";
+export const s4 = "DROP INDEX IF EXISTS bad_idx";
+export const s5 = "REINDEX TABLE items";
+export const s6 = "CREATE INDEX IF NOT EXISTS job_name_singleton_key_idx ON ONLY pgboss.job (name, singleton_key) WHERE singleton_key IS NOT NULL";
+export const s7 = "CREATE /* sneak */ INDEX sneaky_idx ON items (id)";
+export const s8 = "CREATE " + ("INDEX paren_idx ON items (id)");
+export const s9 = "REINDEX (CONCURRENTLY false) TABLE items";
+export const s10 = "REINDEX (CONCURRENTLY off) INDEX items_idx";
+export const s11 = "DO $$ BEGIN EXECUTE 'CREATE INDEX sneaky_do_idx ON items (id)'; END $$;";
+export const s12 = "CREATE INDEX unclosed_idx ON items (id); it's bad";
+export const s13 = "CREATE TABLE t (id int); CREATE INDEX multi_idx ON t (id)";
+export const s14 = "DROP INDEX old_idx";
+export function runSql(pool: { query: (sql: string) => unknown }, schema: string) {
+  pool.query(\`\${schema} CREATE INDEX in_call_idx ON items (id)\`);
+  pool.query(\`\${schema}CREATE INDEX fused_tpl_idx ON items (id)\`);
+  pool.query(schema + "CREATE INDEX fused_concat_idx ON items (id)");
+}
+`,
+      );
+
+      const failures = checkSourceIndexDdlGuard({ rootDir: tmp, srcDir, tsconfigPath });
+      expect(failures).toHaveLength(17);
+      expect(failures.every((msg: string) => msg.includes("src/bad.ts:"))).toBe(true);
+      expect(
+        failures.filter((msg: string) => msg.includes("blocking CREATE INDEX without CONCURRENTLY"))
+          .length,
+      ).toBe(12);
+      expect(
+        failures.filter((msg: string) => msg.includes("blocking DROP INDEX without CONCURRENTLY"))
+          .length,
+      ).toBe(2);
+      expect(
+        failures.filter((msg: string) => msg.includes("blocking REINDEX without CONCURRENTLY"))
+          .length,
+      ).toBe(3);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --no-transaction in either position with strict arg validation and exclusive creation", async () => {
+    const { generateMigration, parseGenMigrationArgs } = (await import(genMigrationUrl)) as {
+      generateMigration: (
+        argv: string[],
+        opts?: { rootDir?: string; migrationsDir?: string },
+      ) => { ok: boolean; fileName?: string; noTransaction?: boolean; error?: string };
+      parseGenMigrationArgs: (argv: string[]) => {
+        ok: boolean;
+        slug?: string;
+        noTransaction?: boolean;
+        error?: string;
+      };
+    };
+
+    expect(parseGenMigrationArgs(["add_foo"])).toEqual({
+      ok: true,
+      slug: "add_foo",
+      noTransaction: false,
+    });
+    expect(parseGenMigrationArgs(["--no-transaction", "add_foo_idx"])).toEqual({
+      ok: true,
+      slug: "add_foo_idx",
+      noTransaction: true,
+    });
+    expect(parseGenMigrationArgs(["add_foo_idx", "--no-transaction"])).toEqual({
+      ok: true,
+      slug: "add_foo_idx",
+      noTransaction: true,
+    });
+
+    for (const bad of [
+      [],
+      ["--unknown", "add_foo"],
+      ["--no-transaction", "--no-transaction", "add_foo"],
+      ["--no-transaction"],
+      ["add_foo", "extra"],
+      ["BadSlug"],
+    ]) {
+      expect(parseGenMigrationArgs(bad).ok).toBe(false);
+    }
+
+    const tmp = mkdtempSync(join(tmpdir(), "gen-mig-"));
+    try {
+      const migDir = join(tmp, "migrations");
+      mkdirSync(migDir, { recursive: true });
+      writeFileSync(join(migDir, "001_init.sql"), "-- 001_init\n");
+
+      const txRes = generateMigration(["add_table"], { rootDir: tmp, migrationsDir: migDir });
+      expect(txRes).toMatchObject({
+        ok: true,
+        fileName: "002_add_table.sql",
+        noTransaction: false,
+      });
+      expect(readFileSync(join(migDir, "002_add_table.sql"), "utf8")).toBe("-- 002_add_table\n");
+
+      const noTxRes = generateMigration(["--no-transaction", "add_idx"], {
+        rootDir: tmp,
+        migrationsDir: migDir,
+      });
+      expect(noTxRes).toMatchObject({ ok: true, fileName: "003_add_idx.sql", noTransaction: true });
+      const rawBytes = readFileSync(join(migDir, "003_add_idx.sql"));
+      expect(rawBytes[0]).not.toBe(0xef);
+      expect(rawBytes.toString("utf8")).toBe("-- migration: no-transaction\n-- 003_add_idx\n");
+
+      const dupRes = generateMigration(["add_idx"], { rootDir: tmp, migrationsDir: migDir });
+      expect(dupRes.ok).toBe(false);
+
+      const gapDir = join(tmp, "migrations-gap");
+      mkdirSync(gapDir, { recursive: true });
+      writeFileSync(join(gapDir, "001_init.sql"), "-- 001_init\n");
+      writeFileSync(join(gapDir, "003_gap.sql"), "-- 003_gap\n");
+      const gapRes = generateMigration(["add_thing"], { rootDir: tmp, migrationsDir: gapDir });
+      expect(gapRes.ok).toBe(false);
+      expect(gapRes.error).toContain("Migration numbering has a gap at 002");
+
+      const emptyDir = join(tmp, "migrations-empty");
+      mkdirSync(emptyDir, { recursive: true });
+      const firstRes = generateMigration(["first"], { rootDir: tmp, migrationsDir: emptyDir });
+      expect(firstRes).toMatchObject({ ok: true, fileName: "001_first.sql", noTransaction: false });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
