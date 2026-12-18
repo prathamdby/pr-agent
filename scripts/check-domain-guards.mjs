@@ -220,13 +220,38 @@ export function checkMigrationsGuard(options = {}) {
   return guardFailures;
 }
 
+const REINDEX_TRUE_VALUES = new Set(["true", "on", "t", "y", "yes", "1"]);
+
+function unwrapParens(node) {
+  let current = node;
+  while (current !== undefined && ts.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function hasStringConcatParent(node) {
+  let parent = node.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    parent = parent.parent;
+  }
+  return (
+    parent !== undefined &&
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+    isStringLikeExpression(parent)
+  );
+}
+
 function isStringLikeExpression(node) {
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return true;
-  if (ts.isTemplateExpression(node)) return true;
+  const expr = unwrapParens(node);
+  if (expr === undefined) return false;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return true;
+  if (ts.isTemplateExpression(expr)) return true;
   if (
-    ts.isBinaryExpression(node) &&
-    node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
-    (isStringLikeExpression(node.left) || isStringLikeExpression(node.right))
+    ts.isBinaryExpression(expr) &&
+    expr.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+    (isStringLikeExpression(expr.left) || isStringLikeExpression(expr.right))
   ) {
     return true;
   }
@@ -234,29 +259,110 @@ function isStringLikeExpression(node) {
 }
 
 function extractStringRepresentation(node) {
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return { text: node.text, hasDynamic: false };
+  const expr = unwrapParens(node);
+  if (expr === undefined) {
+    return { text: " __ts_expr__ ", hasDynamic: true };
   }
-  if (ts.isTemplateExpression(node)) {
-    let text = node.head.text;
-    for (const span of node.templateSpans) {
-      text += "__ts_expr__" + span.literal.text;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+    return { text: expr.text, hasDynamic: false };
+  }
+  if (ts.isTemplateExpression(expr)) {
+    let text = expr.head.text;
+    for (const span of expr.templateSpans) {
+      text += " __ts_expr__ " + span.literal.text;
     }
     return { text, hasDynamic: true };
   }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = isStringLikeExpression(node.left)
-      ? extractStringRepresentation(node.left)
-      : { text: "__ts_expr__", hasDynamic: true };
-    const right = isStringLikeExpression(node.right)
-      ? extractStringRepresentation(node.right)
-      : { text: "__ts_expr__", hasDynamic: true };
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = isStringLikeExpression(expr.left)
+      ? extractStringRepresentation(expr.left)
+      : { text: " __ts_expr__ ", hasDynamic: true };
+    const right = isStringLikeExpression(expr.right)
+      ? extractStringRepresentation(expr.right)
+      : { text: " __ts_expr__ ", hasDynamic: true };
     return {
       text: left.text + right.text,
       hasDynamic: left.hasDynamic || right.hasDynamic,
     };
   }
-  return { text: "__ts_expr__", hasDynamic: true };
+  return { text: " __ts_expr__ ", hasDynamic: true };
+}
+
+function visitEmbeddedExpressions(node, visit) {
+  const expr = unwrapParens(node);
+  if (expr === undefined) return;
+  if (ts.isTemplateExpression(expr)) {
+    for (const span of expr.templateSpans) {
+      visit(span.expression);
+    }
+    return;
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    if (isStringLikeExpression(expr.left)) {
+      visitEmbeddedExpressions(expr.left, visit);
+    } else {
+      visit(expr.left);
+    }
+    if (isStringLikeExpression(expr.right)) {
+      visitEmbeddedExpressions(expr.right, visit);
+    } else {
+      visit(expr.right);
+    }
+  }
+}
+
+function isTruthyReindexOptionValue(tok) {
+  if (tok === undefined) return false;
+  if (tok.kind === "word") return REINDEX_TRUE_VALUES.has(tok.lower);
+  if (tok.kind === "string") return REINDEX_TRUE_VALUES.has(tok.value.trim().toLowerCase());
+  if (tok.kind === "number") return tok.raw === "1";
+  return false;
+}
+
+function parseReindexConcurrentlyOption(tokens, openParenIndex) {
+  let sawConcurrently = false;
+  let j = openParenIndex + 1;
+  while (j < tokens.length && !isSymbolToken(tokens[j], ")")) {
+    const optionName = tokenUpper(tokens[j]);
+    if (optionName === "CONCURRENTLY") {
+      const nextTok = tokens[j + 1];
+      if (nextTok === undefined || isSymbolToken(nextTok, ",") || isSymbolToken(nextTok, ")")) {
+        sawConcurrently = true;
+        j += 1;
+      } else {
+        sawConcurrently = isTruthyReindexOptionValue(nextTok);
+        j += 2;
+      }
+      if (isSymbolToken(tokens[j], ",")) j += 1;
+      continue;
+    }
+    j += 1;
+  }
+  return { sawConcurrently, nextIndex: j + 1 };
+}
+
+function findBlockingIndexDdlInRawText(text, inSqlCall) {
+  const createMatch =
+    /\bcreate\s+(?:unique\s+)?index\b(?!\s+concurrently\b)[^;]*(?:\bon\s+(?:only\s+)?["a-z_]|if\s+not\s+exists\b)/i;
+  if (createMatch.test(text)) {
+    return "blocking CREATE INDEX without CONCURRENTLY";
+  }
+  const dropMatch = inSqlCall
+    ? /\bdrop\s+index\b(?!\s+concurrently\b)\s+(?:if\s+exists\b|["a-z_])/i
+    : /(?:^|[;]\s*|\bexecute\s+['"]?\s*)drop\s+index\b(?!\s+concurrently\b)\s+(?:if\s+exists\b|["a-z_])/i;
+  if (dropMatch.test(text)) {
+    return "blocking DROP INDEX without CONCURRENTLY";
+  }
+  const reindexMatch = /\breindex\b[^;]*\b(?:index|table|schema|database|system)\b/i;
+  if (reindexMatch.test(text)) {
+    const hasConcurrentReindex =
+      /\breindex\s+(?:index|table|schema|database|system)\s+concurrently\b/i.test(text) ||
+      /\breindex\s*\([^)]*\bconcurrently\b(?:\s*(?:true|on|1|'true'|'on'|'1'))?\s*[,)]/i.test(text);
+    if (!hasConcurrentReindex) {
+      return "blocking REINDEX without CONCURRENTLY";
+    }
+  }
+  return null;
 }
 
 function isInsideSqlExecCall(node) {
@@ -299,13 +405,15 @@ function isSymbolToken(tok, symbol) {
   return tok !== undefined && tok.kind === "symbol" && tok.raw === symbol;
 }
 
-function findBlockingIndexDdlViolation(text, hasDynamic, inSqlCall, relPath) {
+function findBlockingIndexDdlViolation(text, hasDynamic, inSqlCall, relPath, depth = 0) {
   const tokenized = tokenizeSql(text);
-  if (!tokenized.ok) return null;
+  if (!tokenized.ok) {
+    return findBlockingIndexDdlInRawText(text, inSqlCall);
+  }
   const tokens = tokenized.tokens.filter(
     (tok) => tok.kind !== "line_comment" && tok.kind !== "block_comment",
   );
-  if (tokens.length < 2) return null;
+  if (tokens.length === 0) return null;
 
   const isAllowedBossParent =
     !hasDynamic &&
@@ -313,7 +421,19 @@ function findBlockingIndexDdlViolation(text, hasDynamic, inSqlCall, relPath) {
     normalizeSqlWhitespace(text) === ALLOWED_PG_BOSS_PARENT_INDEX_SQL;
 
   for (let i = 0; i < tokens.length; i += 1) {
-    const word = tokenUpper(tokens[i]);
+    const tok = tokens[i];
+    if (
+      depth < 3 &&
+      tok !== undefined &&
+      (tok.kind === "dollar_string" ||
+        (tok.kind === "string" && tokenUpper(tokens[i - 1]) === "EXECUTE"))
+    ) {
+      const nested = findBlockingIndexDdlViolation(tok.value, hasDynamic, true, relPath, depth + 1);
+      if (nested !== null) return nested;
+      continue;
+    }
+
+    const word = tokenUpper(tok);
     const atStmtStart =
       i === 0 || isSymbolToken(tokens[i - 1], ";") || tokenUpper(tokens[i - 1]) === "EXECUTE";
 
@@ -392,11 +512,9 @@ function findBlockingIndexDdlViolation(text, hasDynamic, inSqlCall, relPath) {
       let j = i + 1;
       let sawConcurrently = false;
       if (isSymbolToken(tokens[j], "(")) {
-        while (j < tokens.length && !isSymbolToken(tokens[j], ")")) {
-          if (tokenUpper(tokens[j]) === "CONCURRENTLY") sawConcurrently = true;
-          j += 1;
-        }
-        j += 1;
+        const parsedOption = parseReindexConcurrentlyOption(tokens, j);
+        sawConcurrently = parsedOption.sawConcurrently;
+        j = parsedOption.nextIndex;
       }
       if (tokenUpper(tokens[j]) === "VERBOSE") j += 1;
       const targetKind = tokenUpper(tokens[j]);
@@ -454,13 +572,8 @@ export function checkSourceIndexDdlGuard(options = {}) {
         const relPath = path.relative(rootDir, fullPath).split(path.sep).join("/");
 
         const visit = (node) => {
-          if (isStringLikeExpression(node)) {
-            const parentIsConcat =
-              node.parent !== undefined &&
-              ts.isBinaryExpression(node.parent) &&
-              node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken &&
-              isStringLikeExpression(node.parent);
-            if (!parentIsConcat) {
+          if (!ts.isParenthesizedExpression(node) && isStringLikeExpression(node)) {
+            if (!hasStringConcatParent(node)) {
               const extracted = extractStringRepresentation(node);
               const violation = findBlockingIndexDdlViolation(
                 extracted.text,
@@ -474,17 +587,7 @@ export function checkSourceIndexDdlGuard(options = {}) {
                   `source index DDL violation in ${relPath}:${pos.line + 1}: ${violation}`,
                 );
               }
-            }
-            if (ts.isTemplateExpression(node)) {
-              for (const span of node.templateSpans) {
-                visit(span.expression);
-              }
-              return;
-            }
-            if (ts.isBinaryExpression(node)) {
-              if (!isStringLikeExpression(node.left)) visit(node.left);
-              if (!isStringLikeExpression(node.right)) visit(node.right);
-              return;
+              visitEmbeddedExpressions(node, visit);
             }
             return;
           }
