@@ -2646,7 +2646,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     let finalRead = false;
     let successorId: string | undefined;
     let releaseObserver: (() => void) | undefined;
-    const held = leaseRepository.isPrActorLeaseHeld;
+    const observeWork = workRepository.observeWorkCancelAndLease;
     const assertHeld = leaseRepository.assertPrActorLeaseHeld;
     const mergeDetail = intentRepository.mergeOperationIntentDetail;
     const skipWork = workRepository.shouldSkipWork;
@@ -2692,8 +2692,8 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     }
     const observerReady = new Promise<void>((resolve) => {
       releaseObserver = resolve;
-      vi.spyOn(leaseRepository, "isPrActorLeaseHeld").mockImplementation(async (...args) => {
-        const result = await held(...args);
+      vi.spyOn(workRepository, "observeWorkCancelAndLease").mockImplementation(async (...args) => {
+        const result = await observeWork(...args);
         if (executing) resolve();
         return result;
       });
