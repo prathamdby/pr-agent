@@ -20,7 +20,7 @@ export const scopePushbackGuidance = [
 
 export const reasoningDisciplineGuidance = [
   "## Reasoning discipline",
-  "Minimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate settled conclusions, or generate long theoretical discussions. Prefer direct inspection and verification over endless deliberation, and submit or reply once settled. Be concise in both thinking and final output.",
+  "Read every governing SOP, policy, and constraint before taking any mutating or external action. Minimize thinking tokens: do not loop or re-evaluate settled decisions. Before your final response, run one brief check across every item to verify no rule, exception, or edge case was missed. Keep responses concise.",
 ].join("\n");
 
 export const SEVERITY_DEFINITIONS = [
