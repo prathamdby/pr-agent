@@ -190,6 +190,7 @@ export function createDescriptionWorkExecution({
             {
               repositorySizeKb: payload.repositorySizeKb,
               includePolicySnapshot: false,
+              includeSymbolIndex: false,
             },
             async (repositoryView) => {
               const result = await runFullPrDescription({

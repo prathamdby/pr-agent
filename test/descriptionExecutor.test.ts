@@ -230,7 +230,7 @@ describe("description work definition", () => {
       degradation: ["publish_not_completed"],
     });
     expect(mocks.withPrRepositoryView).toHaveBeenCalledWith(
-      expect.objectContaining({ includePolicySnapshot: false }),
+      expect.objectContaining({ includePolicySnapshot: false, includeSymbolIndex: false }),
       expect.any(Function),
     );
     expect(mocks.withPrRepositoryView.mock.calls[0]?.[0]?.baseSha).toBeUndefined();

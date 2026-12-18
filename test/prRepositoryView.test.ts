@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   prepareCalls: 0,
   failNext: false,
   cleanup: vi.fn(async () => {}),
+  warmSymbolIndex: vi.fn(),
   pullsGetCalls: 0,
   listedFiles: [] as ListedFile[],
   changedFilesCount: 0,
@@ -61,7 +62,7 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
 vi.mock("../src/github/listPullRequestFiles.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/github/listPullRequestFiles.ts")>();
   return {
-    assertPullRequestFilesHeadSha: actual.assertPullRequestFilesHeadSha,
+    ...actual,
     fetchPullRequestFiles: (...args: Parameters<typeof actual.fetchPullRequestFiles>) =>
       actual.fetchPullRequestFiles(...args),
   };
@@ -111,6 +112,7 @@ vi.mock("../src/prWorkspace/localPrWorkspace.ts", async (importOriginal) => ({
               }
             : { kind: "unavailable" as const, reason: "missing_base_sha" as const },
       cleanup: state.cleanup,
+      warmSymbolIndex: state.warmSymbolIndex,
       reader: {
         changedFiles,
         stats: {
@@ -140,6 +142,8 @@ import {
 import * as listPullRequestFiles from "../src/github/listPullRequestFiles.ts";
 import {
   LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB,
+  MAX_PR_FILES_LISTED,
+  MAX_PR_FILES_PATCH_BYTES,
   PR_REPOSITORY_VIEW_RELEASE_GRACE_MS,
 } from "../src/settings/index.ts";
 
@@ -235,6 +239,7 @@ describe("prRepositoryView cache", () => {
     state.additions = 0;
     state.deletions = 0;
     state.cleanup.mockClear();
+    state.warmSymbolIndex.mockClear();
   });
 
   it("shares one clone across concurrent holders and cleans up once", async () => {
@@ -313,6 +318,52 @@ describe("prRepositoryView cache", () => {
     const incompleteButUnflagged = fileListResult(["src/a.ts"]);
 
     await withPrRepositoryView({ ...params, prFiles: incompleteButUnflagged }, async (view) => {
+      expectCompleteCoverage(view);
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(state.prepareCalls).toBe(1);
+    fetchSpy.mockRestore();
+  });
+
+  it("reuses a canonical prefetched file list without calling fetchPullRequestFiles again", async () => {
+    const prefetched = await listPullRequestFiles.fetchPullRequestFiles(
+      "t",
+      params.owner,
+      params.repo,
+      params.prNumber,
+      {
+        maxPrFilesListed: MAX_PR_FILES_LISTED,
+        maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
+      },
+    );
+    const fetchSpy = vi.spyOn(listPullRequestFiles, "fetchPullRequestFiles");
+    const pullsBefore = state.pullsGetCalls;
+
+    await withPrRepositoryView({ ...params, prFiles: prefetched }, async (view) => {
+      expectCompleteCoverage(view);
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(state.pullsGetCalls).toBe(pullsBefore);
+    expect(state.prepareCalls).toBe(1);
+    fetchSpy.mockRestore();
+  });
+
+  it("refetches when a prefetched file list used non-canonical caps", async () => {
+    const capped = await listPullRequestFiles.fetchPullRequestFiles(
+      "t",
+      params.owner,
+      params.repo,
+      params.prNumber,
+      {
+        maxPrFilesListed: 1,
+        maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
+      },
+    );
+    const fetchSpy = vi.spyOn(listPullRequestFiles, "fetchPullRequestFiles");
+
+    await withPrRepositoryView({ ...params, prFiles: capped }, async (view) => {
       expectCompleteCoverage(view);
     });
 
@@ -439,5 +490,15 @@ describe("prRepositoryView cache", () => {
     expect(state.cleanup).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(PR_REPOSITORY_VIEW_RELEASE_GRACE_MS);
     expect(state.cleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms the symbol index when a reused view upgrades from includeSymbolIndex: false", async () => {
+    await withPrRepositoryView({ ...params, includeSymbolIndex: false }, async () => "ask");
+    expect(state.prepareCalls).toBe(1);
+    expect(state.warmSymbolIndex).not.toHaveBeenCalled();
+
+    await withPrRepositoryView(params, async () => "review");
+    expect(state.prepareCalls).toBe(1);
+    expect(state.warmSymbolIndex).toHaveBeenCalledTimes(1);
   });
 });

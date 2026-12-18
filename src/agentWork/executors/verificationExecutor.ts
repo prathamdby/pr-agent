@@ -607,6 +607,7 @@ export function createVerificationWorkExecution({
               repositorySizeKb: payload.repositorySizeKb,
               prFiles,
               ...(baseSha ? { baseSha } : {}),
+              includeSymbolIndex: false,
             },
             async (view) => {
               const snapshot = view.workspace.policySnapshot;

@@ -56,9 +56,13 @@ describe("symbolIndex", () => {
     expect(isIndexableSourcePath("src/a.ts")).toBe(true);
   });
 
-  it("reports unavailable status for a missing index", () => {
+  it("reports unavailable and building statuses for a missing index", () => {
     expect(symbolIndexStatus(null)).toEqual({ available: false });
+    expect(symbolIndexStatus(null, true)).toEqual({ available: false, building: true });
     expect(formatSymbolIndexStatusLine({ available: false })).toBe("Symbol index: unavailable.");
+    expect(formatSymbolIndexStatusLine({ available: false, building: true })).toBe(
+      "Symbol index: building in background.",
+    );
     expect(querySymbolIndex(null, "foo")).toEqual([]);
   });
 

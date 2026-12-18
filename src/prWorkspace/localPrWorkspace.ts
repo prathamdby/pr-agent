@@ -7,6 +7,7 @@ import { logWarn } from "../evlog.ts";
 import {
   assertPullRequestFilesHeadSha,
   fetchPullRequestFiles,
+  isCanonicalPullRequestFiles,
   type ListPullRequestFilesResult,
   type PullRequestFileEntry,
   type PullRequestForFileList,
@@ -61,7 +62,13 @@ import {
   sweepStaleOwnedWorkspaces,
   type WorkspaceResource,
 } from "./workspaceResource.ts";
-import { buildSymbolIndex, isIndexableSourcePath, type SymbolIndex } from "./workspaceSearch.ts";
+import {
+  buildSymbolIndex,
+  isIndexableSourcePath,
+  symbolIndexStatus,
+  type SymbolIndex,
+  type SymbolIndexStatus,
+} from "./workspaceSearch.ts";
 
 export type WorkspaceCheckoutMode =
   | LocalPrWorkspaceCheckoutMode
@@ -101,6 +108,7 @@ export type LocalPrWorkspace = {
   readonly reader: PinnedRepositoryReader;
   readonly policySnapshot: PolicySnapshot;
   readonly checkoutTelemetry: WorkspaceCheckoutTelemetry;
+  readonly warmSymbolIndex?: () => void;
   readonly cleanup: () => Promise<void>;
 };
 
@@ -117,6 +125,7 @@ export type PrepareLocalPrWorkspaceParams = {
   readonly fetchTimeoutMs?: number;
   readonly baseSha?: string;
   readonly includePolicySnapshot?: boolean;
+  readonly includeSymbolIndex?: boolean;
 };
 
 export type PrRepositoryView = {
@@ -137,6 +146,7 @@ export type PreparePrRepositoryViewParams = PrResource & {
   readonly repositorySizeKb?: number;
   readonly baseSha?: string;
   readonly includePolicySnapshot?: boolean;
+  readonly includeSymbolIndex?: boolean;
   readonly prepareWorkspace?: typeof prepareLocalPrWorkspace;
 };
 
@@ -577,16 +587,29 @@ async function buildLocalWorkspace(
   const checkoutPaths = await prepareCheckedOutTree(agentCwd);
   const sortedCheckoutPaths = [...checkoutPaths].toSorted();
 
+  const indexablePaths = sortedCheckoutPaths.filter(isIndexableSourcePath);
   let symbolIndex: SymbolIndex | null = null;
-  const controller = new AbortController();
-  const symTimeout = setTimeout(() => {
-    controller.abort();
-  }, LOCAL_WORKSPACE_SYMBOL_INDEX_BUILD_TIMEOUT_MS);
-  try {
-    symbolIndex = await buildSymbolIndex(
-      sortedCheckoutPaths.filter(isIndexableSourcePath),
+  let symbolIndexBuilding = false;
+  let symbolIndexDisposed = false;
+  let symbolIndexController: AbortController | null = null;
+  let symbolIndexTimeout: ReturnType<typeof setTimeout> | null = null;
+  let symbolIndexPending: Promise<SymbolIndexStatus> | null = null;
+
+  const startSymbolIndexBuild = (): Promise<SymbolIndexStatus> => {
+    if (symbolIndexDisposed) return Promise.resolve({ available: false });
+    if (symbolIndexPending != null) return symbolIndexPending;
+    symbolIndexBuilding = true;
+    const controller = new AbortController();
+    symbolIndexController = controller;
+    const timeout = setTimeout(() => {
+      controller.abort();
+    }, LOCAL_WORKSPACE_SYMBOL_INDEX_BUILD_TIMEOUT_MS);
+    unrefTimer(timeout);
+    symbolIndexTimeout = timeout;
+    symbolIndexPending = buildSymbolIndex(
+      indexablePaths,
       (p) =>
-        checkoutPaths.has(p)
+        !symbolIndexDisposed && checkoutPaths.has(p)
           ? readRepositorySource(agentCwd, p, LOCAL_WORKSPACE_MAX_FILE_BYTES)
           : Promise.resolve(null),
       {
@@ -594,11 +617,29 @@ async function buildLocalWorkspace(
         maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,
         signal: controller.signal,
       },
-    );
-  } catch {
-    symbolIndex = null;
-  } finally {
-    clearTimeout(symTimeout);
+    )
+      .then(
+        (built) => {
+          if (!symbolIndexDisposed) symbolIndex = built;
+          return symbolIndexStatus(symbolIndex);
+        },
+        () => {
+          symbolIndex = null;
+          return { available: false } as const;
+        },
+      )
+      .finally(() => {
+        symbolIndexBuilding = false;
+        if (symbolIndexTimeout === timeout) {
+          clearTimeout(timeout);
+          symbolIndexTimeout = null;
+        }
+      });
+    return symbolIndexPending;
+  };
+
+  if (params.includeSymbolIndex !== false) {
+    void startSymbolIndexBuild();
   }
 
   const readerResource = createPinnedRepositoryReader({
@@ -614,7 +655,11 @@ async function buildLocalWorkspace(
     patchByPath,
     patchOmittedByCapPaths,
     objectStoreByteLimit: { objectsDir: join(privateGitDir, "objects"), maxBytes: maxFetchBytes },
-    symbolIndex,
+    symbolIndexSource: {
+      get: () => symbolIndex,
+      isBuilding: () => symbolIndexBuilding,
+      whenReady: startSymbolIndexBuild,
+    },
     stats: {
       truncated: prFiles.truncated,
       totalChanges: prFiles.totalChanges,
@@ -634,8 +679,22 @@ async function buildLocalWorkspace(
       fallbackReason: recorder.fallbackReason,
       fetchAttempts: [...recorder.fetchAttempts],
     },
+    warmSymbolIndex: () => {
+      void startSymbolIndexBuild();
+    },
     cleanup: async () => {
+      symbolIndexDisposed = true;
+      symbolIndex = null;
+      symbolIndexBuilding = false;
+      if (symbolIndexTimeout != null) {
+        clearTimeout(symbolIndexTimeout);
+        symbolIndexTimeout = null;
+      }
+      symbolIndexController?.abort();
       readerResource.dispose();
+      if (symbolIndexPending != null) {
+        await symbolIndexPending;
+      }
       await resource.release();
     },
   };
@@ -722,18 +781,28 @@ export async function withPrRepositoryView<T>(
         prepare = (async (): Promise<CachedView> => {
           const { token, expiresAtTs } = await params.gitCredentialAuth();
           if (params.prFiles) assertPullRequestFilesHeadSha(params.prFiles, params.headSha);
-          const prFiles = await fetchPullRequestFiles(
-            token,
-            params.owner,
-            params.repo,
-            params.prNumber,
-            {
-              maxPrFilesListed: MAX_PR_FILES_LISTED,
-              maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
-            },
-            params.pullRequest,
-            expiresAtTs,
-          );
+          const canonicalLimits = {
+            maxPrFilesListed: MAX_PR_FILES_LISTED,
+            maxPrFilesPatchBytes: MAX_PR_FILES_PATCH_BYTES,
+          };
+          const prFiles =
+            params.prFiles &&
+            isCanonicalPullRequestFiles(params.prFiles, {
+              owner: params.owner,
+              repo: params.repo,
+              pullNumber: params.prNumber,
+              limits: canonicalLimits,
+            })
+              ? params.prFiles
+              : await fetchPullRequestFiles(
+                  token,
+                  params.owner,
+                  params.repo,
+                  params.prNumber,
+                  canonicalLimits,
+                  params.pullRequest,
+                  expiresAtTs,
+                );
           assertPullRequestFilesHeadSha(prFiles, params.headSha);
           const workspace = await (params.prepareWorkspace ?? prepareLocalPrWorkspace)({
             owner: params.owner,
@@ -745,6 +814,7 @@ export async function withPrRepositoryView<T>(
             repositorySizeKb: params.repositorySizeKb,
             baseSha: params.baseSha,
             includePolicySnapshot: params.includePolicySnapshot,
+            includeSymbolIndex: params.includeSymbolIndex,
           });
           return {
             workspace,
@@ -764,6 +834,9 @@ export async function withPrRepositoryView<T>(
         entry.prepare = prepare;
       }
       cached = await prepare;
+    }
+    if (params.includeSymbolIndex !== false) {
+      cached.workspace.warmSymbolIndex?.();
     }
     return await fn({
       workspace: cached.workspace,

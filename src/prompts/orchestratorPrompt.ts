@@ -92,7 +92,9 @@ export function formatCheckoutCoverageBlock(coverage: CheckoutCoverage): string 
 }
 
 export function formatSymbolIndexStatusLine(status: SymbolIndexStatus): string {
-  if (!status.available) return "Symbol index: unavailable.";
+  if (!status.available) {
+    return status.building ? "Symbol index: building in background." : "Symbol index: unavailable.";
+  }
   return `Symbol index: built for ${status.symbolCount} symbols.`;
 }
 

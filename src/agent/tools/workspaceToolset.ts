@@ -1224,6 +1224,7 @@ function buildInvestigationTools(
       maxResults: v.optional(maxResultsParam, LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS),
     }),
     run: async ({ name, maxResults }) => {
+      await workspace.whenSymbolIndexReady?.();
       const status = workspace.getSymbolIndexStatus();
       return {
         name,
