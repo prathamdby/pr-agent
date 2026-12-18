@@ -210,16 +210,53 @@ docker compose -f docker-compose.yml -f docker-compose.release.yml up -d --no-bu
 Follow these steps when upgrading an existing deployment:
 
 1. Read the target release notes in [CHANGELOG.md](../CHANGELOG.md) or the GitHub Release, focusing on `Breaking changes` and `Upgrade notes`.
-2. Record the deployed image tag and digest for `pr-agent-web` and `pr-agent-worker`.
-3. Back up Postgres before starting the new image if the release adds migrations or breaking changes.
-4. Pull the target release image with `docker compose pull`.
-5. Drain or stop workers before the switch when upgrade notes forbid mixed-version execution.
-6. Upgrade `pr-agent-web` and `pr-agent-worker` together to the same image reference without `--build`.
-7. Let startup migrations complete when the processes open Postgres under the migration advisory lock.
-8. Verify `GET /ready` on web and `GET /ready` inside the worker container separately.
-9. Confirm `boot` logs report the expected `appVersion` and both containers run the expected digest.
+2. Confirm deployed image tags/digests for `pr-agent-web` and `pr-agent-worker` and check pending migrations in `schema_migrations`.
+3. Back up Postgres before starting the new image if the release adds migrations or breaking changes, and verify disk capacity and maintenance resources.
+4. Check for long-running transactions and overlapping manual index maintenance before starting the upgrade.
+5. Pull the target release image with `docker compose pull`.
+6. Drain or stop workers before the switch when upgrade notes forbid mixed-version execution.
+7. Start one upgraded process first when large concurrent index builds are expected, allowing startup time for index scans and validation. Start remaining upgraded replicas after reconciliation completes.
+8. Verify `GET /ready` on web and `GET /ready` inside the worker container separately. Both listeners bind after startup dependencies complete; Docker health status alone does not restart an unhealthy container, so configure external orchestrator startup deadlines before large builds.
+9. Confirm `boot` logs report the expected `appVersion`, `schema_migrations` contains the new versions, and index catalog state is valid.
 
-To roll back, redeploy a compatible previous image tag or digest for both roles. Application rollback does not reverse database migrations recorded in `schema_migrations`. Keep queue records, publish receipts, and migration history intact. If a release adds an incompatible schema change, follow the release upgrade notes or restore the pre-upgrade Postgres backup.
+#### Concurrent migrations and startup serialization
+
+Released migrations `001` through `048` remain frozen and transactional. Upgrades from older installations that still have pending historical migrations can encounter their original blocking DDL.
+
+Future migrations (`049+`) that add or drop indexes on existing tables use `-- migration: no-transaction` and run each statement outside a transaction block on one pinned connection under advisory lock `4785219`. Competing startup processes poll with `pg_try_advisory_lock` outside any database transaction for up to `POSTGRES_MIGRATION_LOCK_WAIT_TIMEOUT_MS` (5 minutes) so waiters never hold older snapshots that obstruct concurrent index validation. If a waiter hits the 5-minute deadline (`db.advisory_lock_timeout`), do not restart the build owner solely because a waiter timed out; let the active build complete.
+
+During concurrent index creation, explicit concurrent removal, and normal invalid-index recovery, the pinned session temporarily sets `statement_timeout = 0` while keeping `lock_timeout = POSTGRES_LOCK_TIMEOUT_MS` (10 seconds), then restores the session's original timeout values before recording the migration version or unlocking. Best-effort cleanup after a failed concurrent build uses `POSTGRES_INDEX_CLEANUP_TIMEOUT_MS` (10 seconds) and `POSTGRES_METADATA_LOCK_TIMEOUT_MS` (2 seconds).
+
+If a concurrent unique index build fails with SQLSTATE `23505`, resolve duplicate rows before restarting. Invalid unique indexes can still enforce uniqueness if cleanup could not remove them. Automatic recovery drops an invalid standalone index only when its target table and definition match the migration, no constraint or partition attachment depends on it, and progress plus lock checks prove no active build or restricted-visibility session is operating on the table or index. Coordinate manual index maintenance with application startup or stop competing startup processes before manual DDL.
+
+#### Migration and index diagnostics
+
+Use read-only catalog queries before any manual intervention, and never drop invalid indexes blindly without confirming identity, ownership, and inactivity:
+
+```sql
+SELECT version, applied_at FROM schema_migrations ORDER BY version;
+
+SELECT n.nspname AS schema_name, c.relname AS index_name, t.relname AS table_name,
+       i.indisvalid, i.indisready, i.indislive, pg_get_indexdef(c.oid) AS indexdef
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_class t ON t.oid = i.indrelid
+ WHERE NOT i.indisvalid OR NOT i.indisready OR NOT i.indislive
+ ORDER BY n.nspname, c.relname;
+
+SELECT pid, datname, relid::regclass, index_relid::regclass, command, phase,
+       lockers_done, lockers_total, blocks_done, blocks_total
+  FROM pg_stat_progress_create_index
+ WHERE datname = current_database();
+
+SELECT a.pid, a.state, pg_blocking_pids(a.pid) AS blocked_by, l.mode, l.relation::regclass
+  FROM pg_stat_activity a
+  JOIN pg_locks l ON l.pid = a.pid
+ WHERE a.datname = current_database() AND l.relation IS NOT NULL;
+```
+
+To roll back, redeploy a compatible previous image tag or digest for both roles. Application rollback does not undo committed index operations or reverse rows recorded in `schema_migrations`. Non-transactional migrations can also leave earlier committed statements in place before their version is recorded. Unique index creation and explicit index removal are not automatically rollback-safe for older code; check release upgrade notes before downgrading. Keep queue records, publish receipts, and migration history intact, or restore the pre-upgrade Postgres backup when required.
 
 ### Process model
 

@@ -47,6 +47,16 @@ export const APP_ERROR_KINDS = {
     "invalid_number",
     "missing_env",
   ],
+  db: [
+    "advisory_lock_timeout",
+    "advisory_unlock_failed",
+    "index_build_in_progress",
+    "index_definition_mismatch",
+    "index_postcondition_failed",
+    "index_recovery_unsafe",
+    "invalid_migration_directive",
+    "migration_statement_disallowed",
+  ],
   description: ["publish_superseded", "validation_failed"],
   github: [
     "essential_access_denied",
