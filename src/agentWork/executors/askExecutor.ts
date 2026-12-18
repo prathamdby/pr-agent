@@ -502,15 +502,18 @@ export function createAskWorkExecution({
           if (!parsed.success) return null;
           return { answer: sanitizeAskAnswerText(parsed.output.answer) };
         },
-        produce: async () =>
-          env.withAdmittedRepositoryView(
+        produce: async () => {
+          await env.beginAttempt();
+          const discussionPromise = loadPullRequestDiscussion(prSurface);
+          void discussionPromise.catch(() => undefined);
+          return env.withAdmittedRepositoryView(
             {
               repositorySizeKb: payload.repositorySizeKb,
               includePolicySnapshot: false,
               includeSymbolIndex: false,
             },
             async (repositoryView) => {
-              const discussion = await loadPullRequestDiscussion(prSurface);
+              const discussion = await discussionPromise;
               const executionId = createAskExecutionId();
               const result = await runAskRun({
                 cfg,
@@ -543,7 +546,8 @@ export function createAskWorkExecution({
                 output: { answer: sanitizeAskAnswerText(result.answer) },
               };
             },
-          ),
+          );
+        },
         publish: async (output, meta) => {
           if (meta.fromArtifact) await env.beginAttempt();
           if (await askReplyPublished()) return { kind: "completed" as const };

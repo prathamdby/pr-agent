@@ -27,6 +27,8 @@ import {
 } from "@earendil-works/pi-ai/providers/all";
 import { AppError, isAppError } from "../../errors/appError.ts";
 import {
+  MAX_MODELS_CATALOG_CACHE_ENTRIES,
+  MAX_SESSION_MODELS_CACHE_ENTRIES,
   MODELS_JSON_FILENAME,
   defaultModelsJsonCandidatePath,
   resolveModelsJsonPath,
@@ -196,7 +198,23 @@ function invalidSchema(detail: string): AppError {
   });
 }
 
-export function parseModelsJsonCatalog(text: string): ModelsJsonCatalog {
+type ValidatedCatalog = v.InferOutput<typeof catalogSchema>;
+
+const parsedCatalogCache = new Map<
+  string,
+  { readonly rawText: string; readonly validated: ValidatedCatalog }
+>();
+
+function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (cache.has(key)) cache.delete(key);
+  else if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+function validateModelsJsonText(text: string): ValidatedCatalog {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -209,8 +227,12 @@ export function parseModelsJsonCatalog(text: string): ModelsJsonCatalog {
     const path = issue.path?.map((p) => String(p.key)).join(".") || "root";
     throw invalidSchema(`${path}: ${issue.message}`);
   }
+  return parsed.output;
+}
+
+function materializeCatalog(validated: ValidatedCatalog): ModelsJsonCatalog {
   const providers: Record<string, ModelsJsonProvider> = {};
-  for (const [id, p] of Object.entries(parsed.output.providers)) {
+  for (const [id, p] of Object.entries(validated.providers)) {
     providers[id] = {
       ...(p.name !== undefined ? { name: p.name } : {}),
       baseUrl: p.baseUrl,
@@ -240,9 +262,28 @@ export function parseModelsJsonCatalog(text: string): ModelsJsonCatalog {
   return { providers };
 }
 
-export async function loadModelsJsonCatalog(path: string): Promise<ModelsJsonCatalog> {
+export function parseModelsJsonCatalog(text: string): ModelsJsonCatalog {
+  return materializeCatalog(validateModelsJsonText(text));
+}
+
+async function readAndValidateCatalog(
+  path: string,
+): Promise<{ readonly rawText: string; readonly catalog: ModelsJsonCatalog }> {
   try {
-    return parseModelsJsonCatalog(await readFile(path, "utf8"));
+    const rawText = await readFile(path, "utf8");
+    const cached = parsedCatalogCache.get(path);
+    if (cached && cached.rawText === rawText) {
+      setBoundedCacheEntry(parsedCatalogCache, path, cached, MAX_MODELS_CATALOG_CACHE_ENTRIES);
+      return { rawText, catalog: materializeCatalog(cached.validated) };
+    }
+    const validated = validateModelsJsonText(rawText);
+    setBoundedCacheEntry(
+      parsedCatalogCache,
+      path,
+      { rawText, validated },
+      MAX_MODELS_CATALOG_CACHE_ENTRIES,
+    );
+    return { rawText, catalog: materializeCatalog(validated) };
   } catch (error) {
     if (error instanceof AppError) throw error;
     throw new AppError({
@@ -253,6 +294,10 @@ export async function loadModelsJsonCatalog(path: string): Promise<ModelsJsonCat
       cause: error,
     });
   }
+}
+
+export async function loadModelsJsonCatalog(path: string): Promise<ModelsJsonCatalog> {
+  return (await readAndValidateCatalog(path)).catalog;
 }
 
 const KNOWN_API_STREAMS: Record<KnownApi, () => ProviderStreams> = {
@@ -328,13 +373,12 @@ function catalogApiKeyAuth(
   };
 }
 
-export async function overlayCatalog(
-  catalogPath: string | null,
+async function applyCatalogOverlay(
+  catalog: ModelsJsonCatalog | null,
   credentials: InMemoryCredentialStore,
 ): Promise<MutableModels> {
   const models = builtinModels({ credentials });
-  if (!catalogPath) return models;
-  const catalog = await loadModelsJsonCatalog(catalogPath);
+  if (!catalog) return models;
   for (const [id, provider] of Object.entries(catalog.providers)) {
     if (provider.apiKey.length > 0) {
       await credentials.modify(id, async () => ({ type: "api_key", key: provider.apiKey }));
@@ -358,20 +402,62 @@ export async function overlayCatalog(
   return models;
 }
 
+export async function overlayCatalog(
+  catalogPath: string | null,
+  credentials: InMemoryCredentialStore,
+): Promise<MutableModels> {
+  const catalog = catalogPath ? await loadModelsJsonCatalog(catalogPath) : null;
+  return applyCatalogOverlay(catalog, credentials);
+}
+
 export type SessionModels = {
   readonly models: MutableModels;
   readonly credentials: InMemoryCredentialStore;
 };
 
+const sessionModelsCache = new Map<string, SessionModels>();
+
+function sessionModelsCacheKey(
+  catalogPath: string | null,
+  rawText: string | null,
+  catalog: ModelsJsonCatalog | null,
+  providerKeys: Config["models"]["providerKeys"],
+): string {
+  const catalogKeys = catalog
+    ? Object.entries(catalog.providers)
+        .map(([id, p]) => [id, p.apiKey] as const)
+        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    : [];
+  const configKeys = Object.entries(providerKeys)
+    .map(([provider, key]) => [provider, key.trim()] as const)
+    .filter(([, key]) => key.length > 0)
+    .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify([catalogPath ?? "", rawText ?? "", catalogKeys, configKeys]);
+}
+
 export async function createSessionModels(cfg: Config): Promise<SessionModels> {
+  const loaded = cfg.models.jsonPath ? await readAndValidateCatalog(cfg.models.jsonPath) : null;
+  const cacheKey = sessionModelsCacheKey(
+    cfg.models.jsonPath,
+    loaded?.rawText ?? null,
+    loaded?.catalog ?? null,
+    cfg.models.providerKeys,
+  );
+  const cached = sessionModelsCache.get(cacheKey);
+  if (cached) {
+    setBoundedCacheEntry(sessionModelsCache, cacheKey, cached, MAX_SESSION_MODELS_CACHE_ENTRIES);
+    return cached;
+  }
   const credentials = new InMemoryCredentialStore();
-  const models = await overlayCatalog(cfg.models.jsonPath, credentials);
+  const models = await applyCatalogOverlay(loaded?.catalog ?? null, credentials);
   for (const [provider, key] of Object.entries(cfg.models.providerKeys)) {
     if (key.trim()) {
       await credentials.modify(provider, async () => ({ type: "api_key", key: key.trim() }));
     }
   }
-  return { models, credentials };
+  const created: SessionModels = { models, credentials };
+  setBoundedCacheEntry(sessionModelsCache, cacheKey, created, MAX_SESSION_MODELS_CACHE_ENTRIES);
+  return created;
 }
 
 export async function assertPiModelSelection(options: {
