@@ -15,8 +15,11 @@ import {
   getProgressStubPostedAtMs,
   reserveReviewCheckRun,
 } from "../src/agentWork/publishRecordRepository.ts";
-import { getWorkItem } from "../src/agentWork/workItemStateRepository.ts";
-import { WorkItemPayloadValidationError } from "../src/agentWork/workItemStateRepository.ts";
+import {
+  getWorkItem,
+  observeWorkCancelAndLease,
+  WorkItemPayloadValidationError,
+} from "../src/agentWork/workItemStateRepository.ts";
 
 const pool = {} as Pool;
 
@@ -301,5 +304,48 @@ describe("mapWorkItem payload boundary", () => {
     vi.mocked(queryOne).mockResolvedValue(reviewRow({ payload: { question: "wrong type shape" } }));
 
     await expect(getWorkItem(pool, "wi-1")).rejects.toBeInstanceOf(WorkItemPayloadValidationError);
+  });
+});
+
+describe("observeWorkCancelAndLease", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("checks both work cancellation and lease ownership in a single query", async () => {
+    vi.mocked(queryOne).mockResolvedValueOnce({ active: true, lease_held: true });
+    await expect(observeWorkCancelAndLease(pool, "wi-1", 3)).resolves.toEqual({
+      skip: false,
+      held: true,
+    });
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    expect(queryOne).toHaveBeenCalledWith(pool, expect.stringContaining("FROM agent_work_items"), [
+      "wi-1",
+      3,
+    ]);
+    const sql = vi.mocked(queryOne).mock.calls[0]?.[1] ?? "";
+    expect(sql).toContain("FROM pr_actor_leases");
+    expect(sql).toContain("lease_epoch = $2");
+    expect(sql).toContain("expires_at > now()");
+    expect(sql).toContain("cancel_requested_at IS NULL");
+    expect(sql).toContain("status NOT IN ('superseded', 'cancelled')");
+
+    vi.mocked(queryOne).mockResolvedValueOnce({ active: false, lease_held: true });
+    await expect(observeWorkCancelAndLease(pool, "wi-1", 3)).resolves.toEqual({
+      skip: true,
+      held: true,
+    });
+
+    vi.mocked(queryOne).mockResolvedValueOnce({ active: true, lease_held: false });
+    await expect(observeWorkCancelAndLease(pool, "wi-1", 3)).resolves.toEqual({
+      skip: false,
+      held: false,
+    });
+
+    vi.mocked(queryOne).mockResolvedValueOnce(null);
+    await expect(observeWorkCancelAndLease(pool, "wi-1", 3)).resolves.toEqual({
+      skip: true,
+      held: false,
+    });
   });
 });

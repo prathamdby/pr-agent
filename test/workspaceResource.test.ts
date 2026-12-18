@@ -1,10 +1,21 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { GIT_TOKEN_FILE_NAME } from "../src/prWorkspace/workspaceResource.ts";
 import {
   allocateWorkspaceResource,
+  makeDirectoriesWritable,
   READONLY_WORKSPACE_ROOT_PREFIX,
   sweepStaleOwnedWorkspaces,
   WRITABLE_WORKSPACE_ROOT_PREFIX,
@@ -208,5 +219,38 @@ describe("WorkspaceResource", () => {
       isPidAlive: () => true,
     });
     await expect(stat(resource.rootDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("restores write permissions across nested read-only directory trees", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "pr-agent-writable-tree-"));
+    roots.push(rootDir);
+    const dirs = [
+      join(rootDir, "a", "b", "c"),
+      join(rootDir, "a", "d"),
+      join(rootDir, "e", "f", "g"),
+    ];
+    for (const dir of dirs) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "file.txt"), "ok");
+    }
+    const allDirs = [
+      ...dirs,
+      join(rootDir, "a", "b"),
+      join(rootDir, "a"),
+      join(rootDir, "e", "f"),
+      join(rootDir, "e"),
+      rootDir,
+    ];
+    for (const dir of allDirs) {
+      await chmod(dir, 0o555);
+    }
+
+    await makeDirectoriesWritable(rootDir);
+
+    for (const dir of allDirs) {
+      const mode = (await stat(dir)).mode & 0o777;
+      expect(mode & 0o200).toBe(0o200);
+    }
+    await rm(rootDir, { recursive: true, force: true });
   });
 });

@@ -89,9 +89,23 @@ export async function createGitCredentialFiles(
 }
 
 export async function makeDirectoriesWritable(dir: string) {
-  await chmod(dir, 0o755).catch(() => undefined);
-  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isDirectory()) await makeDirectoriesWritable(join(dir, entry.name));
+  const pending = [dir];
+  while (pending.length > 0) {
+    const batch = pending.splice(0, LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY);
+    const nextDirs = await Promise.all(
+      batch.map(async (current) => {
+        await chmod(current, 0o755).catch(() => undefined);
+        const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+        const childDirs: string[] = [];
+        for (const entry of entries) {
+          if (entry.isDirectory()) childDirs.push(join(current, entry.name));
+        }
+        return childDirs;
+      }),
+    );
+    for (const dirs of nextDirs) {
+      for (const child of dirs) pending.push(child);
+    }
   }
 }
 

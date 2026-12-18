@@ -46,6 +46,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
   getWorkItem: vi.fn(),
   getWorkItemCore: vi.fn(),
   getWorkItemPayload: vi.fn(),
+  observeWorkCancelAndLease: vi.fn(),
   shouldSkipWork: vi.fn(),
   markWorkCancelled: vi.fn(),
   markQueuedWorkCancelled: vi.fn(),
@@ -208,6 +209,15 @@ function defaultMocks() {
   vi.mocked(repo.getWorkItemCore).mockReset();
   vi.mocked(repo.getWorkItemPayload).mockReset();
   vi.mocked(repo.shouldSkipWork).mockResolvedValue(false);
+  vi.mocked(repo.observeWorkCancelAndLease).mockImplementation(
+    async (db, workItemId, leaseEpoch) => {
+      const [skip, held] = await Promise.all([
+        repo.shouldSkipWork(db, { id: workItemId }),
+        prActorLease.isPrActorLeaseHeld(db, workItemId, leaseEpoch),
+      ]);
+      return { skip, held };
+    },
+  );
   vi.mocked(repo.claimWorkForExecution).mockResolvedValue({
     createdAt: new Date("2026-01-01T00:00:00.000Z"),
     startedAt: new Date("2026-01-01T00:00:05.000Z"),

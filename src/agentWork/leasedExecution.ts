@@ -27,6 +27,7 @@ import {
   markWorkFailed,
   markWorkPublishDegraded,
   markWorkRetrying,
+  observeWorkCancelAndLease,
   shouldSkipWork,
   updateRunningWorkHeadSha,
   type WorkAttemptResult,
@@ -95,10 +96,11 @@ export function startCancelObserve(params: {
   const tick = async () => {
     if (isStopped()) return;
     try {
-      const [skip, held] = await Promise.all([
-        shouldSkipWork(params.pool, { id: params.workItemId }),
-        isPrActorLeaseHeld(params.pool, params.workItemId, params.leaseEpoch),
-      ]);
+      const { skip, held } = await observeWorkCancelAndLease(
+        params.pool,
+        params.workItemId,
+        params.leaseEpoch,
+      );
       if (isStopped()) return;
       if (!skip && held) return;
       stopped = true;
