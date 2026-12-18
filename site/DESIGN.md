@@ -78,7 +78,7 @@ These rules are followed without exception. They are grouped the way the site ap
 ### Accessibility
 
 - Native elements first: `<button>`, `<a>`, `<details name="faq">`, `<table>`, `<dl>`, `<ol>`.
-- `:focus-visible`, not `:focus`: `outline: 2px solid var(--color-focus); outline-offset: 2px`. On the royal band `.band` turns the ring white.
+- `:focus-visible`, not `:focus`: `outline: 2px solid var(--color-focus); outline-offset: 2px`. On the royal band `.band` turns the ring white. A `.window` on the band keeps the royal ink ring, because it sits on `surface`.
 - The theme toggle is a `role="group"` named “Theme” holding two `aria-pressed` buttons.
 - While the mobile menu is open, `main` and the footer are `inert`, Tab cycles inside the header and the menu, and Escape returns focus to the menu button.
 - The example tabs use a roving `tabindex` (`0` on the selected tab, `-1` elsewhere) and answer Arrow keys in both directions, Home, and End.
@@ -200,7 +200,7 @@ Raw values live in `:root` and are read only by `@theme`. Light values first, da
 | `--color-danger-soft`    | red tint          | Removed-line and danger-pill fill                                    |
 | `--color-warning`        | amber             | “Dismissed”                                                          |
 | `--color-warning-soft`   | amber tint        | Warning-pill fill                                                    |
-| `--color-focus`          | royal ink         | The focus ring (white on `.band`)                                    |
+| `--color-focus`          | royal ink         | The focus ring (white on `.band`, outside a `.window`)               |
 
 ## Themes
 
@@ -308,7 +308,7 @@ From `md`, a table in a horizontal `ScrollArea`, with the PR Agent column on `ac
 
 ### Closing band
 
-`site/components/cta-banner.tsx`: `.band` full bleed, the headline in the hero recipe, one sentence, and the clone command in a `bg-surface shadow-window` box with a primary `CopyButton`. Nothing else.
+`site/components/cta-banner.tsx`: `.band` full bleed, the headline in the hero recipe, one sentence, and the clone command in a `.window` box with a primary `CopyButton`. Nothing else.
 
 ### GitHub output primitives
 
