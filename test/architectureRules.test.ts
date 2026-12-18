@@ -481,7 +481,7 @@ const PROMPT_STYLE_PROBE: Record<string, string> = {
     'export const phrase = "Under no circumstances skip the read.";',
     'export const bang = "Read the file!";',
     'const helper = "Read LOUDLY."; export const alias = helper;',
-    'export const allowed = "Use API, JSON, PR, ASD-STE100, UTF-8, SQL/XSS and JS/TS. Report P0/P1 and AND/OR.";',
+    'export const allowed = "Use API, JSON, PR, SOP, ASD-STE100, UTF-8, SQL/XSS and JS/TS. Report P0/P1 and AND/OR.";',
     'export const contract = "detail (required): MUST BE SHORT!";',
     'export const tag = "<UNTRUSTED_EVIDENCE>";',
     'export const flags = new RegExp(runtime, "GI");',

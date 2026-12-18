@@ -21,6 +21,7 @@ export const ACRONYMS = [
   "RBAC",
   "RCE",
   "SHA",
+  "SOP",
   "SQL",
   "SQL/JSON",
   "SQL/XSS",

@@ -571,6 +571,12 @@ describe("runSpecialist", () => {
       verificationSystemPrompt,
       BOUND_POLICY_JUDGE_SYSTEM_PROMPT,
     ];
+    expect(reasoningDisciplineGuidance).toBe(
+      [
+        "## Reasoning discipline",
+        "Read every governing SOP, policy, and constraint before taking any mutating or external action. Minimize thinking tokens: do not loop or re-evaluate settled decisions. Before your final response, run one brief check across every item to verify no rule, exception, or edge case was missed. Keep responses concise.",
+      ].join("\n"),
+    );
     for (const prompt of prompts) {
       expect(prompt.split(reasoningDisciplineGuidance).length - 1).toBe(1);
       expect(prompt.endsWith(reasoningDisciplineGuidance)).toBe(true);
