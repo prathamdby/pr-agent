@@ -1075,6 +1075,7 @@ function parseCreateConcurrentIndexStatement(
   idx += 1;
 
   const columns: IndexKeyColumn[] = [];
+  let closedColumnList = false;
   while (idx < tokens.length) {
     const colToken = tokens[idx];
     if (colToken === undefined) {
@@ -1145,6 +1146,13 @@ function parseCreateConcurrentIndexStatement(
 
     if (isSymbol(tokens[idx], ",")) {
       idx += 1;
+      if (idx >= tokens.length) {
+        return fail(
+          "Unterminated index column list after ','",
+          tokens[idx - 1]?.line ?? colToken.line,
+          "Add the next column name and close the key column list with ')'",
+        );
+      }
       if (isSymbol(tokens[idx], ")")) {
         return fail(
           "Trailing comma in index column list",
@@ -1156,7 +1164,16 @@ function parseCreateConcurrentIndexStatement(
     }
     if (isSymbol(tokens[idx], ")")) {
       idx += 1;
+      closedColumnList = true;
       break;
+    }
+
+    if (tokens[idx] === undefined) {
+      return fail(
+        "Unterminated index column list",
+        colToken.line,
+        "Close the key column list with ')'",
+      );
     }
 
     return fail(
@@ -1164,6 +1181,10 @@ function parseCreateConcurrentIndexStatement(
       tokens[idx]?.line ?? colToken.line,
       "Use plain column names with optional ASC/DESC and NULLS FIRST/LAST",
     );
+  }
+
+  if (!closedColumnList) {
+    return fail("Unterminated index column list", line, "Close the key column list with ')'");
   }
 
   if (columns.length === 0) {
@@ -1383,10 +1404,126 @@ function isProceduralBodyStatement(tokens: readonly SqlToken[]): boolean {
   return isKeyword(tokens[idx], "function") || isKeyword(tokens[idx], "procedure");
 }
 
+function detectBlockingAlterTableIndexDdl(tokens: readonly SqlToken[]): {
+  readonly tableSchema: string | null;
+  readonly tableName: string | null;
+  readonly kind: string;
+} | null {
+  if (!isKeyword(tokens[0], "alter") || !isKeyword(tokens[1], "table")) return null;
+  let idx = 2;
+  if (isKeyword(tokens[idx], "if") && isKeyword(tokens[idx + 1], "exists")) {
+    idx += 2;
+  }
+  if (isKeyword(tokens[idx], "only")) {
+    idx += 1;
+  }
+  const target = parseQualifiedName(tokens, idx);
+  const tableSchema = target.ok ? target.schema : null;
+  const tableName = target.ok ? target.name : null;
+  if (target.ok) {
+    idx = target.nextIndex;
+    if (isSymbol(tokens[idx], "*")) idx += 1;
+  }
+
+  const actions: SqlToken[][] = [];
+  let current: SqlToken[] = [];
+  let depth = 0;
+  for (let i = idx; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === undefined) continue;
+    if (isSymbol(tok, "(")) depth += 1;
+    else if (isSymbol(tok, ")") && depth > 0) depth -= 1;
+    if (depth === 0 && isSymbol(tok, ",")) {
+      if (current.length > 0) {
+        actions.push(current);
+        current = [];
+      }
+      continue;
+    }
+    current.push(tok);
+  }
+  if (current.length > 0) {
+    actions.push(current);
+  }
+
+  for (const action of actions) {
+    if (!isKeyword(action[0], "add")) continue;
+    let cursor = 1;
+    if (isKeyword(action[cursor], "constraint")) {
+      const constraintName = parseIdent(action[cursor + 1]);
+      if (constraintName === null) {
+        return { tableSchema, tableName, kind: "ADD CONSTRAINT" };
+      }
+      cursor += 2;
+    }
+
+    if (isKeyword(action[cursor], "unique")) {
+      if (isKeyword(action[cursor + 1], "using") && isKeyword(action[cursor + 2], "index")) {
+        continue;
+      }
+      return { tableSchema, tableName, kind: "ADD UNIQUE" };
+    }
+    if (isKeyword(action[cursor], "primary") && isKeyword(action[cursor + 1], "key")) {
+      if (isKeyword(action[cursor + 2], "using") && isKeyword(action[cursor + 3], "index")) {
+        continue;
+      }
+      return { tableSchema, tableName, kind: "ADD PRIMARY KEY" };
+    }
+    if (isKeyword(action[cursor], "exclude")) {
+      return { tableSchema, tableName, kind: "ADD EXCLUDE" };
+    }
+
+    let colDepth = 0;
+    for (let i = cursor; i < action.length; i += 1) {
+      const tok = action[i];
+      if (isSymbol(tok, "(")) colDepth += 1;
+      else if (isSymbol(tok, ")") && colDepth > 0) colDepth -= 1;
+      if (colDepth !== 0) continue;
+      if (isKeyword(tok, "unique")) {
+        return { tableSchema, tableName, kind: "ADD COLUMN ... UNIQUE" };
+      }
+      if (isKeyword(tok, "primary") && isKeyword(action[i + 1], "key")) {
+        return { tableSchema, tableName, kind: "ADD COLUMN ... PRIMARY KEY" };
+      }
+    }
+  }
+
+  return null;
+}
+
+function isSearchPathMutation(tokens: readonly SqlToken[]): boolean {
+  if (isKeyword(tokens[0], "set")) {
+    let idx = 1;
+    if (isKeyword(tokens[idx], "session") || isKeyword(tokens[idx], "local")) {
+      idx += 1;
+    }
+    if (isKeyword(tokens[idx], "search_path")) {
+      return true;
+    }
+  }
+  if (isKeyword(tokens[0], "reset") && isKeyword(tokens[1], "search_path")) {
+    return true;
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    const arg = tokens[i + 2];
+    if (
+      isKeyword(tokens[i], "set_config") &&
+      isSymbol(tokens[i + 1], "(") &&
+      arg?.kind === "string" &&
+      arg.value.trim().toLowerCase() === "search_path"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function containsIndexDdlTokens(source: string, depth = 0): boolean {
   const lexed = tokenizeSql(source);
   if (!lexed.ok) {
-    return /\b(?:create\s+(?:unique\s+)?index|drop\s+index)\b/i.test(source);
+    return /\b(?:create\s+(?:unique\s+)?index|drop\s+index|reindex|cluster|alter\s+table\b[\s\S]*\b(?:unique|primary\s+key|exclude))\b/i.test(
+      source,
+    );
   }
   const code = lexed.tokens.filter((t) => t.kind !== "line_comment" && t.kind !== "block_comment");
   for (let i = 0; i < code.length; i += 1) {
@@ -1396,6 +1533,12 @@ function containsIndexDdlTokens(source: string, depth = 0): boolean {
       if (isKeyword(code[i + 1], "unique") && isKeyword(code[i + 2], "index")) return true;
     }
     if (isKeyword(token, "drop") && isKeyword(code[i + 1], "index")) return true;
+    if (isKeyword(token, "reindex") || isKeyword(token, "cluster")) return true;
+    if (isKeyword(token, "alter") && isKeyword(code[i + 1], "table")) {
+      const end = code.findIndex((tok, pos) => pos > i && isSymbol(tok, ";"));
+      const slice = end === -1 ? code.slice(i) : code.slice(i, end);
+      if (detectBlockingAlterTableIndexDdl(slice) !== null) return true;
+    }
     if (
       depth < 3 &&
       token !== undefined &&
@@ -1458,7 +1601,7 @@ function checkDirectives(
         suggestion: `Place "${NO_TRANSACTION_DIRECTIVE}" once on line 1 at column 1`,
       });
     } else if (token.kind === "block_comment") {
-      if (/^\/\*[\s\S]*\bmigration\s*:/i.test(token.raw)) {
+      if (/^\/\*\s*migration\s*:/i.test(token.raw)) {
         diagnostics.push({
           file,
           line: token.line,
@@ -1701,6 +1844,64 @@ export function parseMigrationSql(file: string, rawSql: string): MigrationParseR
         kind: "migration_statement_disallowed",
         reason: "DROP INDEX is not allowed in transactional migrations",
         suggestion: `Move this removal into a separate migration starting with "${NO_TRANSACTION_DIRECTIVE}" and use DROP INDEX CONCURRENTLY IF EXISTS`,
+      });
+      continue;
+    }
+
+    if (isKeyword(stmt.tokens[0], "reindex")) {
+      diagnostics.push({
+        file,
+        line: stmt.line,
+        kind: "migration_statement_disallowed",
+        reason: "REINDEX is not allowed in transactional migrations",
+        suggestion:
+          "Rebuild indexes outside transactional migrations without blocking table writes",
+      });
+      continue;
+    }
+
+    if (isKeyword(stmt.tokens[0], "cluster")) {
+      diagnostics.push({
+        file,
+        line: stmt.line,
+        kind: "migration_statement_disallowed",
+        reason: "CLUSTER is not allowed in transactional migrations",
+        suggestion:
+          "Avoid CLUSTER in migrations because it locks the table and rebuilds all indexes",
+      });
+      continue;
+    }
+
+    if (isSearchPathMutation(stmt.tokens)) {
+      diagnostics.push({
+        file,
+        line: stmt.line,
+        kind: "migration_statement_disallowed",
+        reason: "Mutating search_path is not allowed in transactional migrations",
+        suggestion:
+          "Use explicit schema qualification instead of SET search_path or set_config('search_path', ...)",
+      });
+      continue;
+    }
+
+    const alterIndexDdl = detectBlockingAlterTableIndexDdl(stmt.tokens);
+    if (
+      alterIndexDdl !== null &&
+      (alterIndexDdl.tableName === null ||
+        !createdTables.has(tableKey(alterIndexDdl.tableSchema, alterIndexDdl.tableName)))
+    ) {
+      const targetLabel =
+        alterIndexDdl.tableName === null
+          ? "unknown table"
+          : alterIndexDdl.tableSchema !== null
+            ? `${alterIndexDdl.tableSchema}.${alterIndexDdl.tableName}`
+            : alterIndexDdl.tableName;
+      diagnostics.push({
+        file,
+        line: stmt.line,
+        kind: "migration_statement_disallowed",
+        reason: `ALTER TABLE ${alterIndexDdl.kind} on "${targetLabel}" builds an index synchronously unless that table was unconditionally created earlier in the same migration`,
+        suggestion: `Build the index first in a "${NO_TRANSACTION_DIRECTIVE}" migration and attach it with ADD CONSTRAINT ... USING INDEX`,
       });
       continue;
     }

@@ -1307,6 +1307,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
     await withDisposableDatabase("active", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl);
       const restrictedRole = `pr_agent_npriv_${randomUUID().replaceAll("-", "").slice(0, 8)}`;
+      const restrictedPassword = randomUUID().replaceAll("-", "");
       const migDir = createFixtureDir({
         "049_active_idx.sql": [
           "-- migration: no-transaction",
@@ -1321,7 +1322,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
       let snapshotOpen = false;
       try {
         await dbPool.query(
-          `CREATE ROLE ${quoteDatabaseIdent(restrictedRole)} LOGIN PASSWORD 'restricted_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE`,
+          `CREATE ROLE ${quoteDatabaseIdent(restrictedRole)} LOGIN PASSWORD '${restrictedPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE`,
         );
         await dbPool.query(
           `GRANT CONNECT ON DATABASE ${quoteDatabaseIdent(new URL(dbUrl).pathname.slice(1))} TO ${quoteDatabaseIdent(restrictedRole)}`,
@@ -1372,7 +1373,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
 
         const restrictedUrl = new URL(dbUrl);
         restrictedUrl.username = restrictedRole;
-        restrictedUrl.password = "restricted_pw";
+        restrictedUrl.password = restrictedPassword;
         restrictedPool = productionTimeoutPool(restrictedUrl.toString(), 1);
 
         await expect(
@@ -1485,6 +1486,26 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         await poolA.end();
         await poolB.end();
         rmSync(migDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("throws db.index_postcondition_failed immediately when the target table does not exist", async () => {
+    await withDisposableDatabase("missing_tbl", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl);
+      const migDir = createFixtureDir({
+        "049_missing_table.sql": [
+          "-- migration: no-transaction",
+          "CREATE INDEX CONCURRENTLY IF NOT EXISTS missing_tbl_idx ON nonexistent_table (val);",
+        ].join("\n"),
+      });
+      try {
+        await expect(runMigrations(dbPool, { migrationsDir: migDir })).rejects.toMatchObject({
+          code: "db.index_postcondition_failed",
+        });
+      } finally {
+        rmSync(migDir, { recursive: true, force: true });
+        await dbPool.end();
       }
     });
   });
