@@ -103,7 +103,9 @@ export async function makeDirectoriesWritable(dir: string) {
         return childDirs;
       }),
     );
-    for (const dirs of nextDirs) pending.push(...dirs);
+    for (const dirs of nextDirs) {
+      for (const child of dirs) pending.push(child);
+    }
   }
 }
 

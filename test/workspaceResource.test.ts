@@ -233,20 +233,21 @@ describe("WorkspaceResource", () => {
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "file.txt"), "ok");
     }
-    for (const dir of [
+    const allDirs = [
       ...dirs,
       join(rootDir, "a", "b"),
       join(rootDir, "a"),
       join(rootDir, "e", "f"),
       join(rootDir, "e"),
       rootDir,
-    ]) {
+    ];
+    for (const dir of allDirs) {
       await chmod(dir, 0o555);
     }
 
     await makeDirectoriesWritable(rootDir);
 
-    for (const dir of [rootDir, ...dirs]) {
+    for (const dir of allDirs) {
       const mode = (await stat(dir)).mode & 0o777;
       expect(mode & 0o200).toBe(0o200);
     }

@@ -323,6 +323,12 @@ describe("observeWorkCancelAndLease", () => {
       "wi-1",
       3,
     ]);
+    const sql = vi.mocked(queryOne).mock.calls[0]?.[1] ?? "";
+    expect(sql).toContain("FROM pr_actor_leases");
+    expect(sql).toContain("lease_epoch = $2");
+    expect(sql).toContain("expires_at > now()");
+    expect(sql).toContain("cancel_requested_at IS NULL");
+    expect(sql).toContain("status NOT IN ('superseded', 'cancelled')");
 
     vi.mocked(queryOne).mockResolvedValueOnce({ active: false, lease_held: true });
     await expect(observeWorkCancelAndLease(pool, "wi-1", 3)).resolves.toEqual({
