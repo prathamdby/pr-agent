@@ -172,9 +172,7 @@ function RootLayout() {
         <a href="#main-content" className="skip-link">
           Skip to content
         </a>
-        <div className="page-frame">
-          <Outlet />
-        </div>
+        <Outlet />
         <DocumentScrollBar />
         <script dangerouslySetInnerHTML={{ __html: renderWebMcpScript() }} />
         <Scripts />

@@ -23,7 +23,7 @@ function Home() {
   return (
     <>
       <JsonLd />
-      <Header edgeBase="wash" />
+      <Header />
       <main id="main-content">
         <Hero />
         <DeferredProviders />
@@ -36,7 +36,7 @@ function Home() {
         <DeferredUsage />
         <DeferredCta />
       </main>
-      <Footer continuesSky />
+      <Footer />
     </>
   );
 }

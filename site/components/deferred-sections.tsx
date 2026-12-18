@@ -34,7 +34,7 @@ const loaded = import.meta.env.SSR
     ])
   : null;
 
-type SectionComponent = ComponentType<{ continuesSky?: boolean }>;
+type SectionComponent = ComponentType;
 
 const CONTROL = "button, summary, [role='tab'], input, select, textarea";
 
@@ -75,15 +75,7 @@ function controlFrom(target: Element) {
   return target.closest(CONTROL);
 }
 
-function ClientIsland({
-  id,
-  sectionId,
-  continuesSky = false,
-}: {
-  readonly id: string;
-  readonly sectionId: SectionId;
-  readonly continuesSky?: boolean;
-}) {
+function ClientIsland({ id, sectionId }: { readonly id: string; readonly sectionId: SectionId }) {
   const [html] = useState(() => document.getElementById(id)?.innerHTML ?? "");
   const [Comp, setComp] = useState<SectionComponent | null>(null);
   const pending = useRef<PendingAction | null>(null);
@@ -185,7 +177,7 @@ function ClientIsland({
   if (Comp !== null) {
     return (
       <div id={id} ref={rootRef} style={{ display: "contents" }}>
-        <Comp continuesSky={continuesSky} />
+        <Comp />
       </div>
     );
   }
@@ -220,12 +212,10 @@ function Island({
   id,
   sectionId,
   children,
-  continuesSky = false,
 }: {
   readonly id: string;
   readonly sectionId: SectionId;
   readonly children: ReactNode;
-  readonly continuesSky?: boolean;
 }) {
   if (import.meta.env.SSR && markup !== null) {
     return (
@@ -236,7 +226,7 @@ function Island({
       />
     );
   }
-  return <ClientIsland id={id} sectionId={sectionId} continuesSky={continuesSky} />;
+  return <ClientIsland id={id} sectionId={sectionId} />;
 }
 
 const OBSERVE: ReadonlyArray<readonly [string, SectionId]> = [

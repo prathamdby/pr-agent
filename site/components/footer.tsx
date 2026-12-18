@@ -33,7 +33,7 @@ const AGENT_FILES = AGENT_RESOURCES.filter(
 const linkClassName =
   "inline-flex min-h-8 items-center rounded-xs text-sm text-text-secondary transition-colors duration-150 hover:text-text";
 
-const legalLinkClassName = "hit-area rounded-xs focus-visible:outline-on-accent hover:underline";
+const legalLinkClassName = "hit-area rounded-xs transition-colors duration-150 hover:text-text";
 
 export function UsefulShelfBadge() {
   return (
@@ -48,13 +48,13 @@ export function UsefulShelfBadge() {
   );
 }
 
-export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
+export function Footer() {
   const year = new Date().getFullYear();
   return (
-    <footer className={continuesSky ? "sky-fold sky-fold-continued" : "sky-fold"}>
-      <div className="container-x pt-region pb-inset-md sm:pt-section-sm sm:pb-inset-md">
-        <div className="grid grid-cols-2 gap-x-cluster gap-y-block sm:grid-cols-3 lg:grid-cols-[minmax(0,4fr)_minmax(0,2fr)_minmax(0,2fr)_minmax(0,3fr)] lg:gap-region">
-          <div className="col-span-2 pb-inline sm:col-span-3 lg:col-span-1 lg:pb-0">
+    <footer>
+      <div className="container-x pt-section-sm pb-inset-md lg:pt-section-md">
+        <div className="grid grid-cols-2 gap-x-cluster gap-y-block sm:grid-cols-3 lg:grid-cols-12 lg:gap-cluster">
+          <div className="col-span-2 sm:col-span-3 lg:col-span-4">
             <a href="/" className="inline-flex items-center gap-inline rounded-sm text-text">
               <img
                 src="/logo.png"
@@ -63,15 +63,15 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
                 height={28}
                 className="size-7 rounded-sm outline-none"
               />
-              <span className="text-ui font-semibold tracking-[-0.01em]">{PRODUCT_NAME}</span>
+              <span className="text-ui font-title">{PRODUCT_NAME}</span>
             </a>
-            <p className="mt-group max-w-md text-sm leading-body text-text-secondary lg:max-w-xs">
+            <p className="mt-group max-w-xs text-sm leading-body text-text-secondary">
               AI pull request reviews on servers you run. MIT licensed, no per-seat fee, your GitHub
               credentials and model keys stay with you.
             </p>
           </div>
 
-          <div>
+          <div className="lg:col-span-2 lg:col-start-6">
             <p className="text-sm font-medium text-text">Product</p>
             <ul className="mt-inline flex flex-col">
               {PRODUCT_LINKS.map((link) => (
@@ -83,7 +83,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
               ))}
             </ul>
           </div>
-          <div>
+          <div className="lg:col-span-2">
             <p className="text-sm font-medium text-text">For agents</p>
             <ul className="mt-inline flex flex-col">
               {AGENT_FILES.map((resource) => (
@@ -99,7 +99,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
               ))}
             </ul>
           </div>
-          <div className="col-span-2 sm:col-span-1">
+          <div className="col-span-2 sm:col-span-1 lg:col-span-3">
             <p className="text-sm font-medium text-text">Documentation</p>
             <ul className="mt-inline flex flex-col">
               {DOC_LINKS.map((doc) => (
@@ -118,14 +118,11 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
           </div>
         </div>
 
-        <div className="mt-section-lg flex flex-wrap items-center justify-between gap-x-cluster gap-y-group border-t border-on-accent/40 pt-inset-md text-label text-on-accent sm:mt-section-xl lg:justify-start">
+        <div className="mt-section-sm flex flex-wrap items-center justify-between gap-x-cluster gap-y-group border-t border-line pt-inset-md text-label text-text-tertiary lg:justify-start">
           <p className="tabular">
             © {year} {PRODUCT_NAME}. MIT licensed.
           </p>
-          <span
-            aria-hidden="true"
-            className="hidden h-4 w-px bg-on-accent/40 lg:order-last lg:block"
-          />
+          <span aria-hidden="true" className="hidden h-4 w-px bg-line lg:order-last lg:block" />
           <ul className="flex items-center gap-related lg:order-last lg:gap-inline">
             {SOCIAL_LINKS.map(({ href, label, Icon }) => (
               <li key={href}>
@@ -135,7 +132,7 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
                   rel="noopener noreferrer"
                   aria-label={label}
                   title={label}
-                  className="grid size-6 place-items-center rounded-xs transition-opacity duration-150 focus-visible:outline-on-accent hover:opacity-75"
+                  className="grid size-6 place-items-center rounded-xs text-text-secondary transition-colors duration-150 hover:text-text"
                 >
                   <Icon className="size-5 lg:size-4.5" />
                 </a>
@@ -173,10 +170,6 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
             </li>
           </ul>
         </div>
-      </div>
-
-      <div aria-hidden="true" className="wordmark-clip container-x">
-        <span className="wordmark-sky">{PRODUCT_NAME}</span>
       </div>
     </footer>
   );

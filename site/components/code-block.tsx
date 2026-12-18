@@ -52,19 +52,15 @@ function highlight(code: string, language: Language) {
 
 export function CodeBlock({ label, code, language }: CodeBlockProps) {
   return (
-    <figure className="rounded-lg bg-surface-raised p-inset-xs shadow-ring">
-      <figcaption className="flex items-center justify-between gap-related px-inline pt-hair pb-inline">
+    <figure className="window overflow-hidden">
+      <figcaption className="flex items-center justify-between gap-related border-b border-line bg-surface-raised py-hair pr-hair pl-related">
         <span className="inline-flex items-center gap-inline text-xs font-medium text-text-secondary">
           <Terminal className="size-3.5" />
           {label}
         </span>
         <CopyButton text={code} target={`${label} snippet`} />
       </figcaption>
-      <ScrollArea
-        axis="x"
-        as="pre"
-        viewportClassName="rounded-sm bg-surface p-inset-sm text-label leading-body shadow-soft"
-      >
+      <ScrollArea axis="x" as="pre" viewportClassName="p-inset-sm text-label leading-body">
         <code>{highlight(code, language)}</code>
       </ScrollArea>
     </figure>

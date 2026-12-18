@@ -2,7 +2,6 @@ import { ButtonLink } from "@/components/button";
 import { Footer } from "@/components/footer";
 import { Header } from "@/components/header";
 import { ArrowUpRight, ChevronRight } from "@/components/icons";
-import { Eyebrow } from "@/components/section";
 import { AGENT_RESOURCES } from "@/lib/agentResources";
 import { REPO_URL } from "@/lib/site";
 
@@ -10,18 +9,20 @@ export function NotFound() {
   return (
     <>
       <Header />
-      <main id="main-content" className="container-x py-section-sm sm:py-section-lg">
-        <div className="grid gap-region lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-section-md">
-          <div>
-            <Eyebrow>404</Eyebrow>
-            <h1 className="mt-group text-[clamp(2rem,4vw,3rem)] font-display leading-display tracking-display text-text">
+      <main id="main-content" className="container-x py-section-sm sm:py-section-md">
+        <p className="tabular text-figure leading-figure font-display tracking-display text-accent-text">
+          404
+        </p>
+        <div className="mt-block grid grid-cols-1 gap-region border-t border-line-strong pt-block lg:grid-cols-12 lg:gap-cluster lg:pt-region">
+          <div className="lg:col-span-5">
+            <h1 className="text-section leading-section font-display tracking-display text-text">
               This page does not exist
             </h1>
-            <p className="mt-related max-w-[46ch] text-base leading-description text-text-secondary sm:text-lead">
+            <p className="mt-related max-w-measure text-base leading-description text-text-secondary sm:text-lead">
               The PR Agent site is one landing page plus a few machine-readable files. Everything it
               publishes is listed here.
             </p>
-            <div className="mt-block flex flex-wrap gap-related">
+            <div className="mt-cluster flex flex-wrap gap-related">
               <ButtonLink href="/" trailingIcon={<ChevronRight className="size-4" />}>
                 Go to the landing page
               </ButtonLink>
@@ -36,11 +37,11 @@ export function NotFound() {
             </div>
           </div>
 
-          <ul className="divide-y divide-line card px-inset-md">
+          <ul className="border-t border-line lg:col-span-7 lg:border-t-0">
             {AGENT_RESOURCES.map((resource) => (
               <li
                 key={resource.path}
-                className="flex flex-col gap-hair py-group sm:flex-row sm:items-baseline sm:gap-cluster"
+                className="flex flex-col gap-hair border-b border-line py-group sm:flex-row sm:items-baseline sm:gap-cluster"
               >
                 <a
                   href={resource.path}

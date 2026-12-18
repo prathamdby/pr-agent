@@ -4,9 +4,9 @@ export function Providers() {
   return (
     <section id="providers" aria-labelledby="providers-heading" className="scroll-mt-page-sm">
       <div className="container-x">
-        <div className="flex flex-col gap-cluster border-y border-line py-block lg:flex-row lg:items-center lg:gap-region">
-          <div className="max-w-sm shrink-0">
-            <h2 id="providers-heading" className="text-sm font-medium text-text">
+        <div className="grid grid-cols-1 gap-cluster border-y border-line py-cluster lg:grid-cols-12 lg:items-center">
+          <div className="lg:col-span-5">
+            <h2 id="providers-heading" className="text-ui font-heading text-text">
               Bring your own model keys
             </h2>
             <p className="mt-hair text-label leading-body text-text-secondary">
@@ -14,7 +14,7 @@ export function Providers() {
             </p>
           </div>
           <ul
-            className="flex flex-wrap items-center gap-x-block gap-y-group text-text-tertiary lg:ml-auto"
+            className="flex flex-wrap items-center gap-x-block gap-y-group text-text-tertiary lg:col-span-7 lg:justify-end"
             aria-label="Supported model providers"
           >
             {PROVIDER_MARKS.map((Mark) => (

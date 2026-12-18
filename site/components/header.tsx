@@ -14,10 +14,10 @@ const NAV = [
   { href: "/#faq", label: "FAQ" },
 ] as const;
 
-const INERT_SELECTOR = "main, .page-frame > footer";
+const INERT_SELECTOR = "main, body > footer";
 const FOCUSABLE = "a[href], button:not([disabled])";
 
-export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash" }) {
+export function Header() {
   const [open, setOpen] = useState(false);
   const [instant, setInstant] = useState(false);
   const [stuck, setStuck] = useState(false);
@@ -116,7 +116,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
         className="pointer-events-none absolute inset-x-0 top-0 h-px"
       />
       <div className="site-header sticky top-0 z-40">
-        <header ref={header} data-stuck={stuck} data-open={open} className="shadow-header-edge">
+        <header ref={header} data-stuck={stuck} data-open={open}>
           <div className="container-x flex h-16 items-center justify-between gap-group">
             <Link
               to="/"
@@ -130,17 +130,15 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
                 height={28}
                 className="size-7 shrink-0 rounded-sm outline-none"
               />
-              <span className="truncate text-ui font-semibold tracking-[-0.01em]">
-                {PRODUCT_NAME}
-              </span>
+              <span className="truncate text-ui font-title">{PRODUCT_NAME}</span>
             </Link>
 
-            <nav aria-label="Primary" className="hidden items-center gap-hair md:flex">
+            <nav aria-label="Primary" className="hidden items-center gap-cluster md:flex">
               {NAV.map((item) => (
                 <a
                   key={item.href}
                   href={item.href}
-                  className="btn btn-ghost nav-link h-9 font-normal"
+                  className="hit-area rounded-xs text-ui text-text-secondary transition-colors duration-150 hover:text-text"
                 >
                   {item.label}
                 </a>
@@ -155,14 +153,14 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
                 href={REPO_URL}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="btn btn-ghost btn-leading hidden h-9 font-normal sm:inline-flex"
+                className="btn btn-ghost btn-leading hidden h-9 px-related font-normal sm:inline-flex"
               >
                 <GitHubMark className="size-4" />
                 <span>GitHub</span>
               </a>
               <ButtonLink
                 href="/#usage"
-                className="h-9"
+                className="h-9 px-group"
                 trailingIcon={<ChevronRight className="size-4" />}
                 onClick={closeForNavigation}
               >
@@ -171,7 +169,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
               <button
                 ref={menuButton}
                 type="button"
-                className="btn btn-ghost size-9 px-0 aria-expanded:bg-surface aria-expanded:text-text aria-expanded:shadow-soft md:hidden"
+                className="btn btn-ghost size-9 px-0 aria-expanded:bg-surface-hover aria-expanded:text-text md:hidden"
                 aria-expanded={open}
                 aria-controls="mobile-menu"
                 aria-label={open ? "Close menu" : "Open menu"}
@@ -190,20 +188,6 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
           </div>
         </header>
 
-        {open ? (
-          <>
-            <div
-              aria-hidden="true"
-              data-top={edgeBase === "wash" ? "wash" : undefined}
-              className="toolbar-fade md:hidden"
-            />
-            <div
-              aria-hidden="true"
-              data-top={edgeBase === "wash" ? "wash" : undefined}
-              className="toolbar-edge md:hidden"
-            />
-          </>
-        ) : null}
         <div
           aria-hidden="true"
           data-open={open}
@@ -234,7 +218,7 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
             target="_blank"
             rel="noopener noreferrer"
             onClick={dismiss}
-            className="menu-well"
+            className="btn btn-secondary btn-leading m-hair"
           >
             <GitHubMark className="size-4" />
             GitHub

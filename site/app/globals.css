@@ -19,96 +19,47 @@
 }
 
 /*
-  Primitives. Raw values only. Nothing outside the @theme block below reads them, so components
-  can only reach a colour through the purpose it serves.
-  Blues are sampled from site/assets/logo-source.png: sky #339bfd, royal #1e69e9.
-*/
-/*
-  Dark is a second set of values for the same names. `:root[data-theme="dark"]` re-points the
-  primitives that flip; the semantic tokens below never change. Primitives that must look the
-  same in both themes (white, the cloud art blues, the brand blues) are never overridden.
+  Primitives: raw values only. Nothing outside @theme reads them, so a component can only reach
+  a colour through the job it does. Royal #1e69e9 is sampled from site/assets/logo-source.png.
+  Dark re-points the primitives that flip and nothing else; the royal field stays royal in both
+  themes because it is the brand.
 */
 :root {
   --palette-white: #ffffff;
-  --palette-backdrop: #f6f7f9;
-  --palette-surface: #ffffff;
-  --palette-surface-raised: #f6f7f9;
-  --palette-gray-100: #eef0f3;
-  --palette-gray-200: #e3e6eb;
-  --palette-gray-500: #687286;
-  --palette-gray-700: #4a5568;
-  --palette-gray-950: #0f1522;
+  --palette-paper: #ffffff;
+  --palette-paper-raised: #f5f7fa;
+  --palette-paper-hover: #eef1f5;
+  --palette-rule: #e4e7ec;
+  --palette-rule-strong: #c9d0da;
+  --palette-ink: #0d1320;
+  --palette-ink-secondary: #475266;
+  --palette-ink-tertiary: #687286;
   --palette-overlay: #ffffff;
-  --palette-overlay-hover: #f6f7f9;
-  --palette-overlay-well: #f6f7f9;
-  --palette-scrim: rgb(15 21 34 / 0.22);
-  --palette-blue-50: #edf5ff;
-  --palette-blue-100: #d9eafe;
-  --palette-blue-200: #b9dcfc;
-  --palette-blue-600: #1e69e9;
-  --palette-blue-hover: #2a74f0;
-  --palette-blue-press: #1a5dd0;
-  --palette-wash-50: #edf5ff;
-  --palette-wash-100: #d9eafe;
-  --palette-wash-200: #b9dcfc;
-  /* Opaque toolbar sample while the mobile menu is open. Wash is the landing sky. */
-  --palette-toolbar-edge: color-mix(in srgb, rgb(15 21 34) 22%, var(--palette-surface));
-  --palette-toolbar-edge-wash: color-mix(in srgb, rgb(15 21 34) 22%, var(--palette-wash-200));
-  --palette-sky-deep: #339bfd;
-  --palette-accent-tint: #edf5ff;
-  --palette-accent-ink: #1858cc;
-  --palette-haze: #ffffff;
-  --palette-green-100: #dcf7e3;
-  --palette-green-700: #1a7f37;
-  --palette-red-100: #ffe9e6;
-  --palette-red-700: #c9262f;
-  --palette-amber-100: #fff1cf;
-  --palette-amber-700: #9a6700;
+  --palette-scrim: rgb(13 19 32 / 0.24);
+  --palette-royal: #1e69e9;
+  --palette-royal-hover: #2a74f0;
+  --palette-royal-press: #1a5dd0;
+  --palette-royal-ink: #1858cc;
+  --palette-royal-tint: #eef5ff;
+  --palette-green: #1a7f37;
+  --palette-green-tint: #e6f6eb;
+  --palette-red: #c9262f;
+  --palette-red-tint: #ffecea;
+  --palette-amber: #9a6700;
+  --palette-amber-tint: #fff1cf;
 
-  /* Shadow inks as bare channels, so each shadow layer sets its own alpha. */
-  --palette-ink-neutral: 15 21 34;
-  --palette-ink-wash: 14 42 78;
-  --palette-ink-lit: 255 255 255;
-  --palette-ink-sky: 143 180 255;
-
-  /*
-    A shadow takes the hue of the surface it falls on. Neutral by default; the `.wash` rules in
-    the base layer switch it to a deep wash blue for objects sitting directly on a wash.
-  */
-  --shadow-ink: var(--palette-ink-neutral);
-  --shadow-brand: 30 105 233;
-
-  /*
-    How hard each part of a shadow reads. Light themes show depth in the drops and keep the edge
-    faint; dark themes flip it: a white hairline edge and much heavier drops. `--shadow-edge` is
-    only set in dark, where the hairline stops following the ink.
-  */
-  --shadow-drop-weight: 1;
-  --shadow-edge-weight: 1;
-  --shadow-glow-weight: 1;
-  --shadow-header-weight: 1;
-  --shadow-menu-weight: 1;
-  --shadow-menu-near: 1;
-  --shadow-menu-lit: 0;
-  --header-edge: var(--shadow-ink);
-  --header-edge-alpha: 0.05;
-  --header-edge-rest: 0;
-
-  /* Cloud puffs: opaque white in light, a faint sky haze in dark. */
-  --cloud-strength: 1;
+  /* Shadow ink as bare channels, so each layer sets its own alpha. */
+  --shadow-ink: 13 19 32;
+  --shadow-weight: 1;
 
   /* Body text takes a hair more air and less weight on a dark ground. */
   --leading-air: 0;
-  --tracking-body: 0;
   --weight-body: 400;
-  --weight-display: 480;
-  --weight-title: 520;
-  --weight-heading: 530;
-  --toggle-track: 45%;
+  --weight-display: 470;
 
   /*
-    4-pt spacing primitives. Every value is a multiple of 4px (0.25rem). Nothing outside @theme
-    reads these directly; components reach them through the Gestalt relationship tokens below.
+    4-pt spacing primitives. Components reach them only through the semantic spacing tokens in
+    @theme, named by the relationship they express.
   */
   --space-0: 0px;
   --space-1: 0.25rem;
@@ -128,301 +79,230 @@
 
   &[data-theme="dark"] {
     color-scheme: dark;
-    --palette-backdrop: #05080f;
-    --palette-surface: #0b111c;
-    --palette-surface-raised: #131a27;
-    --palette-gray-100: #1b2333;
-    --palette-gray-200: #232d3e;
-    --palette-gray-500: #8390a6;
-    --palette-gray-700: #a7b2c4;
-    --palette-gray-950: #e9eef6;
-    --palette-overlay: #131a27;
-    --palette-overlay-hover: #1b2333;
-    --palette-overlay-well: #0b111c;
-    --palette-scrim: rgb(3 6 12 / 0.55);
-    --palette-wash-50: #0f1b30;
-    --palette-wash-100: #142645;
-    --palette-wash-200: #1c3768;
-    --palette-toolbar-edge: color-mix(in srgb, rgb(3 6 12) 55%, var(--palette-surface));
-    --palette-toolbar-edge-wash: color-mix(in srgb, rgb(3 6 12) 55%, var(--palette-wash-200));
-    --palette-sky-deep: #1d4fb0;
-    --palette-accent-tint: #12213a;
-    --palette-accent-ink: #7ab8ff;
-    --palette-haze: #8fb4ff;
-    --palette-green-100: #0f2a19;
-    --palette-green-700: #4aca6a;
-    --palette-red-100: #2a1a20;
-    --palette-red-700: #ff7b72;
-    --palette-amber-100: #2b2312;
-    --palette-amber-700: #e0a93a;
-    --palette-ink-neutral: 0 0 0;
-    --palette-ink-wash: 0 0 0;
-
-    --shadow-edge: var(--palette-ink-lit);
-    --shadow-drop-weight: 7.3;
-    --shadow-edge-weight: 1.4;
-    --shadow-glow-weight: 2.3;
-    --shadow-header-weight: 0;
-    --shadow-menu-weight: 4.3;
-    --shadow-menu-near: 0;
-    --shadow-menu-lit: 0.05;
-    --header-edge: var(--palette-ink-sky);
-    --header-edge-alpha: 0.1;
-    --header-edge-rest: 0.1;
-    --cloud-strength: 0.13;
+    --palette-paper: #0b111c;
+    --palette-paper-raised: #121a27;
+    --palette-paper-hover: #1a2334;
+    --palette-rule: #1f2a3b;
+    --palette-rule-strong: #33415a;
+    --palette-ink: #e9eef6;
+    --palette-ink-secondary: #a7b2c4;
+    --palette-ink-tertiary: #8390a6;
+    --palette-overlay: #121a27;
+    --palette-scrim: rgb(3 6 12 / 0.6);
+    --palette-royal-ink: #7ab8ff;
+    --palette-royal-tint: #12213a;
+    --palette-green: #4aca6a;
+    --palette-green-tint: #0f2a19;
+    --palette-red: #ff7b72;
+    --palette-red-tint: #2c1a1f;
+    --palette-amber: #e0a93a;
+    --palette-amber-tint: #2b2312;
+    --shadow-ink: 0 0 0;
+    --shadow-weight: 4;
     --leading-air: 0.05;
-    --tracking-body: 0.005em;
     --weight-body: 380;
-    --weight-display: 470;
-    --weight-title: 490;
-    --weight-heading: 500;
-    --toggle-track: 55%;
+    --weight-display: 450;
   }
 }
 
 @theme {
+  /* Allo carries every word on the page; the brand typeface. */
   --font-sans: "Allo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* Geist Mono carries code, commands, file paths, and line numbers. */
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /*
-    Type sizes between Tailwind's stock steps, named by the job they do. They set font-size only,
-    so line height and weight stay with the caller.
-  */
-  --text-badge: 0.625rem; /* 10px: the bot badge and counters inside mock chrome */
-  --text-meta: 0.6875rem; /* 11px: meta lines, inline code, pills and pre blocks inside mocks */
-  --text-label: 0.8125rem; /* 13px: eyebrows, small print, compact controls, code blocks */
-  --text-ui: 0.9375rem; /* 15px: card copy, row and FAQ headings, tabs, menu links, brand name */
-  --text-lead: 1.0625rem; /* 17px: card titles, and section descriptions from `sm` */
+  /* 10px: the bot badge and counters inside mock chrome. */
+  --text-badge: 0.625rem;
+  /* 11px: meta lines, inline code, pills, and pre blocks inside mocks. */
+  --text-meta: 0.6875rem;
+  /* 13px: small print, compact controls, code, and line numbers. */
+  --text-label: 0.8125rem;
+  /* 15px: row copy, FAQ answers, tabs, menu links, and the brand name. */
+  --text-ui: 0.9375rem;
+  /* 17px: row titles and section descriptions from `sm`. */
+  --text-lead: 1.0625rem;
+  /* The hero headline: four lines on a phone, two on a desktop. */
+  --text-hero: clamp(2.75rem, 7.4vw, 7.25rem);
+  /* Every section headline. */
+  --text-section: clamp(2.125rem, 4.6vw, 4rem);
+  /* Step and command titles inside a section. */
+  --text-step: clamp(1.375rem, 2.2vw, 1.875rem);
+  /* The `$0` and 404 figures: display art at the largest size on the page. */
+  --text-figure: clamp(9rem, 26vw, 22rem);
 
-  /*
-    Weights sit in 20s: large type reads heavier than its number and small type lighter, so display
-    sizes take 20 off 500 and small headings add 20. Dark takes a step down in the dark block.
-  */
-  --font-weight-body: var(--weight-body);
+  /* Display headlines. Dark takes 20 off. */
   --font-weight-display: var(--weight-display);
-  --font-weight-title: var(--weight-title);
-  --font-weight-heading: var(--weight-heading);
-  --font-weight-pill: 560;
+  /* Step titles, row titles, and the brand name. */
+  --font-weight-title: 520;
+  /* Questions, table row headings, and tab labels. */
+  --font-weight-heading: 540;
 
-  /* Tracking tightens as type grows and opens for 12 to 13px labels. */
-  --tracking-display: -0.04em;
-  --tracking-title: -0.005em;
-  --tracking-label: 0.01em;
-  --tracking-pill: 0.02em;
+  /* Display type tightens hard as it grows. */
+  --tracking-display: -0.045em;
+  /* Step and row titles. */
+  --tracking-title: -0.015em;
 
-  /* Line height by size: tighter as the text grows. `--leading-air` is the dark theme's extra. */
-  --leading-display: 1;
+  /* Display line height: lines nearly touch at hero size. */
+  --leading-display: 0.94;
+  /* The `$0` and 404 figures: the glyphs nearly fill their line box. */
+  --leading-figure: 0.82;
+  /* Section headline line height. */
+  --leading-section: 1.02;
+  /* The hero support paragraph. */
   --leading-support: calc(1.5 + var(--leading-air));
+  /* Section descriptions. */
   --leading-description: calc(1.55 + var(--leading-air));
+  /* Running text in rows, answers, and steps. */
   --leading-body: calc(1.6 + var(--leading-air));
+  /* Text inside the GitHub mocks. */
   --leading-mock: calc(1.65 + var(--leading-air));
+
+  /* Readable measure for descriptions and answers. */
+  --container-measure: 58ch;
 
   /* Drop the stock palette so only the semantic tokens below become utilities. */
   --color-*: initial;
 
-  /* Surfaces */
-  --color-bg: var(--palette-backdrop);
-  --color-surface: var(--palette-surface);
-  --color-surface-raised: var(--palette-surface-raised);
-  --color-surface-hover: var(--palette-gray-100);
-  --color-line: var(--palette-gray-200);
+  /* The page ground. */
+  --color-bg: var(--palette-paper);
+  /* Mock windows, code, and anything that sits on the page as an object. */
+  --color-surface: var(--palette-paper);
+  /* Mock chrome, code captions, wells, and the selected tab. */
+  --color-surface-raised: var(--palette-paper-raised);
+  /* Hover fill for ghost controls. */
+  --color-surface-hover: var(--palette-paper-hover);
+  /* Hairline rules between rows and around objects. */
+  --color-line: var(--palette-rule);
+  /* The rule that opens a section and the active tab rail. */
+  --color-line-strong: var(--palette-rule-strong);
 
-  /* Floating layers: the mobile menu card, its hovered row, and the well under its link */
+  /* The floating mobile menu card and its hovered row. */
   --color-overlay: var(--palette-overlay);
-  --color-overlay-hover: var(--palette-overlay-hover);
-  --color-overlay-well: var(--palette-overlay-well);
+  /* Hovered and focused rows inside the mobile menu. */
+  --color-overlay-hover: var(--palette-paper-hover);
+  /* The layer under the mobile menu. */
   --color-scrim: var(--palette-scrim);
-  --color-toolbar-edge: var(--palette-toolbar-edge);
-  --color-toolbar-edge-wash: var(--palette-toolbar-edge-wash);
 
-  /* Text */
-  --color-text: var(--palette-gray-950);
-  --color-text-secondary: var(--palette-gray-700);
-  --color-text-tertiary: var(--palette-gray-500);
+  /* Headlines and primary text. */
+  --color-text: var(--palette-ink);
+  /* Descriptions and running text. */
+  --color-text-secondary: var(--palette-ink-secondary);
+  /* Small print, line numbers, and muted detail. Clears 4.5:1 on surface and surface-raised. */
+  --color-text-tertiary: var(--palette-ink-tertiary);
 
-  /* Brand accent */
-  --color-accent-solid: var(--palette-blue-600);
-  --color-accent-hover: var(--palette-blue-hover);
-  --color-accent-press: var(--palette-blue-press);
-  --color-accent-text: var(--palette-accent-ink);
-  --color-accent-soft: var(--palette-accent-tint);
-  --color-accent-bright: var(--palette-sky-deep);
+  /* Primary button fill, bullets, and the seam between source and result. */
+  --color-accent-solid: var(--palette-royal);
+  /* Primary button hover. */
+  --color-accent-hover: var(--palette-royal-hover);
+  /* Primary button press. */
+  --color-accent-press: var(--palette-royal-press);
+  /* Accent text: the hero word, commands, prices, the figure, mock links, and the “Yes” mark. */
+  --color-accent-text: var(--palette-royal-ink);
+  /* Tint behind the reviewed diff lines, the PR Agent comparison column, and accent pills. */
+  --color-accent-soft: var(--palette-royal-tint);
+  /* Text and icons on a royal fill. */
   --color-on-accent: var(--palette-white);
+  /* The royal field behind the closing band. Royal in both themes. */
+  --color-band: var(--palette-royal);
 
-  /* Blue wash behind product mock-ups and the closing banner */
-  --color-wash-strong: var(--palette-wash-200);
-  --color-wash-soft: var(--palette-wash-50);
-  --color-wash-mid: var(--palette-wash-100);
+  /* Added diff lines, passing checks, and the “Fixed” verdict. Always paired with a sign or label. */
+  --color-success: var(--palette-green);
+  /* Background of an added diff line and a success pill. */
+  --color-success-soft: var(--palette-green-tint);
+  /* Removed diff lines, failing checks, and P1 findings. Always paired with a sign or label. */
+  --color-danger: var(--palette-red);
+  /* Background of a removed diff line and a danger pill. */
+  --color-danger-soft: var(--palette-red-tint);
+  /* The “Dismissed” verdict. Paired with its label. */
+  --color-warning: var(--palette-amber);
+  /* Background of a warning pill. */
+  --color-warning-soft: var(--palette-amber-tint);
 
-  /* Cloud puffs on a sky: white in light, a faint haze in dark */
-  --color-haze: var(--palette-haze);
+  /* The focus ring. */
+  --color-focus: var(--palette-royal-ink);
 
-  /* Cloud art that stays light in both themes: the footer wordmark and the pricing figure */
-  --color-cloud-lit: var(--palette-white);
-  --color-cloud-pale: var(--palette-blue-50);
-  --color-cloud-soft: var(--palette-blue-100);
-  --color-cloud-deep: var(--palette-blue-200);
+  /* Tags, inline code, and small pills inside mocks. */
+  --radius-xs: 4px;
+  /* Buttons, inputs, and inner mock frames. */
+  --radius-sm: 6px;
+  /* Mock windows, code figures, and the menu rows. */
+  --radius-md: 10px;
+  /* The mobile menu card. */
+  --radius-lg: 14px;
 
-  /* Status colours inside the GitHub mock-ups; each is paired with an icon or label */
-  --color-success: var(--palette-green-700);
-  --color-success-soft: var(--palette-green-100);
-  --color-danger: var(--palette-red-700);
-  --color-danger-soft: var(--palette-red-100);
-  --color-warning: var(--palette-amber-700);
-  --color-warning-soft: var(--palette-amber-100);
-
-  --color-focus: var(--palette-accent-ink);
-
-  /*
-    Radii compose concentrically: an element nested with 4px of padding steps down one size
-    (xl 20 → lg 16 → md 12 → sm 8), and one with 2px of padding steps sm 8 → xs 6.
-  */
-  --radius-xs: 6px;
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-xl: 20px;
-  --radius-2xl: 24px;
-
-  /*
-    Semantic 4-pt spacing tokens assigned by Gestalt relationships (proximity, common region,
-    and nesting). Proximity steps grow from tightly bound pairs to macro section rhythm; insets
-    step down monotonically as containers nest.
-  */
-  /* 4px: micro proximity for label/value pairs, compact chips, and toggle chrome */
+  /* 4px: label-to-value pairs and toggle chrome. */
   --spacing-hair: var(--space-1);
-  /* 8px: inline proximity for icon-to-label pairs, button gaps, and tight subtext */
+  /* 8px: icon-to-label pairs, button gaps, and tight subtext. */
   --spacing-inline: var(--space-2);
-  /* 12px: related siblings, heading-to-description, button-to-button, and compact rows */
+  /* 12px: related siblings, heading-to-description, and compact rows. */
   --spacing-related: var(--space-3);
-  /* 16px: within a group, eyebrow-to-heading, and default control inline padding */
+  /* 16px: within a group and default control padding. */
   --spacing-group: var(--space-4);
-  /* 24px: between sibling groups, copy-to-list, and card-to-card stack/grid gaps */
+  /* 24px: between sibling groups and row padding. */
   --spacing-cluster: var(--space-6);
-  /* 32px: between major blocks, description-to-CTA, and mobile heading-to-body */
+  /* 32px: between major blocks and description-to-action. */
   --spacing-block: var(--space-8);
-  /* 48px: section heading-to-body on sm+, wide column splits, and desktop footer columns */
+  /* 48px: section headline to body and wide column splits. */
   --spacing-region: var(--space-12);
-  /* 8px: outer shell framing a nested panel (tabs shell, code figure, pricing shell, menu) */
+  /* 8px: a shell framing a nested panel. */
   --spacing-inset-xs: var(--space-2);
-  /* 16px: compact container inset (mock windows, code pre, mobile wash panels) */
+  /* 16px: compact insets inside mock windows and code. */
   --spacing-inset-sm: var(--space-4);
-  /* 24px: standard card and medium wash container inset */
+  /* 24px: standard inset. */
   --spacing-inset-md: var(--space-6);
-  /* 32px: spacious container inset (quickstart cards on sm+, desktop wash panels) */
-  --spacing-inset-lg: var(--space-8);
-  /* 40px: feature panel inset (desktop tab copy column) and mobile step rhythm */
+  /* 40px: the inline review comment's indent inside the diff. */
   --spacing-inset-xl: var(--space-10);
-  /* 20px: mobile page horizontal gutter and section anchor scroll-margin */
+  /* 20px: phone gutter and the anchor scroll margin. */
   --spacing-page-sm: var(--space-5);
-  /* 32px: tablet page horizontal gutter from sm */
+  /* 32px: tablet gutter from `sm`. */
   --spacing-page-md: var(--space-8);
-  /* 48px: desktop page horizontal gutter from lg */
+  /* 48px: desktop gutter from `lg`. */
   --spacing-page-lg: var(--space-12);
-  /* 64px: mobile section vertical rhythm, sticky header clearance, and hero stage offset */
+  /* 64px: phone section rhythm and the header height. */
   --spacing-section-sm: var(--space-16);
-  /* 80px: tablet section vertical rhythm, root scroll-padding-top, and wide feature split */
+  /* 80px: tablet section rhythm and the root scroll padding. */
   --spacing-section-md: var(--space-20);
-  /* 96px: desktop section vertical rhythm and mobile footer legal bar separation */
+  /* 96px: desktop section rhythm. */
   --spacing-section-lg: var(--space-24);
-  /* 112px: sticky column top offset, CTA lead top on sm+, and desktop footer legal bar */
+  /* 112px: the sticky column offset. */
   --spacing-section-xl: var(--space-28);
-  /* 128px: featured sky band vertical breathing room on desktop */
+  /* 128px: the closing band from `lg`. */
   --spacing-section-2xl: var(--space-32);
 
   /*
-    Depth comes from layered shadows. Each layer doubles its distance at a low alpha, so the edge
-    stays crisp while the falloff is long and soft, the way light from above actually behaves. The
-    first layer is a hairline that stands in for a border.
-
-    Apply these through the `shadow-*` utilities (or `@apply` in a component class), never
-    `var(--shadow-*)`: a custom property resolves `--shadow-ink` on `:root`, so the wash ink
-    would never reach it.
+    Depth is rare on this page: rules do most of the work. Objects that stand for something
+    outside the page (mock windows, code, the menu) take a hairline ring and one soft drop.
+    Apply through `shadow-*` utilities or `@apply`, never `var(--shadow-*)`.
   */
-  --shadow-ring: 0 0 0 1px
-    rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.07 * var(--shadow-edge-weight)));
-  --shadow-well: inset 0 0 0 1px
-    rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.06 * var(--shadow-edge-weight)));
-  --shadow-track: inset 0 0 0 1px
-    rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.08 * var(--shadow-edge-weight) * 0.85));
+  /* A 1px edge that stands in for a border. */
+  --shadow-ring: 0 0 0 1px rgb(var(--shadow-ink) / 0.08);
+  /* A ring plus a short drop: inline mock comments and the selected tab. */
   --shadow-soft:
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.05 * var(--shadow-edge-weight))),
-    0 1px 1px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 2px 2px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 4px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 8px 8px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight)));
-  --shadow-card:
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.05 * var(--shadow-edge-weight))),
-    0 1px 1px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 2px 2px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 4px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 8px 8px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 16px 16px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 32px 32px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight)));
-  --shadow-float:
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.05 * var(--shadow-edge-weight))),
-    0 1px 1px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 2px 2px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 4px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 8px 8px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 16px 16px rgb(var(--shadow-ink) / calc(0.04 * var(--shadow-drop-weight) * 0.75)),
-    0 32px 32px rgb(var(--shadow-ink) / calc(0.04 * var(--shadow-drop-weight) * 0.75)),
-    0 64px 64px rgb(var(--shadow-brand) / calc(0.06 * var(--shadow-glow-weight)));
-  /*
-    `--shadow-soft` under a solid fill, so a primary button sits at the same height as the
-    secondary beside it. The inset line is the lit top edge.
-  */
-  --shadow-button:
-    inset 0 1px 0 rgb(var(--palette-ink-lit) / 0.16),
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.05 * var(--shadow-edge-weight))),
-    0 1px 1px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 2px 2px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 4px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
-    0 8px 8px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight)));
-  /* The primary button on hover: two more layers and a brighter lit edge, so it reads as lifted. */
-  --shadow-button-lift:
-    inset 0 1px 0 rgb(var(--palette-ink-lit) / 0.2),
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.04 * var(--shadow-edge-weight))),
-    0 2px 2px rgb(var(--shadow-brand) / 0.18), 0 4px 4px rgb(var(--shadow-brand) / 0.16),
-    0 8px 8px rgb(var(--shadow-brand) / 0.14), 0 14px 18px rgb(var(--shadow-brand) / 0.12);
-  /* The primary button pressed: the lit edge gives way to an inset shade. */
-  --shadow-button-press:
-    inset 0 1px 2px rgb(var(--palette-ink-neutral) / 0.18),
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.04 * var(--shadow-edge-weight))),
-    0 1px 1px rgb(var(--shadow-brand) / 0.18);
-  /*
-    The header's hairline. In light it only shows once the header sticks; in dark a sky-blue
-    hairline shows at all times and the drops fall away.
-  */
-  --shadow-header:
-    0 1px 0 rgb(var(--header-edge) / var(--header-edge-alpha)),
-    0 2px 2px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
-    0 4px 4px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
-    0 8px 8px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight))),
-    0 16px 16px rgb(var(--shadow-ink) / calc(0.02 * var(--shadow-header-weight)));
-  --shadow-header-edge: 0 1px 0 rgb(var(--header-edge) / var(--header-edge-rest));
+    0 0 0 1px rgb(var(--shadow-ink) / 0.08),
+    0 1px 2px rgb(var(--shadow-ink) / calc(0.04 * var(--shadow-weight)));
+  /* A ring plus a long drop: mock windows and the command box on the band. */
+  --shadow-window:
+    0 0 0 1px rgb(var(--shadow-ink) / 0.08),
+    0 2px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-weight))),
+    0 12px 32px rgb(var(--shadow-ink) / calc(0.06 * var(--shadow-weight)));
   /* The floating mobile menu card. */
   --shadow-menu:
-    inset 0 1px 0 rgb(var(--palette-ink-lit) / var(--shadow-menu-lit)),
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.06 * var(--shadow-edge-weight))),
-    0 2px 4px rgb(var(--shadow-ink) / calc(0.06 * var(--shadow-menu-near))),
-    0 8px 16px rgb(var(--shadow-ink) / calc(0.08 * var(--shadow-menu-weight))),
-    0 24px 48px rgb(var(--shadow-ink) / calc(0.12 * var(--shadow-menu-weight)));
-  /* The raised thumb of the theme toggle. */
-  --shadow-thumb:
-    0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.06 * var(--shadow-edge-weight))),
-    0 1px 1px rgb(var(--shadow-ink) / calc(0.08 * var(--shadow-drop-weight) * 0.85)),
-    0 2px 4px rgb(var(--shadow-ink) / calc(0.08 * var(--shadow-drop-weight) * 0.6));
+    0 0 0 1px rgb(var(--shadow-ink) / 0.1),
+    0 8px 16px rgb(var(--shadow-ink) / calc(0.08 * var(--shadow-weight))),
+    0 24px 48px rgb(var(--shadow-ink) / calc(0.12 * var(--shadow-weight)));
 
+  /* One curve for entrances and state changes. */
   --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
 
-  --animate-rise: rise 560ms var(--ease-out-quart) both;
+  /* The hero's one load animation. */
+  --animate-rise: rise 520ms var(--ease-out-quart) both;
+  /* A tab panel picked with the pointer. */
   --animate-panel-in: panel-in 200ms var(--ease-out-quart) both;
 
   @keyframes rise {
     from {
       opacity: 0;
-      translate: 0 8px;
+      translate: 0 10px;
     }
     to {
       opacity: 1;
@@ -455,7 +335,6 @@
     scroll-behavior: smooth;
     /* Clears the 64px sticky header, so focus scrolled into view is never hidden under it. */
     scroll-padding-top: var(--spacing-section-md);
-    /* The press scale is the tap feedback; the grey mobile tap flash would double it. */
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -465,26 +344,11 @@
     }
   }
 
-  /*
-    Objects on a wash cast wash-blue shadows; a grey shadow on blue reads as dirt. The wash's own
-    shadow falls on the page, so only descendants switch, and anything inside a white surface
-    that sits on the wash falls back to neutral.
-  */
-  .wash *,
-  .sky-tint * {
-    --shadow-ink: var(--palette-ink-wash);
-  }
-
-  .wash :is(.window, .card, .bg-surface) * {
-    --shadow-ink: var(--palette-ink-neutral);
-  }
-
   body {
     min-height: 100svh;
     background: var(--color-bg);
     color: var(--color-text);
-    font-weight: var(--font-weight-body);
-    letter-spacing: var(--tracking-body);
+    font-weight: var(--weight-body);
     text-wrap: pretty;
   }
 
@@ -535,11 +399,10 @@
     top: var(--spacing-group);
     z-index: 100;
     padding: var(--spacing-related) var(--spacing-group);
-    background: var(--color-surface);
-    color: var(--color-text);
     border-radius: var(--radius-sm);
-    @apply shadow-card;
-    font-size: 0.875rem;
+    background: var(--color-text);
+    color: var(--color-bg);
+    font-size: var(--text-ui);
     font-weight: 500;
     transform: translateY(-200%);
     transition: transform 150ms var(--ease-out-quart);
@@ -558,36 +421,18 @@
 
 @layer components {
   /*
-    The page sits on a white sheet over the grey backdrop. It runs from the top edge, so the sticky
-    header has nothing to fight, to the very bottom, where the footer wordmark meets the fold.
-  */
-  .page-frame {
-    position: relative;
-    min-height: 100svh;
-    background: var(--color-surface);
-  }
-
-  @media (min-width: 84rem) {
-    .page-frame {
-      max-width: 84rem;
-      margin: 0 auto;
-      @apply shadow-card;
-    }
-  }
-
-  /*
-    Shared button chassis. Variants add colours through utilities. Press is quick and release is
-    slower, so a button sinks fast and settles back with a spring.
+    Button chassis. Variants add colour. Press is quick and release slower, so a button sinks
+    fast and settles back.
   */
   .btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: var(--spacing-inline);
-    height: 2.5rem;
-    padding-inline: var(--spacing-group);
+    height: 2.75rem;
+    padding-inline: var(--spacing-cluster);
     border-radius: var(--radius-sm);
-    font-size: 0.875rem;
+    font-size: var(--text-ui);
     font-weight: 500;
     line-height: 1;
     white-space: nowrap;
@@ -595,49 +440,42 @@
     /* Tailwind v4 resets buttons to the default cursor; links and buttons should feel the same. */
     cursor: pointer;
     user-select: none;
-    transition-property: background-color, color, box-shadow, translate, scale;
-    transition-duration: 150ms, 150ms, 160ms, 160ms, 220ms;
-    transition-timing-function:
-      ease, ease, var(--ease-out-quart), var(--ease-out-quart), cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-property: background-color, color, box-shadow, scale;
+    transition-duration: 150ms, 150ms, 150ms, 220ms;
+    transition-timing-function: ease, ease, ease, cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .btn:active {
     scale: 0.97;
-    transition-duration: 150ms, 150ms, 80ms, 80ms, 80ms;
-    transition-timing-function:
-      ease, ease, var(--ease-out-quart), var(--ease-out-quart), var(--ease-out-quart);
+    transition-duration: 150ms, 150ms, 150ms, 80ms;
   }
 
-  /* An icon on the right needs less padding on that side to look centred. */
+  /* An icon on one side needs less padding on that side to look centred. */
   .btn-trailing {
-    padding-inline: var(--spacing-group) var(--spacing-related);
+    padding-inline: var(--spacing-cluster) var(--spacing-group);
   }
 
   .btn-leading {
-    padding-inline: var(--spacing-related) var(--spacing-group);
+    padding-inline: var(--spacing-group) var(--spacing-cluster);
   }
 
   .btn-trailing > svg {
-    transition-property: translate;
-    transition-duration: 160ms;
-    transition-timing-function: var(--ease-out-quart);
+    transition: translate 160ms var(--ease-out-quart);
   }
 
   .btn-primary {
     background: var(--color-accent-solid);
     color: var(--color-on-accent);
-    @apply shadow-button;
   }
 
   .btn-primary:active {
     background: var(--color-accent-press);
-    @apply shadow-button-press;
   }
 
   .btn-secondary {
     background: var(--color-surface);
     color: var(--color-text);
-    @apply shadow-soft;
+    box-shadow: inset 0 0 0 1px var(--color-line-strong);
   }
 
   .btn-ghost {
@@ -648,17 +486,13 @@
   @media (hover: hover) {
     .btn-primary:hover {
       background: var(--color-accent-hover);
-      translate: 0 -1px;
-      @apply shadow-button-lift;
     }
 
     .btn-primary:hover:active {
-      translate: 0 0;
       background: var(--color-accent-press);
-      @apply shadow-button-press;
     }
 
-    .btn-primary.btn-trailing:hover > svg {
+    .btn-trailing:hover > svg {
       translate: 2px 0;
     }
 
@@ -673,37 +507,8 @@
   }
 
   /*
-    One light sweep across the hero call to action, once, a second after load. Hover does not
-    replay it. The band is parked off the left edge until the animation starts.
-  */
-  .btn-sheen {
-    position: relative;
-    overflow: clip;
-  }
-
-  .btn-sheen::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    translate: -120% 0;
-    background: linear-gradient(
-      105deg,
-      transparent 30%,
-      color-mix(in oklab, var(--color-on-accent) 38%, transparent) 50%,
-      transparent 70%
-    );
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .btn-sheen::after {
-      animation: sheen 520ms var(--ease-out-quart) 1s 1 backwards;
-    }
-  }
-
-  /*
-    Copy confirms itself: the check pops in as the icon swaps, and a green ring pulses once
-    around the button. The label is untouched, so the width never jumps.
+    Copy confirms itself: the check pops in as the icon swaps, and a ring pulses once around the
+    button. The label never changes width.
   */
   .btn[data-copied="true"] {
     position: relative;
@@ -725,123 +530,21 @@
     }
   }
 
-  /*
-    Soft blue wash used behind product mock-ups. It deepens towards the bottom, like the sky
-    above it. The cloud texture is a pseudo-element kept under every child by the isolated
-    stacking context.
-  */
-  .wash {
-    position: relative;
-    isolation: isolate;
-    overflow: hidden;
-    background: linear-gradient(
-      to bottom in oklab,
-      var(--color-wash-soft) 0%,
-      var(--color-wash-mid) 52%,
-      var(--color-wash-strong) 100%
-    );
-  }
-
-  /* A pale sky fill for small marks on white: eyebrows, step pills, step tiles, the hero word pill. */
-  .sky-tint {
-    background: linear-gradient(
-      to bottom in oklab,
-      var(--color-surface) 0%,
-      var(--color-wash-soft) 45%,
-      var(--color-wash-mid) 100%
-    );
-  }
-
-  .wash-clouds::after {
-    content: "";
-    position: absolute;
-    inset: -20%;
-    z-index: -1;
-    pointer-events: none;
-    /* A bank of puffs along the bottom edge on both sides, unequal so it reads as weather. */
-    background-image:
-      radial-gradient(
-        ellipse 34% 26% at 18% 82%,
-        color-mix(in oklab, var(--color-haze) calc(95% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 20% 16% at 36% 92%,
-        color-mix(in oklab, var(--color-haze) calc(90% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 30% 24% at 80% 86%,
-        color-mix(in oklab, var(--color-haze) calc(92% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 16% 13% at 93% 70%,
-        color-mix(in oklab, var(--color-haze) calc(85% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 26% 20% at 86% 20%,
-        color-mix(in oklab, var(--color-haze) calc(80% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 14% 11% at 10% 16%,
-        color-mix(in oklab, var(--color-haze) calc(75% * var(--cloud-strength)), transparent),
-        transparent 70%
-      );
-    filter: blur(12px);
-  }
-
-  /* Shell of a mock-up window. */
+  /* An object that stands for something outside the page: a GitHub view, a terminal. */
   .window {
-    background: var(--color-surface);
     border-radius: var(--radius-md);
-    @apply shadow-float;
-    will-change: transform;
-  }
-
-  /* White content card on the page. Padding and layout stay with the caller. */
-  .card {
-    border-radius: var(--radius-lg);
     background: var(--color-surface);
-    @apply shadow-card;
-  }
-
-  /* Small raised tag for a label or a command. Colour and font family stay with the caller. */
-  .chip {
-    @apply rounded-xs bg-surface-raised px-inline py-hair text-xs shadow-ring;
+    @apply shadow-window;
   }
 
   /*
-    Tab strip and panel share one shell, so the strip reads as the top of the card rather than a
-    separate control. Radii step down concentrically: shell, then tab and panel one padding in,
-    then the media well one panel padding further in.
+    The royal field. Everything on it is white, the focus ring included, because the focus blue
+    disappears on royal.
   */
-  .tabs-shell {
-    --tabs-radius: var(--radius-2xl);
-    --tabs-pad: var(--spacing-inset-xs);
-    --tabs-panel-pad: var(--spacing-hair);
-    padding: var(--tabs-pad);
-    border-radius: var(--tabs-radius);
-    background: var(--color-surface-raised);
-    @apply shadow-card;
-  }
-
-  .tabs-tab {
-    border-radius: calc(var(--tabs-radius) - var(--tabs-pad));
-  }
-
-  .tabs-panel {
-    margin-top: var(--tabs-pad);
-    padding: var(--tabs-panel-pad);
-    border-radius: calc(var(--tabs-radius) - var(--tabs-pad));
-    background: var(--color-surface);
-    @apply shadow-soft;
-  }
-
-  .tabs-media {
-    border-radius: calc(var(--tabs-radius) - var(--tabs-pad) - var(--tabs-panel-pad));
+  .band {
+    background: var(--color-band);
+    color: var(--color-on-accent);
+    --color-focus: var(--color-on-accent);
   }
 
   /* Native disclosure with the marker removed so the icon on the right can carry the state. */
@@ -863,60 +566,28 @@
   }
 
   /*
-    The mobile menu floats under the header, 12px in from the screen edges, and grows out of the
-    menu button's corner. It opens in 180ms and closes in 120ms, so it leaves faster than it
-    arrives. The scrim blurs the page a little and takes the click that closes the menu.
-  */
-  /*
-    The bar is a container so the product name stays whole. Below the width where the name,
-    theme switch, and Deploy button fit, the switch leaves the bar and sits in the menu.
-    Below the width where the inline nav crowds the name, the nav links give up a little padding.
+    The header is opaque paper at all times, so nothing scrolls visibly under it and Safari's
+    toolbar samples paper. A hairline appears once it sticks.
   */
   .site-header {
     container: site-header / inline-size;
   }
 
-  /*
-    The stuck and open fills fade on their own layer, so the bar never interpolates a multi-layer
-    shadow or snaps the blur in. The rest hairline stays on the header itself.
-  */
   .site-header > header {
     position: relative;
-    /* Above the toolbar fade, below the 5px Safari sample and the menu card. */
     z-index: 32;
-    isolation: isolate;
-  }
-
-  .site-header > header::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    opacity: 0;
-    background: color-mix(in oklab, var(--color-surface) 85%, transparent);
-    @apply shadow-header;
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
-    transition: opacity 180ms var(--ease-out-quart);
-  }
-
-  .site-header > header[data-stuck="true"]::before,
-  .site-header > header[data-open="true"]::before {
-    opacity: 1;
+    background: var(--color-bg);
+    box-shadow: 0 1px 0 transparent;
+    transition: box-shadow 180ms var(--ease-out-quart);
   }
 
   .site-header > header[data-stuck="true"],
   .site-header > header[data-open="true"] {
-    box-shadow: none;
+    box-shadow: 0 1px 0 var(--color-line);
   }
 
   .header-theme {
     display: contents;
-  }
-
-  .site-header nav a.nav-link {
-    padding-inline: var(--spacing-related);
   }
 
   .menu-theme {
@@ -925,12 +596,7 @@
     padding: var(--spacing-hair) var(--spacing-related) var(--spacing-inline);
   }
 
-  @container site-header (max-width: 49.9375rem) {
-    .site-header nav a.nav-link {
-      padding-inline: var(--spacing-inline);
-    }
-  }
-
+  /* Below this width the name, switch, and Deploy no longer fit; the switch moves to the menu. */
   @container site-header (max-width: 23.5rem) {
     .header-theme {
       display: none;
@@ -941,6 +607,10 @@
     }
   }
 
+  /*
+    The mobile menu drops from under the header, 12px in from the edges, and grows from the menu
+    button's corner. It opens in 180ms and closes in 120ms.
+  */
   .menu-panel {
     position: fixed;
     inset: calc(var(--spacing-section-sm) + var(--spacing-inline)) var(--spacing-related) auto;
@@ -959,7 +629,7 @@
   .menu-panel[data-open="false"] {
     display: none;
     opacity: 0;
-    scale: 0.94;
+    scale: 0.96;
   }
 
   .menu-panel[data-open="true"] {
@@ -972,7 +642,7 @@
 
     @starting-style {
       opacity: 0;
-      scale: 0.94;
+      scale: 0.96;
     }
   }
 
@@ -981,7 +651,6 @@
     inset: var(--spacing-section-sm) 0 0;
     z-index: 30;
     background: var(--color-scrim);
-    backdrop-filter: blur(2px);
     transition-property: opacity, display;
     transition-duration: 120ms;
     transition-timing-function: var(--ease-out-quart);
@@ -1003,46 +672,10 @@
     }
   }
 
-  /*
-    Following a menu link closes the menu with no exit, so nothing is still fading while the
-    browser scrolls to the anchor.
-  */
+  /* Following a menu link closes it with no exit, so nothing fades while the anchor scrolls. */
   .menu-panel[data-instant="true"],
   .menu-scrim[data-instant="true"] {
     transition: none;
-  }
-
-  /*
-    Safari samples 5px at the viewport edge for the toolbar tint. The sample hangs 7px above
-    that edge so 5px stays on screen, and it paints above the header so Safari reads the sample
-    and not the sky. The fade is a sibling behind the header. A fade on the sample itself paints
-    over the header controls, and the GitHub mark ghosts, then pops, each time the menu toggles.
-  */
-  .toolbar-edge,
-  .toolbar-fade {
-    --toolbar-edge: var(--color-toolbar-edge);
-    position: fixed;
-    inset-inline: 0;
-    pointer-events: none;
-  }
-
-  .toolbar-edge[data-top="wash"],
-  .toolbar-fade[data-top="wash"] {
-    --toolbar-edge: var(--color-toolbar-edge-wash);
-  }
-
-  .toolbar-edge {
-    top: -7px;
-    height: 12px;
-    z-index: 33;
-    background: var(--toolbar-edge);
-  }
-
-  .toolbar-fade {
-    top: 5px;
-    height: 48px;
-    z-index: 31;
-    background: linear-gradient(to bottom, var(--toolbar-edge), transparent);
   }
 
   .menu-row {
@@ -1051,13 +684,11 @@
     justify-content: space-between;
     height: 3rem;
     padding-inline: var(--spacing-related);
-    border-radius: 0.625rem;
-    font-size: 1rem;
+    border-radius: var(--radius-md);
+    font-size: 1.0625rem;
     font-weight: var(--font-weight-heading);
-    letter-spacing: -0.01em;
     color: var(--color-text);
-    transition-property: background-color;
-    transition-duration: 150ms;
+    transition: background-color 150ms;
   }
 
   .menu-row:focus-visible {
@@ -1070,23 +701,7 @@
     }
   }
 
-  .menu-well {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--spacing-inline);
-    height: 2.75rem;
-    margin: var(--spacing-hair);
-    border-radius: 0.625rem;
-    background: var(--color-overlay-well);
-    @apply shadow-well;
-    font-size: var(--text-ui);
-    font-weight: 500;
-    line-height: 1;
-    color: var(--color-text);
-  }
-
-  /* The theme switch: two slots, with a raised thumb that slides under the active one. */
+  /* The theme switch: two slots and a thumb that slides under the active one. */
   .theme-toggle {
     position: relative;
     display: flex;
@@ -1094,8 +709,7 @@
     gap: var(--spacing-hair);
     padding: var(--spacing-hair);
     border-radius: 9999px;
-    background: color-mix(in oklab, var(--color-surface) var(--toggle-track), transparent);
-    @apply shadow-track;
+    box-shadow: inset 0 0 0 1px var(--color-line);
     view-transition-name: theme-toggle;
   }
 
@@ -1104,16 +718,12 @@
     inset: var(--spacing-hair) auto var(--spacing-hair) var(--spacing-hair);
     width: 28px;
     border-radius: 9999px;
-    background: var(--color-surface);
-    @apply shadow-thumb;
-    transition-property: translate;
-    transition-duration: 200ms;
-    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    background: var(--color-surface-hover);
+    transition: translate 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   :root[data-theme="dark"] .theme-thumb {
     translate: 32px 0;
-    background: var(--color-line);
   }
 
   .theme-slot {
@@ -1125,17 +735,15 @@
     border-radius: 9999px;
     color: var(--color-text-tertiary);
     cursor: pointer;
-    transition-property: color;
-    transition-duration: 200ms;
+    transition: color 200ms;
   }
 
   .theme-slot > svg {
-    transition-property: rotate;
-    transition-duration: 200ms;
-    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: rotate 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
-  .theme-slot[data-slot="sun"] {
+  .theme-slot[data-slot="sun"],
+  :root[data-theme="dark"] .theme-slot[data-slot="moon"] {
     color: var(--color-text);
   }
 
@@ -1147,13 +755,8 @@
     rotate: 90deg;
   }
 
-  :root[data-theme="dark"] .theme-slot[data-slot="moon"] {
-    color: var(--color-text);
-  }
-
   .theme-slot[data-slot="moon"] > svg {
     rotate: -30deg;
-    transition-timing-function: cubic-bezier(0.34, 1.16, 0.64, 1);
   }
 
   :root[data-theme="dark"] .theme-slot[data-slot="moon"] > svg {
@@ -1183,331 +786,6 @@
     opacity: 1;
     scale: 1;
     transition-duration: 200ms;
-  }
-
-  /*
-    A word in a display heading set in a wash pill, led by an avatar. Every size is in `em`, so
-    the pill scales with the heading's fluid font size. The word inside takes `self-baseline`,
-    which makes it the pill's baseline, so the pill sits on the heading's baseline.
-  */
-  .word-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.2em;
-    padding: 0.09em 0.42em 0.09em 0.09em;
-    border-radius: 9999px;
-    rotate: -2deg;
-    color: var(--color-accent-text);
-  }
-
-  .word-pill-avatar {
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    width: 1em;
-    height: 1em;
-    border-radius: 9999px;
-  }
-
-  .word-pill-avatar > img {
-    width: 0.625em;
-    height: 0.625em;
-    border-radius: 0.125em;
-  }
-
-  /*
-    The hero opens the page under a rising sky: deepest at the top edge, behind the transparent
-    header, and white by the time it reaches the window. The section is pulled up under the 64px
-    header and padded back down by the same amount, so the sky starts at the sheet's top edge.
-  */
-  .sky-rise {
-    position: relative;
-    isolation: isolate;
-    overflow: clip;
-    margin-top: calc(var(--spacing-section-sm) * -1);
-    padding-top: var(--spacing-section-sm);
-    background: linear-gradient(
-      to bottom in oklab,
-      var(--color-wash-strong) 0%,
-      var(--color-wash-mid) 34%,
-      var(--color-wash-soft) 60%,
-      var(--color-surface) 89%
-    );
-  }
-
-  /* Six puffs: two banks high in the corners and two lower on the edges, unequal so they read as weather. */
-  .sky-rise::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    background-image:
-      radial-gradient(
-        ellipse 22% 12% at 8% 10%,
-        color-mix(in oklab, var(--color-haze) calc(85% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 14% 8% at 22% 4%,
-        color-mix(in oklab, var(--color-haze) calc(70% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 24% 13% at 92% 14%,
-        color-mix(in oklab, var(--color-haze) calc(85% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 12% 7% at 78% 6%,
-        color-mix(in oklab, var(--color-haze) calc(65% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 20% 16% at 4% 58%,
-        color-mix(in oklab, var(--color-haze) calc(90% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 22% 18% at 97% 52%,
-        color-mix(in oklab, var(--color-haze) calc(90% * var(--cloud-strength)), transparent),
-        transparent 70%
-      );
-    filter: blur(14px);
-  }
-
-  /* The window is cut by the section edge; this fade dissolves the cut into the white sheet. */
-  .sky-rise::after {
-    content: "";
-    position: absolute;
-    inset: auto 0 0;
-    height: 150px;
-    pointer-events: none;
-    background: linear-gradient(
-      to bottom in oklab,
-      transparent 0%,
-      color-mix(in oklab, var(--color-surface) 80%, transparent) 60%,
-      var(--color-surface) 100%
-    );
-  }
-
-  /*
-    The pricing band: white at both edges with a sky in between. The stops are in rem from the
-    top, so the deepest blue stays behind the `$0` figure however tall the cards make the band.
-  */
-  .sky-band {
-    position: relative;
-    isolation: isolate;
-    overflow: clip;
-    background: linear-gradient(
-      to bottom in oklab,
-      var(--color-surface) 0,
-      var(--color-wash-mid) 9rem,
-      color-mix(in oklab, var(--color-wash-strong) 92%, var(--color-accent-bright)) 24rem,
-      var(--color-wash-mid) 50rem,
-      var(--color-surface) 100%
-    );
-  }
-
-  .sky-band::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    background-image:
-      radial-gradient(
-        ellipse 22% 10% at 6% 40%,
-        color-mix(in oklab, var(--color-haze) calc(90% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 14% 7% at 18% 30%,
-        color-mix(in oklab, var(--color-haze) calc(70% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 24% 11% at 95% 34%,
-        color-mix(in oklab, var(--color-haze) calc(90% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 12% 6% at 82% 46%,
-        color-mix(in oklab, var(--color-haze) calc(70% * var(--cloud-strength)), transparent),
-        transparent 70%
-      );
-    filter: blur(16px);
-  }
-
-  /*
-    The pricing figure, filled with cloud the way the footer wordmark is. The inline padding
-    widens the painted box past the glyph ink: the `$` overhangs its left bearing, and the
-    -0.06em tracking pulls the `0` past the right edge of its advance.
-  */
-  .figure-sky {
-    padding-inline: 0.085em 0.145em;
-    font-size: clamp(12.5rem, 20.8vw, 17.5rem);
-    font-weight: 500;
-    line-height: 0.84;
-    letter-spacing: -0.06em;
-    color: transparent;
-    background-image:
-      radial-gradient(ellipse 30% 26% at 24% 36%, var(--color-cloud-lit), transparent 70%),
-      radial-gradient(ellipse 26% 24% at 74% 52%, var(--color-cloud-lit), transparent 70%),
-      linear-gradient(
-        to bottom in oklab,
-        var(--color-cloud-lit) 18%,
-        var(--color-cloud-pale) 60%,
-        var(--color-cloud-soft) 92%
-      );
-    -webkit-background-clip: text;
-    background-clip: text;
-  }
-
-  /*
-    The sky fold closes the page: one sky running from the white sheet behind the closing banner
-    down to the logo sky blue under the wordmark. The banner carries the top half and ends on
-    `wash-mid`; the footer carries the rest. The footer's stops are measured from its bottom edge,
-    so the legal bar and the wordmark always sit on the deep end and the link columns on the pale
-    end, however tall the columns grow.
-  */
-  .sky-fold-lead {
-    background: linear-gradient(
-      to bottom in oklab,
-      var(--color-surface) 0%,
-      var(--color-wash-soft) 60%,
-      var(--color-wash-mid) 100%
-    );
-  }
-
-  .sky-fold {
-    --sky-fold-top: var(--color-surface);
-    position: relative;
-    isolation: isolate;
-    overflow: hidden;
-    background: linear-gradient(
-      to top in oklab,
-      var(--color-accent-bright) 0rem,
-      color-mix(in oklab, var(--color-accent-bright) 55%, var(--color-wash-strong)) 9rem,
-      var(--color-wash-strong) 19rem,
-      var(--color-wash-mid) 31rem,
-      var(--sky-fold-top) 100%
-    );
-  }
-
-  /* After the closing banner the sky is already at `wash-mid`; on its own (the 404) it starts white. */
-  .sky-fold-continued {
-    --sky-fold-top: var(--color-wash-mid);
-  }
-
-  /* A loose cloud bank across the middle, behind the link columns and above the legal bar. */
-  .sky-fold::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    background-image:
-      radial-gradient(
-        ellipse 22% 12% at 5% 48%,
-        color-mix(in oklab, var(--color-haze) calc(85% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 13% 7% at 17% 38%,
-        color-mix(in oklab, var(--color-haze) calc(65% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 24% 13% at 96% 42%,
-        color-mix(in oklab, var(--color-haze) calc(85% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 12% 7% at 83% 54%,
-        color-mix(in oklab, var(--color-haze) calc(65% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 16% 9% at 30% 66%,
-        color-mix(in oklab, var(--color-haze) calc(55% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 18% 10% at 70% 70%,
-        color-mix(in oklab, var(--color-haze) calc(55% * var(--cloud-strength)), transparent),
-        transparent 70%
-      );
-    filter: blur(16px);
-  }
-
-  /* Two cloud puffs low in the corners, unequal so they read as weather. */
-  .sky-fold::after {
-    content: "";
-    position: absolute;
-    inset: auto -10% calc(var(--spacing-block) * -1);
-    height: 14rem;
-    z-index: -1;
-    pointer-events: none;
-    background-image:
-      radial-gradient(
-        ellipse 26% 60% at 88% 100%,
-        color-mix(in oklab, var(--color-haze) calc(80% * var(--cloud-strength)), transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 16% 44% at 9% 100%,
-        color-mix(in oklab, var(--color-haze) calc(75% * var(--cloud-strength)), transparent),
-        transparent 70%
-      );
-    filter: blur(12px);
-  }
-
-  /*
-    Brand wordmark that closes the page. The letters are white at the cap tops fading into the
-    pale wash, with cloud puffs, so the word reads as cloud against the deep end of the sky fold.
-    The clip box shows only the top half of the word so it reads as rising from the fold.
-  */
-  .wordmark-clip {
-    /*
-      Allo 500 at line-height 1: cap tops sit 0.135em below the line box and caps are 0.73em
-      tall (canvas TextMetrics at 100px). The clip starts just above the caps and shows
-      most of them, cut a little above the baseline.
-    */
-    --wordmark-size: clamp(4.5rem, 17.5vw, 14rem);
-    --wordmark-cap-top: 0.135em;
-    --wordmark-cap-height: 0.73em;
-    height: calc(var(--wordmark-size) * 0.6);
-    overflow: hidden;
-    pointer-events: none;
-    user-select: none;
-  }
-
-  .wordmark-sky {
-    display: block;
-    /*
-      The trailing -0.05em letter-spacing and the narrow bearing of the final "t" push the ink
-      right of the box centre; -0.04em pulls it back, measured on the rendered glyphs.
-    */
-    translate: -0.04em -0.125em;
-    font-size: var(--wordmark-size);
-    font-weight: 500;
-    line-height: 1;
-    letter-spacing: -0.05em;
-    text-align: center;
-    white-space: nowrap;
-    color: transparent;
-    background-image:
-      radial-gradient(ellipse 18% 22% at 14% 42%, var(--color-cloud-lit), transparent 70%),
-      radial-gradient(ellipse 20% 24% at 58% 50%, var(--color-cloud-lit), transparent 70%),
-      linear-gradient(
-        to bottom in oklab,
-        var(--color-cloud-lit) 20%,
-        var(--color-cloud-pale) 55%,
-        var(--color-cloud-deep) 85%
-      );
-    -webkit-background-clip: text;
-    background-clip: text;
   }
 
   .scroll-root,
@@ -1645,7 +923,7 @@
 @layer utilities {
   .container-x {
     width: 100%;
-    max-width: 72rem;
+    max-width: 82rem;
     margin-inline: auto;
     padding-inline: var(--spacing-page-sm);
   }
@@ -1680,14 +958,6 @@
     inset: calc(var(--spacing-hair) * -1) calc(var(--spacing-inline) * -1);
   }
 
-  .text-balance {
-    text-wrap: balance;
-  }
-
-  .text-pretty {
-    text-wrap: pretty;
-  }
-
   /* Scrollable without the scrollbar chrome. Pair with a fade so the overflow is still signalled. */
   .scrollbar-none {
     scrollbar-width: none;
@@ -1695,60 +965,6 @@
 
   .scrollbar-none::-webkit-scrollbar {
     display: none;
-  }
-
-  /*
-    Fade each end of a sideways scroller only while that end has more to show. A fitting row
-    has an inactive scroll timeline, so the fade stays at 0.
-  */
-  .scroll-hint {
-    --fade-size: 1.75rem;
-    --fade-dir: right;
-    --fade-start-pos: 0;
-    --fade-end-pos: 100%;
-    mask:
-      linear-gradient(black, black) no-clip subtract,
-      linear-gradient(to var(--fade-dir), black, transparent) var(--fade-start-pos) 0 /
-        var(--fade-start) 100% no-repeat no-clip,
-      linear-gradient(to var(--fade-dir), transparent, black) var(--fade-end-pos) 0 /
-        var(--fade-end) 100% no-repeat no-clip;
-    animation:
-      reveal-fade-start linear both,
-      hide-fade-end linear both;
-    animation-timeline: scroll(self inline);
-    animation-range:
-      0 var(--fade-size),
-      calc(100% - var(--fade-size)) 100%;
-  }
-
-  .scroll-hint:dir(rtl) {
-    --fade-dir: left;
-    --fade-start-pos: 100%;
-    --fade-end-pos: 0;
-  }
-}
-
-@property --fade-start {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
-@property --fade-end {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
-@keyframes reveal-fade-start {
-  to {
-    --fade-start: var(--fade-size);
-  }
-}
-
-@keyframes hide-fade-end {
-  from {
-    --fade-end: var(--fade-size);
   }
 }
 
@@ -1772,6 +988,10 @@
     transition-duration: 150ms;
   }
 
+  .btn:active {
+    scale: none;
+  }
+
   .btn-trailing > svg,
   .skip-link,
   .disclosure-icon,
@@ -1780,21 +1000,15 @@
   .theme-thumb,
   .theme-slot > svg,
   .swap > *,
-  .site-header > header::before,
+  .site-header > header,
   .scroll-bar,
   .scroll-bar-track,
   .scroll-bar-thumb {
     transition-duration: 0ms;
   }
 
-  .btn:active {
-    scale: none;
-  }
-
   @media (hover: hover) {
-    .btn-primary:hover,
-    .btn-primary:hover:active,
-    .btn-primary.btn-trailing:hover > svg {
+    .btn-trailing:hover > svg {
       translate: none;
     }
   }
@@ -1838,15 +1052,6 @@
 
 ::view-transition-new(theme-toggle) {
   animation: none;
-}
-
-@keyframes sheen {
-  from {
-    translate: -120% 0;
-  }
-  to {
-    translate: 120% 0;
-  }
 }
 
 @keyframes copy-ring {

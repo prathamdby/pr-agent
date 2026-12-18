@@ -9,7 +9,7 @@
     "count": 2
   },
   "primitive-read": {
-    "count": 2
+    "count": 0
   },
   "spacing-primitive-read": {
     "count": 0
@@ -27,7 +27,7 @@
     "count": 0
   },
   "arbitrary-value": {
-    "count": 36
+    "count": 1
   },
   "transition-all": {
     "count": 0
@@ -57,6 +57,6 @@
     "count": 0
   },
   "token-role-comment": {
-    "count": 55
+    "count": 0
   }
 }

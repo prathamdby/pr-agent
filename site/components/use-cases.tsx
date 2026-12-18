@@ -108,9 +108,11 @@ export function UseCases() {
     let next: number;
     switch (event.key) {
       case "ArrowRight":
+      case "ArrowDown":
         next = (index + 1) % CASES.length;
         break;
       case "ArrowLeft":
+      case "ArrowUp":
         next = (index - 1 + CASES.length) % CASES.length;
         break;
       case "Home":
@@ -133,17 +135,16 @@ export function UseCases() {
     <Section id="examples" labelledBy="examples-heading">
       <SectionHeading
         id="examples-heading"
-        eyebrow="Use cases"
         title="One App. Every pull request covered."
         description="The same summary, description, ask, and triage formats PR Agent posts on a real pull request. Pick a command to see what lands."
       />
 
-      <div className="tabs-shell mt-block sm:mt-region">
+      <div className="mt-region grid grid-cols-1 gap-cluster lg:grid-cols-12">
         <div
           role="tablist"
           aria-label="Output examples"
           onKeyDown={onKeyDown}
-          className="grid grid-cols-2 gap-hair sm:grid-cols-4"
+          className="grid grid-cols-2 gap-hair sm:grid-cols-4 lg:col-span-3 lg:grid-cols-1 lg:content-start"
         >
           {CASES.map((item) => {
             const selected = item.kind === active;
@@ -169,80 +170,82 @@ export function UseCases() {
                   }
                   setActive(item.kind);
                 }}
-                className={
+                className={`flex h-14 cursor-pointer items-center justify-between gap-related rounded-sm px-group text-left transition-colors duration-150 ${
                   selected
-                    ? "btn tabs-tab h-11 bg-surface text-ui text-text shadow-soft"
-                    : "btn btn-ghost tabs-tab h-11 text-ui font-normal"
-                }
+                    ? "bg-surface-raised text-text shadow-ring"
+                    : "text-text-secondary hover:bg-surface-hover hover:text-text"
+                }`}
               >
-                <span>{item.tab}</span>
+                <span className={`font-mono text-lead ${selected ? "text-accent-text" : ""}`}>
+                  {item.command}
+                </span>
+                <span className="hidden text-label text-text-tertiary lg:inline">{item.tab}</span>
               </button>
             );
           })}
         </div>
 
-        {CASES.map((item) => (
-          <div
-            key={item.kind}
-            role="tabpanel"
-            id={`${baseId}-panel-${item.kind}`}
-            aria-labelledby={`${baseId}-tab-${item.kind}`}
-            hidden={item.kind !== active}
-            className="tabs-panel grid gap-inline lg:h-[39rem] lg:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] lg:overflow-hidden"
-          >
-            <div
-              key={pointerPick?.kind === item.kind ? pointerPick.n : item.kind}
-              className={`flex flex-col p-inset-md sm:p-inset-lg lg:p-inset-xl ${pointerPick?.kind === item.kind ? "motion-safe:animate-panel-in" : ""}`}
-            >
-              <code className="inline-flex w-fit rounded-xs bg-accent-soft px-inline py-hair font-mono text-xs font-medium text-accent-text">
-                {item.command}
-              </code>
-              <h3 className="mt-group text-2xl font-display tracking-[-0.02em] text-text">
-                {item.title}
-              </h3>
-              <p className="mt-related text-ui leading-body text-text-secondary">
-                {item.description}
-              </p>
-              <ul className="mt-cluster divide-y divide-line">
-                {item.bullets.map((bullet) => (
-                  <li
-                    key={bullet}
-                    className="flex items-start gap-related py-related text-ui leading-snug text-pretty text-text"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="mt-inline size-1.5 shrink-0 rounded-full bg-accent-solid"
-                    />
-                    {bullet}
-                  </li>
-                ))}
-              </ul>
-              <div className="mt-auto pt-block">
-                <ButtonLink
-                  href={FEATURES_DOC_URL}
-                  external
-                  variant="secondary"
-                  trailingIcon={<ArrowUpRight className="size-4 text-text-tertiary" />}
-                >
-                  Read the feature docs
-                </ButtonLink>
-              </div>
-            </div>
-
-            <div className="wash wash-clouds tabs-media p-inset-sm sm:p-inset-md lg:p-inset-lg">
-              <div className="h-[24rem] [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] sm:h-[27rem] lg:absolute lg:inset-inset-lg lg:h-auto">
+        <div className="grid lg:col-span-9">
+          {CASES.map((item) => {
+            const selected = item.kind === active;
+            return (
+              <div
+                key={item.kind}
+                role="tabpanel"
+                id={`${baseId}-panel-${item.kind}`}
+                aria-labelledby={`${baseId}-tab-${item.kind}`}
+                className={`col-start-1 row-start-1 grid gap-block xl:grid-cols-9 xl:gap-cluster ${selected ? "" : "invisible"}`}
+              >
                 <div
-                  role="region"
-                  aria-label={`${item.tab} example output`}
-                  tabIndex={0}
-                  className="scrollbar-none h-full overflow-y-auto overscroll-contain rounded-md focus-visible:outline-offset-[-3px]"
+                  key={pointerPick?.kind === item.kind ? pointerPick.n : item.kind}
+                  className={`flex flex-col xl:col-span-4 ${pointerPick?.kind === item.kind ? "motion-safe:animate-panel-in" : ""}`}
                 >
-                  <CaseMock kind={item.kind} />
+                  <h3 className="text-step leading-tight font-title tracking-title text-text">
+                    {item.title}
+                  </h3>
+                  <p className="mt-related text-ui leading-body text-text-secondary">
+                    {item.description}
+                  </p>
+                  <ul className="mt-cluster border-t border-line">
+                    {item.bullets.map((bullet) => (
+                      <li
+                        key={bullet}
+                        className="flex items-start gap-related border-b border-line py-related text-ui leading-snug text-text"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="mt-inline size-1.5 shrink-0 rounded-full bg-accent-solid"
+                        />
+                        {bullet}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="mt-auto pt-block">
+                    <ButtonLink
+                      href={FEATURES_DOC_URL}
+                      external
+                      variant="secondary"
+                      trailingIcon={<ArrowUpRight className="size-4 text-text-tertiary" />}
+                    >
+                      Read the feature docs
+                    </ButtonLink>
+                  </div>
+                </div>
+
+                <div className="min-w-0 rounded-md bg-surface-raised p-inset-sm shadow-ring xl:col-span-5">
+                  <div
+                    role="region"
+                    aria-label={`${item.tab} example output`}
+                    tabIndex={0}
+                    className="scrollbar-none h-112 overflow-y-auto overscroll-contain rounded-md mask-b-from-85% focus-visible:outline-offset-2"
+                  >
+                    <CaseMock kind={item.kind} />
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
-        ))}
+            );
+          })}
+        </div>
       </div>
     </Section>
   );

@@ -2,7 +2,7 @@
 
 This file covers `site/`. The root [AGENTS.md](../AGENTS.md) still applies, including the copy approval gate. Run every `npm` command from the repository root.
 
-Read [DESIGN.md](DESIGN.md) before UI work. Build from the existing components and tokens: `Section`, `SectionHeading`, `SectionTitle`, `Eyebrow`, `Button`, `ButtonLink`, `CopyButton`, `.btn`, `.card`, `.chip`, `.window`, `.wash`, and the `@theme` tokens in `app/globals.css`.
+Read [DESIGN.md](DESIGN.md) before UI work. Build from the existing components and tokens: `Section`, `SectionHeading`, `SectionHeadline`, `Button`, `ButtonLink`, `CopyButton`, `.btn`, `.window`, `.band`, and the `@theme` tokens in `app/globals.css`.
 
 Before you add or change markup, a style, or client-side interaction under `site/`, run `DISABLE_TELEMETRY=1 npx -y modern-web-guidance@latest search "<2-5 word query>"`, then `retrieve` on a matching id. Do not run `install`, `uninstall`, or `update`. Do not copy the guide into this repo. If the CLI cannot run, say so and continue; do not invent a guide. A zero result is not a backlog. A guide does not override this file, `DESIGN.md`, or the copy gate in the root `AGENTS.md`.
 
