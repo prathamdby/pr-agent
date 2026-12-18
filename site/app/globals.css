@@ -539,12 +539,15 @@
 
   /*
     The royal field. Everything on it is white, the focus ring included, because the focus blue
-    disappears on royal.
+    disappears on royal. A .window on the band sits on surface, so it keeps the page ring.
   */
   .band {
     background: var(--color-band);
     color: var(--color-on-accent);
-    --color-focus: var(--color-on-accent);
+  }
+
+  .band :focus-visible:not(.window *) {
+    outline-color: var(--color-on-accent);
   }
 
   /* Native disclosure with the marker removed so the icon on the right can carry the state. */
