@@ -50,6 +50,9 @@ export const saveThenPublishTarget: FuzzTarget = {
       let lastArtifactHead: "H1" | "H2" = "H1";
       let lastArtifactEpoch = 0;
       let published = false;
+      let staleHeadPublished = false;
+      let staleEpochPublished = false;
+      let invalidPublished = false;
       let modelRunsSinceInvalidation = 0;
 
       const store: WorkOutputArtifactStore = {
@@ -125,9 +128,9 @@ export const saveThenPublishTarget: FuzzTarget = {
         artifact_valid:
           box.stored == null ? true : sha256Hex(box.stored.envelope) === box.stored.payloadHash,
         published,
-        stale_head_published: false,
-        stale_epoch_published: false,
-        invalid_published: false,
+        stale_head_published: staleHeadPublished,
+        stale_epoch_published: staleEpochPublished,
+        invalid_published: invalidPublished,
         model_runs_on_current_valid_artifact: modelRunsSinceInvalidation,
       });
 
@@ -215,7 +218,19 @@ export const saveThenPublishTarget: FuzzTarget = {
               return { kind: "output", output: { head: currentHead } };
             },
             publish: async (output) => {
-              assert.equal(output.head, currentHead, "must never publish stale head artifact");
+              const stored = box.stored;
+              if (
+                output.head !== currentHead ||
+                (stored != null && stored.headSha !== currentHead)
+              ) {
+                staleHeadPublished = true;
+              }
+              if (stored != null && stored.leaseEpoch != null && stored.leaseEpoch > liveEpoch) {
+                staleEpochPublished = true;
+              }
+              if (stored != null && sha256Hex(stored.envelope) !== stored.payloadHash) {
+                invalidPublished = true;
+              }
               if (ranModel) {
                 trace.step(snapshot(), "produce_and_save", [liveEpoch]);
               }

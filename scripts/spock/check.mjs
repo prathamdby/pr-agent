@@ -52,6 +52,24 @@ function requireSamePredicate(labelA, textA, labelB, textB, snippet) {
   }
 }
 
+function requireNormalizedClause(label, text, pattern, expected) {
+  if (text == null) fail(`${label} is missing.`);
+  const match = text.match(pattern);
+  if (match == null) {
+    fail(`${label} lost the clause the model treats as one step:\n${expected}`);
+  }
+  const normalized = match[0].replace(/\s+/g, " ").trim();
+  if (normalized !== expected) {
+    fail(`${label} clause is ${JSON.stringify(normalized)}, expected ${JSON.stringify(expected)}.`);
+  }
+}
+
+function requirePinned(label, text, snippet, why) {
+  if (text == null || !text.includes(snippet)) {
+    fail(`${label} must keep ${JSON.stringify(snippet)}. ${why}`);
+  }
+}
+
 function requireOrder(label, text, snippets) {
   if (text == null) fail(`${label} is missing.`);
   let from = 0;
@@ -80,6 +98,7 @@ function checkSpecs() {
     "exactly_once",
     "supersede",
     "broken_fence",
+    "bug_steal_live_lease",
     "recovery_and_history",
   ]) {
     if (!new RegExp(`^model ${modelName} \\{`, "m").test(leaseSpec)) {
@@ -95,6 +114,7 @@ function checkSpecs() {
     "State::no_stale_durable",
     "State::at_most_one_github_send",
     "State::monotonic_epoch",
+    "State::not_superseded_before_expiry",
   ]) {
     requireIncludes("spec/pr_actor_lease.spock", leaseSpec, invariant);
   }
@@ -106,6 +126,11 @@ function checkSpecs() {
   const leaseProof = readRepo("spec/pr_actor_lease_proof.spock");
   requireIncludes("spec/pr_actor_lease_proof.spock", leaseProof, "inductive = [");
   requireIncludes("spec/pr_actor_lease_proof.spock", leaseProof, "State::no_stale_durable");
+  requireIncludes(
+    "spec/pr_actor_lease_proof.spock",
+    leaseProof,
+    "State::not_superseded_before_expiry",
+  );
 
   for (const name of specFiles) {
     if (name.endsWith("_proof.spock")) continue;
@@ -132,9 +157,10 @@ function checkAnchors() {
   const lease = readRepo("src/agentWork/prActorLease.ts");
   const acquire = sliceExport(lease, "export async function acquirePrActorLease");
   requireIncludes("acquirePrActorLease", acquire, "lease_epoch  = l.lease_epoch + 1");
-  requireIncludes(
+  requireNormalizedClause(
     "acquirePrActorLease",
     acquire,
+    /WHERE\s+l\.work_item_id[\s\S]*?(?=RETURNING)/i,
     "WHERE l.work_item_id IS NULL OR l.expires_at <= now()",
   );
 
@@ -239,6 +265,37 @@ function checkAnchors() {
   ]);
   const reviewPublish = readRepo("src/github/reviewPublish.ts");
   requireExcludes("src/github/reviewPublish.ts", reviewPublish, "signal");
+
+  const progressPublish = readRepo("src/review/publish/reviewPublish.ts");
+  const prepareRevision = sliceExport(
+    progressPublish,
+    "async function prepareSummaryCommentAtRevision",
+  );
+  requireIncludes(
+    "prepareSummaryCommentAtRevision",
+    prepareRevision,
+    "if (currentComment && bodyRevisionForRun >= params.progressRevision)",
+  );
+  requireIncludes(
+    "prepareSummaryCommentAtRevision",
+    prepareRevision,
+    "if (storedRevisionForRun > params.progressRevision)",
+  );
+  const summaryComment = sliceExport(progressPublish, "export function createReviewSummaryComment");
+  requireIncludes("createReviewSummaryComment", summaryComment, "write(params, 7)");
+  const orchestrator = readRepo("src/review/orchestrator/orchestratorRun.ts");
+  const nextRevision = sliceExport(orchestrator, "function nextProgressRevision");
+  requireOrder("nextProgressRevision", nextRevision, [
+    "if (revision <= 2) return 3;",
+    "if (revision === 3) return 4;",
+    "if (revision === 4) return 5;",
+    "return 6;",
+  ]);
+  requireIncludes(
+    "orchestrator terminal revision",
+    orchestrator,
+    'stopped.reason === "host_abort" ? nextProgressRevision(state.progressRevision) : 7',
+  );
   requireIncludes(
     "REVIEW_SUMMARY_SENTINEL",
     readRepo("src/settings/reviewConstants.ts"),
@@ -272,6 +329,12 @@ function checkAnchors() {
   requireIncludes("getWorkOutputArtifact", getArtifact, "mapped.leaseEpoch > leaseEpoch");
 
   const saveThenPublish = readRepo("src/agentWork/saveThenPublish.ts");
+  const decodeArtifact = sliceExport(saveThenPublish, "function decodeValidatedArtifact");
+  requireIncludes(
+    "decodeValidatedArtifact",
+    decodeArtifact,
+    "if (row.headSha !== headSha || row.inputFingerprint !== inputFingerprint)",
+  );
   const runStp = sliceExport(saveThenPublish, "export async function runSaveThenPublish");
   requireOrder("runSaveThenPublish", runStp, [
     "loadValidatedWorkOutputArtifact(",
@@ -397,6 +460,37 @@ function checkAnchors() {
     "verifyGithubWebhookSignature",
     sliceExport(parseGh, "export function verifyGithubWebhookSignature"),
     "crypto.timingSafeEqual(",
+  );
+
+  requirePinned(
+    "spec/rate_limit_circuit.spock",
+    readRepo("spec/rate_limit_circuit.spock"),
+    "const THRESHOLD = 3;",
+    "The bounded circuit model copies RATE_LIMIT_CIRCUIT_THRESHOLD.",
+  );
+  requirePinned(
+    "RATE_LIMIT_CIRCUIT_THRESHOLD",
+    readRepo("src/github/rateLimitCircuit.ts"),
+    "export const RATE_LIMIT_CIRCUIT_THRESHOLD = 3;",
+    "The bounded circuit model copies this value.",
+  );
+  requirePinned(
+    "spec/verification_engine.spock",
+    readRepo("spec/verification_engine.spock"),
+    "const MAX_AUTO_REPLIES = 2;",
+    "Finite-model bound. The counter type is 0..=4. This is not a copy of VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW.",
+  );
+  requirePinned(
+    "spec/verification_engine.spock",
+    readRepo("spec/verification_engine.spock"),
+    "recent_auto_triggers: 0..=4,",
+    "Finite-model counter. Do not widen it to match the production window.",
+  );
+  requirePinned(
+    "VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW",
+    readRepo("src/settings/constants.ts"),
+    "export const VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW = 6;",
+    "Production auto-reply window. The spec bound stays 2 because its counter type maxes at 4.",
   );
 }
 

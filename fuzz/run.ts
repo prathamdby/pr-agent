@@ -8,6 +8,7 @@ import { evidenceLedgerTarget } from "./targets/evidenceLedger.ts";
 import { findingLifecycleTarget } from "./targets/findingLifecycle.ts";
 import { operationIntentTarget } from "./targets/operationIntent.ts";
 import { prActorLeaseTarget } from "./targets/prActorLease.ts";
+import { progressCommentRevisionTarget } from "./targets/progressCommentRevision.ts";
 import { rateLimitCircuitTarget } from "./targets/rateLimitCircuit.ts";
 import { reviewAdmissionTarget } from "./targets/reviewAdmission.ts";
 import { reviewVerdictTarget } from "./targets/reviewVerdict.ts";
@@ -29,6 +30,7 @@ const ALL_TARGETS: readonly FuzzTarget[] = [
   viewCacheTarget,
   reviewVerdictTarget,
   prActorLeaseTarget,
+  progressCommentRevisionTarget,
   askQuotaTarget,
   reviewAdmissionTarget,
   workItemLifecycleTarget,

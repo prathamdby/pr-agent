@@ -1,0 +1,172 @@
+// Progress comment revision. The specialist ladder lives in
+// nextProgressRevision. The publisher skip rule lives in
+// prepareSummaryCommentAtRevision. Terminal conclude writes revision 7.
+
+const ALLOW_OLDER_OVERWRITE: Bool;
+const ALLOW_OLDER_STEP: Bool;
+
+struct State {
+    sequencer: 0..=7,
+    comment_revision: -1..=7,
+    stored_revision: -1..=7,
+    has_comment: Bool,
+    regressed: Bool,
+    terminal: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            sequencer: 0,
+            comment_revision: -1,
+            stored_revision: -1,
+            has_comment: false,
+            regressed: false,
+            terminal: false,
+        }
+    }
+
+    fn specialist_next(self, revision: 0..=7) -> 0..=7 {
+        if ALLOW_OLDER_STEP && revision == 4 {
+            3
+        } else {
+            if revision <= 2 {
+                3
+            } else {
+                if revision == 3 { 4 } else { if revision == 4 { 5 } else { 6 } }
+            }
+        }
+    }
+
+    action observe(self, comment: -1..=7, stored: -1..=7) -> State {
+        require !self.terminal;
+        require !self.regressed;
+        Self {
+            ..self,
+            has_comment: comment >= 0,
+            comment_revision: comment,
+            stored_revision: stored,
+        }
+    }
+
+    // createReviewSummaryComment tick or conclude. A skip leaves the row alone.
+    action publish(self, requested: 0..=7) -> State {
+        require !self.terminal;
+        let should_skip = if ALLOW_OLDER_OVERWRITE {
+            false
+        } else {
+            (self.has_comment && self.comment_revision >= requested)
+            || self.stored_revision > requested
+        };
+        if should_skip {
+            Self { ..self }
+        } else {
+            let next_stored = if requested > self.stored_revision {
+                requested
+            } else {
+                self.stored_revision
+            };
+            let overwrote_comment = self.has_comment && self.comment_revision > requested;
+            let overwrote_stored = self.stored_revision > requested;
+            Self {
+                ..self,
+                comment_revision: requested,
+                stored_revision: next_stored,
+                has_comment: true,
+                regressed: self.regressed || overwrote_comment || overwrote_stored,
+            }
+        }
+    }
+
+    action advance(self) -> State {
+        require !self.terminal;
+        require self.sequencer != 7;
+        Self {
+            ..self,
+            sequencer: self.specialist_next(self.sequencer),
+        }
+    }
+
+    action conclude(self) -> State {
+        require !self.terminal;
+        Self {
+            ..self,
+            sequencer: 7,
+            terminal: true,
+        }
+    }
+
+    action idle(self) -> State {
+        Self { ..self }
+    }
+
+    fn no_regression(self) -> Bool {
+        !self.regressed
+    }
+
+    fn capped_before_terminal(self) -> Bool {
+        self.terminal || self.sequencer <= 6
+    }
+
+    fn terminal_is_7(self) -> Bool {
+        self.terminal == (self.sequencer == 7)
+    }
+
+    fn specialist_ladder(self, next: State) -> Bool {
+        next.sequencer == 7 || next.sequencer >= self.sequencer
+    }
+
+    action next(self) -> State {
+        any {
+            self.observe(-1, -1),
+            self.observe(0, 0),
+            self.observe(1, 1),
+            self.observe(3, 5),
+            self.observe(4, 4),
+            self.observe(5, 5),
+            self.observe(6, 5),
+            self.observe(6, 6),
+            self.observe(6, -1),
+            self.publish(0),
+            self.publish(1),
+            self.publish(3),
+            self.publish(4),
+            self.publish(5),
+            self.publish(6),
+            self.publish(7),
+            self.advance(),
+            self.conclude(),
+            self.idle(),
+        }
+    }
+}
+
+model safe {
+    const ALLOW_OLDER_OVERWRITE = false;
+    const ALLOW_OLDER_STEP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_regression,
+        State::capped_before_terminal,
+        State::terminal_is_7,
+    ];
+    step_properties = [State::specialist_ladder];
+    deadlock = false;
+}
+
+model bug_older_overwrite {
+    ..safe;
+    const ALLOW_OLDER_OVERWRITE = true;
+    invariants = [State::no_regression];
+    step_properties = [];
+    expect = invariant(State::no_regression);
+}
+
+model bug_older_specialist_step {
+    ..safe;
+    const ALLOW_OLDER_STEP = true;
+    invariants = [];
+    step_properties = [State::specialist_ladder];
+    expect = step_property(State::specialist_ladder);
+}

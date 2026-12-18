@@ -21,6 +21,7 @@ type Phase =
 
 const FENCE_ON: Bool;
 const ALLOW_EXPIRE: Bool;
+const ALLOW_STEAL_LIVE: Bool;
 const MAX_EPOCH: Int;
 
 fn item_of(w: Worker) -> Item {
@@ -103,9 +104,10 @@ impl State {
     }
 
     // acquirePrActorLease. One INSERT ... ON CONFLICT DO UPDATE.
+    // The conflict predicate refuses a row that is still live.
     action acquire(self, w: Worker) -> State {
         require self.phase[w] == Idle;
-        require self.lease_free();
+        require self.lease_free() || ALLOW_STEAL_LIVE;
         require self.lease_epoch < MAX_EPOCH;
         let next_epoch = self.lease_epoch + 1;
         Self {
@@ -383,6 +385,15 @@ impl State {
         }
     }
 
+    // A worker that holds a live lease is not replaced until that lease expires,
+    // is cancelled, or is released. A second acquire that ignores the live row
+    // bumps the epoch and drops held(), so one_holder still passes.
+    fn not_superseded_before_expiry(self, next: State) -> Bool {
+        all w: Worker {
+            self.held(w) ==> (next.held(w) || next.lease_expired || next.lease_item == None)
+        }
+    }
+
     fn any_sent(self) -> Bool {
         self.sends[I1] + self.sends[I2] > 0
     }
@@ -405,6 +416,7 @@ impl State {
 model safety {
     const FENCE_ON = true;
     const ALLOW_EXPIRE = true;
+    const ALLOW_STEAL_LIVE = false;
     const MAX_EPOCH = 3;
     init = State::init;
     next = State::next;
@@ -418,6 +430,7 @@ model safety {
     step_properties = [
         State::monotonic_epoch,
         State::sends_monotonic,
+        State::not_superseded_before_expiry,
     ];
     deadlock = false;
 }
@@ -441,9 +454,18 @@ model broken_fence {
     expect = invariant(State::no_stale_durable);
 }
 
+model bug_steal_live_lease {
+    ..safety;
+    const ALLOW_STEAL_LIVE = true;
+    invariants = [];
+    step_properties = [State::not_superseded_before_expiry];
+    expect = step_property(State::not_superseded_before_expiry);
+}
+
 model recovery_and_history {
     const FENCE_ON = true;
     const ALLOW_EXPIRE = true;
+    const ALLOW_STEAL_LIVE = false;
     const MAX_EPOCH = 3;
     init = State::init;
     next = State::next;
