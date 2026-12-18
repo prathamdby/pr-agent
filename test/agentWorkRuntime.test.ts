@@ -9,6 +9,61 @@ const runtimeMocks = vi.hoisted(() => {
   const warnings: string[] = [];
   const warningMeta: Array<Record<string, unknown> | undefined> = [];
   const pool = {
+    query: vi.fn(async (sql: string) => {
+      if (!sql.includes("AS rel_oid") && sql.includes("AS table_oid")) {
+        return {
+          rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "r" }],
+        };
+      }
+      if (sql.includes("AS rel_oid")) {
+        return {
+          rows: [
+            {
+              rel_oid: "200",
+              schema_name: "pgboss",
+              rel_name: "job_name_singleton_key_idx",
+              relkind: "i",
+              table_oid: "100",
+              table_schema: "pgboss",
+              table_name: "job",
+              access_method: "btree",
+              is_unique: false,
+              is_valid: true,
+              is_ready: true,
+              is_live: true,
+              is_primary: false,
+              nulls_not_distinct: false,
+              total_atts: 2,
+              key_atts: 2,
+              has_expressions: false,
+              predicate_expr: "(singleton_key IS NOT NULL)",
+              key_columns: [
+                {
+                  pos: 1,
+                  attnum: 1,
+                  attname: "name",
+                  indoption: 0,
+                  isDefaultOpclass: true,
+                  hasNonDefaultCollation: false,
+                },
+                {
+                  pos: 2,
+                  attnum: 2,
+                  attname: "singleton_key",
+                  indoption: 0,
+                  isDefaultOpclass: true,
+                  hasNonDefaultCollation: false,
+                },
+              ],
+              has_constraint: false,
+              is_attached_partition: false,
+              has_attached_children: false,
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    }),
     end: vi.fn(async () => {
       trace.push("pool.end");
     }),
@@ -303,7 +358,10 @@ describe("agent work runtime boot", () => {
         .mockResolvedValueOnce(undefined);
       const { openAgentWorkBoss } = await import("../src/agentWork/runtime.ts");
 
-      const handle = await openAgentWorkBoss(makeTestConfig());
+      const handle = await openAgentWorkBoss(
+        makeTestConfig(),
+        runtimeMocks.pool as unknown as import("pg").Pool,
+      );
       await handle.close();
 
       expect(runtimeMocks.bossInstance.start).toHaveBeenCalledTimes(2);
@@ -325,7 +383,9 @@ describe("agent work runtime boot", () => {
     runtimeMocks.bossInstance.start.mockRejectedValue(connectError("ENOTFOUND"));
     const { openAgentWorkBoss } = await import("../src/agentWork/runtime.ts");
 
-    await expect(openAgentWorkBoss(makeTestConfig())).rejects.toMatchObject({ code: "ENOTFOUND" });
+    await expect(
+      openAgentWorkBoss(makeTestConfig(), runtimeMocks.pool as unknown as import("pg").Pool),
+    ).rejects.toMatchObject({ code: "ENOTFOUND" });
     expect(runtimeMocks.bossInstance.start).toHaveBeenCalledTimes(TRANSIENT_CONNECT_ATTEMPTS);
     expect(runtimeMocks.warnings).toHaveLength(TRANSIENT_CONNECT_ATTEMPTS - 1);
   });
@@ -345,7 +405,9 @@ describe("agent work runtime boot", () => {
     const { openAgentWorkBoss } = await import("../src/agentWork/runtime.ts");
     const cfg = makeTestConfig();
 
-    await expect(openAgentWorkBoss(cfg)).rejects.toMatchObject({ code: "ENOTFOUND" });
+    await expect(
+      openAgentWorkBoss(cfg, runtimeMocks.pool as unknown as import("pg").Pool),
+    ).rejects.toMatchObject({ code: "ENOTFOUND" });
     expect(runtimeMocks.bossInstance.start).toHaveBeenCalledTimes(1);
     expect(runtimeMocks.bossInstance.stop).toHaveBeenCalledWith({
       close: true,

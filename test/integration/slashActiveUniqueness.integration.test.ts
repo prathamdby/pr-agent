@@ -143,7 +143,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     boss = await createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
     );
-    await ensureAgentQueues(boss, queueConfig);
+    await ensureAgentQueues(boss, queueConfig, pool);
     await deleteQueueJobs(boss);
   });
 

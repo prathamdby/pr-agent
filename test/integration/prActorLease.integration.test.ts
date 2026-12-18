@@ -312,7 +312,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         runtime: { databaseUrl: process.env.DATABASE_URL!, role: "web" },
       });
       const boss = await createStartedBoss(cfg);
-      await ensureAgentQueues(boss, cfg);
+      await ensureAgentQueues(boss, cfg, pool);
       const execute = vi.fn(async () => ({ kind: "completed" as const }));
       const onTerminalFailure = vi.fn(async () => {});
       const onCancelled = vi.fn(async () => {});
@@ -473,7 +473,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         runtime: { databaseUrl: process.env.DATABASE_URL!, role: "web" },
       });
       const boss = await createStartedBoss(cfg);
-      await ensureAgentQueues(boss, cfg);
+      await ensureAgentQueues(boss, cfg, pool);
       const fake = createFakePrSurface(surfaceParams, { headSha: "h" });
       vi.spyOn(appAuth, "mintInstallationAuth").mockResolvedValue({
         type: "token",
@@ -620,7 +620,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       runtime: { databaseUrl: process.env.DATABASE_URL!, role: "web" },
     });
     const boss = await createStartedBoss(cfg);
-    await ensureAgentQueues(boss, cfg);
+    await ensureAgentQueues(boss, cfg, pool);
     const readCore = workRepository.getWorkItemCore;
     let snapshots = 0;
     let resume!: () => void;
@@ -2638,7 +2638,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           makeTestConfig({ runtime: { databaseUrl: process.env.DATABASE_URL!, role: "web" } }),
         )
       : new PgBoss(cfg.runtime.databaseUrl);
-    if (realQueue) await ensureAgentQueues(boss, cfg);
+    if (realQueue) await ensureAgentQueues(boss, cfg, pool);
     const surfaces: ReturnType<typeof createFakePrSurface>[] = [];
     let executing = false;
     let checkpointArmed = false;
@@ -3181,7 +3181,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       diagnosticsBoss = await bossModule.createStartedBoss(
         makeTestConfig({ runtime: { databaseUrl, role: "web" } }),
       );
-      await bossModule.ensureAgentQueues(diagnosticsBoss, makeTestConfig());
+      await bossModule.ensureAgentQueues(diagnosticsBoss, makeTestConfig(), pool);
     });
 
     afterAll(async () => {
@@ -5179,7 +5179,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     const started = await bossModule.createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl, role: "web" } }),
     );
-    await bossModule.ensureAgentQueues(started, makeTestConfig());
+    await bossModule.ensureAgentQueues(started, makeTestConfig(), pool);
     try {
       await runDelivery(
         pool,

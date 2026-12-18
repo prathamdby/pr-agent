@@ -674,6 +674,17 @@ export async function inspectRelationByOid(
   return row === undefined ? null : mapInspectedRelation(row);
 }
 
+export async function inspectTableIndexes(
+  client: Pool | PoolClient,
+  tableOid: string,
+): Promise<readonly InspectedRelation[]> {
+  const res = await client.query<RawInspectedRelationRow>(
+    `${RELATION_INSPECT_SELECT} WHERE i.indrelid = $1::oid ORDER BY n.nspname, c.relname`,
+    [tableOid],
+  );
+  return res.rows.map(mapInspectedRelation);
+}
+
 export function doesIndexMatchDescriptor(
   inspected: InspectedRelation,
   expectedTableOid: string,

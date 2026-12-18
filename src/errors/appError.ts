@@ -56,6 +56,8 @@ export const APP_ERROR_KINDS = {
     "index_recovery_unsafe",
     "invalid_migration_directive",
     "migration_statement_disallowed",
+    "partition_index_attach_failed",
+    "unsupported_partition_layout",
   ],
   description: ["publish_superseded", "validation_failed"],
   github: [

@@ -745,7 +745,9 @@ limits do not change the pool defaults below or add an environment setting.
 | `POSTGRES_ADVISORY_LOCK_POLL_MAX_MS`             | 2000    | maximum backoff between `pg_try_advisory_lock` probes                                                          |
 | `POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS` | 0       | session `statement_timeout` during concurrent index creation, removal, and invalid-index recovery (disabled)   |
 | `POSTGRES_INDEX_CLEANUP_TIMEOUT_MS`              | 10000   | bounded `statement_timeout` for best-effort cleanup after a failed concurrent index build                      |
-| `POSTGRES_METADATA_LOCK_TIMEOUT_MS`              | 2000    | bounded `lock_timeout` for best-effort failed-build cleanup                                                    |
+| `POSTGRES_METADATA_LOCK_TIMEOUT_MS`              | 2000    | bounded `lock_timeout` for best-effort cleanup and pg-boss partition metadata steps                            |
+| `POSTGRES_METADATA_LOCK_RETRIES`                 | 5       | bounded retries for SQLSTATE `55P03` on pg-boss `ON ONLY` parent creation and `ATTACH PARTITION`               |
+| `POSTGRES_METADATA_LOCK_RETRY_BASE_DELAY_MS`     | 250     | initial exponential backoff delay for pg-boss metadata lock retries                                            |
 | `PG_BOSS_EVENT_LOG_WINDOW_MS`                    | 60000   | one pg-boss error/warning log per key per window; repeats are counted                                          |
 | `SHUTDOWN_SETTLE_TIMEOUT_MS`                     | 5000    | wait for in-flight queue handlers after pg-boss drain; also the extra durable-work-only window that follows it |
 | `ANALYTICS_SHUTDOWN_TIMEOUT_MS`                  | 5000    | PostHog flush bound during shutdown; on the worker it runs concurrently with the durable dispatch window       |
@@ -754,7 +756,8 @@ limits do not change the pool defaults below or add an environment setting.
 
 The `SLASH_*` rows below live in `src/agentWork/intake/slashIntake.ts`.
 The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
-`src/db/migrations.ts`. Both are private owner settings, not barrel exports.
+`src/db/migrations.ts`, and `MAX_PARTITION_RECONCILE_PASSES` lives in
+`src/agentWork/boss.ts`. Those are private owner settings, not barrel exports.
 
 | Symbol                                              | Role                                                                            |
 | --------------------------------------------------- | ------------------------------------------------------------------------------- |
@@ -767,6 +770,8 @@ The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
 | `SLASH_REVIEW_FORCE_RESTARTED_BODY`                 | `/review force` ack reply after a force restart                                 |
 | `MIGRATIONS_DIR_NAME`                               | `migrations`                                                                    |
 | `MIGRATION_ADVISORY_LOCK_KEY`                       | runMigrations cross-process lock (`4785219`, polled via `pg_try_advisory_lock`) |
+| `PG_BOSS_INDEX_ADVISORY_LOCK_KEY`                   | pg-boss index startup lock (`4785220`, polled via `pg_try_advisory_lock`)       |
+| `MAX_PARTITION_RECONCILE_PASSES`                    | 3 (bounded pg-boss partition index reconciliation passes at startup)            |
 | `GITHUB_WEBHOOK_RESPONSE_MARGIN_MS`                 | 2000ms margin before GitHub's webhook timeout                                   |
 | `WEBHOOK_MAX_BODY_BYTES`                            | 25000000 (GitHub payload cap)                                                   |
 | `WEBHOOK_TIMEOUT_MS`                                | 10000 (intake 503 budget)                                                       |
