@@ -1088,6 +1088,49 @@ BEGIN
 END $$;`,
     );
     expect(procedural.ok).toBe(false);
+
+    for (const [label, sql] of [
+      ["reindex", "REINDEX TABLE agent_work_items;"],
+      ["cluster", "CLUSTER agent_work_items USING agent_work_items_pkey;"],
+      [
+        "alter-add-unique",
+        "ALTER TABLE agent_work_items ADD CONSTRAINT agent_work_items_u UNIQUE (id);",
+      ],
+      ["alter-add-pk", "ALTER TABLE agent_work_items ADD PRIMARY KEY (id);"],
+      ["alter-add-exclude", "ALTER TABLE agent_work_items ADD EXCLUDE USING gist (id WITH =);"],
+      ["alter-add-col-unique", "ALTER TABLE agent_work_items ADD COLUMN slug text UNIQUE;"],
+      [
+        "set-search-path",
+        "SET search_path = custom, public;\nCREATE TABLE t (id int);\nCREATE INDEX idx ON t (id);",
+      ],
+      ["set-config-search-path", "SELECT set_config('search_path', 'custom', true);"],
+      ["procedural-reindex", "DO $$ BEGIN EXECUTE 'REINDEX TABLE agent_work_items'; END $$;"],
+    ] as const) {
+      const res = parseMigrationSql(`049_${label}.sql`, sql);
+      expect({ label, ok: res.ok }).toEqual({ label, ok: false });
+    }
+
+    for (const [label, sql] of [
+      [
+        "alter-using-index",
+        "ALTER TABLE agent_work_items ADD CONSTRAINT agent_work_items_u UNIQUE USING INDEX existing_u_idx;",
+      ],
+      [
+        "alter-fresh-table-unique",
+        "CREATE TABLE fresh_items (id int);\nALTER TABLE fresh_items ADD CONSTRAINT fresh_items_u UNIQUE (id);",
+      ],
+      [
+        "alter-check",
+        "ALTER TABLE agent_work_items ADD CONSTRAINT agent_work_items_chk CHECK (id > 0);",
+      ],
+      [
+        "prose-block-comment",
+        "/* Notes for this migration: backfill rows */\nALTER TABLE agent_work_items ADD COLUMN note text;",
+      ],
+    ] as const) {
+      const res = parseMigrationSql(`049_${label}.sql`, sql);
+      expect({ label, ok: res.ok }).toEqual({ label, ok: true });
+    }
   });
 
   it("validates exact directive placement, LF/CRLF, UTF-8 BOM, and empty files", async () => {
@@ -1291,6 +1334,18 @@ CREATE INDEX "semi;idx" ON "semi;table" (id);`,
       [
         "valid-then-invalid",
         "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ok ON t (a);\nALTER TABLE t ADD COLUMN bad int;",
+      ],
+      [
+        "unterminated-col-comma-eof",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON items (a,",
+      ],
+      [
+        "unterminated-col-eof",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON items (a",
+      ],
+      [
+        "unterminated-col-empty-eof",
+        "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON items (",
       ],
     ];
 
