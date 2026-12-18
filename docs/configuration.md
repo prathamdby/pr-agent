@@ -756,7 +756,8 @@ limits do not change the pool defaults below or add an environment setting.
 
 The `SLASH_*` rows below live in `src/agentWork/intake/slashIntake.ts`.
 The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
-`src/db/migrations.ts`. Both are private owner settings, not barrel exports.
+`src/db/migrations.ts`, and `MAX_PARTITION_RECONCILE_PASSES` lives in
+`src/agentWork/boss.ts`. Those are private owner settings, not barrel exports.
 
 | Symbol                                              | Role                                                                            |
 | --------------------------------------------------- | ------------------------------------------------------------------------------- |
@@ -770,6 +771,7 @@ The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
 | `MIGRATIONS_DIR_NAME`                               | `migrations`                                                                    |
 | `MIGRATION_ADVISORY_LOCK_KEY`                       | runMigrations cross-process lock (`4785219`, polled via `pg_try_advisory_lock`) |
 | `PG_BOSS_INDEX_ADVISORY_LOCK_KEY`                   | pg-boss index startup lock (`4785220`, polled via `pg_try_advisory_lock`)       |
+| `MAX_PARTITION_RECONCILE_PASSES`                    | 3 (bounded pg-boss partition index reconciliation passes at startup)            |
 | `GITHUB_WEBHOOK_RESPONSE_MARGIN_MS`                 | 2000ms margin before GitHub's webhook timeout                                   |
 | `WEBHOOK_MAX_BODY_BYTES`                            | 25000000 (GitHub payload cap)                                                   |
 | `WEBHOOK_TIMEOUT_MS`                                | 10000 (intake 503 budget)                                                       |
