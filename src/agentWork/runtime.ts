@@ -88,11 +88,12 @@ export async function openAgentWorkPool(cfg: Config): Promise<AgentWorkPoolHandl
 
 export async function openAgentWorkBoss(
   cfg: Config,
+  pool: Pool,
   options?: { readonly shutdownAnalytics?: boolean },
 ): Promise<AgentWorkBossHandle> {
   const boss = await retryTransientConnect(() => createStartedBoss(cfg));
   try {
-    await ensureAgentQueues(boss, cfg);
+    await ensureAgentQueues(boss, cfg, pool);
   } catch (error) {
     await stopBoss(boss, cfg.queue.shutdownDrainTimeoutSeconds * 1000).catch(() => undefined);
     throw error;
@@ -110,7 +111,7 @@ export async function openAgentWorkScheduler(cfg: Config): Promise<AgentWorkSche
   const poolHandle = await openAgentWorkPool(cfg);
   let bossHandle: AgentWorkBossHandle;
   try {
-    bossHandle = await openAgentWorkBoss(cfg);
+    bossHandle = await openAgentWorkBoss(cfg, poolHandle.pool);
   } catch (error) {
     await poolHandle.close().catch(() => undefined);
     throw error;
@@ -132,7 +133,7 @@ export async function openAgentWorkWorkerResources(
   const poolHandle = await openAgentWorkPool(cfg);
   let bossHandle: AgentWorkBossHandle;
   try {
-    bossHandle = await openAgentWorkBoss(cfg, { shutdownAnalytics: false });
+    bossHandle = await openAgentWorkBoss(cfg, poolHandle.pool, { shutdownAnalytics: false });
   } catch (error) {
     await poolHandle.close().catch(() => undefined);
     throw error;

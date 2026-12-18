@@ -83,7 +83,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     boss = await createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
     );
-    await ensureAgentQueues(boss, queueConfig);
+    await ensureAgentQueues(boss, queueConfig, pool);
   });
 
   afterAll(async () => {

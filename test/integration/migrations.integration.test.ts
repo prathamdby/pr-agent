@@ -14,6 +14,14 @@ import type { PiSessionCreateParams } from "../../src/agent/runtime/types.ts";
 import { makeTestConfig } from "../helpers/config.ts";
 import { claimSummaryCommentCreation } from "../../src/agentWork/publishRecordRepository.ts";
 import { persistOperationIntent } from "../../src/agentWork/operationIntentRepository.ts";
+import {
+  PG_BOSS_INDEX_ADVISORY_LOCK_KEY,
+  createStartedBoss,
+  deterministicPgBossChildIndexName,
+  ensureAgentQueues,
+  ensureJobNameSingletonKeyIndex,
+  stopBoss,
+} from "../../src/agentWork/boss.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import { ciCheckFactStorageKey, type CiCheckFact } from "../../src/review/ci.ts";
 import { hasDatabase, integrationPool } from "./db.ts";
@@ -1477,6 +1485,256 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         await poolA.end();
         await poolB.end();
         rmSync(migDir, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
+describe.skipIf(!hasDatabase)("partition-aware pg-boss index reconciliation (integration)", () => {
+  it("builds and attaches concurrent child indexes on real pg-boss partitions, uses fast path without advisory lock, and reconciles new partitions", async () => {
+    await withDisposableDatabase("pgboss_part", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl, 4);
+      const lockHolderPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const cfg = makeTestConfig({ runtime: { databaseUrl: dbUrl, role: "web" } });
+      const boss = await createStartedBoss(cfg);
+      const lockClient = await lockHolderPool.connect();
+      let lockHeld = false;
+      try {
+        await ensureAgentQueues(boss, cfg, dbPool);
+
+        const parentRows = await dbPool.query<{
+          oid: string;
+          relkind: string;
+          indisvalid: boolean;
+          indisready: boolean;
+          indislive: boolean;
+        }>(
+          `SELECT c.oid::text AS oid, c.relkind::text AS relkind,
+                  i.indisvalid, i.indisready, i.indislive
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE n.nspname = 'pgboss' AND c.relname = 'job_name_singleton_key_idx'`,
+        );
+        expect(parentRows.rows).toEqual([
+          expect.objectContaining({
+            relkind: "I",
+            indisvalid: true,
+            indisready: true,
+            indislive: true,
+          }),
+        ]);
+
+        const expectedCommonChild = deterministicPgBossChildIndexName("pgboss", "job_common");
+        const attachedRows = await dbPool.query<{
+          relname: string;
+          indisvalid: boolean;
+          indisready: boolean;
+          indislive: boolean;
+        }>(
+          `SELECT c.relname, i.indisvalid, i.indisready, i.indislive
+             FROM pg_inherits inh
+             JOIN pg_class c ON c.oid = inh.inhrelid
+             JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE inh.inhparent = $1::oid`,
+          [parentRows.rows[0]!.oid],
+        );
+        expect(attachedRows.rows).toEqual([
+          {
+            relname: expectedCommonChild,
+            indisvalid: true,
+            indisready: true,
+            indislive: true,
+          },
+        ]);
+
+        await lockClient.query("SELECT pg_advisory_lock($1)", [PG_BOSS_INDEX_ADVISORY_LOCK_KEY]);
+        lockHeld = true;
+        await ensureJobNameSingletonKeyIndex(dbPool, {
+          advisoryLock: { waitTimeoutMs: 50 },
+        });
+        await lockClient.query("SELECT pg_advisory_unlock($1)", [PG_BOSS_INDEX_ADVISORY_LOCK_KEY]);
+        lockHeld = false;
+
+        await boss.createQueue("extra-partitioned-queue", { partition: true });
+        await ensureJobNameSingletonKeyIndex(dbPool);
+
+        const partCount = await dbPool.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+             FROM pg_inherits inh
+             JOIN pg_class p ON p.oid = inh.inhparent
+             JOIN pg_namespace n ON n.oid = p.relnamespace
+            WHERE n.nspname = 'pgboss' AND p.relname = 'job'`,
+        );
+        expect(partCount.rows[0]?.count).toBeGreaterThanOrEqual(2);
+
+        const attachedAfter = await dbPool.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+             FROM pg_inherits inh
+             JOIN pg_index i ON i.indexrelid = inh.inhrelid
+            WHERE inh.inhparent = $1::oid
+              AND i.indisvalid AND i.indisready AND i.indislive`,
+          [parentRows.rows[0]!.oid],
+        );
+        expect(attachedAfter.rows[0]?.count).toBe(partCount.rows[0]?.count);
+      } finally {
+        if (lockHeld) {
+          await lockClient
+            .query("SELECT pg_advisory_unlock($1)", [PG_BOSS_INDEX_ADVISORY_LOCK_KEY])
+            .catch(() => undefined);
+        }
+        lockClient.release();
+        await lockHolderPool.end();
+        await stopBoss(boss, 1_000).catch(() => undefined);
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("recovers an interrupted ON ONLY parent shell, reuses valid unattached child indexes, and rejects subpartitioned layouts", async () => {
+    await withDisposableDatabase("pgboss_recover", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl, 4);
+      try {
+        await dbPool.query("CREATE SCHEMA pgboss");
+        await dbPool.query(
+          `CREATE TABLE pgboss.job (
+             name text NOT NULL,
+             singleton_key text
+           ) PARTITION BY LIST (name)`,
+        );
+        await dbPool.query("CREATE TABLE pgboss.job_a PARTITION OF pgboss.job FOR VALUES IN ('a')");
+        await dbPool.query("CREATE TABLE pgboss.job_b PARTITION OF pgboss.job FOR VALUES IN ('b')");
+        await dbPool.query(
+          "INSERT INTO pgboss.job (name, singleton_key) VALUES ('a', 'k1'), ('b', 'k2')",
+        );
+
+        await dbPool.query(
+          `CREATE INDEX job_name_singleton_key_idx
+             ON ONLY pgboss.job (name, singleton_key)
+             WHERE singleton_key IS NOT NULL`,
+        );
+        await dbPool.query(
+          `CREATE INDEX CONCURRENTLY manual_existing_job_a_idx
+             ON pgboss.job_a (name, singleton_key)
+             WHERE singleton_key IS NOT NULL`,
+        );
+
+        await ensureJobNameSingletonKeyIndex(dbPool);
+
+        const parentState = await dbPool.query<{ oid: string; indisvalid: boolean }>(
+          `SELECT c.oid::text AS oid, i.indisvalid
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE n.nspname = 'pgboss' AND c.relname = 'job_name_singleton_key_idx'`,
+        );
+        expect(parentState.rows[0]?.indisvalid).toBe(true);
+
+        const attachedNames = await dbPool.query<{ relname: string }>(
+          `SELECT c.relname
+             FROM pg_inherits inh
+             JOIN pg_class c ON c.oid = inh.inhrelid
+            WHERE inh.inhparent = $1::oid
+            ORDER BY c.relname`,
+          [parentState.rows[0]!.oid],
+        );
+        expect(attachedNames.rows.map((r) => r.relname)).toEqual(
+          [
+            "manual_existing_job_a_idx",
+            deterministicPgBossChildIndexName("pgboss", "job_b"),
+          ].toSorted(),
+        );
+
+        await dbPool.query(
+          "CREATE TABLE pgboss.job_nested PARTITION OF pgboss.job FOR VALUES IN ('c') PARTITION BY HASH (singleton_key)",
+        );
+        await expect(ensureJobNameSingletonKeyIndex(dbPool)).rejects.toMatchObject({
+          code: "db.unsupported_partition_layout",
+        });
+      } finally {
+        await dbPool.end();
+      }
+    });
+  });
+
+  it("supports ordinary non-partitioned pgboss.job tables and retries transient 55P03 contention on ATTACH PARTITION", async () => {
+    await withDisposableDatabase("pgboss_ord_retry", async (dbUrl) => {
+      const dbPool = productionTimeoutPool(dbUrl, 4);
+      const blockerPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const blocker = await blockerPool.connect();
+      let txOpen = false;
+      try {
+        await dbPool.query("CREATE SCHEMA pgboss");
+        await dbPool.query("CREATE TABLE pgboss.job (name text NOT NULL, singleton_key text)");
+        await dbPool.query("INSERT INTO pgboss.job (name, singleton_key) VALUES ('a', 'k1')");
+
+        await ensureJobNameSingletonKeyIndex(dbPool);
+
+        const ordinaryState = await dbPool.query<{ relkind: string; indisvalid: boolean }>(
+          `SELECT c.relkind::text AS relkind, i.indisvalid
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE n.nspname = 'pgboss' AND c.relname = 'job_name_singleton_key_idx'`,
+        );
+        expect(ordinaryState.rows).toEqual([{ relkind: "i", indisvalid: true }]);
+
+        await dbPool.query("DROP TABLE pgboss.job");
+        await dbPool.query(
+          "CREATE TABLE pgboss.job (name text NOT NULL, singleton_key text) PARTITION BY LIST (name)",
+        );
+        await dbPool.query(
+          "CREATE TABLE pgboss.job_p1 PARTITION OF pgboss.job FOR VALUES IN ('a')",
+        );
+        await dbPool.query(
+          `CREATE INDEX job_name_singleton_key_idx
+             ON ONLY pgboss.job (name, singleton_key)
+             WHERE singleton_key IS NOT NULL`,
+        );
+        const childName = deterministicPgBossChildIndexName("pgboss", "job_p1");
+        await dbPool.query(
+          `CREATE INDEX CONCURRENTLY ${quoteDatabaseIdent(childName)}
+             ON pgboss.job_p1 (name, singleton_key)
+             WHERE singleton_key IS NOT NULL`,
+        );
+
+        await blocker.query("BEGIN");
+        txOpen = true;
+        await blocker.query("LOCK TABLE pgboss.job IN SHARE UPDATE EXCLUSIVE MODE");
+
+        const releaseTimer = setTimeout(() => {
+          void blocker
+            .query("COMMIT")
+            .then(() => {
+              txOpen = false;
+            })
+            .catch(() => undefined);
+        }, 2_300);
+
+        try {
+          await ensureJobNameSingletonKeyIndex(dbPool, {
+            metadataLockRetries: 3,
+            metadataLockRetryBaseDelayMs: 250,
+          });
+        } finally {
+          clearTimeout(releaseTimer);
+        }
+
+        const parentAfter = await dbPool.query<{ indisvalid: boolean }>(
+          `SELECT i.indisvalid
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE n.nspname = 'pgboss' AND c.relname = 'job_name_singleton_key_idx'`,
+        );
+        expect(parentAfter.rows[0]?.indisvalid).toBe(true);
+      } finally {
+        if (txOpen) {
+          await blocker.query("ROLLBACK").catch(() => undefined);
+        }
+        blocker.release();
+        await blockerPool.end();
+        await dbPool.end();
       }
     });
   });

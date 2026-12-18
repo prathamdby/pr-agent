@@ -98,7 +98,7 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
     boss = await createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
     );
-    await ensureAgentQueues(boss, queueConfig);
+    await ensureAgentQueues(boss, queueConfig, pool);
   });
 
   afterAll(async () => {
@@ -955,7 +955,7 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
     const caseId = randomUUID();
     const handled: string[] = [];
     try {
-      await ensureAgentQueues(workerBoss, queueConfig);
+      await ensureAgentQueues(workerBoss, queueConfig, pool);
       await workerBoss.work<{ caseId: string; kind: string }>(
         REVIEW_QUEUE,
         {

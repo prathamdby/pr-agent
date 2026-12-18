@@ -309,7 +309,7 @@ describe.skipIf(!hasDatabase)("webhook HTTP server end-to-end (integration)", ()
       features: { ...baseCfg.features, review: "auto", describe: "off", verification: "off" },
     });
     boss = await createStartedBoss(cfg);
-    await ensureAgentQueues(boss, cfg);
+    await ensureAgentQueues(boss, cfg, pool);
     serverHandle = await startWebhookServerWithScheduler(
       cfg,
       makeAgentWorkScheduler(pool, boss, cfg),

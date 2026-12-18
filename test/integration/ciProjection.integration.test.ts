@@ -247,7 +247,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     boss = await createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
     );
-    await ensureAgentQueues(boss, queueConfig);
+    await ensureAgentQueues(boss, queueConfig, pool);
     await deleteQueueJobs(boss, CI_PROJECTION_QUEUE);
   });
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Pool, PoolClient } from "pg";
 import type { PgBoss } from "pg-boss";
 
 const pgBossHarness = vi.hoisted(() => ({
@@ -22,17 +23,21 @@ vi.mock("pg-boss", () => ({
 
 vi.mock("../src/evlog.ts", () => ({
   logDebug: vi.fn(),
+  logInfo: vi.fn(),
   logWarn: vi.fn(),
   logError: vi.fn(),
 }));
 
 import { logError, logWarn } from "../src/evlog.ts";
-import { errorCode } from "../src/errors/appError.ts";
+import { AppError, errorCode } from "../src/errors/appError.ts";
 import {
+  PG_BOSS_INDEX_ADVISORY_LOCK_KEY,
   bossConstructorOptions,
   createPgBossEventGate,
   createStartedBoss,
+  deterministicPgBossChildIndexName,
   ensureAgentQueues,
+  ensureJobNameSingletonKeyIndex,
   retireCodeIndexBuildQueue,
   retireLeftoverCiRefreshQueues,
 } from "../src/agentWork/boss.ts";
@@ -53,6 +58,103 @@ import {
   VERIFICATION_QUEUE,
 } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
+
+function makeValidJobIndexRow(overrides?: Record<string, unknown>) {
+  return {
+    rel_oid: "200",
+    schema_name: "pgboss",
+    rel_name: "job_name_singleton_key_idx",
+    relkind: "i",
+    table_oid: "100",
+    table_schema: "pgboss",
+    table_name: "job",
+    access_method: "btree",
+    is_unique: false,
+    is_valid: true,
+    is_ready: true,
+    is_live: true,
+    is_primary: false,
+    nulls_not_distinct: false,
+    total_atts: 2,
+    key_atts: 2,
+    has_expressions: false,
+    predicate_expr: "(singleton_key IS NOT NULL)",
+    key_columns: [
+      {
+        pos: 1,
+        attnum: 1,
+        attname: "name",
+        indoption: 0,
+        isDefaultOpclass: true,
+        hasNonDefaultCollation: false,
+      },
+      {
+        pos: 2,
+        attnum: 2,
+        attname: "singleton_key",
+        indoption: 0,
+        isDefaultOpclass: true,
+        hasNonDefaultCollation: false,
+      },
+    ],
+    has_constraint: false,
+    is_attached_partition: false,
+    has_attached_children: false,
+    ...overrides,
+  };
+}
+
+function makeFastPathValidPool(relkind: "r" | "p" = "r") {
+  const connect = vi.fn();
+  const query = vi.fn(async (sql: string) => {
+    if (
+      !sql.includes("AS rel_oid") &&
+      !sql.includes("AS index_oid") &&
+      sql.includes("AS table_oid")
+    ) {
+      return {
+        rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind }],
+      };
+    }
+    if (sql.includes("AS rel_oid")) {
+      return {
+        rows: [
+          makeValidJobIndexRow({
+            relkind: relkind === "p" ? "I" : "i",
+          }),
+        ],
+      };
+    }
+    if (
+      !sql.includes("AS rel_oid") &&
+      !sql.includes("AS index_oid") &&
+      sql.includes("inh.inhparent = $1::oid")
+    ) {
+      return {
+        rows: [{ oid: "101", schema_name: "pgboss", rel_name: "job_common", relkind: "r" }],
+      };
+    }
+    if (sql.includes("AS index_oid")) {
+      return {
+        rows: [
+          {
+            index_oid: "201",
+            table_oid: "101",
+            is_valid: true,
+            is_ready: true,
+            is_live: true,
+          },
+        ],
+      };
+    }
+    return { rows: [] };
+  });
+  return {
+    pool: { query, connect } as unknown as Pool,
+    query,
+    connect,
+  };
+}
 
 describe("bossConstructorOptions", () => {
   it("keeps pg-boss maintenance on the worker role", () => {
@@ -138,16 +240,16 @@ describe("ensureAgentQueues", () => {
       getQueue: vi.fn(async () => ({ policy: "standard", notify: true })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
-      getDb: () => ({ executeSql: vi.fn(async () => ({ rows: [] })) }),
     } as unknown as PgBoss;
     const cfg = makeTestConfig();
+    const { pool } = makeFastPathValidPool("p");
 
     const deadLettersStarted = new Promise<void>((resolve) => {
       onStarted = () => {
         if (started.length >= deadLetterQueues.length) resolve();
       };
     });
-    const ensurePromise = ensureAgentQueues(boss, cfg);
+    const ensurePromise = ensureAgentQueues(boss, cfg, pool);
 
     await deadLettersStarted;
     expect(started.map((entry) => entry.name)).toEqual(deadLetterQueues);
@@ -210,10 +312,9 @@ describe("ensureAgentQueues", () => {
       })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
-      getDb: () => ({ executeSql: vi.fn(async () => ({ rows: [] })) }),
     } as unknown as PgBoss;
 
-    await ensureAgentQueues(boss, makeTestConfig());
+    await ensureAgentQueues(boss, makeTestConfig(), makeFastPathValidPool("p").pool);
 
     expect(vi.mocked(logError)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(logError)).toHaveBeenCalledWith("agent_queue_policy_mismatch", {
@@ -222,14 +323,13 @@ describe("ensureAgentQueues", () => {
     });
   });
 
-  function bossWithJobIndex(executeSql: (sql: string) => Promise<{ rows: [] }>): PgBoss {
+  function makeBasicBoss(): PgBoss {
     return {
       createQueue: vi.fn(async () => undefined),
       updateQueue: vi.fn(async () => undefined),
       getQueue: vi.fn(async () => ({ policy: "standard", notify: true })),
       getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
       deleteQueue: vi.fn(async () => undefined),
-      getDb: () => ({ executeSql }),
     } as unknown as PgBoss;
   }
 
@@ -237,17 +337,46 @@ describe("ensureAgentQueues", () => {
     const denied = Object.assign(new Error("permission denied for schema pgboss"), {
       code: "42501",
     });
-    const executeSql = vi.fn(async (_sql: string) => {
-      throw denied;
-    });
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+        if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("AS table_oid")
+        ) {
+          return {
+            rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "p" }],
+          };
+        }
+        if (sql.includes("current_setting")) {
+          return { rows: [{ statement_timeout: "30s", lock_timeout: "10s" }] };
+        }
+        if (sql.includes("set_config")) return { rows: [] };
+        if (sql.includes("ON ONLY pgboss.job")) throw denied;
+        return { rows: [] };
+      }),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+    const pool = {
+      query: vi.fn(async (sql: string) => {
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("AS table_oid")
+        ) {
+          return {
+            rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "p" }],
+          };
+        }
+        return { rows: [] };
+      }),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
 
-    await expect(ensureAgentQueues(bossWithJobIndex(executeSql), makeTestConfig())).rejects.toBe(
-      denied,
-    );
-    expect(executeSql).toHaveBeenCalledTimes(1);
-    expect(executeSql.mock.calls[0]?.[0]).toEqual(
-      expect.stringContaining("job_name_singleton_key_idx"),
-    );
+    await expect(ensureAgentQueues(makeBasicBoss(), makeTestConfig(), pool)).rejects.toBe(denied);
+    expect(client.release).toHaveBeenCalledTimes(1);
   });
 
   it("reads only a string code from an error", () => {
@@ -259,18 +388,328 @@ describe("ensureAgentQueues", () => {
     bare.code = "40P01";
     expect(errorCode(bare)).toBe("40P01");
   });
+});
 
-  it("continues queue startup when the job index already exists", async () => {
-    const executeSql = vi.fn(async (_sql: string) => {
-      throw Object.assign(new Error("relation already exists"), { code: "42P07" });
+describe("ensureJobNameSingletonKeyIndex", () => {
+  it("builds deterministic child index names under the 63-byte PostgreSQL identifier limit", () => {
+    const name1 = deterministicPgBossChildIndexName("pgboss", "job_common");
+    const name2 = deterministicPgBossChildIndexName("pgboss", "job_common");
+    const name3 = deterministicPgBossChildIndexName("pgboss", "j1234567890abcdef");
+    expect(name1).toBe(name2);
+    expect(name1).not.toBe(name3);
+    expect(name1).toMatch(/^pgboss_jnsk_[0-9a-f]{16}$/);
+    expect(Buffer.byteLength(name1, "utf8")).toBeLessThanOrEqual(63);
+  });
+
+  it("returns on the read-only fast path without acquiring the advisory lock for ordinary and partitioned tables", async () => {
+    const ordinary = makeFastPathValidPool("r");
+    await ensureJobNameSingletonKeyIndex(ordinary.pool);
+    expect(ordinary.connect).not.toHaveBeenCalled();
+
+    const partitioned = makeFastPathValidPool("p");
+    await ensureJobNameSingletonKeyIndex(partitioned.pool);
+    expect(partitioned.connect).not.toHaveBeenCalled();
+  });
+
+  it("retries SQLSTATE 55P03 during ON ONLY parent creation and ATTACH PARTITION with bounded backoff", async () => {
+    const delays: number[] = [];
+    let onOnlyAttempts = 0;
+    let attachAttempts = 0;
+    let parentCreated = false;
+    let attached = false;
+
+    const childName = deterministicPgBossChildIndexName("pgboss", "job_common");
+    const client = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("pg_try_advisory_lock")) {
+          expect(params).toEqual([PG_BOSS_INDEX_ADVISORY_LOCK_KEY]);
+          return { rows: [{ locked: true }] };
+        }
+        if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+        if (sql.includes("current_setting")) {
+          return { rows: [{ statement_timeout: "30s", lock_timeout: "10s" }] };
+        }
+        if (sql.includes("set_config")) return { rows: [] };
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("AS table_oid")
+        ) {
+          return {
+            rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "p" }],
+          };
+        }
+        if (sql.includes("ON ONLY pgboss.job")) {
+          onOnlyAttempts += 1;
+          if (onOnlyAttempts === 1) {
+            throw Object.assign(new Error("canceling statement due to lock timeout"), {
+              code: "55P03",
+            });
+          }
+          parentCreated = true;
+          return { rows: [] };
+        }
+        if (sql.includes("ATTACH PARTITION")) {
+          attachAttempts += 1;
+          if (attachAttempts <= 2) {
+            throw Object.assign(new Error("canceling statement due to lock timeout"), {
+              code: "55P03",
+            });
+          }
+          attached = true;
+          return { rows: [] };
+        }
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("inh.inhparent = $1::oid")
+        ) {
+          return {
+            rows: [{ oid: "101", schema_name: "pgboss", rel_name: "job_common", relkind: "r" }],
+          };
+        }
+        if (sql.includes("AS index_oid")) {
+          return {
+            rows: attached
+              ? [
+                  {
+                    index_oid: "201",
+                    table_oid: "101",
+                    is_valid: true,
+                    is_ready: true,
+                    is_live: true,
+                  },
+                ]
+              : [],
+          };
+        }
+        if (sql.includes("WHERE i.indrelid = $1::oid")) {
+          return {
+            rows: [
+              makeValidJobIndexRow({
+                rel_oid: "201",
+                rel_name: childName,
+                relkind: "i",
+                table_oid: "101",
+                table_name: "job_common",
+                is_attached_partition: attached,
+              }),
+            ],
+          };
+        }
+        if (sql.includes("AS rel_oid")) {
+          if (!parentCreated) return { rows: [] };
+          return {
+            rows: [
+              makeValidJobIndexRow({
+                rel_oid: "200",
+                relkind: "I",
+                is_valid: attached,
+                is_ready: true,
+                is_live: true,
+              }),
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+
+    await ensureJobNameSingletonKeyIndex(pool, {
+      metadataLockRetries: 3,
+      metadataLockRetryBaseDelayMs: 50,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
     });
 
+    expect(onOnlyAttempts).toBe(2);
+    expect(attachAttempts).toBe(3);
+    expect(delays).toEqual([50, 50, 100]);
+  });
+
+  it("fails with db.partition_index_attach_failed when ATTACH PARTITION exhausts 55P03 retries", async () => {
+    const delays: number[] = [];
+    const childName = deterministicPgBossChildIndexName("pgboss", "job_common");
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+        if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+        if (sql.includes("current_setting")) {
+          return { rows: [{ statement_timeout: "30s", lock_timeout: "10s" }] };
+        }
+        if (sql.includes("set_config")) return { rows: [] };
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("AS table_oid")
+        ) {
+          return {
+            rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "p" }],
+          };
+        }
+        if (sql.includes("ATTACH PARTITION")) {
+          throw Object.assign(new Error("canceling statement due to lock timeout"), {
+            code: "55P03",
+          });
+        }
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("inh.inhparent = $1::oid")
+        ) {
+          return {
+            rows: [{ oid: "101", schema_name: "pgboss", rel_name: "job_common", relkind: "r" }],
+          };
+        }
+        if (sql.includes("AS index_oid")) return { rows: [] };
+        if (sql.includes("WHERE i.indrelid = $1::oid")) {
+          return {
+            rows: [
+              makeValidJobIndexRow({
+                rel_oid: "201",
+                rel_name: childName,
+                relkind: "i",
+                table_oid: "101",
+                table_name: "job_common",
+              }),
+            ],
+          };
+        }
+        if (sql.includes("AS rel_oid")) {
+          return {
+            rows: [
+              makeValidJobIndexRow({
+                rel_oid: "200",
+                relkind: "I",
+                is_valid: false,
+              }),
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+
     await expect(
-      ensureAgentQueues(bossWithJobIndex(executeSql), makeTestConfig()),
-    ).resolves.toBeUndefined();
-    expect(executeSql).toHaveBeenCalledTimes(1);
-    expect(executeSql.mock.calls[0]?.[0]).toEqual(
-      expect.stringContaining("job_name_singleton_key_idx"),
+      ensureJobNameSingletonKeyIndex(pool, {
+        metadataLockRetries: 2,
+        metadataLockRetryBaseDelayMs: 10,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.domain === "db" &&
+        err.kind === "partition_index_attach_failed",
+    );
+    expect(delays).toEqual([10, 20]);
+  });
+
+  it("rejects subpartitioned pg-boss layouts with db.unsupported_partition_layout", async () => {
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+        if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("AS table_oid")
+        ) {
+          return {
+            rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "p" }],
+          };
+        }
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("inh.inhparent = $1::oid")
+        ) {
+          return {
+            rows: [{ oid: "101", schema_name: "pgboss", rel_name: "job_nested", relkind: "p" }],
+          };
+        }
+        if (sql.includes("AS rel_oid")) {
+          return {
+            rows: [
+              makeValidJobIndexRow({
+                rel_oid: "200",
+                relkind: "I",
+                is_valid: false,
+              }),
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+
+    await expect(ensureJobNameSingletonKeyIndex(pool)).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.domain === "db" &&
+        err.kind === "unsupported_partition_layout",
+    );
+  });
+
+  it("rejects a mismatched existing parent index with db.index_definition_mismatch", async () => {
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+        if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+        if (
+          !sql.includes("AS rel_oid") &&
+          !sql.includes("AS index_oid") &&
+          sql.includes("AS table_oid")
+        ) {
+          return {
+            rows: [{ table_oid: "100", schema_name: "pgboss", table_name: "job", relkind: "p" }],
+          };
+        }
+        if (sql.includes("AS rel_oid")) {
+          return {
+            rows: [
+              makeValidJobIndexRow({
+                rel_oid: "200",
+                relkind: "I",
+                is_unique: true,
+              }),
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+
+    await expect(ensureJobNameSingletonKeyIndex(pool)).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof AppError && err.domain === "db" && err.kind === "index_definition_mismatch",
     );
   });
 });
