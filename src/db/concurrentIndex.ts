@@ -856,17 +856,6 @@ export async function ensureConcurrentIndex(
 ): Promise<EnsureConcurrentIndexResult> {
   const table = await inspectTargetTable(client, descriptor.tableSchema, descriptor.tableName);
   if (table === null) {
-    await withSessionTimeouts(
-      client,
-      session,
-      {
-        statementTimeoutMs: POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS,
-        lockTimeoutMs: POSTGRES_LOCK_TIMEOUT_MS,
-      },
-      async () => {
-        await client.query(descriptor.sql);
-      },
-    );
     throw new AppError({
       domain: "db",
       kind: "index_postcondition_failed",
