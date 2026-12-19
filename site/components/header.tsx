@@ -117,8 +117,14 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
         className="pointer-events-none absolute inset-x-0 top-0 h-px"
       />
       <div className="site-header sticky top-0 z-40">
-        <header ref={header} data-stuck={stuck} data-open={open} className="shadow-header-edge">
-          <div className="container-x flex h-16 items-center justify-between gap-group">
+        <header
+          ref={header}
+          data-stuck={stuck}
+          data-open={open}
+          className={stuck || open ? undefined : "shadow-header-edge"}
+        >
+          <div aria-hidden="true" className="site-header-fill" />
+          <div className="container-x relative z-10 flex h-16 items-center justify-between gap-group">
             <Link
               to="/"
               className="flex min-w-0 items-center gap-inline rounded-sm text-text"

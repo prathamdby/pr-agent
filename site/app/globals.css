@@ -914,21 +914,20 @@
   }
 
   /*
-    The stuck and open fills fade on their own layer, so the bar never interpolates a multi-layer
-    shadow or snaps the blur in. The rest hairline stays on the header itself.
+    The stuck and open fills fade on their own layer above the page sheet, so the bar never
+    interpolates a multi-layer shadow or snaps the blur in. The rest hairline stays on the header
+    itself while it is at rest.
   */
   .site-header > header {
     position: relative;
     /* Above the toolbar fade, below the 5px Safari sample and the menu card. */
     z-index: 32;
-    isolation: isolate;
   }
 
-  .site-header > header::before {
-    content: "";
+  .site-header-fill {
     position: absolute;
     inset: 0;
-    z-index: -1;
+    z-index: 0;
     pointer-events: none;
     opacity: 0;
     background: color-mix(in oklab, var(--color-surface) 85%, transparent);
@@ -938,14 +937,9 @@
     transition: opacity 180ms var(--ease-out-quart);
   }
 
-  .site-header > header[data-stuck="true"]::before,
-  .site-header > header[data-open="true"]::before {
+  .site-header > header[data-stuck="true"] .site-header-fill,
+  .site-header > header[data-open="true"] .site-header-fill {
     opacity: 1;
-  }
-
-  .site-header > header[data-stuck="true"],
-  .site-header > header[data-open="true"] {
-    box-shadow: none;
   }
 
   .header-theme {
@@ -1820,7 +1814,7 @@
   .theme-thumb,
   .theme-slot > svg,
   .swap > *,
-  .site-header > header::before,
+  .site-header-fill,
   .scroll-bar,
   .scroll-bar-track,
   .scroll-bar-thumb {
