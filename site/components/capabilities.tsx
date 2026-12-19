@@ -3,6 +3,7 @@ import { GhPill } from "@/components/github-output/primitives";
 import { Info } from "@/components/icons";
 import { Document, Eye, Question, Refresh, Wrench } from "@/components/icons-deferred";
 import { Section, SectionHeading } from "@/components/section";
+import { TruncatedText } from "@/components/truncated-text";
 import { CAPABILITIES, type CapabilityId } from "@/lib/content";
 
 type IconComponent = ComponentType<{ readonly className?: string }>;
@@ -36,13 +37,17 @@ function CommandChip({ value }: { readonly value: string | null }) {
   return <code className="chip font-mono font-medium text-accent-text">{value}</code>;
 }
 
-function Copy({ id }: { readonly id: CapabilityId }) {
+function Copy({ id, balance = false }: { readonly id: CapabilityId; readonly balance?: boolean }) {
   const item = capability(id);
   return (
     <>
       <h3 className="text-lead leading-snug font-title tracking-title text-text">{item.title}</h3>
       <p className="mt-inline text-sm leading-body text-text-secondary">{item.trigger}.</p>
-      <p className="mt-related text-sm leading-body text-text-tertiary">{item.detail}</p>
+      <p
+        className={`mt-related text-sm leading-body text-text-tertiary ${balance ? "text-balance" : ""}`}
+      >
+        {item.detail}
+      </p>
     </>
   );
 }
@@ -100,7 +105,7 @@ function ReviewLoopCard() {
             <CommandChip value={command(review.trigger)} />
           </div>
           <div className="mt-related">
-            <Copy id="review" />
+            <Copy id="review" balance />
           </div>
         </div>
 
@@ -168,7 +173,9 @@ function TriageVerdicts() {
               key={row.finding}
               className="flex items-center justify-between gap-related px-related py-inline"
             >
-              <span className="truncate text-text-secondary">{row.finding}</span>
+              <TruncatedText className="min-w-0 truncate text-text-secondary">
+                {row.finding}
+              </TruncatedText>
               <GhPill tone={row.tone}>{row.verdict}</GhPill>
             </li>
           ))}
