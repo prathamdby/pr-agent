@@ -1,7 +1,15 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
-import { jsonLdGraphs, SEO_TITLE } from "../site/lib/seo.ts";
+import {
+  jsonLdGraphs,
+  seoHead,
+  SEO_TITLE,
+  siteManifest,
+  siteManifestResponse,
+} from "../site/lib/seo.ts";
 import { SITE_ORIGIN } from "../site/lib/site.ts";
 import {
   AI_CATALOG,
@@ -577,17 +585,16 @@ describe("content revision validators", () => {
     expect(robots).not.toContain("http://");
   });
 
-  it("threads the rendered origin through the JSON-LD graph", () => {
-    const origin = "https://preview.example";
-    const graphs = jsonLdGraphs(origin);
+  it("builds every JSON-LD URL and id from the site origin", () => {
+    const graphs = jsonLdGraphs();
     const ids = ["software", "website", "organization", "faq", "alternatives"].map(
       (fragment) => `${SITE_ORIGIN}/#${fragment}`,
     );
     expect(graphs.map((node) => node["@id"])).toEqual(ids);
     expect(graphs[0]).toMatchObject({
       "@type": "SoftwareApplication",
-      url: origin,
-      screenshot: `${origin}/og-image.png`,
+      url: SITE_ORIGIN,
+      screenshot: `${SITE_ORIGIN}/og-image.png`,
       codeRepository: "https://github.com/prathamdby/pr-agent",
       alternateName: ["pr-agent", "PR Agent by prathamdby"],
       author: { "@id": ids[2] },
@@ -595,12 +602,13 @@ describe("content revision validators", () => {
     });
     expect(graphs[1]).toMatchObject({
       "@type": "WebSite",
-      url: origin,
+      url: SITE_ORIGIN,
+      inLanguage: "en",
       about: { "@id": ids[0] },
       publisher: { "@id": ids[2] },
       sameAs: ["https://github.com/prathamdby/pr-agent"],
       potentialAction: {
-        target: { urlTemplate: `${origin}/llms?query={search_term_string}` },
+        target: { urlTemplate: `${SITE_ORIGIN}/llms?query={search_term_string}` },
       },
     });
     expect(graphs[2]).toMatchObject({
@@ -612,9 +620,56 @@ describe("content revision validators", () => {
     });
   });
 
+  it("renders indexable head metadata with canonical and manifest links", () => {
+    const { meta, links } = seoHead(false, "/assets/app.css");
+    expect(meta).toEqual(
+      expect.arrayContaining([
+        { title: SEO_TITLE },
+        { property: "og:url", content: `${SITE_ORIGIN}/` },
+        { property: "og:image", content: `${SITE_ORIGIN}/og-image.png` },
+      ]),
+    );
+    const robots = meta.find((entry) => "name" in entry && entry.name === "robots");
+    expect(robots).toMatchObject({ content: expect.stringMatching(/^index, follow/) });
+    expect(links).toEqual(
+      expect.arrayContaining([
+        { rel: "canonical", href: `${SITE_ORIGIN}/` },
+        { rel: "manifest", href: "/site.webmanifest" },
+        { rel: "stylesheet", href: "/assets/app.css" },
+      ]),
+    );
+  });
+
+  it("renders noindex 404 metadata without canonical or og:url", () => {
+    const { meta, links } = seoHead(true, "/assets/app.css");
+    expect(meta).toContainEqual({ name: "robots", content: "noindex, follow" });
+    expect(meta.some((entry) => "property" in entry && entry.property === "og:url")).toBe(false);
+    expect(links.some((entry) => "rel" in entry && entry.rel === "canonical")).toBe(false);
+    expect(links).toContainEqual({ rel: "manifest", href: "/site.webmanifest" });
+  });
+
+  it("serves the web manifest with resolvable icon paths", async () => {
+    const response = siteManifestResponse();
+    expect(response.headers.get("Content-Type")).toBe("application/manifest+json; charset=utf-8");
+    expect(response.headers.get("Cache-Control")).toBe(
+      "public, max-age=86400, stale-while-revalidate=604800",
+    );
+    const manifest = siteManifest();
+    expect(manifest.start_url).toBe("/");
+    expect(manifest.display).toBe("standalone");
+    expect(manifest.icons.map((icon) => icon.src)).toEqual([
+      "/favicon.png",
+      "/apple-touch-icon.png",
+    ]);
+    for (const icon of manifest.icons) {
+      expect(fs.existsSync(path.join(process.cwd(), "site/public", icon.src))).toBe(true);
+    }
+    expect(JSON.parse(await response.text())).toEqual(manifest);
+  });
+
   it("publishes the qualified title and updated FAQ in discovery metadata", () => {
     expect(SEO_TITLE).toBe("PR Agent by prathamdby | Self-hosted AI review for GitHub");
-    const faq = jsonLdGraphs(SITE_ORIGIN).find((node) => node["@type"] === "FAQPage");
+    const faq = jsonLdGraphs().find((node) => node["@type"] === "FAQPage");
     expect(faq).toMatchObject({
       mainEntity: expect.arrayContaining([
         {
