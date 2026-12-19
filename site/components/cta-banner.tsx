@@ -1,4 +1,5 @@
 import { CopyButton } from "@/components/copy-button";
+import { TruncatedText } from "@/components/truncated-text";
 import { REPO_URL } from "@/lib/site";
 
 const CLONE_COMMAND = `git clone ${REPO_URL}`;
@@ -28,12 +29,12 @@ export function CtaBanner() {
           review lands on your next pull request.
         </p>
         <div className="mx-auto mt-cluster flex max-w-full flex-col gap-inline card p-inset-xs sm:mt-block sm:w-fit sm:flex-row sm:items-center sm:gap-inline">
-          <code
+          <TruncatedText
+            as="code"
             className="min-w-0 overflow-hidden px-related pt-related pb-inline text-left text-sm whitespace-nowrap text-text-secondary mask-r-from-80% sm:truncate sm:py-0 sm:pr-inline sm:pl-related sm:mask-none"
-            title={CLONE_COMMAND}
           >
             {CLONE_COMMAND}
-          </code>
+          </TruncatedText>
           <div className="grid">
             <CopyButton text={CLONE_COMMAND} label="Copy command" variant="primary" />
           </div>

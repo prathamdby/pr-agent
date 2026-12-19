@@ -3,6 +3,7 @@ import { GhPill } from "@/components/github-output/primitives";
 import { Info } from "@/components/icons";
 import { Document, Eye, Question, Refresh, Wrench } from "@/components/icons-deferred";
 import { Section, SectionHeading } from "@/components/section";
+import { TruncatedText } from "@/components/truncated-text";
 import { CAPABILITIES, type CapabilityId } from "@/lib/content";
 
 type IconComponent = ComponentType<{ readonly className?: string }>;
@@ -70,7 +71,7 @@ function Card({
         <CommandChip value={command(item.trigger)} />
       </div>
       <div className="mt-group">
-        <Copy id={id} balance />
+        <Copy id={id} />
       </div>
       {children}
     </li>
@@ -172,9 +173,9 @@ function TriageVerdicts() {
               key={row.finding}
               className="flex items-center justify-between gap-related px-related py-inline"
             >
-              <span className="min-w-0 truncate text-text-secondary" title={row.finding}>
+              <TruncatedText className="min-w-0 truncate text-text-secondary">
                 {row.finding}
-              </span>
+              </TruncatedText>
               <GhPill tone={row.tone}>{row.verdict}</GhPill>
             </li>
           ))}
@@ -195,7 +196,7 @@ function TriageCard() {
             <CommandChip value={command(triage.trigger)} />
           </div>
           <div className="mt-group">
-            <Copy id="triage" balance />
+            <Copy id="triage" />
           </div>
         </div>
         <TriageVerdicts />

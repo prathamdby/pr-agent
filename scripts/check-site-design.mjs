@@ -14,6 +14,7 @@ const SITE = path.join(ROOT, "site");
 const CSS_PATH = path.join(SITE, "app", "globals.css");
 const DOC_PATH = path.join(SITE, "DESIGN.md");
 const SECTION_PATH = path.join(SITE, "components", "section.tsx");
+const ROOT_SOURCE_PATH = path.join(SITE, "app", "__root.tsx");
 const BASELINE_PATH = path.join(ROOT, "scripts", "baselines", "site-design-baseline.json");
 const BOOTSTRAP = args.includes("--bootstrap");
 const SCAN_DIRS = [path.join(SITE, "app"), path.join(SITE, "components")];
@@ -450,9 +451,13 @@ async function collect() {
     jsxOpeningTags(text).flatMap((tag) => {
       const tagTokens = classTokens(tag.attrs);
       if (!tagTokens.some((token) => utilityOf(token) === "truncate")) return [];
-      if (/\btitle\s*=/.test(tag.attrs)) return [];
+      if (tag.name === "TruncatedText") return [];
       return [
-        { file, line: lineAt(text, tag.index), match: `<${tag.name}> truncate has no title` },
+        {
+          file,
+          line: lineAt(text, tag.index),
+          match: `<${tag.name}> truncate must use TruncatedText`,
+        },
       ];
     }),
   );
@@ -532,13 +537,13 @@ async function collect() {
   ]
     .filter(([, present]) => !present)
     .map(([label]) => ({ file: cssFile, line: 0, match: `${label} is missing` }));
-  const rootSource = tsx.find(({ file }) => file === "site/app/__root.tsx");
+  const rootSource = tsx.find(({ file }) => path.join(ROOT, file) === ROOT_SOURCE_PATH);
   const htmlLang =
     rootSource && /<html\b[^>]*\blang="en"/.test(rootSource.text)
       ? []
       : [
           {
-            file: rootSource?.file ?? "site/app/__root.tsx",
+            file: rootSource?.file ?? path.relative(ROOT, ROOT_SOURCE_PATH),
             line: 0,
             match: "html lang is not en",
           },
@@ -653,7 +658,7 @@ const HINTS = {
   "paragraph-pretty":
     "Keep text-wrap: pretty on paragraphs, list items, and small blocks in @layer base.",
   "heading-wrap-override": "Do not override heading balance with wrap, pretty, or nowrap classes.",
-  "truncate-tooltip": "Give every truncating element a title attribute with its full text.",
+  "truncate-tooltip": "Wrap truncating text in TruncatedText so it sets title only when cut.",
   "numeric-stability":
     "Keep tabular-nums and geometricPrecision on table cells and the .tabular utility.",
   "zh-rules": "Keep the :lang(zh) Chinese typography rules in site/app/globals.css.",

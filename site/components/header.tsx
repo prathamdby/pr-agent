@@ -4,6 +4,7 @@ import { flushSync } from "react-dom";
 import { ButtonLink } from "@/components/button";
 import { ChevronRight, GitHubMark, Menu, X } from "@/components/icons";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { TruncatedText } from "@/components/truncated-text";
 import { PRODUCT_NAME } from "@/lib/seo";
 import { REPO_URL } from "@/lib/site";
 
@@ -130,12 +131,9 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
                 height={28}
                 className="size-7 shrink-0 rounded-sm outline-none"
               />
-              <span
-                className="min-w-0 truncate text-ui font-semibold tracking-[-0.01em]"
-                title={PRODUCT_NAME}
-              >
+              <TruncatedText className="min-w-0 truncate text-ui font-semibold tracking-[-0.01em]">
                 {PRODUCT_NAME}
-              </span>
+              </TruncatedText>
             </Link>
 
             <nav aria-label="Primary" className="hidden items-center gap-hair md:flex">

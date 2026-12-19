@@ -56,7 +56,7 @@ export function Features() {
                   <h3 className="mt-hair text-lg leading-snug font-title text-text sm:text-xl">
                     {feature.title}
                   </h3>
-                  <p className="mt-inline text-balance text-ui leading-body text-text-secondary">
+                  <p className="mt-inline text-ui leading-body text-text-secondary">
                     {feature.detail}
                   </p>
                   <p className="mt-group inline-flex max-w-full items-center chip font-mono text-text-secondary">

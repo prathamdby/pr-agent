@@ -1,4 +1,5 @@
 import { ReviewSummaryMock } from "@/components/github-output/review-summary";
+import { TruncatedText } from "@/components/truncated-text";
 import { GhCode, GhPill } from "@/components/github-output/primitives";
 import { CheckCircle, XCircle } from "@/components/icons";
 
@@ -21,12 +22,9 @@ export function PrWindow() {
           <span className="size-2.5 rounded-full bg-line" />
           <span className="size-2.5 rounded-full bg-line" />
         </span>
-        <span
-          className="tabular min-w-0 flex-1 truncate rounded-xs bg-surface px-related py-hair text-center text-meta text-text-tertiary shadow-ring"
-          title="github.com/acme/api/pull/284"
-        >
+        <TruncatedText className="tabular min-w-0 flex-1 truncate rounded-xs bg-surface px-related py-hair text-center text-meta text-text-tertiary shadow-ring">
           github.com/acme/api/pull/284
-        </span>
+        </TruncatedText>
       </div>
 
       <div className="px-inset-sm pt-inset-sm">
@@ -79,23 +77,17 @@ export function PrWindow() {
             <li className="flex items-center gap-inline px-related py-inline">
               <XCircle className="size-3.5 shrink-0 text-danger" />
               <span className="shrink-0 whitespace-nowrap font-medium">PR Agent Review</span>
-              <span
-                className="tabular min-w-0 truncate text-text-tertiary"
-                title="Failing after 2m. One P1 finding."
-              >
+              <TruncatedText className="tabular min-w-0 truncate text-text-tertiary">
                 Failing after 2m. One P1 finding.
-              </span>
+              </TruncatedText>
               <span className="ml-auto shrink-0 whitespace-nowrap text-accent-text">Details</span>
             </li>
             <li className="flex items-center gap-inline px-related py-inline">
               <CheckCircle className="size-3.5 shrink-0 text-success" />
               <span className="shrink-0 whitespace-nowrap font-medium">ci / test</span>
-              <span
-                className="tabular min-w-0 truncate text-text-tertiary"
-                title="Successful in 4m"
-              >
+              <TruncatedText className="tabular min-w-0 truncate text-text-tertiary">
                 Successful in 4m
-              </span>
+              </TruncatedText>
               <span className="ml-auto shrink-0 whitespace-nowrap text-accent-text">Details</span>
             </li>
           </ul>

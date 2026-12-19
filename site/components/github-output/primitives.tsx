@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { ChevronRight, Info } from "@/components/icons";
 import { ScrollArea } from "@/components/scroll-area";
+import { TruncatedText } from "@/components/truncated-text";
 
 type Frame = "inline" | "window";
 
@@ -22,13 +23,13 @@ export function GhComment({ surface, frame = "inline", children }: GhCommentProp
           height={20}
           className="size-5 shrink-0 rounded-xs outline-none"
         />
-        <p className="min-w-0 truncate" title="pr-agent bot commented just now">
+        <TruncatedText as="p" className="min-w-0 truncate">
           <span className="font-semibold">pr-agent</span>{" "}
           <span className="rounded-xs px-hair py-0 text-badge font-medium text-text-secondary shadow-ring">
             bot
           </span>{" "}
           <span className="text-text-secondary">commented just now</span>
-        </p>
+        </TruncatedText>
         <span className="ml-auto hidden shrink-0 text-meta text-text-tertiary sm:inline">
           {surface}
         </span>

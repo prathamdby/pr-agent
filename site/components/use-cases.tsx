@@ -200,14 +200,14 @@ export function UseCases() {
               <h3 className="mt-group text-2xl font-display tracking-[-0.02em] text-text">
                 {item.title}
               </h3>
-              <p className="mt-related text-balance text-ui leading-body text-text-secondary">
+              <p className="mt-related text-ui leading-body text-text-secondary">
                 {item.description}
               </p>
               <ul className="mt-cluster divide-y divide-line">
                 {item.bullets.map((bullet) => (
                   <li
                     key={bullet}
-                    className="flex items-start gap-related py-related text-ui leading-snug text-balance text-text"
+                    className="flex items-start gap-related py-related text-ui leading-snug text-pretty text-text"
                   >
                     <span
                       aria-hidden="true"
