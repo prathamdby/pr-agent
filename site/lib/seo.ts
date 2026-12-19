@@ -1,7 +1,7 @@
 import contentRevision from "../content-revision.json" with { type: "json" };
 import { KNOWLEDGE_QUERY_TEXT } from "./agentResources.ts";
 import { ALTERNATIVE_ROWS, FAQ_ITEMS, FEATURES } from "./content.ts";
-import { PUBLIC_SITE_URL, REPO_URL, SITE_ORIGIN, X_URL } from "./site.ts";
+import { REPO_URL, SITE_ORIGIN, X_URL } from "./site.ts";
 
 export const PRODUCT_NAME = "PR Agent";
 
@@ -114,6 +114,7 @@ export function jsonLdGraphs(origin: string) {
       alternateName: ALTERNATE_NAMES,
       description: SEO_DESCRIPTION,
       url: origin,
+      inLanguage: "en",
       dateModified: contentRevision.landing.revisedAt,
       about: { "@id": SOFTWARE_ID },
       publisher: { "@id": ORGANIZATION_ID },
@@ -133,7 +134,8 @@ export function jsonLdGraphs(origin: string) {
       "@id": ORGANIZATION_ID,
       name: "prathamdby",
       url: AUTHOR_URL,
-      sameAs: [REPO_URL, PUBLIC_SITE_URL, X_URL],
+      logo: `${SITE_ORIGIN}/apple-touch-icon.png`,
+      sameAs: [REPO_URL, SITE_ORIGIN, X_URL],
     },
     faqPageJsonLd(),
     itemListJsonLd(),

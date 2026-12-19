@@ -11,7 +11,7 @@ import {
   PROVIDERS,
   comparisonMarkLabel,
 } from "./content.ts";
-import { DOCS_URL, LICENSE_URL, REPO_URL } from "./site.ts";
+import { DOCS_URL, LICENSE_URL, REPO_URL, SITE_ORIGIN } from "./site.ts";
 
 const SERVED_LANGUAGES = FETCH_MARKDOWN_LANGUAGES.join(", ");
 
@@ -445,6 +445,7 @@ export const KNOWLEDGE_CHUNKS: readonly KnowledgeChunk[] = [
       "health",
     ],
     body: lines([
+      `Canonical site origin: ${SITE_ORIGIN}.`,
       "Machine-readable endpoints published by this site. Paths are relative to this file's origin:",
       renderResourceLinks(),
       "Accept: text/markdown on / returns the landing page as markdown with Vary: Accept, Accept-Language. /index.md serves the markdown at a fixed URL with Vary: Accept-Language.",

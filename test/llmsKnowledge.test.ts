@@ -166,11 +166,10 @@ describe("offering layer documents", () => {
     expect(onDisk).toBe(renderLlmsTxt());
   });
 
-  it("renders no absolute site origin, so any machine builds the same committed file", () => {
+  it("names the canonical site origin so every machine builds the same committed file", () => {
     const text = renderLlmsTxt();
-    expect(text).not.toContain(SITE_ORIGIN);
+    expect(text).toContain(`Canonical site origin: ${SITE_ORIGIN}.`);
     expect(text).not.toContain("localhost");
-    expect(text).not.toContain(".vercel.app");
   });
 
   it("names every FEATURE_* key in llms.txt", () => {
@@ -370,8 +369,8 @@ describe("content revision stamp", () => {
   it("redacts the site host so a laptop and Vercel hash the same bytes", () => {
     const local = redactOrigin("see http://localhost:3000/ today", "http://localhost:3000");
     const vercel = redactOrigin(
-      "see https://pr-agent-site.vercel.app/ today",
-      "https://pr-agent-site.vercel.app",
+      "see https://pr-agent-prathamdby.vercel.app/ today",
+      "https://pr-agent-prathamdby.vercel.app",
     );
     expect(local).toBe(vercel);
     expect(local).not.toContain("localhost");

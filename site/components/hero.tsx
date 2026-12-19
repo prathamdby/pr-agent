@@ -16,9 +16,7 @@ const HERO_LEAD = HERO_TAGLINE.slice(0, PILL_AT).trimEnd();
 const HERO_TAIL = HERO_TAGLINE.slice(PILL_AT + HERO_HEADING_PILL.length).trimStart();
 
 function setupPrompt() {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    renderSetupPrompt(typeof window === "undefined" ? SITE_ORIGIN : window.location.origin),
-  );
+  return ((pinnedReturn: string) => pinnedReturn)(renderSetupPrompt(SITE_ORIGIN));
 }
 
 function AssistantMarks() {

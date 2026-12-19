@@ -1,7 +1,7 @@
 import { GitHubMark, LinkedInMark, XMark } from "@/components/icons";
 import { AGENT_RESOURCES, DOC_LINKS } from "@/lib/agentResources";
 import { llmsNudgeTitle } from "@/lib/llmsNudge";
-import { LICENSE_URL, LINKEDIN_URL, REPO_URL, X_URL } from "@/lib/site";
+import { LICENSE_URL, LINKEDIN_URL, REPO_URL, SITE_HOST, X_URL } from "@/lib/site";
 import { PRODUCT_NAME } from "@/lib/seo";
 
 const SOCIAL_LINKS = [
@@ -38,7 +38,7 @@ const legalLinkClassName = "hit-area rounded-xs focus-visible:outline-on-accent 
 export function UsefulShelfBadge() {
   return (
     <a
-      href="https://usefulshelf.co/?utm_source=pr-agent-site.vercel.app&utm_medium=referral&utm_campaign=badge&utm_content=text"
+      href={`https://usefulshelf.co/?utm_source=${SITE_HOST}&utm_medium=referral&utm_campaign=badge&utm_content=text`}
       target="_blank"
       rel="noopener"
       className={legalLinkClassName}
