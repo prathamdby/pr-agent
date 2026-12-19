@@ -22,7 +22,7 @@ export function GhComment({ surface, frame = "inline", children }: GhCommentProp
           height={20}
           className="size-5 shrink-0 rounded-xs outline-none"
         />
-        <p className="min-w-0 truncate">
+        <p className="min-w-0 truncate" title="pr-agent bot commented just now">
           <span className="font-semibold">pr-agent</span>{" "}
           <span className="rounded-xs px-hair py-0 text-badge font-medium text-text-secondary shadow-ring">
             bot

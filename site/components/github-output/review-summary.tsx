@@ -54,7 +54,7 @@ export function ReviewSummaryMock({ compact = false, frame = "inline" }: ReviewS
       value: (
         <div className="space-y-hair">
           <p className="font-medium text-text">{finding.title}</p>
-          <p className="text-meta text-text-tertiary italic">
+          <p className="text-balance text-meta text-text-tertiary italic">
             {finding.marker} · <GhCode>{finding.file}</GhCode> · {finding.lines}
           </p>
         </div>

@@ -497,9 +497,45 @@
     text-wrap: balance;
   }
 
-  p {
+  p,
+  li,
+  dd,
+  dt,
+  figcaption {
     text-wrap: pretty;
+  }
+
+  p {
     overflow-wrap: break-word;
+  }
+
+  /*
+    Table cells hold numbers in columns, so they take tabular figures. Chromium rounds hinted
+    advances per glyph and breaks the equal advance, so geometricPrecision keeps the widths equal.
+  */
+  table {
+    font-variant-numeric: tabular-nums;
+    text-rendering: geometricPrecision;
+  }
+
+  /*
+    Chinese typography is scoped with :lang(zh) so English keeps its own rules. Chinese headings
+    also need word break points before word-break: keep-all; add them with BudouX only when
+    Chinese copy exists.
+  */
+  :lang(zh) {
+    text-autospace: normal;
+    text-spacing-trim: trim-start;
+  }
+
+  :lang(zh) :is(code, pre, kbd, samp, input, textarea, .font-mono) {
+    text-autospace: no-autospace;
+    text-spacing-trim: space-all;
+  }
+
+  :lang(zh) p:not(.figure-sky):not(.inline-flex):not(.tabular) {
+    text-align: justify;
+    max-width: 26em;
   }
 
   a {
@@ -811,6 +847,7 @@
   /* Small raised tag for a label or a command. Colour and font family stay with the caller. */
   .chip {
     @apply rounded-xs bg-surface-raised px-inline py-hair text-xs shadow-ring;
+    text-wrap: balance;
   }
 
   /*
@@ -1055,6 +1092,7 @@
     font-size: 1rem;
     font-weight: var(--font-weight-heading);
     letter-spacing: -0.01em;
+    white-space: nowrap;
     color: var(--color-text);
     transition-property: background-color;
     transition-duration: 150ms;
@@ -1083,6 +1121,7 @@
     font-size: var(--text-ui);
     font-weight: 500;
     line-height: 1;
+    white-space: nowrap;
     color: var(--color-text);
   }
 
@@ -1664,6 +1703,7 @@
 
   .tabular {
     font-variant-numeric: tabular-nums;
+    text-rendering: geometricPrecision;
   }
 
   /*

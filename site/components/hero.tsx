@@ -53,7 +53,7 @@ export function Hero() {
             className="mt-cluster max-w-75 text-[clamp(2.5rem,5.6vw,4.75rem)] font-display leading-display tracking-display text-text sm:max-w-245"
           >
             <span className="sr-only">{HERO_BRAND}: </span>
-            <span className="sm:block">{HERO_LEAD}</span>{" "}
+            <span>{HERO_LEAD}</span>{" "}
             <span className="word-pill sky-tint shadow-soft max-sm:mx-auto max-sm:my-related max-sm:flex max-sm:w-fit">
               <span className="word-pill-avatar bg-surface shadow-soft">
                 <img src="/logo.png" alt="" width={48} height={48} className="outline-none" />

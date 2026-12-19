@@ -21,13 +21,16 @@ export function PrWindow() {
           <span className="size-2.5 rounded-full bg-line" />
           <span className="size-2.5 rounded-full bg-line" />
         </span>
-        <span className="tabular flex-1 truncate rounded-xs bg-surface px-related py-hair text-center text-meta text-text-tertiary shadow-ring">
+        <span
+          className="tabular min-w-0 flex-1 truncate rounded-xs bg-surface px-related py-hair text-center text-meta text-text-tertiary shadow-ring"
+          title="github.com/acme/api/pull/284"
+        >
           github.com/acme/api/pull/284
         </span>
       </div>
 
       <div className="px-inset-sm pt-inset-sm">
-        <p className="text-ui leading-snug font-semibold tracking-[-0.01em]">
+        <p className="text-balance text-ui leading-snug font-semibold tracking-[-0.01em]">
           Route env knobs through settings{" "}
           <span className="tabular font-normal text-text-tertiary">#284</span>
         </p>
@@ -63,23 +66,37 @@ export function PrWindow() {
         <ReviewSummaryMock compact />
 
         <div className="overflow-hidden rounded-sm shadow-ring">
-          <div className="flex items-center gap-inline border-b border-line bg-surface-raised px-related py-inline">
+          <div className="flex flex-wrap items-center gap-inline border-b border-line bg-surface-raised px-related py-inline">
             <XCircle className="size-4 shrink-0 text-danger" />
-            <p className="font-medium text-text">Some checks were not successful</p>
-            <span className="ml-auto text-text-tertiary">1 failing, 1 successful</span>
+            <p className="whitespace-nowrap font-medium text-text">
+              Some checks were not successful
+            </p>
+            <span className="tabular ml-auto whitespace-nowrap text-text-tertiary">
+              1 failing, 1 successful
+            </span>
           </div>
           <ul className="divide-y divide-line">
             <li className="flex items-center gap-inline px-related py-inline">
               <XCircle className="size-3.5 shrink-0 text-danger" />
-              <span className="font-medium">PR Agent Review</span>
-              <span className="truncate text-text-tertiary">Failing after 2m. One P1 finding.</span>
-              <span className="ml-auto shrink-0 text-accent-text">Details</span>
+              <span className="shrink-0 whitespace-nowrap font-medium">PR Agent Review</span>
+              <span
+                className="tabular min-w-0 truncate text-text-tertiary"
+                title="Failing after 2m. One P1 finding."
+              >
+                Failing after 2m. One P1 finding.
+              </span>
+              <span className="ml-auto shrink-0 whitespace-nowrap text-accent-text">Details</span>
             </li>
             <li className="flex items-center gap-inline px-related py-inline">
               <CheckCircle className="size-3.5 shrink-0 text-success" />
-              <span className="font-medium">ci / test</span>
-              <span className="truncate text-text-tertiary">Successful in 4m</span>
-              <span className="ml-auto shrink-0 text-accent-text">Details</span>
+              <span className="shrink-0 whitespace-nowrap font-medium">ci / test</span>
+              <span
+                className="tabular min-w-0 truncate text-text-tertiary"
+                title="Successful in 4m"
+              >
+                Successful in 4m
+              </span>
+              <span className="ml-auto shrink-0 whitespace-nowrap text-accent-text">Details</span>
             </li>
           </ul>
         </div>

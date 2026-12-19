@@ -58,5 +58,29 @@
   },
   "token-role-comment": {
     "count": 55
+  },
+  "forbidden-break": {
+    "count": 0
+  },
+  "heading-balance": {
+    "count": 0
+  },
+  "paragraph-pretty": {
+    "count": 0
+  },
+  "heading-wrap-override": {
+    "count": 0
+  },
+  "truncate-tooltip": {
+    "count": 0
+  },
+  "numeric-stability": {
+    "count": 0
+  },
+  "zh-rules": {
+    "count": 0
+  },
+  "html-lang": {
+    "count": 0
   }
 }

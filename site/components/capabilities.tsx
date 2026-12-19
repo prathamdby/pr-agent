@@ -36,13 +36,17 @@ function CommandChip({ value }: { readonly value: string | null }) {
   return <code className="chip font-mono font-medium text-accent-text">{value}</code>;
 }
 
-function Copy({ id }: { readonly id: CapabilityId }) {
+function Copy({ id, balance = false }: { readonly id: CapabilityId; readonly balance?: boolean }) {
   const item = capability(id);
   return (
     <>
       <h3 className="text-lead leading-snug font-title tracking-title text-text">{item.title}</h3>
       <p className="mt-inline text-sm leading-body text-text-secondary">{item.trigger}.</p>
-      <p className="mt-related text-sm leading-body text-text-tertiary">{item.detail}</p>
+      <p
+        className={`mt-related text-sm leading-body text-text-tertiary ${balance ? "text-balance" : ""}`}
+      >
+        {item.detail}
+      </p>
     </>
   );
 }
@@ -66,7 +70,7 @@ function Card({
         <CommandChip value={command(item.trigger)} />
       </div>
       <div className="mt-group">
-        <Copy id={id} />
+        <Copy id={id} balance />
       </div>
       {children}
     </li>
@@ -100,7 +104,7 @@ function ReviewLoopCard() {
             <CommandChip value={command(review.trigger)} />
           </div>
           <div className="mt-related">
-            <Copy id="review" />
+            <Copy id="review" balance />
           </div>
         </div>
 
@@ -168,7 +172,9 @@ function TriageVerdicts() {
               key={row.finding}
               className="flex items-center justify-between gap-related px-related py-inline"
             >
-              <span className="truncate text-text-secondary">{row.finding}</span>
+              <span className="min-w-0 truncate text-text-secondary" title={row.finding}>
+                {row.finding}
+              </span>
               <GhPill tone={row.tone}>{row.verdict}</GhPill>
             </li>
           ))}
@@ -189,7 +195,7 @@ function TriageCard() {
             <CommandChip value={command(triage.trigger)} />
           </div>
           <div className="mt-group">
-            <Copy id="triage" />
+            <Copy id="triage" balance />
           </div>
         </div>
         <TriageVerdicts />

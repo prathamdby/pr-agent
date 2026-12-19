@@ -22,7 +22,7 @@ export function Section({ id, labelledBy, className, children }: SectionProps) {
 
 export function Eyebrow({ children }: { readonly children: ReactNode }) {
   return (
-    <p className="inline-flex -rotate-2 items-center gap-inline rounded-full sky-tint py-hair pr-related pl-inline text-label font-title tracking-label text-accent-text shadow-soft">
+    <p className="tabular inline-flex -rotate-2 items-center gap-inline rounded-full sky-tint py-hair pr-related pl-inline text-label font-title tracking-label whitespace-nowrap text-accent-text shadow-soft">
       <span aria-hidden="true" className="h-1.5 w-3.5 rounded-full bg-accent-solid" />
       {children}
     </p>

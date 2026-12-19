@@ -130,7 +130,10 @@ export function Header({ edgeBase = "surface" }: { edgeBase?: "surface" | "wash"
                 height={28}
                 className="size-7 shrink-0 rounded-sm outline-none"
               />
-              <span className="truncate text-ui font-semibold tracking-[-0.01em]">
+              <span
+                className="min-w-0 truncate text-ui font-semibold tracking-[-0.01em]"
+                title={PRODUCT_NAME}
+              >
                 {PRODUCT_NAME}
               </span>
             </Link>

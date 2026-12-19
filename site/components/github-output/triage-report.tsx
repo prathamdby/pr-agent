@@ -95,7 +95,7 @@ export function TriageReportMock() {
           <br />
           Evaluated head: <GhCode>c4f8a91b2e3d4a5b6c7d8e9f0a1b2c3d4e5f6a7b</GhCode>
         </p>
-        <p className="text-text">
+        <p className="tabular text-text">
           1 Fixed · 1 Already resolved · 0 Skipped · 1 Dismissed · 0 Previously resolved
         </p>
         <div>

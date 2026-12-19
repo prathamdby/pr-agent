@@ -31,7 +31,6 @@ const NON_TOKEN_SPACING_VALUE = /^(?:(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)|px|\
 const CSS_SPACING_DECL =
   /^(?:margin|padding|scroll-margin|scroll-padding)(?:-[a-z-]+)?\s*:|^(?:row-|column-)?gap\s*:/;
 const CSS_RAW_SPACING_VALUE = /(?:^|[\s,(])-?(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)(?:px|rem)\b/;
-
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
@@ -75,6 +74,72 @@ function utilityOf(token) {
     else if (token[i] === ":" && depth === 0) start = i + 1;
   }
   return token.slice(start).replace(/^!|!$/g, "");
+}
+
+function layerDeclaration(declarations, layer, property, value, selectorPattern) {
+  return declarations.some((declaration) => {
+    if (declaration.stack[0] !== layer) return false;
+    if (!new RegExp(`^${property}\\s*:\\s*${value}(?:\\s|$)`, "i").test(declaration.text)) {
+      return false;
+    }
+    return declaration.stack
+      .slice(1)
+      .some((prelude) => prelude.split(",").some((part) => selectorPattern.test(part.trim())));
+  });
+}
+
+function jsxOpeningTags(text) {
+  const tags = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "<") continue;
+    const nameMatch = /^[A-Za-z][A-Za-z0-9]*/.exec(text.slice(i + 1));
+    if (!nameMatch) continue;
+    const name = nameMatch[0];
+    let depth = 0;
+    let quote = null;
+    let end = -1;
+    for (let j = i + 1 + name.length; j < text.length; j++) {
+      const ch = text[j];
+      if (quote !== null) {
+        if (ch === "\\") j++;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+      } else if (ch === ">" && depth === 0) {
+        end = j;
+        break;
+      }
+    }
+    if (end === -1) continue;
+    tags.push({ name, attrs: text.slice(i + 1 + name.length, end), index: i });
+    i = end;
+  }
+  return tags;
+}
+
+function classTokens(attrs) {
+  const tokens = [];
+  for (const match of attrs.matchAll(
+    /className\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\}|\{([^{}]*)\})/g,
+  )) {
+    const body = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
+    for (const literal of body.matchAll(/["'`]([^"'`]*)["'`]/g)) {
+      tokens.push(...literal[1].split(/\s+/));
+    }
+    tokens.push(
+      ...body
+        .replace(/\$\{[^}]*\}/g, " ")
+        .replace(/["'`]/g, " ")
+        .split(/\s+/),
+    );
+  }
+  return tokens.filter(Boolean);
 }
 
 function parseCss(text) {
@@ -318,6 +383,167 @@ async function collect() {
       return [{ file: cssFile, line: index + 1, match: `${name} has no role comment` }];
     });
 
+  const forbiddenBreak = [
+    ...inDecls(css.declarations, /^(?:word-break\s*:\s*break-all|line-break\s*:\s*anywhere)\b/i),
+    ...tsx.flatMap(({ file, text }) => [
+      ...stringLiterals(text).flatMap((literal) =>
+        [...literal.body.matchAll(/\S+/g)].flatMap((m) =>
+          utilityOf(m[0]) === "break-all"
+            ? [{ file, line: lineAt(text, literal.index), match: m[0] }]
+            : [],
+        ),
+      ),
+      ...matchAll(file, text, /(?:wordBreak|lineBreak)\s*:\s*["'](?:break-all|anywhere)["']/g),
+    ]),
+  ];
+  const headingBalance = ["h1", "h2", "h3", "h4", "h5", "h6"]
+    .filter(
+      (tag) =>
+        !layerDeclaration(
+          css.declarations,
+          "@layer base",
+          "text-wrap",
+          "balance",
+          new RegExp(`^${tag}$`),
+        ),
+    )
+    .map((tag) => ({
+      file: cssFile,
+      line: 0,
+      match: `${tag} is missing text-wrap: balance in @layer base`,
+    }));
+  const paragraphPretty = ["p", "li", "dd", "dt", "figcaption"]
+    .filter(
+      (tag) =>
+        !layerDeclaration(
+          css.declarations,
+          "@layer base",
+          "text-wrap",
+          "pretty",
+          new RegExp(`^${tag}$`),
+        ),
+    )
+    .map((tag) => ({
+      file: cssFile,
+      line: 0,
+      match: `${tag} is missing text-wrap: pretty in @layer base`,
+    }));
+  const headingWrapOverride = tsx.flatMap(({ file, text }) =>
+    jsxOpeningTags(text).flatMap((tag) => {
+      if (!/^h[1-6]$/.test(tag.name)) return [];
+      const tagTokens = classTokens(tag.attrs);
+      const override = tagTokens.find((token) =>
+        /^(?:text-wrap|text-nowrap|text-pretty|whitespace-nowrap)$/.test(utilityOf(token)),
+      );
+      const style = /\btextWrap\s*:\s*["'](?:wrap|nowrap|pretty)["']/.test(tag.attrs);
+      if (override === undefined && !style) return [];
+      return [
+        {
+          file,
+          line: lineAt(text, tag.index),
+          match: `<${tag.name}> ${override ?? "textWrap"}`,
+        },
+      ];
+    }),
+  );
+  const truncateTooltip = tsx.flatMap(({ file, text }) =>
+    jsxOpeningTags(text).flatMap((tag) => {
+      const tagTokens = classTokens(tag.attrs);
+      if (!tagTokens.some((token) => utilityOf(token) === "truncate")) return [];
+      if (/\btitle\s*=/.test(tag.attrs)) return [];
+      return [
+        { file, line: lineAt(text, tag.index), match: `<${tag.name}> truncate has no title` },
+      ];
+    }),
+  );
+  const numericStability = [
+    [
+      "table tabular-nums",
+      layerDeclaration(
+        css.declarations,
+        "@layer base",
+        "font-variant-numeric",
+        "tabular-nums",
+        /^table$/,
+      ),
+    ],
+    [
+      "table geometricPrecision",
+      layerDeclaration(
+        css.declarations,
+        "@layer base",
+        "text-rendering",
+        "geometricPrecision",
+        /^table$/,
+      ),
+    ],
+    [
+      ".tabular tabular-nums",
+      layerDeclaration(
+        css.declarations,
+        "@layer utilities",
+        "font-variant-numeric",
+        "tabular-nums",
+        /^\.tabular$/,
+      ),
+    ],
+    [
+      ".tabular geometricPrecision",
+      layerDeclaration(
+        css.declarations,
+        "@layer utilities",
+        "text-rendering",
+        "geometricPrecision",
+        /^\.tabular$/,
+      ),
+    ],
+  ]
+    .filter(([, present]) => !present)
+    .map(([label]) => ({ file: cssFile, line: 0, match: `${label} is missing` }));
+  const zhRules = [
+    [
+      "text-autospace: normal",
+      layerDeclaration(
+        css.declarations,
+        "@layer base",
+        "text-autospace",
+        "normal",
+        /^:lang\(zh\)$/,
+      ),
+    ],
+    [
+      "text-spacing-trim: trim-start",
+      layerDeclaration(
+        css.declarations,
+        "@layer base",
+        "text-spacing-trim",
+        "trim-start",
+        /^:lang\(zh\)$/,
+      ),
+    ],
+    [
+      "Chinese paragraph justify",
+      layerDeclaration(css.declarations, "@layer base", "text-align", "justify", /^:lang\(zh\)/),
+    ],
+    [
+      "Chinese paragraph measure",
+      layerDeclaration(css.declarations, "@layer base", "max-width", "26em", /^:lang\(zh\)/),
+    ],
+  ]
+    .filter(([, present]) => !present)
+    .map(([label]) => ({ file: cssFile, line: 0, match: `${label} is missing` }));
+  const rootSource = tsx.find(({ file }) => file === "site/app/__root.tsx");
+  const htmlLang =
+    rootSource && /<html\b[^>]*\blang="en"/.test(rootSource.text)
+      ? []
+      : [
+          {
+            file: rootSource?.file ?? "site/app/__root.tsx",
+            line: 0,
+            match: "html lang is not en",
+          },
+        ];
+
   return {
     "palette-reset": css.declarations.some(
       (d) => d.stack[0] === "@theme" && /^--color-\*\s*:\s*initial$/.test(d.text),
@@ -382,6 +608,14 @@ async function collect() {
     "docs-token-table-columns": tokenColumns,
     "docs-recipe-verbatim": recipeHits,
     "token-role-comment": tokenRoleComments,
+    "forbidden-break": forbiddenBreak,
+    "heading-balance": headingBalance,
+    "paragraph-pretty": paragraphPretty,
+    "heading-wrap-override": headingWrapOverride,
+    "truncate-tooltip": truncateTooltip,
+    "numeric-stability": numericStability,
+    "zh-rules": zhRules,
+    "html-lang": htmlLang,
   };
 }
 
@@ -413,6 +647,17 @@ const HINTS = {
   "docs-recipe-verbatim": "Copy the class recipe from site source into site/DESIGN.md unchanged.",
   "token-role-comment":
     "Give the @theme token a role comment on its line or the line above it in site/app/globals.css.",
+  "forbidden-break":
+    "Use overflow-wrap: anywhere instead of word-break: break-all or line-break: anywhere.",
+  "heading-balance": "Keep text-wrap: balance on h1 through h6 in @layer base.",
+  "paragraph-pretty":
+    "Keep text-wrap: pretty on paragraphs, list items, and small blocks in @layer base.",
+  "heading-wrap-override": "Do not override heading balance with wrap, pretty, or nowrap classes.",
+  "truncate-tooltip": "Give every truncating element a title attribute with its full text.",
+  "numeric-stability":
+    "Keep tabular-nums and geometricPrecision on table cells and the .tabular utility.",
+  "zh-rules": "Keep the :lang(zh) Chinese typography rules in site/app/globals.css.",
+  "html-lang": 'Set lang="en" on the html element in site/app/__root.tsx.',
 };
 
 const hits = await collect();
