@@ -3,17 +3,12 @@ import { SectionPrefetch } from "@/components/deferred-sections";
 import { NotFound } from "@/components/not-found";
 import { DocumentScrollBar } from "@/components/scroll-area";
 import { renderWebMcpScript } from "@/lib/webMcp";
-import { seoHead } from "@/lib/seo";
+import { isNotFoundMatch, seoHead } from "@/lib/seo";
 import { renderThemeScript } from "@/lib/theme";
 import appCss from "./globals.css?url";
 
 export const Route = createRootRoute({
-  head: ({ matches }) => {
-    const notFound = matches.some(
-      (match) => match["_notFound"] === true || match.status === "notFound",
-    );
-    return seoHead(notFound, appCss);
-  },
+  head: ({ matches }) => seoHead(isNotFoundMatch(matches), appCss),
   component: RootLayout,
   notFoundComponent: NotFound,
 });

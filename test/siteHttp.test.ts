@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
 import {
+  isNotFoundMatch,
   jsonLdGraphs,
   seoHead,
   SEO_TITLE,
@@ -618,6 +619,12 @@ describe("content revision validators", () => {
       logo: `${SITE_ORIGIN}/apple-touch-icon.png`,
       sameAs: ["https://github.com/prathamdby/pr-agent", SITE_ORIGIN, "https://x.com/prathamdby"],
     });
+  });
+
+  it("detects not found matches from the router status or flag", () => {
+    expect(isNotFoundMatch([{ status: "notFound" }])).toBe(true);
+    expect(isNotFoundMatch([{ _notFound: true, status: "matched" }])).toBe(true);
+    expect(isNotFoundMatch([{ status: "matched" }])).toBe(false);
   });
 
   it("renders indexable head metadata with canonical and manifest links", () => {

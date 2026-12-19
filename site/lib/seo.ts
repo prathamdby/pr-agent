@@ -50,6 +50,10 @@ export const SEO_KEYWORDS = [
   "Docker code review",
 ];
 
+export function isNotFoundMatch(matches: ReadonlyArray<{ _notFound?: boolean; status?: string }>) {
+  return matches.some((match) => match["_notFound"] === true || match.status === "notFound");
+}
+
 export function seoHead(notFound: boolean, stylesheetHref: string) {
   return {
     meta: [
