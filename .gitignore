@@ -8,6 +8,7 @@ site/out/
 site/.next/
 site/.output/
 site/.vercel/
+site/.ssr/
 .tmp-bench/
 .audit/
 verify-artifacts/

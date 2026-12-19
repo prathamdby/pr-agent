@@ -1,6 +1,209 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "tanstack-start",
-  "installCommand": "npm install --global --prefix /tmp/pr-agent-npm --ignore-scripts --engine-strict --min-release-age=7 npm@11.19.1 && cd .. && /tmp/pr-agent-npm/bin/npm ci --workspace=pr-agent-landing --include-workspace-root=false",
-  "buildCommand": "/tmp/pr-agent-npm/bin/npm run build --workspaces=false"
+  "framework": "vite",
+  "installCommand": "npm install --global --prefix /tmp/pr-agent-bun bun@1.4.5-canary.20261218.1 && /tmp/pr-agent-bun/bin/bun install --frozen-lockfile",
+  "buildCommand": "/tmp/pr-agent-bun/bin/bun run build",
+  "outputDirectory": "dist",
+  "routes": [
+    {
+      "src": "/assets/(.*)",
+      "headers": {
+        "cache-control": "public, max-age=31536000, immutable"
+      }
+    },
+    {
+      "src": "/(.*)",
+      "headers": {
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-security-policy-report-only": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      }
+    },
+    {
+      "src": "/",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "[tT][eE][xX][tT]/[mM][aA][rR][kK][dD][oO][wW][nN]"
+        }
+      ],
+      "dest": "/api/home"
+    },
+    {
+      "src": "/index.md",
+      "dest": "/api/index-md"
+    },
+    {
+      "src": "/llms/json",
+      "dest": "/api/llms-json"
+    },
+    {
+      "src": "/llms",
+      "dest": "/api/llms"
+    },
+    {
+      "src": "/mcp",
+      "dest": "/api/mcp"
+    },
+    {
+      "src": "/fonts/(.*)",
+      "headers": {
+        "cache-control": "public, max-age=86400, stale-while-revalidate=604800"
+      }
+    },
+    {
+      "src": "/screenshots/(.*)",
+      "headers": {
+        "cache-control": "public, max-age=604800, stale-while-revalidate=2592000"
+      }
+    },
+    {
+      "src": "/(logo|favicon|apple-touch-icon|og-image)\\.png",
+      "headers": {
+        "cache-control": "public, max-age=86400, stale-while-revalidate=604800"
+      }
+    },
+    {
+      "src": "/",
+      "headers": {
+        "link": "</index.md>; rel=\"alternate\"; type=\"text/markdown\", </llms.txt>; rel=\"describedby\", </.well-known/api-catalog>; rel=\"api-catalog\"; type=\"application/linkset+json\", </.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/json\"",
+        "cache-control": "public, max-age=0, s-maxage=600, stale-while-revalidate=86400",
+        "vary": "Accept"
+      }
+    },
+    {
+      "src": "/robots\\.txt",
+      "headers": {
+        "content-type": "text/plain; charset=utf-8",
+        "vary": "Origin"
+      }
+    },
+    {
+      "src": "/sitemap\\.xml",
+      "headers": {
+        "content-type": "application/xml; charset=utf-8",
+        "vary": "Origin"
+      }
+    },
+    {
+      "src": "/site\\.webmanifest",
+      "headers": {
+        "content-type": "application/manifest+json; charset=utf-8",
+        "cache-control": "public, max-age=86400, stale-while-revalidate=604800",
+        "vary": "Origin"
+      }
+    },
+    {
+      "src": "/(llms\\.txt|openapi\\.json|agents\\.md|auth\\.md|health)",
+      "headers": {
+        "cache-control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400",
+        "vary": "Origin"
+      }
+    },
+    {
+      "src": "/llms\\.txt",
+      "headers": {
+        "content-type": "text/plain; charset=utf-8"
+      }
+    },
+    {
+      "src": "/openapi\\.json",
+      "headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "src": "/(agents\\.md|auth\\.md)",
+      "headers": {
+        "content-type": "text/markdown; charset=utf-8"
+      }
+    },
+    {
+      "src": "/agents\\.md",
+      "headers": {
+        "link": "</llms.txt>; rel=\"describedby\", </.well-known/api-catalog>; rel=\"api-catalog\"; type=\"application/linkset+json\", </.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/json\""
+      }
+    },
+    {
+      "src": "/health",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      }
+    },
+    {
+      "src": "/\\.well-known/(.*)",
+      "headers": {
+        "cache-control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400",
+        "vary": "Origin"
+      }
+    },
+    {
+      "src": "/\\.well-known/api-catalog",
+      "headers": {
+        "content-type": "application/linkset+json; charset=utf-8; profile=\"https://www.rfc-editor.org/info/rfc9727\""
+      }
+    },
+    {
+      "src": "/\\.well-known/ai-catalog\\.json",
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*"
+      }
+    },
+    {
+      "src": "/\\.well-known/mcp/server-card\\.json",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      }
+    },
+    {
+      "src": "/\\.well-known/agent-skills/index\\.json",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      }
+    },
+    {
+      "src": "/\\.well-known/agent-skills/read-pr-agent/SKILL\\.md",
+      "headers": {
+        "content-type": "text/markdown; charset=utf-8"
+      }
+    },
+    {
+      "handle": "filesystem"
+    },
+    {
+      "src": "/(.*)",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "[tT][eE][xX][tT]/[mM][aA][rR][kK][dD][oO][wW][nN]"
+        }
+      ],
+      "dest": "/api/not-found?path=$1"
+    },
+    {
+      "src": "/(.*)",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^\\s*\\*/\\*\\s*$"
+        }
+      ],
+      "dest": "/api/not-found?path=$1"
+    },
+    {
+      "src": "/(.*)",
+      "dest": "/404.html",
+      "status": 404,
+      "headers": {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "vary": "Accept",
+        "link": "</index.md>; rel=\"alternate\"; type=\"text/markdown\", </llms.txt>; rel=\"describedby\", </.well-known/api-catalog>; rel=\"api-catalog\"; type=\"application/linkset+json\", </.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/json\""
+      }
+    }
+  ]
 }

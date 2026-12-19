@@ -9,12 +9,14 @@ const TEXT_HEADERS = {
   "Content-Type": "text/plain; charset=utf-8",
   "Cache-Control": "public, max-age=300",
   "X-Content-Type-Options": "nosniff",
+  Vary: "Origin",
 } as const;
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "public, max-age=300",
   "X-Content-Type-Options": "nosniff",
+  Vary: "Origin",
 } as const;
 
 export function llmsQueryResponse(request: Request, format: "text" | "json") {

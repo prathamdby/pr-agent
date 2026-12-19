@@ -1,4 +1,8 @@
 import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
+import { shared } from "@/styles/shared";
+import { shadows } from "../styles/shadows.stylex";
+import { cx, sx } from "@/lib/ui";
 
 type SectionProps = {
   readonly id: string;
@@ -7,13 +11,83 @@ type SectionProps = {
   readonly children: ReactNode;
 };
 
+const styles = stylex.create({
+  section: {
+    paddingBlock: {
+      default: "var(--spacing-section-sm)",
+      "@media (min-width: 40rem)": "var(--spacing-section-md)",
+      "@media (min-width: 64rem)": "var(--spacing-section-lg)",
+    },
+  },
+  eyebrow: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "var(--spacing-inline)",
+    rotate: "-2deg",
+    borderRadius: "9999px",
+    paddingBlock: "var(--spacing-hair)",
+    paddingRight: "var(--spacing-related)",
+    paddingLeft: "var(--spacing-inline)",
+    fontSize: "var(--text-label)",
+    fontWeight: "var(--font-weight-title)",
+    letterSpacing: "var(--tracking-label)",
+    whiteSpace: "nowrap",
+    color: "var(--color-accent-text)",
+    boxShadow: shadows.soft,
+  },
+  eyebrowMark: {
+    height: "0.375rem",
+    width: "0.875rem",
+    borderRadius: "9999px",
+    backgroundColor: "var(--color-accent-solid)",
+  },
+  title: {
+    marginTop: "var(--spacing-group)",
+    fontSize: "clamp(1.875rem, 3.4vw, 2.625rem)",
+    fontWeight: "var(--font-weight-display)",
+    lineHeight: "1.12",
+    letterSpacing: "-0.025em",
+    color: "var(--color-text)",
+  },
+  heading: {
+    display: "flex",
+    flexDirection: {
+      default: "column",
+      "@media (min-width: 48rem)": "row",
+    },
+    alignItems: {
+      "@media (min-width: 48rem)": "flex-end",
+    },
+    justifyContent: {
+      "@media (min-width: 48rem)": "space-between",
+    },
+    gap: {
+      default: "var(--spacing-cluster)",
+      "@media (min-width: 48rem)": "var(--spacing-region)",
+    },
+  },
+  headingCopy: {
+    maxWidth: "42rem",
+  },
+  description: {
+    marginTop: "var(--spacing-related)",
+    maxWidth: "58ch",
+    fontSize: {
+      default: "1rem",
+      "@media (min-width: 40rem)": "var(--text-lead)",
+    },
+    lineHeight: "var(--leading-description)",
+    color: "var(--color-text-secondary)",
+  },
+  action: {
+    flexShrink: 0,
+  },
+});
+
 export function Section({ id, labelledBy, className, children }: SectionProps) {
   return (
-    <section
-      aria-labelledby={labelledBy}
-      className={`py-section-sm sm:py-section-md lg:py-section-lg ${className ?? ""}`}
-    >
-      <div id={id} className="container-x scroll-mt-page-sm">
+    <section aria-labelledby={labelledBy} className={cx(sx(styles.section), className)}>
+      <div id={id} className={cx("container-x", sx(shared.scrollMtPageSm))}>
         {children}
       </div>
     </section>
@@ -22,8 +96,8 @@ export function Section({ id, labelledBy, className, children }: SectionProps) {
 
 export function Eyebrow({ children }: { readonly children: ReactNode }) {
   return (
-    <p className="tabular inline-flex -rotate-2 items-center gap-inline rounded-full sky-tint py-hair pr-related pl-inline text-label font-title tracking-label whitespace-nowrap text-accent-text shadow-soft">
-      <span aria-hidden="true" className="h-1.5 w-3.5 rounded-full bg-accent-solid" />
+    <p className={cx("tabular sky-tint", sx(styles.eyebrow))}>
+      <span aria-hidden="true" className={sx(styles.eyebrowMark)} />
       {children}
     </p>
   );
@@ -41,10 +115,7 @@ export function SectionTitle({ id, eyebrow, figure, children }: SectionTitleProp
     <>
       <Eyebrow>{eyebrow}</Eyebrow>
       {figure}
-      <h2
-        id={id}
-        className="mt-group text-[clamp(1.875rem,3.4vw,2.625rem)] font-display leading-[1.12] tracking-[-0.025em] text-text"
-      >
+      <h2 id={id} className={sx(styles.title)}>
         {children}
       </h2>
     </>
@@ -61,18 +132,14 @@ type SectionHeadingProps = {
 
 export function SectionHeading({ id, eyebrow, title, description, action }: SectionHeadingProps) {
   return (
-    <div className="flex flex-col gap-cluster md:flex-row md:items-end md:justify-between md:gap-region">
-      <div className="max-w-2xl">
+    <div className={sx(styles.heading)}>
+      <div className={sx(styles.headingCopy)}>
         <SectionTitle id={id} eyebrow={eyebrow}>
           {title}
         </SectionTitle>
-        {description ? (
-          <p className="mt-related max-w-[58ch] text-base leading-description text-text-secondary sm:text-lead">
-            {description}
-          </p>
-        ) : null}
+        {description ? <p className={sx(styles.description)}>{description}</p> : null}
       </div>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className={sx(styles.action)}>{action}</div> : null}
     </div>
   );
 }

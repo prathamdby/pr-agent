@@ -1,9 +1,18 @@
 import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 import type { AlternativeId } from "@/lib/content";
+import { cx, sx } from "@/lib/ui";
 
 type LogoProps = {
   readonly className?: string;
 };
+
+const styles = stylex.create({
+  logo: {
+    borderRadius: "var(--radius-xs)",
+    outline: "none",
+  },
+});
 
 function mark(viewBox: string, children: ReactNode) {
   return function Mark({ className }: LogoProps) {
@@ -68,7 +77,7 @@ export function BrandLogo({ name, className }: BrandLogoProps) {
           alt=""
           width={20}
           height={20}
-          className={`rounded-xs outline-none ${className ?? ""}`}
+          className={cx(sx(styles.logo), className)}
         />
       );
     case "coderabbit":

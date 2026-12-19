@@ -1,7 +1,11 @@
 import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 import { ChevronRight, Info } from "@/components/icons";
 import { ScrollArea } from "@/components/scroll-area";
 import { TruncatedText } from "@/components/truncated-text";
+import { cx, sx, type StyleArg } from "@/lib/ui";
+import { shadows } from "../../styles/shadows.stylex";
+import { shared } from "@/styles/shared";
 
 type Frame = "inline" | "window";
 
@@ -11,45 +15,238 @@ type GhCommentProps = {
   readonly children: ReactNode;
 };
 
+const styles = stylex.create({
+  comment: {
+    overflow: "hidden",
+    fontSize: "0.75rem",
+    lineHeight: "var(--leading-mock)",
+    color: "var(--color-text)",
+  },
+  commentInline: {
+    borderRadius: "var(--radius-sm)",
+    backgroundColor: "var(--color-surface)",
+    boxShadow: shadows.soft,
+  },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    gap: "var(--spacing-inline)",
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+
+    backgroundColor: "var(--color-surface-raised)",
+    paddingInline: "var(--spacing-related)",
+    paddingBlock: "var(--spacing-inline)",
+  },
+  avatar: {
+    width: "1.25rem",
+    height: "1.25rem",
+    flexShrink: 0,
+    borderRadius: "var(--radius-xs)",
+    outline: "none",
+  },
+  headerText: {
+    minWidth: 0,
+  },
+  botBadge: {
+    borderRadius: "var(--radius-xs)",
+    paddingInline: "var(--spacing-hair)",
+    paddingBlock: 0,
+    fontSize: "var(--text-badge)",
+    fontWeight: 500,
+    color: "var(--color-text-secondary)",
+    boxShadow: shadows.ring,
+  },
+  surface: {
+    marginLeft: "auto",
+    display: {
+      default: "none",
+      "@media (min-width: 40rem)": "inline",
+    },
+    flexShrink: 0,
+    fontSize: "var(--text-meta)",
+    color: "var(--color-text-tertiary)",
+  },
+  body: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--spacing-related)",
+    paddingInline: "var(--spacing-inset-sm)",
+    paddingBlock: "var(--spacing-related)",
+  },
+  title: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+
+    paddingBottom: "var(--spacing-inline)",
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    fontWeight: 600,
+    color: "var(--color-text)",
+  },
+  note: {
+    borderLeftWidth: "3px",
+    borderLeftStyle: "solid",
+    borderLeftColor: "var(--color-accent-solid)",
+
+    paddingBlock: "var(--spacing-hair)",
+    paddingLeft: "var(--spacing-related)",
+    color: "var(--color-text-secondary)",
+  },
+  noteLabel: {
+    marginBottom: "var(--spacing-hair)",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "var(--spacing-hair)",
+    fontWeight: 500,
+    color: "var(--color-accent-text)",
+  },
+  noteIcon: {
+    width: "0.875rem",
+    height: "0.875rem",
+  },
+  code: {
+    borderRadius: "var(--radius-xs)",
+    backgroundColor: "var(--color-surface-raised)",
+    paddingInline: "var(--spacing-hair)",
+    paddingBlock: 0,
+    fontFamily: "var(--font-mono)",
+    fontSize: "var(--text-meta)",
+    color: "var(--color-text)",
+  },
+  label: {
+    fontWeight: 600,
+    color: "var(--color-text)",
+  },
+  secondaryText: {
+    color: "var(--color-text-secondary)",
+  },
+  table: {
+    width: "100%",
+    borderCollapse: "collapse",
+    textAlign: "left",
+  },
+  kvRow: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+
+    verticalAlign: "top",
+  },
+  kvRowLast: {
+    borderBottomWidth: 0,
+  },
+  kvKey: {
+    width: {
+      default: "6rem",
+      "@media (min-width: 40rem)": "7rem",
+    },
+    paddingBlock: "var(--spacing-inline)",
+    paddingRight: "var(--spacing-related)",
+    fontWeight: 600,
+    color: "var(--color-text)",
+  },
+  kvValue: {
+    paddingBlock: "var(--spacing-inline)",
+    color: "var(--color-text-secondary)",
+  },
+  detailsSummary: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "var(--spacing-hair)",
+    color: "var(--color-text-secondary)",
+  },
+  detailsChevron: {
+    width: "0.875rem",
+    height: "0.875rem",
+    transitionProperty: {
+      default: "transform, translate, scale, rotate",
+      "@media (prefers-reduced-motion: reduce)": "none",
+    },
+    transitionDuration: "200ms",
+    transitionTimingFunction: "var(--ease-out-quart)",
+  },
+  detailsBody: {
+    marginTop: "var(--spacing-inline)",
+    color: "var(--color-text-secondary)",
+  },
+  pill: {
+    display: "inline-flex",
+    height: "1.25rem",
+    alignItems: "center",
+    gap: "var(--spacing-hair)",
+    borderRadius: "9999px",
+    paddingInline: "var(--spacing-inline)",
+    fontSize: "var(--text-meta)",
+    fontWeight: 500,
+    whiteSpace: "nowrap",
+  },
+  toneSuccess: {
+    backgroundColor: "var(--color-success-soft)",
+    color: "var(--color-success)",
+  },
+  toneDanger: {
+    backgroundColor: "var(--color-danger-soft)",
+    color: "var(--color-danger)",
+  },
+  toneWarning: {
+    backgroundColor: "var(--color-warning-soft)",
+    color: "var(--color-warning)",
+  },
+  toneNeutral: {
+    backgroundColor: "var(--color-surface-raised)",
+    color: "var(--color-text-secondary)",
+    boxShadow: shadows.ring,
+  },
+  toneAccent: {
+    backgroundColor: "var(--color-accent-soft)",
+    color: "var(--color-accent-text)",
+  },
+  pre: {
+    borderRadius: "var(--radius-xs)",
+    backgroundColor: "var(--color-surface-raised)",
+    padding: "var(--spacing-related)",
+    paddingBottom: "var(--spacing-group)",
+    fontFamily: "var(--font-mono)",
+    fontSize: "var(--text-meta)",
+    lineHeight: "var(--leading-mock)",
+    color: "var(--color-text)",
+  },
+});
+
 export function GhComment({ surface, frame = "inline", children }: GhCommentProps) {
-  const chassis = frame === "window" ? "window" : "rounded-sm bg-surface shadow-soft";
   return (
-    <article className={`overflow-hidden text-xs leading-mock text-text ${chassis}`}>
-      <header className="flex items-center gap-inline border-b border-line bg-surface-raised px-related py-inline">
-        <img
-          src="/logo.png"
-          alt=""
-          width={20}
-          height={20}
-          className="size-5 shrink-0 rounded-xs outline-none"
-        />
-        <TruncatedText as="p" className="min-w-0 truncate">
-          <span className="font-semibold">pr-agent</span>{" "}
-          <span className="rounded-xs px-hair py-0 text-badge font-medium text-text-secondary shadow-ring">
-            bot
-          </span>{" "}
-          <span className="text-text-secondary">commented just now</span>
+    <article
+      className={cx(
+        frame === "window" ? "window" : null,
+        sx(styles.comment, frame === "inline" ? styles.commentInline : null),
+      )}
+    >
+      <header className={sx(styles.header)}>
+        <img src="/logo.png" alt="" width={20} height={20} className={sx(styles.avatar)} />
+        <TruncatedText as="p" className={cx(sx(shared.truncate), sx(styles.headerText))}>
+          <span className={sx(styles.label)}>pr-agent</span>{" "}
+          <span className={sx(styles.botBadge)}>bot</span>{" "}
+          <span className={sx(styles.secondaryText)}>commented just now</span>
         </TruncatedText>
-        <span className="ml-auto hidden shrink-0 text-meta text-text-tertiary sm:inline">
-          {surface}
-        </span>
+        <span className={sx(styles.surface)}>{surface}</span>
       </header>
-      <div className="space-y-related px-inset-sm py-related">{children}</div>
+      <div className={sx(styles.body)}>{children}</div>
     </article>
   );
 }
 
 export function GhTitle({ children }: { readonly children: ReactNode }) {
-  return (
-    <p className="border-b border-line pb-inline text-sm font-semibold text-text">{children}</p>
-  );
+  return <p className={sx(styles.title)}>{children}</p>;
 }
 
 export function GhNote({ children }: { readonly children: ReactNode }) {
   return (
-    <div className="border-l-[3px] border-accent-solid py-hair pl-related text-text-secondary">
-      <p className="mb-hair inline-flex items-center gap-hair font-medium text-accent-text">
-        <Info className="size-3.5" />
+    <div className={sx(styles.note)}>
+      <p className={sx(styles.noteLabel)}>
+        <Info className={sx(styles.noteIcon)} />
         Note
       </p>
       <div>{children}</div>
@@ -58,15 +255,11 @@ export function GhNote({ children }: { readonly children: ReactNode }) {
 }
 
 export function GhCode({ children }: { readonly children: ReactNode }) {
-  return (
-    <code className="rounded-xs bg-surface-raised px-hair py-0 font-mono text-meta text-text">
-      {children}
-    </code>
-  );
+  return <code className={sx(styles.code)}>{children}</code>;
 }
 
 export function GhLabel({ children }: { readonly children: ReactNode }) {
-  return <p className="font-semibold text-text">{children}</p>;
+  return <p className={sx(styles.label)}>{children}</p>;
 }
 
 type KvRow = {
@@ -76,14 +269,17 @@ type KvRow = {
 
 export function GhKvTable({ rows }: { readonly rows: readonly KvRow[] }) {
   return (
-    <table className="w-full border-collapse text-left">
+    <table className={sx(styles.table)}>
       <tbody>
         {rows.map((row, index) => (
-          <tr key={index} className="border-b border-line align-top last:border-b-0">
-            <th scope="row" className="w-24 py-inline pr-related font-semibold text-text sm:w-28">
+          <tr
+            key={index}
+            className={sx(styles.kvRow, index === rows.length - 1 ? styles.kvRowLast : null)}
+          >
+            <th scope="row" className={sx(styles.kvKey)}>
               {row.label}
             </th>
-            <td className="py-inline text-text-secondary">{row.value}</td>
+            <td className={sx(styles.kvValue)}>{row.value}</td>
           </tr>
         ))}
       </tbody>
@@ -99,43 +295,33 @@ export function GhDetails({
   readonly children: ReactNode;
 }) {
   return (
-    <details className="disclosure group">
-      <summary className="hit-area inline-flex items-center gap-hair text-text-secondary">
-        <ChevronRight className="size-3.5 transition-transform duration-200 ease-out-quart group-open:rotate-90 motion-reduce:transition-none" />
+    <details className="disclosure">
+      <summary className={cx("hit-area", sx(styles.detailsSummary))}>
+        <ChevronRight className={cx("disclosure-chevron", sx(styles.detailsChevron))} />
         {summary}
       </summary>
-      <div className="mt-inline text-text-secondary">{children}</div>
+      <div className={sx(styles.detailsBody)}>{children}</div>
     </details>
   );
 }
 
 type Tone = "success" | "danger" | "warning" | "neutral" | "accent";
 
-const TONES: Record<Tone, string> = {
-  success: "bg-success-soft text-success",
-  danger: "bg-danger-soft text-danger",
-  warning: "bg-warning-soft text-warning",
-  neutral: "bg-surface-raised text-text-secondary shadow-ring",
-  accent: "bg-accent-soft text-accent-text",
+const TONES: Record<Tone, StyleArg> = {
+  success: styles.toneSuccess,
+  danger: styles.toneDanger,
+  warning: styles.toneWarning,
+  neutral: styles.toneNeutral,
+  accent: styles.toneAccent,
 };
 
 export function GhPill({ tone, children }: { readonly tone: Tone; readonly children: ReactNode }) {
-  return (
-    <span
-      className={`inline-flex h-5 items-center gap-hair rounded-full px-inline text-meta font-medium whitespace-nowrap ${TONES[tone]}`}
-    >
-      {children}
-    </span>
-  );
+  return <span className={sx(styles.pill, TONES[tone])}>{children}</span>;
 }
 
 export function GhPre({ children }: { readonly children: string }) {
   return (
-    <ScrollArea
-      axis="x"
-      as="pre"
-      viewportClassName="rounded-xs bg-surface-raised p-related pb-group font-mono text-meta leading-mock text-text"
-    >
+    <ScrollArea axis="x" as="pre" viewportClassName={sx(styles.pre)}>
       <code>{children}</code>
     </ScrollArea>
   );

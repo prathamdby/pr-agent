@@ -1,8 +1,8 @@
 # PR Agent Design System
 
-This file describes how the landing page in `site/` looks and why, so a later change keeps the same design. It is the reference for tokens, class recipes, and the rules behind them. Read it before touching `site/app/globals.css`, anything under `site/components/`, or the copy in `site/lib/content.ts`.
+This file describes how the landing page in `site/` looks and why, so a later change keeps the same design. It is the reference for tokens, StyleX recipes, global classes, and the rules behind them. Read it before touching `site/app/globals.css`, anything under `site/components/`, or the copy in `site/lib/content.ts`.
 
-The page is a TanStack Start app (React 19, Tailwind v4). Tailwind’s stock palette is switched off, so every colour utility on the page comes from the semantic tokens in `site/app/globals.css`. Everything below is copied from the real files. When a file and this document disagree, fix one of them in the same PR, subject to the site-copy permission gate below.
+The page is a Vite 8 + Rolldown app with React and React DOM 19, TanStack Router, TanStack Query, TanStack Redact by default, StyleX extracted CSS, and Bun canary for the site package. `site/` is standalone and not an npm workspace. StyleX owns component styles under `site/components/` (and every `.stylex` file is imported by relative path without an extension); `site/app/globals.css` keeps `:root` tokens, preflight, base layer, complex surface/sky recipes, and a small set of global classes (`container-x`, `card`, `chip`, `window`, `btn*`, `sky-*`, `wash*`, `menu-*`, `tabs-*`, `disclosure`, `swap`, `theme-*`, `wordmark-*`). Every colour comes from the semantic tokens in `globals.css`; no Tailwind runtime or utility compiler is installed. Build with `SITE_RENDERER=react-dom` for the React DOM comparison build; Redact is the default. Everything below is copied from the real files. When a file and this document disagree, fix one of them in the same PR, subject to the site-copy permission gate below.
 
 ## Contents
 
@@ -27,14 +27,14 @@ The page is a TanStack Start app (React 19, Tailwind v4). Tailwind’s stock pal
 
 The PR Agent Design System is a calm, product-led look, light or dark: a white sheet on a grey backdrop, one blue accent, soft blue washes behind real GitHub output, and a lot of air. Hold these traits whatever section you add:
 
-- **A white sheet over a light grey backdrop.** `.page-frame` is the sheet: `bg-surface`, `min-height: 100svh`, and from `min-width: 84rem` it caps at `max-width: 84rem`, centres, and takes `--shadow-card`. The `<body>` behind it is `bg-bg`. The sheet runs from the top edge, so the sticky header has nothing to fight, to the bottom edge, where the footer wordmark meets the fold.
+- **A white sheet over a light grey backdrop.** `.page-frame` is the sheet: `--color-surface`, `min-height: 100svh`, and from `min-width: 84rem` it caps at `max-width: 84rem`, centres, and takes `shadows.card`. The `<body>` behind it is `--color-bg`. The sheet runs from the top edge, so the sticky header has nothing to fight, to the bottom edge, where the footer wordmark meets the fold.
 - **Generous whitespace.** Sections breathe with `py-16 sm:py-20 lg:py-24`. Nothing sits closer than it must.
 - **One blue accent, sampled from the logo** (`site/assets/logo-source.png`): sky `#339bfd` and royal `#1e69e9`. Everything else is grey or white.
 - **Wash panels behind product mock-ups.** A soft blue gradient that deepens towards the bottom (`.wash`), with blurred cloud puffs (`.wash-clouds`).
 - **One sky across the page.** The hero rises out of a sky under the transparent header (`.sky-rise`), pricing sits in a sky band with a cloud-filled `$0` (`.sky-band` and `.figure-sky`), and small marks on white (eyebrows, step pills, feature step tiles, the hero word pill) take a pale sky fill (`.sky-tint`). Clouds replace grids everywhere.
 - **GitHub-styled output mocks inside those washes** (`site/components/github-output/`), so the reader sees what lands on a pull request rather than an abstract illustration.
 - **A sky fold closing the page.** The closing banner and the footer share one sky that deepens from the white sheet to the logo’s sky blue (`.sky-fold-lead` and `.sky-fold`), and a giant white brand wordmark rises out of it (`.wordmark-clip` and `.wordmark-sky`, rendered by `site/components/footer.tsx`).
-- **Clean cut and calm.** Depth comes from soft layered shadows, never from borders. Hairline `border-line` rules only separate rows inside a card or frame a mock’s chrome.
+- **Clean cut and calm.** Depth comes from soft layered shadows (`shadows.*`), never from borders. Hairline `--color-line` rules only separate rows inside a card or frame a mock’s chrome.
 - **Two themes, one switch.** Light and dark share every component. `:root[data-theme="dark"]` re-points the primitives and nothing else changes. A script in the head sets the theme before first paint, from `localStorage` or else the system preference, and keeps `theme-color` in step (`#ffffff` light, `#0b111c` dark). See [Themes](#themes).
 
 ## House rules
@@ -85,7 +85,7 @@ These rules are followed without exception. They are grouped the way the site ap
 ### Colours
 
 - Every palette step has a purpose. The primitives in `:root` are exactly the values the semantic tokens need, nothing more.
-- Components use semantic tokens only, never primitives. `--palette-*` is read only inside `@theme`.
+- Components use semantic tokens only, never primitives. `--palette-*` is read only inside `:root`, the wash shadow-ink rules, and `site/styles/shadows.stylex.ts`.
 - Tokens are named by purpose (`surface-raised`, `text-tertiary`, `wash-strong`), not by hue.
 - `accent` is reserved for the brand blue. Status colours have their own tokens.
 - Contrast is measured against the real background, in both themes. Light `text-tertiary` (`#687286`) clears 4.5:1 on both `surface` (4.8:1) and `surface-raised` (4.5:1), so small labels and muted detail stay readable. Do not lighten it; anything paler fails on `surface-raised`. Dark `text-tertiary` (`#8390a6`) reads 5.9:1 on `surface` (`#0b111c`), 5.4:1 on `surface-raised` (`#131a27`), and 4.9:1 on `surface-hover`; dark `text-secondary` (`#a7b2c4`) reads 8.8:1 on `surface`; `accent-text` (`#7ab8ff`) reads 9.1:1. Two exceptions are approved: the white legal bar on the deep end of the sky fold (see [Footer and wordmark](#footer-and-wordmark)), and the cloud-filled `$0` in the pricing band, which is display art at 200px and up and stays real text (see [Section, heading, eyebrow](#section-heading-eyebrow)).
@@ -104,10 +104,10 @@ These rules are followed without exception. They are grouped the way the site ap
 - Labels are visible. The page has no inputs; if one arrives, no placeholder-only labels.
 - Never block paste, keep submit enabled. Not exercised today. Keep it that way if a form arrives.
 - Hit areas are at least 24px, preferably 40–44px: `.btn` is 40px tall, header buttons 36px, mobile menu links and tabs 44px, footer links `min-h-8`, the footer social marks `size-6`. Small text links that cannot grow without moving the layout (the footer legal bar, the 404 resource paths, the `GhDetails` summary in mocks) take `.hit-area`, a `::after` that reaches 4px above and below and 6px to each side. Keep that inset under half the gap to the next target.
-- `.btn` sets `cursor: pointer` (Tailwind v4 resets buttons to the default cursor) and `user-select: none`, and `html` clears `-webkit-tap-highlight-color` so the press scale is the only tap feedback.
+- `.btn` sets `cursor: pointer` (preflight resets buttons to the default cursor), the shared `.btn` class sets `user-select: none`, and `html` clears `-webkit-tap-highlight-color` so the press scale is the only tap feedback.
 - Mock links are inert. The triage mock’s `thread` cells are styled like GitHub links but render as `span`, because a mock has no real thread to open.
 - `pointer-events: none` on decoration: rails, the header sentinel, wash textures, the hero, pricing, and sky fold clouds, the hero fade, the comparison column wash, the wordmark.
-- Hover styles only inside `@media (hover: hover)` in `globals.css`. Tailwind v4’s `hover:` variant is already gated the same way.
+- Hover styles only inside `@media (hover: hover)` in `globals.css` and in StyleX property conditions.
 - `prefers-reduced-motion` is honoured: keyframe entrances are `motion-safe:`, the `.disclosure` height animation is inside `no-preference`, and `reduce` removes the button lift, press scale, sheen, and copy ring, zeroes the `.btn-trailing` chevron, `.disclosure-icon`, `.menu-panel`, `.menu-scrim`, `.theme-thumb`, and `.swap` transitions, and turns smooth scrolling off.
 - `role="status"` for quiet confirmations (`CopyButton`, where the region is a sibling of the button so the confirmation never joins the button’s accessible name); `role="alert"` only for something that needs attention now.
 - Never colour alone. Every comparison mark and pill pairs its colour with an icon or text.
@@ -147,7 +147,7 @@ Weights are tokens (see [Type scale](#type-scale)): 400 for body copy and ghost 
 
 ### Type sizes
 
-Stock Tailwind steps (`text-xs` 12px, `text-sm` 14px, `text-base` 16px, `text-lg` and up) cover most text. The sizes between them are `@theme` tokens named by the job they do. Each sets `font-size` only, so line height and weight stay with the caller. Never write a fixed `text-[…px]` or `text-[…rem]`; display headings keep their fluid `text-[clamp(…)]`.
+Stock rem sizes (12px, 14px, 16px, 18px and up) cover most text in StyleX `fontSize` values. The sizes between them are `:root` tokens named by the job they do (`--text-*`). Each sets font-size only, so line height and weight stay with the caller; display headings keep their fluid `clamp(...)` values.
 
 | Token          | Value       | Purpose                                                                          |
 | -------------- | ----------- | -------------------------------------------------------------------------------- |
@@ -161,58 +161,68 @@ The tokens are `rem`, so they follow a reader's browser font size the way `text-
 
 ### Type scale
 
-Weight, tracking, and line height are `@theme` tokens too, so a recipe names the job (`font-display`) rather than a number. Each is a utility: `--font-weight-*` gives `font-*`, `--tracking-*` gives `tracking-*`, `--leading-*` gives `leading-*`.
+Weight, tracking, and line height are `:root` tokens too, so a StyleX recipe names the job (`var(--font-weight-display)`) rather than a number. `--font-weight-*` reads the `--weight-*` primitives, `--tracking-*` and `--leading-*` are read directly with `var()`.
 
-| Token                   | Value              | Purpose                                                                 |
-| ----------------------- | ------------------ | ----------------------------------------------------------------------- |
-| `--font-weight-body`    | `400`              | `font-body`. Body copy, set on `body`                                   |
-| `--font-weight-display` | `480`              | `font-display`. Hero, CTA, 404, section `h2`, and tab panel `h3`        |
-| `--font-weight-title`   | `520`              | `font-title`. Card titles, step titles, eyebrows                        |
-| `--font-weight-heading` | `530`              | `font-heading`. Row headings, FAQ questions, comparison rows, menu rows |
-| `--font-weight-pill`    | `560`              | `font-pill`. Step pills and step labels                                 |
-| `--tracking-display`    | `-0.04em`          | `tracking-display`. Hero, CTA, and 404 headings                         |
-| `--tracking-title`      | `-0.005em`         | `tracking-title`. Card titles                                           |
-| `--tracking-label`      | `0.01em`           | `tracking-label`. Eyebrows                                              |
-| `--tracking-pill`       | `0.02em`           | `tracking-pill`. Step pills and step labels                             |
-| `--leading-display`     | `1`                | `leading-display`. Hero, CTA, and 404 headings                          |
-| `--leading-support`     | `calc(1.5 + air)`  | `leading-support`. Hero support and the CTA sentence                    |
-| `--leading-description` | `calc(1.55 + air)` | `leading-description`. Section descriptions                             |
-| `--leading-body`        | `calc(1.6 + air)`  | `leading-body`. Card body, muted detail, FAQ answers, code blocks       |
-| `--leading-mock`        | `calc(1.65 + air)` | `leading-mock`. Text inside the GitHub mocks                            |
+| Token                     | Value                | Purpose                                                                 |
+| ------------------------- | -------------------- | ----------------------------------------------------------------------- |
+| `--font-weight-body`      | `400`                | `font-body`. Body copy, set on `body`                                   |
+| `--font-weight-display`   | `480`                | `font-display`. Hero, CTA, 404, section `h2`, and tab panel `h3`        |
+| `--font-weight-title`     | `520`                | `font-title`. Card titles, step titles, eyebrows                        |
+| `--font-weight-heading`   | `530`                | `font-heading`. Row headings, FAQ questions, comparison rows, menu rows |
+| `--font-weight-pill`      | `560`                | `font-pill`. Step pills and step labels                                 |
+| `--tracking-display`      | `-0.04em`            | `tracking-display`. Hero, CTA, and 404 headings                         |
+| `--tracking-title`        | `-0.005em`           | `tracking-title`. Card titles                                           |
+| `--tracking-label`        | `0.01em`             | `tracking-label`. Eyebrows                                              |
+| `--tracking-pill`         | `0.02em`             | `tracking-pill`. Step pills and step labels                             |
+| `--leading-display`       | `1`                  | `leading-display`. Hero, CTA, and 404 headings                          |
+| `--leading-support`       | `calc(1.5 + air)`    | `leading-support`. Hero support and the CTA sentence                    |
+| `--leading-description`   | `calc(1.55 + air)`   | `leading-description`. Section descriptions                             |
+| `--leading-body`          | `calc(1.6 + air)`    | `leading-body`. Card body, muted detail, FAQ answers, code blocks       |
+| `--leading-mock`          | `calc(1.65 + air)`   | `leading-mock`. Text inside the GitHub mocks                            |
+| `--leading-compact`       | `calc(1 / 0.75)`     | Compact single-line labels and chips (1.33333, avoiding calc rounding)  |
+| `--leading-compact-ratio` | `0.75`               | Denominator for `--leading-compact`                                     |
+| `--leading-detail`        | `calc(1.25 / 0.875)` | Detail copy inside cards and mocks (1.42857)                            |
+| `--leading-detail-ratio`  | `0.875`              | Denominator for `--leading-detail`                                      |
+| `--leading-panel`         | `calc(2 / 1.5)`      | Larger panel headings inside tabs (1.33333)                             |
+| `--leading-panel-ratio`   | `1.5`                | Denominator for `--leading-panel`                                       |
+| `--weight-body`           | `400`                | Primitive behind `--font-weight-body` (380 in dark)                     |
+| `--weight-display`        | `480`                | Primitive behind `--font-weight-display` (470 in dark)                  |
+| `--weight-title`          | `520`                | Primitive behind `--font-weight-title` (490 in dark)                    |
+| `--weight-heading`        | `530`                | Primitive behind `--font-weight-heading` (500 in dark)                  |
 
 `air` is `--leading-air`, `0` in light and `0.05` in dark. Light type on a dark ground blooms and looks heavier than the same type the other way round, so dark compensates in the primitives rather than in components. The weight tokens read `--weight-*` primitives (light: body 400, display 480, title 520, heading 530; dark: body 380, display 470, title 490, heading 500), body text takes `--tracking-body: 0.005em` (set on `body` with the body weight), and the line heights gain `0.05` (body 1.65, mock 1.7).
 
-Vertical rhythm around a section heading: the eyebrow sits 20px above the `h2` (`mt-5`), the description 12px below it (`mt-3`), and the action 28px below the description (`gap-7` in `SectionHeading`).
+Vertical rhythm around a section heading: the eyebrow sits 20px above the `h2` (`--spacing-group`), the description 12px below it (`--spacing-related`), and the action sits beside it with `--spacing-cluster` / `--spacing-region` in `SectionHeading`.
 
 ### Headings
 
-| Where                     | Recipe                                                                                                                   |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Hero `h1`                 | `max-w-75 text-[clamp(2.5rem,5.6vw,4.75rem)] font-display leading-display tracking-display text-text sm:max-w-245`       |
-| CTA banner `h2`           | `text-[clamp(2.375rem,4.8vw,4rem)] font-display leading-display tracking-display text-text`                              |
-| 404 `h1`                  | `text-[clamp(2rem,4vw,3rem)] font-display leading-display tracking-display text-text`                                    |
-| Section `h2`              | `text-[clamp(1.875rem,3.4vw,2.625rem)] font-display leading-[1.12] tracking-[-0.025em] text-text`                        |
-| Tab panel `h3`            | `text-2xl font-display tracking-[-0.02em] text-text`                                                                     |
-| Quickstart step `h3`      | `text-xl font-title tracking-[-0.015em] text-text`                                                                       |
-| Feature step `h3`         | `text-lg leading-snug font-title text-text sm:text-xl`                                                                   |
-| Card and pricing `h3`     | `text-lead leading-snug font-title tracking-title text-text`                                                             |
-| Row heading, FAQ question | `text-ui leading-snug font-heading text-text`                                                                            |
-| Pricing figure            | `figure-sky tabular` (`clamp(12.5rem, 20.8vw, 17.5rem)`, weight 500, line height `0.84`, tracking `-0.06em`, cloud fill) |
+| Where                     | Recipe                                                                                                                                                          |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hero `h1`                 | `styles.heading` in `site/components/hero.tsx`: clamp(2.5rem, 5.6vw, 4.75rem), display weight, leading-display, tracking-display, max-width 18.75rem / 61.25rem |
+| CTA banner `h2`           | `styles.heading` in `site/components/cta-banner.tsx`: clamp(2.375rem, 4.8vw, 4rem), display weight, leading-display, tracking-display                           |
+| 404 `h1`                  | `styles.title` in `site/components/not-found.tsx`: clamp(2rem, 4vw, 3rem), display weight, leading-display, tracking-display                                    |
+| Section `h2`              | `styles.title` in `site/components/section.tsx`: clamp(1.875rem, 3.4vw, 2.625rem), display weight, line height 1.12, tracking -0.025em                          |
+| Tab panel `h3`            | `styles.title` in `site/components/use-cases.tsx`: 1.5rem, display weight, tracking -0.02em                                                                     |
+| Quickstart step `h3`      | `styles.stepTitle` in `site/components/quickstart.tsx`: 1.25rem, title weight, tracking -0.015em                                                                |
+| Feature step `h3`         | `styles.title` in `site/components/features.tsx`: 1.125rem, title weight, 1.25rem on `sm`                                                                       |
+| Card and pricing `h3`     | `styles.title` in `site/components/pricing.tsx` and `styles.cardTitle` in `site/components/alternatives.tsx`: lead size, title weight, tracking-title           |
+| Row heading, FAQ question | `styles.title` in `site/components/capabilities.tsx` and `styles.question` in `site/components/faq.tsx`: UI size, heading weight                                |
+| Pricing figure            | `figure-sky tabular` (clamp(12.5rem, 20.8vw, 17.5rem), weight 500, line height 0.84, tracking -0.06em, cloud fill)                                              |
 
 The pattern: weights in the 480–530 range, tighter tracking as the size grows (`-0.015em` at 20px up to `-0.04em` at 76px), line height of `1` for the largest display type and `1.12` for section headings (the pricing figure, at `0.84` and `-0.06em`, is display art), and `clamp()` for anything that scales with the viewport. Headings never go bold. The hero `h1` keeps the brand in a `sr-only` span (`HERO_BRAND`) so the accessible name matches the markdown page while only the tagline is visible.
 
 ### Body and labels
 
-| Role                | Recipe                                                                                         |
-| ------------------- | ---------------------------------------------------------------------------------------------- |
-| Hero support        | `max-w-155 text-base leading-support text-text-secondary sm:text-lg`                           |
-| Section description | `max-w-[58ch] text-base leading-description text-text-secondary sm:text-lead`                  |
-| Card body           | `text-ui leading-body text-text-secondary` or `text-sm leading-body text-text-secondary`       |
-| Muted detail        | `text-sm leading-body text-text-tertiary`                                                      |
-| Eyebrow             | `text-label font-title tracking-label whitespace-nowrap text-accent-text` on a `sky-tint` pill |
-| Step pill           | `text-xs font-pill tracking-pill whitespace-nowrap text-accent-text` on a `sky-tint` pill      |
-| Small print         | `text-label text-text-tertiary`                                                                |
-| Mock body           | `text-xs leading-mock text-text`, `text-meta` for meta, `text-badge` for the bot badge         |
+| Role                | Recipe                                                                                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hero support        | `styles.support` in `site/components/hero.tsx`: max-width 38.75rem, leading-support, text-secondary, 1rem / 1.125rem                                    |
+| Section description | `styles.description` in `site/components/section.tsx`: max-width 58ch, leading-description, text-secondary, 1rem / text-lead                            |
+| Card body           | `styles.detail` in `site/components/capabilities.tsx` and `styles.description` in `site/components/use-cases.tsx`                                       |
+| Muted detail        | `styles.detail` in `site/components/features.tsx` with text-tertiary                                                                                    |
+| Eyebrow             | `styles.eyebrow` in `site/components/section.tsx`: label size, title weight, tracking-label, accent text on the sky-tint pill                           |
+| Step pill           | `styles.stepBadge` in `site/components/features.tsx`: xs size, pill weight, tracking-pill, accent text on the sky-tint pill                             |
+| Small print         | `styles.hint` in `site/components/quickstart.tsx`: label size, text-tertiary                                                                            |
+| Mock body           | `styles.comment` in `site/components/github-output/primitives.tsx`: xs size, leading-mock, text; meta size for meta lines; badge size for the bot badge |
 
 Numbers that count or line up take `.tabular` (`font-variant-numeric: tabular-nums` with `text-rendering: geometricPrecision`): `$0`, `Step 1`, `#284`, tab counts, the copyright year, the price pill, check stats, triage stats, and eyebrows. Table cells inherit the same pair from `table` in `@layer base`.
 
@@ -220,7 +230,7 @@ Numbers that count or line up take `.tabular` (`font-variant-numeric: tabular-nu
 
 ### Primitives
 
-Raw values live in `:root` as `--palette-*`. Nothing outside the `@theme` block reads them, so a component can only reach a colour through the purpose it serves. The one exception is the shadow ink: `--shadow-ink` and the `.wash` base rules pick between the two `--palette-ink-*` channels (see [Depth](#depth)). Blues are sampled from `site/assets/logo-source.png`.
+Raw values live in `:root` as `--palette-*`. Only `:root`, the `.wash` base rules, and `site/styles/shadows.stylex.ts` read them, so a component can only reach a colour through the purpose it serves. The one exception is shadow ink: `--shadow-ink` and the `.wash` rules pick between the two `--palette-ink-*` channels (see [Depth](#depth)). Blues are sampled from `site/assets/logo-source.png`.
 
 Light values are in `:root`. The dark column is what `:root[data-theme="dark"]` re-points; a dash means the primitive never changes, so the brand blues, white, and the cloud art look the same in both themes.
 
@@ -269,7 +279,7 @@ The scrim values are `rgb(15 21 34 / 0.22)` and `rgb(3 6 12 / 0.55)`. Non-colour
 
 ### Semantic tokens
 
-`@theme` declares `--color-*: initial` first. That removes Tailwind’s stock palette, so `bg-red-500` does not exist and only the tokens below become utilities (`bg-surface`, `text-accent-text`, `divide-line`, `border-line`, `bg-surface/85`, and so on).
+`:root` declares the semantic `--color-*` tokens below (and the dark block re-points primitives). There is no Tailwind palette or utility layer, so a component can only use these semantic tokens, through StyleX values or the global classes in `globals.css`.
 
 | Token                       | Value             | Purpose                                                                                                                                |
 | --------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -322,7 +332,7 @@ Rules that go with the table:
 Light is the default set of values; dark re-points a subset of them. There is one mechanism and it is the same for every component.
 
 - **The switch.** `data-theme="light" | "dark"` on `<html>`. In `globals.css` the `:root` block holds the light primitives and a nested `&[data-theme="dark"]` block re-points the ones that flip (the table under [Primitives](#primitives)), sets `color-scheme: dark`, and flips the weights of shadows, clouds, type, and the header edge. Semantic tokens and components never change.
-- **Before first paint.** `renderThemeScript()` in `site/lib/theme.ts` is inlined in the head by `site/app/__root.tsx`. It reads `localStorage.theme` (`"light"` or `"dark"`), falls back to `prefers-color-scheme`, sets `data-theme`, and updates `theme-color` (`#ffffff` or `#0b111c`, from `THEME_CHROME`). `<html>` carries `suppressHydrationWarning` because the attribute differs from the server render. Nothing flashes.
+- **Before first paint.** `renderThemeScript()` in `site/lib/theme.ts` is inlined in the head by `site/app/routes/__root.tsx` and by the prerender template. It reads `localStorage.theme` (`"light"` or `"dark"`), falls back to `prefers-color-scheme`, sets `data-theme`, and updates `theme-color` (`#ffffff` or `#0b111c`, from `THEME_CHROME`). `<html>` carries `suppressHydrationWarning` because the attribute differs from the server render. Nothing flashes.
 - **The toggle.** `site/components/theme-toggle.tsx`: a two-slot pill (`.theme-toggle`) with a raised thumb (`.theme-thumb`) that slides 30px under the active slot. Sun and Moon are Hugeicons at `size-4`, stroke 1.5. The group is named “Theme” and the buttons “Light theme” and “Dark theme” with `aria-pressed`. A click keeps the choice in memory and tries to store it, so the system preference only decides until the reader picks, even when storage is blocked. With no choice in memory or storage the page follows the system as it changes. It sits before the GitHub link on desktop and before “Deploy” on a phone. Below a `23.5rem` header it leaves the bar and shows in the mobile menu.
 - **Motion.** The thumb travels in 200ms on `cubic-bezier(0.2, 0.8, 0.2, 1)`. The sun turns 90° as it goes inactive; the moon settles from −30° on `cubic-bezier(0.34, 1.16, 0.64, 1)`. The page crossfades in 200ms through a view transition, and is instant where the API is missing or motion is reduced.
 - **What stays light in dark.** The footer wordmark and the pricing `$0` keep their light cloud fill (`cloud-*` tokens), the primary button keeps its blue, and `on-accent` stays white. Cloud puffs on skies turn into a faint haze (`--color-haze` at `--cloud-strength`).
@@ -371,25 +381,32 @@ Every layer is `rgb(var(--shadow-ink) / α)` (the 1px edge uses `--shadow-edge` 
 
 In dark the same tokens flip their weights instead of getting new values: `--shadow-ink` channels become black, the hairline becomes white (`--shadow-edge`) at `--shadow-edge-weight` 1.4, drops scale by `--shadow-drop-weight` 7.3, the blue glow under a window by `--shadow-glow-weight` 2.3, the header drops go to 0, and the menu card scales by `--shadow-menu-weight` 4.3. Light keeps every weight at 1.
 
-Apply shadows through the `shadow-*` utilities, or `@apply shadow-*` inside a component class. Never write `box-shadow: var(--shadow-*)`: a custom property resolves `--shadow-ink` where it is declared, on `:root`, so the wash ink would never reach it.
+Apply shadows through `shadows.*` from `site/styles/shadows.stylex.ts`, or the matching global class recipe in `globals.css`. Never write `box-shadow: var(--shadow-*)` inside a component: a custom property resolves `--shadow-ink` where it is declared, on `:root`, so the wash ink would never reach it.
 
-| Token                   | Value                                                                                              | Purpose                                                                                                                                                                                                                             |
-| ----------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--shadow-ring`         | `0 0 0 1px` at 7%                                                                                  | Chips, wells, the bot badge, the URL pill, check-run boxes, neutral pills, code block shells. A border without a border                                                                                                             |
-| `--shadow-soft`         | 1px hairline at 5%, then `1, 2, 4, 8` at 3%                                                        | Secondary buttons, the hero pill link, eyebrows, step pills, feature step tiles, the `CodeBlock` code box, inline `GhComment`, `.tabs-panel` and the selected tab, pricing panels and price pills, the word pills and their avatars |
-| `--shadow-card`         | `--shadow-soft` plus `16, 32` at 3%                                                                | Cards, `.tabs-shell`, the comparison table, the FAQ card, quickstart steps, the CTA command box, pricing shells and tiles, `.skip-link`, `.page-frame`                                                                              |
-| `--shadow-float`        | `--shadow-card` with `16, 32` at 4%, plus `0 64px 64px rgb(30 105 233 / 0.06)`                     | `.window` mock shells. The last layer is a faint blue glow so a window lifts off its wash                                                                                                                                           |
-| `--shadow-button`       | `inset 0 1px 0 rgb(255 255 255 / 0.16)`, then the `--shadow-soft` ladder                           | Primary buttons: a lit top edge over the same ladder as a secondary button, so the pair sits at one height                                                                                                                          |
-| `--shadow-header`       | `0 1px 0` header edge, then `2, 4, 8, 16` at 2%                                                    | The header once it sticks (`data-stuck="true"`)                                                                                                                                                                                     |
-| `--shadow-header-edge`  | `0 1px 0` header edge                                                                              | The header at rest. Light: fully transparent. Dark: a sky-blue hairline at 10%                                                                                                                                                      |
-| `--shadow-button-lift`  | lit top edge at 20%, 1px hairline, then `2, 4, 8, 14` blur in the brand blue at 18%, 16%, 14%, 12% | Primary button on hover                                                                                                                                                                                                             |
-| `--shadow-button-press` | `inset 0 1px 2px` ink at 18%, hairline, `0 1px 1px` brand blue                                     | Primary button pressed                                                                                                                                                                                                              |
-| `--shadow-menu`         | lit top edge, 1px hairline at 6%, then `2, 8, 16, 24` drops (heavy in dark)                        | The floating mobile menu card                                                                                                                                                                                                       |
-| `--shadow-thumb`        | 1px hairline, then `1` and `2` drops                                                               | The raised thumb of the theme toggle                                                                                                                                                                                                |
-| `--shadow-well`         | `inset 0 0 0 1px` at 6%                                                                            | The GitHub well in the mobile menu                                                                                                                                                                                                  |
-| `--shadow-track`        | `inset 0 0 0 1px` at 6.8%                                                                          | The theme toggle track                                                                                                                                                                                                              |
+| Token                    | Value                                                                                              | Purpose                                                                                                                                                                                                                             |
+| ------------------------ | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--shadow-ring`          | `0 0 0 1px` at 7%                                                                                  | Chips, wells, the bot badge, the URL pill, check-run boxes, neutral pills, code block shells. A border without a border                                                                                                             |
+| `--shadow-soft`          | 1px hairline at 5%, then `1, 2, 4, 8` at 3%                                                        | Secondary buttons, the hero pill link, eyebrows, step pills, feature step tiles, the `CodeBlock` code box, inline `GhComment`, `.tabs-panel` and the selected tab, pricing panels and price pills, the word pills and their avatars |
+| `--shadow-card`          | `--shadow-soft` plus `16, 32` at 3%                                                                | Cards, `.tabs-shell`, the comparison table, the FAQ card, quickstart steps, the CTA command box, pricing shells and tiles, `.skip-link`, `.page-frame`                                                                              |
+| `--shadow-float`         | `--shadow-card` with `16, 32` at 4%, plus `0 64px 64px rgb(30 105 233 / 0.06)`                     | `.window` mock shells. The last layer is a faint blue glow so a window lifts off its wash                                                                                                                                           |
+| `--shadow-button`        | `inset 0 1px 0 rgb(255 255 255 / 0.16)`, then the `--shadow-soft` ladder                           | Primary buttons: a lit top edge over the same ladder as a secondary button, so the pair sits at one height                                                                                                                          |
+| `--shadow-header`        | `0 1px 0` header edge, then `2, 4, 8, 16` at 2%                                                    | The header once it sticks (`data-stuck="true"`)                                                                                                                                                                                     |
+| `--shadow-header-edge`   | `0 1px 0` header edge                                                                              | The header at rest. Light: fully transparent. Dark: a sky-blue hairline at 10%                                                                                                                                                      |
+| `--shadow-button-lift`   | lit top edge at 20%, 1px hairline, then `2, 4, 8, 14` blur in the brand blue at 18%, 16%, 14%, 12% | Primary button on hover                                                                                                                                                                                                             |
+| `--shadow-button-press`  | `inset 0 1px 2px` ink at 18%, hairline, `0 1px 1px` brand blue                                     | Primary button pressed                                                                                                                                                                                                              |
+| `--shadow-menu`          | lit top edge, 1px hairline at 6%, then `2, 8, 16, 24` drops (heavy in dark)                        | The floating mobile menu card                                                                                                                                                                                                       |
+| `--shadow-thumb`         | 1px hairline, then `1` and `2` drops                                                               | The raised thumb of the theme toggle                                                                                                                                                                                                |
+| `--shadow-well`          | `inset 0 0 0 1px` at 6%                                                                            | The GitHub well in the mobile menu                                                                                                                                                                                                  |
+| `--shadow-track`         | `inset 0 0 0 1px` at 6.8%                                                                          | The theme toggle track                                                                                                                                                                                                              |
+| `--shadow-brand`         | `30 105 233`                                                                                       | Blue glow channel used by `--shadow-float` and button hover                                                                                                                                                                         |
+| `--shadow-header-weight` | `1`                                                                                                | Header drop strength; 0 in dark                                                                                                                                                                                                     |
+| `--shadow-menu-near`     | `1`                                                                                                | Near menu drop multiplier; 0 in dark                                                                                                                                                                                                |
+| `--shadow-menu-lit`      | `0`                                                                                                | Menu top highlight; 0.05 in dark                                                                                                                                                                                                    |
+| `--header-edge`          | `var(--shadow-ink)`                                                                                | Header hairline ink; switches to the dark lit ink                                                                                                                                                                                   |
+| `--header-edge-alpha`    | `0.05`                                                                                             | Header hairline opacity while stuck or open                                                                                                                                                                                         |
+| `--header-edge-rest`     | `0`                                                                                                | Header hairline opacity at rest; 0.1 in dark                                                                                                                                                                                        |
 
-Tailwind exposes them as `shadow-ring`, `shadow-soft`, `shadow-card`, `shadow-float`, `shadow-button`, `shadow-button-lift`, `shadow-button-press`, `shadow-header`, `shadow-header-edge`, `shadow-menu`, `shadow-thumb`, `shadow-well`, `shadow-track`. Use `border-line` only for rules between rows (`divide-y divide-line`, `border-b border-line`) and for the mock chrome; never to outline a card or a button.
+StyleX consumes these recipes through `site/styles/shadows.stylex.ts` (`shadows.ring`, `shadows.soft`, `shadows.card`, `shadows.float`, `shadows.button`, `shadows.buttonLift`, `shadows.buttonPress`, `shadows.header`, `shadows.headerEdge`, `shadows.menu`, `shadows.thumb`, `shadows.well`, `shadows.track`). Use semantic `--color-line` only for rules between rows and mock chrome; never to outline a card or a button.
 
 ## Motion
 
@@ -408,14 +425,14 @@ Recipes, all in `globals.css`:
 - **Theme toggle.** See [Themes](#themes).
 - **Icon swap.** `.swap` is an `inline-grid` with every child on `grid-area: 1 / 1`; children transition `opacity, scale`. A hidden child takes 160ms to `opacity: 0; scale: 0.92`; the shown child takes 200ms back to rest. Used by the menu button (`Menu` and `X`) and `CopyButton` (`Copy` and `Check`). The `data-shown` state sits on wrapper spans around the icons, because the Hugeicons component does not forward data attributes to its SVG; put it on the icon and both icons render at once.
 - **Disclosures.** `.disclosure-icon` transitions `rotate 200ms`; `.disclosure[open] .disclosure-icon { rotate: 45deg }` turns the plus into a cross. Under `prefers-reduced-motion: no-preference`, `.disclosure::details-content` transitions `block-size 240ms` and `content-visibility 240ms allow-discrete`, which relies on `interpolate-size: allow-keywords` on `html`.
-- **Sticky header.** A `.site-header-fill` layer inside the header fades `opacity` in 180ms on `var(--ease-out-quart)` when `data-stuck="true"` or `data-open="true"`. That layer sits above the page sheet and below the bar content and carries the `bg-surface/85` fill, `backdrop-filter: blur(12px)`, and `@apply shadow-header`. The header drops `shadow-header-edge` in those states so the hairline is not doubled. Under reduced motion the fade duration is 0.
+- **Sticky header.** A `.site-header-fill` layer inside the header fades `opacity` in 180ms on `var(--ease-out-quart)` when `data-stuck="true"` or `data-open="true"`. That layer sits above the page sheet and below the bar content and carries the translucent surface fill, `backdrop-filter: blur(12px)`, and the `shadows.header` StyleX constant. The header drops `shadow-header-edge` in those states so the hairline is not doubled. Under reduced motion the fade duration is 0.
 - **Hovers.** `transition-colors duration-150` on links; the `.btn` variants change background inside `@media (hover: hover)`.
 - **Skip link.** `transition: transform 150ms var(--ease-out-quart)` from `translateY(-200%)` to `0` on `:focus-visible`.
 - **Reduced motion.** `html { scroll-behavior: auto }`; `.btn` keeps only its colour and shadow transitions; the lift, press, chevron slide, sheen, copy ring, menu scale, thumb travel, and icon rotation are removed; and `.skip-link, .disclosure-icon, .menu-panel, .menu-scrim, .theme-thumb, .swap > *, .site-header-fill { transition-duration: 0ms }`. Utility transitions that move something (the hero pill press, the `GhDetails` chevron) add `motion-reduce:transition-none`. Keyframe entrances are applied with the `motion-safe:` variant, so they never run for readers who asked for less motion.
 
 ## Spacing
 
-Every margin, padding, gap, and scroll inset on the site sits on a single global **4-pt scale** (multiples of `4px` / `0.25rem`). Raw scale primitives (`--space-0` through `--space-32`) live in `:root` and are never read directly by components; `@theme` exposes semantic `--spacing-*` aliases named for the **Gestalt relationship** between elements.
+Every margin, padding, gap, and scroll inset on the site sits on a single global **4-pt scale** (multiples of `4px` / `0.25rem`). Raw scale primitives (`--space-0` through `--space-32`) live in `:root` and are never read directly by components; semantic `--spacing-*` aliases named for the **Gestalt relationship** between elements are what StyleX and the global classes read.
 
 ### Primitives
 
@@ -472,7 +489,7 @@ Every margin, padding, gap, and scroll inset on the site sits on a single global
 ## Layout
 
 - **Container.** `.container-x`: `max-width: 72rem`, `padding-inline` `--spacing-page-sm` (20px), then `--spacing-page-md` (32px) from `40rem`, then `--spacing-page-lg` (48px) from `64rem`.
-- **Breakpoints.** Tailwind defaults: `sm` 40rem, `md` 48rem, `lg` 64rem. `.page-frame` uses `min-width: 84rem`. `.site-header` is an inline-size container with queries at `23.5rem` and `49.9375rem`.
+- **Breakpoints.** Media-query steps: `sm` 40rem, `md` 48rem, `lg` 64rem. `.page-frame` uses `min-width: 84rem`. `.site-header` is an inline-size container with queries at `23.5rem` and `49.9375rem`.
 - **Section rhythm.** `Section` renders a `py-section-sm sm:py-section-md lg:py-section-lg` band around a `container-x scroll-mt-page-sm` that carries the anchor `id`. Content under a `SectionHeading` starts at `mt-block sm:mt-region`.
 - **Anchors.** Every section the header or footer links to is a `Section` (pricing builds the same band by hand, see [Section, heading, eyebrow](#section-heading-eyebrow)), and the `id` sits on its inner container, not the padded band, so the band's `py-16`/`py-20`/`py-24` never shifts where the content lands. The container's `scroll-mt-5` (20px) plus the root `scroll-padding-top` of 80px puts the first line 100px down at every breakpoint, clearing the 64px header with room to spare. `aria-labelledby` stays on the `<section>`. The providers strip sets `scroll-mt-5` on its unpadded `<section>` by hand because it is not a `Section`; its top rule lands at the same 100px.
 - **Sticky header.** `sticky top-0 z-40`, 64px tall, transparent at the top of the page so the hero sky runs behind it. A 1px sentinel above it (`absolute inset-x-0 top-0 h-px`) feeds an `IntersectionObserver`; when the sentinel leaves the viewport the header gets `data-stuck="true"`. `data-open="true"` (the mobile menu) uses the same fill, so the menu never sits on bare sky or page content. The fill, blur, and `shadow-header` live on a `.site-header-fill` layer inside the header, above the page sheet and below the bar content, and fade in (see [Motion](#motion)). `shadow-header-edge` stays only while the bar is at rest.
@@ -549,9 +566,9 @@ The hero pairs the primary link with a secondary `CopyButton` whose `prefix` is 
 
 ### Cards, tiles, chips, wells
 
-- **Card**: `.card p-6` (`flex flex-col` when the card needs a bottom slot). `.card` is `border-radius: var(--radius-lg)`, `bg-surface`, and `@apply shadow-card`; padding stays with the caller. No border. `.card` sits in the `.wash :is(.window, .card, .bg-surface) *` selector, so shadows inside a card on a wash stay neutral.
+- **Card**: `.card` (`flex flex-col` when the card needs a bottom slot). `.card` sets `border-radius: var(--radius-lg)`, `--color-surface`, and `shadows.card`; padding stays with the caller. No border. `.card` sits in the `.wash :is(.window, .card, .bg-surface) *` selector, so shadows inside a card on a wash stay neutral.
 - **Icon tile**: `grid size-10 shrink-0 place-items-center rounded-sm bg-accent-soft text-accent-text` holding a `size-5` icon. The features timeline uses the round sky variant, `grid size-11 place-items-center rounded-full sky-tint text-accent-text shadow-soft`, joined by a `w-px bg-line` spine.
-- **Chip**: `.chip` is `@apply rounded-xs bg-surface-raised px-inline py-hair text-xs shadow-ring` plus `text-wrap: balance`. Ink, weight, and font family stay with the caller.
+- **Chip**: `.chip` sets the xs radius, raised-surface fill, hair/inline padding, xs type, and `shadows.ring`, plus `text-wrap: balance`. Ink, weight, and font family stay with the caller.
 - **Command chip**: `chip font-mono font-medium text-accent-text`; the “Automatic” chip is the same with `text-text-secondary`. Inside the tab panel the chip is `rounded-xs bg-accent-soft px-2 py-1 font-mono text-xs font-medium text-accent-text`.
 - **Step pill**: `tabular inline-flex h-7 -rotate-2 items-center rounded-full sky-tint px-2.5 text-xs font-pill tracking-pill whitespace-nowrap text-accent-text shadow-soft`.
 - **Hero pill link**: `inline-flex h-8 items-center gap-2 rounded-full bg-surface pr-3 pl-1.5 text-label whitespace-nowrap text-text-secondary shadow-soft`, pressing to `scale 0.97`, with a `size-5 rounded-full bg-accent-soft text-accent-text` badge holding a `Star size-3`, the label “Star PR Agent on GitHub”, and an `ArrowUpRight size-3.5 text-text-tertiary` because it leaves the site (`REPO_URL`, new tab).
@@ -602,19 +619,19 @@ Both labels occupy the same grid cell, so the button keeps the width of the long
 
 `site/components/github-output/primitives.tsx` renders bot output the way GitHub’s light theme does, so the examples look like the real thing.
 
-| Primitive   | Recipe                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GhComment` | `overflow-hidden text-xs leading-mock text-text` on an `<article>`, in a `window` frame or the inline `rounded-sm bg-surface shadow-soft`; header `border-b border-line bg-surface-raised px-related py-inline` with the logo, `pr-agent`, a `bot` badge (`rounded-xs px-hair py-0 text-badge font-medium text-text-secondary shadow-ring`), “commented just now”, and the `surface` label on `sm`; the header paragraph uses `TruncatedText as="p" className="min-w-0 truncate"` |
-| `GhTitle`   | `border-b border-line pb-inline text-sm font-semibold text-text`, a markdown `##` as GitHub renders it                                                                                                                                                                                                                                                                                                                                                                            |
-| `GhNote`    | `border-l-[3px] border-accent-solid py-hair pl-related text-text-secondary` with an `Info` icon and “Note” in `text-accent-text`                                                                                                                                                                                                                                                                                                                                                  |
-| `GhCode`    | `rounded-xs bg-surface-raised px-hair py-0 font-mono text-meta text-text`                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GhLabel`   | `font-semibold text-text`                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GhKvTable` | `w-full border-collapse text-left`, rows `border-b border-line align-top last:border-b-0`, `th` `w-24 py-inline pr-related font-semibold text-text sm:w-28`, no header row                                                                                                                                                                                                                                                                                                        |
-| `GhDetails` | `disclosure group` on a `<details>`, with a `ChevronRight size-3.5` that rotates 90° on open                                                                                                                                                                                                                                                                                                                                                                                      |
-| `GhPill`    | `inline-flex h-5 items-center gap-hair rounded-full px-inline text-meta font-medium whitespace-nowrap` plus a tone                                                                                                                                                                                                                                                                                                                                                                |
-| `GhPre`     | `ScrollArea` (`as="pre"`, `axis="x"`) with `rounded-xs bg-surface-raised p-related pb-group font-mono text-meta leading-mock text-text`                                                                                                                                                                                                                                                                                                                                           |
+| Primitive   | Recipe                                                                                                                                                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GhComment` | `styles.comment` on an `<article>` in a `.window` frame or `.commentInline`; header `styles.header` with `styles.avatar`, `styles.headerText`, and the `.botBadge` pill; the header paragraph uses `TruncatedText` |
+| `GhTitle`   | `styles.title`: a markdown `##` heading as GitHub renders it                                                                                                                                                       |
+| `GhNote`    | `styles.note` with `styles.noteLabel` and `styles.noteIcon`: a semantic accent rule, an `Info` icon, and the Note label                                                                                            |
+| `GhCode`    | `styles.code`: raised well, compact pill padding, mono at meta size                                                                                                                                                |
+| `GhLabel`   | `styles.label`: semibold ink                                                                                                                                                                                       |
+| `GhKvTable` | `styles.table`: full-width border-collapse, `styles.kvRow`, `styles.kvKey`, `styles.kvValue`, no header row                                                                                                        |
+| `GhDetails` | `.disclosure` on a `<details>` with `styles.detailsSummary` and `styles.detailsChevron`, whose `ChevronRight` rotates 90° on open                                                                                  |
+| `GhPill`    | `styles.pill` plus `styles.toneSuccess`, `styles.toneDanger`, `styles.toneWarning`, `styles.toneNeutral`, or `styles.toneAccent`                                                                                   |
+| `GhPre`     | `ScrollArea` (`as="pre"`, `axis="x"`) with `styles.pre`: mono at meta size, leading-mock, raised well                                                                                                              |
 
-Pill tones: `success` is `bg-success-soft text-success`, `danger` is `bg-danger-soft text-danger`, `warning` is `bg-warning-soft text-warning`, `neutral` is `bg-surface-raised text-text-secondary shadow-ring`, `accent` is `bg-accent-soft text-accent-text`. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `triage-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
+Pill tones use the matching semantic pairs: success, danger, warning, neutral, and accent. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `triage-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
 
 ### Window and wash
 
@@ -840,7 +857,7 @@ Learned over the design session. Treat these as review criteria for any site cha
 **Don’t**
 
 - Add elements nobody asked for. A CTA that grew an extra checks mock and longer copy was rejected as far too verbose and tall; the banner now holds a heading, one sentence, and one command box.
-- Reach for a primitive colour, a hex value, or a Tailwind stock colour in a component. Only `--color-*` tokens exist as utilities on purpose.
+- Reach for a primitive colour, a hex value, or a raw stock colour in a component. Only semantic `--color-*` tokens are readable on purpose.
 - Draw a UI icon by hand or pull one from another icon set.
 - Put a white tile, card, or pill behind a logo.
 - Let a preview, a mock, or a tab change the height of its row.
@@ -857,119 +874,121 @@ Run these before calling a site change done. They are the checks the maintainer 
 1. Repository gate:
 
    ```bash
-   npm run check:code
+   bun ci --cwd site
+   bun run --cwd site lint
+   bun run --cwd site fmt:check
+   bun run --cwd site check
+   bun run --cwd site build
+   bun run --cwd site test
    npm run check:site-design
-   npm run site:build
    ```
 
-   `check:code` runs the typecheck, `oxlint`, and `oxfmt --check`. The site build runs `vite build` and two `tsrs --noEmit` passes, and its `emitLlmsTxt` plugin fails when `site/public/llms.txt` differs from `renderLlmsTxt()`. Include regenerated agent documentation in the same commit without separate approval, and check it equals `renderLlmsTxt()`. Generation does not authorize changes to the main site's human-facing source wording. Run `npm run fmt` if the format check fails.
+   `bun run --cwd site build` builds the client with Vite and Rolldown, builds the SSR bundle used only for prerendering, writes static HTML for every public route (with a real `404.html`), emits machine-readable files and `llms.txt`, and checks the failing Brotli budgets. `check` runs both strict TypeScript 7 projects; `lint` and `fmt:check` use oxlint and oxfmt. `test` runs Bun tests under `site/test/`. Use `SITE_RENDERER=react-dom bun run --cwd site build` for the comparison renderer; `bun run --cwd site build:compare` measures both builds from the same commit and `bun run --cwd site replay` drives cold entry, warm navigation, and interactions with Playwright. React Doctor can scan the preview URL (`bunx react-doctor scan "$PREVIEW_URL" --trace-out interaction.json.gz`). The `emitLlmsTxt` plugin fails when `site/public/llms.txt` differs from `renderLlmsTxt()`. Include regenerated agent documentation in the same commit without separate approval, and check it equals `renderLlmsTxt()`. Generation does not authorize changes to the main site's human-facing source wording.
 
-   `check:site-design` (`scripts/check-site-design.mjs`, also in the CI `site` job) scans `site/app` and `site/components` and fails when any rule's count rises above `scripts/baselines/site-design-baseline.json`. Most counts are zero. `raw-color`, `primitive-read`, and `arbitrary-value` carry today's stock and may only shrink.
+   `check:site-design` (`scripts/check-site-design.mjs`, also in the CI `site` job) scans `site/app`, `site/components`, and `site/styles` and fails when any rule's count rises above `scripts/baselines/site-design-baseline.json`. Almost every count is zero; `raw-color` carries the one approved browser preflight outline and may only shrink. The baseline only shrinks: fix the code rather than raising a count. `--bootstrap` rewrites the baseline and refuses under `CI=true`.
 
-   | Rule                       | Fails on                                                                                                            |
-   | -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-   | `palette-reset`            | `@theme` losing `--color-*: initial`                                                                                |
-   | `undefined-color-token`    | a colour utility Tailwind does not build (an undeclared token or a stock colour), or an undeclared `var(--color-*)` |
-   | `raw-color`                | a hex, `rgb()`, `hsl()`, `oklch()`, or `oklab()` literal outside the `:root` primitives                             |
-   | `primitive-read`           | `var(--palette-*)` outside `:root` and `@theme`                                                                     |
-   | `shadow-var`               | `var(--shadow-*)` other than `--shadow-ink`                                                                         |
-   | `arbitrary-type-size`      | a `text-[…]` size other than a fluid `clamp()`                                                                      |
-   | `arbitrary-value`          | any `name-[…]` utility                                                                                              |
-   | `transition-all`           | `transition-all` or `transition: all`                                                                               |
-   | `hover-unguarded`          | a `:hover` rule in CSS outside `@media (hover: hover)`                                                              |
-   | `card-clone`               | `rounded-lg`, `bg-surface`, and `shadow-card` in one class string instead of `.card`                                |
-   | `chip-clone`               | the `.chip` recipe spelled out in one class string                                                                  |
-   | `section-title-clone`      | the section `h2` size outside `site/components/section.tsx`                                                         |
-   | `docs-token-parity`        | an `@theme` token missing from this file, or a `--color-*` named here that does not exist                           |
-   | `docs-contents-order`      | a Contents entry that does not match its `##` heading and anchor, in order                                          |
-   | `docs-token-table-columns` | a token table header other than `Token`, `Value`, `Purpose`                                                         |
-   | `docs-recipe-verbatim`     | a backticked class recipe in a recipe table that does not appear verbatim in site source                            |
-   | `token-role-comment`       | an `@theme` token with no role comment on its line or the line above it                                             |
-   | `forbidden-break`          | `word-break: break-all`, `line-break: anywhere`, or Tailwind `break-all`                                            |
-   | `heading-balance`          | `h1`–`h6` missing `text-wrap: balance` in `@layer base`                                                             |
-   | `paragraph-pretty`         | `p`, `li`, `dd`, `dt`, or `figcaption` missing `text-wrap: pretty` in `@layer base`                                 |
-   | `heading-wrap-override`    | a heading with a `text-wrap`, `text-nowrap`, `text-pretty`, `whitespace-nowrap`, or inline `textWrap` override      |
-   | `truncate-tooltip`         | a `truncate` element that does not use the `TruncatedText` helper                                                   |
-   | `numeric-stability`        | `table` or `.tabular` missing `tabular-nums` or `geometricPrecision`                                                |
-   | `zh-rules`                 | missing `:lang(zh)` autospace, trim-start, or justified 26em paragraph rules                                        |
-   | `html-lang`                | `site/app/__root.tsx` `html` missing `lang="en"`                                                                    |
+   | Rule                       | Fails on                                                                                                                  |
+   | -------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+   | `palette-reset`            | Tailwind imports, `@apply`, or `@theme` returning to globals, or missing semantic colour tokens                           |
+   | `undefined-color-token`    | a `var(--color-*)` whose token is not declared in `:root`                                                                 |
+   | `raw-color`                | a hex, `rgb()`, `hsl()`, `oklch()`, or `oklab()` literal outside `:root`                                                  |
+   | `primitive-read`           | `--palette-*` read outside `:root`, the wash shadow-ink rules, and `shadows.stylex.ts`                                    |
+   | `spacing-primitive-read`   | a raw `--space-*` primitive read outside `:root`                                                                          |
+   | `non-token-spacing`        | margin, padding, gap, scroll, or inset literal outside semantic spacing tokens (except sr-only and 0/auto)                |
+   | `css-raw-spacing`          | a raw px or rem margin, padding, or gap declaration in globals outside preflight normalization                            |
+   | `shadow-var`               | a direct `var(--shadow-*)` read inside component code instead of `shadows.*`                                              |
+   | `arbitrary-type-size`      | a `fontSize` literal that is not a stock size, `--text-*` token, or fluid `clamp()`                                       |
+   | `arbitrary-value`          | bracket or important utilities in className literals                                                                      |
+   | `transition-all`           | `transition: all` or `transitionProperty: "all"`                                                                          |
+   | `hover-unguarded`          | `:hover` outside `@media (hover: hover)` in CSS or StyleX                                                                 |
+   | `card-clone`               | `.card` not defined exactly once in globals                                                                               |
+   | `chip-clone`               | `.chip` not defined exactly once in globals                                                                               |
+   | `section-title-clone`      | the section `h2` clamp outside `site/components/section.tsx`                                                              |
+   | `docs-token-parity`        | a `:root` token missing from this file, or a `--color-*` named here that does not exist                                   |
+   | `docs-contents-order`      | a Contents entry that does not match its `##` heading and anchor, in order                                                |
+   | `docs-token-table-columns` | a token table header other than `Token`, `Value`, `Purpose`                                                               |
+   | `docs-recipe-verbatim`     | a backticked recipe in a recipe table that does not appear verbatim in site source                                        |
+   | `token-role-comment`       | a semantic token with no role comment on its line or the line above it                                                    |
+   | `forbidden-break`          | `word-break: break-all` or `line-break: anywhere`                                                                         |
+   | `heading-balance`          | `h1`–`h6` missing `text-wrap: balance` in `@layer base`                                                                   |
+   | `paragraph-pretty`         | `p`, `li`, `dd`, `dt`, or `figcaption` missing `text-wrap: pretty` in `@layer base`                                       |
+   | `heading-wrap-override`    | a heading with a text-wrap, text-nowrap, text-pretty, whitespace-nowrap, or inline textWrap override                      |
+   | `truncate-tooltip`         | a non-`TruncatedText` element using `shared.truncate`                                                                     |
+   | `numeric-stability`        | `table` or `.tabular` missing `tabular-nums` or `geometricPrecision`                                                      |
+   | `zh-rules`                 | missing `:lang(zh)` autospace, trim-start, or justified 26em paragraph rules                                              |
+   | `html-lang`                | the prerender template or `index.html` missing `lang="en"`                                                                |
+   | `stack-pins`               | a required Redact-stack version drifted, Tailwind installed, workspaces set, or Bun canary unpinned                       |
+   | `renderer-build`           | Router, StyleX, react(), Babel with reactCompilerPreset, or redact() missing or out of order, or React DOM switch removed |
+   | `style-extraction`         | StyleX runtime injection on, CSS layers off, or `stylex.props` used instead of `sx`                                       |
+   | `bun-lock`                 | missing `site/bun.lock` or a stray `site/package-lock.json`                                                               |
+   | `global-class-literal`     | a className or unmatched `cx()` literal token not defined in `globals.css`                                                |
+   | `sx-string`                | a string passed to `sx()` instead of a StyleX style (use `cx()` for globals)                                              |
+   | `stylex-border-shorthand`  | a StyleX border shorthand that StyleX would drop                                                                          |
+   | `stylex-import`            | a `.stylex` import by alias or with a `.ts` extension instead of a relative extensionless path                            |
+   | `raw-box-shadow`           | a literal `boxShadow` value that neither uses `shadows.*` nor a semantic colour variable                                  |
+   | `line-height-precision`    | a `lineHeight` literal outside the stock values or `--leading-*` tokens                                                   |
 
-   The check reads source text, so it cannot see contrast, behaviour, or class names built at runtime. A red rule is a finding: fix the code rather than raise the baseline. `--bootstrap` rewrites the baseline and refuses to run under `CI=true`.
+   The check reads source text, so it cannot see contrast, behaviour, or class names built at runtime. Verify the browser behaviour and screenshots too.
 
-2. Screenshots at three widths, in light and dark (set `localStorage.theme` to `"dark"` and reload). Start the dev server (`npm run site:dev`, port 3000), note its process id so you stop only what you started, then drive it with Playwright. Playwright is not a repository dependency, so install it into a throwaway directory and point `NODE_PATH` at it (`npx -p playwright node -e` does not resolve the module from the repo). `playwright install chromium` is instant when that build is already in `~/.cache/ms-playwright`:
+2. Screenshots at three widths, in light and dark (set `localStorage.theme` to `"dark"` and reload). Build and start the preview (`bun run --cwd site build && bun run --cwd site preview`, or the dev server with `bun run --cwd site dev`), note its process id so you stop only what you started, then drive it with Playwright. The site package has `playwright-core`; point it at Chromium (`/usr/local/bin/chromium` or `npx playwright install chromium` in a throwaway directory). Check 1440, 820, and 390 for layout, horizontal overflow (`document.documentElement.scrollWidth <= clientWidth`), dark mode, the mobile menu, tabs, FAQ, copy confirmation, and client navigation to the 404 and back. A prerendered page must show its content with JavaScript disabled, return real 404 HTML on `/missing`, and expose the expected head metadata (canonical, robots, Open Graph, JSON-LD).
 
-   ```bash
-   work="$(mktemp -d)"
-   npm --prefix "$work" install --silent playwright
-   "$work/node_modules/.bin/playwright" install chromium
-   NODE_PATH="$work/node_modules" node -e '
-   const { chromium } = require("playwright");
-   (async () => {
-     const browser = await chromium.launch();
-     for (const width of [1440, 820, 390]) {
-       const page = await browser.newPage({ viewport: { width, height: 900 } });
-       await page.goto("http://127.0.0.1:3000/", { waitUntil: "load" });
-       await page.screenshot({ path: `/tmp/site-${width}.png`, fullPage: true });
-       const overflow = await page.evaluate(
-         () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-       );
-       console.log(width, overflow === 0 ? "no horizontal overflow" : `overflow ${overflow}px`);
-       await page.close();
-     }
-     await browser.close();
-   })();
-   '
-   ```
+3. Expected noise: `/_vercel/insights/script.js` returns 404 locally. The analytics script only exists on Vercel. Ignore that request and nothing else.
 
-   Look at all three images. 1440 is the desktop layout, 820 the tablet layout where the comparison table is still a table and the tab strip is four wide, 390 the phone layout where the comparison becomes cards and the strip is two by two.
-
-3. `document.documentElement.scrollWidth <= document.documentElement.clientWidth` at every width. Any horizontal overflow is a bug, usually a mock or a code line missing `min-w-0`, `truncate`, or `overflow-x-auto`.
-
-4. Typography: in Chromium, Firefox, and WebKit at 320, 390, 768, 1024, and 1440, in light and dark, check headings break evenly, paragraphs have no lone last word where the engine supports `text-wrap: pretty`, no flex-row label is squeezed onto two lines, every real cut sets a `TruncatedText` title on pointer enter or focus only while `scrollWidth > clientWidth`, and numeric elements keep equal digit advances (check the price pill with 0, 1, and 8). A throwaway fixture with a `lang="zh"` section verifies `text-autospace`, `text-spacing-trim`, justify, and the 26em measure without adding copy to the site. Firefox has no `text-wrap: pretty` or `text-spacing-trim`; it is progressive enhancement.
-
-5. Expected noise: `/_vercel/insights/script.js` returns 404 locally. The analytics script only exists on Vercel. Ignore that request and nothing else.
-
-6. For copy changes, also read the markdown twin (`curl -H 'Accept: text/markdown' http://127.0.0.1:3000/`) so the shared constants render sensibly without markup.
+4. For copy changes, also read the markdown twin (`curl -H 'Accept: text/markdown' <preview>/`) so the shared constants render sensibly without markup.
 
 ## File map
 
-| Path                                  | Owns                                                                                                                  |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `site/app/globals.css`                | Fonts, primitives, semantic tokens, radii, shadows, motion, component classes, utilities                              |
-| `site/app/__root.tsx`                 | Head metadata, theme script, font preload, skip link, `.page-frame`                                                   |
-| `site/app/index.tsx`                  | Section order, and `edgeBase="wash"` on `Header`                                                                      |
-| `site/components/section.tsx`         | `Section`, `SectionHeading`, `SectionTitle`, `Eyebrow`                                                                |
-| `site/components/truncated-text.tsx`  | `TruncatedText`: sets a title only while a label is actually cut                                                      |
-| `site/components/button.tsx`          | `Button`, `ButtonLink`                                                                                                |
-| `site/components/icons.tsx`           | Every UI icon (Hugeicons)                                                                                             |
-| `site/components/header.tsx`          | Sticky header, transparent until it sticks, floating mobile menu, scrim, and `.toolbar-edge`                          |
-| `site/components/theme-toggle.tsx`    | The light and dark switch                                                                                             |
-| `site/lib/theme.ts`                   | Storage key, `theme-color` values, and the inline script that sets the theme before first paint                       |
-| `site/components/hero.tsx`            | Hero copy, word pill, staggered entrance, window stage under the hero sky                                             |
-| `site/components/pr-window.tsx`       | The decorative pull request window                                                                                    |
-| `site/components/providers.tsx`       | Provider strip                                                                                                        |
-| `site/components/provider-logos.tsx`  | Model provider marks                                                                                                  |
-| `site/components/features.tsx`        | “How it works” timeline                                                                                               |
-| `site/components/use-cases.tsx`       | Output example tabs                                                                                                   |
-| `site/components/capabilities.tsx`    | Commands bento, loop card, triage card                                                                                |
-| `site/components/pricing.tsx`         | Pricing sky band, cloud `$0` figure, and three shell cards, each with an inset wash panel, a mark, and a line of copy |
-| `site/components/alternatives.tsx`    | Comparison table and cards                                                                                            |
-| `site/components/brand-logos.tsx`     | Competitor marks                                                                                                      |
-| `site/components/faq.tsx`             | Native accordion                                                                                                      |
-| `site/components/quickstart.tsx`      | Installation steps                                                                                                    |
-| `site/components/code-block.tsx`      | `CodeBlock`                                                                                                           |
-| `site/components/copy-button.tsx`     | `CopyButton`                                                                                                          |
-| `site/components/cta-banner.tsx`      | Closing banner on the sky fold, word pill, clone command                                                              |
-| `site/components/footer.tsx`          | Footer columns, legal bar with social marks, wordmark, on the sky fold                                                |
-| `site/components/not-found.tsx`       | 404 page                                                                                                              |
-| `site/components/github-output/*.tsx` | GitHub-styled primitives and the four output mocks                                                                    |
-| `site/lib/content.ts`                 | Every line of page copy                                                                                               |
-| `site/lib/agentResources.ts`          | Every machine-readable URL                                                                                            |
-| `site/lib/pageMarkdown.ts`            | Markdown twin of the page and the 404                                                                                 |
-| `site/lib/llmsKnowledge.ts`           | `renderLlmsTxt` and the agent profile                                                                                 |
-| `site/assets/logo-source.png`         | Source of the two accent blues and the social card logo                                                               |
-| `site/scripts/generate-og-image.mjs`  | Social card, hand-mirrored tokens and hero layout                                                                     |
-| `site/scripts/subset-site-fonts.py`   | Subset Allo and Geist Mono `woff2` from the TTF masters                                                               |
-| `site/assets/fonts/`                  | Allo and Geist Mono variable `ttf` for the social card, plus licences                                                 |
-| `site/public/fonts/`                  | Subset Allo and Geist Mono `woff2` plus licences                                                                      |
-| `docs/development.md` (Landing site)  | The pointer to this file and the markdown negotiation rules                                                           |
+| Path                                  | Owns                                                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `site/app/globals.css`                | Fonts, `:root` primitives and semantic tokens, radii, shadows, motion, base layer, global surface/sky recipes      |
+| `site/app/routes/__root.tsx`          | TanStack Router root route, head metadata, theme script, font preload, skip link, `.page-frame`                    |
+| `site/app/routes/index.tsx`           | Landing route, section order, route loader, Suspense boundaries, `edgeBase="wash"` on `Header`                     |
+| `site/app/router.tsx`                 | Router and QueryClient setup, preload settings, browser and memory routers                                         |
+| `site/app/entry-client.tsx`           | Client hydration, analytics start                                                                                  |
+| `site/app/entry-server.tsx`           | Prerender renderer (`renderToString`) for every public route                                                       |
+| `site/app/start-analytics.ts`         | Vercel Web Analytics and sampled `web-vitals/attribution` reporting                                                |
+| `site/components/section.tsx`         | `Section`, `SectionHeading`, `SectionTitle`, `Eyebrow` (StyleX)                                                    |
+| `site/components/truncated-text.tsx`  | `TruncatedText`: sets a title only while a label is actually cut                                                   |
+| `site/components/button.tsx`          | `Button`, `ButtonLink` over the global `.btn` classes                                                              |
+| `site/components/icons.tsx`           | Every UI icon (Hugeicons)                                                                                          |
+| `site/components/header.tsx`          | Sticky header, transparent until it sticks, floating mobile menu, scrim, and `.toolbar-edge`                       |
+| `site/components/theme-toggle.tsx`    | The light and dark switch                                                                                          |
+| `site/components/hero.tsx`            | Hero copy, word pill, staggered entrance, window stage under the hero sky                                          |
+| `site/components/pr-window.tsx`       | The decorative pull request window                                                                                 |
+| `site/components/providers.tsx`       | Provider strip                                                                                                     |
+| `site/components/provider-logos.tsx`  | Model provider marks                                                                                               |
+| `site/components/features.tsx`        | “How it works” timeline                                                                                            |
+| `site/components/use-cases.tsx`       | Output example tabs                                                                                                |
+| `site/components/capabilities.tsx`    | Commands bento, loop card, triage card                                                                             |
+| `site/components/pricing.tsx`         | Pricing sky band, cloud `$0` figure, and three shell cards                                                         |
+| `site/components/alternatives.tsx`    | Comparison table and cards                                                                                         |
+| `site/components/brand-logos.tsx`     | Competitor marks                                                                                                   |
+| `site/components/faq.tsx`             | Native accordion                                                                                                   |
+| `site/components/quickstart.tsx`      | Installation steps                                                                                                 |
+| `site/components/code-block.tsx`      | `CodeBlock`                                                                                                        |
+| `site/components/copy-button.tsx`     | `CopyButton`                                                                                                       |
+| `site/components/cta-banner.tsx`      | Closing banner on the sky fold, word pill, clone command                                                           |
+| `site/components/footer.tsx`          | Footer columns, legal bar with social marks, wordmark, on the sky fold                                             |
+| `site/components/not-found.tsx`       | 404 page                                                                                                           |
+| `site/components/github-output/*.tsx` | GitHub-styled primitives and the four output mocks                                                                 |
+| `site/styles/shadows.stylex.ts`       | StyleX shadow constants (the only component-side reader of shadow primitives)                                      |
+| `site/styles/shared.ts`               | Shared StyleX helpers (scroll margin, sr-only, truncate)                                                           |
+| `site/lib/content.ts`                 | Every line of page copy                                                                                            |
+| `site/lib/queries.ts`                 | One `queryOptions` definition per resource; route loader reads the same definitions                                |
+| `site/lib/analytics.ts`               | Web-vitals sampling, route/release attribution, and Vercel `track()` calls                                         |
+| `site/lib/agentResources.ts`          | Every machine-readable URL                                                                                         |
+| `site/lib/pageMarkdown.ts`            | Markdown twin of the page and the 404                                                                              |
+| `site/lib/llmsKnowledge.ts`           | `renderLlmsTxt` and the agent profile                                                                              |
+| `site/lib/theme.ts`                   | Storage key, `theme-color` values, and the inline theme script                                                     |
+| `site/scripts/prerender.mjs`          | Static HTML renderer for `/` and `/404.html`                                                                       |
+| `site/scripts/generate-static.mjs`    | Machine-readable static files and `llms.txt` emission                                                              |
+| `site/scripts/check-budgets.mjs`      | Brotli budgets (cold entry 150 kB, route startup 50 kB, first-view CSS 20 kB)                                      |
+| `site/scripts/build-compare.mjs`      | Same-commit Redact vs React DOM byte and timing comparison                                                         |
+| `site/scripts/replay.mjs`             | Playwright replay of cold entry, warm navigation, and interactions                                                 |
+| `site/api/*.ts`                       | Vercel functions for `/`, markdown negotiation, `/index.md`, `/llms`, `/llms/json`, `/mcp`, and not-found recovery |
+| `site/vercel.json`                    | Build/install commands, rewrites, and response headers                                                             |
+| `site/assets/logo-source.png`         | Source of the two accent blues and the social card logo                                                            |
+| `site/scripts/generate-og-image.mjs`  | Social card, hand-mirrored tokens and hero layout                                                                  |
+| `site/scripts/subset-site-fonts.py`   | Subset Allo and Geist Mono `woff2` from the TTF masters                                                            |
+| `site/assets/fonts/`                  | Allo and Geist Mono variable `ttf` for the social card, plus licences                                              |
+| `site/public/fonts/`                  | Subset Allo and Geist Mono `woff2` plus licences                                                                   |

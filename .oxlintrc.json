@@ -3,10 +3,22 @@
   "plugins": ["typescript", "unicorn", "oxc", "vitest"],
   "jsPlugins": [
     "./scripts/lint/pr-agent.mjs",
-    { "name": "landmines-testing", "specifier": "@interfere/landmines/testing" },
-    { "name": "landmines-style", "specifier": "@interfere/landmines/style" },
-    { "name": "landmines-structure", "specifier": "@interfere/landmines/structure" },
-    { "name": "landmines-types", "specifier": "@interfere/landmines/types" }
+    {
+      "name": "landmines-testing",
+      "specifier": "@interfere/landmines/testing"
+    },
+    {
+      "name": "landmines-style",
+      "specifier": "@interfere/landmines/style"
+    },
+    {
+      "name": "landmines-structure",
+      "specifier": "@interfere/landmines/structure"
+    },
+    {
+      "name": "landmines-types",
+      "specifier": "@interfere/landmines/types"
+    }
   ],
   "categories": {
     "correctness": "error",
@@ -40,7 +52,9 @@
     "typescript/prefer-readonly": "error",
     "typescript/switch-exhaustiveness-check": [
       "error",
-      { "considerDefaultExhaustiveForUnions": false }
+      {
+        "considerDefaultExhaustiveForUnions": false
+      }
     ],
     "typescript/no-array-delete": "error",
     "typescript/no-base-to-string": "error",
@@ -70,7 +84,13 @@
   "env": {
     "node": true
   },
-  "ignorePatterns": ["dist/**", "test/__snapshots__/**", "coverage/**", "site/routeTree.gen.ts"],
+  "ignorePatterns": [
+    "dist/**",
+    "test/__snapshots__/**",
+    "coverage/**",
+    "site/routeTree.gen.ts",
+    "site/**"
+  ],
   "options": {
     "typeAware": true,
     "typeCheck": false
@@ -93,7 +113,9 @@
     },
     {
       "files": ["test/**/*.ts"],
-      "env": { "vitest": true },
+      "env": {
+        "vitest": true
+      },
       "rules": {
         "vitest/require-mock-type-parameters": "off",
         "vitest/no-conditional-expect": "off",
@@ -104,7 +126,12 @@
         "unicorn/consistent-function-scoping": "off",
         "typescript/no-misused-promises": "off",
         "typescript/unbound-method": "off",
-        "typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }]
+        "typescript/consistent-type-imports": [
+          "error",
+          {
+            "disallowTypeAnnotations": false
+          }
+        ]
       }
     }
   ]

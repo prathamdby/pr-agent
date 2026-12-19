@@ -1,28 +1,98 @@
-import { PROVIDER_MARKS } from "@/components/provider-logos";
+import * as stylex from "@stylexjs/stylex";
+import { useSuspenseQuery } from "@tanstack/react-query";
+import { providersQuery } from "@/lib/queries";
+import { sx } from "@/lib/ui";
+import { shared } from "../styles/shared";
+
+const styles = stylex.create({
+  band: {
+    display: "flex",
+    flexDirection: {
+      default: "column",
+      "@media (min-width: 64rem)": "row",
+    },
+    alignItems: {
+      "@media (min-width: 64rem)": "center",
+    },
+    gap: {
+      default: "var(--spacing-cluster)",
+      "@media (min-width: 64rem)": "var(--spacing-region)",
+    },
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: "var(--color-line)",
+
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+
+    paddingBlock: "var(--spacing-block)",
+  },
+  copy: {
+    maxWidth: "24rem",
+    flexShrink: 0,
+  },
+  title: {
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    fontWeight: 500,
+    color: "var(--color-text)",
+  },
+  description: {
+    marginTop: "var(--spacing-hair)",
+    fontSize: "var(--text-label)",
+    lineHeight: "var(--leading-body)",
+    color: "var(--color-text-secondary)",
+  },
+  providers: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: "var(--spacing-block)",
+    rowGap: "var(--spacing-group)",
+    color: "var(--color-text-tertiary)",
+    marginLeft: {
+      "@media (min-width: 64rem)": "auto",
+    },
+  },
+  providerItem: {
+    display: "flex",
+    alignItems: "center",
+  },
+  mark: {
+    width: "1.5rem",
+    height: "1.5rem",
+  },
+  more: {
+    fontSize: "var(--text-label)",
+  },
+});
 
 export function Providers() {
+  const { marks } = useSuspenseQuery(providersQuery).data;
   return (
-    <section id="providers" aria-labelledby="providers-heading" className="scroll-mt-page-sm">
+    <section
+      id="providers"
+      aria-labelledby="providers-heading"
+      className={sx(shared.scrollMtPageSm)}
+    >
       <div className="container-x">
-        <div className="flex flex-col gap-cluster border-y border-line py-block lg:flex-row lg:items-center lg:gap-region">
-          <div className="max-w-sm shrink-0">
-            <h2 id="providers-heading" className="text-sm font-medium text-text">
+        <div className={sx(styles.band)}>
+          <div className={sx(styles.copy)}>
+            <h2 id="providers-heading" className={sx(styles.title)}>
               Bring your own model keys
             </h2>
-            <p className="mt-hair text-label leading-body text-text-secondary">
+            <p className={sx(styles.description)}>
               Switch providers by changing one setting. Your GitHub workflow stays the same.
             </p>
           </div>
-          <ul
-            className="flex flex-wrap items-center gap-x-block gap-y-group text-text-tertiary lg:ml-auto"
-            aria-label="Supported model providers"
-          >
-            {PROVIDER_MARKS.map((Mark) => (
-              <li key={Mark.label} className="flex items-center">
-                <Mark className="size-6" />
+          <ul className={sx(styles.providers)} aria-label="Supported model providers">
+            {marks.map((Mark) => (
+              <li key={Mark.label} className={sx(styles.providerItem)}>
+                <Mark className={sx(styles.mark)} />
               </li>
             ))}
-            <li className="text-label">and more</li>
+            <li className={sx(styles.more)}>and more</li>
           </ul>
         </div>
       </div>

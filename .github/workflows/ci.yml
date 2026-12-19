@@ -123,10 +123,19 @@ jobs:
         run: echo "$RUNNER_TEMP/pr-agent-npm/bin" >> "$GITHUB_PATH"
       - name: Install Z3 for unbounded Spock proofs
         run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Install Bun canary
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" bun@1.4.5-canary.20261218.1
+          echo "$RUNNER_TEMP/pr-agent-bun/bin" >> "$GITHUB_PATH"
+      - name: Install site dependencies
+        working-directory: site
+        run: bun ci
       - run: npm ci
       - run: npm run check:prod-deps
       - run: npm run check:code
       - run: npm run check:guards
+      - run: npm run check:site
       - run: npm run fuzz:ci
       - run: npm run test
       - run: npm run build
@@ -349,11 +358,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          cache: npm
           node-version-file: .node-version
-      - run: npm ci
-      - run: node scripts/check-site-design.mjs
-      - run: node_modules/.bin/oxlint --deny-warnings
-      - run: node_modules/.bin/oxfmt --check
-      - run: npm run build --workspaces=false
+      - name: Install Bun canary
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" bun@1.4.5-canary.20261218.1
+          echo "$RUNNER_TEMP/pr-agent-bun/bin" >> "$GITHUB_PATH"
+      - run: bun ci
         working-directory: site
+      - run: bun run check
+        working-directory: site
+      - run: bun run lint
+        working-directory: site
+      - run: bun run fmt:check
+        working-directory: site
+      - run: bun run build
+        working-directory: site
+      - run: bun run test
+        working-directory: site
+      - run: node scripts/check-site-design.mjs

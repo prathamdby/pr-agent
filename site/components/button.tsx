@@ -1,4 +1,5 @@
 import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { cx } from "@/lib/ui";
 
 type Variant = "primary" | "secondary" | "ghost";
 
@@ -11,16 +12,12 @@ type Common = {
 };
 
 function classes({ variant = "primary", className, trailingIcon, leadingIcon }: Common) {
-  return ((pinnedReturn: string) => pinnedReturn)(
-    [
-      "btn",
-      `btn-${variant}`,
-      trailingIcon ? "btn-trailing" : "",
-      leadingIcon ? "btn-leading" : "",
-      className ?? "",
-    ]
-      .filter(Boolean)
-      .join(" "),
+  return cx(
+    "btn",
+    `btn-${variant}`,
+    trailingIcon ? "btn-trailing" : null,
+    leadingIcon ? "btn-leading" : null,
+    className,
   );
 }
 
@@ -28,6 +25,7 @@ type ButtonLinkProps = Common & {
   readonly href: string;
   readonly external?: boolean;
   readonly onClick?: () => void;
+  readonly preload?: false;
 };
 
 export function ButtonLink({ href, external = false, onClick, ...rest }: ButtonLinkProps) {

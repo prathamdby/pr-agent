@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 import { GhCode, GhComment, GhLabel, GhPre, GhTitle } from "@/components/github-output/primitives";
 import { ScrollArea } from "@/components/scroll-area";
+import { sx } from "@/lib/ui";
 
 type TriageRow = {
   readonly severity: string;
@@ -38,45 +40,129 @@ const ROWS: readonly TriageRow[] = [
   },
 ];
 
+const styles = stylex.create({
+  body: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--spacing-related)",
+    color: "var(--color-text-secondary)",
+  },
+  stackHair: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--spacing-hair)",
+  },
+  stackInline: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--spacing-inline)",
+  },
+  text: {
+    color: "var(--color-text)",
+  },
+  tabular: {
+    fontVariantNumeric: "tabular-nums",
+    textRendering: "geometricPrecision",
+  },
+  mbHair: {
+    marginBottom: "var(--spacing-hair)",
+  },
+  pre: {
+    paddingBottom: "var(--spacing-group)",
+  },
+  table: {
+    width: "100%",
+    borderCollapse: "collapse",
+    textAlign: "left",
+    fontSize: "var(--text-meta)",
+    lineHeight: "1.375",
+  },
+  headRow: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+
+    color: "var(--color-text)",
+  },
+  th: {
+    paddingBlock: "var(--spacing-inline)",
+    paddingRight: "var(--spacing-inline)",
+    fontWeight: 600,
+  },
+  thLast: {
+    paddingBlock: "var(--spacing-inline)",
+    fontWeight: 600,
+  },
+  row: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+
+    verticalAlign: "top",
+  },
+  rowLast: {
+    borderBottomWidth: 0,
+  },
+  tdSeverity: {
+    paddingBlock: "var(--spacing-inline)",
+    paddingRight: "var(--spacing-inline)",
+    fontWeight: 600,
+    color: "var(--color-text)",
+  },
+  td: {
+    paddingBlock: "var(--spacing-inline)",
+    paddingRight: "var(--spacing-inline)",
+    color: "var(--color-text-secondary)",
+  },
+  tdLast: {
+    paddingBlock: "var(--spacing-inline)",
+  },
+  nowrap: {
+    whiteSpace: "nowrap",
+  },
+  linkLike: {
+    color: "var(--color-accent-text)",
+    textDecorationLine: "underline",
+    textDecorationColor: "var(--color-line)",
+  },
+});
+
 function GhGfmTable({ rows }: { readonly rows: readonly TriageRow[] }) {
   return (
-    <table className="w-full border-collapse text-left text-meta leading-snug">
+    <table className={sx(styles.table)}>
       <thead>
-        <tr className="border-b border-line text-text">
-          <th scope="col" className="py-inline pr-inline font-semibold">
+        <tr className={sx(styles.headRow)}>
+          <th scope="col" className={sx(styles.th)}>
             Severity
           </th>
-          <th scope="col" className="py-inline pr-inline font-semibold">
+          <th scope="col" className={sx(styles.th)}>
             Finding
           </th>
-          <th scope="col" className="py-inline pr-inline font-semibold">
+          <th scope="col" className={sx(styles.th)}>
             Location
           </th>
-          <th scope="col" className="py-inline pr-inline font-semibold">
+          <th scope="col" className={sx(styles.th)}>
             Verdict
           </th>
-          <th scope="col" className="py-inline font-semibold">
+          <th scope="col" className={sx(styles.thLast)}>
             Thread
           </th>
         </tr>
       </thead>
       <tbody>
-        {rows.map((row) => (
+        {rows.map((row, index) => (
           <tr
             key={`${row.path}-${row.line}`}
-            className="border-b border-line align-top last:border-b-0"
+            className={sx(styles.row, index === rows.length - 1 ? styles.rowLast : null)}
           >
-            <td className="py-inline pr-inline font-semibold text-text">{row.severity}</td>
-            <td className="py-inline pr-inline text-text-secondary">{row.finding}</td>
-            <td className="py-inline pr-inline whitespace-nowrap text-text-secondary">
+            <td className={sx(styles.tdSeverity)}>{row.severity}</td>
+            <td className={sx(styles.td)}>{row.finding}</td>
+            <td className={sx(styles.td, styles.nowrap)}>
               <GhCode>{row.path}</GhCode> L{row.line}
             </td>
-            <td className="py-inline pr-inline whitespace-nowrap text-text-secondary">
-              {row.verdict}
-            </td>
-
-            <td className="py-inline">
-              <span className="text-accent-text underline decoration-line">thread</span>
+            <td className={sx(styles.td, styles.nowrap)}>{row.verdict}</td>
+            <td className={sx(styles.tdLast)}>
+              <span className={sx(styles.linkLike)}>thread</span>
             </td>
           </tr>
         ))}
@@ -89,27 +175,27 @@ export function TriageReportMock() {
   return (
     <GhComment surface="Pull request conversation" frame="window">
       <GhTitle>PR Agent Triage</GhTitle>
-      <div className="space-y-related text-text-secondary">
+      <div className={sx(styles.body)}>
         <p>
           Full PR triage.
           <br />
           Evaluated head: <GhCode>c4f8a91b2e3d4a5b6c7d8e9f0a1b2c3d4e5f6a7b</GhCode>
         </p>
-        <p className="tabular text-text">
+        <p className={sx(styles.tabular, styles.text)}>
           1 Fixed · 1 Already resolved · 0 Skipped · 1 Dismissed · 0 Previously resolved
         </p>
         <div>
-          <p className="mb-hair text-text">Pushed commits:</p>
-          <ul className="space-y-hair">
+          <p className={sx(styles.mbHair, styles.text)}>Pushed commits:</p>
+          <ul className={sx(styles.stackHair)}>
             <li>
               <GhCode>a1b2c3d</GhCode> Fix webhook ack race (1 file, +12 −3)
             </li>
           </ul>
         </div>
-        <ScrollArea axis="x" viewportClassName="pb-group">
+        <ScrollArea axis="x" viewportClassName={sx(styles.pre)}>
           <GhGfmTable rows={ROWS} />
         </ScrollArea>
-        <section className="space-y-inline">
+        <section className={sx(styles.stackInline)}>
           <GhLabel>Policy suggestions for dismissed findings</GhLabel>
           <p>
             Commit these to <GhCode>.pr-agent/*.mdc</GhCode> to steer future reviews:

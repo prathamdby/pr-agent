@@ -18,6 +18,7 @@ const JSON_HEADERS = {
   "Content-Type": JSON_TYPE,
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
+  Vary: "Origin",
 } as const;
 
 type RpcId = string | number | null;
@@ -294,7 +295,10 @@ export async function mcpPostResponse(request: Request) {
       );
     case "notification":
       return ((pinnedReturn: Response | Promise<Response>) => pinnedReturn)(
-        new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } }),
+        new Response(null, {
+          status: 202,
+          headers: { "Cache-Control": "no-store", Vary: "Origin" },
+        }),
       );
     case "request":
       return ((pinnedReturn: Response | Promise<Response>) => pinnedReturn)(handleRequest(message));

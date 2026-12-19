@@ -1,23 +1,28 @@
 import { useSyncExternalStore } from "react";
+import * as stylex from "@stylexjs/stylex";
 import { Moon, Sun } from "@/components/icons";
 import { THEME_CHROME, THEME_STORAGE_KEY, type Theme } from "@/lib/theme";
+import { sx } from "@/lib/ui";
 
 let chosenTheme: Theme | null = null;
 
+const styles = stylex.create({
+  icon: {
+    width: "1rem",
+    height: "1rem",
+  },
+});
+
 function readTheme() {
-  return ((pinnedReturn: Theme) => pinnedReturn)(
-    document.documentElement.dataset.theme === "dark" ? "dark" : "light",
-  );
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
 function readStored() {
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    return ((pinnedReturn: Theme | null) => pinnedReturn)(
-      stored === "light" || stored === "dark" ? stored : null,
-    );
+    return stored === "light" || stored === "dark" ? stored : null;
   } catch {
-    return ((pinnedReturn: Theme | null) => pinnedReturn)(null);
+    return null;
   }
 }
 
@@ -74,7 +79,7 @@ export function ThemeToggle() {
         className="theme-slot"
         onClick={() => choose("light")}
       >
-        <Sun className="size-4" />
+        <Sun className={sx(styles.icon)} />
       </button>
       <button
         type="button"
@@ -84,7 +89,7 @@ export function ThemeToggle() {
         className="theme-slot"
         onClick={() => choose("dark")}
       >
-        <Moon className="size-4" />
+        <Moon className={sx(styles.icon)} />
       </button>
     </div>
   );
