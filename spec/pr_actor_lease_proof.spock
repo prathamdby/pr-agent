@@ -143,6 +143,13 @@ impl State {
     fn monotonic_epoch(self, next: State) -> Bool {
         next.lease_epoch >= self.lease_epoch
     }
+
+    // Same live-hold rule as the bounded spec.
+    fn not_superseded_before_expiry(self, next: State) -> Bool {
+        all w: Worker {
+            self.held(w) ==> (next.held(w) || next.lease_expired || next.lease_holder == None)
+        }
+    }
 }
 
 model unbounded_safety {
@@ -159,6 +166,9 @@ model unbounded_safety {
         State::epochs_bounded,
         State::unique_positive_epoch,
     ];
-    step_properties = [State::monotonic_epoch];
+    step_properties = [
+        State::monotonic_epoch,
+        State::not_superseded_before_expiry,
+    ];
     deadlock = false;
 }

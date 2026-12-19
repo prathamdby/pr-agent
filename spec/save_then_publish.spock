@@ -7,6 +7,7 @@ type Head =
 
 const ALLOW_STALE_HEAD_PUBLISH: Bool;
 const ALLOW_STALE_EPOCH_PUBLISH: Bool;
+const ALLOW_INVALID_PUBLISH: Bool;
 
 struct State {
     current_head: Head,
@@ -73,17 +74,19 @@ impl State {
     action publish_and_cleanup(self, worker_epoch: 1..=2) -> State {
         require !self.published;
         require self.artifact_present;
-        require self.artifact_valid;
+        require self.artifact_valid || ALLOW_INVALID_PUBLISH;
         require worker_epoch == self.live_epoch || ALLOW_STALE_EPOCH_PUBLISH;
         require self.artifact_head == self.current_head || ALLOW_STALE_HEAD_PUBLISH;
         let stale_head = self.artifact_head != self.current_head;
         let stale_epoch = worker_epoch != self.live_epoch || self.artifact_epoch > worker_epoch;
+        let invalid = !self.artifact_valid;
         Self {
             ..self,
             published: true,
             artifact_present: false,
             stale_head_published: self.stale_head_published || stale_head,
             stale_epoch_published: self.stale_epoch_published || stale_epoch,
+            invalid_published: self.invalid_published || invalid,
         }
     }
 
@@ -158,6 +161,7 @@ impl State {
 model safe {
     const ALLOW_STALE_HEAD_PUBLISH = false;
     const ALLOW_STALE_EPOCH_PUBLISH = false;
+    const ALLOW_INVALID_PUBLISH = false;
     init = State::init;
     next = State::next;
     invariants = [
@@ -182,4 +186,11 @@ model bug_stale_epoch_publish {
     const ALLOW_STALE_EPOCH_PUBLISH = true;
     invariants = [State::no_stale_epoch_publish];
     expect = invariant(State::no_stale_epoch_publish);
+}
+
+model bug_invalid_publish {
+    ..safe;
+    const ALLOW_INVALID_PUBLISH = true;
+    invariants = [State::no_invalid_artifact_publish];
+    expect = invariant(State::no_invalid_artifact_publish);
 }

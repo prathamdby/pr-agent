@@ -14,6 +14,13 @@ import { fenceForEpoch, fencedWrite } from "../../src/agentWork/writeFence.ts";
 import type { FuzzTarget } from "../types.ts";
 
 const SPEC_PATH = path.resolve(import.meta.dirname, "../../spec/pr_actor_lease.spock");
+const LIVE_ACQUIRE_PREDICATE = "WHERE l.work_item_id IS NULL OR l.expires_at <= now()";
+
+function conflictPredicate(sql: string): string | null {
+  const match = sql.match(/WHERE\s+l\.work_item_id[\s\S]*?(?=RETURNING)/i);
+  if (match == null) return null;
+  return match[0].replace(/\s+/g, " ").trim();
+}
 
 type WorkerId = "W1" | "W2" | "R1";
 type ItemId = "I1" | "I2";
@@ -77,14 +84,10 @@ function createInMemoryLeaseDb() {
     async query(sql: string, values?: readonly unknown[]) {
       if (sql.includes("INSERT INTO pr_actor_leases")) {
         const workItemId = values?.[2] as ItemId;
-        const checksFree = /l\.work_item_id\s+IS\s+NULL/i.test(sql);
-        const checksExpired = /l\.expires_at\s*<=\s*now\(\)/i.test(sql);
         const incrementsEpoch = /SET\s+lease_epoch\s*=\s*l\.lease_epoch\s*\+\s*1/i.test(sql);
-        const hasConflictGuard = checksFree || checksExpired;
-        const conflictAllowed =
-          !hasConflictGuard ||
-          (checksFree && leaseItem === null) ||
-          (checksExpired && leaseExpired);
+        const predicate = conflictPredicate(sql);
+        const guardIntact = predicate === LIVE_ACQUIRE_PREDICATE;
+        const conflictAllowed = !guardIntact || leaseItem === null || leaseExpired;
         if (leaseEpoch === 0 || conflictAllowed) {
           leaseEpoch = leaseEpoch === 0 ? 1 : incrementsEpoch ? leaseEpoch + 1 : leaseEpoch;
           leaseItem = workItemId;
@@ -172,6 +175,23 @@ export const prActorLeaseTarget: FuzzTarget = {
     "Fuzzes PR actor lease acquire/renew/fence/reconcile protocol against pr_actor_lease.spock",
   async run(options: PropertyOptions) {
     await property(gen.array(stepGen, { minLength: 1, maxLength: 16 }), async (steps: Step[]) => {
+      const probe = createInMemoryLeaseDb();
+      const probeKey = { resourceKey: "pr:owner/repo#1", workType: "review" as const };
+      const first = await acquirePrActorLease(probe.client, {
+        ...probeKey,
+        workItemId: "I1",
+        holderId: "W1",
+        ttlSeconds: 60,
+      });
+      assert.equal(first.acquired, true, "the first acquire must take an empty slot");
+      const stolen = await acquirePrActorLease(probe.client, {
+        ...probeKey,
+        workItemId: "I2",
+        holderId: "W2",
+        ttlSeconds: 60,
+      });
+      assert.equal(stolen.acquired, false, "a live lease must not be stolen");
+
       const db = createInMemoryLeaseDb();
       const key = { resourceKey: "pr:owner/repo#1", workType: "review" as const };
       const phase: Record<WorkerId, Phase> = { W1: "Idle", W2: "Idle", R1: "Idle" };
