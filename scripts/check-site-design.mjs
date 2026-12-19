@@ -226,6 +226,15 @@ function isRecipeCandidate(value) {
   return /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$/.test(value);
 }
 
+function isWashShadowInk(declaration) {
+  return (
+    /^--shadow-ink\s*:/.test(declaration.text) &&
+    declaration.stack.some((entry) =>
+      /^\.wash (?:\*|:is\()/.test(entry.replace(/\s+/g, " ").trim()),
+    )
+  );
+}
+
 function collect() {
   const files = SCAN_DIRS.flatMap(walk).map((file) => ({
     file: path.relative(ROOT, file),
@@ -756,7 +765,10 @@ function collect() {
     "raw-color": [...inTs(RAW_COLOR), ...inDecls(outside(":root"), RAW_COLOR)],
     "primitive-read": [
       ...inTs(/--palette-/, ({ file }) => !isShadowsFile(file)),
-      ...inDecls(outside(":root"), /var\(--palette-(?!ink-)[a-z0-9-]+\)/),
+      ...inDecls(
+        outside(":root").filter((d) => !isWashShadowInk(d)),
+        /var\(--palette-[a-z0-9-]+\)/,
+      ),
     ],
     "spacing-primitive-read": [
       ...inTs(/--space-(?:0|[1-9][0-9]*)\b/),

@@ -158,7 +158,7 @@ describe("prerendered site artifacts", () => {
 });
 
 describe("Vercel API handlers", () => {
-  it("negotiates markdown on / and redirects plain HTML requests back to /", () => {
+  it("negotiates markdown on / and serves HTML when HTML wins", async () => {
     const markdown = homeGet(
       new Request("https://example.test/", {
         headers: {
@@ -171,11 +171,24 @@ describe("Vercel API handlers", () => {
     expect(markdown.headers.get("content-type")).toContain("text/markdown");
     expect(markdown.headers.get("vary")).toContain("Accept-Language");
     expect(markdown.headers.get("link")).toContain('</>; rel="canonical"');
-    const html = homeGet(
-      new Request("https://example.test/", { headers: { Accept: "text/html" } }),
+    for (const accept of [
+      "text/html",
+      "text/html, text/markdown",
+      "text/markdown;q=0, text/html",
+    ]) {
+      const html = homeGet(new Request("https://example.test/", { headers: { Accept: accept } }));
+      expect(html.status).toBe(200);
+      expect(html.headers.get("content-type")).toContain("text/html");
+      expect(html.headers.get("vary")).toContain("Accept");
+      expect(await html.text()).toContain('<div id="root">');
+    }
+    const markdownFirst = homeGet(
+      new Request("https://example.test/", {
+        headers: { Accept: "text/markdown;q=0.9, text/html;q=0.5" },
+      }),
     );
-    expect(html.status).toBe(307);
-    expect(html.headers.get("location")).toBe("https://example.test/");
+    expect(markdownFirst.status).toBe(200);
+    expect(markdownFirst.headers.get("content-type")).toContain("text/markdown");
   });
 
   it("serves /index.md and BCP-47 language negotiation", () => {
@@ -242,13 +255,16 @@ describe("Vercel API handlers", () => {
     );
     expect(wildcard.status).toBe(404);
     expect(wildcard.headers.get("content-type")).toContain("text/markdown");
-    const html = notFoundGet(
-      new Request("https://example.test/api/not-found?path=missing", {
-        headers: { Accept: "text/html" },
-      }),
-    );
-    expect(html.status).toBe(404);
-    expect(html.headers.get("content-type")).toContain("text/html");
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const html = notFoundGet(
+        new Request("https://example.test/api/not-found?path=missing", {
+          headers: { Accept: "text/html" },
+        }),
+      );
+      expect(html.status).toBe(404);
+      expect(html.headers.get("content-type")).toContain("text/html");
+      expect(await html.text()).toContain("404 Not Found");
+    }
     const unacceptable = notFoundGet(
       new Request("https://example.test/api/not-found?path=missing", {
         headers: { Accept: "application/pdf" },
@@ -289,5 +305,15 @@ describe("Vercel API handlers", () => {
       (route) => route.src === "/" && isRecord(route.headers) && route.headers.vary === "Accept",
     );
     expect(rootHeader).toBeDefined();
+    const headerOnly = routes.filter(
+      (route) => "headers" in route && !("dest" in route) && !("status" in route),
+    );
+    expect(headerOnly.length).toBeGreaterThan(0);
+    for (const route of headerOnly) {
+      expect(route.continue).toBe(true);
+    }
+    if (!isRecord(config.functions)) throw new Error("Missing Vercel functions config");
+    const homeFunction = config.functions["api/home.ts"];
+    expect(isRecord(homeFunction) && homeFunction.includeFiles).toBe("dist/index.html");
   });
 });

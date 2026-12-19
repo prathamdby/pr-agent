@@ -134,7 +134,7 @@ const initScript = () => {
   try {
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
-        if (metrics.lcp === null) metrics.lcp = entry.startTime;
+        metrics.lcp = entry.startTime;
       }
     }).observe({ type: "largest-contentful-paint", buffered: true });
     new PerformanceObserver((list) => {

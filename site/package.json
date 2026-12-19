@@ -45,6 +45,7 @@
     "babel-plugin-react-compiler": "1.0.0",
     "oxfmt": "0.67.0",
     "oxlint": "1.82.0",
+    "oxlint-tsgolint": "^7.0.2007",
     "playwright-core": "1.66.1",
     "sharp": "^0.35.4",
     "typescript": "7.0.2",
