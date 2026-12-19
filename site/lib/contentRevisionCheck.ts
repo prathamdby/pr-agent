@@ -29,7 +29,7 @@ export function stableDocumentBodies() {
   ).join("\n");
   return ((pinnedReturn: Record<RevisionId, string>) => pinnedReturn)({
     landing,
-    llms: renderLlmsTxt(),
+    llms: redactOrigin(renderLlmsTxt(), SITE_ORIGIN),
     agents: renderAgentInstructionsMarkdown(),
     openapi: redactOrigin(JSON.stringify(renderOpenApiDocument()), SITE_ORIGIN),
     sitemap: renderSitemapXml(lastmodForSitemapPath, ORIGIN_TOKEN),

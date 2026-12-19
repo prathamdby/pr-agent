@@ -9,7 +9,7 @@ import {
   READ_PR_AGENT_SKILL,
   SITE_HEALTH,
 } from "./agentResources.ts";
-import { requestOrigin } from "./site.ts";
+import { SITE_ORIGIN } from "./site.ts";
 import { DOCUMENT_CACHE_CONTROL } from "./siteHttp.ts";
 
 export const API_CATALOG_PROFILE = "https://www.rfc-editor.org/info/rfc9727";
@@ -26,10 +26,6 @@ const MCP_SERVER_VERSION = "1.0.0";
 
 const SKILLS_SCHEMA = "https://schemas.agentskills.io/discovery/0.2.0/schema.json";
 
-export function originOf(request: Request) {
-  return ((pinnedReturn: string) => pinnedReturn)(requestOrigin(request));
-}
-
 function jsonDocument(value: unknown) {
   return ((pinnedReturn: string) => pinnedReturn)(`${JSON.stringify(value, null, 2)}\n`);
 }
@@ -37,7 +33,7 @@ function jsonDocument(value: unknown) {
 export function documentResponse(
   body: string,
   contentType: string,
-  extra?: { readonly cors?: boolean; readonly varyHost?: boolean },
+  extra?: { readonly cors?: boolean },
 ) {
   const headers = new Headers({
     "Content-Type": contentType,
@@ -47,13 +43,10 @@ export function documentResponse(
   if (extra?.cors === true) {
     headers.set("Access-Control-Allow-Origin", "*");
   }
-  if (extra?.varyHost === true) {
-    headers.set("Vary", "Host");
-  }
   return ((pinnedReturn: Response) => pinnedReturn)(new Response(body, { headers }));
 }
 
-export function renderApiCatalog(origin: string) {
+export function renderApiCatalog(origin: string = SITE_ORIGIN) {
   return ((pinnedReturn: string) => pinnedReturn)(
     jsonDocument({
       linkset: [
@@ -91,9 +84,9 @@ export function renderApiCatalog(origin: string) {
   );
 }
 
-export function apiCatalogResponse(origin: string) {
+export function apiCatalogResponse(origin: string = SITE_ORIGIN) {
   return ((pinnedReturn: Response) => pinnedReturn)(
-    documentResponse(renderApiCatalog(origin), API_CATALOG_CONTENT_TYPE, { varyHost: true }),
+    documentResponse(renderApiCatalog(origin), API_CATALOG_CONTENT_TYPE),
   );
 }
 
@@ -134,7 +127,7 @@ function catalogEntry(
   });
 }
 
-export function renderAiCatalog(origin: string) {
+export function renderAiCatalog(origin: string = SITE_ORIGIN) {
   const host = catalogHost(origin);
   const entries: readonly CatalogEntry[] = [
     catalogEntry(
@@ -215,16 +208,15 @@ export function renderAiCatalog(origin: string) {
   );
 }
 
-export function aiCatalogResponse(origin: string) {
+export function aiCatalogResponse(origin: string = SITE_ORIGIN) {
   return ((pinnedReturn: Response) => pinnedReturn)(
     documentResponse(renderAiCatalog(origin), JSON_CONTENT_TYPE, {
       cors: true,
-      varyHost: true,
     }),
   );
 }
 
-export function renderMcpServerCard(origin: string) {
+export function renderMcpServerCard(origin: string = SITE_ORIGIN) {
   return ((pinnedReturn: string) => pinnedReturn)(
     jsonDocument({
       serverInfo: {
@@ -248,9 +240,9 @@ export function renderMcpServerCard(origin: string) {
   );
 }
 
-export function mcpServerCardResponse(origin: string) {
+export function mcpServerCardResponse(origin: string = SITE_ORIGIN) {
   return ((pinnedReturn: Response) => pinnedReturn)(
-    documentResponse(renderMcpServerCard(origin), JSON_CONTENT_TYPE, { varyHost: true }),
+    documentResponse(renderMcpServerCard(origin), JSON_CONTENT_TYPE),
   );
 }
 
@@ -285,7 +277,7 @@ export async function skillDigest(body: string) {
   return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(`sha256:${hex}`);
 }
 
-export async function renderAgentSkillsIndex(origin: string) {
+export async function renderAgentSkillsIndex(origin: string = SITE_ORIGIN) {
   const body = renderReadPrAgentSkill();
   return ((pinnedReturn: string | Promise<string>) => pinnedReturn)(
     jsonDocument({
@@ -304,11 +296,9 @@ export async function renderAgentSkillsIndex(origin: string) {
   );
 }
 
-export async function agentSkillsIndexResponse(origin: string) {
+export async function agentSkillsIndexResponse(origin: string = SITE_ORIGIN) {
   return ((pinnedReturn: Response | Promise<Response>) => pinnedReturn)(
-    documentResponse(await renderAgentSkillsIndex(origin), JSON_CONTENT_TYPE, {
-      varyHost: true,
-    }),
+    documentResponse(await renderAgentSkillsIndex(origin), JSON_CONTENT_TYPE),
   );
 }
 

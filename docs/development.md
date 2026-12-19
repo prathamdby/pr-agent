@@ -44,6 +44,8 @@ Author or refresh the `.pr-agent/*.mdc` rules with [`skills/authoring-pr-agent-r
 
 The marketing site (`site/`, package `pr-agent-landing`) is separate and not required to run the bot. Read [`site/DESIGN.md`](../site/DESIGN.md) before changing its look, and [`site/AGENTS.md`](../site/AGENTS.md) for the agent rules. Run `npm run check:site-design`. Agent-facing copy lives in [`site/lib/llmsKnowledge.ts`](../site/lib/llmsKnowledge.ts); update it and regenerate `site/public/llms.txt` with relevant README and docs changes. Human-page wording is gated by [Public documentation](public-voice.md#public-documentation).
 
+The canonical site origin is `https://pr-agent-prathamdby.vercel.app`, exported once as `SITE_ORIGIN` in [`site/lib/site.ts`](../site/lib/site.ts). Canonical links, Open Graph and Twitter tags, JSON-LD, `robots.txt`, `sitemap.xml`, and agent document links derive from that constant. A request host never changes those URLs. Favicons and `apple-touch-icon.png` live in [`site/public/`](../site/public); `/site.webmanifest` is served from `site/app/site[.]webmanifest.ts`.
+
 The landing page's Markdown representations at `/index.md` and `/` both send an HTTP canonical link to `/`. Keep `/index.md` discoverable in `Link` headers and `robots.txt`, but out of the sitemap.
 
 `site/content-revision.json` records hashes and dates for rendered documents. Compute hashes with `revisionHashes()` in `site/lib/contentRevisionCheck.ts` and update only changed entries. Update the sitemap entry after the other entries: the sitemap hash covers its URL list and the document dates it publishes.

@@ -1,9 +1,17 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
-import { jsonLdGraphs, SEO_TITLE } from "../site/lib/seo.ts";
-import { bindPageOrigin, pageOrigin, requestOrigin, SITE_ORIGIN } from "../site/lib/site.ts";
+import {
+  isNotFoundMatch,
+  jsonLdGraphs,
+  seoHead,
+  SEO_TITLE,
+  siteManifest,
+  siteManifestResponse,
+} from "../site/lib/seo.ts";
+import { SITE_ORIGIN } from "../site/lib/site.ts";
 import {
   AI_CATALOG,
   API_CATALOG,
@@ -45,28 +53,6 @@ function rendered(status: number): Response {
     status,
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
-}
-
-function withBrowser(
-  locationHref: string,
-  canonical: { readonly href: string } | null,
-  check: () => void,
-) {
-  const host = globalThis as { window?: unknown };
-  const previous = host.window;
-  host.window = {
-    location: { href: locationHref },
-    document: { querySelector: () => canonical },
-  };
-  try {
-    check();
-  } finally {
-    if (previous === undefined) {
-      delete host.window;
-    } else {
-      host.window = previous;
-    }
-  }
 }
 
 describe("varyOnAccept", () => {
@@ -579,84 +565,37 @@ describe("content revision validators", () => {
       "https://preview.example",
     );
     expect(await preview.text()).toContain("<loc>https://preview.example/</loc>");
-    expect(preview.headers.get("Vary")).toBe("Host");
+    expect(preview.headers.get("Vary")).toBeNull();
   });
 
-  it("names only a trusted request host in discovery documents", () => {
-    expect(requestOrigin(new Request("http://localhost:3999/robots.txt"))).toBe(
-      "http://localhost:3999",
-    );
-    expect(requestOrigin(new Request("https://pr-agent-git-preview.vercel.app/sitemap.xml"))).toBe(
-      "https://pr-agent-git-preview.vercel.app",
-    );
-    expect(requestOrigin(new Request("https://evil.example/sitemap.xml"))).toBe(SITE_ORIGIN);
-    expect(requestOrigin(new Request(`${SITE_ORIGIN}/`))).toBe(new URL(SITE_ORIGIN).origin);
+  it("publishes the production origin as the single site origin", () => {
+    expect(SITE_ORIGIN).toBe("https://pr-agent-prathamdby.vercel.app");
+    expect(new URL(SITE_ORIGIN).protocol).toBe("https:");
+    expect(SITE_ORIGIN.endsWith("/")).toBe(false);
   });
 
-  it("echoes loopback origins with their scheme and port", () => {
-    expect(requestOrigin(new Request("http://127.0.0.1:3000/robots.txt"))).toBe(
-      "http://127.0.0.1:3000",
-    );
-    expect(requestOrigin(new Request("http://[::1]:3000/sitemap.xml"))).toBe("http://[::1]:3000");
-    expect(requestOrigin(new Request("http://LOCALHOST:8080/robots.txt"))).toBe(
-      "http://localhost:8080",
-    );
+  it("answers discovery documents with the production origin", async () => {
+    const xml = await sitemapResponse().text();
+    expect(xml).toContain(`<loc>${SITE_ORIGIN}/</loc>`);
+    expect(xml).toContain(`<loc>${SITE_ORIGIN}/llms.txt</loc>`);
+    expect(xml).not.toContain("<loc>http://");
+    const robots = renderRobotsTxt();
+    expect(robots).toContain(`Sitemap: ${SITE_ORIGIN}/sitemap.xml`);
+    expect(robots).toContain(`Agentmap: ${SITE_ORIGIN}${AI_CATALOG.path}`);
+    expect(robots).toContain(`${SITE_ORIGIN}/index.md`);
+    expect(robots).not.toContain("http://");
   });
 
-  it("rewrites trusted discovery hosts to https and keeps the port", () => {
-    expect(requestOrigin(new Request("http://foo.vercel.app:8443/robots.txt"))).toBe(
-      "https://foo.vercel.app:8443",
-    );
-    expect(requestOrigin(new Request("http://VerCel.App/sitemap.xml"))).toBe("https://vercel.app");
-    expect(requestOrigin(new Request("http://x.vercel.app.evil.example/"))).toBe(SITE_ORIGIN);
-  });
-
-  it("answers the build origin when no request origin is bound", () => {
-    expect(pageOrigin()).toBe(SITE_ORIGIN);
-  });
-
-  it("ignores a canonical link and reads the browser location through the allowlist", () => {
-    withBrowser("http://127.0.0.1:3000/page", { href: "https://other.example/home" }, () => {
-      expect(pageOrigin()).toBe("http://127.0.0.1:3000");
-    });
-  });
-
-  it("reads a browser location through the allowlist when the canonical link is missing", () => {
-    withBrowser("http://pr-agent-git-preview.vercel.app/robots.txt", null, () => {
-      expect(pageOrigin()).toBe("https://pr-agent-git-preview.vercel.app");
-    });
-  });
-
-  it("ignores a malformed canonical link and keeps an allowed browser location", () => {
-    withBrowser("http://localhost:8080/", { href: "http://[" }, () => {
-      expect(pageOrigin()).toBe("http://localhost:8080");
-    });
-  });
-
-  it("reads the bound request origin on the server", () => {
-    const origins = new AsyncLocalStorage<string>();
-    bindPageOrigin(origins);
-    try {
-      expect(pageOrigin()).toBe(SITE_ORIGIN);
-      expect(origins.run("http://127.0.0.1:3000", () => pageOrigin())).toBe(
-        "http://127.0.0.1:3000",
-      );
-    } finally {
-      bindPageOrigin({ getStore: () => undefined });
-    }
-  });
-
-  it("threads the rendered origin through the JSON-LD graph", () => {
-    const origin = "https://preview.example";
-    const graphs = jsonLdGraphs(origin);
+  it("builds every JSON-LD URL and id from the site origin", () => {
+    const graphs = jsonLdGraphs();
     const ids = ["software", "website", "organization", "faq", "alternatives"].map(
       (fragment) => `${SITE_ORIGIN}/#${fragment}`,
     );
     expect(graphs.map((node) => node["@id"])).toEqual(ids);
     expect(graphs[0]).toMatchObject({
       "@type": "SoftwareApplication",
-      url: origin,
-      screenshot: `${origin}/og-image.png`,
+      url: SITE_ORIGIN,
+      screenshot: `${SITE_ORIGIN}/og-image.png`,
       codeRepository: "https://github.com/prathamdby/pr-agent",
       alternateName: ["pr-agent", "PR Agent by prathamdby"],
       author: { "@id": ids[2] },
@@ -664,29 +603,80 @@ describe("content revision validators", () => {
     });
     expect(graphs[1]).toMatchObject({
       "@type": "WebSite",
-      url: origin,
+      url: SITE_ORIGIN,
+      inLanguage: "en",
       about: { "@id": ids[0] },
       publisher: { "@id": ids[2] },
       sameAs: ["https://github.com/prathamdby/pr-agent"],
       potentialAction: {
-        target: { urlTemplate: `${origin}/llms?query={search_term_string}` },
+        target: { urlTemplate: `${SITE_ORIGIN}/llms?query={search_term_string}` },
       },
     });
     expect(graphs[2]).toMatchObject({
       "@type": "Organization",
       name: "prathamdby",
       url: "https://github.com/prathamdby",
-      sameAs: [
-        "https://github.com/prathamdby/pr-agent",
-        "https://pr-agent-site.vercel.app",
-        "https://x.com/prathamdby",
-      ],
+      logo: `${SITE_ORIGIN}/apple-touch-icon.png`,
+      sameAs: ["https://github.com/prathamdby/pr-agent", SITE_ORIGIN, "https://x.com/prathamdby"],
     });
+  });
+
+  it("detects not found matches from the router status or flag", () => {
+    expect(isNotFoundMatch([{ status: "notFound" }])).toBe(true);
+    expect(isNotFoundMatch([{ _notFound: true, status: "matched" }])).toBe(true);
+    expect(isNotFoundMatch([{ status: "matched" }])).toBe(false);
+  });
+
+  it("renders indexable head metadata with canonical and manifest links", () => {
+    const { meta, links } = seoHead(false, "/assets/app.css");
+    expect(meta).toEqual(
+      expect.arrayContaining([
+        { title: SEO_TITLE },
+        { property: "og:url", content: `${SITE_ORIGIN}/` },
+        { property: "og:image", content: `${SITE_ORIGIN}/og-image.png` },
+      ]),
+    );
+    const robots = meta.find((entry) => "name" in entry && entry.name === "robots");
+    expect(robots).toMatchObject({ content: expect.stringMatching(/^index, follow/) });
+    expect(links).toEqual(
+      expect.arrayContaining([
+        { rel: "canonical", href: `${SITE_ORIGIN}/` },
+        { rel: "manifest", href: "/site.webmanifest" },
+        { rel: "stylesheet", href: "/assets/app.css" },
+      ]),
+    );
+  });
+
+  it("renders noindex 404 metadata without canonical or og:url", () => {
+    const { meta, links } = seoHead(true, "/assets/app.css");
+    expect(meta).toContainEqual({ name: "robots", content: "noindex, follow" });
+    expect(meta.some((entry) => "property" in entry && entry.property === "og:url")).toBe(false);
+    expect(links.some((entry) => "rel" in entry && entry.rel === "canonical")).toBe(false);
+    expect(links).toContainEqual({ rel: "manifest", href: "/site.webmanifest" });
+  });
+
+  it("serves the web manifest with resolvable icon paths", async () => {
+    const response = siteManifestResponse();
+    expect(response.headers.get("Content-Type")).toBe("application/manifest+json; charset=utf-8");
+    expect(response.headers.get("Cache-Control")).toBe(
+      "public, max-age=86400, stale-while-revalidate=604800",
+    );
+    const manifest = siteManifest();
+    expect(manifest.start_url).toBe("/");
+    expect(manifest.display).toBe("standalone");
+    expect(manifest.icons.map((icon) => icon.src)).toEqual([
+      "/favicon.png",
+      "/apple-touch-icon.png",
+    ]);
+    for (const icon of manifest.icons) {
+      expect(fs.existsSync(path.join(process.cwd(), "site/public", icon.src))).toBe(true);
+    }
+    expect(JSON.parse(await response.text())).toEqual(manifest);
   });
 
   it("publishes the qualified title and updated FAQ in discovery metadata", () => {
     expect(SEO_TITLE).toBe("PR Agent by prathamdby | Self-hosted AI review for GitHub");
-    const faq = jsonLdGraphs(SITE_ORIGIN).find((node) => node["@type"] === "FAQPage");
+    const faq = jsonLdGraphs().find((node) => node["@type"] === "FAQPage");
     expect(faq).toMatchObject({
       mainEntity: expect.arrayContaining([
         {
@@ -717,22 +707,15 @@ describe("content revision validators", () => {
     });
   });
 
-  it("serves https locs to a preview deployment that reports http", async () => {
-    const origin = requestOrigin(new Request("http://pr-agent-git-preview.vercel.app/robots.txt"));
-    expect(origin).toBe("https://pr-agent-git-preview.vercel.app");
-    const sitemap = sitemapResponse({ ifNoneMatch: null, ifModifiedSince: null }, origin);
-    const xml = await sitemap.text();
-    expect(xml).toContain("<loc>https://pr-agent-git-preview.vercel.app/</loc>");
-    expect(xml).not.toContain("<loc>http://");
-  });
-
-  it("serves https robots pointers to a preview deployment that reports http", () => {
-    const origin = requestOrigin(new Request("http://pr-agent-git-preview.vercel.app/robots.txt"));
+  it("takes an explicit origin for sitemap and robots documents", async () => {
+    const origin = "https://preview.example";
+    const xml = await sitemapResponse({ ifNoneMatch: null, ifModifiedSince: null }, origin).text();
+    expect(xml).toContain("<loc>https://preview.example/</loc>");
+    expect(xml).not.toContain(SITE_ORIGIN);
     const body = renderRobotsTxt(origin);
-    expect(body).toContain("Sitemap: https://pr-agent-git-preview.vercel.app/sitemap.xml");
-    expect(body).toContain(`Agentmap: https://pr-agent-git-preview.vercel.app${AI_CATALOG.path}`);
-    expect(body).toContain("https://pr-agent-git-preview.vercel.app/index.md");
-    expect(body).not.toContain("http://");
+    expect(body).toContain("Sitemap: https://preview.example/sitemap.xml");
+    expect(body).toContain(`Agentmap: https://preview.example${AI_CATALOG.path}`);
+    expect(body).not.toContain(SITE_ORIGIN);
   });
 
   it("serves /llms.txt with the committed revision rather than a clock", () => {

@@ -249,6 +249,7 @@ Local metadata audit (AGENT_EVENTS_ENABLED) and PostHog (POSTHOG_PROJECT_TOKEN) 
 
 ## Developer resources
 
+Canonical site origin: https://pr-agent-prathamdby.vercel.app.
 Machine-readable endpoints published by this site. Paths are relative to this file's origin:
 - [/](/): The product page. Serves markdown from this same URL to any client sending Accept: text/markdown, with its fetch example in the programming language named in Accept-Language.
 - [/index.md](/index.md): The landing page as markdown at a fixed URL, for clients that cannot set an Accept header. Accept-Language still picks the fetch example's language.
