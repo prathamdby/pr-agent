@@ -31,21 +31,21 @@
     {
       "src": "/fonts/(.*)",
       "headers": {
-        "cache-control": "public, max-age=86400, stale-while-revalidate=604800"
+        "cache-control": "public, max-age=2592000, stale-while-revalidate=604800"
       },
       "continue": true
     },
     {
       "src": "/screenshots/(.*)",
       "headers": {
-        "cache-control": "public, max-age=604800, stale-while-revalidate=2592000"
+        "cache-control": "public, max-age=2592000, stale-while-revalidate=604800"
       },
       "continue": true
     },
     {
       "src": "/(logo|favicon|apple-touch-icon|og-image)\\.png",
       "headers": {
-        "cache-control": "public, max-age=86400, stale-while-revalidate=604800"
+        "cache-control": "public, max-age=2592000, stale-while-revalidate=604800"
       },
       "continue": true
     },

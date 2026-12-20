@@ -2,13 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
-import { GET as documentGet } from "../api/document.ts";
-import { GET as homeGet } from "../api/home.ts";
-import { GET as indexMdGet } from "../api/index-md.ts";
-import { GET as llmsGet } from "../api/llms.ts";
-import { GET as llmsJsonGet } from "../api/llms-json.ts";
-import { GET as mcpGet, POST as mcpPost } from "../api/mcp.ts";
-import { GET as notFoundGet } from "../api/not-found.ts";
+import { GET as documentGet, HEAD as documentHead } from "../api/document.ts";
+import { GET as homeGet, HEAD as homeHead } from "../api/home.ts";
+import { GET as indexMdGet, HEAD as indexMdHead } from "../api/index-md.ts";
+import { GET as llmsGet, HEAD as llmsHead } from "../api/llms.ts";
+import { GET as llmsJsonGet, HEAD as llmsJsonHead } from "../api/llms-json.ts";
+import { GET as mcpGet, HEAD as mcpHead, POST as mcpPost } from "../api/mcp.ts";
+import { GET as notFoundGet, HEAD as notFoundHead } from "../api/not-found.ts";
 import { renderLlmsTxt } from "../lib/llmsKnowledge.ts";
 import { revisionHashes, stableDocumentBodies } from "../lib/contentRevisionCheck.ts";
 import { renderSiteHealth } from "../lib/agentDiscovery.ts";
@@ -271,6 +271,61 @@ describe("Vercel API handlers", () => {
     const body: unknown = await json.json();
     if (!isRecord(body)) throw new Error("Expected JSON object");
     expect(body).toHaveProperty("query");
+  });
+
+  it("answers HEAD with GET status and headers and no body", async () => {
+    const homeRequest = new Request("https://example.test/", {
+      headers: { Accept: "text/html" },
+    });
+    const homeGetResponse = homeGet(homeRequest);
+    const homeHeadResponse = await homeHead(homeRequest);
+    expect(homeHeadResponse.status).toBe(homeGetResponse.status);
+    expect(homeHeadResponse.headers.get("content-type")).toBe(
+      homeGetResponse.headers.get("content-type"),
+    );
+    expect(homeHeadResponse.headers.get("cache-control")).toBe(
+      homeGetResponse.headers.get("cache-control"),
+    );
+    expect(homeHeadResponse.headers.get("link")).toBe(homeGetResponse.headers.get("link"));
+    expect(await homeHeadResponse.text()).toBe("");
+
+    for (const [doc, type] of [
+      ["robots", "text/plain"],
+      ["sitemap", "application/xml"],
+    ] as const) {
+      const response = await documentHead(
+        new Request(`https://example.test/api/document?doc=${doc}`),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type") ?? "").toContain(type);
+      expect(await response.text()).toBe("");
+    }
+
+    const markdown = await indexMdHead(new Request("https://example.test/index.md"));
+    expect(markdown.status).toBe(200);
+    expect(markdown.headers.get("content-type")).toContain("text/markdown");
+    expect(await markdown.text()).toBe("");
+
+    const llms = await llmsHead(new Request("https://example.test/llms"));
+    expect(llms.status).toBe(200);
+    expect(await llms.text()).toBe("");
+
+    const llmsJson = await llmsJsonHead(new Request("https://example.test/llms/json"));
+    expect(llmsJson.status).toBe(200);
+    expect(await llmsJson.text()).toBe("");
+
+    const missing = await notFoundHead(
+      new Request("https://example.test/api/not-found?path=missing", {
+        headers: { Accept: "text/html" },
+      }),
+    );
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("content-type")).toContain("text/html");
+    expect(await missing.text()).toBe("");
+
+    const mcp = mcpHead();
+    expect(mcp.status).toBe(405);
+    expect(mcp.headers.get("allow")).toBe("POST");
   });
 
   it("serves GET 405 and POST JSON-RPC on /mcp", async () => {

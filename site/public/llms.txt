@@ -273,7 +273,7 @@ Machine documents /llms.txt, /sitemap.xml, /openapi.json, and /agents.md, and th
 Both landing Markdown responses link to / as canonical. /index.md remains discoverable but is not a sitemap entry.
 Both pick the language of the page's fetch example from Accept-Language, for example en-us, python. Served languages are typescript, javascript, python, go, java, ruby, bash. HTML / varies on Accept only.
 A PR Agent deployment exposes POST /webhooks, GET /health, and GET /ready on the operator's host. This site's GET /health only checks that the landing site is serving. It does not report a deployment.
-robots.txt sets Content-Signal: ai-train=no, search=yes, ai-input=yes. Agents may use this site as input. It is not offered for model training. Search crawlers may index it.
+robots.txt records Content-Signal: ai-train=no, search=yes, ai-input=yes and the Agentmap pointer as comments, so strict robots.txt validators accept the standard directives. Agents may use this site as input. It is not offered for model training. Search crawlers may index it.
 POST /mcp is a read-only MCP server with tools query_pr_agent and list_site_resources. No token. Its card is /.well-known/mcp/server-card.json. The landing page also registers those tools, plus open_section, through the WebMCP API.
 /auth.md says these endpoints are public. This origin is not an OAuth authorization server and does not publish protected-resource metadata, because nothing here requires a bearer token.
 DNS for AI Discovery is not in this repository. The operator's DNS host publishes ServiceMode HTTPS records at _index._agents.<domain> and _mcp._agents.<domain>, with alpn=h2 and port=443, targeting this site, and signs that zone with DNSSEC.

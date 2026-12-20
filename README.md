@@ -389,7 +389,7 @@ One root `package-lock.json` covers the backend. Use `npm ci --workspaces=false`
 
 More scripts and edge cases: [docs/operations.md](docs/operations.md#development).
 
-The hosted site is <https://pr-agent-prathamdby.vercel.app>. The marketing site under `site/` is a standalone Bun package (`pr-agent-landing`). It is not required to run the bot. `SITE_ORIGIN` in [`site/lib/site.ts`](site/lib/site.ts) owns the origin; canonical links, social metadata, JSON-LD, `robots.txt`, `sitemap.xml`, and agent document links derive from it. Agents should read `/llms.txt` or `/agents.md`, query `GET /llms?query=` / `GET /llms/json?query=`, and can fetch the page as markdown from `/index.md` or by sending `Accept: text/markdown` to `/`. Every endpoint is described in `/openapi.json`.
+The hosted site is <https://pr-agent-prathamdby.vercel.app>. The marketing site under `site/` is a standalone Bun package (`pr-agent-landing`). It is not required to run the bot. `SITE_ORIGIN` in [`site/lib/site.ts`](site/lib/site.ts) owns the origin; canonical links, social metadata, JSON-LD, `robots.txt`, `sitemap.xml`, and agent document links derive from it. Agents should read `/llms.txt` or `/agents.md`, query `GET /llms?query=` / `GET /llms/json?query=`, and can fetch the page as markdown from `/index.md` or by sending `Accept: text/markdown` to `/`. Every endpoint is described in `/openapi.json`. The site answers `HEAD` on its HTML and document routes, keeps only standard directives active in `robots.txt` with `Content-Signal` and `Agentmap` recorded as comments, and serves long-lived caches for hashed assets, fonts, screenshots, and brand icons.
 
 </details>
 

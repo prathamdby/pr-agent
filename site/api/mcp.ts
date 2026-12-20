@@ -7,3 +7,7 @@ export function POST(request: Request) {
 export function GET() {
   return mcpMethodNotAllowed();
 }
+
+export function HEAD() {
+  return mcpMethodNotAllowed();
+}

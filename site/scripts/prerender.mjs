@@ -87,7 +87,7 @@ function renderDocument({ appHtml, notFound, entryScript, preloadScripts, css })
   const monoPreload = notFound
     ? ""
     : `<link rel="preload" href="/fonts/GeistMono-Variable.woff2" as="font" type="font/woff2" crossorigin="anonymous" fetchpriority="low"/>`;
-  return `<!doctype html><html lang="en" class="scroll-root"><head>${stylesheetLinks}${metaTags}${linkTags}${monoPreload}<script>${renderThemeScript()}</script><script>${ANALYTICS_SCRIPT}</script></head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script>${preloadLinks}<script type="module" crossorigin async fetchpriority="low" src="${entryScript}"></script></body></html>`;
+  return `<!doctype html><html lang="en" class="scroll-root"><head>${metaTags}${stylesheetLinks}${linkTags}${monoPreload}<script>${renderThemeScript()}</script><script>${ANALYTICS_SCRIPT}</script></head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script>${preloadLinks}<script type="module" crossorigin async fetchpriority="low" src="${entryScript}"></script></body></html>`;
 }
 
 const { renderApp } = await import(path.join(siteDir, ".ssr", "entry-server.js"));

@@ -584,6 +584,12 @@ describe("content revision validators", () => {
     expect(robots).toContain(`Agentmap: ${SITE_ORIGIN}${AI_CATALOG.path}`);
     expect(robots).toContain(`${SITE_ORIGIN}/index.md`);
     expect(robots).not.toContain("http://");
+    const directives = robots
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"))
+      .map((line) => line.split(":", 1)[0]?.toLowerCase());
+    expect(directives).toEqual(["user-agent", "allow", "sitemap"]);
   });
 
   it("builds every JSON-LD URL and id from the site origin", () => {
