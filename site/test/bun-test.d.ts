@@ -17,7 +17,7 @@ declare module "bun:test" {
     toMatch(expected: RegExp | string): void;
   }
   export function describe(name: string, fn: Fn): void;
-  export function it(name: string, fn: Fn): void;
+  export function it(name: string, fn: Fn, timeout?: number): void;
   export function afterAll(fn: Fn): void;
   export function expect<T>(value: T): Matchers<T>;
   export const mock: {

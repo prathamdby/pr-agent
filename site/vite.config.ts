@@ -27,7 +27,7 @@ export default defineConfig(({ isSsrBuild }) => {
     }),
     stylex.vite({
       runtimeInjection: false,
-      devMode: "off",
+      devMode: "full",
       useCSSLayers: true,
     }),
     react(),
