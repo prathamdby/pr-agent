@@ -548,7 +548,7 @@ describe("Vercel API handlers", () => {
       const output = `${result.stdout}\n${result.stderr}`;
       expect(result.status).toBe(1);
       expect(output).toContain("no-floating-promises");
-      expect(output).toContain("Promise<number>");
+      expect(output).toContain("Promises must be awaited");
     } finally {
       fs.rmSync(fixture, { force: true });
     }
