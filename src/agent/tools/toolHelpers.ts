@@ -2,7 +2,7 @@ import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import { toJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 import { AppError } from "../../errors/appError.ts";
-import { logDebug } from "../../evlog.ts";
+import { logInfo, logWarn } from "../../evlog.ts";
 import { recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
 import { formatValidationIssues } from "../../util/formatValidationIssues.ts";
 import { isPlainObject, isRecord } from "../../util/typeGuards.ts";
@@ -207,10 +207,15 @@ export function parseToolInput<TSchema extends v.GenericSchema>(
   if (repairs.length === 0) {
     return { ok: false, error: formatValidationIssues(first.issues, title), issues: first.issues };
   }
-  logDebug("tool_input_repaired", { tool: opts.toolName, repairs });
+  logInfo("tool_input_repaired", { tool: opts.toolName, repairs });
   recordReviewMetric({ kind: "tool_input_repaired", tool: opts.toolName, repairs });
   const second = v.safeParse(schema, candidate);
   if (!second.success) {
+    logWarn("tool_input_repair_failed", {
+      tool: opts.toolName,
+      repairs,
+      issueCount: second.issues.length,
+    });
     return {
       ok: false,
       error: formatValidationIssues(second.issues, title),

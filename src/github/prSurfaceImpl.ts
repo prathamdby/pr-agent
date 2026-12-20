@@ -13,8 +13,12 @@ import {
   listLegacyCommitStatusesForHeadDetailed,
 } from "./ciStatus.ts";
 import { fetchPullRequestFiles, type PullRequestForFileList } from "./listPullRequestFiles.ts";
-import { isDuplicateCheckRunCreationError } from "./githubErrors.ts";
-import { httpStatus } from "./githubErrors.ts";
+import {
+  classifyGithubError,
+  githubErrorMessage,
+  httpStatus,
+  isDuplicateCheckRunCreationError,
+} from "./githubErrors.ts";
 import {
   createPullRequestReviewWithComments,
   createReviewCheckRun,
@@ -852,7 +856,20 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
           email: data.email ?? null,
           type: data.type,
         };
-      } catch {
+      } catch (error) {
+        const status = httpStatus(error);
+        const errorKind = classifyGithubError(error);
+        const meta = {
+          owner,
+          repo,
+          prNumber,
+          userId,
+          errorKind,
+          ...(status != null ? { httpStatus: status } : {}),
+          message: sanitizeLogMessage(githubErrorMessage(error)),
+        };
+        if (errorKind === "not_found") logDebug("github_user_lookup_failed", meta);
+        else logWarn("github_user_lookup_failed", meta);
         return null;
       }
     },

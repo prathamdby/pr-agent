@@ -115,17 +115,27 @@ describe("parseToolInput", () => {
   });
 
   it("returns the re-parse issue list when a repair is not enough", () => {
-    const logDebug = vi.spyOn(evlog, "logDebug").mockImplementation(() => undefined);
-    const result = parseToolInput(schema, { path: "a", tags: '["x",5]' }, { toolName: "t" });
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.error).toContain("tags.1");
+    const logInfo = vi.spyOn(evlog, "logInfo").mockImplementation(() => undefined);
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    try {
+      const result = parseToolInput(schema, { path: "a", tags: '["x",5]' }, { toolName: "t" });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain("tags.1");
+      }
+      expect(logInfo).toHaveBeenCalledWith("tool_input_repaired", {
+        tool: "t",
+        repairs: ["stringified_json_array"],
+      });
+      expect(logWarn).toHaveBeenCalledWith("tool_input_repair_failed", {
+        tool: "t",
+        repairs: ["stringified_json_array"],
+        issueCount: 1,
+      });
+    } finally {
+      logInfo.mockRestore();
+      logWarn.mockRestore();
     }
-    expect(logDebug).toHaveBeenCalledWith("tool_input_repaired", {
-      tool: "t",
-      repairs: ["stringified_json_array"],
-    });
-    logDebug.mockRestore();
   });
 
   it("returns the first issue list when no repair applies", () => {
@@ -138,13 +148,16 @@ describe("parseToolInput", () => {
   });
 
   it("logs every applied repair with tool name and repair kinds", () => {
-    const logDebug = vi.spyOn(evlog, "logDebug").mockImplementation(() => undefined);
-    parseToolInput(schema, { path: "a", count: null, tags: "bug" }, { toolName: "editTool" });
-    expect(logDebug).toHaveBeenCalledWith("tool_input_repaired", {
-      tool: "editTool",
-      repairs: expect.arrayContaining(["null_optional_dropped", "string_wrapped_as_array"]),
-    });
-    logDebug.mockRestore();
+    const logInfo = vi.spyOn(evlog, "logInfo").mockImplementation(() => undefined);
+    try {
+      parseToolInput(schema, { path: "a", count: null, tags: "bug" }, { toolName: "editTool" });
+      expect(logInfo).toHaveBeenCalledWith("tool_input_repaired", {
+        tool: "editTool",
+        repairs: expect.arrayContaining(["null_optional_dropped", "string_wrapped_as_array"]),
+      });
+    } finally {
+      logInfo.mockRestore();
+    }
   });
 
   it("does not mutate the caller's arguments while repairing", () => {

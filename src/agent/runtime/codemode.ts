@@ -8,8 +8,10 @@ import {
   type CodemodeTool,
 } from "@earendil-works/pi-codemode";
 import { AppError, errorMessage } from "../../errors/appError.ts";
+import { logWarn } from "../../evlog.ts";
 import { wrapUntrustedEvidence } from "../../prompts/shared.ts";
 import { isToolFeedbackError, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import { CODEMODE_NESTED_WARN_AT } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { combineAbortSignals, type AgentRunnerToolExecutor } from "../providers.ts";
 
@@ -250,6 +252,12 @@ function acquireWorkerSlot(signal: AbortSignal | undefined): Promise<WorkerSlot>
       settled = true;
       removeWaiter();
       cleanup();
+      logWarn("codemode_worker_wait_timeout", {
+        activeWorkers: activeCodemodeWorkers,
+        maxWorkers: CODEMODE_MAX_WORKERS,
+        queueDepth: workerWaitQueue.length,
+        waitTimeoutMs: CODEMODE_WORKER_WAIT_MS,
+      });
       reject(
         new AppError({
           domain: "tool",
@@ -270,6 +278,12 @@ function acquireWorkerSlot(signal: AbortSignal | undefined): Promise<WorkerSlot>
       },
     };
     workerWaitQueue.push(waiter);
+    logWarn("codemode_worker_wait_queued", {
+      activeWorkers: activeCodemodeWorkers,
+      maxWorkers: CODEMODE_MAX_WORKERS,
+      queueDepth: workerWaitQueue.length,
+      waitTimeoutMs: CODEMODE_WORKER_WAIT_MS,
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -281,7 +295,12 @@ function asToolArgs(value: unknown): Record<string, unknown> {
 function safeRecordMetric(event: Parameters<typeof recordReviewMetric>[0]) {
   try {
     recordReviewMetric(event);
-  } catch {}
+  } catch (error) {
+    logWarn("review_metric_record_failed", {
+      metricKind: event.kind,
+      message: errorMessage(error),
+    });
+  }
 }
 
 function serializeJson(value: unknown): string {
@@ -439,6 +458,7 @@ export function createCodemodeAgentTool(params: {
       const hostCalls: CodemodeHostCallRecord[] = [];
       const pendingCommits = new Map<string, () => void>();
       let nestedCallCount = 0;
+      let nestedWarned = false;
 
       const sandboxTools: CodemodeTool[] = eligible.map((tool) => {
         const executor = params.executors[tool.name];
@@ -452,7 +472,25 @@ export function createCodemodeAgentTool(params: {
           execute: async (nestedArgs, toolCtx) => {
             nestedCallCount += 1;
             const callSeq = nestedCallCount;
+            if (
+              !nestedWarned &&
+              callSeq >= CODEMODE_NESTED_WARN_AT &&
+              callSeq <= CODEMODE_MAX_NESTED_CALLS
+            ) {
+              nestedWarned = true;
+              logWarn("codemode_nested_calls_high", {
+                nestedCallCount: callSeq,
+                maxNestedCalls: CODEMODE_MAX_NESTED_CALLS,
+                utilizationPct: Math.round((callSeq / CODEMODE_MAX_NESTED_CALLS) * 100),
+                tool: tool.name,
+              });
+            }
             if (callSeq > CODEMODE_MAX_NESTED_CALLS) {
+              logWarn("codemode_nested_calls_limit_exceeded", {
+                nestedCallCount: callSeq,
+                maxNestedCalls: CODEMODE_MAX_NESTED_CALLS,
+                tool: tool.name,
+              });
               throw new Error(
                 `Codemode nested call limit (${CODEMODE_MAX_NESTED_CALLS}) exceeded; narrow the loop or split across turns.`,
               );
@@ -528,6 +566,7 @@ export function createCodemodeAgentTool(params: {
                 ...(isToolFeedbackError(error) ? { feedback: true } : {}),
                 durationMs,
                 errorMessage: msg,
+                error,
               });
               throw error;
             }
@@ -601,11 +640,16 @@ export function createCodemodeAgentTool(params: {
           ...(isToolFeedbackError(error) ? { feedback: true } : {}),
           durationMs: Date.now() - startedAt,
           errorMessage: errorMessage(error),
+          error,
         });
         throw error;
       } finally {
         activeSandboxes.delete(sandbox);
-        await sandbox.close().catch(() => undefined);
+        await sandbox.close().catch((error: unknown) => {
+          logWarn("codemode_sandbox_close_failed", {
+            message: errorMessage(error),
+          });
+        });
         if (!slotOwnership.transferred) slot.release();
       }
     },

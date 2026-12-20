@@ -10,6 +10,7 @@ import {
   type GithubErrorKind,
 } from "../github/githubErrors.ts";
 import { allowlistedHttpStatus, httpStatus } from "../github/githubErrors.ts";
+import { logWarn } from "../evlog.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
 import { isAppError, type AppError, type AppErrorDomain, type AppErrorKind } from "./appError.ts";
 
@@ -143,7 +144,17 @@ function classifyChain(error: unknown): { domain: FailureDomain; kind: Classifie
     if (gitKind != null) return { domain: "internal", kind: gitKind };
     if (node.domain === "provider")
       return { domain: "provider", kind: classifyProviderError(node) };
-    if (node.domain === "github") return { domain: "github", kind: classifyGithubError(node) };
+    if (node.domain === "github") {
+      const kind = classifyGithubError(node);
+      if (kind !== "unknown") return { domain: "github", kind };
+      const idx = nodes.indexOf(node);
+      for (const inner of nodes.slice(idx + 1)) {
+        if (isAppError(inner) && inner.domain !== "github") continue;
+        const innerKind = classifyGithubError(inner);
+        if (innerKind !== "unknown") return { domain: "github", kind: innerKind };
+      }
+      return { domain: "github", kind };
+    }
     const ik = internalKind(node);
     if (node.domain === "operation_intent" && ik != null) return { domain: "internal", kind: ik };
   }
@@ -156,11 +167,34 @@ function classifyChain(error: unknown): { domain: FailureDomain; kind: Classifie
   for (const node of nodes) {
     const kind = classifyProviderError(node);
     if (kind !== "unknown") return { domain: isAppError(node) ? "internal" : "provider", kind };
+    if (
+      isAppError(node) &&
+      (node.code === "review.orchestrator_send_failed" ||
+        node.code === "runtime.session_send_failed")
+    ) {
+      const textKind = classifyProviderError(rawMessage(node));
+      if (textKind !== "unknown") return { domain: "provider", kind: textKind };
+    }
   }
   const appError = nodes.find(isAppError);
   return appError != null
     ? { domain: "internal", kind: internalKind(appError) ?? "unknown" }
     : { domain: "unknown", kind: "unknown" };
+}
+
+function nodeHttpStatus(node: unknown): number | undefined {
+  const direct = httpStatus(node);
+  if (direct != null) return allowlistedHttpStatus(direct);
+  if (isAppError(node)) {
+    const ctxStatus =
+      typeof node.context.httpStatus === "number"
+        ? node.context.httpStatus
+        : typeof node.context.status === "number"
+          ? node.context.status
+          : undefined;
+    return allowlistedHttpStatus(ctxStatus);
+  }
+  return undefined;
 }
 
 function finalize(
@@ -178,13 +212,21 @@ function finalize(
   if (failureDomain === "github") {
     for (const node of nodes) {
       if (!looksLikeGithubError(node)) continue;
-      const status = allowlistedHttpStatus(httpStatus(node));
+      const status = nodeHttpStatus(node);
       const requestPath = githubRequestPath(node);
       if (status != null || requestPath != null) {
         http = {
           ...(status != null ? { httpStatus: status } : {}),
           ...(requestPath != null ? { requestPath } : {}),
         };
+        break;
+      }
+    }
+  } else if (failureDomain === "provider") {
+    for (const node of nodes) {
+      const status = nodeHttpStatus(node);
+      if (status != null) {
+        http = { httpStatus: status };
         break;
       }
     }
@@ -234,7 +276,10 @@ export function classifyFailure(error: unknown, hints?: ClassifyFailureHints): C
 }
 
 export function posthogSafePhase(phase: string | undefined): string | undefined {
-  return phase != null && POSTHOG_SAFE_PHASES.has(phase) ? phase : undefined;
+  if (phase == null || phase.length === 0) return undefined;
+  if (POSTHOG_SAFE_PHASES.has(phase)) return phase;
+  logWarn("posthog_unlisted_phase", { phase: sanitizeLogMessage(phase) });
+  return undefined;
 }
 
 export function classifiedFailureLogFields(f: ClassifiedFailure): Record<string, unknown> {

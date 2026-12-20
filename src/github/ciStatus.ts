@@ -6,7 +6,7 @@ import {
 } from "../settings/index.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import { installationOctokit, paginateOctokitPagesWithMeta, stopPaginatedPage } from "./appAuth.ts";
-import { classifyGithubError } from "./githubErrors.ts";
+import { classifyGithubError, isGithubRateLimitError } from "./githubErrors.ts";
 import {
   isConfirmedCapabilityDenial,
   type ReviewCapabilityPolicy,
@@ -182,7 +182,7 @@ export async function readCiStatusSources(params: {
         await params.capabilityPolicy?.deny(operation);
         return { items: [], source: { access: "denied", complete: false } };
       }
-      if (classifyGithubError(error) === "rate_limit") throw error;
+      if (isGithubRateLimitError(error)) throw error;
       return { items: [], source: { access: "unknown", complete: false } };
     }
   };

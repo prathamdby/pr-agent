@@ -1,8 +1,14 @@
 import { logWarn } from "../evlog.ts";
+import { sanitizeLogMessage } from "../security/redact.ts";
 import { MAX_REVIEW_THREAD_PAGES } from "../settings/index.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import { installationOctokit } from "./appAuth.ts";
-import { classifyGithubError } from "./githubErrors.ts";
+import {
+  classifyGithubError,
+  githubErrorMessage,
+  httpStatus,
+  isGithubRateLimitError,
+} from "./githubErrors.ts";
 import { AppError } from "../errors/appError.ts";
 
 export type ReviewThreadResolution = {
@@ -269,7 +275,15 @@ async function hydrateRemainingThreadComments(
         threadId: parsed.snapshot.threadNodeId,
         cursor,
       });
-    } catch {
+    } catch (error) {
+      const status = httpStatus(error);
+      logWarn("review_thread_comments_pagination_failed", {
+        threadNodeId: parsed.snapshot.threadNodeId,
+        page: pages,
+        errorKind: classifyGithubError(error),
+        ...(status != null ? { httpStatus: status } : {}),
+        message: sanitizeLogMessage(githubErrorMessage(error)),
+      });
       break;
     }
     const node = isRecord(response) ? response.node : undefined;
@@ -513,7 +527,7 @@ export async function resolveReviewThread(
 }
 
 function throwResolutionDenial(response: unknown, threadNodeId: string) {
-  if (!isRecord(response) || classifyGithubError(response) === "rate_limit") return;
+  if (!isRecord(response) || isGithubRateLimitError(response)) return;
   const errors = response.errors;
   const data = Object.hasOwn(response, "data") ? response.data : response;
   if (data != null && (!isRecord(data) || data.resolveReviewThread != null)) return;

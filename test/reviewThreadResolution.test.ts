@@ -358,4 +358,59 @@ describe("review thread resolution", () => {
 
     expect(result.threads[0]?.commentsComplete).toBe(false);
   });
+
+  it("logs a warning when paginating remaining thread comments fails", async () => {
+    mocks.graphql
+      .mockResolvedValueOnce(
+        page({
+          nodes: [
+            {
+              id: "node-fail-page",
+              isResolved: false,
+              comments: {
+                totalCount: 102,
+                pageInfo: { hasNextPage: true, endCursor: "comment-c1" },
+                nodes: [{ fullDatabaseId: 3001, author: { login: "bot" }, body: "root" }],
+              },
+            },
+          ],
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Bad Gateway"), {
+          status: 502,
+        }),
+      );
+
+    const result = await listReviewThreadResolution("tok", "o", "r", 1);
+
+    expect(result.threads[0]?.commentsComplete).toBe(false);
+    expect(mocks.logWarn).toHaveBeenCalledWith(
+      "review_thread_comments_pagination_failed",
+      expect.objectContaining({
+        threadNodeId: "node-fail-page",
+        page: 1,
+        errorKind: "server_error",
+        httpStatus: 502,
+      }),
+    );
+  });
+
+  it("does not misclassify secondary rate limit responses as permission denials", async () => {
+    mocks.graphql.mockResolvedValueOnce({
+      message: "You have exceeded a secondary rate limit",
+      status: 403,
+      data: { resolveReviewThread: null },
+      errors: [
+        {
+          type: "FORBIDDEN",
+          path: ["resolveReviewThread"],
+        },
+      ],
+    });
+
+    await expect(resolveReviewThread("tok", "PRRT_99")).rejects.toThrow(
+      "GitHub did not confirm review-thread resolution",
+    );
+  });
 });

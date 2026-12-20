@@ -535,6 +535,7 @@ export function createVerificationWorkExecution({
               outcome: "degraded",
               inventoryNarrowed: publishNarrowed,
               durableDegradation: primaryReason,
+              durableDegradations: reasons,
               ...objectionFields,
             },
           };

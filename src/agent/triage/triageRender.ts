@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { TriageScope } from "../../agentWork/types.ts";
-import { errorMessage } from "../../errors/appError.ts";
+import { errorCode, errorMessage } from "../../errors/appError.ts";
+import { logWarn } from "../../evlog.ts";
 import { escapeTableCellContent, renderTableCode } from "../../github/markdownFormat.ts";
 import type { WritablePrCheckout } from "../../prWorkspace/writablePrCheckout.ts";
 import type { CiRollup } from "../../review/ci.ts";
@@ -303,7 +304,14 @@ export async function replayPreviewHunks(params: {
     } catch (error) {
       try {
         await resetUncommitted(params.checkout.dir);
-      } catch {}
+      } catch (resetError) {
+        const code = errorCode(resetError);
+        logWarn("triage_preview_reset_failed", {
+          threadRootCommentId: hunk.threadRootCommentId,
+          errorMessage: errorMessage(resetError),
+          ...(code !== undefined ? { errorCode: code } : {}),
+        });
+      }
       commitErrors.push({
         threadRootCommentId: hunk.threadRootCommentId,
         error: errorMessage(error),

@@ -12,10 +12,12 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AppError } from "../errors/appError.ts";
+import { AppError, errorCode, errorMessage } from "../errors/appError.ts";
+import { logDebug, logWarn } from "../evlog.ts";
 import {
   LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS,
   LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY,
+  WORKSPACE_FREE_SPACE_WARN_HEADROOM_RATIO,
 } from "../settings/index.ts";
 import { isPlainObject } from "../util/typeGuards.ts";
 
@@ -198,12 +200,24 @@ export function assertGitRepoPart(value: string, field: string) {
 
 export async function ensureWorkspaceFreeSpace(dir: string, minBytes: number, message: string) {
   const fs = await statfs(dir);
-  if (BigInt(fs.bavail) * BigInt(fs.bsize) < BigInt(minBytes)) {
+  const availableBytes = BigInt(fs.bavail) * BigInt(fs.bsize);
+  const requiredBytes = BigInt(minBytes);
+  if (availableBytes < requiredBytes) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "insufficient_free_space",
       message,
       context: { minBytes },
+    });
+  }
+  const warnHeadroomBytes =
+    requiredBytes +
+    (requiredBytes * BigInt(Math.round(WORKSPACE_FREE_SPACE_WARN_HEADROOM_RATIO * 100))) / 100n;
+  if (availableBytes < warnHeadroomBytes) {
+    logWarn("workspace_free_space_low", {
+      dir,
+      availableBytes: Number(availableBytes),
+      minBytes,
     });
   }
 }
@@ -220,6 +234,7 @@ export async function ensureWorkspaceFreeSpaceAfterSweep(
     if (!(error instanceof AppError && error.code === "pr_workspace.insufficient_free_space")) {
       throw error;
     }
+    logWarn("workspace_free_space_sweep_triggered", { dir, minBytes });
     await sweep();
     await ensureWorkspaceFreeSpace(dir, minBytes, message);
   }
@@ -317,6 +332,15 @@ export async function allocateWorkspaceResource(params: {
   let credentials: GitCredentialFiles | undefined;
 
   const isReleased = () => released;
+  const logCleanupError = (step: string, error: unknown) => {
+    const code = errorCode(error);
+    logDebug("workspace_cleanup_failed", {
+      rootDir,
+      step,
+      message: errorMessage(error),
+      ...(code != null ? { errorCode: code } : {}),
+    });
+  };
   const writeHeartbeat = async () => {
     if (isReleased()) return;
     const target = ownerMarkerPath(rootDir);
@@ -325,7 +349,11 @@ export async function allocateWorkspaceResource(params: {
       mode: 0o600,
     });
     await rename(temp, target);
-    if (isReleased()) await rm(target, { force: true }).catch(() => undefined);
+    if (isReleased()) {
+      await rm(target, { force: true }).catch((error: unknown) => {
+        logCleanupError("owner_marker_post_release", error);
+      });
+    }
   };
 
   const release = async () => {
@@ -334,21 +362,38 @@ export async function allocateWorkspaceResource(params: {
     if (heartbeat) clearInterval(heartbeat);
     heartbeat = null;
     liveWorkspaceRoots.delete(rootDir);
-    await rm(ownerMarkerPath(rootDir), { force: true }).catch(() => undefined);
+    await rm(ownerMarkerPath(rootDir), { force: true }).catch((error: unknown) => {
+      logCleanupError("owner_marker", error);
+    });
     if (credentials) {
-      await credentials.cleanup().catch(() => undefined);
+      await credentials.cleanup().catch((error: unknown) => {
+        logCleanupError("credentials", error);
+      });
     } else {
-      await rm(join(rootDir, GIT_ASKPASS_NAME), { force: true }).catch(() => undefined);
-      await rm(join(rootDir, GIT_TOKEN_FILE_NAME), { force: true }).catch(() => undefined);
+      await rm(join(rootDir, GIT_ASKPASS_NAME), { force: true }).catch((error: unknown) => {
+        logCleanupError("askpass", error);
+      });
+      await rm(join(rootDir, GIT_TOKEN_FILE_NAME), { force: true }).catch((error: unknown) => {
+        logCleanupError("token_file", error);
+      });
     }
-    await removeRoot(rootDir).catch(() => undefined);
+    await removeRoot(rootDir).catch((error: unknown) => {
+      logCleanupError("remove_root", error);
+    });
   };
 
   try {
     await writeHeartbeat();
     liveWorkspaceRoots.add(rootDir);
     heartbeat = setInterval(() => {
-      void writeHeartbeat().catch(() => undefined);
+      void writeHeartbeat().catch((error: unknown) => {
+        const code = errorCode(error);
+        logWarn("workspace_owner_heartbeat_failed", {
+          rootDir,
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+      });
     }, heartbeatIntervalMs);
     heartbeat.unref();
     credentials = await createCredentials(rootDir, params.installationToken);
@@ -382,11 +427,28 @@ export async function sweepStaleOwnedWorkspaces(
     if (liveWorkspaceRoots.has(full)) continue;
     const entryStat = await statIfPresent(full);
     if (!entryStat || nowMs - entryStat.mtimeMs <= staleAgeMs) continue;
-    const marker = await readOwnerMarker(full).catch(() => null);
+    const readMarker = () =>
+      readOwnerMarker(full).catch((error: unknown) => {
+        const code = errorCode(error);
+        logDebug("workspace_stale_sweep_marker_read_failed", {
+          rootDir: full,
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+        return null;
+      });
+    const marker = await readMarker();
     if (isLiveOwner(marker, nowMs, staleAgeMs, isPidAlive)) continue;
-    const latest = await readOwnerMarker(full).catch(() => null);
+    const latest = await readMarker();
     if (liveWorkspaceRoots.has(full) || isLiveOwner(latest, nowMs, staleAgeMs, isPidAlive))
       continue;
-    await removeWorkspaceRoot(full).catch(() => undefined);
+    await removeWorkspaceRoot(full).catch((error: unknown) => {
+      const code = errorCode(error);
+      logDebug("workspace_stale_sweep_remove_failed", {
+        rootDir: full,
+        message: errorMessage(error),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    });
   }
 }

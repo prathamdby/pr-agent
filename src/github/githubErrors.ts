@@ -9,6 +9,10 @@ export type GithubErrorKind =
   | "not_found"
   | "validation"
   | "rate_limit"
+  | "secondary_rate_limit"
+  | "server_error"
+  | "timeout"
+  | "network"
   | "unknown";
 
 export type LineResolutionPublishErrorHint = { path?: string; line?: number };
@@ -141,10 +145,54 @@ export function isSelfPullRequestReviewEventRejection(error: unknown): boolean {
   });
 }
 
+const TIMEOUT_ERROR_CODES = new Set([
+  "etimedout",
+  "esockettimedout",
+  "und_err_connect_timeout",
+  "und_err_headers_timeout",
+  "und_err_body_timeout",
+]);
+
+const NETWORK_ERROR_CODES = new Set([
+  "econnreset",
+  "econnrefused",
+  "enotfound",
+  "eai_again",
+  "epipe",
+  "ehostunreach",
+  "enetunreach",
+  "err_socket_closed",
+]);
+
+function errorCodes(error: unknown): string[] {
+  const codes: string[] = [];
+  for (const node of errorChain(error)) {
+    if (isObj(node) && typeof node.code === "string" && node.code.length > 0) {
+      codes.push(node.code.toLowerCase());
+    }
+  }
+  return codes;
+}
+
+function errorNames(error: unknown): string[] {
+  const names: string[] = [];
+  for (const node of errorChain(error)) {
+    if (node instanceof Error && node.name.length > 0) {
+      names.push(node.name.toLowerCase());
+    } else if (isObj(node) && typeof node.name === "string" && node.name.length > 0) {
+      names.push(node.name.toLowerCase());
+    }
+  }
+  return names;
+}
+
 function errorText(error: unknown): string {
-  return (
-    error instanceof Error ? `${error.name} ${error.message}` : githubErrorMessage(error)
-  ).toLowerCase();
+  const base =
+    error instanceof Error ? `${error.name} ${error.message}` : githubErrorMessage(error);
+  const resp = isObj(error) && isObj(error.response) ? error.response : undefined;
+  const data = resp && isObj(resp.data) ? resp.data : undefined;
+  const dataMessage = typeof data?.message === "string" ? data.message : "";
+  return `${base} ${dataMessage}`.toLowerCase();
 }
 
 export function classifyGithubError(error: unknown): GithubErrorKind {
@@ -157,7 +205,10 @@ export function classifyGithubError(error: unknown): GithubErrorKind {
   }
   const text = errorText(error);
   const status = httpStatus(error);
-  if (/api rate limit|secondary rate|abuse detection|\b429\b/.test(text) || status === 429) {
+  if (/secondary rate|abuse detection|exceeded a secondary rate limit/.test(text)) {
+    return "secondary_rate_limit";
+  }
+  if (/api rate limit|\brate limit\b|\b429\b/.test(text) || status === 429) {
     return "rate_limit";
   }
   if (
@@ -174,7 +225,37 @@ export function classifyGithubError(error: unknown): GithubErrorKind {
   if (status === 404 || /\b404\b|not found/.test(text)) return "not_found";
   if (status === 422 || /validation failed|unprocessable entity|\b422\b/.test(text))
     return "validation";
+  if (
+    (status != null && status >= 500 && status <= 599) ||
+    /\b50[0-4]\b|internal server error|bad gateway|service unavailable|gateway timeout/.test(text)
+  ) {
+    return "server_error";
+  }
+  const codes = errorCodes(error);
+  const names = errorNames(error);
+  if (
+    codes.some((code) => TIMEOUT_ERROR_CODES.has(code)) ||
+    names.some((name) => name === "aborterror" || name === "timeouterror") ||
+    /\betimedout\b|\besockettimedout\b|\bund_err_connect_timeout\b|timed?\s*out|timeout|aborterror|timeouterror|deadline exceeded/.test(
+      text,
+    )
+  ) {
+    return "timeout";
+  }
+  if (
+    codes.some((code) => NETWORK_ERROR_CODES.has(code)) ||
+    /\beconnreset\b|\beconnrefused\b|\benotfound\b|\beai_again\b|\bepipe\b|\behostunreach\b|\benetunreach\b|fetch failed|socket hang up|network error|connection reset|connection refused/.test(
+      text,
+    )
+  ) {
+    return "network";
+  }
   return "unknown";
+}
+
+export function isGithubRateLimitError(error: unknown): boolean {
+  const kind = classifyGithubError(error);
+  return kind === "rate_limit" || kind === "secondary_rate_limit";
 }
 
 export function looksLikeGithubError(error: unknown): boolean {

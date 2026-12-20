@@ -143,7 +143,7 @@ import * as appAuth from "../src/github/appAuth.ts";
 import * as prSurface from "../src/github/prSurface.ts";
 import * as evlog from "../src/evlog.ts";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
-import { openLeasedExecution } from "../src/agentWork/leasedExecution.ts";
+import { openLeasedExecution, startLeaseRenewal } from "../src/agentWork/leasedExecution.ts";
 
 let installationSurface = openInstallationSurface();
 
@@ -1176,5 +1176,62 @@ describe("leased execution", () => {
     expect(repo.beginWorkAttempt).not.toHaveBeenCalled();
     expect(repo.markWorkRetrying).not.toHaveBeenCalled();
     expect(repo.markWorkFailed).not.toHaveBeenCalled();
+  });
+
+  it("logs lease renewal failures and slow renewals with headroom fields", async () => {
+    vi.useFakeTimers();
+    try {
+      const slowCfg = {
+        ...cfg,
+        queue: {
+          ...cfg.queue,
+          prActorLeaseTtlSeconds: 10,
+          prActorLeaseRenewalIntervalSeconds: 2,
+        },
+      };
+      vi.mocked(prActorLease.renewPrActorLease)
+        .mockRejectedValueOnce(new Error("transient db blip"))
+        .mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              setTimeout(() => resolve(true), 1200);
+            }),
+        );
+      const onLost = vi.fn();
+      const stop = startLeaseRenewal(
+        pool,
+        slowCfg,
+        { resourceKey: "o/r#1", workType: "review" },
+        "wi-1",
+        1,
+        onLost,
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(evlog.logWarn).toHaveBeenCalledWith(
+          "pr_actor_lease_renewal_failed",
+          expect.objectContaining({
+            consecutiveFailures: 1,
+            elapsedMs: expect.any(Number),
+            ttlHeadroomMs: expect.any(Number),
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(2000);
+        await vi.advanceTimersByTimeAsync(1200);
+        expect(evlog.logWarn).toHaveBeenCalledWith(
+          "pr_actor_lease_renewal_slow",
+          expect.objectContaining({
+            thresholdMs: 1000,
+            elapsedMs: expect.any(Number),
+            ttlHeadroomMs: expect.any(Number),
+          }),
+        );
+        expect(onLost).not.toHaveBeenCalled();
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

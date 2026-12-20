@@ -29,8 +29,10 @@ import {
 import {
   compactAgentMessages,
   compactIfNeeded,
+  createSessionCompaction,
   findSafeCutIndex,
 } from "../src/agent/runtime/compaction.ts";
+import * as evlog from "../src/evlog.ts";
 import type { AgentSessionRole } from "../src/agent/runtime/types.ts";
 
 const ZERO_RATES = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -408,5 +410,80 @@ describe("compactAgentMessages overflow", () => {
     });
     expect(compacted).toBeDefined();
     expect(calls).toBe(1);
+  });
+
+  it("emits saturation, summarize failure, and overflow exhaustion warnings", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    try {
+      const model = openAiModel(16_384 + 10_000);
+      await compactIfNeeded({
+        messages: [
+          userMessage("hi"),
+          assistantMessage([{ type: "text", text: "ok" }], "stop", reportedUsage(8_000)),
+        ],
+        model,
+        streamFn: summaryStream("UNUSED").streamFn,
+        thinkingCeiling: "off",
+      });
+      expect(warn).toHaveBeenCalledWith(
+        "session_context_saturation_high",
+        expect.objectContaining({
+          effectiveWindow: 10_000,
+          estimatedTokens: 8_000,
+          utilizationPct: 80,
+        }),
+      );
+
+      warn.mockClear();
+      await compactIfNeeded({
+        messages: [
+          userMessage("hi"),
+          assistantMessage([{ type: "text", text: "ok" }], "stop", reportedUsage(1_000)),
+        ],
+        model,
+        streamFn: summaryStream("UNUSED").streamFn,
+        thinkingCeiling: "off",
+      });
+      expect(warn).not.toHaveBeenCalled();
+
+      warn.mockClear();
+      await compactAgentMessages({
+        messages,
+        model: openAiModel(200_000),
+        streamFn: async () => {
+          throw new Error("compaction provider 503 overloaded");
+        },
+        thinkingCeiling: "off",
+      });
+      expect(warn).toHaveBeenCalledWith(
+        "session_compaction_summarize_failed",
+        expect.objectContaining({
+          message: "compaction provider 503 overloaded",
+        }),
+      );
+
+      warn.mockClear();
+      const sc = createSessionCompaction(
+        { enabled: true },
+        {
+          model: openAiModel(200_000),
+          streamFn: summaryStream("COMPACTED").streamFn,
+          signal: new AbortController().signal,
+          thinkingCeiling: "off",
+          onCompaction: () => undefined,
+        },
+      );
+      expect(await sc.recoverOverflow(messages.slice())).toBe(true);
+      expect(await sc.recoverOverflow(messages.slice())).toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        "session_overflow_recovery_exhausted",
+        expect.objectContaining({
+          overflowCompacts: 1,
+          maxOverflowCompacts: 1,
+        }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -936,7 +936,17 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         return;
       }
       if (result.completion) await recordCompletion(result.completion);
-      logInfo("agent_work_completed", { type: spec.type, workItemId: item.id });
+      logInfo("agent_work_completed", {
+        type: spec.type,
+        workItemId: item.id,
+        executionId,
+        attemptCount: workClaim?.attemptCount ?? item.attemptCount,
+        installationId: item.installationId,
+        owner: item.owner,
+        repo: item.repo,
+        prNumber: item.prNumber,
+        headSha: boundHeadSha ?? item.headSha,
+      });
       await publishOutcomeReaction(GITHUB_REACTION_PLUS_ONE);
     }
 
@@ -948,18 +958,47 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     ) {
       if (await opened.mark.retrying(item.id, error)) {
         const failure = classifyFailure(error);
+        const attemptLimit = maxAttempts(spec.cfg);
+        const retryPhase = workAdmissionAcknowledged ? "admitted_work" : "pre_admission";
+        const approachingRetryCap =
+          spec.job.retryCount + 1 >= spec.job.retryLimit ||
+          (workAdmissionAcknowledged && attemptCount + 1 >= attemptLimit);
         logWarn("agent_work_retrying", {
           type: spec.type,
           workItemId: item.id,
+          executionId,
+          installationId: item.installationId,
+          owner: item.owner,
+          repo: item.repo,
+          prNumber: item.prNumber,
+          headSha: boundHeadSha ?? item.headSha,
           message,
           ...(failure.failureDomain === "provider" ? { providerErrorKind: failure.errorKind } : {}),
           pgBossRetryCount: spec.job.retryCount,
           pgBossRetryLimit: spec.job.retryLimit,
           dbAttemptCount: attemptCount,
-          retryPhase: workAdmissionAcknowledged ? "admitted_work" : "pre_admission",
+          dbAttemptLimit: attemptLimit,
+          retryPhase,
           workAdmissionAcknowledged,
+          approachingRetryCap,
           ...classifiedFailureLogFields(failure),
         });
+        if (approachingRetryCap) {
+          logWarn("agent_work_retry_cap_approaching", {
+            type: spec.type,
+            workItemId: item.id,
+            executionId,
+            installationId: item.installationId,
+            owner: item.owner,
+            repo: item.repo,
+            prNumber: item.prNumber,
+            pgBossRetryCount: spec.job.retryCount,
+            pgBossRetryLimit: spec.job.retryLimit,
+            dbAttemptCount: attemptCount,
+            dbAttemptLimit: attemptLimit,
+            retryPhase,
+          });
+        }
         if (workAdmissionAcknowledged) {
           const nextEscalation = escalationForAttempt(attemptCount + 1, spec.cfg);
           captureWorkRetried({
@@ -1137,17 +1176,35 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       }
       const circuit = await getSharedRateLimitCircuit(spec.pool, item.installationId);
       if (circuit && circuit.openUntil.getTime() > Date.now()) {
+        const deferSeconds = Math.max(
+          1,
+          Math.ceil((circuit.openUntil.getTime() - Date.now()) / 1000),
+        );
         const deferred = new AppError({
           domain: "github",
           kind: "preflight_unavailable",
           message: "GitHub installation access check deferred by the shared rate-limit circuit",
         });
         if (await opened.mark.retrying(item.id, deferred)) {
+          logWarn("agent_work_rate_limit_circuit_deferred", {
+            type: spec.type,
+            workItemId: item.id,
+            executionId,
+            installationId: item.installationId,
+            owner: item.owner,
+            repo: item.repo,
+            prNumber: item.prNumber,
+            headSha: item.headSha,
+            deferSeconds,
+            openUntil: circuit.openUntil.toISOString(),
+            lastErrorKind: circuit.lastErrorKind,
+            ...classifiedFailureLogFields(classifyFailure(deferred)),
+          });
           await armLeaseWatchdogHop(spec.boss, {
             queue: spec.prActorLease?.queue ?? queueForWorkType(spec.type),
             data: { workItemId: item.id },
             singletonKey: item.id,
-            deferSeconds: Math.max(1, Math.ceil((circuit.openUntil.getTime() - Date.now()) / 1000)),
+            deferSeconds,
             groupId: installationGroupId(item.installationId),
             workItemId: item.id,
             onSendFailure: "throw",
@@ -1193,6 +1250,13 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
         workItemId: item.id,
         resourceKey: item.resourceKey,
         leaseEpoch,
+        executionId,
+        attemptCount: workClaim.attemptCount,
+        installationId: item.installationId,
+        owner: item.owner,
+        repo: item.repo,
+        prNumber: item.prNumber,
+        headSha: boundHeadSha ?? item.headSha,
       });
       await reconcilePendingIntents(spec.pool, item.id, leaseEpoch);
       if (!(await opened.owns())) {

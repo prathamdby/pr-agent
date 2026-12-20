@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
+import { sanitizePostHogEvent, sanitizeTelemetryRecord } from "../src/security/redact.ts";
 import { APP_VERSION, readAppVersion } from "../src/version.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
@@ -355,6 +356,33 @@ describe("evlog wide events", () => {
       iban: "FR76****189",
     });
   });
+
+  it("emits one high-water warning, preserves warn/error over info, and keeps lastEvent intact", () => {
+    evlog.initEvlog("info", {
+      silent: false,
+      pretty: false,
+      maxWideEvents: 10,
+      suppressDrainWarning: true,
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    for (let i = 0; i < 9; i += 1) {
+      evlog.recordEvent(logger, `info_${i}`, {}, "info");
+    }
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("wide_events_high_water");
+
+    evlog.recordEvent(logger, "info_9", {}, "info");
+    evlog.recordEvent(logger, "info_dropped", {}, "info");
+    expect(logger.getContext().lastEvent).toBe("info_9");
+    expect(logger.getContext().eventsTruncated).toBe(true);
+
+    evlog.recordEvent(logger, "terminal_failure", { code: "boom" }, "error");
+    const events = logger.getContext().events as Array<Record<string, unknown>>;
+    expect(events).toHaveLength(10);
+    expect(events.some((entry) => entry.event === "terminal_failure")).toBe(true);
+    expect(logger.getContext().lastEvent).toBe("terminal_failure");
+  });
 });
 
 describe("runWithOperationLogger", () => {
@@ -376,6 +404,24 @@ describe("runWithOperationLogger", () => {
         throw new Error("original");
       }),
     ).rejects.toThrow("original");
+  });
+
+  it("logs emit failures safely without throwing out of finally", async () => {
+    evlog.initEvlog("error", { silent: false, pretty: false, suppressDrainWarning: true });
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    await expect(
+      evlog.runWithOperationLogger({ method: "GET", path: "/ok" }, async () => {
+        const logger = evlog.tryUseLogger();
+        if (!logger) throw new Error("missing operation logger");
+        vi.spyOn(logger, "emit").mockRejectedValue(new Error("sink unavailable"));
+        return "done";
+      }),
+    ).resolves.toBe("done");
+    expect(error).toHaveBeenCalledTimes(1);
+    const output = String(error.mock.calls[0]?.[0]);
+    expect(output).toContain("evlog_emit_failed");
+    expect(output).toContain("sink unavailable");
   });
 });
 
@@ -456,5 +502,29 @@ describe("application version metadata", () => {
       .join("\n");
     expect(rendered).toContain("appVersion");
     expect(rendered).toContain(APP_VERSION);
+  });
+
+  it("propagates initEvlog redact setting to default telemetry and PostHog PII redaction", () => {
+    evlog.initEvlog("info", { redact: true, silent: true, suppressDrainWarning: true });
+    const redactedRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
+    expect(String(redactedRecord?.note)).not.toContain("alice@example.com");
+    const redactedEvent = sanitizePostHogEvent({
+      distinctId: "installation:1",
+      event: "e",
+      properties: { detail: "ip 10.20.30.40" },
+    });
+    expect(String((redactedEvent?.properties as Record<string, unknown>)?.detail)).not.toContain(
+      "10.20.30.40",
+    );
+
+    evlog.initEvlog("info", { redact: false, silent: true, suppressDrainWarning: true });
+    const rawRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
+    expect(rawRecord?.note).toBe("alice@example.com");
+    const rawEvent = sanitizePostHogEvent({
+      distinctId: "installation:1",
+      event: "e",
+      properties: { detail: "ip 10.20.30.40" },
+    });
+    expect((rawEvent?.properties as Record<string, unknown>)?.detail).toBe("ip 10.20.30.40");
   });
 });

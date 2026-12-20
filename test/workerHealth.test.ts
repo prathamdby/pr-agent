@@ -50,7 +50,12 @@ describe("evaluateWorkerReadiness", () => {
 });
 
 describe("probeWorkerDependencies", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("times out a hung postgres ping without sleeping the test clock", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
     const timers: Array<{ ms: number; cb: () => void }> = [];
     const setTimeoutFn = ((cb: () => void, ms?: number) => {
       timers.push({ ms: ms ?? 0, cb });
@@ -67,6 +72,27 @@ describe("probeWorkerDependencies", () => {
     expect(timers[0]?.ms).toBe(25);
     timers[0]?.cb();
     await expect(pending).resolves.toEqual({ postgresOk: false, pgBossInstalled: true });
+    expect(logWarn).toHaveBeenCalledWith("worker_readiness_postgres_timeout", {
+      pingTimeoutMs: 25,
+    });
+  });
+
+  it("warns when postgres ping or pg-boss check rejects", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    await expect(
+      probeWorkerDependencies(
+        { query: async () => Promise.reject(new Error("db down")) },
+        { isInstalled: async () => Promise.reject(new Error("boss down")) },
+      ),
+    ).resolves.toEqual({ postgresOk: false, pgBossInstalled: false });
+    expect(logWarn).toHaveBeenCalledWith(
+      "worker_readiness_postgres_failed",
+      expect.objectContaining({ message: "db down" }),
+    );
+    expect(logWarn).toHaveBeenCalledWith(
+      "worker_readiness_pgboss_failed",
+      expect.objectContaining({ message: "boss down" }),
+    );
   });
 });
 
@@ -242,6 +268,73 @@ describe("collectQueueDiagnostics", () => {
       }),
     );
   });
+
+  it("logs and marks the report degraded when diagnostics SQL fails", async () => {
+    const now = new Date("2026-07-26T12:00:00.000Z");
+    const logError = vi.spyOn(evlog, "logError").mockImplementation(() => undefined);
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const dbFailure = Object.assign(new Error("connection terminated"), { code: "57P01" });
+    const pool = {
+      query: vi.fn().mockRejectedValue(dbFailure),
+    } as unknown as Pick<import("pg").Pool, "query">;
+
+    const report = await collectQueueDiagnostics({
+      boss: { getQueueStats: vi.fn(async () => []) },
+      pool,
+      now,
+      diagnosticQueues: [],
+      dlqQueues: [],
+    });
+
+    expect(report.degraded).toBe(true);
+    expect(report.dbError).toEqual({
+      message: "connection terminated",
+      errorCode: "57P01",
+    });
+    expect(logError).toHaveBeenCalledWith(
+      "agent_queue_diagnostics_db_failed",
+      expect.objectContaining({
+        message: "connection terminated",
+        errorCode: "57P01",
+      }),
+      dbFailure,
+    );
+    logQueueDiagnosticsReport(report);
+    expect(logWarn).toHaveBeenCalledWith(
+      "agent_queue_diagnostics_degraded",
+      expect.objectContaining({
+        errorCode: "57P01",
+      }),
+    );
+  });
+
+  it("stays silent for healthy empty queues and warns on backlog, DLQ, and old running work", () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    logQueueDiagnosticsReport({
+      at: "2026-07-26T12:00:00.000Z",
+      queues: [{ queue: REVIEW_QUEUE, queued: 0, active: 0, total: 0, deferred: 0, failed: 0 }],
+      deadLetters: [{ queue: "agent-work-review-dead", queued: 0, total: 0 }],
+      oldestRunningWorkItemAgeMs: null,
+      staleQueuedWorkItems: [],
+      lostRunningWorkItems: [],
+    });
+    expect(logWarn).not.toHaveBeenCalled();
+
+    logQueueDiagnosticsReport({
+      at: "2026-07-26T12:00:00.000Z",
+      queues: [{ queue: REVIEW_QUEUE, queued: 12, active: 2, total: 25, deferred: 10, failed: 1 }],
+      deadLetters: [{ queue: "agent-work-review-dead", queued: 3, total: 3 }],
+      oldestRunningWorkItemAgeMs: 400_000,
+      staleQueuedWorkItems: [],
+      lostRunningWorkItems: [],
+    });
+    const events = logWarn.mock.calls.map(([event]) => event);
+    expect(events).toContain("agent_queue_depth_high");
+    expect(events).toContain("agent_queue_deferred_high");
+    expect(events).toContain("agent_queue_failed_present");
+    expect(events).toContain("agent_dead_letter_non_empty");
+    expect(events).toContain("agent_work_item_age_high");
+  });
 });
 
 describe("startPeriodicQueueDiagnostics", () => {
@@ -270,5 +363,46 @@ describe("startPeriodicQueueDiagnostics", () => {
     loop.stop();
     expect(clearIntervalFn).toHaveBeenCalledWith(1);
     expect(logWarn).not.toHaveBeenCalled();
+  });
+
+  it("warns when a diagnostics tick overlaps an in-flight sweep", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const callbacks: Array<() => void> = [];
+    const setIntervalFn = ((cb: () => void) => {
+      callbacks.push(cb);
+      return 1 as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+    const clearIntervalFn = vi.fn() as unknown as typeof clearInterval;
+    let release: (() => void) | undefined;
+    const tick = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    let currentMs = 1_000;
+    const loop = startPeriodicQueueDiagnostics({
+      intervalMs: 60_000,
+      now: () => new Date(currentMs),
+      tick,
+      setIntervalFn,
+      clearIntervalFn,
+    });
+
+    callbacks[0]?.();
+    currentMs = 61_000;
+    callbacks[0]?.();
+    expect(tick).toHaveBeenCalledTimes(1);
+    expect(logWarn).toHaveBeenCalledWith(
+      "queue_diagnostics_tick_overlapped",
+      expect.objectContaining({
+        intervalMs: 60_000,
+        overlapCount: 1,
+        elapsedMs: 60_000,
+      }),
+    );
+    release?.();
+    await Promise.resolve();
+    loop.stop();
   });
 });

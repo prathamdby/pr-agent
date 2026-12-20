@@ -1,10 +1,21 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { createPostHogAiCapture, type AiCapture } from "../analytics/index.ts";
-import { isAppError } from "../errors/appError.ts";
+import { errorCode, isAppError } from "../errors/appError.ts";
+import { classifyFailure } from "../errors/classifiedFailure.ts";
 import { logWarn } from "../evlog.ts";
-import { createSecretRedactor } from "../security/redact.ts";
-import { type Config, SHUTDOWN_SETTLE_TIMEOUT_MS } from "../settings/index.ts";
+import {
+  TRACE_PRESERVED_KEYS,
+  createSecretRedactor,
+  sanitizeTelemetryString,
+  sanitizeTelemetryValue,
+} from "../security/redact.ts";
+import {
+  type Config,
+  SHUTDOWN_SETTLE_TIMEOUT_MS,
+  TRACE_QUEUE_HIGH_WATER_RATIO,
+  TRACE_QUEUE_HIGH_WATER_RESET_RATIO,
+} from "../settings/index.ts";
 import { isPlainObject } from "../util/typeGuards.ts";
 
 export const TRACE_EVENT_BYTES = 1024 * 1024;
@@ -217,19 +228,21 @@ export function findingSnapshots(value: unknown): FindingSnapshot[] {
   return found;
 }
 
-function walkRedact(value: unknown, redact: (s: string) => string, seen: WeakSet<object>): unknown {
-  if (typeof value === "string") return redact(value);
-  if (typeof value === "number" || typeof value === "boolean" || value == null) return value;
-  if (typeof value !== "object" || seen.has(value)) return TRACE_CONTENT_TRUNCATED;
-  seen.add(value);
-  if (Array.isArray(value)) return value.map((item) => walkRedact(item, redact, seen));
-  if (isPlainObject(value)) {
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, walkRedact(v, redact, seen)]),
-    );
-  }
-  const json = safeJson(value);
-  return json ? redact(json) : TRACE_CONTENT_TRUNCATED;
+function traceErrorFields(error: unknown): Record<string, unknown> {
+  const message =
+    error instanceof Error ? error.message : typeof error === "string" ? error : String(error);
+  const code = errorCode(error);
+  const statusRaw =
+    error && typeof error === "object"
+      ? (Reflect.get(error, "status") ?? Reflect.get(error, "statusCode"))
+      : undefined;
+  const httpStatus =
+    typeof statusRaw === "number" && Number.isFinite(statusRaw) ? statusRaw : undefined;
+  return {
+    errorMessage: sanitizeTelemetryString(message),
+    ...(code !== undefined ? { errorCode: code } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+  };
 }
 
 function metadataOnly(props: Record<string, unknown>): Record<string, unknown> {
@@ -287,7 +300,7 @@ function buildProperties(
     ...(draft.outputState !== undefined ? { $ai_output_state: redact(draft.outputState) } : {}),
     ...(draft.hostCalls !== undefined ? { codemode_host_calls: redact(draft.hostCalls) } : {}),
   };
-  const extra = draft.extra == null ? undefined : redact(draft.extra);
+  const extra = draft.extra == null ? undefined : redact({ ...draft.extra });
   if (isPlainObject(extra)) Object.assign(props, extra);
   return props;
 }
@@ -306,6 +319,7 @@ type QueuedEvent = {
   readonly properties: Record<string, unknown>;
   readonly bytes: number;
   readonly reserve: boolean;
+  readonly exec: ExecutionState;
 };
 
 function eventBytes(properties: Record<string, unknown>): number {
@@ -423,6 +437,7 @@ class TraceRecorder {
   private queuedBytes = 0;
   private reserveQueued = 0;
   private reserveBytes = 0;
+  private queueHighWaterWarned = false;
   private flushing: Promise<void> | undefined;
   private closed = false;
   private readonly timer;
@@ -440,7 +455,10 @@ class TraceRecorder {
   }
 
   redact(value: unknown): unknown {
-    return walkRedact(value, (s) => this.redactor.redact(s), new WeakSet());
+    return sanitizeTelemetryValue(value, {
+      preserveKeys: TRACE_PRESERVED_KEYS,
+      redactString: (s) => this.redactor.redact(s),
+    });
   }
 
   emit(exec: ExecutionState, draft: TraceDraft) {
@@ -481,6 +499,7 @@ class TraceRecorder {
         properties,
         bytes,
         reserve,
+        exec,
       });
       if (reserve) {
         this.reserveQueued += 1;
@@ -488,9 +507,26 @@ class TraceRecorder {
       } else {
         this.queued += 1;
         this.queuedBytes += bytes;
+        if (
+          !this.queueHighWaterWarned &&
+          (this.queued >= MAX_QUEUED * TRACE_QUEUE_HIGH_WATER_RATIO ||
+            this.queuedBytes >= MAX_QUEUED_BYTES * TRACE_QUEUE_HIGH_WATER_RATIO)
+        ) {
+          this.queueHighWaterWarned = true;
+          logWarn("agent_trace_queue_high_water", {
+            queued: this.queued,
+            maxQueued: MAX_QUEUED,
+            queuedBytes: this.queuedBytes,
+            maxQueuedBytes: MAX_QUEUED_BYTES,
+          });
+        }
       }
-    } catch {
-      logWarn("agent_trace_observer_failed");
+    } catch (error) {
+      logWarn("agent_trace_observer_failed", {
+        spanName: draft.spanName,
+        eventKind: draft.event,
+        ...traceErrorFields(error),
+      });
     }
   }
 
@@ -528,14 +564,27 @@ class TraceRecorder {
         });
       }
       await sink.flush();
-    } catch {
-      logWarn("agent_trace_send_failed", { count: batch.length });
+    } catch (error) {
+      for (const entry of batch) {
+        entry.exec.dropped += 1;
+      }
+      logWarn("agent_trace_send_failed", {
+        count: batch.length,
+        ...traceErrorFields(error),
+      });
     } finally {
       this.queuedBytes -= bytes;
       this.reserveBytes -= reserveBytes;
       for (const entry of batch) {
         if (entry.reserve) this.reserveQueued -= 1;
         else this.queued -= 1;
+      }
+      if (
+        this.queueHighWaterWarned &&
+        this.queued < MAX_QUEUED * TRACE_QUEUE_HIGH_WATER_RESET_RATIO &&
+        this.queuedBytes < MAX_QUEUED_BYTES * TRACE_QUEUE_HIGH_WATER_RESET_RATIO
+      ) {
+        this.queueHighWaterWarned = false;
       }
     }
   }
@@ -724,8 +773,18 @@ export async function startWorkTrace<T>(work: TraceWork, run: () => Promise<T>):
   } catch (error) {
     if (exec.status === "ok") {
       exec.status = "error";
-      exec.errorCode = "execution_failed";
-      if (isAppError(error)) exec.errorDetail = { code: error.code, message: error.message };
+      if (isAppError(error)) {
+        exec.errorCode = error.code;
+        exec.errorDetail = { code: error.code, message: error.message };
+      } else {
+        const classified = classifyFailure(error);
+        exec.errorCode =
+          classified.errorCode ?? `${classified.failureDomain}.${classified.errorKind}`;
+        exec.errorDetail = {
+          code: exec.errorCode,
+          message: sanitizeTelemetryString(classified.errorMessage),
+        };
+      }
     }
     throw error;
   } finally {

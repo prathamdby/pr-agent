@@ -1,8 +1,11 @@
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "../errors/appError.ts";
 import {
+  TRACE_PRESERVED_KEYS,
   sanitizePostHogEvent,
   sanitizeTelemetryRecord,
   sanitizeTelemetryString,
+  type PostHogEventMessage,
+  type TelemetrySanitizeOptions,
 } from "../security/redact.ts";
 import { ANALYTICS_SHUTDOWN_TIMEOUT_MS } from "../settings/index.ts";
 
@@ -43,6 +46,28 @@ let state: { readonly sink: AnalyticsSink; readonly enabled: boolean } = {
   enabled: false,
 };
 
+function sanitizeBeforeSend<T extends PostHogEventMessage>(
+  event: T | null,
+  options?: TelemetrySanitizeOptions,
+):
+  | T
+  | {
+      readonly [key: string]: unknown;
+      readonly event: string;
+      readonly properties: Record<string | number, unknown> | undefined;
+    }
+  | null {
+  if (event == null) return null;
+  const sanitized = sanitizePostHogEvent(event, options);
+  if (sanitized === event) return event;
+  if (sanitized == null || typeof sanitized.event !== "string") return null;
+  return {
+    ...sanitized,
+    event: sanitized.event,
+    properties: sanitized.properties ?? undefined,
+  };
+}
+
 export async function createPostHogAiCapture(opts: {
   readonly projectToken: string;
   readonly host: string;
@@ -54,13 +79,15 @@ export async function createPostHogAiCapture(opts: {
     maxQueueSize: 1000,
     enableExceptionAutocapture: false,
     enableFullAiCapture: true,
+    before_send: (event) => sanitizeBeforeSend(event, { preserveKeys: TRACE_PRESERVED_KEYS }),
   });
   return {
     capture(input) {
       client.captureAi({
-        distinctId: input.distinctId,
+        distinctId: sanitizeTelemetryString(input.distinctId),
         event: input.event,
-        properties: input.properties,
+        properties:
+          sanitizeTelemetryRecord(input.properties, { preserveKeys: TRACE_PRESERVED_KEYS }) ?? {},
       });
     },
     flush: () => client.flush(),
@@ -83,16 +110,7 @@ export async function initAnalytics(opts: {
     const client = new PostHog(projectToken, {
       ...(host ? { host } : {}),
       enableExceptionAutocapture: true,
-      before_send: (event) => {
-        const sanitized = sanitizePostHogEvent(event);
-        if (sanitized === event) return event;
-        if (sanitized == null || typeof sanitized.event !== "string") return null;
-        return {
-          ...sanitized,
-          event: sanitized.event,
-          properties: sanitized.properties ?? undefined,
-        };
-      },
+      before_send: (event) => sanitizeBeforeSend(event),
     });
     state = {
       enabled: true,

@@ -6,7 +6,12 @@ import {
   type Api,
   type Model,
 } from "@earendil-works/pi-ai";
-import { SESSION_OVERFLOW_COMPACT_MAX } from "../../settings/index.ts";
+import { errorCode, errorMessage } from "../../errors/appError.ts";
+import { logWarn } from "../../evlog.ts";
+import {
+  CONTEXT_SATURATION_WARN_RATIO,
+  SESSION_OVERFLOW_COMPACT_MAX,
+} from "../../settings/index.ts";
 import {
   COMPACTION_SUMMARY_PREFIX,
   COMPACTION_SUMMARY_SUFFIX,
@@ -180,15 +185,45 @@ async function summarizeMessages(
           void streamEvent;
           onStreamEvent();
         }
-      })().catch(() => undefined);
+      })().catch((error: unknown) => {
+        logWarn("session_compaction_stream_failed", {
+          provider: model.provider,
+          model: model.id,
+          errorName: error instanceof Error ? error.name : undefined,
+          errorCode: errorCode(error),
+          message: errorMessage(error),
+        });
+      });
     }
     const response = await stream.result();
     trace?.endCompaction(response);
-    if (response.stopReason === "error" || response.stopReason === "aborted") return undefined;
+    if (response.stopReason === "error" || response.stopReason === "aborted") {
+      logWarn("session_compaction_summarize_failed", {
+        provider: model.provider,
+        model: model.id,
+        stopReason: response.stopReason,
+        ...(response.errorMessage ? { message: response.errorMessage } : {}),
+      });
+      return undefined;
+    }
     const text = contentText(response.content).trim();
-    return text.length > 0 ? text : undefined;
-  } catch {
+    if (text.length === 0) {
+      logWarn("session_compaction_summarize_empty", {
+        provider: model.provider,
+        model: model.id,
+      });
+      return undefined;
+    }
+    return text;
+  } catch (error) {
     trace?.endCompaction(undefined);
+    logWarn("session_compaction_summarize_failed", {
+      provider: model.provider,
+      model: model.id,
+      errorName: error instanceof Error ? error.name : undefined,
+      errorCode: errorCode(error),
+      message: errorMessage(error),
+    });
     return undefined;
   }
 }
@@ -249,6 +284,14 @@ export async function compactAgentMessages(params: {
   return [...leadingSystem, summaryMessage, ...retained];
 }
 
+export type ContextSaturationInfo = {
+  readonly estimatedTokens: number;
+  readonly effectiveWindow: number;
+  readonly contextWindow: number;
+  readonly reserveTokens: number;
+  readonly utilizationPct: number;
+};
+
 export async function compactIfNeeded(params: {
   readonly trace?: SessionTrace;
   readonly messages: readonly AgentMessage[];
@@ -257,9 +300,30 @@ export async function compactIfNeeded(params: {
   readonly signal?: AbortSignal;
   readonly thinkingCeiling: ThinkingLevel;
   readonly onStreamEvent?: () => void;
+  readonly onSaturationHigh?: (info: ContextSaturationInfo) => void;
 }): Promise<AgentMessage[] | undefined> {
   const { reserveTokens } = compactionThresholds(params.model.contextWindow);
-  if (estimateContextTokens(params.messages) <= params.model.contextWindow - reserveTokens) {
+  const effectiveWindow = Math.max(1, params.model.contextWindow - reserveTokens);
+  const estimatedTokens = estimateContextTokens(params.messages);
+  if (estimatedTokens <= params.model.contextWindow - reserveTokens) {
+    if (estimatedTokens >= Math.ceil(effectiveWindow * CONTEXT_SATURATION_WARN_RATIO)) {
+      const info: ContextSaturationInfo = {
+        estimatedTokens,
+        effectiveWindow,
+        contextWindow: params.model.contextWindow,
+        reserveTokens,
+        utilizationPct: Math.round((estimatedTokens / effectiveWindow) * 100),
+      };
+      if (params.onSaturationHigh) {
+        params.onSaturationHigh(info);
+      } else {
+        logWarn("session_context_saturation_high", {
+          provider: params.model.provider,
+          model: params.model.id,
+          ...info,
+        });
+      }
+    }
     return undefined;
   }
   return compactAgentMessages(params);
@@ -289,6 +353,7 @@ export function createSessionCompaction(
   },
 ) {
   let overflowCompacts = 0;
+  let saturationWarned = false;
   const compactOpts = (messages: readonly AgentMessage[]) => ({
     messages,
     model: rt.model,
@@ -299,8 +364,20 @@ export function createSessionCompaction(
     ...(rt.onCompactionProgress ? { onStreamEvent: rt.onCompactionProgress } : {}),
   });
   const prepareNextTurn: NonNullable<AgentLoopConfig["prepareNextTurn"]> = async ({ context }) => {
-    const compacted = await compactIfNeeded(compactOpts(context.messages));
+    const compacted = await compactIfNeeded({
+      ...compactOpts(context.messages),
+      onSaturationHigh: (info) => {
+        if (saturationWarned) return;
+        saturationWarned = true;
+        logWarn("session_context_saturation_high", {
+          provider: rt.model.provider,
+          model: rt.model.id,
+          ...info,
+        });
+      },
+    });
     if (!compacted) return undefined;
+    saturationWarned = false;
     rt.onCompaction("window");
     context.messages.length = 0;
     context.messages.push(...compacted);
@@ -310,11 +387,20 @@ export function createSessionCompaction(
   return {
     prepareNextTurn: policy.enabled ? prepareNextTurn : undefined,
     async recoverOverflow(messages: AgentMessage[]): Promise<boolean> {
-      if (overflowCompacts >= SESSION_OVERFLOW_COMPACT_MAX) return false;
+      if (overflowCompacts >= SESSION_OVERFLOW_COMPACT_MAX) {
+        logWarn("session_overflow_recovery_exhausted", {
+          provider: rt.model.provider,
+          model: rt.model.id,
+          overflowCompacts,
+          maxOverflowCompacts: SESSION_OVERFLOW_COMPACT_MAX,
+        });
+        return false;
+      }
       dropTrailingErrorAssistant(messages);
       const compacted = await compactAgentMessages(compactOpts(messages));
       if (!compacted) return false;
       overflowCompacts += 1;
+      saturationWarned = false;
       rt.onCompaction("overflow");
       messages.length = 0;
       messages.push(...compacted);

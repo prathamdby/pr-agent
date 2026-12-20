@@ -1,8 +1,8 @@
 import { createServer, type Server } from "node:http";
 import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
-import { logDebug, logWarn } from "../evlog.ts";
-import { errorMessage } from "../errors/appError.ts";
+import { logDebug, logError, logWarn } from "../evlog.ts";
+import { errorCode, errorMessage } from "../errors/appError.ts";
 import {
   type Config,
   ACK_QUEUE,
@@ -13,6 +13,9 @@ import {
   DESCRIPTION_QUEUE,
   HEALTH_DB_PING_TIMEOUT_MS,
   isAnyReviewLens,
+  QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD,
+  QUEUE_DIAGNOSTICS_OLDEST_RUNNING_WARN_MS,
+  QUEUE_DIAGNOSTICS_QUEUED_WARN_THRESHOLD,
   RETENTION_DELETE_BATCH_SIZE,
   RETENTION_QUEUE,
   REVIEW_QUEUE,
@@ -86,8 +89,6 @@ export const WORKER_DIAGNOSTIC_QUEUES = [
 
 export const WORKER_DLQ_QUEUES = AGENT_DEAD_LETTER_QUEUES;
 
-export const QUEUE_DIAGNOSTICS_INTERVAL_MS = 60_000;
-
 export type WorkerReadinessInput = {
   readonly registeredQueues: ReadonlySet<string>;
   readonly requiredQueues?: readonly string[];
@@ -133,6 +134,7 @@ export async function probeWorkerDependencies(
     const timer = setTimeoutFn(() => {
       if (settled) return;
       settled = true;
+      logWarn("worker_readiness_postgres_timeout", { pingTimeoutMs });
       resolve(false);
     }, pingTimeoutMs);
     void pool
@@ -143,10 +145,15 @@ export async function probeWorkerDependencies(
         clearTimeoutFn(timer);
         resolve(true);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (settled) return;
         settled = true;
         clearTimeoutFn(timer);
+        const code = errorCode(error);
+        logWarn("worker_readiness_postgres_failed", {
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        });
         resolve(false);
       });
   });
@@ -154,7 +161,12 @@ export async function probeWorkerDependencies(
   let pgBossInstalled = false;
   try {
     pgBossInstalled = await boss.isInstalled();
-  } catch {
+  } catch (error) {
+    const code = errorCode(error);
+    logWarn("worker_readiness_pgboss_failed", {
+      message: errorMessage(error),
+      ...(code != null ? { errorCode: code } : {}),
+    });
     pgBossInstalled = false;
   }
   return { postgresOk, pgBossInstalled };
@@ -189,6 +201,11 @@ export type LostRunningWorkItem = {
   readonly ageSeconds: number | null;
 };
 
+export type QueueDiagnosticsDbError = {
+  readonly message: string;
+  readonly errorCode?: string;
+};
+
 export type QueueDiagnosticsReport = {
   readonly at: string;
   readonly queues: readonly QueueLaneDiagnostic[];
@@ -196,6 +213,8 @@ export type QueueDiagnosticsReport = {
   readonly oldestRunningWorkItemAgeMs: number | null;
   readonly staleQueuedWorkItems: readonly StaleQueuedWorkItem[];
   readonly lostRunningWorkItems: readonly LostRunningWorkItem[];
+  readonly degraded?: boolean;
+  readonly dbError?: QueueDiagnosticsDbError;
 };
 
 type DiagnosticsBoss = Pick<PgBoss, "getQueueStats">;
@@ -313,16 +332,32 @@ export async function collectQueueDiagnostics(params: {
           };
         });
         return { oldestRunningWorkItemAgeMs, staleQueuedWorkItems, lostRunningWorkItems };
-      } catch {
+      } catch (error) {
+        const code = errorCode(error);
+        const message = errorMessage(error);
+        logError(
+          "agent_queue_diagnostics_db_failed",
+          {
+            message,
+            ...(code != null ? { errorCode: code } : {}),
+            at: nowIso,
+          },
+          error,
+        );
         return {
           oldestRunningWorkItemAgeMs: null,
           staleQueuedWorkItems: [] as StaleQueuedWorkItem[],
           lostRunningWorkItems: [] as LostRunningWorkItem[],
+          dbError: {
+            message,
+            ...(code != null ? { errorCode: code } : {}),
+          },
         };
       }
     })(),
   ]);
   const { oldestRunningWorkItemAgeMs, staleQueuedWorkItems, lostRunningWorkItems } = dbStats;
+  const dbError = "dbError" in dbStats ? dbStats.dbError : undefined;
 
   return {
     at: params.now.toISOString(),
@@ -331,10 +366,18 @@ export async function collectQueueDiagnostics(params: {
     oldestRunningWorkItemAgeMs,
     staleQueuedWorkItems,
     lostRunningWorkItems,
+    ...(dbError != null ? { degraded: true, dbError } : {}),
   };
 }
 
 export function logQueueDiagnosticsReport(report: QueueDiagnosticsReport) {
+  if (report.dbError != null) {
+    logWarn("agent_queue_diagnostics_degraded", {
+      message: report.dbError.message,
+      ...(report.dbError.errorCode != null ? { errorCode: report.dbError.errorCode } : {}),
+      at: report.at,
+    });
+  }
   for (const lane of report.queues) {
     logDebug("agent_queue_stats", {
       queue: lane.queue,
@@ -345,6 +388,31 @@ export function logQueueDiagnosticsReport(report: QueueDiagnosticsReport) {
       failed: lane.failed,
       at: report.at,
     });
+    if (lane.queued >= QUEUE_DIAGNOSTICS_QUEUED_WARN_THRESHOLD) {
+      logWarn("agent_queue_depth_high", {
+        queue: lane.queue,
+        queued: lane.queued,
+        active: lane.active,
+        threshold: QUEUE_DIAGNOSTICS_QUEUED_WARN_THRESHOLD,
+        at: report.at,
+      });
+    }
+    if (lane.deferred >= QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD) {
+      logWarn("agent_queue_deferred_high", {
+        queue: lane.queue,
+        deferred: lane.deferred,
+        threshold: QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD,
+        at: report.at,
+      });
+    }
+    if (lane.failed > 0) {
+      logWarn("agent_queue_failed_present", {
+        queue: lane.queue,
+        failed: lane.failed,
+        total: lane.total,
+        at: report.at,
+      });
+    }
   }
   for (const dlq of report.deadLetters) {
     logDebug("agent_dead_letter_stats", {
@@ -353,11 +421,29 @@ export function logQueueDiagnosticsReport(report: QueueDiagnosticsReport) {
       total: dlq.total,
       at: report.at,
     });
+    if (dlq.queued > 0) {
+      logWarn("agent_dead_letter_non_empty", {
+        queue: dlq.queue,
+        queued: dlq.queued,
+        total: dlq.total,
+        at: report.at,
+      });
+    }
   }
   logDebug("agent_work_item_age", {
     oldestRunningWorkItemAgeMs: report.oldestRunningWorkItemAgeMs,
     at: report.at,
   });
+  if (
+    report.oldestRunningWorkItemAgeMs != null &&
+    report.oldestRunningWorkItemAgeMs >= QUEUE_DIAGNOSTICS_OLDEST_RUNNING_WARN_MS
+  ) {
+    logWarn("agent_work_item_age_high", {
+      oldestRunningWorkItemAgeMs: report.oldestRunningWorkItemAgeMs,
+      thresholdMs: QUEUE_DIAGNOSTICS_OLDEST_RUNNING_WARN_MS,
+      at: report.at,
+    });
+  }
   for (const stale of report.staleQueuedWorkItems) {
     logWarn("agent_work_queued_stale", {
       workItemId: stale.workItemId,
@@ -387,18 +473,42 @@ export function startPeriodicQueueDiagnostics(params: {
   const setIntervalFn = params.setIntervalFn ?? setInterval;
   const clearIntervalFn = params.clearIntervalFn ?? clearInterval;
   let inFlight = false;
+  let inFlightStartedAtMs: number | null = null;
+  let overlapCount = 0;
   const handle = setIntervalFn(() => {
-    if (inFlight) return;
+    const tickNow = params.now();
+    if (inFlight) {
+      overlapCount += 1;
+      logWarn("queue_diagnostics_tick_overlapped", {
+        intervalMs: params.intervalMs,
+        overlapCount,
+        elapsedMs:
+          inFlightStartedAtMs != null ? Math.max(0, tickNow.getTime() - inFlightStartedAtMs) : null,
+      });
+      return;
+    }
     inFlight = true;
+    inFlightStartedAtMs = tickNow.getTime();
+    const wallStartedAtMs = Date.now();
     void params
-      .tick(params.now())
+      .tick(tickNow)
+      .then(() => {
+        logDebug("agent_queue_diagnostics_sweep_completed", {
+          elapsedMs: Math.max(0, Date.now() - wallStartedAtMs),
+        });
+      })
       .catch((error) => {
+        const code = errorCode(error);
         logWarn("agent_queue_diagnostics_failed", {
           message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+          elapsedMs: Math.max(0, Date.now() - wallStartedAtMs),
         });
       })
       .finally(() => {
         inFlight = false;
+        inFlightStartedAtMs = null;
+        overlapCount = 0;
       });
   }, params.intervalMs);
   return {
@@ -675,9 +785,16 @@ export async function reconcileLostRunningWork(params: {
         kind: "failure",
         failure: {
           failureDomain: "internal",
-          errorKind: "unknown",
+          errorKind: "worker_lost",
           errorMessage: "worker_lost",
         },
+      });
+      logWarn("lost_running_work_reconciled", {
+        workItemId: item.workItemId,
+        resourceKey: item.resourceKey,
+        workType: item.workType,
+        ageSeconds: item.ageSeconds,
+        errorKind: "worker_lost",
       });
       if (core.type !== "review") continue;
       await closeOpenOwnVerdict({

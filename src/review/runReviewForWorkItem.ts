@@ -37,7 +37,7 @@ import {
 import type { ReviewWorkItem, ReviewWorkPayload } from "../agentWork/types.ts";
 import { getWorkItem, shouldSkipWork } from "../agentWork/workItemStateRepository.ts";
 import {
-  degradedReasonFromReviewFlags,
+  degradedReasonsFromReviewFlags,
   durationMsFromClaim,
   reviewWorkOutcome,
   workFailureReasonFromClassified,
@@ -423,14 +423,16 @@ function createReviewProfileSession(args: {
         }),
       };
       switch (pending.outcome) {
-        case "degraded":
+        case "degraded": {
+          const degradedReasons = degradedReasonsFromReviewFlags({ publishAttempts, snapshot });
           captured = {
             ...base,
             outcome: "degraded",
-            degradedReason:
-              degradedReasonFromReviewFlags({ publishAttempts, snapshot }) ?? "publish_retry",
+            degradedReason: degradedReasons[0] ?? "publish_retry",
+            ...(degradedReasons.length > 0 ? { degradedReasons } : {}),
           };
           break;
+        }
         case "failed":
           captured = {
             ...base,

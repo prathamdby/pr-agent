@@ -825,18 +825,120 @@ describe("createPiSession seam", () => {
       executors: {},
     });
 
-    const turn = await session.send("review", { phase: "specialist", checkpointId: "cp" });
+    const warnSpy = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    try {
+      const turn = await session.send("review", { phase: "specialist", checkpointId: "cp" });
 
-    const copies = (payload: string) => payload.split(SPECIALIST_REPEATED_EXECUTE_NUDGE).length - 1;
-    expect(requests).toHaveLength(6);
-    expect(copies(requests[0] ?? "")).toBe(0);
-    expect(copies(requests[1] ?? "")).toBe(0);
-    expect(copies(requests[2] ?? "")).toBe(0);
-    expect(copies(requests[3] ?? "")).toBe(1);
-    expect(copies(requests[4] ?? "")).toBe(1);
-    expect(copies(requests[5] ?? "")).toBe(1);
-    expect(turn.end).toBe("completed");
-    await session.dispose();
+      const copies = (payload: string) =>
+        payload.split(SPECIALIST_REPEATED_EXECUTE_NUDGE).length - 1;
+      expect(requests).toHaveLength(6);
+      expect(copies(requests[0] ?? "")).toBe(0);
+      expect(copies(requests[1] ?? "")).toBe(0);
+      expect(copies(requests[2] ?? "")).toBe(0);
+      expect(copies(requests[3] ?? "")).toBe(1);
+      expect(copies(requests[4] ?? "")).toBe(1);
+      expect(copies(requests[5] ?? "")).toBe(1);
+      expect(turn.end).toBe("tool_budget");
+      expect(warnSpy).toHaveBeenCalledWith(
+        "agent_repeat_tool_call_nudge",
+        expect.objectContaining({ role: "specialist", tool: "execute", repeatCount: 3 }),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "agent_repeat_tool_call_stop",
+        expect.objectContaining({ role: "specialist", tool: "execute", repeatCount: 6 }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      await session.dispose();
+    }
+  });
+
+  it("warns on repeated tool calls in non-specialist roles without stopping", async () => {
+    const real = realAgentLoop.current;
+    expect(real).toBeTypeOf("function");
+    let turn = 0;
+    runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) =>
+      real!(prompts, context, config, emit, signal, async () => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        const message: AssistantMessage =
+          turn <= 3
+            ? {
+                role: "assistant",
+                content: [
+                  {
+                    type: "toolCall",
+                    id: `ask-exec-${turn}`,
+                    name: "execute",
+                    arguments: { code: "same" },
+                  },
+                ],
+                api: "openai-completions",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                stopReason: "toolUse",
+                timestamp: 1,
+                usage: {
+                  input: 1,
+                  output: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 2,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+              }
+            : {
+                role: "assistant",
+                content: [{ type: "text", text: "done" }],
+                api: "openai-completions",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                stopReason: "stop",
+                timestamp: 1,
+                usage: {
+                  input: 1,
+                  output: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 2,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+              };
+        stream.end(message);
+        return stream;
+      }),
+    );
+    const warnSpy = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const session = await createPiSession({
+      role: "ask",
+      primary: { provider: "openai", model: "gpt-4o-mini" },
+      thinkingPolicy: DEFAULT_THINKING_POLICY,
+      compactionPolicy: compactionPolicyForRole("ask"),
+      promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
+      toolPolicy: DEFAULT_TOOL_POLICY,
+      systemPrompt: "system",
+      eventSink: () => undefined,
+      cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+      tools: [],
+      executors: {},
+    });
+    try {
+      const result = await session.send("ask", { phase: "ask", checkpointId: "cp-ask" });
+      expect(result.end).toBe("completed");
+      expect(result.text).toBe("done");
+      expect(warnSpy).toHaveBeenCalledWith(
+        "agent_repeat_tool_call_warning",
+        expect.objectContaining({
+          role: "ask",
+          tool: "execute",
+          repeatCount: 3,
+          enforced: false,
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      await session.dispose();
+    }
   });
 
   it("does not import createAgentSession or coding-agent from feature harness paths", async () => {
@@ -1287,6 +1389,7 @@ describe("native Pi codemode runtime", () => {
   });
 
   it("enforces the nested call ceiling and truncates oversized output", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
     const spy = vi.fn(async () => ({
       files: [],
       total: 0,
@@ -1299,29 +1402,40 @@ describe("native Pi codemode runtime", () => {
       executors: { listChangedFiles: spy },
     });
     expect(handle).toBeDefined();
+    try {
+      const limited = await handle!.agentTool.execute("c-limit", {
+        code: `
+          for (let i = 0; i < 70; i += 1) {
+            await tools.listChangedFiles({});
+          }
+        `,
+      });
+      const limitedDetails = limited.details as CodemodeToolDetails;
+      expect(limitedDetails.ok).toBe(false);
+      expect(limitedDetails.error).toContain("nested call limit");
+      expect(spy).toHaveBeenCalledTimes(64);
+      expect(warn).toHaveBeenCalledWith(
+        "codemode_nested_calls_high",
+        expect.objectContaining({ nestedCallCount: 48, maxNestedCalls: 64 }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "codemode_nested_calls_limit_exceeded",
+        expect.objectContaining({ nestedCallCount: 65, maxNestedCalls: 64 }),
+      );
 
-    const limited = await handle!.agentTool.execute("c-limit", {
-      code: `
-        for (let i = 0; i < 70; i += 1) {
-          await tools.listChangedFiles({});
-        }
-      `,
-    });
-    const limitedDetails = limited.details as CodemodeToolDetails;
-    expect(limitedDetails.ok).toBe(false);
-    expect(limitedDetails.error).toContain("nested call limit");
-    expect(spy).toHaveBeenCalledTimes(64);
-
-    const big = await handle!.agentTool.execute("c-big", {
-      code: `text("a".repeat(40_000));`,
-    });
-    const bigText = big.content[0];
-    expect(bigText?.type).toBe("text");
-    if (bigText?.type === "text") {
-      expect(bigText.text).toContain("[truncated: 40000 total chars");
-      expect(bigText.text.length).toBeLessThan(33_000);
+      const big = await handle!.agentTool.execute("c-big", {
+        code: `text("a".repeat(40_000));`,
+      });
+      const bigText = big.content[0];
+      expect(bigText?.type).toBe("text");
+      if (bigText?.type === "text") {
+        expect(bigText.text).toContain("[truncated: 40000 total chars");
+        expect(bigText.text.length).toBeLessThan(33_000);
+      }
+      await handle!.closeActive();
+    } finally {
+      warn.mockRestore();
     }
-    await handle!.closeActive();
   });
 
   it("records recoverable tool feedback separately from runtime toolCallErrors", async () => {

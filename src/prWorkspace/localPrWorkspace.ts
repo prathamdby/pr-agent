@@ -2,7 +2,7 @@ import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PrResource } from "../agentWork/types.ts";
-import { AppError, errorMessage, isAppError } from "../errors/appError.ts";
+import { AppError, errorCode, errorMessage, isAppError } from "../errors/appError.ts";
 import { logWarn } from "../evlog.ts";
 import {
   assertPullRequestFilesHeadSha,
@@ -20,6 +20,7 @@ import {
   LOCAL_WORKSPACE_CLONE_TIMEOUT_MS,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_LIMIT_BYTES,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS,
+  LOCAL_WORKSPACE_FETCH_SLOW_WARN_RATIO,
   LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
   LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB,
   LOCAL_WORKSPACE_MAX_FETCH_BYTES,
@@ -486,6 +487,21 @@ async function buildLocalWorkspace(
           fetchTimeoutMs,
         );
         recorder.fetchAttempts.push(succeededFetchAttempt(mode, diagnostics));
+        const fetchWarnThresholdMs = Math.ceil(
+          fetchTimeoutMs * LOCAL_WORKSPACE_FETCH_SLOW_WARN_RATIO,
+        );
+        if (diagnostics.elapsedMs >= fetchWarnThresholdMs) {
+          logWarn("local_pr_workspace_fetch_slow", {
+            owner,
+            repo,
+            pr: prNumber,
+            headSha,
+            checkoutMode: mode,
+            elapsedMs: diagnostics.elapsedMs,
+            fetchTimeoutMs,
+            utilizationPct: Math.round((diagnostics.elapsedMs / fetchTimeoutMs) * 100),
+          });
+        }
       } catch (error) {
         recorder.fetchAttempts.push(failedFetchAttempt(mode, error));
         throw error;
@@ -624,8 +640,19 @@ async function buildLocalWorkspace(
           if (!symbolIndexDisposed) symbolIndex = built;
           return symbolIndexStatus(symbolIndex);
         },
-        () => {
+        (error: unknown) => {
           symbolIndex = null;
+          if (!symbolIndexDisposed) {
+            const code = errorCode(error);
+            logWarn("local_pr_workspace_symbol_index_failed", {
+              owner,
+              repo,
+              pr: prNumber,
+              headSha,
+              message: errorMessage(error),
+              ...(code != null ? { errorCode: code } : {}),
+            });
+          }
           return { available: false } as const;
         },
       )

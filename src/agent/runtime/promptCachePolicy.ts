@@ -161,12 +161,11 @@ export function sessionRecordsPromptCacheBreak(role: AgentSessionRole): boolean 
     case "orchestrator":
     case "specialist":
     case "ci_summary":
-      return true;
     case "ask":
     case "description":
     case "triage":
     case "verification":
-      return false;
+      return true;
     default: {
       const exhaustive: never = role;
       return exhaustive;

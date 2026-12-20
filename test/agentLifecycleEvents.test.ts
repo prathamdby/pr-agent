@@ -36,6 +36,7 @@ vi.mock("../src/agentWork/agentEventsRepository.ts", async (importOriginal) => {
 
 import {
   createDurableLifecycleEventSink,
+  getDroppedAgentLifecycleEventCount,
   lifecycleEventToInsertRow,
   safeEmitPublishEvent,
   type AgentEventsContext,
@@ -67,6 +68,7 @@ describe("sanitizeAgentLifecycleEvent", () => {
   });
 
   it("rejects prompts, model text, tool payloads, and credentials", () => {
+    const before = getDroppedAgentLifecycleEventCount();
     expect(
       sanitizeAgentLifecycleEvent({
         kind: "turn",
@@ -112,6 +114,7 @@ describe("sanitizeAgentLifecycleEvent", () => {
         ok: false,
       }),
     ).toBeNull();
+    expect(getDroppedAgentLifecycleEventCount()).toBe(before + 4);
   });
 
   it("rejects Date, Map, and custom class instances", () => {

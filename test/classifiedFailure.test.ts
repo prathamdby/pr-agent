@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   escalatedToolRounds,
   escalatedVerificationInventory,
@@ -14,8 +14,10 @@ import {
 import {
   classifyFailure,
   classifiedFailureLogFields,
+  posthogSafePhase,
   type ClassifiedFailure,
 } from "../src/errors/classifiedFailure.ts";
+import * as evlog from "../src/evlog.ts";
 import { ESCALATED_TOOL_ROUNDS_CAP } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
@@ -188,6 +190,26 @@ describe("classifyFailure", () => {
     });
   });
 
+  it("classifies wrapped GitHub causes when the outer github AppError message is generic", () => {
+    const ghErr = Object.assign(new Error("Service Unavailable"), {
+      status: 503,
+      request: { url: "https://api.github.com/repos/acme/widget/pulls/42" },
+    });
+    const wrapped = new AppError({
+      domain: "github",
+      kind: "preflight_unavailable",
+      message: "temporary failure",
+      cause: ghErr,
+    });
+    expect(classifyFailure(wrapped)).toMatchObject({
+      failureDomain: "github",
+      errorKind: "server_error",
+      errorCode: "github.preflight_unavailable",
+      httpStatus: 503,
+      requestPath: "/repos/acme/widget/pulls/42",
+    });
+  });
+
   it("bounds classification of cyclic and deeply wrapped causes", () => {
     const cycle = new Error("boom");
     cycle.cause = cycle;
@@ -267,6 +289,92 @@ describe("classifyFailure", () => {
       phase: "synthesis",
       toolName: "publish_summary",
     });
+  });
+
+  it("preserves provider httpStatus for 429, 503, and 529 errors", () => {
+    expect(
+      classifyFailure(Object.assign(new Error("429 Too Many Requests"), { status: 429 })),
+    ).toMatchObject({
+      failureDomain: "provider",
+      errorKind: "rate_limit",
+      httpStatus: 429,
+    });
+    expect(
+      classifyFailure(Object.assign(new Error("503 Service Unavailable"), { status: 503 }), {
+        domain: "provider",
+      }),
+    ).toMatchObject({
+      failureDomain: "provider",
+      httpStatus: 503,
+    });
+    expect(
+      classifyFailure(
+        new AppError({
+          domain: "provider",
+          kind: "request_failed",
+          message: "Overloaded",
+          context: { status: 529 },
+        }),
+      ),
+    ).toMatchObject({
+      failureDomain: "provider",
+      httpStatus: 529,
+    });
+  });
+
+  it("classifies provider-text AppError as provider domain", () => {
+    expect(
+      classifyFailure(
+        new AppError({
+          domain: "review",
+          kind: "orchestrator_send_failed",
+          message: "429 Too Many Requests from model provider",
+        }),
+      ),
+    ).toMatchObject({
+      failureDomain: "provider",
+      errorKind: "rate_limit",
+      errorCode: "review.orchestrator_send_failed",
+    });
+    expect(
+      classifyFailure(
+        new AppError({
+          domain: "agent_work",
+          kind: "thread_mutation_lock_timeout",
+          message: "Thread mutation lock acquisition timed out",
+        }),
+      ),
+    ).toMatchObject({
+      failureDomain: "internal",
+      errorKind: "unknown",
+      errorCode: "agent_work.thread_mutation_lock_timeout",
+    });
+    expect(
+      classifyFailure(
+        new AppError({
+          domain: "review",
+          kind: "progress_lock_timeout",
+          message: "Progress publication lock acquisition timed out",
+        }),
+      ),
+    ).toMatchObject({
+      failureDomain: "internal",
+      errorKind: "unknown",
+      errorCode: "review.progress_lock_timeout",
+    });
+  });
+
+  it("warns when posthogSafePhase encounters an unlisted phase", () => {
+    const warnSpy = vi.spyOn(evlog, "logWarn").mockImplementation(() => {});
+    expect(posthogSafePhase("synthesis")).toBe("synthesis");
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(posthogSafePhase(undefined)).toBeUndefined();
+    expect(posthogSafePhase("")).toBeUndefined();
+    expect(posthogSafePhase("unexpected_phase")).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith("posthog_unlisted_phase", {
+      phase: "unexpected_phase",
+    });
+    warnSpy.mockRestore();
   });
 });
 

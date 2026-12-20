@@ -6,7 +6,8 @@ import * as v from "valibot";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
 import type { TriageScope } from "../../agentWork/types.ts";
 import { AppError, errorMessage } from "../../errors/appError.ts";
-import { logDebug, logInfo } from "../../evlog.ts";
+import { logDebug } from "../../evlog.ts";
+import { initReviewRunMetrics, logFeatureRunCompleted } from "../../review/run/reviewRunMetrics.ts";
 import {
   buildTriageUserContent,
   renderTriageRepairPrompt,
@@ -426,6 +427,11 @@ export async function runFullPrTriage(params: {
   readonly signal?: AbortSignal;
 }): Promise<TriageRunResult> {
   const { cfg, owner, repo, prNumber } = params;
+  initReviewRunMetrics({
+    provider: cfg.models.provider,
+    model: cfg.models.model,
+    mode: "triage",
+  });
   const workspaceState = createTriageWorkspaceToolState();
   const submitState = createSubmitTriageState();
   const workspaceTools = buildTriageWorkspaceTools({
@@ -480,7 +486,15 @@ export async function runFullPrTriage(params: {
       },
     },
   );
-  if (submitState.submitted) logInfo("triage_run_completed", { owner, repo, pr: prNumber });
+  logFeatureRunCompleted("triage_run_completed", {
+    owner,
+    repo,
+    pr: prNumber,
+    submitted: submitState.submitted,
+    commitCount: workspaceState.commitByThreadRootCommentId.size,
+    commitErrorCount: workspaceState.commitErrors.length,
+    validationFailed: submitState.lastValidationError != null,
+  });
   return {
     lastAssistant: assistantFromText(cfg, lastText, cfg.models.provider),
     submitted: submitState.submitted,

@@ -1,7 +1,12 @@
 import os from "node:os";
 import type { Pool, PoolClient } from "pg";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
-import { type Config, REVIEW_CANCEL_POLL_INTERVAL_MS } from "../settings/index.ts";
+import {
+  type Config,
+  LEASE_SLOW_RENEWAL_INTERVAL_RATIO,
+  LEASE_SLOW_RENEWAL_TTL_RATIO,
+  REVIEW_CANCEL_POLL_INTERVAL_MS,
+} from "../settings/index.ts";
 import { AppError, isAppError } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import { isKnownNoAcceptanceMutationError } from "../github/githubErrors.ts";
@@ -47,7 +52,16 @@ export function startLeaseRenewal(
   leaseEpoch: number,
   onLost: () => void,
 ): () => void {
+  const ttlMs = cfg.queue.prActorLeaseTtlSeconds * 1000;
+  const intervalMs = cfg.queue.prActorLeaseRenewalIntervalSeconds * 1000;
+  const slowRenewalThresholdMs = Math.max(
+    1,
+    Math.min(intervalMs * LEASE_SLOW_RENEWAL_INTERVAL_RATIO, ttlMs * LEASE_SLOW_RENEWAL_TTL_RATIO),
+  );
+  let lastRenewedAtMs = Date.now();
+  let consecutiveFailures = 0;
   const timer = setInterval(() => {
+    const startedAtMs = Date.now();
     void renewPrActorLease(pool, {
       ...key,
       workItemId,
@@ -55,28 +69,56 @@ export function startLeaseRenewal(
       ttlSeconds: cfg.queue.prActorLeaseTtlSeconds,
     }).then(
       (renewed) => {
+        const nowMs = Date.now();
+        const elapsedMs = Math.max(0, nowMs - startedAtMs);
         if (!renewed) {
           logWarn("pr_actor_lease_lost", {
             workItemId,
             resourceKey: key.resourceKey,
             workType: key.workType,
             leaseEpoch,
+            elapsedMs,
+            consecutiveFailures,
           });
           clearInterval(timer);
           onLost();
+          return;
+        }
+        consecutiveFailures = 0;
+        lastRenewedAtMs = nowMs;
+        const ttlHeadroomMs = Math.max(0, ttlMs - elapsedMs);
+        if (elapsedMs >= slowRenewalThresholdMs) {
+          logWarn("pr_actor_lease_renewal_slow", {
+            workItemId,
+            resourceKey: key.resourceKey,
+            workType: key.workType,
+            leaseEpoch,
+            elapsedMs,
+            thresholdMs: slowRenewalThresholdMs,
+            ttlHeadroomMs,
+          });
         }
       },
       (error: unknown) => {
+        const nowMs = Date.now();
+        const elapsedMs = Math.max(0, nowMs - startedAtMs);
+        consecutiveFailures += 1;
+        const ttlHeadroomMs = Math.max(0, lastRenewedAtMs + ttlMs - nowMs);
+        const code = errorCode(error);
         logWarn("pr_actor_lease_renewal_failed", {
           workItemId,
           resourceKey: key.resourceKey,
           workType: key.workType,
           leaseEpoch,
           message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+          consecutiveFailures,
+          elapsedMs,
+          ttlHeadroomMs,
         });
       },
     );
-  }, cfg.queue.prActorLeaseRenewalIntervalSeconds * 1000);
+  }, intervalMs);
   timer.unref();
   return () => {
     clearInterval(timer);

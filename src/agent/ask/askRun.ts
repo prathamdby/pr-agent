@@ -2,6 +2,7 @@ import type { Pool } from "pg";
 import type { CodeAnchor, ReplyTarget } from "../../agentWork/types.ts";
 import { loadPrHeadCiState } from "../../agentWork/prHeadCiState.ts";
 import { logInfo } from "../../evlog.ts";
+import { initReviewRunMetrics, logFeatureRunCompleted } from "../../review/run/reviewRunMetrics.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import {
   runWithRateLimitCircuit,
@@ -114,6 +115,12 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
     type: "ask",
   });
 
+  initReviewRunMetrics({
+    provider: cfg.models.provider,
+    model: cfg.models.model,
+    mode: "ask",
+  });
+
   return runWithRateLimitCircuit(circuit, async () => {
     const bundle = buildWorkspaceTools(params.workspace.reader, {
       pathGate: createAskPathGate(),
@@ -142,12 +149,14 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
       });
       usage = mergeExactUsage(usage, firstTurn.usage);
       let answer = { text: firstTurn.text.trim(), end: firstTurn.end };
+      let finalizeRounds = 0;
 
       for (
         let round = 0;
         round < MAX_ASK_FINALIZE_ROUNDS && (!answer.text || answer.end === "output_limit");
         round++
       ) {
+        finalizeRounds += 1;
         const finalizeTurn = await session.send(answer.text ? ASK_SHORTEN_NUDGE : ASK_RETRY_NUDGE, {
           phase: "ask",
           checkpointId: "ask:ask",
@@ -164,8 +173,9 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
         replyTarget,
         truncated: answer.text.length > 0 && answer.end === "output_limit",
       });
-      logInfo("ask_run_completed", {
+      logFeatureRunCompleted("ask_run_completed", {
         provider: cfg.models.provider,
+        toolRounds: 1 + finalizeRounds,
         hasAnswer: answer.text.length > 0,
         answerEnd: answer.end,
         metaRefusal: false,

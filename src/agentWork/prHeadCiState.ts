@@ -3,7 +3,7 @@ import type { PgBoss } from "pg-boss";
 import * as v from "valibot";
 import type { CiWorkTelemetry } from "../analytics/workCompleted.ts";
 import { inTransaction, pgBossDb } from "../db/postgres.ts";
-import { AppError } from "../errors/appError.ts";
+import { AppError, errorCode, errorMessage } from "../errors/appError.ts";
 import { logDebug, logWarn } from "../evlog.ts";
 
 import {
@@ -903,7 +903,15 @@ export async function loadCiWorkTelemetry(
 ): Promise<CiWorkTelemetry> {
   try {
     return ciWorkTelemetryFromRow(await loadPrHeadCiState(pool, owner, repo, headSha));
-  } catch {
+  } catch (error) {
+    const code = errorCode(error);
+    logWarn("ci_work_telemetry_load_failed", {
+      owner,
+      repo,
+      headSha,
+      message: errorMessage(error),
+      ...(code != null ? { errorCode: code } : {}),
+    });
     return { rollup: "none", failingCount: 0, authored: false };
   }
 }

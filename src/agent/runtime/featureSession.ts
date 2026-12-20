@@ -74,7 +74,13 @@ export async function createFeaturePiSession(params: {
   const eventSink = (event: AgentLifecycleEvent) => {
     try {
       params.eventSink?.(event);
-    } catch {}
+    } catch (error) {
+      logWarn("feature_session_event_sink_failed", {
+        role: params.role,
+        eventKind: event.kind,
+        message: errorMessage(error),
+      });
+    }
     durableEventSink?.(event);
   };
   const sessionAbort = new AbortController();
@@ -171,15 +177,43 @@ export async function runValidationRepairLoop(params: {
   readonly clearValidationError: () => void;
   readonly restoreValidationError?: (error: string) => void;
   readonly repair: (validationError: string) => Promise<void>;
+  readonly role?: AgentSessionRole;
+  readonly phase?: string;
 }) {
+  let attemptedRounds = 0;
   for (let repair = 0; repair < params.rounds && params.shouldContinue(); repair++) {
     const validationError = params.getValidationError();
     if (!validationError) break;
+    attemptedRounds = repair + 1;
+    logInfo("validation_repair_round_started", {
+      round: attemptedRounds,
+      maxRounds: params.rounds,
+      ...(params.role ? { role: params.role } : {}),
+      ...(params.phase ? { phase: params.phase } : {}),
+      errorCode: "validation_failed",
+      reason: validationError.slice(0, 160),
+    });
     params.clearValidationError();
     await params.repair(validationError);
     if (params.shouldContinue() && !params.getValidationError()) {
       params.restoreValidationError?.(validationError);
     }
+  }
+  const remainingError = params.getValidationError();
+  if (
+    attemptedRounds >= params.rounds &&
+    params.rounds > 0 &&
+    params.shouldContinue() &&
+    remainingError
+  ) {
+    logWarn("validation_repair_exhausted", {
+      rounds: attemptedRounds,
+      maxRounds: params.rounds,
+      ...(params.role ? { role: params.role } : {}),
+      ...(params.phase ? { phase: params.phase } : {}),
+      errorCode: "validation_failed",
+      reason: remainingError.slice(0, 160),
+    });
   }
 }
 
@@ -229,6 +263,8 @@ export async function runFeatureAgent<P>(
           }),
         ).text;
       },
+      role: rt.session.role,
+      phase: spec.finalize.phase,
     });
   try {
     if (spec.shouldContinue()) {

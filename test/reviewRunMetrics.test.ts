@@ -5,9 +5,11 @@ import {
   promptCacheSections,
 } from "../src/agent/runtime/promptCachePolicy.ts";
 import { specialistSharedPrefix } from "../src/prompts/shared.ts";
+import { AppError } from "../src/errors/appError.ts";
 import {
   deriveCacheExcellenceMetrics,
   initReviewRunMetrics,
+  logFeatureRunCompleted,
   logReviewRunCompleted,
   recordAgentTurnMetrics,
   recordPromptCacheBreak,
@@ -186,9 +188,29 @@ describe("reviewRunMetrics", () => {
     });
     expect(
       deriveCacheExcellenceMetrics({
+        providerInputTokens: 20,
+        cacheReadTokens: 80,
+        cacheWriteTokens: null,
+      }),
+    ).toEqual({
+      cacheHitRate: 0.8,
+      cacheWriteAmplification: null,
+    });
+    expect(
+      deriveCacheExcellenceMetrics({
         providerInputTokens: 10,
         cacheReadTokens: null,
         cacheWriteTokens: 5,
+      }),
+    ).toEqual({
+      cacheHitRate: null,
+      cacheWriteAmplification: 5,
+    });
+    expect(
+      deriveCacheExcellenceMetrics({
+        providerInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: null,
       }),
     ).toEqual({
       cacheHitRate: null,
@@ -228,6 +250,7 @@ describe("reviewRunMetrics", () => {
       cacheBreakSection: null,
       cacheBreakByte: null,
       cacheBreakSession: null,
+      cacheBreakCount: 0,
     });
     infoSpy.mockRestore();
   });
@@ -265,10 +288,149 @@ describe("reviewRunMetrics", () => {
       cacheBreakSection: "role_body",
       cacheBreakByte: 4,
       cacheBreakSession: "specialist",
+      cacheBreakCount: 2,
       modelTurnCount: 0,
     });
     expect(JSON.stringify(payload)).not.toContain(fixture);
     expect(JSON.stringify(payload)).not.toContain(specialistSharedPrefix);
+    infoSpy.mockRestore();
+  });
+
+  it("counts repeated cache breaks and warns after the first break", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const warnSpy = vi.spyOn(evlog, "logWarn");
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/ask" }, async () => {
+      initReviewRunMetrics({
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        mode: "ask",
+      });
+      recordPromptCacheBreak({ section: "role_body", byte: 12, session: "ask" });
+      recordPromptCacheBreak({ section: "history", byte: 4, session: "ask" });
+      recordPromptCacheBreak({ section: "tool_definitions", byte: 9, session: "ask" });
+      const snap = snapshotReviewRunMetrics();
+      expect(snap?.cacheBreakSection).toBe("role_body");
+      expect(snap?.cacheBreakByte).toBe(12);
+      expect(snap?.cacheBreakSession).toBe("ask");
+      expect(snap?.cacheBreakCount).toBe(3);
+    });
+    const repeated = warnSpy.mock.calls.filter(
+      ([event]) => event === "prompt_cache_break_repeated",
+    );
+    expect(repeated).toHaveLength(2);
+    expect(repeated[0]?.[1]).toMatchObject({
+      section: "history",
+      cacheBreakCount: 2,
+      firstBreakSection: "role_body",
+    });
+    expect(repeated[1]?.[1]).toMatchObject({
+      section: "tool_definitions",
+      cacheBreakCount: 3,
+      firstBreakSection: "role_body",
+    });
+    warnSpy.mockRestore();
+  });
+
+  it("warns when turn cache hit rate drops sharply", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const warnSpy = vi.spyOn(evlog, "logWarn");
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
+      initReviewRunMetrics({
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        mode: "review",
+      });
+      recordReviewMetric({
+        kind: "model_turn",
+        usage: { estimated: false, inputTokens: 20, cacheReadTokens: 80 },
+      });
+      recordReviewMetric({
+        kind: "model_turn",
+        usage: { estimated: false, inputTokens: 90, cacheReadTokens: 10 },
+      });
+    });
+    const degraded = warnSpy.mock.calls.filter(([event]) => event === "prompt_cache_degraded");
+    expect(degraded).toHaveLength(1);
+    expect(degraded[0]?.[1]).toMatchObject({
+      previousHitRate: 0.8,
+      currentHitRate: 0.1,
+    });
+    warnSpy.mockRestore();
+  });
+
+  it("preserves typed AppError fields on failed tool_call events", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
+      initReviewRunMetrics({
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        mode: "review",
+      });
+      const cause = new Error("upstream 503");
+      const err = new AppError({
+        domain: "github",
+        kind: "preflight_unavailable",
+        message: "GitHub preflight failed",
+        cause,
+      });
+      recordReviewMetric({
+        kind: "tool_call",
+        name: "listPullRequestFiles",
+        ok: false,
+        error: err,
+        errorMessage: err.message,
+      });
+      const snap = snapshotReviewRunMetrics();
+      expect(snap?.toolCallErrors).toBe(1);
+      expect(snap?.lastFailure).toMatchObject({
+        failureDomain: "github",
+        errorCode: "github.preflight_unavailable",
+        toolName: "listPullRequestFiles",
+        causeChain: ["upstream 503"],
+      });
+      expect(snap?.recentToolErrors).toHaveLength(1);
+    });
+  });
+
+  it("emits enriched non-review completion events with logFeatureRunCompleted", async () => {
+    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
+    const infoSpy = vi.spyOn(evlog, "logInfo");
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/triage" }, async () => {
+      initReviewRunMetrics({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        mode: "triage",
+      });
+      recordReviewMetric({
+        kind: "tool_call",
+        name: "readWorkspaceFile",
+        ok: true,
+        durationMs: 25,
+      });
+      recordReviewMetric({
+        kind: "tool_input_repaired",
+        tool: "submitTriage",
+        repairs: ["stringified_json_array"],
+      });
+      logFeatureRunCompleted("triage_run_completed", {
+        owner: "o",
+        repo: "r",
+        pr: 1,
+        submitted: true,
+      });
+    });
+    const payload = infoSpy.mock.calls.find(([event]) => event === "triage_run_completed")?.[1];
+    expect(payload).toMatchObject({
+      mode: "triage",
+      owner: "o",
+      repo: "r",
+      pr: 1,
+      submitted: true,
+      toolCallCount: 1,
+      toolMs: 25,
+      toolInputRepairs: { "submitTriage:stringified_json_array": 1 },
+      cacheBreakCount: 0,
+    });
     infoSpy.mockRestore();
   });
 

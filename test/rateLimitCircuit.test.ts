@@ -15,6 +15,7 @@ import {
   PRIMARY_RATE_LIMIT_MAX_RETRIES,
   SECONDARY_RATE_LIMIT_MAX_RETRIES,
 } from "../src/settings/index.ts";
+import * as analytics from "../src/analytics/index.ts";
 import * as evlog from "../src/evlog.ts";
 
 describe("rateLimitCircuit", () => {
@@ -173,5 +174,93 @@ describe("rateLimitCircuit", () => {
     expect(circuit.isOpen()).toBe(true);
     nowMs += 5_000;
     expect(circuit.isOpen()).toBe(false);
+  });
+
+  it("enriches circuit open and short-circuit logs with logger correlation context and emits analytics", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const captureEvent = vi.spyOn(analytics, "captureEvent").mockImplementation(() => undefined);
+    const fakeLogger = {
+      getContext: () => ({
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 42,
+        workItemId: "wi-1",
+        executionId: "exec-1",
+      }),
+    };
+    vi.spyOn(evlog, "tryUseLogger").mockReturnValue(fakeLogger as never);
+
+    const circuit = createRateLimitCircuit({ installationId: 21, threshold: 1 });
+    const executors = wrapExecutorsWithRateLimitCircuit({
+      searchCode: vi.fn(async () => ({ ok: true })),
+    });
+
+    await runWithRateLimitCircuit(circuit, async () => {
+      noteRateLimitRetryExhausted("secondary");
+      expect(logWarn).toHaveBeenCalledWith(
+        "github_rate_limit_circuit_opened",
+        expect.objectContaining({
+          installationId: 21,
+          owner: "acme",
+          repo: "widgets",
+          prNumber: 42,
+          workItemId: "wi-1",
+          executionId: "exec-1",
+          kind: "secondary",
+          lastErrorKind: "secondary",
+        }),
+      );
+      expect(captureEvent).toHaveBeenCalledWith({
+        distinctId: "installation:21",
+        event: "github rate limit circuit opened",
+        properties: expect.objectContaining({
+          installationId: 21,
+          owner: "acme",
+          repo: "widgets",
+          prNumber: 42,
+          workItemId: "wi-1",
+          executionId: "exec-1",
+          lastErrorKind: "secondary",
+        }),
+      });
+
+      const result = await executors.searchCode?.({});
+      expect(result).toEqual({ error: true, message: CIRCUIT_OPEN_TOOL_RESULT });
+      expect(logWarn).toHaveBeenCalledWith(
+        "github_tool_circuit_short_circuit",
+        expect.objectContaining({
+          installationId: 21,
+          owner: "acme",
+          repo: "widgets",
+          prNumber: 42,
+          workItemId: "wi-1",
+          executionId: "exec-1",
+          tool: "searchCode",
+          lastErrorKind: "secondary",
+          errorKind: "secondary",
+        }),
+      );
+    });
+  });
+
+  it("logs a warning instead of throwing when circuit-open analytics fails", () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    vi.spyOn(analytics, "captureEvent").mockImplementation(() => {
+      throw new Error("analytics down");
+    });
+
+    const circuit = createRateLimitCircuit({ installationId: 22, threshold: 1 });
+    runWithRateLimitCircuit(circuit, () => {
+      noteRateLimitRetryExhausted("primary");
+    });
+
+    expect(logWarn).toHaveBeenCalledWith(
+      "github_rate_limit_circuit_analytics_failed",
+      expect.objectContaining({
+        installationId: 22,
+        kind: "primary",
+        message: "analytics down",
+      }),
+    );
   });
 });

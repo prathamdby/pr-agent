@@ -531,7 +531,7 @@ describe("analytics facade", () => {
     expect(beforeSend?.(event)).toBe(event);
   });
 
-  it("sends AI traces through a client that does not sanitize tool bodies", async () => {
+  it("sends AI traces through a client with before_send sanitization", async () => {
     const { createPostHogAiCapture } = await import("../src/analytics/index.ts");
     const capture = await createPostHogAiCapture({ projectToken: "phc_ai", host: "" });
     expect(mockPostHog.PostHog).toHaveBeenCalledWith("phc_ai", {
@@ -539,18 +539,51 @@ describe("analytics facade", () => {
       maxQueueSize: 1000,
       enableExceptionAutocapture: false,
       enableFullAiCapture: true,
+      before_send: expect.any(Function),
     });
     const created = mockPostHog.instances.at(-1);
-    expect(created?.options.before_send).toBeUndefined();
+    const beforeSend = created?.options.before_send;
+    const sanitized = beforeSend?.({
+      distinctId: "installation:1",
+      event: "$ai_generation",
+      properties: {
+        $ai_input: "repository text",
+        query: "find auth middleware",
+        body: "review comment body",
+        apiKey: "opaque-ai-key",
+        password: "opaque-password",
+        note: "Bearer secret-ai-token",
+      },
+    }) as { properties?: Record<string, unknown> } | undefined;
+    expect(sanitized?.properties).toEqual({
+      $ai_input: "repository text",
+      query: "find auth middleware",
+      body: "review comment body",
+      apiKey: "[redacted]",
+      password: "[redacted]",
+      note: "[redacted]",
+    });
     capture.capture({
       distinctId: "installation:1",
       event: "$ai_generation",
-      properties: { $ai_input: "repository text", $process_person_profile: false },
+      properties: {
+        $ai_input: "repository text",
+        query: "find auth middleware",
+        body: "Bearer secret-body-token",
+        apiKey: "opaque-ai-key",
+        $process_person_profile: false,
+      },
     });
     expect(created?.captureAi).toHaveBeenCalledWith({
       distinctId: "installation:1",
       event: "$ai_generation",
-      properties: { $ai_input: "repository text", $process_person_profile: false },
+      properties: {
+        $ai_input: "repository text",
+        query: "find auth middleware",
+        body: "[redacted]",
+        apiKey: "[redacted]",
+        $process_person_profile: false,
+      },
     });
   });
 });
@@ -1220,8 +1253,15 @@ describe("posthog ai traces", () => {
     });
     expect(captured).toBe(0);
     await vi.advanceTimersByTimeAsync(500);
+    expect(warning).toHaveBeenCalledWith("agent_trace_queue_high_water", {
+      queued: expect.any(Number),
+      maxQueued: 400,
+      queuedBytes: expect.any(Number),
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
     expect(warning).toHaveBeenCalledWith("agent_trace_send_failed", {
       count: expect.any(Number),
+      errorMessage: "posthog down",
     });
     const afterFailure = captured;
     expect(afterFailure).toBeGreaterThan(0);
