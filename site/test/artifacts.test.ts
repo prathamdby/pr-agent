@@ -459,6 +459,9 @@ describe("Vercel API handlers", () => {
     expect(headerOnly.length).toBeGreaterThan(0);
     for (const route of headerOnly) {
       expect(route.continue).toBe(true);
+      const index = routes.indexOf(route);
+      expect(index).toBeLessThan(filesystemIndex);
+      expect(index).toBeLessThan(fallbackIndex);
     }
     if (!isRecord(config.functions)) throw new Error("Missing Vercel functions config");
     const homeFunction = config.functions["api/home.ts"];

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 import { chromiumPath } from "./chromium.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
@@ -59,6 +59,31 @@ async function startStaticServer(): Promise<{ server: http.Server; origin: strin
   return { server, origin: `http://127.0.0.1:${serverPort(server)}` };
 }
 
+async function setTheme(page: Page, expected: "dark" | "light"): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const current = await page.evaluate((target) => {
+      const now = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+      if (now === target) {
+        return now;
+      }
+      const label = target === "dark" ? /Dark theme/i : /Light theme/i;
+      const button = [...document.querySelectorAll("button")].find(
+        (candidate) =>
+          label.test(candidate.getAttribute("aria-label") ?? "") &&
+          candidate.getClientRects().length > 0,
+      );
+      button?.click();
+      return now;
+    }, expected);
+    if (current === expected) {
+      return;
+    }
+    await page.waitForTimeout(150);
+  }
+  throw new Error(`Theme did not become ${expected}`);
+}
+
 describe("prerendered hydration", () => {
   it("hydrates the landing page and keeps the 404 head metadata in sync", async () => {
     const { server, origin } = await startStaticServer();
@@ -71,6 +96,7 @@ describe("prerendered hydration", () => {
       const context = await browser.newContext({
         viewport: { width: 1440, height: 900 },
         colorScheme: "light",
+        reducedMotion: "reduce",
         locale: "en-US",
       });
       const page = await context.newPage();
@@ -106,6 +132,10 @@ describe("prerendered hydration", () => {
         () => document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
       );
       expect(homeCanonical).toBeTruthy();
+      await setTheme(page, "dark");
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("dark");
+      await setTheme(page, "light");
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("light");
 
       const response = await page.goto(`${origin}/missing-route`, {
         waitUntil: "load",
@@ -113,28 +143,10 @@ describe("prerendered hydration", () => {
       });
       expect(response?.status()).toBe(404);
       await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
-      const hydrated = await page.evaluate(async () => {
-        const dark = [...document.querySelectorAll("button")].find(
-          (button) =>
-            /Dark theme/i.test(button.getAttribute("aria-label") ?? "") &&
-            button.getClientRects().length > 0,
-        );
-        if (!dark) {
-          return { ok: false };
-        }
-        dark.click();
-        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        const darkTheme = document.documentElement.dataset.theme;
-        const light = [...document.querySelectorAll("button")].find(
-          (button) =>
-            /Light theme/i.test(button.getAttribute("aria-label") ?? "") &&
-            button.getClientRects().length > 0,
-        );
-        light?.click();
-        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        return { ok: darkTheme === "dark", darkTheme };
-      });
-      expect(hydrated.ok).toBe(true);
+      await setTheme(page, "dark");
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("dark");
+      await setTheme(page, "light");
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("light");
       const notFound = await page.evaluate(() => ({
         robots: document.querySelector('meta[name="robots"]')?.getAttribute("content") ?? null,
         canonical: document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,

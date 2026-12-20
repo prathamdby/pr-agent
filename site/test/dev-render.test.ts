@@ -19,15 +19,15 @@ function freePort(): Promise<number> {
   });
 }
 
-async function waitForDevServer(url: string, output: () => string): Promise<void> {
+async function waitForDevServer(origin: string, output: () => string): Promise<void> {
   const deadline = Date.now() + 60_000;
   let last = "no response";
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+      const response = await fetch(`${origin}/`, { signal: AbortSignal.timeout(2_000) });
       const body = await response.text();
       if (response.status === 200 && body.includes('id="root"')) {
-        return;
+        break;
       }
       last = `HTTP ${response.status}`;
     } catch (error) {
@@ -35,7 +35,23 @@ async function waitForDevServer(url: string, output: () => string): Promise<void
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Dev server did not become ready (${last}):\n${output()}`);
+  if (Date.now() >= deadline) {
+    throw new Error(`Dev server did not become ready (${last}):\n${output()}`);
+  }
+  for (const pathname of ["/app/entry-client.tsx", "/virtual:stylex.css"]) {
+    try {
+      const response = await fetch(`${origin}${pathname}`, { signal: AbortSignal.timeout(60_000) });
+      await response.arrayBuffer();
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Dev server could not transform ${pathname} (${reason}):\n${output()}`, {
+        cause: error,
+      });
+    }
+  }
 }
 
 function stopProcess(pid: number | undefined): void {
@@ -71,7 +87,7 @@ describe("site dev server", () => {
     });
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
-      await waitForDevServer(`${origin}/`, () => output);
+      await waitForDevServer(origin, () => output);
       browser = await chromium.launch({
         executablePath: chromiumPath(),
         args: ["--no-sandbox", "--disable-dev-shm-usage"],
@@ -85,6 +101,14 @@ describe("site dev server", () => {
       const consoleErrors: string[] = [];
       const pageErrors: string[] = [];
       const failedRequests: string[] = [];
+      const pendingRequests = new Map<string, number>();
+      let responseCount = 0;
+      page.on("request", (request) => {
+        pendingRequests.set(request.url(), Date.now());
+      });
+      page.on("requestfinished", (request) => {
+        pendingRequests.delete(request.url());
+      });
       page.on("console", (message) => {
         if (message.type() === "error") {
           consoleErrors.push(message.text());
@@ -94,9 +118,11 @@ describe("site dev server", () => {
         pageErrors.push(error.message);
       });
       page.on("requestfailed", (request) => {
+        pendingRequests.delete(request.url());
         failedRequests.push(`${request.url()} ${request.failure()?.errorText ?? ""}`);
       });
       page.on("response", (response) => {
+        responseCount += 1;
         if (response.status() >= 400) {
           failedRequests.push(`${response.status()} ${response.url()}`);
         }
@@ -112,6 +138,7 @@ describe("site dev server", () => {
         return route.fulfill({ status: 204, body: "" });
       });
       try {
+        await page.bringToFront();
         await page.goto(`${origin}/`, { waitUntil: "commit", timeout: 30_000 });
         await page.waitForFunction(
           () => {
@@ -126,7 +153,7 @@ describe("site dev server", () => {
             );
           },
           null,
-          { timeout: 60_000 },
+          { timeout: 60_000, polling: 100 },
         );
         await page.waitForTimeout(400);
         const rendered = await page.evaluate(() => {
@@ -147,10 +174,33 @@ describe("site dev server", () => {
         expect(pageErrors).toHaveLength(0);
         expect(consoleErrors).toHaveLength(0);
       } catch (error) {
+        const state = await page
+          .evaluate(() => ({
+            url: location.href,
+            readyState: document.readyState,
+            html: document.documentElement.outerHTML.slice(0, 1200),
+            header: document.querySelector("header") !== null,
+            heading: document.querySelector("h1") !== null,
+            wrap: document.querySelector(".site-header") !== null,
+            wrapPosition: (() => {
+              const wrap = document.querySelector(".site-header");
+              return wrap ? getComputedStyle(wrap).position : "";
+            })(),
+          }))
+          .catch((evaluateError: unknown) => ({
+            evaluateError:
+              evaluateError instanceof Error ? evaluateError.message : String(evaluateError),
+          }));
+        const pending = [...pendingRequests.entries()].map(
+          ([url, startedAt]) => `${url} (${Date.now() - startedAt} ms)`,
+        );
         const detail = [
           `console errors: ${JSON.stringify(consoleErrors)}`,
           `page errors: ${JSON.stringify(pageErrors)}`,
           `failed requests: ${JSON.stringify(failedRequests)}`,
+          `responses: ${responseCount}`,
+          `pending requests: ${JSON.stringify(pending)}`,
+          `page state: ${JSON.stringify(state)}`,
           `dev output: ${output.slice(-4000)}`,
         ].join("\n");
         throw new Error(`${error instanceof Error ? error.message : String(error)}\n${detail}`, {
