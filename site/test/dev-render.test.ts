@@ -127,15 +127,29 @@ describe("site dev server", () => {
           failedRequests.push(`${response.status()} ${response.url()}`);
         }
       });
-      await page.route("**/_vercel/insights/**", (route) => {
-        if (route.request().url().endsWith("/script.js")) {
-          return route.fulfill({
-            status: 200,
-            contentType: "application/javascript",
-            body: "window.va = window.va || function () {};",
-          });
+      let routeQueue = Promise.resolve();
+      await page.route(`${origin}/**`, (route) => {
+        const url = route.request().url();
+        if (url.includes("/_vercel/insights/")) {
+          if (url.endsWith("/script.js")) {
+            return route.fulfill({
+              status: 200,
+              contentType: "application/javascript",
+              body: "window.va = window.va || function () {};",
+            });
+          }
+          return route.fulfill({ status: 204, body: "" });
         }
-        return route.fulfill({ status: 204, body: "" });
+        const type = route.request().resourceType();
+        if (type !== "script" && type !== "stylesheet") {
+          return route.continue();
+        }
+        const request = routeQueue.then(async () => {
+          const response = await route.fetch();
+          await route.fulfill({ response });
+        });
+        routeQueue = request.catch(() => undefined);
+        return request;
       });
       try {
         await page.bringToFront();
@@ -194,12 +208,23 @@ describe("site dev server", () => {
         const pending = [...pendingRequests.entries()].map(
           ([url, startedAt]) => `${url} (${Date.now() - startedAt} ms)`,
         );
+        let serverProbe = "none";
+        const firstPending = pendingRequests.keys().next().value;
+        if (firstPending) {
+          try {
+            const probe = await fetch(firstPending, { signal: AbortSignal.timeout(2000) });
+            serverProbe = `HTTP ${probe.status} ${(await probe.arrayBuffer()).byteLength} B`;
+          } catch (probeError) {
+            serverProbe = probeError instanceof Error ? probeError.message : String(probeError);
+          }
+        }
         const detail = [
           `console errors: ${JSON.stringify(consoleErrors)}`,
           `page errors: ${JSON.stringify(pageErrors)}`,
           `failed requests: ${JSON.stringify(failedRequests)}`,
           `responses: ${responseCount}`,
           `pending requests: ${JSON.stringify(pending)}`,
+          `server probe: ${serverProbe}`,
           `page state: ${JSON.stringify(state)}`,
           `dev output: ${output.slice(-4000)}`,
         ].join("\n");
