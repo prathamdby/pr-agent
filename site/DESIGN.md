@@ -44,7 +44,7 @@ These rules are followed without exception. They are grouped the way the site ap
 ### User interface
 
 - Radii are concentric: outer radius = inner radius + padding. See [Radii](#radii) for the `.tabs-shell` maths.
-- Align optically, not geometrically. `.btn` uses `line-height: 1` with `items-center` so icon and label share one optical centre; list bullets sit at `mt-2 size-1.5` rather than on the line box centre.
+- Align optically, not geometrically. `.btn` uses `line-height: 1` with `align-items: center` so icon and label share one optical centre; list bullets sit at `margin-top: var(--spacing-inline)` and 0.375rem rather than on the line box centre.
 - A button with an icon on one side takes less padding on that side: `.btn-trailing` is `padding-inline: 1rem 0.75rem`, `.btn-leading` is `0.75rem 1rem`.
 - Depth is layered `box-shadow`, not borders. The first layer of every shadow token is a hairline standing in for a border.
 - Raster images carry a 1px, 8% outline so a light image still has an edge: `img { outline: 1px solid rgb(0 0 0 / 0.08); outline-offset: -1px; }`. The logo, which already has an edge, opts out with `outline-none`.
@@ -61,7 +61,7 @@ These rules are followed without exception. They are grouped the way the site ap
 - Transitions for interactions, keyframes for one-offs. `.btn`, `.swap`, `.menu-panel`, and `.disclosure` transition; `rise` and `panel-in` are keyframes. `panel-in` only plays when a tab is picked with the pointer: on page load and while arrowing through the strip the panel switches instantly, because keyboard-driven actions should not animate.
 - Themes crossfade; they do not snap and they do not freeze transitions. The toggle runs the switch inside `document.startViewTransition`, and `::view-transition-old(root)` and `::view-transition-new(root)` run 200ms. The toggle has its own `view-transition-name: theme-toggle` and is drawn live, so its thumb never ghosts. Where the API is missing, or under `prefers-reduced-motion: reduce`, the theme changes instantly. The moon’s settle overshoots by about 16%, not a large bounce.
 - `will-change: transform` on anything that jitters by 1–2px during motion: `.window`.
-- Stagger entrances in small groups. The hero runs `motion-safe:animate-rise` at 0ms, 60ms, and 120ms for its three blocks.
+- Stagger entrances in small groups. The hero runs the `rise` keyframes at 0ms, 60ms, and 120ms for its three blocks inside `prefers-reduced-motion: no-preference`.
 - No animation on page load unless intentional. The hero rise is the one intentional load animation. Every other section is still until the reader acts.
 - Hover feedback is instant: colour and background hovers run 150ms, never longer.
 - All motion goes away under `prefers-reduced-motion: reduce`: no lift, no press scale, no sheen, no copy ring, no menu scale, no thumb travel or icon rotation.
@@ -74,7 +74,7 @@ These rules are followed without exception. They are grouped the way the site ap
 - `text-wrap: balance` on `h1` to `h6`, and `text-wrap: pretty` on `p`, `li`, `dd`, `dt`, and `figcaption`; both set in `@layer base`. `.chip` balances its lines too. Short card titles such as the PR mock title take `text-balance`; paragraphs, descriptions, and list items keep `pretty`, even where an engine leaves a residual orphan. One paragraph carries a measured `text-balance` exception: the review capability detail at 320px, where Chromium `pretty` leaves `attention.` alone while `balance` wraps it with `that need attention.` Keep overrides to six lines or fewer and never override a heading with `wrap`, `pretty`, or `nowrap`. The CTA heading’s deliberate mobile pill stack (`max-sm:flex`) reads as three balanced display lines, an intentional exception to single-line balance.
 - `overflow-wrap: break-word` on paragraphs; `overflow-wrap: anywhere` (`wrap-anywhere`) on the 404 resource paths where a long token must wrap. Never use `word-break: break-all` or `line-break: anywhere`.
 - `white-space: nowrap` on labels that must not break in flex rows: `.btn`, `.menu-row`, `.menu-well`, `GhPill`, `Eyebrow`, the PR mock tabs, check labels, check stats, and `Details`, plus `.wordmark-sky`. A crowded mock row wraps as a row (`flex-wrap`) instead of squeezing a label; standalone callout chips keep `max-w-full` and wrap on balanced lines.
-- Ellipsised text gets a tooltip only when it is cut: `TruncatedText` (`site/components/truncated-text.tsx`) sets `title` from the full visible text on pointer enter or focus when `scrollWidth > clientWidth`, and clears it otherwise. It replaces every `.truncate` label (the clone command, header product name, mock URL, mock check status lines, triage finding, and `GhComment` header), and the flex child takes `min-w-0` so it can shrink to truncate.
+- Ellipsised text gets a tooltip only when it is cut: `TruncatedText` (`site/components/truncated-text.tsx`) sets `title` from the full visible text on pointer enter or focus when `scrollWidth > clientWidth`, and clears it otherwise. It wraps every truncated label (the clone command, header product name, mock URL, mock check status lines, triage finding, and `GhComment` header), with `shared.truncate` and StyleX `minWidth: 0` on the flex child so it can shrink.
 - Chinese typography is scoped with `:lang(zh)`; `<html lang="en">` keeps English rules. `:lang(zh)` gets `text-autospace: normal` and `text-spacing-trim: trim-start`; code, inputs, and monospaced text reset to `no-autospace` and `space-all`; Chinese paragraphs justify at `max-width: 26em`, excluding `.figure-sky`, `.inline-flex`, and `.tabular`. No Chinese copy or headings exist today, so BudouX break points and `word-break: keep-all` for Chinese headings stay unset rather than making headings unbreakable.
 - Non-breaking spaces (U+00A0) join only an em dash to its name and a number to its unit. The copy has no em dash pair. Published docs in `site/lib/llmsKnowledge.ts` join these number and unit pairs: `5 minutes`, `4 GB`, `65,536 UTF-16`, `14 days`, three `30 days`, two `1 MiB`, and `8 MiB`; `site/public/llms.txt` is regenerated from them.
 - Font smoothing on the root: `-webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale`.
@@ -90,7 +90,7 @@ These rules are followed without exception. They are grouped the way the site ap
 - `accent` is reserved for the brand blue. Status colours have their own tokens.
 - Contrast is measured against the real background, in both themes. Light `text-tertiary` (`#687286`) clears 4.5:1 on both `surface` (4.8:1) and `surface-raised` (4.5:1), so small labels and muted detail stay readable. Do not lighten it; anything paler fails on `surface-raised`. Dark `text-tertiary` (`#8390a6`) reads 5.9:1 on `surface` (`#0b111c`), 5.4:1 on `surface-raised` (`#131a27`), and 4.9:1 on `surface-hover`; dark `text-secondary` (`#a7b2c4`) reads 8.8:1 on `surface`; `accent-text` (`#7ab8ff`) reads 9.1:1. Two exceptions are approved: the white legal bar on the deep end of the sky fold (see [Footer and wordmark](#footer-and-wordmark)), and the cloud-filled `$0` in the pricing band, which is display art at 200px and up and stays real text (see [Section, heading, eyebrow](#section-heading-eyebrow)).
 - Dark is a second set of values for the same primitives behind one switch, `:root[data-theme="dark"]`. Components never branch on the theme and carry no `dark:` overrides.
-- Gradients interpolate `in oklab`: `.wash`, `.sky-tint`, `.sky-rise`, `.sky-band`, `.figure-sky`, `.sky-fold-lead`, `.sky-fold`, `.wordmark-sky`, and the comparison column wash (`bg-linear-to-b/oklab`).
+- Gradients interpolate `in oklab`: `.wash`, `.sky-tint`, `.sky-rise`, `.sky-band`, `.figure-sky`, `.sky-fold-lead`, `.sky-fold`, `.wordmark-sky`, and the comparison column wash (`styles.highlight` in `site/components/alternatives.tsx`).
 
 ### Accessibility
 
@@ -103,12 +103,12 @@ These rules are followed without exception. They are grouped the way the site ap
 - Every `<img>` has `alt`. The logo beside the product name uses `alt=""` because the name carries the meaning.
 - Labels are visible. The page has no inputs; if one arrives, no placeholder-only labels.
 - Never block paste, keep submit enabled. Not exercised today. Keep it that way if a form arrives.
-- Hit areas are at least 24px, preferably 40–44px: `.btn` is 40px tall, header buttons 36px, mobile menu links and tabs 44px, footer links `min-h-8`, the footer social marks `size-6`. Small text links that cannot grow without moving the layout (the footer legal bar, the 404 resource paths, the `GhDetails` summary in mocks) take `.hit-area`, a `::after` that reaches 4px above and below and 6px to each side. Keep that inset under half the gap to the next target.
+- Hit areas are at least 24px, preferably 40–44px: `.btn` is 40px tall, header buttons 36px, mobile menu links and tabs 44px, footer links `minHeight: 2rem` via `styles.link`, the footer social marks `styles.socialLink` at 1.5rem. Small text links that cannot grow without moving the layout (the footer legal bar, the 404 resource paths, the `GhDetails` summary in mocks) take `.hit-area`, a `::after` that reaches 4px above and below and 6px to each side. Keep that inset under half the gap to the next target.
 - `.btn` sets `cursor: pointer` (preflight resets buttons to the default cursor), the shared `.btn` class sets `user-select: none`, and `html` clears `-webkit-tap-highlight-color` so the press scale is the only tap feedback.
 - Mock links are inert. The triage mock’s `thread` cells are styled like GitHub links but render as `span`, because a mock has no real thread to open.
 - `pointer-events: none` on decoration: rails, the header sentinel, wash textures, the hero, pricing, and sky fold clouds, the hero fade, the comparison column wash, the wordmark.
 - Hover styles only inside `@media (hover: hover)` in `globals.css` and in StyleX property conditions.
-- `prefers-reduced-motion` is honoured: keyframe entrances are `motion-safe:`, the `.disclosure` height animation is inside `no-preference`, and `reduce` removes the button lift, press scale, sheen, and copy ring, zeroes the `.btn-trailing` chevron, `.disclosure-icon`, `.menu-panel`, `.menu-scrim`, `.theme-thumb`, and `.swap` transitions, and turns smooth scrolling off.
+- `prefers-reduced-motion` is honoured: keyframe entrances set StyleX `animationName`/duration/timing/fill only inside `no-preference`, the `.disclosure` height animation is inside `no-preference`, and `reduce` removes the button lift, press scale, sheen, and copy ring, zeroes the `.btn-trailing` chevron, `.disclosure-icon`, `.menu-panel`, `.menu-scrim`, `.theme-thumb`, and `.swap` transitions, and turns smooth scrolling off.
 - `role="status"` for quiet confirmations (`CopyButton`, where the region is a sibling of the button so the confirmation never joins the button’s accessible name); `role="alert"` only for something that needs attention now.
 - Never colour alone. Every comparison mark and pill pairs its colour with an icon or text.
 - The skip link is the first focusable element in `<body>`.
@@ -117,7 +117,7 @@ These rules are followed without exception. They are grouped the way the site ap
 
 - `html { scroll-padding-top: 80px }` clears the 64px sticky header for anything scrolled into view, including keyboard focus, so a focused control is never hidden under the header. Anchor targets add `scroll-mt-5` (20px) on top, so every anchored section's first line lands exactly 100px down.
 - `html { overscroll-behavior: none }` is gated by `@media (pointer: fine)` to disable page overscroll for a fine primary pointer. Coarse-pointer devices keep native overscroll and pull-to-refresh.
-- Group spacing is at least twice item spacing: cards `gap-4` inside sections that start at `mt-10 sm:mt-12`; footer links stacked at `min-h-8` under headings at `mt-2` inside columns at `gap-12`.
+- Group spacing is at least twice item spacing: cards use `var(--spacing-group)` gaps inside sections that start at `var(--spacing-block)` (`var(--spacing-region)` from 40rem); footer links stack at `2rem` minimum height under headings at `var(--spacing-inline)` inside columns at `var(--spacing-region)`.
 
 ### Writing
 
@@ -333,7 +333,7 @@ Light is the default set of values; dark re-points a subset of them. There is on
 
 - **The switch.** `data-theme="light" | "dark"` on `<html>`. In `globals.css` the `:root` block holds the light primitives and a nested `&[data-theme="dark"]` block re-points the ones that flip (the table under [Primitives](#primitives)), sets `color-scheme: dark`, and flips the weights of shadows, clouds, type, and the header edge. Semantic tokens and components never change.
 - **Before first paint.** `renderThemeScript()` in `site/lib/theme.ts` is inlined in the head by `site/scripts/prerender.mjs`. It reads `localStorage.theme` (`"light"` or `"dark"`), falls back to `prefers-color-scheme`, sets `data-theme`, and updates `theme-color` (`#ffffff` or `#0b111c`, from `THEME_CHROME`). The theme attribute sits on `<html>` outside the React root, so hydration never owns it. Nothing flashes.
-- **The toggle.** `site/components/theme-toggle.tsx`: a two-slot pill (`.theme-toggle`) with a raised thumb (`.theme-thumb`) that slides 30px under the active slot. Sun and Moon are Hugeicons at `size-4`, stroke 1.5. The group is named “Theme” and the buttons “Light theme” and “Dark theme” with `aria-pressed`. A click keeps the choice in memory and tries to store it, so the system preference only decides until the reader picks, even when storage is blocked. With no choice in memory or storage the page follows the system as it changes. It sits before the GitHub link on desktop and before “Deploy” on a phone. Below a `23.5rem` header it leaves the bar and shows in the mobile menu.
+- **The toggle.** `site/components/theme-toggle.tsx`: a two-slot pill (`.theme-toggle`) with a raised thumb (`.theme-thumb`) that slides 30px under the active slot. Sun and Moon are Hugeicons at 1rem (`styles.icon`), stroke 1.5. The group is named “Theme” and the buttons “Light theme” and “Dark theme” with `aria-pressed`. A click keeps the choice in memory and tries to store it, so the system preference only decides until the reader picks, even when storage is blocked. With no choice in memory or storage the page follows the system as it changes. It sits before the GitHub link on desktop and before “Deploy” on a phone. Below a `23.5rem` header it leaves the bar and shows in the mobile menu.
 - **Motion.** The thumb travels in 200ms on `cubic-bezier(0.2, 0.8, 0.2, 1)`. The sun turns 90° as it goes inactive; the moon settles from −30° on `cubic-bezier(0.34, 1.16, 0.64, 1)`. The page crossfades in 200ms through a view transition, and is instant where the API is missing or motion is reduced.
 - **What stays light in dark.** The footer wordmark and the pricing `$0` keep their light cloud fill (`cloud-*` tokens), the primary button keeps its blue, and `on-accent` stays white. Cloud puffs on skies turn into a faint haze (`--color-haze` at `--cloud-strength`).
 - **Dark type.** Lighter weights, a touch more tracking and leading; see [Type scale](#type-scale).
@@ -350,7 +350,7 @@ Light is the default set of values; dark re-points a subset of them. There is on
 | `--radius-xl`  | 20px  | Pricing shells                                                                                             |
 | `--radius-2xl` | 24px  | Tabs shell                                                                                                 |
 
-Radii compose concentrically: an element nested with 4px of padding steps down one size (`xl` 20 to `lg` 16 to `md` 12 to `sm` 8), and one nested with 2px of padding steps `sm` 8 to `xs` 6. When the padding is larger than the outer radius the maths gives zero; step down at least one size instead. A `rounded-lg` card with `p-6` holds `rounded-md` wells, `rounded-sm` tiles, and `rounded-xs` chips. An inner element is never rounder than its container.
+Radii compose concentrically: an element nested with 4px of padding steps down one size (`xl` 20 to `lg` 16 to `md` 12 to `sm` 8), and one nested with 2px of padding steps `sm` 8 to `xs` 6. When the padding is larger than the outer radius the maths gives zero; step down at least one size instead. A `--radius-lg` card with 1.5rem padding holds `--radius-md` wells, `--radius-sm` tiles, and `--radius-xs` chips. An inner element is never rounder than its container.
 
 Worked example, the tabs shell in `globals.css`:
 
@@ -371,7 +371,7 @@ Worked example, the tabs shell in `globals.css`:
 }
 ```
 
-Worked example, the CTA command box in `site/components/cta-banner.tsx`: the box is `card p-inset-xs` (16px radius, 8px padding), so the primary `CopyButton` inside it is `rounded-sm` (8px). The same maths puts `rounded-xs` chips inside `py-1` code captions and `rounded-sm` tiles inside `p-6` cards.
+Worked example, the CTA command box in `site/components/cta-banner.tsx`: the box is `.card` with `styles.card` (`--radius-lg` 16px, `--spacing-inset-xs` 8px padding), so the primary `CopyButton` inside it is `styles.primary` (`--radius-sm` 8px). The same maths puts `--radius-xs` chips inside hair-padded code captions and `--radius-sm` tiles inside `--spacing-inset-md` cards.
 
 ## Depth
 
@@ -426,9 +426,9 @@ Recipes, all in `globals.css`:
 - **Icon swap.** `.swap` is an `inline-grid` with every child on `grid-area: 1 / 1`; children transition `opacity, scale`. A hidden child takes 160ms to `opacity: 0; scale: 0.92`; the shown child takes 200ms back to rest. Used by the menu button (`Menu` and `X`) and `CopyButton` (`Copy` and `Check`). The `data-shown` state sits on wrapper spans around the icons, because the Hugeicons component does not forward data attributes to its SVG; put it on the icon and both icons render at once.
 - **Disclosures.** `.disclosure-icon` transitions `rotate 200ms`; `.disclosure[open] .disclosure-icon { rotate: 45deg }` turns the plus into a cross. Under `prefers-reduced-motion: no-preference`, `.disclosure::details-content` transitions `block-size 240ms` and `content-visibility 240ms allow-discrete`, which relies on `interpolate-size: allow-keywords` on `html`.
 - **Sticky header.** A `.site-header-fill` layer inside the header fades `opacity` in 180ms on `var(--ease-out-quart)` when `data-stuck="true"` or `data-open="true"`. That layer sits above the page sheet and below the bar content and carries the translucent surface fill, `backdrop-filter: blur(12px)`, and the `shadows.header` StyleX constant. The header drops `shadow-header-edge` in those states so the hairline is not doubled. Under reduced motion the fade duration is 0.
-- **Hovers.** `transition-colors duration-150` on links; the `.btn` variants change background inside `@media (hover: hover)`.
+- **Hovers.** Links transition `color` over 150ms; the `.btn` variants change background inside `@media (hover: hover)`.
 - **Skip link.** `transition: transform 150ms var(--ease-out-quart)` from `translateY(-200%)` to `0` on `:focus-visible`.
-- **Reduced motion.** `html { scroll-behavior: auto }`; `.btn` keeps only its colour and shadow transitions; the lift, press, chevron slide, sheen, copy ring, menu scale, thumb travel, and icon rotation are removed; and `.skip-link, .disclosure-icon, .menu-panel, .menu-scrim, .theme-thumb, .swap > *, .site-header-fill { transition-duration: 0ms }`. Utility transitions that move something (the hero pill press, the `GhDetails` chevron) add `motion-reduce:transition-none`. Keyframe entrances are applied with the `motion-safe:` variant, so they never run for readers who asked for less motion.
+- **Reduced motion.** `html { scroll-behavior: auto }`; `.btn` keeps only its colour and shadow transitions; the lift, press, chevron slide, sheen, copy ring, menu scale, thumb travel, and icon rotation are removed; and `.skip-link, .disclosure-icon, .menu-panel, .menu-scrim, .theme-thumb, .swap > *, .site-header-fill { transition-duration: 0ms }`. StyleX motion transitions on the hero pill press and `GhDetails` chevron set `transition-property: none` under `prefers-reduced-motion: reduce`. Keyframe entrances use StyleX animation longhands only inside `prefers-reduced-motion: no-preference`, so they never run for readers who asked for less motion.
 
 ## Spacing
 
@@ -492,8 +492,8 @@ Every margin, padding, gap, and scroll inset on the site sits on a single global
 - **Breakpoints.** Media-query steps: `sm` 40rem, `md` 48rem, `lg` 64rem. `.page-frame` uses `min-width: 84rem`. `.site-header` is an inline-size container with queries at `23.5rem` and `49.9375rem`.
 - **Section rhythm.** `Section` renders a `py-section-sm sm:py-section-md lg:py-section-lg` band around a `container-x scroll-mt-page-sm` that carries the anchor `id`. Content under a `SectionHeading` starts at `mt-block sm:mt-region`.
 - **Anchors.** Every section the header or footer links to is a `Section` (pricing builds the same band by hand, see [Section, heading, eyebrow](#section-heading-eyebrow)), and the `id` sits on its inner container, not the padded band, so the band's `py-16`/`py-20`/`py-24` never shifts where the content lands. The container's `scroll-mt-5` (20px) plus the root `scroll-padding-top` of 80px puts the first line 100px down at every breakpoint, clearing the 64px header with room to spare. `aria-labelledby` stays on the `<section>`. The providers strip sets `scroll-mt-5` on its unpadded `<section>` by hand because it is not a `Section`; its top rule lands at the same 100px.
-- **Sticky header.** `sticky top-0 z-40`, 64px tall, transparent at the top of the page so the hero sky runs behind it. A 1px sentinel above it (`absolute inset-x-0 top-0 h-px`) feeds an `IntersectionObserver`; when the sentinel leaves the viewport the header gets `data-stuck="true"`. `data-open="true"` (the mobile menu) uses the same fill, so the menu never sits on bare sky or page content. The fill, blur, and `shadow-header` live on a `.site-header-fill` layer inside the header, above the page sheet and below the bar content, and fade in (see [Motion](#motion)). `shadow-header-edge` stays only while the bar is at rest.
-- **Sticky side columns.** Features and FAQ pin their copy column at `lg:sticky lg:top-28 lg:self-start` (112px, under the header).
+- **Sticky header.** `styles.headerWrap` is sticky top-0 z-40, 64px tall, transparent at the top of the page so the hero sky runs behind it. A 1px `styles.sentinel` above it feeds an `IntersectionObserver`; when the sentinel leaves the viewport the header gets `data-stuck="true"`. `data-open="true"` (the mobile menu) uses the same fill, so the menu never sits on bare sky or page content. The fill, blur, and `shadow-header` live on a `.site-header-fill` layer inside the header, above the page sheet and below the bar content, and fade in (see [Motion](#motion)). `styles.headerRest` applies `shadow-header-edge` only while the bar is at rest.
+- **Sticky side columns.** Features and FAQ pin their heading column from 64rem through `styles.aside` (`position: sticky`, `top: var(--spacing-section-xl)`, `align-self: flex-start`).
 - **Grid ratios.** Features `5fr` / `7fr`; footer `4fr` / `2fr` / `2fr` / `3fr`; FAQ `4fr` / `8fr`; tab panel `9fr` / `11fr`; quickstart step `2fr` / `3fr`. Always `minmax(0, …)` so long code or paths cannot widen a column.
 - **Page order** (`site/app/index.tsx`): Header, Hero, Providers, Features (`#features`), UseCases (`#examples`), Capabilities (`#capabilities`), Pricing (`#pricing`), Alternatives (`#alternatives`), Faq (`#faq`), Quickstart (`#usage`), CtaBanner, Footer.
 
@@ -501,23 +501,7 @@ Every margin, padding, gap, and scroll inset on the site sits on a single global
 
 ### Buttons
 
-`.btn` is the shared chassis; variants add colour. From `globals.css`:
-
-```css
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  height: 2.5rem;
-  padding-inline: 1rem;
-  border-radius: var(--radius-sm);
-  font-size: 0.875rem;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-}
-```
+`.btn` is the shared chassis; variants add colour through the global classes in `globals.css` (`display: inline-flex`, `height: 2.5rem`, `padding-inline: 1rem`, `--radius-sm`, 0.875rem, weight 500, `line-height: 1`). `Button` and `ButtonLink` in `site/components/button.tsx` compose `.btn`, `.btn-${variant}`, and `.btn-trailing` or `.btn-leading`, wrap the label in a `<span>`, and add `target="_blank" rel="noopener noreferrer"` when `external` is set. Style values enter through the global classes and `shadows.*`; callers size and colour icons with StyleX.
 
 | Class            | Fill and ink                                      | Depth             | Hover (`@media (hover: hover)`)                                                      |
 | ---------------- | ------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------ |
@@ -527,115 +511,57 @@ Every margin, padding, gap, and scroll inset on the site sits on a single global
 | `.btn-trailing`  | `padding-inline: 1rem 0.75rem` for an icon after  |                   |                                                                                      |
 | `.btn-leading`   | `padding-inline: 0.75rem 1rem` for an icon before |                   |                                                                                      |
 
-`Button` and `ButtonLink` in `site/components/button.tsx` compose those classes from `variant`, `trailingIcon`, and `leadingIcon`, wrap the label in a `<span>`, and add `target="_blank" rel="noopener noreferrer"` when `external` is set. External links use `ArrowUpRight` in `text-text-tertiary`; internal ones use `ChevronRight`. Header buttons override the height with `h-9`; nav items are `btn btn-ghost nav-link h-9 font-normal`; the icon-only menu button is `btn btn-ghost size-9 px-0` with an `aria-label`.
+Header buttons use `site/components/header.tsx` style objects: `styles.navLink` is 2.25rem tall with weight 400; `styles.githubLink` does the same and hides below 40rem; `styles.deploy` sets its height; `styles.menuButton` is a 2.25rem square with zero inline padding, switching to `styles.menuButtonOpen` while open. `.nav-link` supplies its inline padding from `globals.css`.
 
-```tsx
-<ButtonLink href="#usage" trailingIcon={<ChevronRight className="size-4" />}>
-  Deploy yourself
-</ButtonLink>
-<CopyButton
-  text={SETUP_PROMPT}
-  label="Copy prompt"
-  variant="secondary"
-  iconAfter
-  prefix={<AssistantMarks />}
-/>
-```
-
-The hero pairs the primary link with a secondary `CopyButton` whose `prefix` is three `size-3.5` provider marks in `text-text-secondary`, so “any AI tool” is shown rather than said.
+The hero pairs a primary `ButtonLink` with `btn-sheen` and a trailing `ChevronRight` (`styles.iconSm`) with a secondary `CopyButton` using `styles.marks` and `styles.mark` for the three provider marks.
 
 ### Section, heading, eyebrow
 
-`site/components/section.tsx` owns the page band and its heading block.
+`site/components/section.tsx` owns the page band and heading block through StyleX:
 
-```tsx
-<section aria-labelledby={labelledBy} className="py-16 sm:py-20 lg:py-24">
-  <div id={id} className="container-x scroll-mt-5">
-    {children}
-  </div>
-</section>
-```
-
-- `Eyebrow`: `tabular inline-flex -rotate-2 items-center gap-inline rounded-full sky-tint py-hair pr-related pl-inline text-label font-title tracking-label whitespace-nowrap text-accent-text shadow-soft` with a `h-1.5 w-3.5 rounded-full bg-accent-solid` dash before the word. The tilt matches the word pills.
-- `SectionTitle`: the eyebrow, an optional `figure` slot, then the section `h2` recipe at `mt-5`, as a fragment. It takes the `h2` `id`, the eyebrow text, and the figure (only pricing passes one).
-- `SectionHeading`: `SectionTitle`, then an optional `max-w-[58ch]` description at `mt-3`; an optional `action` renders beside the copy on `md` (`md:flex-row md:items-end md:justify-between md:gap-12`) and under it on narrow screens.
+- `Section` applies `styles.section` padding-block (`--spacing-section-sm`, `--spacing-section-md`, `--spacing-section-lg` at 40rem and 64rem), and wraps children in `container-x` plus `shared.scrollMtPageSm`.
+- `Eyebrow` applies `tabular sky-tint` with `styles.eyebrow` (inline-flex, `-2deg` rotation, pill radius, hair/inline padding, label type, accent-text ink, `shadows.soft`) and `styles.eyebrowMark` (0.375rem by 0.875rem accent-solid pill).
+- `SectionTitle` renders the eyebrow, an optional `figure` slot, and the `h2` with `styles.title` (fluid `clamp(1.875rem, 3.4vw, 2.625rem)`, display weight, 1.12 line-height, `-0.025em` tracking).
+- `SectionHeading` adds `styles.heading` (column below 48rem; row with end alignment and space-between from 48rem), `styles.headingCopy` (max-width 42rem), optional `styles.description` (max-width 58ch, body/secondary ink, lead at 40rem), and `styles.action` (`flex-shrink: 0`).
 - Sections with a side column (features, FAQ) and the centred pricing band place `SectionTitle` in that column themselves instead of using `SectionHeading`.
-- Pricing builds its own band, `<section className="sky-band py-20 sm:py-24 lg:py-30">`, around the usual `container-x scroll-mt-5` with `#pricing`. The heading block is `mx-auto flex max-w-2xl flex-col items-center text-center`: the eyebrow, the `$0` figure passed to `SectionTitle` as `figure` (`figure-sky tabular mt-7 mb-2`), the `h2`, and one `max-w-[52ch]` line. The plans are shell cards: each `li` is a white shell (`flex flex-col rounded-xl bg-surface p-2 shadow-card`) holding a `wash wash-clouds flex aspect-[4/3] flex-col items-center justify-center gap-5 rounded-md shadow-soft` panel inset at the top (20px shell, 8px padding, 12px panel, so the radii stay concentric) with a `size-20 rounded-md bg-surface shadow-card` tile carrying the plan's Hugeicons mark in `text-accent-text` and a `rounded-full bg-surface shadow-soft` pill with the plan's price line; the `h3` and one `text-sm text-text-secondary` line sit in the shell's footer (`flex-1 px-3 pt-4 pb-3`). Every odd-indexed card flips at every width: the copy takes `order-first pt-3 pb-4` and sits above the panel, so the cards alternate in the three-up row and in the stacked column, and the flipped panel stays flush with the shell's bottom inset. The grid spans the container, so the cards line up with the heading and the copy above them.
-- `.sky-band` is white at both edges with a sky between. Its stops are in `rem` from the top (`surface` at 0, `wash-mid` at 9rem, a peak of `color-mix(in oklab, var(--color-wash-strong) 92%, var(--color-accent-bright))` at 24rem, `wash-mid` at 50rem, `surface` at 100%), so the deepest blue stays behind `$0` however tall the stacked cards make the band on a phone. `.sky-band::before` adds four white puffs on the edges, blurred by 16px.
-- `.figure-sky` fills `$0` with cloud, the `.wordmark-sky` recipe: two white radial puffs over a `to bottom in oklab` gradient from `on-accent` at 18% through `wash-soft` at 60% to `wash-mid` at 92%, clipped to the glyphs with `background-clip: text`. It is `clamp(12.5rem, 20.8vw, 17.5rem)`, weight 500, line height `0.84`, tracking `-0.06em`, with `padding-inline: 0.085em 0.145em` so the painted box reaches past the `$` overhang and the tracked `0`. It stays real text, so screen readers and the copy see “$0”.
+- Pricing (`site/components/pricing.tsx`) uses `.sky-band` with `styles.section`, `styles.center`, `styles.figure` on `figure-sky tabular`, `styles.description`, `styles.list` (three columns from 48rem), `styles.card` (surface, `--radius-xl`, inset-xs padding, `shadows.card`), `styles.art` (`.wash .wash-clouds`, 4/3 aspect, `--radius-md`, `shadows.soft`), `styles.artIcon` / `styles.artIconGlyph`, `.tabular` `styles.price`, and `styles.copy` with `styles.copyNormal` or `styles.copyFlipped` (`order: -9999`) for alternating cards. `.sky-band` remains the white-edged sky band with four blurred edge puffs, and `.figure-sky` keeps the cloud fill defined by the `.wordmark-sky` recipe.
 
 ### Cards, tiles, chips, wells
 
-- **Card**: `.card` (`flex flex-col` when the card needs a bottom slot). `.card` sets `border-radius: var(--radius-lg)`, `--color-surface`, and `shadows.card`; padding stays with the caller. No border. `.card` sits in the `.wash :is(.window, .card, .bg-surface) *` selector, so shadows inside a card on a wash stay neutral.
-- **Icon tile**: `grid size-10 shrink-0 place-items-center rounded-sm bg-accent-soft text-accent-text` holding a `size-5` icon. The features timeline uses the round sky variant, `grid size-11 place-items-center rounded-full sky-tint text-accent-text shadow-soft`, joined by a `w-px bg-line` spine.
-- **Chip**: `.chip` sets the xs radius, raised-surface fill, hair/inline padding, xs type, and `shadows.ring`, plus `text-wrap: balance`. Ink, weight, and font family stay with the caller.
-- **Command chip**: `chip font-mono font-medium text-accent-text`; the “Automatic” chip is the same with `text-text-secondary`. Inside the tab panel the chip is `rounded-xs bg-accent-soft px-2 py-1 font-mono text-xs font-medium text-accent-text`.
-- **Step pill**: `tabular inline-flex h-7 -rotate-2 items-center rounded-full sky-tint px-2.5 text-xs font-pill tracking-pill whitespace-nowrap text-accent-text shadow-soft`.
-- **Hero pill link**: `inline-flex h-8 items-center gap-2 rounded-full bg-surface pr-3 pl-1.5 text-label whitespace-nowrap text-text-secondary shadow-soft`, pressing to `scale 0.97`, with a `size-5 rounded-full bg-accent-soft text-accent-text` badge holding a `Star size-3`, the label “Star PR Agent on GitHub”, and an `ArrowUpRight size-3.5 text-text-tertiary` because it leaves the site (`REPO_URL`, new tab).
-- **Well** (a list inside a card): `divide-y divide-line rounded-md bg-surface-raised px-5 shadow-ring`.
-- **Feature cue**: `inline-flex max-w-full items-center chip font-mono text-text-secondary`.
+- **Card**: `.card` sets `border-radius: var(--radius-lg)`, `--color-surface`, and `shadows.card`; callers add column flex and padding with StyleX. It sits in `.wash :is(.window, .card, .bg-surface) *`, keeping inner shadows neutral on a wash.
+- **Icon tile**: `site/components/capabilities.tsx` uses `styles.iconTile` (2.5rem square, `--radius-sm`, accent-soft fill, accent-text ink) with `styles.iconTileIcon` (1.25rem); `site/components/features.tsx` uses `styles.stepBadge` for its timeline markers and `styles.rail` for the spine.
+- **Chip**: `.chip` owns the xs radius, raised-surface fill, hair/inline padding, xs type, `shadows.ring`, and balanced wrapping; callers set ink, weight, and family. `capabilities.tsx` adds `styles.chip` or `styles.chipCode` (mono, accent-text); use-cases chips use `styles.command`; quickstart step pills use `styles.stepBadge`.
+- **Hero pill link**: `styles.starLink` (2rem tall, inline-flex, gap-inline, surface fill, pill radius, label type, `shadows.soft`, color and press-scale transitions), `styles.starBadge`, `styles.starIcon`, and `styles.arrowIcon`; it opens the repository in a new tab.
+- **Wells and lists**: `site/components/quickstart.tsx` uses `styles.fields`/`styles.field`/`styles.fieldDivider` for the env table and `styles.commands`/`styles.command`/`styles.commandDivider` for the commands list; `styles.stack` spaces the code blocks.
+- **Feature cue**: `site/components/features.tsx` uses `styles.cue` with the global chip recipe.
 
 ### CodeBlock and CopyButton
 
-`site/components/code-block.tsx` is a `figure` with `rounded-md bg-surface-raised p-1.5 shadow-ring`. The `figcaption` is `pt-0.5 pr-0.5 pb-1.5 pl-2` with a `Terminal` icon, the label, and a ghost `CopyButton` whose `target` is `` `${label} snippet` ``, so two “Copy” buttons in one step read as “Copy Terminal snippet” and “Copy .env snippet” to a screen reader. The `pre` is `overflow-x-auto rounded-xs bg-surface p-4 text-label leading-body shadow-soft`. Highlighting is minimal and by hand: in `bash`, a `#` line is `block whitespace-pre-wrap text-text-tertiary` (comments may wrap) and every other line keeps its first word in `text-accent-text` and never wraps (the block scrolls instead); in `dotenv`, the key is `text-accent-text`, `=` is `text-text-tertiary`, the value `text-text-secondary`.
+`site/components/code-block.tsx` uses `styles.figure` (`--radius-lg`, surface-raised, inset-xs padding, `shadows.ring`), `styles.caption`, `styles.labelWrap`, `styles.terminal`, and `styles.viewport` (on `ScrollArea`'s `pre`: `--radius-sm`, surface fill, inset-sm padding, label/body type, `shadows.soft`). Highlight spans use `styles.line`, `styles.lineWrap`, `styles.muted`, `styles.accent`, `styles.text`, and `styles.secondary`; bash comments wrap and other lines scroll horizontally, while dotenv keys, `=`, and values use the accent, muted, and secondary inks. The caption carries a ghost `CopyButton` with `target` set to `` `${label} snippet` ``.
 
-`site/components/copy-button.tsx` confirms with an icon swap and a label change, so the state never rests on colour alone:
-
-```tsx
-const icon = (
-  <span className="swap size-4" aria-hidden="true">
-    <span data-shown={!copied} className="grid place-items-center">
-      <Copy className={iconAfter ? "size-4 text-text-tertiary" : "size-3.5"} />
-    </span>
-    <span data-shown={copied} className="grid place-items-center">
-      <Check className={iconAfter ? "size-4 text-success" : "size-3.5 text-success"} />
-    </span>
-  </span>
-);
-
-<>
-  <button type="button" onClick={copy} className={chassis}>
-    {prefix}
-    {iconAfter ? null : icon}
-    <span className="grid">
-      <span className={copied ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"}>
-        {label}
-      </span>
-      <span className={copied ? "col-start-1 row-start-1" : "invisible col-start-1 row-start-1"}>
-        Copied
-      </span>
-    </span>
-    {iconAfter ? icon : null}
-  </button>
-  <span role="status" className="sr-only">
-    {copied ? "Copied to clipboard" : ""}
-  </span>
-</>;
-```
-
-Both labels occupy the same grid cell, so the button keeps the width of the longer one and the swap never shifts layout. The `role="status"` region beside the button repeats the confirmation for screen readers. State is a timestamp and resets 1600ms after the latest copy, so copying again restarts the window. A denied clipboard write is swallowed because the text stays visible and selectable beside the button. Chassis per variant: `ghost` is `btn btn-ghost h-7 gap-1.5 rounded-xs pr-2 pl-1.5 text-xs` (code blocks, icon side one step tighter), `primary` is `btn btn-primary btn-leading h-9 rounded-xs text-label` (the CTA command box), `secondary` is `btn btn-secondary btn-trailing` with `iconAfter`, or `btn btn-secondary px-3` when a `prefix` puts marks on the leading side too (the hero). `prefix` renders before the label.
+`site/components/copy-button.tsx` keeps both labels in `styles.labelGrid` with `styles.visibleLabel` and `styles.hiddenLabel` so the button width never changes, swaps icons inside the global `.swap` using `shared.gridCenter` faces, and exposes `role="status"` text in `shared.srOnly`. Its variants use `styles.primary` (height 2.25rem, sm radius, label type), `styles.ghost` (height 1.75rem, hair gap, xs radius, inline padding, 0.75rem type, compact line-height), or the secondary global button with `styles.secondaryPrefix` when a prefix is present. State is a timestamp that resets after 1600ms; a denied clipboard write is swallowed. Global CSS supplies `copy-ring` and `check-pop` under `prefers-reduced-motion: no-preference` and the 160/200ms `.swap` transitions.
 
 ### GitHub output primitives
 
 `site/components/github-output/primitives.tsx` renders bot output the way GitHub’s light theme does, so the examples look like the real thing.
 
-| Primitive   | Recipe                                                                                                                                                                                                             |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GhComment` | `styles.comment` on an `<article>` in a `.window` frame or `.commentInline`; header `styles.header` with `styles.avatar`, `styles.headerText`, and the `.botBadge` pill; the header paragraph uses `TruncatedText` |
-| `GhTitle`   | `styles.title`: a markdown `##` heading as GitHub renders it                                                                                                                                                       |
-| `GhNote`    | `styles.note` with `styles.noteLabel` and `styles.noteIcon`: a semantic accent rule, an `Info` icon, and the Note label                                                                                            |
-| `GhCode`    | `styles.code`: raised well, compact pill padding, mono at meta size                                                                                                                                                |
-| `GhLabel`   | `styles.label`: semibold ink                                                                                                                                                                                       |
-| `GhKvTable` | `styles.table`: full-width border-collapse, `styles.kvRow`, `styles.kvKey`, `styles.kvValue`, no header row                                                                                                        |
-| `GhDetails` | `.disclosure` on a `<details>` with `styles.detailsSummary` and `styles.detailsChevron`, whose `ChevronRight` rotates 90° on open                                                                                  |
-| `GhPill`    | `styles.pill` plus `styles.toneSuccess`, `styles.toneDanger`, `styles.toneWarning`, `styles.toneNeutral`, or `styles.toneAccent`                                                                                   |
-| `GhPre`     | `ScrollArea` (`as="pre"`, `axis="x"`) with `styles.pre`: mono at meta size, leading-mock, raised well                                                                                                              |
+| Primitive   | Recipe                                                                                                                                                                                                                |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GhComment` | `styles.comment` on an `<article>` in a `.window` frame or `styles.commentInline`; header `styles.header` with `styles.avatar`, `styles.headerText`, and `styles.botBadge`; the header paragraph uses `TruncatedText` |
+| `GhTitle`   | `styles.title`: a markdown `##` heading as GitHub renders it                                                                                                                                                          |
+| `GhNote`    | `styles.note` with `styles.noteLabel` and `styles.noteIcon`: a semantic accent rule, an `Info` icon, and the Note label                                                                                               |
+| `GhCode`    | `styles.code`: raised well, compact pill padding, mono at meta size                                                                                                                                                   |
+| `GhLabel`   | `styles.label`: semibold ink                                                                                                                                                                                          |
+| `GhKvTable` | `styles.table`: full-width border-collapse, `styles.kvRow`, `styles.kvKey`, `styles.kvValue`, no header row                                                                                                           |
+| `GhDetails` | `.disclosure` on a `<details>` with `styles.detailsSummary` and `styles.detailsChevron`, whose `ChevronRight` rotates 90° on open                                                                                     |
+| `GhPill`    | `styles.pill` plus `styles.toneSuccess`, `styles.toneDanger`, `styles.toneWarning`, `styles.toneNeutral`, or `styles.toneAccent`                                                                                      |
+| `GhPre`     | `ScrollArea` (`as="pre"`, `axis="x"`) with `styles.pre`: mono at meta size, leading-mock, raised well                                                                                                                 |
 
 Pill tones use the matching semantic pairs: success, danger, warning, neutral, and accent. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `triage-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
 
 ### Window and wash
 
-`.window` is the mock-up shell: `bg-surface`, `border-radius: var(--radius-md)`, `--shadow-float`, `will-change: transform`. `PrWindow` (`site/components/pr-window.tsx`) adds browser chrome: `border-b border-line bg-surface-raised px-3 py-2`, three `size-2.5 rounded-full bg-line` dots, and a URL pill `tabular min-w-0 flex-1 truncate rounded-xs bg-surface px-related py-hair text-center text-meta text-text-tertiary shadow-ring` rendered by `TruncatedText`. Its title paragraph balances (`text-balance`). The PR tabs are one `scrollbar-none scroll-hint flex overflow-x-auto` row of `shrink-0 whitespace-nowrap` items, so narrow screens scroll them instead of wrapping. The checks header is `flex flex-wrap` with `whitespace-nowrap` labels and `tabular` stats; check rows keep their labels `shrink-0 whitespace-nowrap` and truncate status text with `tabular min-w-0 truncate` in `TruncatedText`. `.scroll-hint` fades each end only while that end has more tabs past it (a scroll-driven mask; a fitting row has no fade). The baseline is `shadow-[inset_0_-1px_0_var(--color-line)]` rather than a border, so the active tab's `border-b-2` paints over it without a negative margin the scroll box would clip. The PR mock is `aria-hidden`; the real examples live in the use-cases tabs.
+`.window` is the mock-up shell: surface fill, `--radius-md`, `--shadow-float`, `will-change: transform`. `site/components/pr-window.tsx` adds `styles.root`, `styles.chrome`, `styles.dots`/`styles.dot`, a `TruncatedText` URL pill (`styles.url`), `styles.head`, `styles.title` and `styles.number`, `styles.meta`, tabs (`styles.tabs`, `styles.tab`, `styles.tabActive`, `styles.count`), `styles.body`, and the checks block (`styles.checks`, `checksHeader`, `checksTitle`, `checksStats`, `checkRow`, `checkDivider`, icon/name/text/details styles). The tab strip keeps `scrollbar-none scroll-hint` so overflow fades at each end through a scroll-driven mask; fitting rows stay crisp. `.window` is `aria-hidden`; the real examples live in the use-cases tabs.
 
 `.wash` is the blue panel behind mock-ups:
 
@@ -653,145 +579,45 @@ Pill tones use the matching semantic pairs: success, danger, warning, neutral, a
 }
 ```
 
-Every wash deepens towards the bottom, the way the skies around it do. `.wash-clouds::after` paints six white radial puffs, banked along the bottom edge on both sides and unequal in size, over `inset: -20%` blurred by 12px. It is `z-index: -1` inside the wash’s isolated stacking context, so it stays under every child: the tab media well, the pricing panels, and the triage mock are `wash wash-clouds`, the CTA word pill is a bare `wash`.
-
-`.sky-tint` is the pale fill for small marks on white: `to bottom in oklab` from `surface` at 0% through `wash-soft` at 45% to `wash-mid` at 100%. Eyebrows, step pills, feature step tiles, and the hero word pill use it. It joins the wash ink rule (`.wash *, .sky-tint *`), so the hero pill’s avatar casts a blue shadow on it. Every wash is `pointer-events: none` texture over a real container; children position themselves with `absolute` insets or normal flow.
+`.wash-clouds::after` paints six white radial puffs over `inset: -20%` blurred by 12px at `z-index: -1`, staying under every child. The tab media well, pricing panels, and triage mock apply `wash wash-clouds`; the CTA word pill applies a bare `wash`.
 
 ### Use-cases tabs
 
-`site/components/use-cases.tsx` is the section the maintainer cares most about. The strip and the panel share one shell, so the strip reads as the top of the card rather than a separate control.
-
-- Shell: `tabs-shell mt-10 sm:mt-12` (`--shadow-card`, `bg-surface-raised`, 8px padding).
-- Strip: `role="tablist"` in `grid grid-cols-2 gap-1 sm:grid-cols-4`. Selected tab is `btn tabs-tab h-11 bg-surface text-ui text-text shadow-soft`, the same depth as the panel below it; the rest are `btn btn-ghost tabs-tab h-11 text-ui font-normal`. Roving `tabIndex` (`0` on the selected tab, `-1` elsewhere) with ArrowLeft, ArrowRight, Home, and End handled on the list.
-- Panel: `tabs-panel grid gap-1.5 lg:h-[39rem] lg:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] lg:overflow-hidden`. The height is fixed at `lg` so switching tabs never moves the page.
-- Copy column: `flex flex-col p-5 sm:p-8 lg:p-10`, plus `motion-safe:animate-panel-in` after a pointer pick. Each pointer pick remounts that column so the keyframe plays again; arrowing through the strip does not. It holds the command chip, the `h3`, the description, a `divide-y divide-line` bullet list, and a `mt-auto pt-8` button so the CTA sits on the same baseline in every tab.
-- Preview: `wash wash-clouds tabs-media p-4 sm:p-6 lg:p-8`, then a frame at `h-[24rem] [mask-image:linear-gradient(to_bottom,black_78%,transparent_100%)] sm:h-[27rem] lg:absolute lg:inset-8 lg:h-auto`. At `lg` the preview is taken out of flow, so its content can never stretch the row. Inside it, `role="region"` with `aria-label="{tab} example output"` and `tabIndex={0}` is `scrollbar-none h-full overflow-y-auto overscroll-contain rounded-md focus-visible:outline-offset-[-3px]`: long outputs scroll behind the bottom fade with no visible scrollbar.
-- Every panel is rendered and toggled with `hidden`, so each keeps its scroll position and the DOM order matches the strip.
+`site/components/use-cases.tsx` owns the tabbed examples with StyleX: `styles.shell` on `.tabs-shell`, `styles.tablist` (2 columns, 4 from 40rem), `styles.tab` with `styles.tabSelected` or `styles.tabUnselected`, `styles.panel` (grid, 39rem and two unequal columns from 64rem), `styles.copy` with `styles.panelIn`, command/title/description/bullet/action styles, and `styles.media`/`mediaFrame`/`viewport` for the `.wash .wash-clouds .tabs-media` preview. A pointer pick remounts the copy column and applies `styles.panelIn`; keyboard selection leaves it off, so only pointer picks animate. `styles.panelIn` sets `animation-name: panel-in`, `200ms`, `var(--ease-out-quart)`, and `both` only inside `prefers-reduced-motion: no-preference`.
 
 ### Commands bento
 
-`site/components/capabilities.tsx` lays five of the six capabilities out (`docs-only` stays in `CAPABILITIES` for the markdown page) as `ul mt-10 grid gap-4 sm:mt-12 sm:grid-cols-2 lg:grid-cols-3`. Copy comes only from `CAPABILITIES` in `content.ts`; the file owns arrangement.
-
-- **Review and verify “loop” card** (`sm:row-span-2`): a `grid grid-cols-[2.5rem_minmax(0,1fr)] gap-x-4`. A dashed `Rail` (an `absolute left-0 w-10` span with an SVG `line` at `x=20.5`, `strokeDasharray="3 3"`, `text-line`) runs from under the review tile through an 18px info dot (`size-4.5 rounded-full bg-accent-solid text-on-accent` with `Info size-3.5`) beside the 12px subtext “Then, after every push” (`text-xs text-text-tertiary`, both in an `h-20` row), then behind the verify tile, where a `viewBox="0 0 56 160"` path `M20.5 0V126a16 16 0 0 0 16 16H52` bends with a 16px corner into the verify copy. The tiles sit at `relative z-10` so the rail passes behind them. A wrapper span takes the insets because an absolutely positioned SVG keeps its intrinsic height instead of stretching.
-- **Describe and ask cards**: the plain `.card p-6` recipe with an icon tile top-left and a command chip top-right.
-- **Triage card** (`sm:col-span-2`): `md:grid-cols-2 md:gap-8`, copy on the left and a small verdict mock on the right, `wash wash-clouds flex items-center rounded-md p-4 sm:p-5` around a `.window rounded-sm` (the padding exceeds the wash radius, so the window steps down a size) with a `PR Agent Triage` header and four `GhPill` verdicts (`success`, `accent`, `neutral`, `warning`). It is `aria-hidden` decoration and stays vertically centred.
+`site/components/capabilities.tsx` lays out five capabilities (docs-only stays in markdown) with `styles.grid`/`styles.gridColumns` (two columns from 40rem, three from 64rem), `styles.card`, `styles.cardHeader`, `styles.cardCopy`, `styles.iconTile`, `styles.chip`/`styles.chipCode`, `styles.title`, `styles.trigger`, and `styles.detail`. The review loop card uses `styles.reviewCard`/`styles.reviewGrid`, `styles.rail` plus `styles.railSvg`, `styles.railTop`/`styles.railInsetY`, `styles.commandRow`, `styles.middleRailRow`, `styles.middleNote`, `styles.infoBadge`, `styles.infoIcon`, and `styles.connector`. The triage card spans two columns through `styles.triageCard`, uses `styles.triageGrid`/`styles.triageColumn`, and wraps a small verdict window in `styles.verdicts` with `styles.verdictWindow`, `styles.verdictHeader`, `styles.verdictList`, `styles.verdictRow`, `styles.verdictRowDivider`, and `styles.verdictFinding`.
 
 ### Comparison matrix
 
-`site/components/alternatives.tsx` renders `COMPARISON_CRITERIA` against `ALTERNATIVE_ROWS` twice:
-
-- From `md`, a table in `relative hidden overflow-hidden card md:block`: `relative w-full table-fixed`, the criteria column at `CRITERIA_COLUMN_PERCENT` (26%) set inline, and brand mark `size-6` over a `text-label font-medium` name in each header. One `aria-hidden` span behind the table, `pointer-events-none absolute inset-y-0 bg-linear-to-b/oklab from-wash-soft to-wash-mid`, washes the PR Agent column top to bottom; its inline `left` and `width` come from `CRITERIA_COLUMN_PERCENT` and the column’s index, so it follows the column if the tools are reordered. The cells carry no fill of their own.
-- Below `md`, one card per criterion (`card px-5 pt-5 pb-2`) with `min-h-12` rows, `size-4.5` marks, and the product row in `font-medium text-text` while the others are `text-text-secondary`, so the comparison stays two columns wide on a phone. The PR Agent row is the same wash as a `-mx-3 rounded-sm px-3` band (`bg-linear-to-b/oklab from-wash-soft to-wash-mid`).
-
-Marks always pair an icon with text: “yes” is `Check size-4.5 text-accent-text` with a `sr-only` “Yes”; “partial” is `Minus size-3.5` with a visible “Partial” in `text-xs text-text-secondary`; “no” is `X size-4 text-text-tertiary` with a `sr-only` “No”. The markdown page uses `comparisonMarkLabel` for the same three states.
+`site/components/alternatives.tsx` renders criteria against tool rows twice using `styles.tableWrap`, `styles.table`, `styles.headRow`, `styles.criteriaHead`, `styles.toolHead`/`styles.toolHeadInner`, `styles.toolLogo`, `styles.toolName`, `styles.body`/`styles.bodyRow`, `styles.criterion`, `styles.cell`, and a top-to-bottom wash `styles.highlight` positioned from `CRITERIA_COLUMN_PERCENT` (26%). Below 48rem, `styles.cards` shows one card per criterion with `styles.cardTitle`, `styles.cardList`, `styles.cardRow`/`styles.cardRowSelf`, `styles.cardRowDivider`, `styles.cardName`/`styles.cardNameSelf`, `styles.cardLogo`, and the same wash as `styles.highlight` on the PR Agent row. Marks use `styles.yes`/`styles.markIcon`, `styles.partial`/`styles.partialIcon`, and `styles.no`/`styles.noIcon` with accessible hidden labels.
 
 ### FAQ
 
-`site/components/faq.tsx` uses native `<details name="faq">` so only one answer is open at a time, with the first open by default. Each item is `disclosure group border-b border-line last:border-b-0` inside a `card px-5 sm:px-6`. The summary is `group/summary flex items-center justify-between gap-6 py-5 text-ui font-medium text-text` with the `h3` inside it; the marker is removed and a `size-8 rounded-full text-text-tertiary` circle carries a `Plus disclosure-icon size-4` that rotates to a cross and gains `group-open:bg-surface-raised group-open:text-text`; hovering the question darkens the icon with `group-hover/summary:text-text`. Answers are `max-w-[52ch] pb-5 text-ui leading-body text-text-secondary`.
+`site/components/faq.tsx` uses native `<details name="faq">` so only one answer opens, first open by default. `styles.layout` is a two-column grid from 64rem; `styles.aside` sticks the heading column, with `styles.description`, `styles.action`, and `styles.actionIcon`. The items sit in `.card` with `styles.card`, `styles.details` dividers, `styles.summary`, `styles.question`, `styles.plus`, `styles.plusIcon`, and `styles.answer`. `.disclosure-plus` supplies the tertiary ink and open/hover overrides, while `.disclosure-icon` rotates 45° in 200ms when open. The open answer animates `block-size` and `content-visibility` over 240ms under `prefers-reduced-motion: no-preference` via `.disclosure::details-content`.
 
 ### Header and mobile menu
 
-`site/components/header.tsx`: a 64px bar (`container-x flex h-16 items-center justify-between gap-4`) inside `.site-header sticky top-0 z-40`. The wrapper is the sticky box, not the `<header>`, so the bar is not confined to a 64px parent. The sentinel stays outside that wrapper. The bar holds the logo (`size-7 rounded-sm outline-none`) and product name (`TruncatedText` with `min-w-0 truncate text-ui font-semibold tracking-[-0.01em]`), a `hidden md:flex` nav of ghost buttons, the theme toggle, a ghost GitHub link from `sm`, the primary “Deploy” button, and a `md:hidden` menu button whose icon is a `.swap`. The toggle comes before the GitHub link on desktop and before “Deploy” on a phone. `.site-header` is an inline-size container. Below `23.5rem` the bar cannot hold the name beside the toggle, so `.header-theme` hides and `.menu-theme` shows the same toggle in the menu, above the GitHub well. Nav links are `.nav-link` (`padding-inline: 0.75rem`); below `49.9375rem` that padding is `0.5rem`, which gives the name more room. At the `48rem` breakpoint where the inline nav appears the name can still truncate, and `TruncatedText` sets its `title` only while cut. Nav hrefs are absolute hashes (`/#features`) so the same header works from the 404 page. The bar is transparent until it sticks (see [Layout](#layout)); in dark it keeps a sky-blue hairline (`shadow-header-edge`) at rest. While the menu is open the button becomes a raised 36px tile (`aria-expanded:bg-surface aria-expanded:text-text aria-expanded:shadow-soft`) showing the `X`.
+`site/components/header.tsx` uses `styles.sentinel`, `styles.headerWrap` (sticky top-0 z-40), `styles.headerRest`, `styles.bar` (64px bar), `styles.brand`/`brandLogo`/`brandText`, `styles.nav`/`navLink`, `styles.right`, `styles.githubLink`, `styles.deploy`, `styles.menuButton`/`menuButtonOpen`, `styles.swap`/`swapFace`, and icon styles. `.site-header` is the inline-size container; `.site-header-fill` supplies the blurred surface layer. Header nav links use `.nav-link` padding from `globals.css` (`0.75rem`, `0.5rem` below 49.9375rem). The menu button swaps `Menu` and `X` inside `.swap`; while open it takes `styles.menuButtonOpen` (surface fill, text ink, `shadows.soft`).
 
-The mobile menu floats. `.menu-panel` is a fixed card at `inset: 4.5rem 0.75rem auto` (72px from the top, 12px from the sides, under the 64px header), `padding: 0.5rem`, `--radius-lg`, `bg-overlay`, `--shadow-menu`, `z-index: 50`. Rows are `.menu-row` (48px, 10px radius, 16px, `font-heading`, `-0.01em`, `ChevronRight size-4 text-text-tertiary` on the right; hover and focus fill `overlay-hover`). A `mx-3 my-1.5 h-px bg-line` divider separates them from `.menu-well`, the 44px GitHub link on `overlay-well` with `--shadow-well`. `.menu-scrim` sits outside the `<header>` from 64px down to the bottom edge, blurs the page by 2px, and closes the menu when clicked. Both animate as described in [Motion](#motion). While the menu is open, `.toolbar-fade` and `.toolbar-edge` (`md:hidden`) mount beside `.menu-scrim`, outside `header`, `.menu-scrim`, and `.menu-panel`, and unmount when the menu closes. The fade sits at `z-index: 31`, behind the header (`z-index: 32`), so it never veils the bar. The sample sits at `z-index: 33`, 12px tall from `top: -7px`, so only 5px stays on screen and Safari can read it. The landing page passes `edgeBase="wash"` so both read `--color-toolbar-edge-wash`, and the 404 omits it so both read `--color-toolbar-edge`. While open, `main` and the footer are `inert`, Tab is trapped in the header and the menu, Escape closes and returns focus to the menu button, and growing past `md` closes it. Anchors still land 100px down because the menu closes without an exit when a link is followed.
+The mobile menu uses the global `.menu-panel` (fixed header offset, inset-xs padding, `--radius-lg`, overlay fill, `--shadow-menu`, 120ms exit/180ms entrance with `@starting-style`), `.menu-scrim` (64px down, `--color-scrim`, 2px blur), `.menu-row` (48px, 150ms background), `.menu-well` (44px, overlay-well, `shadows.well`), and toolbar edge/fade layers. `styles.menuDivider`, `styles.menuIcon`, and `styles.menuWellIcon` fill the remaining slots; `styles.mdHidden` hides menu-only layers from 48rem. While open, main and footer are inert, focus is trapped, Escape closes and restores focus, and links close instantly (`data-instant="true"`) inside `flushSync`.
 
 ### Footer and wordmark
 
-`site/components/footer.tsx` is `sky-fold`, the deep half of the sky fold. On the landing page it continues the closing banner’s sky with no divider; on the 404 it starts the sky from white itself (see [Hero and CTA banner](#hero-and-cta-banner) for the recipe). It holds one grid, `grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-3 lg:grid-cols-[minmax(0,4fr)_minmax(0,2fr)_minmax(0,2fr)_minmax(0,3fr)] lg:gap-12`: the brand column (logo, product name, and a `max-w-md text-sm` blurb that narrows to `lg:max-w-xs`) spans the full width below `lg`, then `Product`, `For agents`, and `Documentation`. On a phone `Product` and `For agents` sit side by side and `Documentation` runs below them at full width (`col-span-2 sm:col-span-1`), because its titles are the longest. The source order matches the visual order at every width, so keyboard focus never jumps back up. Headings are `text-sm font-medium text-text`; each list is `mt-2 flex flex-col` of links at `inline-flex min-h-8 items-center rounded-xs text-sm text-text-secondary transition-colors duration-150 hover:text-text`, and agent file links add `font-mono text-label`. Every link sits on the pale end of the sky, where `text-secondary` keeps its contrast.
+`site/components/footer.tsx` uses `styles.inner`, `styles.grid` (2 columns, 3 from 40rem, four unequal columns from 64rem), `styles.brand`/`brandLink`/`brandLogo`/`brandName`/`brandCopy`, `styles.columnWide`, `styles.columnTitle`, `styles.columnList`, `styles.link`, `styles.agentLink`, `styles.legalRow`, `styles.copyright`, `styles.divider`, `styles.social`, `styles.socialLink`, `styles.socialIcon`, `styles.legalList`, and `styles.legalLink`. Links transition color over 150ms; agent links use mono label type; social marks transition opacity over 150ms and take the white focus ring. The legal row is `text-on-accent` with a 40% hairline/diver; the source order matches visual order at every width. White legal text measures about 2:1 and is approved for that bar only.
 
-The legal bar sits on the deep end, `mt-24 sm:mt-28` below the columns, behind a `border-t border-on-accent/40` hairline, all in `text-label text-on-accent`: the copyright line, the legal links (License, GitHub, `llms.txt`, and the followable text credit “Featured on UsefulShelf”), a `h-4 w-px bg-on-accent/40` divider, and the social marks from `SOCIAL_LINKS` (GitHub at `REPO_URL`, X at `X_URL`, LinkedIn at `LINKEDIN_URL`, all in `site/lib/site.ts`). Legal links are `hit-area rounded-xs focus-visible:outline-on-accent hover:underline`. Each social mark is a bare `size-5 lg:size-4.5` icon in a `grid size-6 place-items-center rounded-xs transition-opacity duration-150 focus-visible:outline-on-accent hover:opacity-75` link with an `aria-label` and a matching `title`, opening in a new tab; no tile sits behind it. The focus ring turns white here because the `focus` blue disappears on the deep end. From `lg` the bar is one row (copyright, then the links pushed right with `lg:ml-auto`, the divider, and the marks, moved there with `lg:order-last`); below it the marks sit beside the copyright line and the links wrap onto their own row.
-
-White text on the deep end measures about 2:1, under the 4.5:1 the rest of the page keeps. The maintainer approved that trade for the legal bar only; do not extend white text to anything else on the sky, and do not darken the sky under it without asking.
-
-The wordmark is the page’s closing note:
-
-```css
-.wordmark-clip {
-  --wordmark-size: clamp(4.5rem, 17.5vw, 14rem);
-  --wordmark-cap-top: 0.135em;
-  --wordmark-cap-height: 0.73em;
-  height: calc(var(--wordmark-size) * 0.6);
-  overflow: hidden;
-  pointer-events: none;
-  user-select: none;
-}
-.wordmark-sky {
-  translate: -0.04em -0.125em;
-  font-size: var(--wordmark-size);
-  font-weight: 500;
-  line-height: 1;
-  letter-spacing: -0.05em;
-  white-space: nowrap;
-  color: transparent;
-  background-clip: text;
-}
-```
-
-The metrics are measured, not guessed: with Allo 500 at `line-height: 1`, cap tops sit 0.135em below the line box and caps are 0.73em tall (canvas `TextMetrics`). The clip is 0.6em tall and the word is lifted 0.125em, so the box starts just above the caps and shows most of them, cut a little above the baseline, so the word reads as rising from the fold. The fill is cloud on the deep end of the sky fold: two white (`on-accent`) radial puffs over a `to bottom in oklab` gradient from `on-accent` at 20% through `wash-soft` at 55% to `wash-strong` at 85%, all clipped to the glyphs with `background-clip: text`. The word is shifted `-0.04em` sideways because the trailing `-0.05em` letter-spacing and the final “t” push its ink right of the box centre. It is `aria-hidden`; the product name is already in the footer above it.
+The wordmark is the closing note: `.wordmark-clip` computes height from `--wordmark-size` (clamped `4.5rem` to `14rem` at `17.5vw`), cap top `0.135em`, cap height `0.73em`, overflow hidden, no pointer events. `.wordmark-sky` lifts `-0.125em`, shifts `-0.04em`, uses weight 500, line-height 1, `-0.05em` tracking, and clips white radial cloud puffs over a `to bottom in oklab` gradient to the glyphs. It is `aria-hidden`; the product name is already in the footer.
 
 ### Hero and CTA banner
 
-The hero (`site/components/hero.tsx`) is a `sky-rise` section holding one centred column, `container-x flex flex-col items-center pt-10 text-center sm:pt-16`, in three staggered `motion-safe:animate-rise` groups: the star-the-repo pill link and the `h1`, then the support paragraph, the two buttons and the `HERO_CTA_NOTE` line, then the window stage. The `h1` keeps the brand in a `sr-only` span and splits the tagline around `HERO_HEADING_PILL`: the lead, the word in a `word-pill sky-tint shadow-soft` pill with the same avatar and `max-sm:` recipe as the CTA banner, then the tail, all flowing inline from `sm` so base `text-wrap: balance` picks the line breaks. On a phone the pill becomes its own line and the heading reads “Every pull request gets a / reviewer / you host”. The support line is `mt-6 max-w-155`. The buttons sit in `mt-8 grid w-full gap-3 sm:flex sm:w-auto sm:justify-center`, so they stack full width on a phone. The primary button (“Deploy yourself”) links to `#usage`; the secondary one (“Copy prompt”) is a `CopyButton` fronted by three provider marks that copies `renderSetupPrompt()` from `site/lib/agentResources.ts`: what PR Agent is, every machine-readable URL from the resource registry, the repository, and the job the assistant is asked to do. The stage is `relative mt-14 h-95 w-full text-left sm:h-110 lg:h-125`, with the `PrWindow` at `absolute inset-x-0 top-0 mx-auto max-w-220`. The stage is shorter than the window, so the section’s `overflow: clip` cuts the window and `.sky-rise::after` fades the cut into the sheet. `text-left` stops the column’s centring from leaking into the mock.
+`site/components/hero.tsx` uses `styles.inner`, three `styles.rise`/`rise60`/`rise120` entry groups, `styles.starLink` and its badge/icon styles, `styles.heading`, `styles.wordPill`/`pillAvatar`/`pillImage`/`pillWord`, `styles.support`, `styles.actions`, `styles.note`, `styles.stage`, `styles.marks`/`mark`, and `styles.iconSm`. The rise groups set `animation-name: rise`, `560ms`, `var(--ease-out-quart)`, and `both` under `prefers-reduced-motion: no-preference`, with 60ms and 120ms delays on the second and third groups. The stage is 23.75rem tall (27.5rem from 40rem, 31.25rem from 64rem) and clips the `PrWindow` under the section’s overflow; `.sky-rise` pulls up under the transparent header with `-4rem` margin and `4rem` padding, and its `::before`/`::after` clouds and fade match `globals.css`.
 
-`.sky-rise` is pulled up under the transparent header (`margin-top: -4rem; padding-top: 4rem`), so the sky starts at the sheet’s top edge:
-
-```css
-.sky-rise {
-  position: relative;
-  isolation: isolate;
-  overflow: clip;
-  margin-top: -4rem;
-  padding-top: 4rem;
-  background: linear-gradient(
-    to bottom in oklab,
-    var(--color-wash-strong) 0%,
-    var(--color-wash-mid) 34%,
-    var(--color-wash-soft) 60%,
-    var(--color-surface) 89%
-  );
-}
-```
-
-`.sky-rise::before` paints six white (`on-accent` at 65% to 90%) puffs, two banks high in the corners and two lower on the edges, blurred by 14px. `.sky-rise::after` is a 150px fade at the bottom edge from transparent through `surface` at 80% to `surface`, painted over the window.
-
-The CTA banner (`site/components/cta-banner.tsx`) is the first half of the sky fold, a full-bleed `sky-fold-lead pt-18 pb-10 text-center sm:pt-28 sm:pb-16` band inside the sheet with a `container-x` inside it, no rounded corners and no shadow. It holds exactly three things: the heading, one `max-w-[46ch]` sentence, and the clone command box. Do not add anything to it.
-
-The heading sets the word “reviewer” in a word pill: `word-pill wash overflow-visible shadow-soft`, holding a `word-pill-avatar bg-surface shadow-soft` circle with `/logo.png` and the word in `self-baseline`. `.word-pill` is an `inline-flex` rounded-full pill rotated `-2deg`, coloured `accent-text`, with every size in `em` (`0.09em` padding, `0.42em` on the right, a `1em` avatar holding a `0.625em` logo), so it scales with the fluid heading. `.wash` gives it the wash gradient; `overflow-visible` lets the avatar’s shadow out. The word is the pill’s baseline, so the pill sits on the heading’s baseline. Below `sm` the pill becomes its own line (`max-sm:mx-auto max-sm:my-2.5 max-sm:flex max-sm:w-fit`), so the heading reads “Run the / reviewer / yourself” in three centred lines.
-
-The command box is `mx-auto mt-7 flex max-w-full flex-col gap-1.5 rounded-md bg-surface p-1.5 shadow-card sm:mt-8 sm:w-fit sm:flex-row sm:items-center sm:gap-2`. On a phone the command runs full width and fades out on the right (`mask-r-from-80%`) instead of ending in an ellipsis, and the primary `CopyButton` stretches full width below it inside a `grid` wrapper. From `sm` it is one row again, the `code` is `sm:truncate` with its `title`, and the button sits beside it.
-
-The sky fold is one sky split across two elements, because the banner lives in `<main>` and the footer follows it:
-
-```css
-.sky-fold-lead {
-  background: linear-gradient(
-    to bottom in oklab,
-    var(--color-surface) 0%,
-    var(--color-wash-soft) 60%,
-    var(--color-wash-mid) 100%
-  );
-}
-.sky-fold {
-  --sky-fold-top: var(--color-surface);
-  background: linear-gradient(
-    to top in oklab,
-    var(--color-accent-bright) 0rem,
-    color-mix(in oklab, var(--color-accent-bright) 55%, var(--color-wash-strong)) 9rem,
-    var(--color-wash-strong) 19rem,
-    var(--color-wash-mid) 31rem,
-    var(--sky-fold-top) 100%
-  );
-}
-.sky-fold-continued {
-  --sky-fold-top: var(--color-wash-mid);
-}
-```
-
-The banner ends on `wash-mid` and the footer picks it up there: the landing page renders `<Footer continuesSky />`, which adds `sky-fold-continued`. The footer’s stops are measured in `rem` from its bottom edge, so the legal bar and the wordmark always land on the deep end and the link columns on the pale end, however tall the columns grow on a phone. Without the banner above it (the 404) the footer renders plain `<Footer />` and ramps up from white instead. `.sky-fold::before` adds a loose bank of six white puffs (`on-accent` at 55% to 85%) across the middle, behind the link columns, blurred by 16px. `.sky-fold::after` adds two blurred white cloud puffs (`on-accent` at 80% and 75%) low in the corners. Both sit under every child.
+The CTA banner (`site/components/cta-banner.tsx`) uses `.sky-fold-lead` with `styles.section` padding, `styles.heading`, `styles.wordPill` on `word-pill wash`, `styles.avatar`/`avatarImage`/`pillWord`, `styles.support` (max-width 46ch), and a `.card` command box with `styles.card`, `styles.command` (fading right edge below 40rem, ellipsis at 40rem and above), and `styles.copy`. The sky fold is one gradient split across `.sky-fold-lead` and `.sky-fold`: the footer adds `.sky-fold-continued` when the banner is above it, and starts from surface on the 404. `.sky-fold::before` and `.sky-fold::after` add the blurred cloud puffs under every child.
 
 ### 404
 
-`site/components/not-found.tsx` reuses `Header`, `Eyebrow`, the button pair, a `divide-y divide-line card px-5 sm:px-6` list of `AGENT_RESOURCES`, and `Footer`. The markdown twin is `renderNotFoundMarkdown` in `site/lib/pageMarkdown.ts`.
+`site/components/not-found.tsx` uses `styles.main`, `styles.layout` (12-column-style split from 64rem), `styles.title`, `styles.description`, `styles.actions`, icon styles, a `.card` list with `styles.list`, `styles.row`/`rowDivider`, `styles.resourceLink`, and `styles.resourceDescription`, wrapped by `Header` and `Footer`. The markdown twin is `renderNotFoundMarkdown` in `site/lib/pageMarkdown.ts`.
 
 ## Icons and marks
 
@@ -810,17 +636,17 @@ Every UI icon comes from `site/components/icons.tsx` or `site/components/icons-d
 />
 ```
 
-The 1.5 stroke matches Allo at 400–500, so an icon beside a label reads as the same ink. Every icon is decorative and hidden from assistive tech; the text beside it carries the meaning. Exported names: `ChevronRight`, `ArrowUpRight`, `Plus`, `Minus`, `Check`, `Copy`, `Menu`, `X`, `Sun`, `Moon`, `GitHubMark`, `XMark` (the X logo; `X` is the close icon), `LinkedInMark`, `Terminal`, `Server`, `PullRequest`, `Scan`, `Comment`, `Gauge`, `Eye`, `Document`, `Question`, `Refresh`, `Wrench`, `Feather`, `Wallet`, `Shield`, `CheckCircle`, `XCircle`, `Info`. Add a new one by importing the glyph and calling `fromGlyph` from `site/components/icon.tsx`, in the above-the-fold module or the below-fold module. Never paste a hand-drawn UI icon. Usual sizes: `size-5` in tiles, `size-4` in buttons, `size-3.5` in chips and small labels.
+The 1.5 stroke matches Allo at 400–500, so an icon beside a label reads as the same ink. Every icon is decorative and hidden from assistive tech; the text beside it carries the meaning. Exported names: `ChevronRight`, `ArrowUpRight`, `Plus`, `Minus`, `Check`, `Copy`, `Menu`, `X`, `Sun`, `Moon`, `GitHubMark`, `XMark` (the X logo; `X` is the close icon), `LinkedInMark`, `Terminal`, `Server`, `PullRequest`, `Scan`, `Comment`, `Gauge`, `Eye`, `Document`, `Question`, `Refresh`, `Wrench`, `Feather`, `Wallet`, `Shield`, `CheckCircle`, `XCircle`, `Info`. Add a new one by importing the glyph and calling `fromGlyph` from `site/components/icon.tsx`, in the above-the-fold module or the below-fold module. Never paste a hand-drawn UI icon. Usual sizes: 1.25rem in tiles, 1rem in buttons, 0.875rem in chips and small labels.
 
 The only hand-drawn SVGs on the page are illustration, not icons: the dashed rails in the commands bento.
 
 ### Competitor marks
 
-`site/components/brand-logos.tsx` holds CodeRabbit, Greptile, Cursor, and Macroscope, each taken from the company’s own brand kit (`coderabbit.ai/press-kit`, `greptile.com/design`, `cursor.com/brand`, `macroscope.com/brand-kit`) and reduced to bare geometry filled with `currentColor`, so a mark takes the text colour of the surface it sits on instead of shipping a palette. They are `aria-hidden` because the product name always sits next to them. `BrandLogo` switches on `AlternativeId` from `content.ts`; PR Agent keeps its full-colour raster `/logo.png` at `rounded-xs outline-none`. Adding a tool to `ALTERNATIVE_ROWS` forces a mark here and a column in every criterion.
+`site/components/brand-logos.tsx` holds CodeRabbit, Greptile, Cursor, and Macroscope, each taken from the company’s own brand kit (`coderabbit.ai/press-kit`, `greptile.com/design`, `cursor.com/brand`, `macroscope.com/brand-kit`) and reduced to bare geometry filled with `currentColor`, so a mark takes the text colour of the surface it sits on instead of shipping a palette. They are `aria-hidden` because the product name always sits next to them. `BrandLogo` switches on `AlternativeId` from `content.ts`; PR Agent keeps its full-colour raster `/logo.png` at `--radius-xs` with no outline. Adding a tool to `ALTERNATIVE_ROWS` forces a mark here and a column in every criterion.
 
 ### Provider marks
 
-`site/components/provider-logos.tsx` holds OpenAI, Claude, Gemini, DeepSeek, Grok, and Moonshot AI from thesvg.org (`https://thesvg.org/icons/<slug>/mono.svg`, or `light.svg`/`default.svg` when the catalogue has no mono variant; the Gemini sparkle is the mask shape of its colour file). Each is reduced to `currentColor` geometry with `role="img"` and an `aria-label`, because here the mark is the content. Every mark component also carries that name as `label`, which the strip uses as its React key; every factory-made component is named `Mark`, so `Mark.name` would collide. Every viewBox is a square centred on the mark’s ink, measured with `getBBox` in a headless browser, so all six share one box and one optical centre; the heavy Grok slash gets a slightly larger box and the thin DeepSeek whale a slightly smaller one so they read the same size as the rest. The strip (`site/components/providers.tsx`) renders them at `size-6` in `text-text-tertiary` with `gap-x-9 gap-y-4`, flat, monochrome, with no tile behind them, followed by “and more”. The hero’s copy-prompt button reuses `OpenAiMark`, `ClaudeMark`, and `GeminiMark` at `size-3.5`. To add a provider: fetch the mark, measure its ink, generate the centred square viewBox, keep the fill `currentColor`.
+`site/components/provider-logos.tsx` holds OpenAI, Claude, Gemini, DeepSeek, Grok, and Moonshot AI from thesvg.org (`https://thesvg.org/icons/<slug>/mono.svg`, or `light.svg`/`default.svg` when the catalogue has no mono variant; the Gemini sparkle is the mask shape of its colour file). Each is reduced to `currentColor` geometry with `role="img"` and an `aria-label`, because here the mark is the content. Every mark component also carries that name as `label`, which the strip uses as its React key; every factory-made component is named `Mark`, so `Mark.name` would collide. Every viewBox is a square centred on the mark’s ink, measured with `getBBox` in a headless browser, so all six share one box and one optical centre; the heavy Grok slash gets a slightly larger box and the thin DeepSeek whale a slightly smaller one so they read the same size as the rest. The strip (`site/components/providers.tsx`) renders them at 1.5rem in `--color-text-tertiary` with `styles.providers` gaps, flat, monochrome, with no tile behind them, followed by “and more”. The hero’s copy-prompt button reuses `OpenAiMark`, `ClaudeMark`, and `GeminiMark` at 0.875rem. To add a provider: fetch the mark, measure its ink, generate the centred square viewBox, keep the fill `currentColor`.
 
 ## Content and voice
 

@@ -156,6 +156,37 @@ describe("prerendered site artifacts", () => {
     );
     expect(compilerMarkers.length).toBeGreaterThan(0);
   });
+
+  it("compiles reduced-motion-gated hero and tab entrance keyframes", () => {
+    const css = manifestCss()
+      .map((file) => fs.readFileSync(path.join(distDir, file), "utf8"))
+      .join("\n");
+    expect(css).toContain("@keyframes rise");
+    expect(css).toContain("@keyframes panel-in");
+    const marker = "@media (prefers-reduced-motion: no-preference)";
+    const start = css.indexOf(marker);
+    expect(start).toBeGreaterThan(-1);
+    const open = css.indexOf("{", start);
+    let depth = 0;
+    let end = -1;
+    for (let index = open; index < css.length; index += 1) {
+      const char = css[index];
+      if (char === "{") depth += 1;
+      if (char === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = index;
+          break;
+        }
+      }
+    }
+    expect(end).toBeGreaterThan(open);
+    const gated = css.slice(open, end);
+    expect(gated).toContain("animation-name: rise");
+    expect(gated).toContain("animation-name: panel-in");
+    expect(gated).toContain("animation-delay: 60ms");
+    expect(gated).toContain("animation-delay: .12s");
+  });
 });
 
 describe("Vercel API handlers", () => {
@@ -342,6 +373,12 @@ describe("Vercel API handlers", () => {
     expect(health.headers.get("x-frame-options")).toBeNull();
     const missing = await documentGet(new Request("https://example.test/api/document?doc=unknown"));
     expect(missing.status).toBe(404);
+    for (const key of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const inherited = await documentGet(
+        new Request(`https://example.test/api/document?doc=${key}`),
+      );
+      expect(inherited.status).toBe(404);
+    }
   });
 
   it("keeps the Vercel routes, headers, and build commands aligned with static parity", () => {

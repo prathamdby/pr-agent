@@ -27,8 +27,17 @@ const styles = stylex.create({
     display: "flex",
     flexDirection: "column",
     alignItems: "center",
-    animation: {
-      "@media (prefers-reduced-motion: no-preference)": "var(--animate-rise)",
+    animationName: {
+      "@media (prefers-reduced-motion: no-preference)": "rise",
+    },
+    animationDuration: {
+      "@media (prefers-reduced-motion: no-preference)": "560ms",
+    },
+    animationTimingFunction: {
+      "@media (prefers-reduced-motion: no-preference)": "var(--ease-out-quart)",
+    },
+    animationFillMode: {
+      "@media (prefers-reduced-motion: no-preference)": "both",
     },
   },
   rise60: {
@@ -36,8 +45,17 @@ const styles = stylex.create({
     width: "100%",
     flexDirection: "column",
     alignItems: "center",
-    animation: {
-      "@media (prefers-reduced-motion: no-preference)": "var(--animate-rise)",
+    animationName: {
+      "@media (prefers-reduced-motion: no-preference)": "rise",
+    },
+    animationDuration: {
+      "@media (prefers-reduced-motion: no-preference)": "560ms",
+    },
+    animationTimingFunction: {
+      "@media (prefers-reduced-motion: no-preference)": "var(--ease-out-quart)",
+    },
+    animationFillMode: {
+      "@media (prefers-reduced-motion: no-preference)": "both",
     },
     animationDelay: {
       "@media (prefers-reduced-motion: no-preference)": "60ms",
@@ -56,8 +74,17 @@ const styles = stylex.create({
     },
     width: "100%",
     textAlign: "left",
-    animation: {
-      "@media (prefers-reduced-motion: no-preference)": "var(--animate-rise)",
+    animationName: {
+      "@media (prefers-reduced-motion: no-preference)": "rise",
+    },
+    animationDuration: {
+      "@media (prefers-reduced-motion: no-preference)": "560ms",
+    },
+    animationTimingFunction: {
+      "@media (prefers-reduced-motion: no-preference)": "var(--ease-out-quart)",
+    },
+    animationFillMode: {
+      "@media (prefers-reduced-motion: no-preference)": "both",
     },
     animationDelay: {
       "@media (prefers-reduced-motion: no-preference)": "120ms",

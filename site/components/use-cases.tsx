@@ -150,8 +150,17 @@ const styles = stylex.create({
     },
   },
   panelIn: {
-    animation: {
-      "@media (prefers-reduced-motion: no-preference)": "var(--animate-panel-in)",
+    animationName: {
+      "@media (prefers-reduced-motion: no-preference)": "panel-in",
+    },
+    animationDuration: {
+      "@media (prefers-reduced-motion: no-preference)": "200ms",
+    },
+    animationTimingFunction: {
+      "@media (prefers-reduced-motion: no-preference)": "var(--ease-out-quart)",
+    },
+    animationFillMode: {
+      "@media (prefers-reduced-motion: no-preference)": "both",
     },
   },
   command: {

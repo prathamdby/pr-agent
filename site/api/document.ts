@@ -40,7 +40,7 @@ const documents: Record<string, DocumentHandler> = {
 
 export async function GET(request: Request) {
   const name = new URL(request.url).searchParams.get("doc") ?? "";
-  const handler = documents[name];
+  const handler = Object.hasOwn(documents, name) ? documents[name] : undefined;
   if (handler === undefined) {
     return new Response("Not Found\n", {
       status: 404,
