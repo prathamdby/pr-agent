@@ -336,6 +336,32 @@ describe("classifyFailure", () => {
       errorKind: "rate_limit",
       errorCode: "review.orchestrator_send_failed",
     });
+    expect(
+      classifyFailure(
+        new AppError({
+          domain: "agent_work",
+          kind: "thread_mutation_lock_timeout",
+          message: "Thread mutation lock acquisition timed out",
+        }),
+      ),
+    ).toMatchObject({
+      failureDomain: "internal",
+      errorKind: "unknown",
+      errorCode: "agent_work.thread_mutation_lock_timeout",
+    });
+    expect(
+      classifyFailure(
+        new AppError({
+          domain: "review",
+          kind: "progress_lock_timeout",
+          message: "Progress publication lock acquisition timed out",
+        }),
+      ),
+    ).toMatchObject({
+      failureDomain: "internal",
+      errorKind: "unknown",
+      errorCode: "review.progress_lock_timeout",
+    });
   });
 
   it("warns when posthogSafePhase encounters an unlisted phase", () => {

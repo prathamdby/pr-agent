@@ -946,7 +946,7 @@ describe("durableJob analytics forwarding", () => {
       ).rejects.toBe(failure);
       expect(execute).not.toHaveBeenCalled();
       expect(repo.markWorkRetrying).toHaveBeenCalledWith(pool, item.id, failure, null);
-      expect(mockPostHog.instances[0]?.capture).toHaveBeenCalledWith(
+      expect(mockPostHog.instances[0]?.capture).not.toHaveBeenCalledWith(
         expect.objectContaining({ event: "work item retried" }),
       );
       expect(repo.markWorkFailed).not.toHaveBeenCalled();

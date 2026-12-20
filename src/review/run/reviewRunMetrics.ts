@@ -4,11 +4,14 @@ import type { PromptCacheBreak } from "../../agent/runtime/promptCachePolicy.ts"
 import { isAppError, type AppErrorCode } from "../../errors/appError.ts";
 import { classifyFailure, type ClassifiedFailure } from "../../errors/classifiedFailure.ts";
 import { logInfo, logWarn, tryUseLogger, type RequestLogger } from "../../evlog.ts";
-import type { ReviewPhase, ReviewValidationFailureKind } from "../../settings/index.ts";
+import {
+  CACHE_HIT_DROP_BASELINE,
+  CACHE_HIT_DROP_DELTA,
+  type ReviewPhase,
+  type ReviewValidationFailureKind,
+} from "../../settings/index.ts";
 
 const MAX_RECENT_TOOL_ERRORS = 3;
-const CACHE_HIT_DROP_BASELINE = 0.5;
-const CACHE_HIT_DROP_DELTA = 0.3;
 const metricsByLogger = new WeakMap<RequestLogger, MutableReviewRunMetrics>();
 
 const TOOL_FEEDBACK_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>([

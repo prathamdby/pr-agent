@@ -749,6 +749,20 @@ limits do not change the pool defaults below or add an environment setting.
 | `POSTGRES_METADATA_LOCK_RETRIES`                 | 5       | bounded retries for SQLSTATE `55P03` on pg-boss `ON ONLY` parent creation and `ATTACH PARTITION`               |
 | `POSTGRES_METADATA_LOCK_RETRY_BASE_DELAY_MS`     | 250     | initial exponential backoff delay for pg-boss metadata lock retries                                            |
 | `PG_BOSS_EVENT_LOG_WINDOW_MS`                    | 60000   | one pg-boss error/warning log per key per window; repeats are counted                                          |
+| `PG_BOSS_EVENT_GATE_MAX_KEYS`                    | 256     | maximum tracked deduplication keys in the pg-boss event log gate                                               |
+| `QUEUE_DIAGNOSTICS_INTERVAL_MS`                  | 60000   | interval between periodic worker queue diagnostics sweeps                                                      |
+| `QUEUE_DIAGNOSTICS_QUEUED_WARN_THRESHOLD`        | 10      | per-queue queued count that triggers a queue depth warning                                                     |
+| `QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD`      | 10      | per-queue deferred count that triggers a queue depth warning                                                   |
+| `QUEUE_DIAGNOSTICS_OLDEST_RUNNING_WARN_MS`       | 300000  | oldest running work item age that triggers a warning                                                           |
+| `GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO`          | 0.1     | remaining GitHub rate-limit ratio below which a headroom warning logs                                          |
+| `WIDE_EVENTS_HIGH_WATER_RATIO`                   | 0.8     | fraction of `LOG_MAX_WIDE_EVENTS` that triggers a high-water warning                                           |
+| `CACHE_HIT_DROP_BASELINE`                        | 0.5     | minimum previous-turn prompt cache hit rate before drop warnings apply                                         |
+| `CACHE_HIT_DROP_DELTA`                           | 0.3     | prompt cache hit-rate drop between consecutive turns that triggers a warning                                   |
+| `TIMEOUT_WARN_RATIO`                             | 0.75    | fraction of idle or wall-clock session timeout that triggers an approaching-timeout warning                    |
+| `CONTEXT_SATURATION_WARN_RATIO`                  | 0.75    | fraction of effective context window that triggers a saturation warning                                        |
+| `CODEMODE_NESTED_WARN_AT`                        | 48      | nested codemode host-call count that triggers a warning                                                        |
+| `TRACE_QUEUE_HIGH_WATER_RATIO`                   | 0.75    | fraction of trace queue capacity that triggers a high-water warning                                            |
+| `TRACE_QUEUE_HIGH_WATER_RESET_RATIO`             | 0.5     | fraction of trace queue capacity below which the high-water warning re-arms                                    |
 | `SHUTDOWN_SETTLE_TIMEOUT_MS`                     | 5000    | wait for in-flight queue handlers after pg-boss drain; also the extra durable-work-only window that follows it |
 | `ANALYTICS_SHUTDOWN_TIMEOUT_MS`                  | 5000    | PostHog flush bound during shutdown; on the worker it runs concurrently with the durable dispatch window       |
 

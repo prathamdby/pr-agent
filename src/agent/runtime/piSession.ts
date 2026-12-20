@@ -43,7 +43,11 @@ import {
   recordPromptCacheBreak,
   recordReviewMetric,
 } from "../../review/run/reviewRunMetrics.ts";
-import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
+import {
+  SESSION_TURN_RETRY_BASE_DELAY_MS,
+  SESSION_TURN_RETRY_MAX,
+  TIMEOUT_WARN_RATIO,
+} from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import {
   classifyProviderError,
@@ -111,7 +115,6 @@ const TERMINAL_SUBMIT_TOOLS: ReadonlySet<string> = new Set([
 
 const SPECIALIST_REPEAT_NUDGE_AT = 3;
 const SPECIALIST_REPEAT_STOP_AT = 6;
-const TIMEOUT_WARN_RATIO = 0.75;
 
 type RepeatToolEvent = {
   readonly kind: "nudge" | "stop" | "warning";

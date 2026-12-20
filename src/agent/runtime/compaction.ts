@@ -8,7 +8,10 @@ import {
 } from "@earendil-works/pi-ai";
 import { errorCode, errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
-import { SESSION_OVERFLOW_COMPACT_MAX } from "../../settings/index.ts";
+import {
+  CONTEXT_SATURATION_WARN_RATIO,
+  SESSION_OVERFLOW_COMPACT_MAX,
+} from "../../settings/index.ts";
 import {
   COMPACTION_SUMMARY_PREFIX,
   COMPACTION_SUMMARY_SUFFIX,
@@ -20,7 +23,6 @@ import { clampThinkingLevel, type CompactionPolicy, type ThinkingLevel } from ".
 
 const COMPACTION_RESERVE_TOKENS = 16_384;
 const COMPACTION_KEEP_RECENT_TOKENS = 20_000;
-const CONTEXT_SATURATION_WARN_RATIO = 0.75;
 
 export function compactionThresholds(contextWindow: number): {
   readonly reserveTokens: number;

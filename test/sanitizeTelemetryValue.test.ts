@@ -146,4 +146,22 @@ describe("sanitizeTelemetryValue", () => {
       expect(sanitizeTelemetryString(`seen ${sample} here`)).toBe("seen [redacted] here");
     }
   });
+
+  it("preserves structured tool keys when redactKeys is false while still redacting secrets", () => {
+    const token = ["sk", "live", "1234567890abcdef"].join("_");
+    const sanitized = sanitizeTelemetryValue(
+      {
+        query: "find auth middleware",
+        body: `note Bearer ${token}`,
+        properties: { query: { type: "string" }, body: { type: "string" } },
+      },
+      { redactKeys: false },
+    ) as Record<string, unknown>;
+    expect(sanitized.query).toBe("find auth middleware");
+    expect(sanitized.body).toBe("note [redacted]");
+    expect(sanitized.properties).toEqual({
+      query: { type: "string" },
+      body: { type: "string" },
+    });
+  });
 });

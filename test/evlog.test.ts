@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
+import { sanitizePostHogEvent, sanitizeTelemetryRecord } from "../src/security/redact.ts";
 import { APP_VERSION, readAppVersion } from "../src/version.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
@@ -501,5 +502,29 @@ describe("application version metadata", () => {
       .join("\n");
     expect(rendered).toContain("appVersion");
     expect(rendered).toContain(APP_VERSION);
+  });
+
+  it("propagates initEvlog redact setting to default telemetry and PostHog PII redaction", () => {
+    evlog.initEvlog("info", { redact: true, silent: true, suppressDrainWarning: true });
+    const redactedRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
+    expect(String(redactedRecord?.note)).not.toContain("alice@example.com");
+    const redactedEvent = sanitizePostHogEvent({
+      distinctId: "installation:1",
+      event: "e",
+      properties: { detail: "ip 10.20.30.40" },
+    });
+    expect(String((redactedEvent?.properties as Record<string, unknown>)?.detail)).not.toContain(
+      "10.20.30.40",
+    );
+
+    evlog.initEvlog("info", { redact: false, silent: true, suppressDrainWarning: true });
+    const rawRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
+    expect(rawRecord?.note).toBe("alice@example.com");
+    const rawEvent = sanitizePostHogEvent({
+      distinctId: "installation:1",
+      event: "e",
+      properties: { detail: "ip 10.20.30.40" },
+    });
+    expect((rawEvent?.properties as Record<string, unknown>)?.detail).toBe("ip 10.20.30.40");
   });
 });

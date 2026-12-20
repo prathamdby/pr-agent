@@ -999,24 +999,24 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
             retryPhase,
           });
         }
-        const nextEscalation = workAdmissionAcknowledged
-          ? escalationForAttempt(attemptCount + 1, spec.cfg)
-          : undefined;
-        captureWorkRetried({
-          workItemId: item.id,
-          installationId: item.installationId,
-          owner: item.owner,
-          repo: item.repo,
-          prNumber: item.prNumber,
-          headSha: item.headSha,
-          workType: spec.type,
-          attemptCount,
-          nextAttempt: attemptCount + 1,
-          retryDisposition: disposition,
-          escalationKinds: nextEscalation?.kinds ?? [],
-          failure: workFailureReasonFromClassified(failure),
-          ...(workspaceCheckout != null ? { workspaceCheckout } : {}),
-        });
+        if (workAdmissionAcknowledged) {
+          const nextEscalation = escalationForAttempt(attemptCount + 1, spec.cfg);
+          captureWorkRetried({
+            workItemId: item.id,
+            installationId: item.installationId,
+            owner: item.owner,
+            repo: item.repo,
+            prNumber: item.prNumber,
+            headSha: item.headSha,
+            workType: spec.type,
+            attemptCount,
+            nextAttempt: attemptCount + 1,
+            retryDisposition: disposition,
+            escalationKinds: nextEscalation?.kinds ?? [],
+            failure: workFailureReasonFromClassified(failure),
+            ...(workspaceCheckout != null ? { workspaceCheckout } : {}),
+          });
+        }
         throw error;
       }
       await recheckSkippableAndCancel("retry_claim_rejected");

@@ -11,6 +11,7 @@ import {
   CI_PROJECTION_QUEUE,
   DESCRIPTION_DEAD_LETTER_QUEUE,
   DESCRIPTION_QUEUE,
+  PG_BOSS_EVENT_GATE_MAX_KEYS,
   PG_BOSS_EVENT_LOG_WINDOW_MS,
   PG_BOSS_POOL_MAX_WEB,
   PG_BOSS_POOL_MAX_WORKER,
@@ -138,8 +139,6 @@ export function bossConstructorOptions(cfg: BossConfig): ConstructorOptions {
     useListenNotify: workerOwnsMaintenance,
   };
 }
-
-const PG_BOSS_EVENT_GATE_MAX_KEYS = 256;
 
 export function createPgBossEventGate(
   windowMs: number,

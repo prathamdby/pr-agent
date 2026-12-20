@@ -9,6 +9,7 @@ import { AppError, errorMessage } from "../errors/appError.ts";
 import { logDebug, logWarn } from "../evlog.ts";
 import {
   type Config,
+  GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO,
   INSTALLATION_TOKEN_FALLBACK_TTL_MS,
   PRIMARY_RATE_LIMIT_MAX_RETRIES,
   SECONDARY_RATE_LIMIT_MAX_RETRIES,
@@ -76,8 +77,6 @@ export async function paginateOctokitPagesWithMeta<T>(options: {
   }
   return { items, truncated: false };
 }
-
-export const GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO = 0.1;
 
 function headerValue(headers: Record<string, unknown>, lowerKey: string): unknown {
   if (lowerKey in headers) return headers[lowerKey];

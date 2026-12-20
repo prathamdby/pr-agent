@@ -11,6 +11,7 @@ import { AppError, errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
 import { wrapUntrustedEvidence } from "../../prompts/shared.ts";
 import { isToolFeedbackError, recordReviewMetric } from "../../review/run/reviewRunMetrics.ts";
+import { CODEMODE_NESTED_WARN_AT } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { combineAbortSignals, type AgentRunnerToolExecutor } from "../providers.ts";
 
@@ -46,7 +47,6 @@ const CODEMODE_MEMORY_LIMIT_BYTES = 128 * 1024 * 1024;
 const CODEMODE_DEFAULT_TIMEOUT_MS = 60_000;
 const CODEMODE_MAX_OUTPUT_CHARS = 32_000;
 const CODEMODE_MAX_NESTED_CALLS = 64;
-const CODEMODE_NESTED_WARN_AT = Math.ceil(CODEMODE_MAX_NESTED_CALLS * 0.75);
 const CODEMODE_PREVIEW_CHARS = 1_024;
 const CODEMODE_MAX_WORKERS = 4;
 const CODEMODE_WORKER_WAIT_MS = 30_000;

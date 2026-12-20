@@ -605,6 +605,8 @@ describe("createPiSession terminal provider outcomes", () => {
   });
 
   it("returns text after a 502 turn and a successful turn retry", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const events: Array<{ kind: string; attempt?: number; reason?: string }> = [];
     runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
       await emit(makeProviderErrorTurn("502 Bad Gateway"));
       return [];
@@ -622,6 +624,7 @@ describe("createPiSession terminal provider outcomes", () => {
       systemPrompt: "test",
       tools: [],
       executors: {},
+      eventSink: (event) => events.push(event),
     });
     vi.useFakeTimers();
     try {
@@ -629,8 +632,16 @@ describe("createPiSession terminal provider outcomes", () => {
       await vi.advanceTimersByTimeAsync(250);
       await expect(send).resolves.toMatchObject({ text: "recovered answer" });
       expect(runAgentLoopContinue).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.kind === "retry")).toEqual([
+        expect.objectContaining({ kind: "retry", attempt: 1, reason: "server_error" }),
+      ]);
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_provider_retry",
+        expect.objectContaining({ layer: "turn", errorKind: "server_error", httpStatus: 502 }),
+      );
       expect(vi.getTimerCount()).toBe(0);
     } finally {
+      warn.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -2959,6 +2970,100 @@ describe("Pi 1.0 compatibility", () => {
     } finally {
       warn.mockRestore();
       await loop.close();
+    }
+  });
+
+  it("emits a one-shot idle pre-timeout warning at 75% of promptTimeoutMs", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const loop = await startLoopback((_request, response) => {
+      const timer = setTimeout(() => {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(openAiText("idle-ok"));
+      }, 170);
+      response.on("close", () => clearTimeout(timer));
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const base = labConfig(path);
+      const session = await createPiRunnerSession({
+        cfg: {
+          ...base,
+          provider: { ...base.provider, promptTimeoutMs: 200 },
+        },
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+      });
+      const result = await session.send("slow-idle", ASK_SEND_OPTS);
+      expect(result.text).toBe("idle-ok");
+      const timeoutWarnings = warn.mock.calls.filter(
+        (call) => call[0] === "pi_session_timeout_approaching",
+      );
+      expect(timeoutWarnings).toHaveLength(1);
+      expect(timeoutWarnings[0]?.[1]).toMatchObject({
+        kind: "idle",
+        timeoutMs: 200,
+      });
+      await session.dispose();
+    } finally {
+      warn.mockRestore();
+      await loop.close();
+    }
+  });
+
+  it("logs pi_session_provider_http_error when transport retry is suppressed", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const streamSimple = vi.fn(() => ({
+      [Symbol.asyncIterator]() {
+        return { next: async () => ({ done: true as const, value: undefined }) };
+      },
+      result: async () => undefined,
+    }));
+    const onRetry = vi.fn();
+    const { streamFn, getLastOptions } = createSessionStreamFn({ streamSimple } as never, {
+      cacheRetention: "short",
+      sessionId: "sess",
+      timeoutMs: 12,
+      maxRetries: 2,
+      maxRetryDelayMs: 1_000,
+      onRetry,
+    });
+    const model = { id: "lab-model", provider: "openai", api: "openai-responses" } as never;
+    const context = normalizeContext({ messages: [] });
+    try {
+      await streamFn(model, context, {});
+      await getLastOptions()?.onResponse?.(
+        { status: 429, headers: { "x-should-retry": "false" } },
+        model,
+      );
+      expect(onRetry).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_provider_http_error",
+        expect.objectContaining({ willRetry: false }),
+      );
+
+      warn.mockClear();
+      await streamFn(model, context, {});
+      await getLastOptions()?.onResponse?.(
+        { status: 429, headers: { "retry-after-ms": "5000" } },
+        model,
+      );
+      expect(onRetry).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_provider_http_error",
+        expect.objectContaining({
+          willRetry: false,
+          exceedsMaxDelay: true,
+          retryAfterMs: 5000,
+        }),
+      );
+    } finally {
+      warn.mockRestore();
     }
   });
 });

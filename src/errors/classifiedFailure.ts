@@ -169,9 +169,8 @@ function classifyChain(error: unknown): { domain: FailureDomain; kind: Classifie
     if (kind !== "unknown") return { domain: isAppError(node) ? "internal" : "provider", kind };
     if (
       isAppError(node) &&
-      node.domain !== "github" &&
-      node.domain !== "operation_intent" &&
-      internalKind(node) == null
+      (node.code === "review.orchestrator_send_failed" ||
+        node.code === "runtime.session_send_failed")
     ) {
       const textKind = classifyProviderError(rawMessage(node));
       if (textKind !== "unknown") return { domain: "provider", kind: textKind };

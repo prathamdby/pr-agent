@@ -9,7 +9,12 @@ import {
   sanitizeTelemetryString,
   sanitizeTelemetryValue,
 } from "../security/redact.ts";
-import { type Config, SHUTDOWN_SETTLE_TIMEOUT_MS } from "../settings/index.ts";
+import {
+  type Config,
+  SHUTDOWN_SETTLE_TIMEOUT_MS,
+  TRACE_QUEUE_HIGH_WATER_RATIO,
+  TRACE_QUEUE_HIGH_WATER_RESET_RATIO,
+} from "../settings/index.ts";
 import { isPlainObject } from "../util/typeGuards.ts";
 
 export const TRACE_EVENT_BYTES = 1024 * 1024;
@@ -303,8 +308,6 @@ const context = new AsyncLocalStorage<ExecutionState>();
 
 const MAX_QUEUED = 400;
 const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
-const HIGH_WATER_RATIO = 0.75;
-const HIGH_WATER_RESET_RATIO = 0.5;
 const RESERVE_QUEUED = 50;
 const RESERVE_QUEUED_BYTES = 64 * 1024;
 const FLUSH_MS = 500;
@@ -451,7 +454,10 @@ class TraceRecorder {
   }
 
   redact(value: unknown): unknown {
-    return sanitizeTelemetryValue(value, { redactString: (s) => this.redactor.redact(s) });
+    return sanitizeTelemetryValue(value, {
+      redactKeys: false,
+      redactString: (s) => this.redactor.redact(s),
+    });
   }
 
   emit(exec: ExecutionState, draft: TraceDraft) {
@@ -502,8 +508,8 @@ class TraceRecorder {
         this.queuedBytes += bytes;
         if (
           !this.queueHighWaterWarned &&
-          (this.queued >= MAX_QUEUED * HIGH_WATER_RATIO ||
-            this.queuedBytes >= MAX_QUEUED_BYTES * HIGH_WATER_RATIO)
+          (this.queued >= MAX_QUEUED * TRACE_QUEUE_HIGH_WATER_RATIO ||
+            this.queuedBytes >= MAX_QUEUED_BYTES * TRACE_QUEUE_HIGH_WATER_RATIO)
         ) {
           this.queueHighWaterWarned = true;
           logWarn("agent_trace_queue_high_water", {
@@ -574,8 +580,8 @@ class TraceRecorder {
       }
       if (
         this.queueHighWaterWarned &&
-        this.queued < MAX_QUEUED * HIGH_WATER_RESET_RATIO &&
-        this.queuedBytes < MAX_QUEUED_BYTES * HIGH_WATER_RESET_RATIO
+        this.queued < MAX_QUEUED * TRACE_QUEUE_HIGH_WATER_RESET_RATIO &&
+        this.queuedBytes < MAX_QUEUED_BYTES * TRACE_QUEUE_HIGH_WATER_RESET_RATIO
       ) {
         this.queueHighWaterWarned = false;
       }

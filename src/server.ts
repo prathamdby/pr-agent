@@ -393,7 +393,10 @@ export async function processWebhookPostRequest(
         input.intakeLog,
         "invalid_json",
         {
-          message: errorMessage(cause),
+          message:
+            cause instanceof SyntaxError
+              ? "Invalid JSON body"
+              : "Webhook payload must be an object",
           bodyBytes: input.request.rawBody.byteLength,
           ...(contentType !== undefined ? { contentType } : {}),
         },

@@ -50,7 +50,12 @@ describe("evaluateWorkerReadiness", () => {
 });
 
 describe("probeWorkerDependencies", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("times out a hung postgres ping without sleeping the test clock", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
     const timers: Array<{ ms: number; cb: () => void }> = [];
     const setTimeoutFn = ((cb: () => void, ms?: number) => {
       timers.push({ ms: ms ?? 0, cb });
@@ -67,6 +72,27 @@ describe("probeWorkerDependencies", () => {
     expect(timers[0]?.ms).toBe(25);
     timers[0]?.cb();
     await expect(pending).resolves.toEqual({ postgresOk: false, pgBossInstalled: true });
+    expect(logWarn).toHaveBeenCalledWith("worker_readiness_postgres_timeout", {
+      pingTimeoutMs: 25,
+    });
+  });
+
+  it("warns when postgres ping or pg-boss check rejects", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    await expect(
+      probeWorkerDependencies(
+        { query: async () => Promise.reject(new Error("db down")) },
+        { isInstalled: async () => Promise.reject(new Error("boss down")) },
+      ),
+    ).resolves.toEqual({ postgresOk: false, pgBossInstalled: false });
+    expect(logWarn).toHaveBeenCalledWith(
+      "worker_readiness_postgres_failed",
+      expect.objectContaining({ message: "db down" }),
+    );
+    expect(logWarn).toHaveBeenCalledWith(
+      "worker_readiness_pgboss_failed",
+      expect.objectContaining({ message: "boss down" }),
+    );
   });
 });
 

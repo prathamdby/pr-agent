@@ -2,7 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequestLogger, initLogger, log as globalLog, type RequestLogger } from "evlog";
 import { captureException, isAnalyticsEnabled } from "./analytics/index.ts";
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "./errors/appError.ts";
-import { LOG_MAX_WIDE_EVENTS, type Config } from "./settings/index.ts";
+import {
+  LOG_MAX_WIDE_EVENTS,
+  WIDE_EVENTS_HIGH_WATER_RATIO,
+  type Config,
+} from "./settings/index.ts";
 import {
   sanitizeTelemetryRecord,
   sanitizeTelemetryRecordChanges,
@@ -21,7 +25,6 @@ let maxWideEvents = LOG_MAX_WIDE_EVENTS;
 let redactPii = false;
 let redactEpoch = 1;
 
-const WIDE_EVENTS_HIGH_WATER_RATIO = 0.8;
 const sanitizedEventEpochs = new WeakMap<Record<string, unknown>, number>();
 const preparedLoggers = new WeakSet<RequestLogger>();
 const highWaterWarnedLoggers = new WeakSet<RequestLogger>();
