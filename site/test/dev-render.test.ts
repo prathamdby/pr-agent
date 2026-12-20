@@ -1,32 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
-import fs from "node:fs";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { chromiumPath } from "./chromium.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
-
-function chromiumPath(): string {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/usr/local/bin/chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-  for (const candidate of candidates) {
-    if (candidate && fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  const bundled = chromium.executablePath();
-  if (fs.existsSync(bundled)) {
-    return bundled;
-  }
-  throw new Error("No Chromium executable found for the dev render test");
-}
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {

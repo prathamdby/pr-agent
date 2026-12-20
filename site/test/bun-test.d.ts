@@ -9,6 +9,7 @@ declare module "bun:test" {
     toHaveProperty(key: string): void;
     toBeLessThanOrEqual(expected: number): void;
     toBeGreaterThan(expected: number): void;
+    toBeLessThan(expected: number): void;
     toBeGreaterThanOrEqual(expected: number): void;
     toBeNull(): void;
     toBeTruthy(): void;

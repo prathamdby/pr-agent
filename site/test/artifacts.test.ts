@@ -435,6 +435,13 @@ describe("Vercel API handlers", () => {
     const fallbackIndex = routes.findIndex((route) => route.dest === "/api/not-found?path=$1");
     const filesystemIndex = routes.findIndex((route) => route.handle === "filesystem");
     expect(fallbackIndex).toBeGreaterThan(filesystemIndex);
+    expect(fallbackIndex).toBe(routes.length - 1);
+    for (const [src, dest] of expectedRoutes) {
+      const index = routes.findIndex((route) => route.src === src && route.dest === dest);
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(index).toBeLessThan(filesystemIndex);
+      expect(index).toBeLessThan(fallbackIndex);
+    }
     expect(routes.some((route) => route.dest === "/404.html")).toBe(false);
     for (const route of routes) {
       const headers = isRecord(route.headers) ? route.headers : {};

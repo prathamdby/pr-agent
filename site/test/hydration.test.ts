@@ -1,0 +1,162 @@
+import { describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { chromiumPath } from "./chromium.ts";
+
+const siteDir = fileURLToPath(new URL("..", import.meta.url));
+const distDir = path.join(siteDir, "dist");
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+};
+
+function serverPort(server: http.Server): number {
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Static test server has no TCP port");
+  }
+  return address.port;
+}
+
+async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const pathname = decodeURIComponent(url.pathname);
+  const file = path.normalize(path.join(distDir, pathname === "/" ? "index.html" : pathname));
+  let status = 200;
+  let target = file;
+  if (!file.startsWith(distDir) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    status = 404;
+    target = path.join(distDir, "404.html");
+  }
+  const contentType = MIME[path.extname(target)] ?? "application/octet-stream";
+  const body = fs.readFileSync(target);
+  res.writeHead(status, { "content-type": contentType, "content-length": String(body.length) });
+  res.end(body);
+}
+
+async function startStaticServer(): Promise<{ server: http.Server; origin: string }> {
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch((error: unknown) => {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end(error instanceof Error ? error.message : String(error));
+    });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return { server, origin: `http://127.0.0.1:${serverPort(server)}` };
+}
+
+describe("prerendered hydration", () => {
+  it("hydrates the landing page and keeps the 404 head metadata in sync", async () => {
+    const { server, origin } = await startStaticServer();
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        executablePath: chromiumPath(),
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+        locale: "en-US",
+      });
+      const page = await context.newPage();
+      const consoleErrors: string[] = [];
+      const pageErrors: string[] = [];
+      page.on("console", (message) => {
+        if (message.type() !== "error") {
+          return;
+        }
+        const url = message.location().url;
+        if (url === `${origin}/missing-route` && message.text().includes("status of 404")) {
+          return;
+        }
+        consoleErrors.push(`${message.text()} [${url}]`);
+      });
+      page.on("pageerror", (error) => {
+        pageErrors.push(error.message);
+      });
+      await page.route("**/_vercel/insights/**", (route) => {
+        if (route.request().url().endsWith("/script.js")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/javascript",
+            body: "window.va = window.va || function () {};",
+          });
+        }
+        return route.fulfill({ status: 204, body: "" });
+      });
+
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      const homeCanonical = await page.evaluate(
+        () => document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
+      );
+      expect(homeCanonical).toBeTruthy();
+
+      const response = await page.goto(`${origin}/missing-route`, {
+        waitUntil: "load",
+        timeout: 30_000,
+      });
+      expect(response?.status()).toBe(404);
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      const hydrated = await page.evaluate(async () => {
+        const dark = [...document.querySelectorAll("button")].find(
+          (button) =>
+            /Dark theme/i.test(button.getAttribute("aria-label") ?? "") &&
+            button.getClientRects().length > 0,
+        );
+        if (!dark) {
+          return { ok: false };
+        }
+        dark.click();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const darkTheme = document.documentElement.dataset.theme;
+        const light = [...document.querySelectorAll("button")].find(
+          (button) =>
+            /Light theme/i.test(button.getAttribute("aria-label") ?? "") &&
+            button.getClientRects().length > 0,
+        );
+        light?.click();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return { ok: darkTheme === "dark", darkTheme };
+      });
+      expect(hydrated.ok).toBe(true);
+      const notFound = await page.evaluate(() => ({
+        robots: document.querySelector('meta[name="robots"]')?.getAttribute("content") ?? null,
+        canonical: document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
+        ogUrl: document.querySelector('meta[property="og:url"]')?.getAttribute("content") ?? null,
+      }));
+      expect(notFound.robots).toBe("noindex, follow");
+      expect(notFound.canonical).toBeNull();
+      expect(notFound.ogUrl).toBeNull();
+
+      await page.getByRole("link", { name: "Go to the landing page" }).click();
+      await page.waitForURL(`${origin}/`, { timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      const restoredCanonical = await page.evaluate(
+        () => document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
+      );
+      expect(restoredCanonical).toBe(homeCanonical);
+      expect(pageErrors).toHaveLength(0);
+      expect(consoleErrors).toHaveLength(0);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 120_000);
+});
