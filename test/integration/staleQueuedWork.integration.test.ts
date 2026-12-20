@@ -1856,7 +1856,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           work_item_id: id,
           work_type: workType,
           outcome: "failed",
-          error_kind: "unknown",
+          error_kind: "worker_lost",
           error_message: "worker_lost",
           attempt_count: 0,
         },

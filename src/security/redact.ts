@@ -14,6 +14,7 @@ const MIN_SECRET_MATCH_LEN = 6;
 const SENSITIVE_KEY_CACHE_LIMIT = 2_048;
 const PARTIAL_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
 const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
+  /\bxox(?:[a-z]-|e\.)[A-Za-z0-9.-]+/gi,
   /\bnpm_[A-Za-z0-9]{36}\b/g,
   /\b(?:mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,

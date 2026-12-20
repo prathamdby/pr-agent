@@ -128,4 +128,22 @@ describe("sanitizeTelemetryValue", () => {
       setDefaultPiiRedaction(false);
     }
   });
+
+  it("redacts Slack client tokens and legacy trace credential formats", async () => {
+    const { createSecretRedactor } = await import("../src/security/redact.ts");
+    const { makeTestConfig } = await import("./helpers/config.ts");
+    const redactor = createSecretRedactor(makeTestConfig());
+    const samples = [
+      ["xoxc", "1234567890", "abcdef"].join("-"),
+      ["xoxe.xoxp", "1", "abcdef"].join("-"),
+      ["xoxd", "1234567890", "abcdef"].join("-"),
+      ["npm", "a".repeat(36)].join("_"),
+      ["ghs", "abc.def123"].join("_"),
+      ["sk", "live", "1234567890abcdef"].join("_"),
+    ];
+    for (const sample of samples) {
+      expect(redactor.redact(`seen ${sample} here`)).toBe("seen [redacted] here");
+      expect(sanitizeTelemetryString(`seen ${sample} here`)).toBe("seen [redacted] here");
+    }
+  });
 });

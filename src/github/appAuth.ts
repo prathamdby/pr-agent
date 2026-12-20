@@ -129,7 +129,7 @@ function createObservedOctokit(auth?: string, recordSuccess = false): Installati
   });
   const hook: unknown = Reflect.get(octokit, "hook");
   if (
-    typeof hook === "object" &&
+    (typeof hook === "object" || typeof hook === "function") &&
     hook != null &&
     "after" in hook &&
     typeof hook.after === "function"
