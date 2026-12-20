@@ -105,6 +105,7 @@ describe("site dev server", () => {
       const page = await context.newPage();
       const consoleErrors: string[] = [];
       const pageErrors: string[] = [];
+      const failedRequests: string[] = [];
       page.on("console", (message) => {
         if (message.type() === "error") {
           consoleErrors.push(message.text());
@@ -112,6 +113,14 @@ describe("site dev server", () => {
       });
       page.on("pageerror", (error) => {
         pageErrors.push(error.message);
+      });
+      page.on("requestfailed", (request) => {
+        failedRequests.push(`${request.url()} ${request.failure()?.errorText ?? ""}`);
+      });
+      page.on("response", (response) => {
+        if (response.status() >= 400) {
+          failedRequests.push(`${response.status()} ${response.url()}`);
+        }
       });
       await page.route("**/_vercel/insights/**", (route) => {
         if (route.request().url().endsWith("/script.js")) {
@@ -123,27 +132,52 @@ describe("site dev server", () => {
         }
         return route.fulfill({ status: 204, body: "" });
       });
-      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 60_000 });
-      await page.waitForSelector("header", { state: "visible", timeout: 30_000 });
-      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
-      await page.waitForTimeout(400);
-      const rendered = await page.evaluate(() => {
-        const header = document.querySelector("header");
-        const heading = document.querySelector("h1");
-        const wrap = document.querySelector(".site-header");
-        return {
-          headerText: header?.textContent ?? "",
-          headingText: heading?.textContent ?? "",
-          rootChildren: document.getElementById("root")?.childElementCount ?? 0,
-          headerWrapPosition: wrap ? getComputedStyle(wrap).position : "",
-        };
-      });
-      expect(rendered.headerText).toContain("PR Agent");
-      expect(rendered.headingText.length).toBeGreaterThan(0);
-      expect(rendered.rootChildren).toBeGreaterThan(0);
-      expect(rendered.headerWrapPosition).toBe("sticky");
-      expect(pageErrors).toHaveLength(0);
-      expect(consoleErrors).toHaveLength(0);
+      try {
+        await page.goto(`${origin}/`, { waitUntil: "commit", timeout: 30_000 });
+        await page.waitForFunction(
+          () => {
+            const header = document.querySelector("header");
+            const heading = document.querySelector("h1");
+            const wrap = document.querySelector(".site-header");
+            return (
+              header !== null &&
+              heading !== null &&
+              wrap !== null &&
+              getComputedStyle(wrap).position === "sticky"
+            );
+          },
+          null,
+          { timeout: 60_000 },
+        );
+        await page.waitForTimeout(400);
+        const rendered = await page.evaluate(() => {
+          const header = document.querySelector("header");
+          const heading = document.querySelector("h1");
+          const wrap = document.querySelector(".site-header");
+          return {
+            headerText: header?.textContent ?? "",
+            headingText: heading?.textContent ?? "",
+            rootChildren: document.getElementById("root")?.childElementCount ?? 0,
+            headerWrapPosition: wrap ? getComputedStyle(wrap).position : "",
+          };
+        });
+        expect(rendered.headerText).toContain("PR Agent");
+        expect(rendered.headingText.length).toBeGreaterThan(0);
+        expect(rendered.rootChildren).toBeGreaterThan(0);
+        expect(rendered.headerWrapPosition).toBe("sticky");
+        expect(pageErrors).toHaveLength(0);
+        expect(consoleErrors).toHaveLength(0);
+      } catch (error) {
+        const detail = [
+          `console errors: ${JSON.stringify(consoleErrors)}`,
+          `page errors: ${JSON.stringify(pageErrors)}`,
+          `failed requests: ${JSON.stringify(failedRequests)}`,
+          `dev output: ${output.slice(-4000)}`,
+        ].join("\n");
+        throw new Error(`${error instanceof Error ? error.message : String(error)}\n${detail}`, {
+          cause: error,
+        });
+      }
       await context.close();
     } finally {
       await browser?.close();
