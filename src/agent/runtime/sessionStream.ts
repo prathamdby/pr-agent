@@ -179,7 +179,7 @@ export type SessionStream = {
   readonly getAttempts: () => number;
 };
 
-function isRetryableHttpStatus(status: number): boolean {
+export function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 409 || status === 429 || status >= 500;
 }
 

@@ -285,13 +285,18 @@ jobs:
             -e POSTGRES_PASSWORD=pr_agent \
             postgres:18.7-alpine >/dev/null
 
+          PG_READY=0
           for _ in $(seq 1 30); do
-            if docker exec "$PG_NAME" pg_isready -U pr_agent -d pr_agent >/dev/null 2>&1; then
+            if docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U pr_agent -d pr_agent >/dev/null 2>&1; then
+              PG_READY=1
               break
             fi
             sleep 1
           done
-          docker exec "$PG_NAME" pg_isready -U pr_agent -d pr_agent >/dev/null
+          if [ "$PG_READY" -ne 1 ]; then
+            docker logs "$PG_NAME" 2>&1 || true
+            exit 1
+          fi
 
           docker run -d --name "$WEB_NAME" --network "$NET_NAME" \
             -p 127.0.0.1:18080:3000 \

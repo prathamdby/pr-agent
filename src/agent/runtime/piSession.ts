@@ -72,6 +72,7 @@ import {
 import {
   classifyHttpRetryError,
   createSessionStreamFn,
+  isRetryableHttpStatus,
   toolCallArgumentFailure,
   type ProviderRetryEvent,
 } from "./sessionStream.ts";
@@ -629,14 +630,20 @@ function absorbProducedMessages(
   }
 }
 
-const RETRY_HTTP_STATUS_RE = /\b(408|409|429|500|502|503|504|520|524|525|529)\b/;
+const HTTP_STATUS_RE = /\b([45]\d{2})\b/g;
 
 function classifyTurnRetryError(message: string): {
   readonly errorKind: string;
   readonly httpStatus?: number;
 } {
-  const statusMatch = RETRY_HTTP_STATUS_RE.exec(message);
-  const httpStatus = statusMatch ? Number(statusMatch[1]) : undefined;
+  let httpStatus: number | undefined;
+  for (const match of message.matchAll(HTTP_STATUS_RE)) {
+    const status = Number(match[1]);
+    if (isRetryableHttpStatus(status)) {
+      httpStatus = status;
+      break;
+    }
+  }
   const providerKind = classifyProviderError(
     new AppError({ domain: "provider", kind: "request_failed", message }),
   );
