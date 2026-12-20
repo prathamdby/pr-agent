@@ -6,10 +6,10 @@
     "count": 0
   },
   "raw-color": {
-    "count": 2
+    "count": 1
   },
   "primitive-read": {
-    "count": 2
+    "count": 0
   },
   "spacing-primitive-read": {
     "count": 0
@@ -27,7 +27,7 @@
     "count": 0
   },
   "arbitrary-value": {
-    "count": 36
+    "count": 0
   },
   "transition-all": {
     "count": 0
@@ -81,6 +81,36 @@
     "count": 0
   },
   "html-lang": {
+    "count": 0
+  },
+  "stack-pins": {
+    "count": 0
+  },
+  "renderer-build": {
+    "count": 0
+  },
+  "style-extraction": {
+    "count": 0
+  },
+  "bun-lock": {
+    "count": 0
+  },
+  "global-class-literal": {
+    "count": 0
+  },
+  "sx-string": {
+    "count": 0
+  },
+  "stylex-border-shorthand": {
+    "count": 0
+  },
+  "stylex-import": {
+    "count": 0
+  },
+  "raw-box-shadow": {
+    "count": 0
+  },
+  "line-height-precision": {
     "count": 0
   }
 }

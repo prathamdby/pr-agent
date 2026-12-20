@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,29 +13,114 @@ const SITE = path.join(ROOT, "site");
 const CSS_PATH = path.join(SITE, "app", "globals.css");
 const DOC_PATH = path.join(SITE, "DESIGN.md");
 const SECTION_PATH = path.join(SITE, "components", "section.tsx");
-const ROOT_SOURCE_PATH = path.join(SITE, "app", "__root.tsx");
+const STYLEX_SHADOWS_PATH = path.join(SITE, "styles", "shadows.stylex.ts");
+const SHARED_STYLE_PATH = path.join(SITE, "styles", "shared.ts");
+const PRERENDER_PATH = path.join(SITE, "scripts", "prerender.mjs");
+const INDEX_HTML_PATH = path.join(SITE, "index.html");
+const VITE_CONFIG_PATH = path.join(SITE, "vite.config.ts");
+const SITE_PACKAGE_PATH = path.join(SITE, "package.json");
+const BUN_LOCK_PATH = path.join(SITE, "bun.lock");
 const BASELINE_PATH = path.join(ROOT, "scripts", "baselines", "site-design-baseline.json");
 const BOOTSTRAP = args.includes("--bootstrap");
-const SCAN_DIRS = [path.join(SITE, "app"), path.join(SITE, "components")];
+const SCAN_DIRS = [
+  path.join(SITE, "app"),
+  path.join(SITE, "components"),
+  path.join(SITE, "styles"),
+];
 
 const RAW_COLOR =
   /(?<![\w&-])#(?:[0-9a-f]{8}|[0-9a-f]{6}|(?=[0-9]*[a-f])[0-9a-f]{3,4})\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch)\(\s*[\d.][^)]*\)/gi;
-const COLOR_UTILITY =
-  /^-?(?:bg|text|border(?:-[xytblrse])?|ring(?:-offset)?|outline|divide|fill|stroke|from|via|to|decoration|caret|accent|placeholder|shadow|inset-shadow|inset-ring)-[a-z][a-z0-9-]*(?:\/\d+)?$/;
-const SECTION_TITLE_SIZE = /text-\[clamp\(1\.875rem,3\.4vw,2\.625rem\)\]/;
-const CARD_RECIPE = ["rounded-lg", "bg-surface", "shadow-card"];
-const CHIP_RECIPE = ["rounded-xs", "bg-surface-raised", "px-inline", "py-hair", "shadow-ring"];
-const SPACING_UTILITY =
-  /^-?(?:scroll-[mp](?:[xytrblse])?|[mp](?:[xytrblse])?|gap-[xy]|gap|space-[xy]|inset-[xy]|inset|top|right|bottom|left)-(.+)$/;
-const NON_TOKEN_SPACING_VALUE = /^(?:(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)|px|\[[^\]]+\])$/;
+const SECTION_TITLE_SIZE = /clamp\(1\.875rem, 3\.4vw, 2\.625rem\)/;
+const STYLEX_BORDER_SHORTHAND = /^\s*border(?:Top|Right|Bottom|Left|Block|Inline)?\s*:/;
+const SPACING_PROPERTIES = [
+  "margin",
+  "marginTop",
+  "marginRight",
+  "marginBottom",
+  "marginLeft",
+  "marginInline",
+  "marginBlock",
+  "padding",
+  "paddingTop",
+  "paddingRight",
+  "paddingBottom",
+  "paddingLeft",
+  "paddingInline",
+  "paddingBlock",
+  "gap",
+  "rowGap",
+  "columnGap",
+  "scrollMargin",
+  "scrollMarginTop",
+  "scrollMarginRight",
+  "scrollMarginBottom",
+  "scrollMarginLeft",
+  "scrollPadding",
+  "scrollPaddingTop",
+  "scrollPaddingRight",
+  "scrollPaddingBottom",
+  "scrollPaddingLeft",
+  "inset",
+  "insetInline",
+  "insetBlock",
+  "top",
+  "right",
+  "bottom",
+  "left",
+];
+const ALLOWED_CSS_SHADOW_VARS = new Set([
+  "--shadow-ink",
+  "--shadow-edge",
+  "--shadow-brand",
+  "--shadow-neutral",
+  "--shadow-lit",
+  "--shadow-edge-weight",
+  "--shadow-drop-weight",
+  "--shadow-glow-weight",
+  "--shadow-header-weight",
+  "--shadow-menu-weight",
+  "--shadow-menu-near",
+  "--shadow-menu-lit",
+]);
 const CSS_SPACING_DECL =
   /^(?:margin|padding|scroll-margin|scroll-padding)(?:-[a-z-]+)?\s*:|^(?:row-|column-)?gap\s*:/;
 const CSS_RAW_SPACING_VALUE = /(?:^|[\s,(])-?(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)(?:px|rem)\b/;
+const STOCK_FONT_SIZES = new Set([
+  "0.625rem",
+  "0.6875rem",
+  "0.75rem",
+  "0.8125rem",
+  "0.875rem",
+  "0.9375rem",
+  "1rem",
+  "1.0625rem",
+  "1.125rem",
+  "1.25rem",
+  "1.5rem",
+  "2rem",
+]);
+const STOCK_LINE_HEIGHTS = new Set(["1", "1.12", "1.375", "1.4"]);
+const REQUIRED_PINS = {
+  vite: "8.4.4",
+  react: "19.3.1",
+  "react-dom": "19.3.1",
+  "babel-plugin-react-compiler": "1.0.0",
+  "@tanstack/react-router": "1.171.0",
+  "@tanstack/router-plugin": "1.170.1",
+  "@stylexjs/stylex": "0.19.2",
+  "@stylexjs/unplugin": "0.19.2",
+  "@tanstack/redact": "0.3.1",
+  typescript: "7.1.2",
+  "web-vitals": "6.2.3",
+  "@vercel/analytics": "2.0.1",
+};
+
 function walk(dir) {
+  if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) return entry.name === "node_modules" ? [] : walk(full);
-    return /\.(tsx|css)$/.test(entry.name) ? [full] : [];
+    return /\.(tsx|ts|css)$/.test(entry.name) ? [full] : [];
   });
 }
 
@@ -60,21 +144,94 @@ function matchAll(file, text, pattern) {
 }
 
 function stringLiterals(text) {
-  return [...text.matchAll(/"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g)].map((m) => ({
-    index: m.index,
-    body: m[0].slice(1, -1).replace(/\$\{[^}]*\}/g, " "),
-  }));
+  return [...text.matchAll(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g)].map(
+    (m) => ({
+      index: m.index,
+      body: m[0].slice(1, -1).replace(/\$\{[^}]*\}/g, " "),
+    }),
+  );
 }
 
-function utilityOf(token) {
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < token.length; i++) {
-    if (token[i] === "[") depth++;
-    else if (token[i] === "]") depth--;
-    else if (token[i] === ":" && depth === 0) start = i + 1;
+function readStringAt(text, start) {
+  const quote = text[start];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
+  let index = start + 1;
+  let value = "";
+  let dynamic = false;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "\\") {
+      value += text[index + 1] ?? "";
+      index += 2;
+      continue;
+    }
+    if (ch === quote) return { value, end: index + 1, dynamic };
+    if (quote === "`" && ch === "$" && text[index + 1] === "{") {
+      let depth = 1;
+      index += 2;
+      while (index < text.length && depth > 0) {
+        if (text[index] === "{") depth++;
+        else if (text[index] === "}") depth--;
+        index++;
+      }
+      dynamic = true;
+      value += " ";
+      continue;
+    }
+    value += ch;
+    index++;
   }
-  return token.slice(start).replace(/^!|!$/g, "");
+  return null;
+}
+
+function findClosingBrace(text, openIndex) {
+  let depth = 0;
+  for (let index = openIndex; index < text.length; index++) {
+    const ch = text[index];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const string = readStringAt(text, index);
+      if (string === null) return -1;
+      index = string.end - 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+function stylexPropertyValues(text, property) {
+  const results = [];
+  const propertyPattern = new RegExp(`\\b${property}\\s*:\\s*`, "g");
+  let match;
+  while ((match = propertyPattern.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    const line = lineAt(text, match.index);
+    const direct = readStringAt(text, valueStart);
+    if (direct !== null) {
+      if (!direct.dynamic) results.push({ line, value: direct.value });
+      propertyPattern.lastIndex = Math.max(propertyPattern.lastIndex, direct.end);
+      continue;
+    }
+    if (text[valueStart] !== "{") continue;
+    const end = findClosingBrace(text, valueStart);
+    if (end === -1) continue;
+    const body = text.slice(valueStart + 1, end);
+    const valuePattern =
+      /(?:"(?<qkey>(?:[^"\\]|\\.)*)"|'(?<skey>(?:[^'\\]|\\.)*)'|(?<ukey>[A-Za-z_$][\w$]*))\s*:\s*(?:"(?<qval>(?:[^"\\]|\\.)*)"|'(?<sval>(?:[^'\\]|\\.)*)'|`(?<tval>[^`$]*)`)/g;
+    let valueMatch;
+    while ((valueMatch = valuePattern.exec(body)) !== null) {
+      const key = valueMatch.groups.qkey ?? valueMatch.groups.skey ?? valueMatch.groups.ukey;
+      if (!key || (key !== "default" && !key.startsWith("@") && !key.startsWith(":"))) continue;
+      const value = valueMatch.groups.qval ?? valueMatch.groups.sval ?? valueMatch.groups.tval;
+      if (typeof value === "string") results.push({ line, value });
+    }
+    propertyPattern.lastIndex = Math.max(propertyPattern.lastIndex, end + 1);
+  }
+  return results;
 }
 
 function layerDeclaration(declarations, layer, property, value, selectorPattern) {
@@ -124,25 +281,6 @@ function jsxOpeningTags(text) {
   return tags;
 }
 
-function classTokens(attrs) {
-  const tokens = [];
-  for (const match of attrs.matchAll(
-    /className\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\}|\{([^{}]*)\})/g,
-  )) {
-    const body = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
-    for (const literal of body.matchAll(/["'`]([^"'`]*)["'`]/g)) {
-      tokens.push(...literal[1].split(/\s+/));
-    }
-    tokens.push(
-      ...body
-        .replace(/\$\{[^}]*\}/g, " ")
-        .replace(/["'`]/g, " ")
-        .split(/\s+/),
-    );
-  }
-  return tokens.filter(Boolean);
-}
-
 function parseCss(text) {
   const clean = text.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "));
   const blocks = [];
@@ -167,49 +305,14 @@ function parseCss(text) {
   return { blocks, declarations };
 }
 
-async function tailwindCompiler(css) {
-  const require = createRequire(path.join(SITE, "package.json"));
-  const entry = require.resolve("tailwindcss");
-  const { compile } = require(entry);
-  const pkgDir = path.join(path.dirname(entry), "..");
-  return compile(css, {
-    base: path.dirname(CSS_PATH),
-    loadStylesheet: async (id, base) => {
-      const file = id === "tailwindcss" ? path.join(pkgDir, "index.css") : path.resolve(base, id);
-      return { path: file, base: path.dirname(file), content: fs.readFileSync(file, "utf8") };
-    },
-  });
-}
-
-async function unbuiltColorUtilities(css, componentClasses, tsxFiles) {
-  const candidates = new Map();
-  for (const { file, text } of tsxFiles) {
-    for (const literal of stringLiterals(text)) {
-      for (const m of literal.body.matchAll(/\S+/g)) {
-        const utility = utilityOf(m[0]);
-        const skip =
-          !COLOR_UTILITY.test(utility) || componentClasses.has(utility) || candidates.has(utility);
-        if (skip) continue;
-        candidates.set(utility, { file, line: lineAt(text, literal.index), match: m[0] });
-      }
-    }
+function rootTokens(css) {
+  const tokens = [];
+  for (const declaration of css.declarations) {
+    if (declaration.stack[0] !== ":root") continue;
+    const name = /^(--[a-z0-9-]+)\s*:/.exec(declaration.text)?.[1];
+    if (name && !tokens.includes(name)) tokens.push(name);
   }
-  const compiler = await tailwindCompiler(css);
-  let size = compiler.build([]).length;
-  const hits = [];
-  for (const [utility, hit] of candidates) {
-    const next = compiler.build([utility]).length;
-    if (next === size) hits.push(hit);
-    size = next;
-  }
-  return hits;
-}
-
-function themeTokens(css) {
-  const theme = css.declarations.filter((d) => d.stack[0] === "@theme");
-  return theme
-    .map((d) => /^(--[a-z0-9-]+)\s*:/.exec(d.text)?.[1])
-    .filter((name) => name && !name.endsWith("-"));
+  return tokens;
 }
 
 function headingSlug(text) {
@@ -252,21 +355,30 @@ function isRecipeCandidate(value) {
   return /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$/.test(value);
 }
 
-async function collect() {
+function isWashShadowInk(declaration) {
+  return (
+    /^--shadow-ink\s*:/.test(declaration.text) &&
+    declaration.stack.some((entry) =>
+      /^\.wash (?:\*|:is\()/.test(entry.replace(/\s+/g, " ").trim()),
+    )
+  );
+}
+
+function collect() {
   const files = SCAN_DIRS.flatMap(walk).map((file) => ({
     file: path.relative(ROOT, file),
     text: fs.readFileSync(file, "utf8"),
   }));
   const tsx = files.filter((f) => f.file.endsWith(".tsx"));
+  const allTs = files.filter((f) => f.file.endsWith(".ts") || f.file.endsWith(".tsx"));
   const cssText = fs.readFileSync(CSS_PATH, "utf8");
   const cssFile = path.relative(ROOT, CSS_PATH);
   const css = parseCss(cssText);
-  const tokens = new Set(themeTokens(css));
-  const componentClasses = new Set(
+  const tokens = rootTokens(css);
+  const tokenSet = new Set(tokens);
+  const colorNames = new Set(tokens.filter((t) => t.startsWith("--color-")).map((t) => t.slice(2)));
+  const globalClasses = new Set(
     css.blocks.flatMap((b) => [...b.prelude.matchAll(/\.([a-z][\w-]*)/g)].map((m) => m[1])),
-  );
-  const colorNames = new Set(
-    [...tokens].filter((t) => t.startsWith("--color-")).map((t) => t.slice(8)),
   );
   const cssHit = (d, m) => ({
     file: cssFile,
@@ -274,32 +386,25 @@ async function collect() {
     match: m[0],
   });
   const outside = (...roots) => css.declarations.filter((d) => !roots.includes(d.stack[0]));
-  const inTsx = (pattern, filter = () => true) =>
-    tsx.filter(filter).flatMap(({ file, text }) => matchAll(file, text, pattern));
+  const inTs = (pattern, filter = () => true) =>
+    allTs.filter(filter).flatMap(({ file, text }) => matchAll(file, text, pattern));
   const inDecls = (decls, pattern) =>
     decls.flatMap((d) => [...d.text.matchAll(globalPattern(pattern))].map((m) => cssHit(d, m)));
-  const recipeClones = (recipe) =>
-    tsx.flatMap(({ file, text }) =>
-      stringLiterals(text)
-        .filter((l) => {
-          const set = new Set(l.body.split(/\s+/));
-          return recipe.every((c) => set.has(c));
-        })
-        .map((l) => ({ file, line: lineAt(text, l.index), match: recipe.join(" ") })),
-    );
+  const isShadowsFile = (file) => path.join(ROOT, file) === STYLEX_SHADOWS_PATH;
+  const isSharedFile = (file) => path.join(ROOT, file) === SHARED_STYLE_PATH;
 
   const doc = fs.readFileSync(DOC_PATH, "utf8");
   const docFile = path.relative(ROOT, DOC_PATH);
   const docParity = [
-    ...[...tokens]
+    ...tokens
       .filter((t) => !new RegExp(`${t}(?![\\w-])`).test(doc))
-      .map((t) => ({ file: docFile, line: 0, match: `${t} is in @theme but not documented` })),
+      .map((t) => ({ file: docFile, line: 0, match: `${t} is in :root but not documented` })),
     ...[...doc.matchAll(/--color-([a-z][a-z0-9-]*[a-z0-9])\b/g)]
-      .filter((m) => !colorNames.has(m[1]))
+      .filter((m) => !colorNames.has(`color-${m[1]}`))
       .map((m) => ({
         file: docFile,
         line: lineAt(doc, m.index),
-        match: `${m[0]} is not in @theme`,
+        match: `${m[0]} is not in :root`,
       })),
   ];
   const docLines = doc.split("\n");
@@ -347,7 +452,7 @@ async function collect() {
         },
       ];
     });
-  const sourceTexts = files.map((file) => file.text);
+  const sourceTexts = files.map((file) => file.text).concat(cssText);
   const recipeHits = tables
     .filter((table) => table.header.some((cell) => cell.toLowerCase() === "recipe"))
     .flatMap((table) => {
@@ -369,10 +474,10 @@ async function collect() {
     });
   const cssLines = cssText.split("\n");
   const tokenRoleComments = css.declarations
-    .filter((d) => d.stack[0] === "@theme")
+    .filter((d) => d.stack[0] === ":root")
     .flatMap((d) => {
       const name = /^(--[a-z0-9-]+)\s*:/.exec(d.text)?.[1];
-      if (!name || name.endsWith("-")) return [];
+      if (!name || !/^--(?:color|text|leading|tracking|radius|spacing|font)-/.test(name)) return [];
       const index = lineAt(cssText, d.index) - 1;
       const line = cssLines[index] ?? "";
       const previous = (cssLines[index - 1] ?? "").trim();
@@ -384,18 +489,239 @@ async function collect() {
       return [{ file: cssFile, line: index + 1, match: `${name} has no role comment` }];
     });
 
+  const packageJson = JSON.parse(fs.readFileSync(SITE_PACKAGE_PATH, "utf8"));
+  const deps = { ...packageJson.dependencies, ...packageJson.devDependencies };
+  const viteConfig = fs.readFileSync(VITE_CONFIG_PATH, "utf8");
+  const viteFile = path.relative(ROOT, VITE_CONFIG_PATH);
+
+  const stackPins = [
+    ...Object.entries(REQUIRED_PINS).flatMap(([name, version]) =>
+      deps[name] === version
+        ? []
+        : [
+            {
+              file: path.relative(ROOT, SITE_PACKAGE_PATH),
+              line: 0,
+              match: `${name} is ${deps[name] ?? "missing"}, expected ${version}`,
+            },
+          ],
+    ),
+    ...["tailwindcss", "@tailwindcss/vite", "@tailwindcss/postcss"].flatMap((name) =>
+      name in deps
+        ? [{ file: path.relative(ROOT, SITE_PACKAGE_PATH), line: 0, match: `${name} is installed` }]
+        : [],
+    ),
+    ...(typeof packageJson.packageManager === "string" &&
+    packageJson.packageManager.startsWith("bun@1.5.0-canary")
+      ? []
+      : [
+          {
+            file: path.relative(ROOT, SITE_PACKAGE_PATH),
+            line: 0,
+            match: "packageManager is not Bun canary 1.5.0",
+          },
+        ]),
+    ...(packageJson.workspaces === undefined
+      ? []
+      : [{ file: path.relative(ROOT, SITE_PACKAGE_PATH), line: 0, match: "workspaces is set" }]),
+    ...(packageJson.type === "module"
+      ? []
+      : [{ file: path.relative(ROOT, SITE_PACKAGE_PATH), line: 0, match: 'type is not "module"' }]),
+  ];
+  const orderedMarkers = [
+    "tanstackRouter({",
+    "stylex.vite({",
+    "react(),",
+    "babel({ presets: [reactCompilerPreset()] })",
+    '...(renderer === "redact" ? [redact()] : []),',
+  ];
+  const requiredMarkers = [
+    ...orderedMarkers,
+    "@tanstack/redact/vite",
+    'process.env.SITE_RENDERER === "react-dom" ? "react-dom" : "redact"',
+  ];
+  const markerPositions = requiredMarkers.map((marker) => viteConfig.indexOf(marker));
+  const orderedPositions = orderedMarkers.map((marker) => viteConfig.indexOf(marker));
+  const rendererBuild = [
+    ...requiredMarkers.flatMap((marker, i) =>
+      markerPositions[i] === -1 ? [{ file: viteFile, line: 0, match: `missing ${marker}` }] : [],
+    ),
+    ...(orderedPositions.every((p) => p === -1) ||
+    orderedPositions.every((p, i) => i === 0 || p > orderedPositions[i - 1])
+      ? []
+      : [
+          {
+            file: viteFile,
+            line: 0,
+            match: "plugin order is not Router, StyleX, React, Babel, Redact",
+          },
+        ]),
+    ...(viteConfig.includes("__SITE_RENDERER__")
+      ? []
+      : [{ file: viteFile, line: 0, match: "__SITE_RENDERER__ is not defined" }]),
+  ];
+  const styleExtraction = [
+    ...(viteConfig.includes("runtimeInjection: false")
+      ? []
+      : [{ file: viteFile, line: 0, match: "StyleX runtimeInjection is not false" }]),
+    ...(viteConfig.includes("useCSSLayers: true")
+      ? []
+      : [{ file: viteFile, line: 0, match: "StyleX useCSSLayers is not true" }]),
+    ...(inTs(/\bstylex\.props\(/).length > 0
+      ? [{ file: viteFile, line: 0, match: "stylex.props found; use sx()" }]
+      : []),
+  ];
+  const bunLock = [
+    ...(fs.existsSync(BUN_LOCK_PATH)
+      ? []
+      : [{ file: path.relative(ROOT, BUN_LOCK_PATH), line: 0, match: "site/bun.lock is missing" }]),
+    ...(fs.existsSync(path.join(SITE, "package-lock.json"))
+      ? [{ file: "site/package-lock.json", line: 0, match: "site must not have package-lock.json" }]
+      : []),
+  ];
+  const globalClassLiteral = tsx.flatMap(({ file, text }) => {
+    const hits = [];
+    for (const tag of jsxOpeningTags(text)) {
+      for (const match of tag.attrs.matchAll(
+        /className\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`$]*)`\})/g,
+      )) {
+        const body = match[1] ?? match[2] ?? match[3] ?? "";
+        for (const token of body.split(/\s+/).filter(Boolean)) {
+          if (!globalClasses.has(token)) {
+            hits.push({
+              file,
+              line: lineAt(text, tag.index),
+              match: `${token} is not a class in globals.css`,
+            });
+          }
+        }
+      }
+    }
+    for (const call of text.matchAll(/\bcx\(\s*(?:"([^"]*)"|'([^']*)'|`([^`$]*)`)/g)) {
+      const body = call[1] ?? call[2] ?? call[3] ?? "";
+      for (const token of body.split(/\s+/).filter(Boolean)) {
+        if (!globalClasses.has(token)) {
+          hits.push({
+            file,
+            line: lineAt(text, call.index),
+            match: `${token} is not a class in globals.css`,
+          });
+        }
+      }
+    }
+    return hits;
+  });
+  const sxString = inTs(/\bsx\(\s*["'`]/);
+  const borderShorthand = allTs.flatMap(({ file, text }) =>
+    text
+      .split("\n")
+      .flatMap((line, index) =>
+        STYLEX_BORDER_SHORTHAND.test(line) ? [{ file, line: index + 1, match: line.trim() }] : [],
+      ),
+  );
+  const stylexImport = inTs(
+    /from\s+["'](@\/[^"']*\.stylex(?:\.ts)?|\.{0,2}\/[^"']*\.stylex\.ts)["']/,
+  );
+  const rawBoxShadow = allTs.flatMap(({ file, text }) =>
+    stylexPropertyValues(text, "boxShadow").flatMap(({ line, value }) => {
+      if (value.includes("var(--color-") || value.includes("shadows.")) return [];
+      return [{ file, line, match: `boxShadow: ${value}` }];
+    }),
+  );
+  const lineHeightPrecision = allTs.flatMap(({ file, text }) =>
+    stylexPropertyValues(text, "lineHeight").flatMap(({ line, value }) => {
+      if (
+        value.startsWith("var(--leading-") ||
+        STOCK_LINE_HEIGHTS.has(value) ||
+        /^\d+$/.test(value)
+      )
+        return [];
+      return [{ file, line, match: `lineHeight: ${value}` }];
+    }),
+  );
+  const nonTokenSpacing = allTs.flatMap(({ file, text }) =>
+    SPACING_PROPERTIES.flatMap((property) =>
+      stylexPropertyValues(text, property).flatMap(({ line, value }) => {
+        const allowed =
+          value === "0" ||
+          value === "auto" ||
+          value === "none" ||
+          value.includes("var(--spacing-") ||
+          (isSharedFile(file) && property === "margin" && value === "-1px");
+        if (allowed) return [];
+        return [{ file, line, match: `${property}: ${value}` }];
+      }),
+    ),
+  );
+  const cssRawSpacing = outside(":root").flatMap((d) => {
+    if (!CSS_SPACING_DECL.test(d.text)) return [];
+    if (d.stack.some((s) => /optgroup|::file-selector-button/.test(s))) return [];
+    const value = d.text.slice(d.text.indexOf(":") + 1);
+    if (!CSS_RAW_SPACING_VALUE.test(value)) return [];
+    return [{ file: cssFile, line: lineAt(cssText, d.index), match: d.text }];
+  });
+  const arbitraryTypeSize = allTs.flatMap(({ file, text }) =>
+    stylexPropertyValues(text, "fontSize").flatMap(({ line, value }) => {
+      if (
+        value.startsWith("var(--text-") ||
+        value.startsWith("clamp(") ||
+        STOCK_FONT_SIZES.has(value)
+      )
+        return [];
+      return [{ file, line, match: `fontSize: ${value}` }];
+    }),
+  );
+  const arbitraryValue = tsx.flatMap(({ file, text }) =>
+    [...text.matchAll(/className\s*=\s*"([^"]*)"/g)].flatMap((m) =>
+      m[1]
+        .split(/\s+/)
+        .filter((token) => token.includes("[") || token.includes("!"))
+        .map((token) => ({
+          file,
+          line: lineAt(text, m.index),
+          match: token,
+        })),
+    ),
+  );
+  const transitionAll = [
+    ...inTs(/\btransition(?:Property)?:\s*["']all["']/),
+    ...inDecls(css.declarations, /^transition(?:-property)?\s*:\s*all\b/),
+  ];
+  const hoverUnguarded = [
+    ...css.blocks
+      .filter(
+        (b) => b.prelude.includes(":hover") && !b.stack.some((s) => /\(hover:\s*hover\)/.test(s)),
+      )
+      .map((b) => ({ file: cssFile, line: b.line, match: b.prelude })),
+    ...allTs.flatMap(({ file, text }) => {
+      const lines = text.split("\n");
+      return lines.flatMap((line, index) => {
+        if (!line.includes('":hover"')) return [];
+        const window = lines.slice(Math.max(0, index - 8), index + 1).join("\n");
+        return window.includes("@media (hover: hover)")
+          ? []
+          : [{ file, line: index + 1, match: line.trim() }];
+      });
+    }),
+  ];
+  const cardDefinitions = css.blocks.filter((b) => /^\.card\b/.test(b.prelude));
+  const chipDefinitions = css.blocks.filter((b) => /^\.chip\b/.test(b.prelude));
+  const sectionTitleClone = inTs(
+    SECTION_TITLE_SIZE,
+    ({ file }) => path.join(ROOT, file) !== SECTION_PATH,
+  );
   const forbiddenBreak = [
     ...inDecls(css.declarations, /^(?:word-break\s*:\s*break-all|line-break\s*:\s*anywhere)\b/i),
-    ...tsx.flatMap(({ file, text }) => [
-      ...stringLiterals(text).flatMap((literal) =>
-        [...literal.body.matchAll(/\S+/g)].flatMap((m) =>
-          utilityOf(m[0]) === "break-all"
-            ? [{ file, line: lineAt(text, literal.index), match: m[0] }]
+    ...inTs(/(?:wordBreak|lineBreak)\s*:\s*["'](?:break-all|anywhere)["']/),
+    ...tsx.flatMap(({ file, text }) =>
+      stringLiterals(text)
+        .filter((l) => /\b(?:break-all|wrap-anywhere)\b/.test(l.body))
+        .flatMap((l) =>
+          /\bbreak-all\b/.test(l.body)
+            ? [{ file, line: lineAt(text, l.index), match: "break-all" }]
             : [],
         ),
-      ),
-      ...matchAll(file, text, /(?:wordBreak|lineBreak)\s*:\s*["'](?:break-all|anywhere)["']/g),
-    ]),
+    ),
   ];
   const headingBalance = ["h1", "h2", "h3", "h4", "h5", "h6"]
     .filter(
@@ -432,31 +758,30 @@ async function collect() {
   const headingWrapOverride = tsx.flatMap(({ file, text }) =>
     jsxOpeningTags(text).flatMap((tag) => {
       if (!/^h[1-6]$/.test(tag.name)) return [];
-      const tagTokens = classTokens(tag.attrs);
-      const override = tagTokens.find((token) =>
-        /^(?:text-wrap|text-nowrap|text-pretty|whitespace-nowrap)$/.test(utilityOf(token)),
-      );
       const style = /\btextWrap\s*:\s*["'](?:wrap|nowrap|pretty)["']/.test(tag.attrs);
-      if (override === undefined && !style) return [];
+      const classOverride =
+        /\bclassName\s*=\s*"[^"]*\b(?:text-wrap|text-nowrap|text-pretty|whitespace-nowrap)\b/.test(
+          tag.attrs,
+        );
+      if (!style && !classOverride) return [];
       return [
         {
           file,
           line: lineAt(text, tag.index),
-          match: `<${tag.name}> ${override ?? "textWrap"}`,
+          match: `<${tag.name}> text-wrap override`,
         },
       ];
     }),
   );
   const truncateTooltip = tsx.flatMap(({ file, text }) =>
     jsxOpeningTags(text).flatMap((tag) => {
-      const tagTokens = classTokens(tag.attrs);
-      if (!tagTokens.some((token) => utilityOf(token) === "truncate")) return [];
       if (tag.name === "TruncatedText") return [];
+      if (!tag.attrs.includes("shared.truncate")) return [];
       return [
         {
           file,
           line: lineAt(text, tag.index),
-          match: `<${tag.name}> truncate must use TruncatedText`,
+          match: `<${tag.name}> shared.truncate must use TruncatedText`,
         },
       ];
     }),
@@ -537,77 +862,66 @@ async function collect() {
   ]
     .filter(([, present]) => !present)
     .map(([label]) => ({ file: cssFile, line: 0, match: `${label} is missing` }));
-  const rootSource = tsx.find(({ file }) => path.join(ROOT, file) === ROOT_SOURCE_PATH);
-  const htmlLang =
-    rootSource && /<html\b[^>]*\blang="en"/.test(rootSource.text)
-      ? []
-      : [
-          {
-            file: rootSource?.file ?? path.relative(ROOT, ROOT_SOURCE_PATH),
-            line: 0,
-            match: "html lang is not en",
-          },
-        ];
+  const htmlLang = [PRERENDER_PATH, INDEX_HTML_PATH].flatMap((filePath) => {
+    const text = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+    if (/<html\b[^>]*\blang="en"/.test(text)) return [];
+    return [
+      {
+        file: path.relative(ROOT, filePath),
+        line: 0,
+        match: "html lang is not en",
+      },
+    ];
+  });
 
   return {
-    "palette-reset": css.declarations.some(
-      (d) => d.stack[0] === "@theme" && /^--color-\*\s*:\s*initial$/.test(d.text),
-    )
-      ? []
-      : [{ file: cssFile, line: 0, match: "@theme lost `--color-*: initial`" }],
+    "palette-reset": [
+      ...matchAll(cssFile, cssText, /@import\s+["']tailwindcss["']|@apply\b|@theme\b/),
+      ...(tokenSet.has("--color-surface") && tokenSet.has("--color-text")
+        ? []
+        : [{ file: cssFile, line: 0, match: "semantic colour tokens are missing from :root" }]),
+    ],
     "undefined-color-token": [
-      ...(await unbuiltColorUtilities(cssText, componentClasses, tsx)),
+      ...inTs(/var\(--color-[a-z0-9-]+\)/).filter((h) => !colorNames.has(h.match.slice(6, -1))),
       ...inDecls(css.declarations, /var\(--color-[a-z0-9-]+\)/).filter(
-        (h) => !colorNames.has(h.match.slice(12, -1)),
+        (h) => !colorNames.has(h.match.slice(6, -1)),
       ),
     ],
-    "raw-color": [...inTsx(RAW_COLOR), ...inDecls(outside(":root"), RAW_COLOR)],
+    "raw-color": [...inTs(RAW_COLOR), ...inDecls(outside(":root"), RAW_COLOR)],
     "primitive-read": [
-      ...inTsx(/--palette-/),
-      ...inDecls(outside(":root", "@theme"), /var\(--palette-[a-z0-9-]+\)/),
+      ...inTs(/--palette-/, ({ file }) => !isShadowsFile(file)),
+      ...inDecls(
+        outside(":root").filter((d) => !isWashShadowInk(d)),
+        /var\(--palette-[a-z0-9-]+\)/,
+      ),
     ],
     "spacing-primitive-read": [
-      ...inTsx(/--space-(?:0|[1-9][0-9]*)\b/),
-      ...inDecls(outside(":root", "@theme"), /var\(--space-(?:0|[1-9][0-9]*)\)/),
+      ...inTs(/--space-(?:0|[1-9][0-9]*)\b/),
+      ...inDecls(outside(":root"), /var\(--space-(?:0|[1-9][0-9]*)\)/),
     ],
-    "non-token-spacing": tsx.flatMap(({ file, text }) =>
-      stringLiterals(text).flatMap((literal) =>
-        [...literal.body.matchAll(/\S+/g)].flatMap((m) => {
-          const utility = utilityOf(m[0]);
-          const sm = SPACING_UTILITY.exec(utility);
-          if (!sm || !NON_TOKEN_SPACING_VALUE.test(sm[1])) return [];
-          return [{ file, line: lineAt(text, literal.index), match: m[0] }];
-        }),
-      ),
-    ),
-    "css-raw-spacing": outside(":root", "@theme").flatMap((d) => {
-      if (!CSS_SPACING_DECL.test(d.text)) return [];
-      const value = d.text.slice(d.text.indexOf(":") + 1);
-      const m = CSS_RAW_SPACING_VALUE.exec(value);
-      if (!m) return [];
-      return [{ file: cssFile, line: lineAt(cssText, d.index), match: d.text }];
-    }),
+    "non-token-spacing": nonTokenSpacing,
+    "css-raw-spacing": cssRawSpacing,
     "shadow-var": [
-      ...inTsx(/var\(--shadow-(?!ink\b)/),
-      ...inDecls(outside("@theme"), /var\(--shadow-(?!ink\b)[a-z0-9-]+\)/),
+      ...inTs(/var\(--shadow-/, ({ file }) => !isShadowsFile(file)),
+      ...outside(":root", "@theme").flatMap((declaration) =>
+        [...declaration.text.matchAll(/var\((--shadow-[a-z0-9-]+)\)/g)]
+          .filter((match) => !ALLOWED_CSS_SHADOW_VARS.has(match[1]))
+          .map((match) => cssHit(declaration, match)),
+      ),
     ],
-    "arbitrary-type-size": inTsx(/\btext-\[(?!clamp\()[^\]]*\]/),
-    "arbitrary-value": inTsx(/\b[a-z][a-z0-9]*(?:-[a-z0-9.]+)*-\[[^\]\s"'`]+\](?![\w/-]*:)/),
-    "transition-all": [
-      ...inTsx(/\btransition-all\b/),
-      ...inDecls(css.declarations, /^transition(?:-property)?\s*:\s*all\b/),
-    ],
-    "hover-unguarded": css.blocks
-      .filter(
-        (b) => b.prelude.includes(":hover") && !b.stack.some((s) => /\(hover:\s*hover\)/.test(s)),
-      )
-      .map((b) => ({ file: cssFile, line: b.line, match: b.prelude })),
-    "card-clone": recipeClones(CARD_RECIPE),
-    "chip-clone": recipeClones(CHIP_RECIPE),
-    "section-title-clone": inTsx(
-      SECTION_TITLE_SIZE,
-      ({ file }) => path.join(ROOT, file) !== SECTION_PATH,
-    ),
+    "arbitrary-type-size": arbitraryTypeSize,
+    "arbitrary-value": arbitraryValue,
+    "transition-all": transitionAll,
+    "hover-unguarded": hoverUnguarded,
+    "card-clone":
+      cardDefinitions.length === 1
+        ? []
+        : [{ file: cssFile, line: 0, match: `.card is defined ${cardDefinitions.length} times` }],
+    "chip-clone":
+      chipDefinitions.length === 1
+        ? []
+        : [{ file: cssFile, line: 0, match: `.chip is defined ${chipDefinitions.length} times` }],
+    "section-title-clone": sectionTitleClone,
     "docs-token-parity": docParity,
     "docs-contents-order": contentsOrder,
     "docs-token-table-columns": tokenColumns,
@@ -621,51 +935,78 @@ async function collect() {
     "numeric-stability": numericStability,
     "zh-rules": zhRules,
     "html-lang": htmlLang,
+    "stack-pins": stackPins,
+    "renderer-build": rendererBuild,
+    "style-extraction": styleExtraction,
+    "bun-lock": bunLock,
+    "global-class-literal": globalClassLiteral,
+    "sx-string": sxString,
+    "stylex-border-shorthand": borderShorthand,
+    "stylex-import": stylexImport,
+    "raw-box-shadow": rawBoxShadow,
+    "line-height-precision": lineHeightPrecision,
   };
 }
 
 const HINTS = {
-  "palette-reset": "Keep `--color-*: initial` in @theme so only semantic colours become utilities.",
-  "undefined-color-token": "Use a `--color-*` token declared in @theme, or add the token first.",
-  "raw-color":
-    "Add a `--palette-*` primitive and a semantic `--color-*` token, then use the utility.",
-  "primitive-read": "Read a semantic `--color-*` token, not a `--palette-*` primitive.",
+  "palette-reset":
+    "Keep semantic colour tokens in :root without Tailwind imports, @apply, or @theme.",
+  "undefined-color-token": "Use a `--color-*` token declared in :root, or add the token first.",
+  "raw-color": "Add a `--palette-*` primitive and a semantic `--color-*` token, then use it.",
+  "primitive-read":
+    "Read a semantic `--color-*` token, not a `--palette-*` primitive (shadows.stylex.ts owns shadow recipes).",
   "spacing-primitive-read": "Read a semantic `--spacing-*` token, not a raw `--space-*` primitive.",
   "non-token-spacing":
-    "Use a semantic `--spacing-*` token (hair, inline, related, group, cluster, block, region, inset-*, page-*, section-*) or 0/auto instead of raw or off-grid spacing.",
+    "Use a semantic `--spacing-*` token or 0/auto instead of a raw spacing literal in StyleX.",
   "css-raw-spacing":
-    "Use a `var(--spacing-*)` token instead of a raw `px` or `rem` spacing literal in globals.css.",
-  "shadow-var":
-    "Use a `shadow-*` utility or `@apply shadow-*`; `var(--shadow-*)` loses the wash ink.",
-  "arbitrary-type-size": "Use a stock size or a `--text-*` token (badge, meta, label, ui, lead).",
-  "arbitrary-value": "Use a theme value, or name the value as a token before reaching for `[...]`.",
-  "transition-all": "List the properties that change instead of `all`.",
+    "Use a `var(--spacing-*)` token instead of a raw px or rem spacing literal in globals.css.",
+  "shadow-var": "Use a `shadows.*` constant from styles/shadows.stylex.ts inside StyleX.",
+  "arbitrary-type-size": "Use a stock size, a `--text-*` token, or a fluid clamp().",
+  "arbitrary-value": "Do not put arbitrary bracket utilities in className literals.",
+  "transition-all": "List the properties that change instead of all.",
   "hover-unguarded": "Wrap `:hover` in `@media (hover: hover)` so touch screens do not stick.",
-  "card-clone": "Use the `.card` class.",
-  "chip-clone": "Use the `.chip` class.",
+  "card-clone": "Keep one `.card` definition in globals.css.",
+  "chip-clone": "Keep one `.chip` definition in globals.css.",
   "section-title-clone": "Use `SectionTitle` or `SectionHeading` from components/section.tsx.",
-  "docs-token-parity": "Document every @theme token in site/DESIGN.md, and only name real tokens.",
+  "docs-token-parity": "Document every :root token in site/DESIGN.md, and only name real tokens.",
   "docs-contents-order":
     "Reorder site/DESIGN.md Contents so each entry matches its `##` heading and anchor.",
   "docs-token-table-columns":
     "Give the token table the columns `Token | Value | Purpose` in that order.",
-  "docs-recipe-verbatim": "Copy the class recipe from site source into site/DESIGN.md unchanged.",
+  "docs-recipe-verbatim": "Copy the recipe name from site source into site/DESIGN.md unchanged.",
   "token-role-comment":
-    "Give the @theme token a role comment on its line or the line above it in site/app/globals.css.",
+    "Give the token a role comment on its line or the line above it in site/app/globals.css.",
   "forbidden-break":
     "Use overflow-wrap: anywhere instead of word-break: break-all or line-break: anywhere.",
   "heading-balance": "Keep text-wrap: balance on h1 through h6 in @layer base.",
   "paragraph-pretty":
     "Keep text-wrap: pretty on paragraphs, list items, and small blocks in @layer base.",
-  "heading-wrap-override": "Do not override heading balance with wrap, pretty, or nowrap classes.",
+  "heading-wrap-override": "Do not override heading balance with wrap, pretty, or nowrap.",
   "truncate-tooltip": "Wrap truncating text in TruncatedText so it sets title only when cut.",
   "numeric-stability":
     "Keep tabular-nums and geometricPrecision on table cells and the .tabular utility.",
   "zh-rules": "Keep the :lang(zh) Chinese typography rules in site/app/globals.css.",
-  "html-lang": 'Set lang="en" on the html element in site/app/__root.tsx.',
+  "html-lang": 'Keep lang="en" on the prerender template and index.html.',
+  "stack-pins":
+    "Keep the pinned Redact stack versions in site/package.json (Bun canary, no Tailwind).",
+  "renderer-build":
+    "Register Router, StyleX, react(), Babel with reactCompilerPreset, then redact(), keeping the React DOM switch.",
+  "style-extraction":
+    "Keep StyleX extraction on (runtimeInjection false, useCSSLayers true) and use sx().",
+  "bun-lock": "Keep site/bun.lock, remove site/package-lock.json, and pin Bun canary.",
+  "global-class-literal":
+    "Reference a class defined in globals.css, or move the style into StyleX.",
+  "sx-string": "Pass a StyleX style to sx(), not a class string; use cx() for global classes.",
+  "stylex-border-shorthand":
+    "Use borderWidth, borderStyle, and borderColor longhands; StyleX drops border shorthands.",
+  "stylex-import": "Import .stylex files by relative path without an extension.",
+  "raw-box-shadow":
+    "Use a shadows.* constant for elevation, or a semantic colour variable for a hairline.",
+  "line-height-precision":
+    "Use a `--leading-*` token or one of the stock line heights to avoid calc rounding drift.",
 };
 
-const hits = await collect();
+const hits = collect();
 
 if (BOOTSTRAP) {
   if (process.env.CI === "true") {

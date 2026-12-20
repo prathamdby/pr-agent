@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 import { ButtonLink } from "@/components/button";
 import { CodeBlock } from "@/components/code-block";
 import { ArrowUpRight } from "@/components/icons";
@@ -13,8 +14,8 @@ import {
   SLASH_COMMANDS,
 } from "@/lib/content";
 import { DOCS_URL } from "@/lib/site";
-
-const [STEP_ONE, STEP_TWO, STEP_THREE] = QUICKSTART_STEPS;
+import { cx, sx } from "@/lib/ui";
+import { shadows } from "../styles/shadows.stylex";
 
 type StepProps = {
   readonly n: string;
@@ -23,69 +24,255 @@ type StepProps = {
   readonly children: ReactNode;
 };
 
+const styles = stylex.create({
+  steps: {
+    marginTop: {
+      default: "var(--spacing-block)",
+      "@media (min-width: 40rem)": "var(--spacing-region)",
+    },
+    display: "flex",
+    flexDirection: "column",
+    gap: {
+      default: "var(--spacing-cluster)",
+      "@media (min-width: 40rem)": "var(--spacing-block)",
+    },
+    listStyle: "none",
+    padding: 0,
+  },
+  step: {
+    display: "grid",
+    gap: {
+      default: "var(--spacing-group)",
+      "@media (min-width: 64rem)": "var(--spacing-cluster)",
+    },
+    padding: {
+      default: "var(--spacing-inset-md)",
+      "@media (min-width: 40rem)": "var(--spacing-inset-lg)",
+    },
+    gridTemplateColumns: {
+      "@media (min-width: 64rem)": "minmax(0, 2fr) minmax(0, 3fr)",
+    },
+  },
+  stepBadge: {
+    display: "inline-flex",
+    height: "1.75rem",
+    rotate: "-2deg",
+    alignItems: "center",
+    borderRadius: "9999px",
+    paddingInline: "var(--spacing-related)",
+    fontSize: "0.75rem",
+    lineHeight: "var(--leading-compact)",
+    fontWeight: "var(--font-weight-pill)",
+    letterSpacing: "var(--tracking-pill)",
+    whiteSpace: "nowrap",
+    color: "var(--color-accent-text)",
+    boxShadow: shadows.soft,
+  },
+  stepTitle: {
+    marginTop: "var(--spacing-group)",
+    fontSize: "1.25rem",
+    lineHeight: "1.4",
+    fontWeight: "var(--font-weight-title)",
+    letterSpacing: "-0.015em",
+    color: "var(--color-text)",
+  },
+  stepBody: {
+    marginTop: "var(--spacing-related)",
+    fontSize: "var(--text-ui)",
+    lineHeight: "var(--leading-body)",
+    color: "var(--color-text-secondary)",
+  },
+  stepContent: {
+    minWidth: 0,
+  },
+  headerIcon: {
+    width: "1rem",
+    height: "1rem",
+    color: "var(--color-text-tertiary)",
+  },
+  fields: {
+    borderRadius: "var(--radius-md)",
+    backgroundColor: "var(--color-surface-raised)",
+    paddingInline: "var(--spacing-inset-md)",
+    boxShadow: shadows.ring,
+    margin: 0,
+  },
+  field: {
+    display: "grid",
+    gap: {
+      default: "var(--spacing-hair)",
+      "@media (min-width: 40rem)": "var(--spacing-group)",
+    },
+    paddingBlock: "var(--spacing-group)",
+    gridTemplateColumns: {
+      "@media (min-width: 40rem)": "8rem minmax(0, 1fr)",
+    },
+  },
+  fieldDivider: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+  },
+  fieldLabel: {
+    fontSize: "0.75rem",
+    lineHeight: "var(--leading-compact)",
+    fontWeight: 500,
+    color: "var(--color-text-tertiary)",
+  },
+  fieldMono: {
+    margin: 0,
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    overflowWrap: "break-word",
+    color: "var(--color-accent-text)",
+  },
+  fieldText: {
+    margin: 0,
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-body)",
+    color: "var(--color-text-secondary)",
+  },
+  hint: {
+    marginTop: "var(--spacing-group)",
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    color: "var(--color-text-tertiary)",
+  },
+  hintLink: {
+    color: {
+      default: "var(--color-text-secondary)",
+      "@media (hover: hover)": {
+        default: "var(--color-text-secondary)",
+        ":hover": "var(--color-text)",
+      },
+    },
+    textDecorationLine: "underline",
+    textDecorationColor: "var(--color-line)",
+    transitionProperty: "color",
+    transitionDuration: "150ms",
+    transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)",
+  },
+  stack: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--spacing-group)",
+  },
+  envLabel: {
+    marginBottom: "var(--spacing-inline)",
+    fontSize: "0.75rem",
+    lineHeight: "var(--leading-compact)",
+    fontWeight: 500,
+    color: "var(--color-text-tertiary)",
+  },
+  commands: {
+    borderRadius: "var(--radius-md)",
+    backgroundColor: "var(--color-surface-raised)",
+    paddingInline: "var(--spacing-inset-md)",
+    boxShadow: shadows.ring,
+    listStyle: "none",
+    padding: 0,
+  },
+  command: {
+    display: "flex",
+    flexDirection: {
+      default: "column",
+      "@media (min-width: 40rem)": "row",
+    },
+    alignItems: {
+      "@media (min-width: 40rem)": "baseline",
+    },
+    gap: {
+      default: "var(--spacing-hair)",
+      "@media (min-width: 40rem)": "var(--spacing-group)",
+    },
+    paddingBlock: "var(--spacing-related)",
+  },
+  commandDivider: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "var(--color-line)",
+  },
+  commandCode: {
+    flexShrink: 0,
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    color: "var(--color-accent-text)",
+  },
+  commandTip: {
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-body)",
+    color: "var(--color-text-secondary)",
+  },
+});
+
 function Step({ n, title, body, children }: StepProps) {
   return (
-    <li className="grid gap-group card p-inset-md sm:p-inset-lg lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] lg:gap-cluster">
+    <li className={cx("card", sx(styles.step))}>
       <div>
-        <p className="tabular inline-flex h-7 -rotate-2 items-center rounded-full sky-tint px-related text-xs font-pill tracking-pill whitespace-nowrap text-accent-text shadow-soft">
-          Step {n}
-        </p>
-        <h3 className="mt-group text-xl font-title tracking-[-0.015em] text-text">{title}</h3>
-        <p className="mt-related text-ui leading-body text-text-secondary">{body}</p>
+        <p className={cx("tabular sky-tint", sx(styles.stepBadge))}>{`Step ${n}`}</p>
+        <h3 className={sx(styles.stepTitle)}>{title}</h3>
+        <p className={sx(styles.stepBody)}>{body}</p>
       </div>
-      <div className="min-w-0">{children}</div>
+      <div className={sx(styles.stepContent)}>{children}</div>
     </li>
   );
 }
 
 export function Quickstart() {
+  const heading = QUICKSTART_HEADING;
+  const intro = QUICKSTART_INTRO;
+  const steps = QUICKSTART_STEPS;
+  const fields = APP_FIELDS;
+  const commands = SLASH_COMMANDS;
+  const compose = COMPOSE_SNIPPET;
+  const env = ENV_SNIPPET;
+  const [stepOne, stepTwo, stepThree] = steps;
   return (
     <Section id="usage" labelledBy="usage-heading">
       <SectionHeading
         id="usage-heading"
-        eyebrow={QUICKSTART_HEADING}
+        eyebrow={heading}
         title="Three steps from a fresh machine to a review"
-        description={QUICKSTART_INTRO}
+        description={intro}
         action={
           <ButtonLink
             href={DOCS_URL}
             external
             variant="secondary"
-            trailingIcon={<ArrowUpRight className="size-4 text-text-tertiary" />}
+            trailingIcon={<ArrowUpRight className={sx(styles.headerIcon)} />}
           >
             Open the README
           </ButtonLink>
         }
       />
 
-      <ol className="mt-block space-y-cluster sm:mt-region sm:space-y-block">
-        <Step n={STEP_ONE.n} title={STEP_ONE.title} body={STEP_ONE.body}>
-          <dl className="divide-y divide-line rounded-md bg-surface-raised px-inset-md shadow-ring">
-            {APP_FIELDS.map((field) => (
+      <ol className={sx(styles.steps)}>
+        <Step n={stepOne.n} title={stepOne.title} body={stepOne.body}>
+          <dl className={sx(styles.fields)}>
+            {fields.map((field, index) => (
               <div
                 key={field.label}
-                className="grid gap-hair py-group sm:grid-cols-[8rem_minmax(0,1fr)] sm:gap-group"
+                className={sx(
+                  styles.field,
+                  index === fields.length - 1 ? null : styles.fieldDivider,
+                )}
               >
-                <dt className="text-xs font-medium text-text-tertiary">{field.label}</dt>
-                <dd
-                  className={
-                    field.mono
-                      ? "font-mono text-sm break-words text-accent-text"
-                      : "text-sm leading-body text-text-secondary"
-                  }
-                >
+                <dt className={sx(styles.fieldLabel)}>{field.label}</dt>
+                <dd className={sx(field.mono ? styles.fieldMono : styles.fieldText)}>
                   {field.value}
                 </dd>
               </div>
             ))}
           </dl>
-          <p className="mt-group text-sm text-text-tertiary">
+          <p className={sx(styles.hint)}>
             Full steps are in{" "}
             <a
               href={DOCS_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-text-secondary underline decoration-line transition-colors duration-150 hover:text-text"
+              className={sx(styles.hintLink)}
             >
               README Installation
             </a>
@@ -93,29 +280,28 @@ export function Quickstart() {
           </p>
         </Step>
 
-        <Step n={STEP_TWO.n} title={STEP_TWO.title} body={STEP_TWO.body}>
-          <div className="space-y-group">
-            <CodeBlock label="Terminal" code={COMPOSE_SNIPPET} language="bash" />
+        <Step n={stepTwo.n} title={stepTwo.title} body={stepTwo.body}>
+          <div className={sx(styles.stack)}>
+            <CodeBlock label="Terminal" code={compose} language="bash" />
             <div>
-              <p className="mb-inline text-xs font-medium text-text-tertiary">
-                Minimum keys to set
-              </p>
-              <CodeBlock label=".env" code={ENV_SNIPPET} language="dotenv" />
+              <p className={sx(styles.envLabel)}>Minimum keys to set</p>
+              <CodeBlock label=".env" code={env} language="dotenv" />
             </div>
           </div>
         </Step>
 
-        <Step n={STEP_THREE.n} title={STEP_THREE.title} body={STEP_THREE.body}>
-          <ul className="divide-y divide-line rounded-md bg-surface-raised px-inset-md shadow-ring">
-            {SLASH_COMMANDS.map((item) => (
+        <Step n={stepThree.n} title={stepThree.title} body={stepThree.body}>
+          <ul className={sx(styles.commands)}>
+            {commands.map((item, index) => (
               <li
                 key={item.cmd}
-                className="flex flex-col gap-hair py-related sm:flex-row sm:items-baseline sm:gap-group"
+                className={sx(
+                  styles.command,
+                  index === commands.length - 1 ? null : styles.commandDivider,
+                )}
               >
-                <code className="shrink-0 font-mono text-sm text-accent-text">{item.cmd}</code>
-                <span className="text-sm leading-body text-pretty text-text-secondary">
-                  {item.tip}
-                </span>
+                <code className={sx(styles.commandCode)}>{item.cmd}</code>
+                <span className={cx("text-pretty", sx(styles.commandTip))}>{item.tip}</span>
               </li>
             ))}
           </ul>

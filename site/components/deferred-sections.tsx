@@ -240,7 +240,6 @@ function Island({
 }
 
 const OBSERVE: ReadonlyArray<readonly [string, SectionId]> = [
-  ["#providers", "providers"],
   ["#features", "features"],
   ["#examples", "examples"],
   ["#capabilities", "capabilities"],
@@ -280,6 +279,20 @@ export function SectionPrefetch() {
     document.addEventListener("touchstart", onIntent, { passive: true });
 
     let observer: IntersectionObserver | undefined;
+    const targets: Array<{ readonly node: Element; readonly id: SectionId }> = [];
+    const onScroll = () => {
+      for (const target of targets) {
+        if (target.node.getAttribute("data-section-retried") === "true") {
+          continue;
+        }
+        const rect = target.node.getBoundingClientRect();
+        if (rect.bottom > -1200 && rect.top < window.innerHeight + 1200) {
+          void prefetchSection(target.id).catch(() => {
+            target.node.setAttribute("data-section-retried", "true");
+          });
+        }
+      }
+    };
     const watchViewport = () => {
       const hashed = sectionIdFromHref(window.location.hash);
       if (hashed !== undefined) {
@@ -298,12 +311,8 @@ export function SectionPrefetch() {
                   observer?.unobserve(entry.target);
                 },
                 () => {
-                  if (entry.target.getAttribute("data-section-retried") === "true") {
-                    return;
-                  }
                   entry.target.setAttribute("data-section-retried", "true");
                   observer?.unobserve(entry.target);
-                  observer?.observe(entry.target);
                 },
               );
             }
@@ -316,8 +325,10 @@ export function SectionPrefetch() {
         if (node !== null) {
           node.setAttribute("data-section-chunk", id);
           observer.observe(node);
+          targets.push({ node, id });
         }
       }
+      window.addEventListener("scroll", onScroll, { passive: true });
     };
     if (document.readyState === "complete") {
       watchViewport();
@@ -330,6 +341,7 @@ export function SectionPrefetch() {
       document.removeEventListener("focusin", onIntent);
       document.removeEventListener("touchstart", onIntent);
       window.removeEventListener("load", watchViewport);
+      window.removeEventListener("scroll", onScroll);
       observer?.disconnect();
     };
   }, []);

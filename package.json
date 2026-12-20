@@ -2,9 +2,6 @@
   "name": "pr-agent",
   "version": "0.2.0",
   "private": true,
-  "workspaces": [
-    "site"
-  ],
   "type": "module",
   "scripts": {
     "build": "tsrs -p tsconfig.build.json",
@@ -16,16 +13,16 @@
     "lint:fix": "oxlint --fix",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
-    "check": "npm run check:prod-deps && npm run check:code && npm run check:guards && npm run fuzz:ci && npm run test && npm run build",
+    "check": "npm run check:prod-deps && npm run check:code && npm run check:guards && npm run check:site && npm run fuzz:ci && npm run test && npm run build",
     "check:code": "npm run typecheck && npm run lint && npm run fmt:check",
     "check:prod-deps": "node scripts/check-production-dependency-graph.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:integration": "vitest run -c vitest.integration.config.ts",
     "test:integration:inventory": "INTEGRATION_ALLOW_SKIP_WITHOUT_DB=1 vitest run -c vitest.integration.config.ts",
-    "site:dev": "npm run --workspace=pr-agent-landing dev",
-    "site:build": "npm run --workspace=pr-agent-landing build",
-    "site:generate-og": "npm run --workspace=pr-agent-landing generate:og",
+    "site:dev": "bun run --cwd site dev",
+    "site:build": "bun run --cwd site build",
+    "site:generate-og": "bun run --cwd site generate:og",
     "check:static-baseline": "node scripts/check-static-baseline.mjs",
     "check:site-design": "node scripts/check-site-design.mjs",
     "check:agent-context": "node scripts/check-agent-context.mjs",
@@ -41,7 +38,8 @@
     "replay:webhook": "node scripts/replay-webhook.mjs",
     "audit:sdlc": "node scripts/audit-sdlc-loop.mjs",
     "dump-prompt": "node scripts/dump-prompt.ts",
-    "release:dry-run": "node scripts/release.mjs --dry-run"
+    "release:dry-run": "node scripts/release.mjs --dry-run",
+    "check:site": "bun run --cwd site check && bun run --cwd site lint && bun run --cwd site fmt:check && bun run --cwd site build && bun run --cwd site test && node scripts/check-site-design.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.8.0",

@@ -1,56 +1,22 @@
-import type { IncomingMessage } from "node:http";
-import { rmSync } from "node:fs";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { tanstackRouter } from "@tanstack/router-plugin/vite";
+import stylex from "@stylexjs/unplugin";
+import react, { reactCompilerPreset } from "@vitejs/plugin-react";
+import babel from "@rolldown/plugin-babel";
 import { redact } from "@tanstack/redact/vite";
-import { tanstackStart } from "@tanstack/react-start/plugin/vite";
-import tailwindcss from "@tailwindcss/vite";
-import viteReact from "@vitejs/plugin-react";
-import { nitro } from "nitro/vite";
-import { defineConfig, type Plugin } from "vite";
-import { authMarkdownResponse, skillMarkdownResponse } from "./lib/agentDiscovery.ts";
-import {
-  AGENT_INSTRUCTIONS,
-  AUTH_MD,
-  LANDING_PAGE_MARKDOWN,
-  LLMS_TXT_PROFILE,
-  READ_PR_AGENT_SKILL,
-} from "./lib/agentResources.ts";
+import { defineConfig, type PluginOption } from "vite";
 import { contentRevisionBuildPlugin } from "./lib/contentRevisionPlugin.ts";
-import type { ConditionalHeaders } from "./lib/contentRevision.ts";
 import {
-  llmsClientNudgePlugin,
   llmsTxtBuildPlugin,
   llmsTxtServePlugin,
+  llmsClientNudgePlugin,
 } from "./lib/llmsTxtPlugins.ts";
-import {
-  agentInstructionsResponse,
-  homeMarkdownDocumentResponse,
-  llmsProfileResponse,
-} from "./lib/siteHttp.ts";
-
-const siteDir = fileURLToPath(new URL(".", import.meta.url));
-
-function headerValue(value: string | string[] | undefined) {
-  if (value === undefined) {
-    return ((pinnedReturn: string | null) => pinnedReturn)(null);
-  }
-  return ((pinnedReturn: string | null) => pinnedReturn)(
-    Array.isArray(value) ? value.join(", ") : value,
-  );
-}
-
-function conditionalFromNode(request: IncomingMessage) {
-  return ((pinnedReturn: ConditionalHeaders) => pinnedReturn)({
-    ifNoneMatch: headerValue(request.headers["if-none-match"]),
-    ifModifiedSince: headerValue(request.headers["if-modified-since"]),
-  });
-}
 
 const DEFERRED_SECTION =
-  /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.[jt]sx?$/;
+  /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.tsx?$/;
 
-function collapseClientSharedChunks(): Plugin {
+function collapseClientSharedChunks(): PluginOption {
   return {
     name: "collapse-client-shared-chunks",
     apply: "build",
@@ -67,7 +33,11 @@ function collapseClientSharedChunks(): Plugin {
         priority: 30,
         minSize: 0,
         test: (id: string) =>
-          id.includes("/site/") && !id.includes("node_modules") && !DEFERRED_SECTION.test(id),
+          /\/site\/(app|components|lib|styles)\//.test(id) &&
+          !/\.css($|\?)/.test(id) &&
+          !id.includes("entry-client") &&
+          !id.includes("lib/analytics") &&
+          !DEFERRED_SECTION.test(id),
       };
       const applySplit = (item: Exclude<typeof output, readonly unknown[] | undefined>) => {
         const splitting = item.codeSplitting;
@@ -90,106 +60,56 @@ function collapseClientSharedChunks(): Plugin {
   };
 }
 
-function serveMarkdownRoutesInDev() {
-  const routes = new Map<string, (request: IncomingMessage) => Response>([
-    [
-      LANDING_PAGE_MARKDOWN.path,
-      (request) =>
-        homeMarkdownDocumentResponse(
-          headerValue(request.headers["accept-language"]),
-          conditionalFromNode(request),
-        ),
-    ],
-    [AGENT_INSTRUCTIONS.path, (request) => agentInstructionsResponse(conditionalFromNode(request))],
-    [LLMS_TXT_PROFILE.path, (request) => llmsProfileResponse(conditionalFromNode(request))],
-    [AUTH_MD.path, () => authMarkdownResponse()],
-    [READ_PR_AGENT_SKILL.path, () => skillMarkdownResponse()],
-  ]);
-  return ((pinnedReturn: Plugin) => pinnedReturn)({
-    name: "serve-markdown-routes-dev",
-    apply: "serve",
-    configureServer(server) {
-      server.middlewares.use((request, response, next) => {
-        const build = routes.get((request.url ?? "").split("?")[0] ?? "");
-        if (build === undefined) {
-          next();
-          return;
-        }
-        const built = build(request);
-        built
-          .text()
-          .then((body) => {
-            response.statusCode = built.status;
-            for (const [name, value] of built.headers) {
-              response.setHeader(name, value);
-            }
-            response.end(body);
-          })
-          .catch(next);
-      });
-    },
-  });
-}
+const siteDir = fileURLToPath(new URL(".", import.meta.url));
+const renderer = process.env.SITE_RENDERER === "react-dom" ? "react-dom" : "redact";
+const outDir = process.env.SITE_OUT_DIR ?? "dist";
 
-export default defineConfig({
-  ssr: { noExternal: true },
-  server: {
-    port: 3000,
-  },
-  resolve: {
-    alias: {
-      "@": resolve(siteDir),
-    },
-  },
-  plugins: [
-    llmsClientNudgePlugin(),
-    llmsTxtBuildPlugin(),
-    llmsTxtServePlugin(),
-    contentRevisionBuildPlugin(),
+export default defineConfig(({ isSsrBuild }) => {
+  const plugins: PluginOption[] = [
     collapseClientSharedChunks(),
-    serveMarkdownRoutesInDev(),
-    tailwindcss(),
-    tanstackStart({
-      srcDirectory: ".",
-      router: {
-        routesDirectory: "app",
-      },
-      prerender: {
-        enabled: false,
-      },
+    tanstackRouter({
+      target: "react",
+      routesDirectory: "app/routes",
+      generatedRouteTree: "routeTree.gen.ts",
+      autoCodeSplitting: true,
     }),
-    viteReact(),
-    redact(),
-    nitro({
-      preset: "vercel",
-      vercel: {
-        entryFormat: "node",
-      },
-      routeRules: {
-        "/fonts/**": {
-          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
-        },
-        "/screenshots/**": {
-          headers: { "cache-control": "public, max-age=604800, stale-while-revalidate=2592000" },
-        },
-        "/logo.png": {
-          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
-        },
-        "/favicon.png": {
-          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
-        },
-        "/apple-touch-icon.png": {
-          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
-        },
-        "/og-image.png": {
-          headers: { "cache-control": "public, max-age=86400, stale-while-revalidate=604800" },
-        },
-      },
-      hooks: {
-        close() {
-          rmSync(resolve(siteDir, ".vercel/output/static/llms.txt"), { force: true });
-        },
-      },
+    stylex.vite({
+      runtimeInjection: false,
+      devMode: "full",
+      useCSSLayers: true,
     }),
-  ],
+    react(),
+    babel({ presets: [reactCompilerPreset()] }),
+    ...(renderer === "redact" ? [redact()] : []),
+  ];
+  if (!isSsrBuild) {
+    plugins.push(
+      llmsClientNudgePlugin(),
+      llmsTxtBuildPlugin(),
+      llmsTxtServePlugin(),
+      contentRevisionBuildPlugin(),
+    );
+  }
+  return {
+    appType: "spa",
+    ssr: { noExternal: true },
+    resolve: {
+      alias: { "@": resolve(siteDir) },
+    },
+    plugins,
+    build: {
+      outDir: isSsrBuild ? ".ssr" : outDir,
+      emptyOutDir: true,
+      manifest: !isSsrBuild,
+      ssr: isSsrBuild ? "app/entry-server.tsx" : undefined,
+      modulePreload: false,
+      copyPublicDir: !isSsrBuild,
+    },
+    define: {
+      __SITE_RENDERER__: JSON.stringify(renderer),
+      "import.meta.env.VITE_SITE_RELEASE": JSON.stringify(
+        process.env.VERCEL_GIT_COMMIT_SHA ?? process.env.SITE_RELEASE ?? "dev",
+      ),
+    },
+  };
 });

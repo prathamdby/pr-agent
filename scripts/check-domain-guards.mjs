@@ -688,6 +688,9 @@ function runAllDomainGuards() {
     const rootManifest = readJsonObject("package.json");
     if (rootManifest === null) return;
     const manifestPaths = ["package.json"];
+    if (fs.existsSync(path.join(ROOT, "site", "package.json"))) {
+      manifestPaths.push("site/package.json");
+    }
     if (Object.hasOwn(rootManifest, "workspaces")) {
       if (
         !Array.isArray(rootManifest.workspaces) ||

@@ -1,5 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
+  appendFileSync,
+  copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { API } from "tsrs/unstable/sync";
@@ -1640,5 +1643,111 @@ export function runSql(pool: { query: (sql: string) => unknown }, schema: string
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+const DESIGN_SITE = join(process.cwd(), "site");
+const DESIGN_SCRIPT = join(process.cwd(), "scripts", "check-site-design.mjs");
+const DESIGN_BASELINE = join(process.cwd(), "scripts", "baselines", "site-design-baseline.json");
+const DESIGN_EXCLUDED = new Set([
+  "node_modules",
+  "dist",
+  ".ssr",
+  ".tanstack",
+  ".vercel",
+  ".output",
+]);
+
+function designFixture(): string {
+  const root = mkdtempSync(join(tmpdir(), "site-design-check-"));
+  cpSync(DESIGN_SITE, join(root, "site"), {
+    recursive: true,
+    filter: (source) => {
+      const rel = relative(DESIGN_SITE, source);
+      if (rel === "") return true;
+      const top = rel.split(sep)[0] ?? "";
+      return !DESIGN_EXCLUDED.has(top) && !rel.endsWith(".tsbuildinfo");
+    },
+  });
+  mkdirSync(join(root, "scripts", "baselines"), { recursive: true });
+  copyFileSync(DESIGN_BASELINE, join(root, "scripts", "baselines", "site-design-baseline.json"));
+  return root;
+}
+
+function withDesignFixture<T>(run: (root: string) => T): T {
+  const root = designFixture();
+  try {
+    return run(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function runDesignCheck(root: string, extra: string[] = [], env: NodeJS.ProcessEnv = process.env) {
+  return spawnSync(process.execPath, [DESIGN_SCRIPT, "--root", root, ...extra], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    env,
+  });
+}
+
+describe("site design check", () => {
+  it("passes on the current tree", () => {
+    withDesignFixture((root) => {
+      const result = runDesignCheck(root);
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("Site design check passed.");
+    });
+  });
+
+  it("flags responsive object-form StyleX values", () => {
+    withDesignFixture((root) => {
+      writeFileSync(
+        join(root, "site", "components", "planted.tsx"),
+        `import * as stylex from "@stylexjs/stylex";
+
+export const styles = stylex.create({
+  box: {
+    padding: { default: "7px", "@media (width >= 40rem)": "9px" },
+    fontSize: { default: "18px" },
+    lineHeight: { default: "1.33" },
+    boxShadow: { default: "0 0 0 1px #000" },
+  },
+});
+`,
+      );
+      const result = runDesignCheck(root);
+      expect(result.status).toBe(1);
+      for (const rule of [
+        "non-token-spacing",
+        "arbitrary-type-size",
+        "line-height-precision",
+        "raw-box-shadow",
+      ]) {
+        expect(result.stdout).toContain(`FAIL ${rule}`);
+      }
+    });
+  });
+
+  it("flags shadow recipe reads in global CSS", () => {
+    withDesignFixture((root) => {
+      appendFileSync(
+        join(root, "site", "app", "globals.css"),
+        "\n.planted-shadow {\n  box-shadow: var(--shadow-button);\n}\n",
+      );
+      const result = runDesignCheck(root);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain("FAIL shadow-var");
+      expect(result.stdout).toContain("var(--shadow-button)");
+    });
+  });
+
+  it("refuses to bootstrap the baseline under CI", () => {
+    withDesignFixture((root) => {
+      const result = runDesignCheck(root, ["--bootstrap"], { ...process.env, CI: "true" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Refusing --bootstrap under CI=true");
+    });
   });
 });

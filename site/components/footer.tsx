@@ -1,8 +1,10 @@
+import * as stylex from "@stylexjs/stylex";
 import { GitHubMark, LinkedInMark, XMark } from "@/components/icons";
 import { AGENT_RESOURCES, DOC_LINKS } from "@/lib/agentResources";
 import { llmsNudgeTitle } from "@/lib/llmsNudge";
 import { LICENSE_URL, LINKEDIN_URL, REPO_URL, SITE_HOST, X_URL } from "@/lib/site";
 import { PRODUCT_NAME } from "@/lib/seo";
+import { cx, sx } from "@/lib/ui";
 
 const SOCIAL_LINKS = [
   { href: REPO_URL, label: `${PRODUCT_NAME} on GitHub`, Icon: GitHubMark },
@@ -30,10 +32,243 @@ const AGENT_FILES = AGENT_RESOURCES.filter(
   (resource) => resource.inSitemap && resource.path !== "/",
 );
 
-const linkClassName =
-  "inline-flex min-h-8 items-center rounded-xs text-sm text-text-secondary transition-colors duration-150 hover:text-text";
+const styles = stylex.create({
+  inner: {
+    paddingTop: {
+      default: "var(--spacing-region)",
+      "@media (min-width: 40rem)": "var(--spacing-section-sm)",
+    },
+    paddingBottom: "var(--spacing-inset-md)",
+  },
+  grid: {
+    display: "grid",
+    gridTemplateColumns: {
+      default: "repeat(2, minmax(0, 1fr))",
+      "@media (min-width: 40rem)": "repeat(3, minmax(0, 1fr))",
+      "@media (min-width: 64rem)": "minmax(0, 4fr) minmax(0, 2fr) minmax(0, 2fr) minmax(0, 3fr)",
+    },
+    columnGap: {
+      default: "var(--spacing-cluster)",
+      "@media (min-width: 64rem)": "var(--spacing-region)",
+    },
+    rowGap: {
+      default: "var(--spacing-block)",
+      "@media (min-width: 64rem)": "var(--spacing-region)",
+    },
+  },
+  brand: {
+    gridColumn: {
+      default: "span 2 / span 2",
+      "@media (min-width: 40rem)": "span 3 / span 3",
+      "@media (min-width: 64rem)": "span 1 / span 1",
+    },
+    paddingBottom: {
+      default: "var(--spacing-inline)",
+      "@media (min-width: 64rem)": 0,
+    },
+  },
+  brandLink: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "var(--spacing-inline)",
+    borderRadius: "var(--radius-sm)",
+    color: "var(--color-text)",
+  },
+  brandLogo: {
+    width: "1.75rem",
+    height: "1.75rem",
+    borderRadius: "var(--radius-sm)",
+    outline: "none",
+  },
+  brandName: {
+    fontSize: "var(--text-ui)",
+    fontWeight: 600,
+    letterSpacing: "-0.01em",
+  },
+  brandCopy: {
+    marginTop: "var(--spacing-group)",
+    maxWidth: {
+      default: "28rem",
+      "@media (min-width: 64rem)": "20rem",
+    },
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-body)",
+    color: "var(--color-text-secondary)",
+  },
+  columnWide: {
+    gridColumn: {
+      default: "span 2 / span 2",
+      "@media (min-width: 40rem)": "span 1 / span 1",
+    },
+  },
+  columnTitle: {
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    fontWeight: 500,
+    color: "var(--color-text)",
+  },
+  columnList: {
+    marginTop: "var(--spacing-inline)",
+    display: "flex",
+    flexDirection: "column",
+    listStyle: "none",
+    padding: 0,
+  },
+  link: {
+    display: "inline-flex",
+    minHeight: "2rem",
+    alignItems: "center",
+    borderRadius: "var(--radius-xs)",
+    fontSize: "0.875rem",
+    lineHeight: "var(--leading-detail)",
+    color: {
+      default: "var(--color-text-secondary)",
+      "@media (hover: hover)": {
+        default: "var(--color-text-secondary)",
+        ":hover": "var(--color-text)",
+      },
+    },
+    transitionProperty: "color",
+    transitionDuration: "150ms",
+    transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)",
+  },
+  agentLink: {
+    display: "inline-flex",
+    minHeight: "2rem",
+    alignItems: "center",
+    borderRadius: "var(--radius-xs)",
+    fontFamily: "var(--font-mono)",
+    fontSize: "var(--text-label)",
+    lineHeight: "var(--leading-detail)",
+    color: {
+      default: "var(--color-text-secondary)",
+      "@media (hover: hover)": {
+        default: "var(--color-text-secondary)",
+        ":hover": "var(--color-text)",
+      },
+    },
+    transitionProperty: "color",
+    transitionDuration: "150ms",
+    transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)",
+  },
+  legalRow: {
+    marginTop: {
+      default: "var(--spacing-section-lg)",
+      "@media (min-width: 40rem)": "var(--spacing-section-xl)",
+    },
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: {
+      default: "space-between",
+      "@media (min-width: 64rem)": "flex-start",
+    },
+    columnGap: "var(--spacing-cluster)",
+    rowGap: "var(--spacing-group)",
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: "color-mix(in oklab, var(--color-on-accent) 40%, transparent)",
 
-const legalLinkClassName = "hit-area rounded-xs focus-visible:outline-on-accent hover:underline";
+    paddingTop: "var(--spacing-inset-md)",
+    fontSize: "var(--text-label)",
+    color: "var(--color-on-accent)",
+  },
+  copyright: {
+    margin: 0,
+  },
+  divider: {
+    display: {
+      default: "none",
+      "@media (min-width: 64rem)": "block",
+    },
+    height: "1rem",
+    width: "1px",
+    backgroundColor: "color-mix(in oklab, var(--color-on-accent) 40%, transparent)",
+    order: {
+      "@media (min-width: 64rem)": 9999,
+    },
+  },
+  social: {
+    display: "flex",
+    alignItems: "center",
+    gap: {
+      default: "var(--spacing-related)",
+      "@media (min-width: 64rem)": "var(--spacing-inline)",
+    },
+    order: {
+      "@media (min-width: 64rem)": 9999,
+    },
+    listStyle: "none",
+    padding: 0,
+  },
+  socialLink: {
+    display: "grid",
+    placeItems: "center",
+    width: "1.5rem",
+    height: "1.5rem",
+    borderRadius: "var(--radius-xs)",
+    transitionProperty: "opacity",
+    transitionDuration: "150ms",
+    transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)",
+    outlineColor: {
+      ":focus-visible": "var(--color-on-accent)",
+    },
+    opacity: {
+      default: 1,
+      "@media (hover: hover)": {
+        default: 1,
+        ":hover": 0.75,
+      },
+    },
+  },
+  socialIcon: {
+    width: {
+      default: "1.25rem",
+      "@media (min-width: 64rem)": "1.125rem",
+    },
+    height: {
+      default: "1.25rem",
+      "@media (min-width: 64rem)": "1.125rem",
+    },
+  },
+  legalList: {
+    display: "flex",
+    width: {
+      default: "100%",
+      "@media (min-width: 64rem)": "auto",
+    },
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: {
+      default: "var(--spacing-group)",
+      "@media (min-width: 64rem)": "var(--spacing-cluster)",
+    },
+    rowGap: "var(--spacing-inline)",
+    marginLeft: {
+      "@media (min-width: 64rem)": "auto",
+    },
+    listStyle: "none",
+    padding: 0,
+  },
+  legalLink: {
+    display: "inline-flex",
+    alignItems: "center",
+    borderRadius: "var(--radius-xs)",
+    color: "inherit",
+    textDecorationLine: {
+      default: "none",
+      "@media (hover: hover)": {
+        default: "none",
+        ":hover": "underline",
+      },
+    },
+    outlineColor: {
+      ":focus-visible": "var(--color-on-accent)",
+    },
+  },
+});
+
+const legalLinkClassName = cx("hit-area", sx(styles.legalLink));
 
 export function UsefulShelfBadge() {
   return (
@@ -48,35 +283,29 @@ export function UsefulShelfBadge() {
   );
 }
 
-export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
+export function Footer({ continuesSky = false }: { readonly continuesSky?: boolean }) {
   const year = new Date().getFullYear();
   return (
     <footer className={continuesSky ? "sky-fold sky-fold-continued" : "sky-fold"}>
-      <div className="container-x pt-region pb-inset-md sm:pt-section-sm sm:pb-inset-md">
-        <div className="grid grid-cols-2 gap-x-cluster gap-y-block sm:grid-cols-3 lg:grid-cols-[minmax(0,4fr)_minmax(0,2fr)_minmax(0,2fr)_minmax(0,3fr)] lg:gap-region">
-          <div className="col-span-2 pb-inline sm:col-span-3 lg:col-span-1 lg:pb-0">
-            <a href="/" className="inline-flex items-center gap-inline rounded-sm text-text">
-              <img
-                src="/logo.png"
-                alt=""
-                width={28}
-                height={28}
-                className="size-7 rounded-sm outline-none"
-              />
-              <span className="text-ui font-semibold tracking-[-0.01em]">{PRODUCT_NAME}</span>
+      <div className={cx("container-x", sx(styles.inner))}>
+        <div className={sx(styles.grid)}>
+          <div className={sx(styles.brand)}>
+            <a href="/" className={sx(styles.brandLink)}>
+              <img src="/logo.png" alt="" width={28} height={28} className={sx(styles.brandLogo)} />
+              <span className={sx(styles.brandName)}>{PRODUCT_NAME}</span>
             </a>
-            <p className="mt-group max-w-md text-sm leading-body text-text-secondary lg:max-w-xs">
+            <p className={sx(styles.brandCopy)}>
               AI pull request reviews on servers you run. MIT licensed, no per-seat fee, your GitHub
               credentials and model keys stay with you.
             </p>
           </div>
 
           <div>
-            <p className="text-sm font-medium text-text">Product</p>
-            <ul className="mt-inline flex flex-col">
+            <p className={sx(styles.columnTitle)}>Product</p>
+            <ul className={sx(styles.columnList)}>
               {PRODUCT_LINKS.map((link) => (
                 <li key={link.href}>
-                  <a href={link.href} className={linkClassName}>
+                  <a href={link.href} className={sx(styles.link)}>
                     {link.label}
                   </a>
                 </li>
@@ -84,14 +313,14 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
             </ul>
           </div>
           <div>
-            <p className="text-sm font-medium text-text">For agents</p>
-            <ul className="mt-inline flex flex-col">
+            <p className={sx(styles.columnTitle)}>For agents</p>
+            <ul className={sx(styles.columnList)}>
               {AGENT_FILES.map((resource) => (
                 <li key={resource.path}>
                   <a
                     href={resource.path}
                     title={resource.description}
-                    className={`${linkClassName} font-mono text-label`}
+                    className={sx(styles.agentLink)}
                   >
                     {resource.path}
                   </a>
@@ -99,16 +328,16 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
               ))}
             </ul>
           </div>
-          <div className="col-span-2 sm:col-span-1">
-            <p className="text-sm font-medium text-text">Documentation</p>
-            <ul className="mt-inline flex flex-col">
+          <div className={sx(styles.columnWide)}>
+            <p className={sx(styles.columnTitle)}>Documentation</p>
+            <ul className={sx(styles.columnList)}>
               {DOC_LINKS.map((doc) => (
                 <li key={doc.url}>
                   <a
                     href={doc.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className={linkClassName}
+                    className={sx(styles.link)}
                   >
                     {shortTitle(doc.title)}
                   </a>
@@ -118,15 +347,12 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
           </div>
         </div>
 
-        <div className="mt-section-lg flex flex-wrap items-center justify-between gap-x-cluster gap-y-group border-t border-on-accent/40 pt-inset-md text-label text-on-accent sm:mt-section-xl lg:justify-start">
-          <p className="tabular">
+        <div className={sx(styles.legalRow)}>
+          <p className={cx("tabular", sx(styles.copyright))}>
             © {year} {PRODUCT_NAME}. MIT licensed.
           </p>
-          <span
-            aria-hidden="true"
-            className="hidden h-4 w-px bg-on-accent/40 lg:order-last lg:block"
-          />
-          <ul className="flex items-center gap-related lg:order-last lg:gap-inline">
+          <span aria-hidden="true" className={sx(styles.divider)} />
+          <ul className={sx(styles.social)}>
             {SOCIAL_LINKS.map(({ href, label, Icon }) => (
               <li key={href}>
                 <a
@@ -135,14 +361,14 @@ export function Footer({ continuesSky = false }: { continuesSky?: boolean }) {
                   rel="noopener noreferrer"
                   aria-label={label}
                   title={label}
-                  className="grid size-6 place-items-center rounded-xs transition-opacity duration-150 focus-visible:outline-on-accent hover:opacity-75"
+                  className={sx(styles.socialLink)}
                 >
-                  <Icon className="size-5 lg:size-4.5" />
+                  <Icon className={sx(styles.socialIcon)} />
                 </a>
               </li>
             ))}
           </ul>
-          <ul className="flex w-full flex-wrap items-center gap-x-group gap-y-inline lg:ml-auto lg:w-auto lg:gap-x-cluster">
+          <ul className={sx(styles.legalList)}>
             <li>
               <a
                 href={LICENSE_URL}

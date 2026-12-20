@@ -1,5 +1,16 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import * as stylex from "@stylexjs/stylex";
 import { registerScrollArea, type ScrollAxis } from "@/lib/scroll-bar-manager";
+import { cx, sx } from "@/lib/ui";
+
+const styles = stylex.create({
+  overflowX: {
+    overflowX: "auto",
+  },
+  overflowY: {
+    overflowY: "auto",
+  },
+});
 
 type ScrollAreaProps = {
   readonly axis?: ScrollAxis;
@@ -33,8 +44,8 @@ export function ScrollArea({
     });
   }, [axis]);
 
-  const overflowClass = axis === "y" ? "overflow-y-auto" : "overflow-x-auto";
-  const mergedViewportClass = `scroll-area-viewport ${overflowClass} ${viewportClassName}`.trim();
+  const overflowClass = sx(axis === "y" ? styles.overflowY : styles.overflowX);
+  const mergedViewportClass = cx("scroll-area-viewport", overflowClass, viewportClassName);
 
   return (
     <div className="scroll-area">

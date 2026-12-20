@@ -1,3 +1,4 @@
+import * as stylex from "@stylexjs/stylex";
 import {
   GhCode,
   GhComment,
@@ -7,6 +8,7 @@ import {
   GhPre,
   GhTitle,
 } from "@/components/github-output/primitives";
+import { sx } from "@/lib/ui";
 
 type Finding = {
   readonly severity: string;
@@ -46,16 +48,35 @@ type ReviewSummaryMockProps = {
   readonly frame?: "inline" | "window";
 };
 
+const styles = stylex.create({
+  stackHair: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--spacing-hair)",
+  },
+  findingTitle: {
+    fontWeight: 500,
+    color: "var(--color-text)",
+  },
+  findingMeta: {
+    fontSize: "var(--text-meta)",
+    color: "var(--color-text-tertiary)",
+    fontStyle: "italic",
+  },
+});
+
 export function ReviewSummaryMock({ compact = false, frame = "inline" }: ReviewSummaryMockProps) {
   const rows = [
     { label: "Size", value: <GhCode>M</GhCode> },
     ...FINDINGS.map((finding) => ({
       label: `${finding.severity} · ${finding.confidence}`,
       value: (
-        <div className="space-y-hair">
-          <p className="font-medium text-text">{finding.title}</p>
-          <p className="text-meta text-text-tertiary italic">
-            {finding.marker} · <GhCode>{finding.file}</GhCode> · {finding.lines}
+        <div className={sx(styles.stackHair)}>
+          <p className={sx(styles.findingTitle)}>{finding.title}</p>
+          <p className={sx(styles.findingMeta)}>
+            {`${finding.marker} · `}
+            <GhCode>{finding.file}</GhCode>
+            {` · ${finding.lines}`}
           </p>
         </div>
       ),
@@ -74,7 +95,7 @@ export function ReviewSummaryMock({ compact = false, frame = "inline" }: ReviewS
           {
             label: "Follow-ups",
             value: (
-              <div className="space-y-hair">
+              <div className={sx(styles.stackHair)}>
                 {FOLLOW_UPS.map((item) => (
                   <p key={item}>{item}</p>
                 ))}

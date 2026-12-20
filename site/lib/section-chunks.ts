@@ -64,8 +64,10 @@ export function prefetchSection(id: SectionId) {
 }
 
 export function prefetchAllSections() {
-  for (const id of Object.keys(sectionLoaders) as SectionId[]) {
-    void prefetchSection(id);
+  for (const id of Object.keys(sectionLoaders)) {
+    if (isSectionId(id)) {
+      void prefetchSection(id);
+    }
   }
 }
 

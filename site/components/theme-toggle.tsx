@@ -1,23 +1,28 @@
 import { useSyncExternalStore } from "react";
+import * as stylex from "@stylexjs/stylex";
 import { Moon, Sun } from "@/components/icons";
 import { THEME_CHROME, THEME_STORAGE_KEY, type Theme } from "@/lib/theme";
+import { sx } from "@/lib/ui";
 
 let chosenTheme: Theme | null = null;
 
+const styles = stylex.create({
+  icon: {
+    width: "1rem",
+    height: "1rem",
+  },
+});
+
 function readTheme() {
-  return ((pinnedReturn: Theme) => pinnedReturn)(
-    document.documentElement.dataset.theme === "dark" ? "dark" : "light",
-  );
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
 function readStored() {
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    return ((pinnedReturn: Theme | null) => pinnedReturn)(
-      stored === "light" || stored === "dark" ? stored : null,
-    );
+    return stored === "light" || stored === "dark" ? stored : null;
   } catch {
-    return ((pinnedReturn: Theme | null) => pinnedReturn)(null);
+    return null;
   }
 }
 
@@ -26,19 +31,20 @@ function paint(theme: Theme) {
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", THEME_CHROME[theme]);
 }
 
+function followSystem(event: MediaQueryListEvent) {
+  if (chosenTheme === null && readStored() === null) {
+    paint(event.matches ? "dark" : "light");
+  }
+}
+
 function subscribe(notify: () => void) {
   const observer = new MutationObserver(notify);
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   const system = matchMedia("(prefers-color-scheme: dark)");
-  const follow = (event: MediaQueryListEvent) => {
-    if (chosenTheme === null && readStored() === null) {
-      paint(event.matches ? "dark" : "light");
-    }
-  };
-  system.addEventListener("change", follow);
+  system.addEventListener("change", followSystem);
   return () => {
     observer.disconnect();
-    system.removeEventListener("change", follow);
+    system.removeEventListener("change", followSystem);
   };
 }
 
@@ -74,7 +80,7 @@ export function ThemeToggle() {
         className="theme-slot"
         onClick={() => choose("light")}
       >
-        <Sun className="size-4" />
+        <Sun className={sx(styles.icon)} />
       </button>
       <button
         type="button"
@@ -84,7 +90,7 @@ export function ThemeToggle() {
         className="theme-slot"
         onClick={() => choose("dark")}
       >
-        <Moon className="size-4" />
+        <Moon className={sx(styles.icon)} />
       </button>
     </div>
   );

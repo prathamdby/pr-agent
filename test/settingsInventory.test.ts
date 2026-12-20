@@ -114,7 +114,7 @@ describe("settings inventory", () => {
     }
   });
 
-  it("npm applies the shared install policy from both workspace directories", () => {
+  it("npm applies the shared install policy from the repository root", () => {
     const cli = process.env.npm_execpath;
     expect(cli).toBeTruthy();
     if (!cli) throw new Error("Run the suite through npm run test");
@@ -134,41 +134,23 @@ describe("settings inventory", () => {
     expect(config["legacy-peer-deps"]).toBe(true);
     expect(config["ignore-scripts"]).toBe(true);
     expect(config["engine-strict"]).toBe(true);
-    const environment = execFileSync(process.execPath, [cli, "run", "env"], {
-      cwd: path.join(process.cwd(), "site"),
-      encoding: "utf8",
-    })
-      .split("\n")
-      .filter((line) =>
-        /^(npm_config_local_prefix|npm_config_ignore_scripts|npm_config_legacy_peer_deps|npm_config_engine_strict)=/.test(
-          line,
-        ),
-      )
-      .toSorted();
-    expect(environment).toEqual(
-      [
-        `npm_config_local_prefix=${process.cwd()}`,
-        "npm_config_ignore_scripts=true",
-        "npm_config_legacy_peer_deps=true",
-        "npm_config_engine_strict=true",
-      ].toSorted(),
-    );
   });
 
-  it("the root lock includes each workspace and its declared dependencies", () => {
+  it("the root lock covers only the root package and site stays a standalone Bun package", () => {
     const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8")) as {
       workspaces?: string[];
     };
     const lock = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
-    const workspaces = pkg.workspaces ?? [];
-    expect(workspaces.length).toBeGreaterThan(0);
-    for (const workspace of ["", ...workspaces]) {
-      const manifest = JSON.parse(
-        fs.readFileSync(path.join(process.cwd(), workspace, "package.json"), "utf8"),
-      );
-      expect(lock.packages[workspace]?.dependencies).toEqual(manifest.dependencies);
-      expect(lock.packages[workspace]?.devDependencies).toEqual(manifest.devDependencies);
-    }
+    const manifest = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
+    expect(pkg.workspaces).toBeUndefined();
+    expect(lock.packages[""]?.dependencies).toEqual(manifest.dependencies);
+    expect(lock.packages[""]?.devDependencies).toEqual(manifest.devDependencies);
+    expect(lock.packages.site).toBeUndefined();
+    const site = JSON.parse(fs.readFileSync(path.join(process.cwd(), "site/package.json"), "utf8"));
+    expect(site.workspaces).toBeUndefined();
+    expect(site.packageManager).toMatch(/^bun@1\.5\.0-canary/);
+    expect(fs.existsSync(path.join(process.cwd(), "site/bun.lock"))).toBe(true);
+    expect(fs.existsSync(path.join(process.cwd(), "site/package-lock.json"))).toBe(false);
   });
 
   it("keeps the supported Node range in sync across installs and CI", () => {
@@ -181,7 +163,6 @@ describe("settings inventory", () => {
     expect(pkg.devEngines?.runtime?.version).toBe(range);
     expect(site.engines?.node).toBe(range);
     expect(lock.packages[""]?.engines?.node).toBe(range);
-    expect(lock.packages.site?.engines?.node).toBe(range);
     expect(workflow.jobs?.check?.strategy?.matrix?.node).toContain("22.22.0");
   });
 
