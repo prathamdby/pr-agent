@@ -31,19 +31,20 @@ function paint(theme: Theme) {
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", THEME_CHROME[theme]);
 }
 
+function followSystem(event: MediaQueryListEvent) {
+  if (chosenTheme === null && readStored() === null) {
+    paint(event.matches ? "dark" : "light");
+  }
+}
+
 function subscribe(notify: () => void) {
   const observer = new MutationObserver(notify);
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   const system = matchMedia("(prefers-color-scheme: dark)");
-  const follow = (event: MediaQueryListEvent) => {
-    if (chosenTheme === null && readStored() === null) {
-      paint(event.matches ? "dark" : "light");
-    }
-  };
-  system.addEventListener("change", follow);
+  system.addEventListener("change", followSystem);
   return () => {
     observer.disconnect();
-    system.removeEventListener("change", follow);
+    system.removeEventListener("change", followSystem);
   };
 }
 

@@ -148,7 +148,7 @@ describe("settings inventory", () => {
     expect(lock.packages.site).toBeUndefined();
     const site = JSON.parse(fs.readFileSync(path.join(process.cwd(), "site/package.json"), "utf8"));
     expect(site.workspaces).toBeUndefined();
-    expect(site.packageManager).toMatch(/^bun@1\.4\.5-canary/);
+    expect(site.packageManager).toMatch(/^bun@1\.5\.0-canary/);
     expect(fs.existsSync(path.join(process.cwd(), "site/bun.lock"))).toBe(true);
     expect(fs.existsSync(path.join(process.cwd(), "site/package-lock.json"))).toBe(false);
   });

@@ -53,17 +53,17 @@ const STOCK_FONT_SIZES = new Set([
 ]);
 const STOCK_LINE_HEIGHTS = new Set(["1", "1.12", "1.375", "1.4"]);
 const REQUIRED_PINS = {
-  vite: "8.3.8",
+  vite: "8.4.4",
   react: "19.3.1",
   "react-dom": "19.3.1",
   "babel-plugin-react-compiler": "1.0.0",
-  "@tanstack/react-router": "1.170.46",
-  "@tanstack/router-plugin": "1.169.0",
-  "@tanstack/react-query": "5.108.2",
+  "@tanstack/react-router": "1.171.0",
+  "@tanstack/router-plugin": "1.170.1",
+  "@tanstack/react-query": "5.108.9",
   "@stylexjs/stylex": "0.19.2",
   "@stylexjs/unplugin": "0.19.2",
   "@tanstack/redact": "0.3.1",
-  typescript: "7.0.2",
+  typescript: "7.1.2",
   "web-vitals": "6.2.3",
   "@vercel/analytics": "2.0.1",
 };
@@ -383,13 +383,13 @@ function collect() {
         : [],
     ),
     ...(typeof packageJson.packageManager === "string" &&
-    packageJson.packageManager.startsWith("bun@1.4.5-canary")
+    packageJson.packageManager.startsWith("bun@1.5.0-canary")
       ? []
       : [
           {
             file: path.relative(ROOT, SITE_PACKAGE_PATH),
             line: 0,
-            match: "packageManager is not Bun canary 1.4.5",
+            match: "packageManager is not Bun canary 1.5.0",
           },
         ]),
     ...(packageJson.workspaces === undefined

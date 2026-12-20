@@ -126,7 +126,7 @@ jobs:
       - name: Install Bun canary
         working-directory: ${{ runner.temp }}
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" bun@1.4.5-canary.20261218.1
+          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" bun@1.5.0-canary.20261219.1
           echo "$RUNNER_TEMP/pr-agent-bun/bin" >> "$GITHUB_PATH"
       - name: Install site dependencies
         working-directory: site
@@ -362,7 +362,7 @@ jobs:
       - name: Install Bun canary
         working-directory: ${{ runner.temp }}
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" bun@1.4.5-canary.20261218.1
+          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" bun@1.5.0-canary.20261219.1
           echo "$RUNNER_TEMP/pr-agent-bun/bin" >> "$GITHUB_PATH"
       - run: bun ci
         working-directory: site

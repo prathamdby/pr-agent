@@ -32,22 +32,23 @@ function attributionFields(metric: ReportableMetric) {
   return fields;
 }
 
+function report(metric: ReportableMetric) {
+  const key = `${metric.name}:${metric.id}`;
+  if (reported.has(key)) {
+    return;
+  }
+  reported.add(key);
+  track("web-vitals", {
+    metric: metric.name,
+    value: Math.round(metric.value * 1000) / 1000,
+    rating: metric.rating,
+    route: routeTemplate(),
+    release: RELEASE,
+    ...attributionFields(metric),
+  });
+}
+
 export function sampleWebVitals() {
-  const report = (metric: ReportableMetric) => {
-    const key = `${metric.name}:${metric.id}`;
-    if (reported.has(key)) {
-      return;
-    }
-    reported.add(key);
-    track("web-vitals", {
-      metric: metric.name,
-      value: Math.round(metric.value * 1000) / 1000,
-      rating: metric.rating,
-      route: routeTemplate(),
-      release: RELEASE,
-      ...attributionFields(metric),
-    });
-  };
   onCLS(report);
   onLCP(report);
   onINP(report);
