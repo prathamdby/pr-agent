@@ -295,6 +295,7 @@ async function runWorkerDiagnostics(
   boss: PgBoss,
   now: Date,
 ): Promise<void> {
+  const startedAtMs = Date.now();
   const report = await collectQueueDiagnostics({
     boss,
     pool,
@@ -335,6 +336,9 @@ async function runWorkerDiagnostics(
       ...errorLogFields(e),
     });
   }
+  logDebug("worker_diagnostics_sweep_completed", {
+    elapsedMs: Math.max(0, Date.now() - startedAtMs),
+  });
 }
 
 export type WorkerHandle = {
@@ -397,10 +401,14 @@ export async function startWorkerConsumers(
         const result = await runRetention(pool, cfg);
         logInfo("retention_cleanup", result);
       } catch (e) {
-        logError("retention_cleanup_failed", {
-          message: errorMessage(e),
-          ...errorLogFields(e),
-        });
+        logError(
+          "retention_cleanup_failed",
+          {
+            message: errorMessage(e),
+            ...errorLogFields(e),
+          },
+          e,
+        );
         throw e;
       }
     }).then(() => {
@@ -442,7 +450,12 @@ export async function startWorkerConsumers(
   return {
     close: async () => {
       diagnostics.stop();
-      await health.close().catch(() => undefined);
+      await health.close().catch((error: unknown) => {
+        logWarn("worker_health_server_close_failed", {
+          message: errorMessage(error),
+          ...errorLogFields(error),
+        });
+      });
       await stopWorkerConsumers(boss);
     },
   };
@@ -459,12 +472,22 @@ export async function startAgentWorkWorker(cfg: Config): Promise<WorkerHandle> {
       resources.executions,
     );
   } catch (error) {
-    await resources.close().catch(() => undefined);
+    await resources.close().catch((closeError: unknown) => {
+      logWarn("worker_resources_close_failed", {
+        message: errorMessage(closeError),
+        ...errorLogFields(closeError),
+      });
+    });
     throw error;
   }
   return {
     close: async () => {
-      await consumers.close().catch(() => undefined);
+      await consumers.close().catch((closeError: unknown) => {
+        logWarn("worker_consumers_close_failed", {
+          message: errorMessage(closeError),
+          ...errorLogFields(closeError),
+        });
+      });
       await resources.close();
     },
   };

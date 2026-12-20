@@ -14,7 +14,7 @@ import {
   type Usage,
 } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import { AppError, errorMessage } from "../../errors/appError.ts";
+import { AppError, errorCode, errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
 import { specialistSharedPrefix } from "../../prompts/shared.ts";
 import { SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS } from "../../settings/index.ts";
@@ -144,10 +144,24 @@ export function guardToolCallArguments(params: {
     guarded.end(await params.stream.result());
   };
   void forward().catch((error: unknown) => {
+    logWarn("pi_session_stream_forward_failed", {
+      errorName: error instanceof Error ? error.name : undefined,
+      errorCode: errorCode(error),
+      message: errorMessage(error),
+    });
     fail(params.failure(error));
   });
   return guarded;
 }
+
+export type ProviderRetryEvent = {
+  readonly attempt: number;
+  readonly errorKind: string;
+  readonly httpStatus?: number;
+  readonly delayMs: number;
+  readonly backoffMs: number;
+  readonly reason: string;
+};
 
 export type SessionStreamDefaults = {
   readonly cacheRetention: PromptCacheRetention;
@@ -156,6 +170,7 @@ export type SessionStreamDefaults = {
   readonly maxRetries: number;
   readonly maxRetryDelayMs: number;
   readonly recordCacheBreak?: (observed: PromptCacheBreak) => void;
+  readonly onRetry?: (event: ProviderRetryEvent) => void;
 };
 
 export type SessionStream = {
@@ -163,6 +178,53 @@ export type SessionStream = {
   readonly getLastOptions: () => SimpleStreamOptions | undefined;
   readonly getAttempts: () => number;
 };
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+export function classifyHttpRetryError(status: number): string {
+  if (status === 429) return "rate_limit";
+  if (status === 408 || status === 504) return "timeout";
+  if (status === 409) return "conflict";
+  if (status === 503 || status === 529) return "overloaded";
+  if (status >= 500) return "server_error";
+  return "http_error";
+}
+
+function headerValue(
+  headers: Readonly<Record<string, string>> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+function parseRetryAfterMs(
+  headers: Readonly<Record<string, string>> | undefined,
+): number | undefined {
+  const retryAfterMs = headerValue(headers, "retry-after-ms");
+  if (retryAfterMs) {
+    const value = Number.parseFloat(retryAfterMs);
+    if (Number.isFinite(value)) return Math.max(0, value);
+  }
+  const retryAfter = headerValue(headers, "retry-after");
+  if (retryAfter) {
+    const seconds = Number.parseFloat(retryAfter);
+    const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000;
+    if (Number.isFinite(delayMs)) return Math.max(0, delayMs);
+  }
+  return undefined;
+}
+
+function estimateProviderBackoffMs(retryIndex: number, retryAfterMs: number | undefined): number {
+  if (retryAfterMs !== undefined) return retryAfterMs;
+  return Math.min(0.5 * 2 ** retryIndex, 8) * 1000;
+}
 
 function failureMessage(
   model: Model<Api>,
@@ -220,6 +282,65 @@ export function createSessionStreamFn(
       cacheRetention: options?.cacheRetention === "none" ? "none" : defaults.cacheRetention,
       sessionId: options?.sessionId ?? defaults.sessionId,
     };
+    const installedOnResponse = merged.onResponse;
+    let transportErrorCount = 0;
+    merged.onResponse = async (response, responseModel) => {
+      const shouldRetryHeader = headerValue(response.headers, "x-should-retry")?.toLowerCase();
+      const statusRetryable =
+        shouldRetryHeader === "true"
+          ? true
+          : shouldRetryHeader === "false"
+            ? false
+            : isRetryableHttpStatus(response.status);
+      if (response.status >= 400 && (statusRetryable || isRetryableHttpStatus(response.status))) {
+        const retryIndex = transportErrorCount;
+        transportErrorCount += 1;
+        const attempt = transportErrorCount;
+        const maxRetries = merged.maxRetries ?? defaults.maxRetries;
+        const maxRetryDelayMs = merged.maxRetryDelayMs ?? defaults.maxRetryDelayMs;
+        const retryAfterMs = parseRetryAfterMs(response.headers);
+        const delayMs = estimateProviderBackoffMs(retryIndex, retryAfterMs);
+        const errorKind = classifyHttpRetryError(response.status);
+        const exceedsMaxDelay =
+          retryAfterMs !== undefined && maxRetryDelayMs > 0 && retryAfterMs > maxRetryDelayMs;
+        const willRetry = statusRetryable && attempt <= maxRetries && !exceedsMaxDelay;
+        if (willRetry) {
+          logWarn("pi_session_provider_retry", {
+            layer: "transport",
+            provider: responseModel.provider,
+            model: responseModel.id,
+            attempt,
+            maxRetries,
+            httpStatus: response.status,
+            errorKind,
+            delayMs,
+            backoffMs: delayMs,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          });
+          defaults.onRetry?.({
+            attempt,
+            errorKind,
+            httpStatus: response.status,
+            delayMs,
+            backoffMs: delayMs,
+            reason: errorKind,
+          });
+        } else {
+          logWarn("pi_session_provider_http_error", {
+            layer: "transport",
+            provider: responseModel.provider,
+            model: responseModel.id,
+            attempt,
+            maxRetries,
+            httpStatus: response.status,
+            errorKind,
+            willRetry: false,
+            ...(exceedsMaxDelay ? { exceedsMaxDelay: true, retryAfterMs } : {}),
+          });
+        }
+      }
+      await installedOnResponse?.(response, responseModel);
+    };
     if (model.api === "anthropic-messages" && systemPromptStartsWithSpecialistPrefix(systemText)) {
       const installed = merged.onPayload;
       merged.onPayload = async (payload, payloadModel) => {
@@ -260,6 +381,14 @@ export function createSessionStreamFn(
       });
     } catch (error) {
       const stopReason = merged.signal.aborted ? "aborted" : "error";
+      logWarn("pi_session_stream_failed", {
+        provider: model.provider,
+        model: model.id,
+        stopReason,
+        errorName: error instanceof Error ? error.name : undefined,
+        errorCode: errorCode(error),
+        message: errorMessage(error),
+      });
       const message = failureMessage(model, stopReason, errorMessage(error));
       const stream = createAssistantMessageEventStream();
       stream.push({ type: "error", reason: stopReason, error: message });

@@ -9,7 +9,8 @@ import {
 } from "../../analytics/workCompleted.ts";
 import type { ReviewAuthorTrust } from "../../commands/parseCommand.ts";
 import { inTransaction } from "../../db/postgres.ts";
-import { recordEvent, type RequestLogger, type WideEventLevel } from "../../evlog.ts";
+import { errorCode, errorMessage } from "../../errors/appError.ts";
+import { logWarn, recordEvent, type RequestLogger, type WideEventLevel } from "../../evlog.ts";
 import type { CiCheckFact } from "../../review/ci.ts";
 import {
   DEFERRED_HEAD_SHA,
@@ -1108,12 +1109,31 @@ export async function runDelivery(
   for (const action of completed.afterCommit) {
     try {
       action();
-    } catch {}
+    } catch (error) {
+      const code = errorCode(error);
+      const message = errorMessage(error);
+      const fields = {
+        message,
+        ...(code != null ? { errorCode: code } : {}),
+      };
+      recordEvent(log, "intake_after_commit_failed", fields, "warn");
+      logWarn("intake_after_commit_failed", fields);
+    }
   }
   for (const event of completed.lifecycleEvents) {
     try {
       captureEvent(event);
-    } catch {}
+    } catch (error) {
+      const code = errorCode(error);
+      const message = errorMessage(error);
+      const fields = {
+        eventName: event.event,
+        message,
+        ...(code != null ? { errorCode: code } : {}),
+      };
+      recordEvent(log, "intake_lifecycle_event_failed", fields, "warn");
+      logWarn("intake_lifecycle_event_failed", fields);
+    }
   }
   for (const event of completed.events)
     recordEvent(log, event.name, event.fields, event.level ?? "info");

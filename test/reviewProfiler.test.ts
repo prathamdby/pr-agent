@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   degradedReasonFromReviewFlags,
+  degradedReasonsFromReviewFlags,
   reviewWorkOutcome,
   workFailureReasonFromClassified,
 } from "../src/analytics/workCompleted.ts";
@@ -58,6 +59,7 @@ function snapshot(overrides: Partial<ReviewRunMetricsSnapshot> = {}): ReviewRunM
     cacheBreakSection: null,
     cacheBreakByte: null,
     cacheBreakSession: null,
+    cacheBreakCount: 0,
     providerSendMs: 0,
     toolMs: 0,
     generationMs: 0,
@@ -141,6 +143,27 @@ describe("reviewWorkOutcome", () => {
     ).toBe("degraded");
     expect(degradedReasonFromReviewFlags({ publishAttempts: 1, snapshot: snapshot() })).toBe(
       "publish_retry",
+    );
+  });
+
+  it("collects all active degradation reasons in priority order", () => {
+    const compound = snapshot({
+      judgmentDegraded: true,
+      briefFallback: true,
+      rateLimitCircuitOpened: true,
+      validationFailureCount: 2,
+      toolCallErrors: 1,
+    });
+    expect(degradedReasonsFromReviewFlags({ publishAttempts: 1, snapshot: compound })).toEqual([
+      "publish_retry",
+      "judgment_degraded",
+      "brief_fallback",
+      "rate_limit_circuit",
+      "validation_failure",
+      "tool_call_error",
+    ]);
+    expect(degradedReasonsFromReviewFlags({ publishAttempts: 0, snapshot: snapshot() })).toEqual(
+      [],
     );
   });
 });

@@ -3,6 +3,7 @@ import { type OperationIntentContext } from "../../agentWork/publishOnce.ts";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
 import { AppError } from "../../errors/appError.ts";
 import { logDebug, logInfo } from "../../evlog.ts";
+import { initReviewRunMetrics, logFeatureRunCompleted } from "../../review/run/reviewRunMetrics.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import {
   buildDescriptionUserContent,
@@ -212,6 +213,11 @@ export async function runFullPrDescription(params: {
   signal?: AbortSignal;
 }): Promise<DescriptionRunResult> {
   const { cfg, owner, repo, prNumber, headSha, workspace } = params;
+  initReviewRunMetrics({
+    provider: cfg.models.provider,
+    model: cfg.models.model,
+    mode: "description",
+  });
   const submitState = createSubmitDescriptionState();
   const policy = resolveDescriptionWritingPolicy(workspace.reader.stats);
   const knownPaths = new Set(workspace.reader.changedFiles.map((f) => f.path));
@@ -289,9 +295,14 @@ export async function runFullPrDescription(params: {
     },
   );
 
-  if (submitState.published) {
-    logInfo("description_run_completed", { owner, repo, pr: prNumber });
-  }
+  logFeatureRunCompleted("description_run_completed", {
+    owner,
+    repo,
+    pr: prNumber,
+    published: submitState.published,
+    publishSuperseded: submitState.publishSuperseded,
+    validationFailed: submitState.lastValidationError != null,
+  });
   return {
     lastAssistant: assistantFromText(cfg, lastText, cfg.models.provider),
     published: submitState.published,

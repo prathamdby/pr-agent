@@ -3,10 +3,12 @@ import type { AgentSessionRole } from "../../agent/runtime/types.ts";
 import type { PromptCacheBreak } from "../../agent/runtime/promptCachePolicy.ts";
 import { isAppError, type AppErrorCode } from "../../errors/appError.ts";
 import { classifyFailure, type ClassifiedFailure } from "../../errors/classifiedFailure.ts";
-import { logInfo, tryUseLogger, type RequestLogger } from "../../evlog.ts";
+import { logInfo, logWarn, tryUseLogger, type RequestLogger } from "../../evlog.ts";
 import type { ReviewPhase, ReviewValidationFailureKind } from "../../settings/index.ts";
 
 const MAX_RECENT_TOOL_ERRORS = 3;
+const CACHE_HIT_DROP_BASELINE = 0.5;
+const CACHE_HIT_DROP_DELTA = 0.3;
 const metricsByLogger = new WeakMap<RequestLogger, MutableReviewRunMetrics>();
 
 const TOOL_FEEDBACK_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>([
@@ -59,6 +61,7 @@ export type ReviewMetricEvent =
       readonly resultBytes?: number;
       readonly resultCharacters?: number;
       readonly errorMessage?: string;
+      readonly error?: unknown;
     }
   | {
       readonly kind: "session_send_span";
@@ -143,6 +146,7 @@ export type ReviewRunMetricsSnapshot = {
   readonly cacheBreakSection: PromptCacheBreak["section"] | null;
   readonly cacheBreakByte: number | null;
   readonly cacheBreakSession: AgentSessionRole | null;
+  readonly cacheBreakCount: number;
   readonly promptBytes: number;
   readonly promptCharacters: number;
   readonly estimatedInputTokens: number;
@@ -202,6 +206,8 @@ type MutableReviewRunMetrics = {
   cacheBreakSection: PromptCacheBreak["section"] | null;
   cacheBreakByte: number | null;
   cacheBreakSession: AgentSessionRole | null;
+  cacheBreakCount: number;
+  lastTurnCacheHitRate: number | null;
   promptBytes: number;
   promptCharacters: number;
   estimatedInputTokens: number;
@@ -265,6 +271,8 @@ function createEmptyMetrics(meta: {
     cacheBreakSection: null,
     cacheBreakByte: null,
     cacheBreakSession: null,
+    cacheBreakCount: 0,
+    lastTurnCacheHitRate: null,
     promptBytes: 0,
     promptCharacters: 0,
     estimatedInputTokens: 0,
@@ -330,6 +338,28 @@ function recordModelTurnUsage(
       metrics.cacheWrite1hTokens,
       usage.cacheWrite1hTokens,
     );
+    const turnCache = deriveCacheExcellenceMetrics({
+      providerInputTokens: usage.inputTokens ?? 0,
+      cacheReadTokens: usage.cacheReadTokens ?? null,
+      cacheWriteTokens: usage.cacheWriteTokens ?? null,
+    });
+    if (turnCache.cacheHitRate != null) {
+      if (
+        metrics.lastTurnCacheHitRate != null &&
+        metrics.lastTurnCacheHitRate >= CACHE_HIT_DROP_BASELINE &&
+        metrics.lastTurnCacheHitRate - turnCache.cacheHitRate >= CACHE_HIT_DROP_DELTA
+      ) {
+        logWarn("prompt_cache_degraded", {
+          mode: metrics.mode,
+          provider: metrics.provider,
+          model: metrics.model,
+          previousHitRate: metrics.lastTurnCacheHitRate,
+          currentHitRate: turnCache.cacheHitRate,
+          cacheBreakCount: metrics.cacheBreakCount,
+        });
+      }
+      metrics.lastTurnCacheHitRate = turnCache.cacheHitRate;
+    }
   }
 }
 
@@ -341,13 +371,19 @@ export function deriveCacheExcellenceMetrics(params: {
   readonly cacheHitRate: number | null;
   readonly cacheWriteAmplification: number | null;
 } {
-  if (params.cacheReadTokens == null || params.cacheWriteTokens == null) {
-    return { cacheHitRate: null, cacheWriteAmplification: null };
-  }
-  const denominator = params.providerInputTokens + params.cacheReadTokens + params.cacheWriteTokens;
+  const denominator =
+    params.cacheReadTokens == null
+      ? 0
+      : params.providerInputTokens + params.cacheReadTokens + (params.cacheWriteTokens ?? 0);
+  const cacheHitRate =
+    params.cacheReadTokens != null && denominator > 0 ? params.cacheReadTokens / denominator : null;
+  const cacheWriteAmplification =
+    params.cacheWriteTokens != null
+      ? params.cacheWriteTokens / Math.max(params.cacheReadTokens ?? 0, 1)
+      : null;
   return {
-    cacheHitRate: denominator > 0 ? params.cacheReadTokens / denominator : null,
-    cacheWriteAmplification: params.cacheWriteTokens / Math.max(params.cacheReadTokens, 1),
+    cacheHitRate,
+    cacheWriteAmplification,
   };
 }
 
@@ -369,8 +405,13 @@ export function recordReviewMetric(event: ReviewMetricEvent) {
           metrics.toolCallFeedback += 1;
         } else {
           metrics.toolCallErrors += 1;
-          if (event.errorMessage != null && event.errorMessage.length > 0) {
-            const failure = classifyFailure(new Error(event.errorMessage), {
+          if (
+            event.error !== undefined ||
+            (event.errorMessage != null && event.errorMessage.length > 0)
+          ) {
+            const sourceError =
+              event.error !== undefined ? event.error : new Error(event.errorMessage ?? "");
+            const failure = classifyFailure(sourceError, {
               toolName: event.name,
               provider: metrics.provider,
               model: metrics.model,
@@ -542,6 +583,21 @@ export function recordPromptCacheBreak(observed: {
 }) {
   const metrics = getOrInitMetrics();
   if (!metrics) return;
+  if (observed.section !== "append_only") {
+    metrics.cacheBreakCount += 1;
+    if (metrics.cacheBreakCount > 1) {
+      logWarn("prompt_cache_break_repeated", {
+        mode: metrics.mode,
+        provider: metrics.provider,
+        model: metrics.model,
+        session: observed.session,
+        section: observed.section,
+        byte: observed.byte,
+        cacheBreakCount: metrics.cacheBreakCount,
+        firstBreakSection: metrics.cacheBreakSection,
+      });
+    }
+  }
   if (metrics.cacheBreakSection != null && metrics.cacheBreakSection !== "append_only") return;
   metrics.cacheBreakSection = observed.section;
   metrics.cacheBreakByte = observed.byte;
@@ -590,6 +646,7 @@ export function snapshotReviewRunMetrics(): ReviewRunMetricsSnapshot | null {
     cacheBreakSection: metrics.cacheBreakSection,
     cacheBreakByte: metrics.cacheBreakByte,
     cacheBreakSession: metrics.cacheBreakSession,
+    cacheBreakCount: metrics.cacheBreakCount,
     promptBytes: metrics.promptBytes,
     promptCharacters: metrics.promptCharacters,
     estimatedInputTokens: metrics.estimatedInputTokens,
@@ -618,6 +675,15 @@ export function snapshotReviewRunMetrics(): ReviewRunMetricsSnapshot | null {
       : {}),
     ...(metrics.lightweight !== undefined ? { lightweight: metrics.lightweight } : {}),
   };
+}
+
+export function logFeatureRunCompleted(event: string, extra?: Record<string, unknown>) {
+  const snapshot = snapshotReviewRunMetrics();
+  if (!snapshot) {
+    if (extra) logInfo(event, extra);
+    return;
+  }
+  logInfo(event, { ...snapshot, ...extra });
 }
 
 export function logReviewRunCompleted(extra?: Record<string, unknown>) {

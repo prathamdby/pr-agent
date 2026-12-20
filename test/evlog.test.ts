@@ -355,6 +355,33 @@ describe("evlog wide events", () => {
       iban: "FR76****189",
     });
   });
+
+  it("emits one high-water warning, preserves warn/error over info, and keeps lastEvent intact", () => {
+    evlog.initEvlog("info", {
+      silent: false,
+      pretty: false,
+      maxWideEvents: 10,
+      suppressDrainWarning: true,
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+    for (let i = 0; i < 9; i += 1) {
+      evlog.recordEvent(logger, `info_${i}`, {}, "info");
+    }
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("wide_events_high_water");
+
+    evlog.recordEvent(logger, "info_9", {}, "info");
+    evlog.recordEvent(logger, "info_dropped", {}, "info");
+    expect(logger.getContext().lastEvent).toBe("info_9");
+    expect(logger.getContext().eventsTruncated).toBe(true);
+
+    evlog.recordEvent(logger, "terminal_failure", { code: "boom" }, "error");
+    const events = logger.getContext().events as Array<Record<string, unknown>>;
+    expect(events).toHaveLength(10);
+    expect(events.some((entry) => entry.event === "terminal_failure")).toBe(true);
+    expect(logger.getContext().lastEvent).toBe("terminal_failure");
+  });
 });
 
 describe("runWithOperationLogger", () => {
@@ -376,6 +403,24 @@ describe("runWithOperationLogger", () => {
         throw new Error("original");
       }),
     ).rejects.toThrow("original");
+  });
+
+  it("logs emit failures safely without throwing out of finally", async () => {
+    evlog.initEvlog("error", { silent: false, pretty: false, suppressDrainWarning: true });
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    await expect(
+      evlog.runWithOperationLogger({ method: "GET", path: "/ok" }, async () => {
+        const logger = evlog.tryUseLogger();
+        if (!logger) throw new Error("missing operation logger");
+        vi.spyOn(logger, "emit").mockRejectedValue(new Error("sink unavailable"));
+        return "done";
+      }),
+    ).resolves.toBe("done");
+    expect(error).toHaveBeenCalledTimes(1);
+    const output = String(error.mock.calls[0]?.[0]);
+    expect(output).toContain("evlog_emit_failed");
+    expect(output).toContain("sink unavailable");
   });
 });
 

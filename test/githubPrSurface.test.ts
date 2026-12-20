@@ -14,7 +14,9 @@ const mocks = vi.hoisted(() => ({
   updatePull: vi.fn(),
   createReplyForReviewComment: vi.fn(),
   listPullRequestsAssociatedWithCommit: vi.fn(),
+  getUserById: vi.fn(),
   logDebug: vi.fn(),
+  logWarn: vi.fn(),
   httpStatus: vi.fn(),
   getAppBotIdentity: vi.fn(async () => ({ userId: 999, login: "pr-agent[bot]" })),
 }));
@@ -30,6 +32,9 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
       },
       repos: {
         listPullRequestsAssociatedWithCommit: mocks.listPullRequestsAssociatedWithCommit,
+      },
+      users: {
+        getById: mocks.getUserById,
       },
       reactions: {
         createForIssue: mocks.createForIssue,
@@ -62,7 +67,7 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
 
 vi.mock("../src/evlog.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/evlog.ts")>();
-  return { ...actual, logDebug: mocks.logDebug };
+  return { ...actual, logDebug: mocks.logDebug, logWarn: mocks.logWarn };
 });
 
 vi.mock("../src/github/githubErrors.ts", async (importOriginal) => ({
@@ -431,6 +436,46 @@ describe("PrSurface listPullsForHead", () => {
         pull_number: 7,
         comment_id: 11,
         request: { retries: 0 },
+      }),
+    );
+  });
+});
+
+describe("PrSurface lookupGitHubUser", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("logs warn for non-404 failures and debug for 404 while returning null", async () => {
+    mocks.httpStatus.mockReturnValueOnce(503);
+    mocks.getUserById.mockRejectedValueOnce(
+      Object.assign(new Error("Service Unavailable"), { status: 503 }),
+    );
+    await expect(prSurface().lookupGitHubUser(123)).resolves.toBeNull();
+    expect(mocks.logWarn).toHaveBeenCalledWith(
+      "github_user_lookup_failed",
+      expect.objectContaining({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        userId: 123,
+        errorKind: "server_error",
+        httpStatus: 503,
+      }),
+    );
+
+    mocks.httpStatus.mockReturnValueOnce(404);
+    mocks.getUserById.mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
+    await expect(prSurface().lookupGitHubUser(456)).resolves.toBeNull();
+    expect(mocks.logDebug).toHaveBeenCalledWith(
+      "github_user_lookup_failed",
+      expect.objectContaining({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        userId: 456,
+        errorKind: "not_found",
+        httpStatus: 404,
       }),
     );
   });

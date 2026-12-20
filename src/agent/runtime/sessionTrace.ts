@@ -8,7 +8,9 @@ import {
   type Tool as PiTool,
 } from "@earendil-works/pi-ai";
 import { isPlainObject } from "../../util/typeGuards.ts";
+import { errorCode as getErrorCode } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
+import { sanitizeTelemetryString } from "../../security/redact.ts";
 import {
   boundText,
   boundTraceValue,
@@ -633,17 +635,26 @@ function plainError(result: unknown): string | undefined {
 
 export type SessionTrace = NonNullable<ReturnType<typeof createRecording>>;
 
-function observe<T>(run: () => T): T | undefined {
+function observe<T>(eventKind: string, run: () => T): T | undefined {
   try {
     return run();
-  } catch {
-    logWarn("agent_trace_observer_failed");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = getErrorCode(error);
+    logWarn("agent_trace_observer_failed", {
+      eventKind,
+      errorMessage: sanitizeTelemetryString(message),
+      ...(code !== undefined ? { errorCode: code } : {}),
+    });
     return undefined;
   }
 }
 
-function protect<Args extends unknown[], Result>(record: (...args: Args) => Result) {
-  return (...args: Args) => observe(() => record(...args));
+function protect<Args extends unknown[], Result>(
+  eventKind: string,
+  record: (...args: Args) => Result,
+) {
+  return (...args: Args) => observe(eventKind, () => record(...args));
 }
 
 const noTrace: SessionTrace = {
@@ -664,18 +675,18 @@ export function createSessionTrace(
   getAttempts: () => number,
   registeredTools: readonly PiTool[] = params.tools,
 ): SessionTrace {
-  const recording = observe(() =>
+  const recording = observe("create", () =>
     createRecording(params, model, sessionId, getAttempts, registeredTools),
   );
   if (!recording) return noTrace;
   return {
-    addSecret: protect(recording.addSecret),
-    beginSend: protect(recording.beginSend),
-    event: protect(recording.event),
-    endSend: protect(recording.endSend),
-    beginCompaction: protect(recording.beginCompaction),
-    endCompaction: protect(recording.endCompaction),
-    compacted: protect(recording.compacted),
-    dispose: protect(recording.dispose),
+    addSecret: protect("addSecret", recording.addSecret),
+    beginSend: protect("beginSend", recording.beginSend),
+    event: protect("event", recording.event),
+    endSend: protect("endSend", recording.endSend),
+    beginCompaction: protect("beginCompaction", recording.beginCompaction),
+    endCompaction: protect("endCompaction", recording.endCompaction),
+    compacted: protect("compacted", recording.compacted),
+    dispose: protect("dispose", recording.dispose),
   };
 }

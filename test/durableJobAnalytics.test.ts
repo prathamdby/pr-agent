@@ -685,6 +685,7 @@ describe("durableJob analytics forwarding", () => {
       outcome: "degraded",
       inventoryNarrowed: true,
       durableDegradation: "inventory_narrowed",
+      durableDegradations: ["inventory_narrowed", "compare_files_truncated"],
     },
     {
       kind: "review-profile",
@@ -816,7 +817,13 @@ describe("durableJob analytics forwarding", () => {
                   degraded_reason:
                     completion.kind === "review-profile"
                       ? completion.degradedReason
-                      : "durable_degradation",
+                      : completion.durableDegradation,
+                  degraded_reasons:
+                    completion.kind === "review-profile"
+                      ? [completion.degradedReason]
+                      : "durableDegradations" in completion && completion.durableDegradations
+                        ? [...completion.durableDegradations]
+                        : [completion.durableDegradation],
                   ...(completion.kind !== "review-profile"
                     ? { durable_degradation: completion.durableDegradation }
                     : {}),
@@ -939,7 +946,7 @@ describe("durableJob analytics forwarding", () => {
       ).rejects.toBe(failure);
       expect(execute).not.toHaveBeenCalled();
       expect(repo.markWorkRetrying).toHaveBeenCalledWith(pool, item.id, failure, null);
-      expect(mockPostHog.instances[0]?.capture).not.toHaveBeenCalledWith(
+      expect(mockPostHog.instances[0]?.capture).toHaveBeenCalledWith(
         expect.objectContaining({ event: "work item retried" }),
       );
       expect(repo.markWorkFailed).not.toHaveBeenCalled();

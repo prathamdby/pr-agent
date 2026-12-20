@@ -18,7 +18,8 @@ import {
   cancelPendingPushFollowUp,
   cancelPendingStaleHeadReplacement,
 } from "../reviewReschedule.ts";
-import { isAppError } from "../../errors/appError.ts";
+import { errorCode, errorMessage, isAppError } from "../../errors/appError.ts";
+import { logWarn } from "../../evlog.ts";
 
 export function createReviewWorkExecution({
   cfg,
@@ -51,10 +52,30 @@ export function createReviewWorkExecution({
     onTerminalFailure: async (item, prSurface, error, leaseEpoch) => {
       try {
         await cancelPendingStaleHeadReplacement(pool, item, error);
-      } catch {}
+      } catch (cancelError) {
+        const code = errorCode(cancelError);
+        logWarn("review_cancel_stale_head_replacement_failed", {
+          workItemId: item.id,
+          owner: item.owner,
+          repo: item.repo,
+          pr: item.prNumber,
+          errorMessage: errorMessage(cancelError),
+          ...(code !== undefined ? { errorCode: code } : {}),
+        });
+      }
       try {
         await cancelPendingPushFollowUp(pool, item, error);
-      } catch {}
+      } catch (cancelError) {
+        const code = errorCode(cancelError);
+        logWarn("review_cancel_push_follow_up_failed", {
+          workItemId: item.id,
+          owner: item.owner,
+          repo: item.repo,
+          pr: item.prNumber,
+          errorMessage: errorMessage(cancelError),
+          ...(code !== undefined ? { errorCode: code } : {}),
+        });
+      }
       if (!prSurface) return;
       const reviewLens = item.reviewLens;
       const summaryDetail = await createPublishContext(pool, {

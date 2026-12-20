@@ -1,7 +1,8 @@
 import type { AssistantMessage, Tool as PiTool } from "@earendil-works/pi-ai";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
-import { AppError } from "../../errors/appError.ts";
-import { logDebug, logInfo } from "../../evlog.ts";
+import { AppError, errorCode, errorMessage } from "../../errors/appError.ts";
+import { logDebug } from "../../evlog.ts";
+import { initReviewRunMetrics, logFeatureRunCompleted } from "../../review/run/reviewRunMetrics.ts";
 import {
   buildVerificationUserContent,
   renderVerificationRepairPrompt,
@@ -149,7 +150,15 @@ async function preSeedVerificationContext(
           if (!read.refused && !("spilled" in read) && typeof read.content === "string") {
             codeExcerpt = read.content;
           }
-        } catch {}
+        } catch (readError) {
+          const code = errorCode(readError);
+          logDebug("verification_preseed_read_failed", {
+            path: thread.path,
+            threadRootCommentId: thread.rootCommentId,
+            errorMessage: errorMessage(readError),
+            ...(code !== undefined ? { errorCode: code } : {}),
+          });
+        }
       }
       const rawPatch = prFilePatches?.get(thread.path);
       const patchExcerpt =
@@ -186,6 +195,11 @@ export async function runVerification(params: {
   readonly signal?: AbortSignal;
 }): Promise<VerificationRunResult> {
   const { cfg, owner, repo, prNumber, escalation } = params;
+  initReviewRunMetrics({
+    provider: cfg.models.provider,
+    model: cfg.models.model,
+    mode: "verification",
+  });
   const submitState = createSubmitVerificationState();
   const workspaceTools = buildWorkspaceTools({
     profile: "verification",
@@ -250,7 +264,13 @@ export async function runVerification(params: {
       },
     },
   );
-  if (submitState.submitted) logInfo("verification_run_completed", { owner, repo, pr: prNumber });
+  logFeatureRunCompleted("verification_run_completed", {
+    owner,
+    repo,
+    pr: prNumber,
+    submitted: submitState.submitted,
+    validationFailed: submitState.lastValidationError != null,
+  });
   return {
     lastAssistant: assistantFromText(cfg, lastText, cfg.models.provider),
     submitted: submitState.submitted,

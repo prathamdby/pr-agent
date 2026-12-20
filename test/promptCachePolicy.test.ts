@@ -319,13 +319,10 @@ describe("promptCachePolicy", () => {
     expect(JSON.stringify(recorded)).not.toContain(specialistSharedPrefix);
   });
 
-  it("skips cache-break recording outside review sessions", () => {
-    expect(sessionRecordsPromptCacheBreak("specialist")).toBe(true);
-    expect(sessionRecordsPromptCacheBreak("orchestrator")).toBe(true);
-    expect(sessionRecordsPromptCacheBreak("ask")).toBe(false);
-    expect(sessionRecordsPromptCacheBreak("triage")).toBe(false);
-    expect(sessionRecordsPromptCacheBreak("description")).toBe(false);
-    expect(sessionRecordsPromptCacheBreak("verification")).toBe(false);
+  it("records cache breaks across all session roles", () => {
+    for (const role of ROLES) {
+      expect(sessionRecordsPromptCacheBreak(role)).toBe(true);
+    }
   });
 });
 

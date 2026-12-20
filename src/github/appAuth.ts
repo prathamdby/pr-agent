@@ -6,7 +6,7 @@ import { throttling } from "@octokit/plugin-throttling";
 import { Octokit } from "@octokit/rest";
 import type { EndpointDefaults } from "@octokit/types";
 import { AppError, errorMessage } from "../errors/appError.ts";
-import { logDebug } from "../evlog.ts";
+import { logDebug, logWarn } from "../evlog.ts";
 import {
   type Config,
   INSTALLATION_TOKEN_FALLBACK_TTL_MS,
@@ -77,6 +77,71 @@ export async function paginateOctokitPagesWithMeta<T>(options: {
   return { items, truncated: false };
 }
 
+export const GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO = 0.1;
+
+function headerValue(headers: Record<string, unknown>, lowerKey: string): unknown {
+  if (lowerKey in headers) return headers[lowerKey];
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lowerKey) return value;
+  }
+  return undefined;
+}
+
+function parseHeaderNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+export function observeGithubRateLimitHeaders(
+  headers: Record<string, unknown> | undefined,
+  meta?: { readonly method?: string; readonly url?: string },
+): boolean {
+  if (!headers) return false;
+  const remaining = parseHeaderNumber(headerValue(headers, "x-ratelimit-remaining"));
+  const limit = parseHeaderNumber(headerValue(headers, "x-ratelimit-limit"));
+  if (remaining == null || limit == null || limit <= 0 || remaining < 0) return false;
+  const ratio = remaining / limit;
+  if (ratio > GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO) return false;
+  const reset = parseHeaderNumber(headerValue(headers, "x-ratelimit-reset"));
+  const rawResource = headerValue(headers, "x-ratelimit-resource");
+  const resource =
+    typeof rawResource === "string" && rawResource.length > 0 ? rawResource : undefined;
+  logWarn("github_rate_limit_headroom_low", {
+    remaining,
+    limit,
+    headroomPct: Math.round(ratio * 100),
+    ...(reset != null ? { resetAt: reset } : {}),
+    ...(resource != null ? { resource } : {}),
+    ...(meta?.method ? { method: meta.method } : {}),
+    ...(meta?.url ? { url: meta.url } : {}),
+  });
+  return true;
+}
+
+function createObservedOctokit(auth?: string, recordSuccess = false): InstallationOctokit {
+  const octokit = new ThrottledOctokit({
+    ...(auth !== undefined ? { auth } : {}),
+    throttle: { onRateLimit, onSecondaryRateLimit },
+  });
+  const hook: unknown = Reflect.get(octokit, "hook");
+  if (
+    typeof hook === "object" &&
+    hook != null &&
+    "after" in hook &&
+    typeof hook.after === "function"
+  ) {
+    octokit.hook.after("request", (response, options) => {
+      if (recordSuccess) noteGithubRequestSuccess();
+      observeGithubRateLimitHeaders(response.headers, { method: options.method, url: options.url });
+    });
+  }
+  return octokit;
+}
+
 export function onRateLimit(
   retryAfter: number,
   options: Required<EndpointDefaults>,
@@ -84,7 +149,7 @@ export function onRateLimit(
   retryCount: number,
 ): boolean {
   const willRetry = retryCount < PRIMARY_RATE_LIMIT_MAX_RETRIES;
-  logDebug("octokit_on_rate_limit", {
+  logWarn("octokit_on_rate_limit", {
     method: options.method,
     url: options.url,
     retryAfter,
@@ -102,7 +167,7 @@ export function onSecondaryRateLimit(
   retryCount: number,
 ): boolean {
   const willRetry = retryAfter > 0 && retryCount < SECONDARY_RATE_LIMIT_MAX_RETRIES;
-  logDebug("octokit_on_secondary_rate_limit", {
+  logWarn("octokit_on_secondary_rate_limit", {
     method: options.method,
     url: options.url,
     retryAfter,
@@ -180,7 +245,7 @@ export async function lookupRepositoryInstallation(
 ): Promise<unknown> {
   const jwt = await mintAppJwtToken(cfg);
   signal?.throwIfAborted();
-  const { data } = await new Octokit({ auth: jwt }).rest.apps.getRepoInstallation({
+  const { data } = await createObservedOctokit(jwt).rest.apps.getRepoInstallation({
     owner,
     repo,
     request: { signal },
@@ -195,7 +260,7 @@ export async function mintScopedInstallationAuth(
 ) {
   const jwt = await mintAppJwtToken(cfg);
   options.signal?.throwIfAborted();
-  const { data } = await new Octokit({ auth: jwt }).rest.apps.createInstallationAccessToken({
+  const { data } = await createObservedOctokit(jwt).rest.apps.createInstallationAccessToken({
     installation_id: installationId,
     repositories: options.repositories,
     request: { signal: options.signal },
@@ -259,13 +324,7 @@ export function createInstallationOctokitCache() {
         return cached.octokit;
       }
     }
-    const octokit = new ThrottledOctokit({
-      auth: token,
-      throttle: { onRateLimit, onSecondaryRateLimit },
-    });
-    octokit.hook.after("request", () => {
-      noteGithubRequestSuccess();
-    });
+    const octokit = createObservedOctokit(token, true);
     const entry: CachedOctokit = {
       octokit,
       expiresAtTs: expiresAtTs ?? now + INSTALLATION_TOKEN_FALLBACK_TTL_MS,
@@ -287,10 +346,7 @@ export function createAppBotIdentityLookup() {
     if (cached) return cached;
     const pending = (async () => {
       const jwt = await mintAppJwtToken(cfg);
-      const { data } = await new ThrottledOctokit({
-        auth: jwt,
-        throttle: { onRateLimit, onSecondaryRateLimit },
-      }).rest.apps.getAuthenticated();
+      const { data } = await createObservedOctokit(jwt).rest.apps.getAuthenticated();
       if (!data?.slug) {
         throw new AppError({
           domain: "github",
@@ -298,9 +354,9 @@ export function createAppBotIdentityLookup() {
           message: "GitHub App /app response missing slug (cannot resolve bot user)",
         });
       }
-      const { data: user } = await new ThrottledOctokit({
-        throttle: { onRateLimit, onSecondaryRateLimit },
-      }).rest.users.getByUsername({ username: `${data.slug}[bot]` });
+      const { data: user } = await createObservedOctokit().rest.users.getByUsername({
+        username: `${data.slug}[bot]`,
+      });
       return { userId: user.id, login: user.login };
     })();
     cache.set(key, pending);

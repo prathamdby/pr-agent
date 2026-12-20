@@ -195,6 +195,17 @@ describe("createPgBossEventGate", () => {
     expect(gate("ECONNRESET", 61_000)).toBeNull();
     expect(gate("ECONNRESET", 120_000)).toBe(1);
   });
+
+  it("evicts oldest keys when cardinality exceeds the configured cap", () => {
+    const gate = createPgBossEventGate(60_000, 3);
+
+    expect(gate("k1", 0)).toBe(0);
+    expect(gate("k2", 1)).toBe(0);
+    expect(gate("k3", 2)).toBe(0);
+    expect(gate("k4", 3)).toBe(0);
+    expect(gate("k2", 4)).toBeNull();
+    expect(gate("k1", 5)).toBe(0);
+  });
 });
 
 describe("ensureAgentQueues", () => {

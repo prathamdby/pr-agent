@@ -11,7 +11,9 @@ import {
   safeAppendAgentEvents,
   type AgentEventInsertRow,
 } from "../../agentWork/agentEventsRepository.ts";
-import { sanitizeLogMessage } from "../../security/redact.ts";
+import { errorCode } from "../../errors/appError.ts";
+import { logWarn } from "../../evlog.ts";
+import { sanitizeLogMessage, sanitizeTelemetryString } from "../../security/redact.ts";
 import { isPlainObject, nonEmptyString } from "../../util/typeGuards.ts";
 import type { FindingSource } from "../../review/orchestrator/orchestratorTypes.ts";
 import type { TurnEnd } from "../providers.ts";
@@ -163,12 +165,30 @@ function pickMetrics(raw: Record<string, unknown>): TokenCounts & { readonly dur
   };
 }
 
+let droppedAgentLifecycleEvents = 0;
+
+export function getDroppedAgentLifecycleEventCount(): number {
+  return droppedAgentLifecycleEvents;
+}
+
+function dropLifecycleEvent(reason: string, eventKind?: string): null {
+  droppedAgentLifecycleEvents += 1;
+  logWarn("agent_lifecycle_event_dropped", {
+    reason,
+    ...(eventKind !== undefined ? { eventKind } : {}),
+    droppedTotal: droppedAgentLifecycleEvents,
+  });
+  return null;
+}
+
 export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent | null {
-  if (!isPlainObject(raw)) return null;
-  for (const key of Object.keys(raw)) {
-    if (!TOKEN_KEYS.has(key) && FORBIDDEN_KEY_RE.test(key)) return null;
-  }
+  if (!isPlainObject(raw)) return dropLifecycleEvent("not_plain_object");
   const kind = nonEmptyString(raw.kind);
+  for (const key of Object.keys(raw)) {
+    if (!TOKEN_KEYS.has(key) && FORBIDDEN_KEY_RE.test(key)) {
+      return dropLifecycleEvent("forbidden_key", kind);
+    }
+  }
   const role = nonEmptyString(raw.role);
   const provider = nonEmptyString(raw.provider);
   const model = nonEmptyString(raw.model);
@@ -180,7 +200,7 @@ export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent |
     !provider ||
     !model
   ) {
-    return null;
+    return dropLifecycleEvent("invalid_base_fields", kind);
   }
   const typedRole = role as AgentSessionRole;
   const phaseRaw = nonEmptyString(raw.phase);
@@ -191,10 +211,12 @@ export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent |
 
   switch (kind) {
     case "turn":
-      return phase && checkpointId ? { ...base, kind, phase, checkpointId } : null;
+      return phase && checkpointId
+        ? { ...base, kind, phase, checkpointId }
+        : dropLifecycleEvent("missing_turn_fields", kind);
     case "tool": {
       const toolName = matchStr(raw.toolName, /^[A-Za-z][A-Za-z0-9_./:-]{0,127}$/);
-      if (!toolName) return null;
+      if (!toolName) return dropLifecycleEvent("invalid_tool_name", kind);
       return {
         ...base,
         kind,
@@ -215,11 +237,13 @@ export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent |
             ...(attempt != null ? { attempt } : {}),
             reason,
           }
-        : null;
+        : dropLifecycleEvent("missing_retry_reason", kind);
     }
     case "compaction": {
       const reason = cleanReason(raw.reason);
-      return reason ? { ...base, kind, reason } : null;
+      return reason
+        ? { ...base, kind, reason }
+        : dropLifecycleEvent("missing_compaction_reason", kind);
     }
     case "usage":
       return { ...base, kind, ...(phase ? { phase } : {}), ...pickMetrics(raw) };
@@ -239,7 +263,7 @@ export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent |
     }
     case "failure": {
       const failureCode = matchStr(raw.failureCode, /^[a-z][a-z0-9_.]{0,127}$/i);
-      if (!failureCode) return null;
+      if (!failureCode) return dropLifecycleEvent("invalid_failure_code", kind);
       const failureDomain = matchStr(raw.failureDomain, /^[a-z][a-z0-9_.]{0,127}$/i);
       const errorKind = matchStr(raw.errorKind, /^[a-z][a-z0-9_.]{0,127}$/i);
       return {
@@ -577,7 +601,17 @@ export function safeEmitAgentEvent(
 ) {
   try {
     safeAppendAgentEvents(context.pool, cfg, [row]);
-  } catch {}
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = errorCode(error);
+    try {
+      logWarn("agent_event_emit_failed", {
+        eventKind: row.eventKind,
+        errorMessage: sanitizeTelemetryString(message),
+        ...(code !== undefined ? { errorCode: code } : {}),
+      });
+    } catch {}
+  }
 }
 
 export function safeEmitDecisionEvent(

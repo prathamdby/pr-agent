@@ -3,10 +3,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { openAgentWorkScheduler, type AgentWorkScheduler } from "./agentWork/runtime.ts";
 import type { WebhookHeaders } from "./agentWork/types.ts";
 import { captureWebhookReceived } from "./analytics/workCompleted.ts";
-import { errorMessage } from "./errors/appError.ts";
+import { errorCode, errorMessage } from "./errors/appError.ts";
 import {
   createOperationLogger,
   emitOperationLogger,
+  logError,
+  logWarn,
   recordEvent,
   type RequestLogger,
 } from "./evlog.ts";
@@ -134,6 +136,23 @@ function emitWebhookReceived(args: {
   });
 }
 
+async function safeEmitOperationLogger(
+  logger: RequestLogger,
+  overrides: Record<string, unknown>,
+  context: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await emitOperationLogger(logger, overrides);
+  } catch (error) {
+    const code = errorCode(error);
+    logWarn("webhook_operation_log_emit_failed", {
+      ...context,
+      message: errorMessage(error),
+      ...(code != null ? { errorCode: code } : {}),
+    });
+  }
+}
+
 async function rejectedResponse(
   input: HandleWebhookInput,
   githubEvent: string,
@@ -145,7 +164,11 @@ async function rejectedResponse(
   reason: string,
 ): Promise<WebhookResponseLike> {
   input.intakeLog.set({ webhook });
-  await emitOperationLogger(input.intakeLog, { event }).catch(() => undefined);
+  await safeEmitOperationLogger(
+    input.intakeLog,
+    { event },
+    { githubEvent, delivery: logDelivery, stage: "rejected" },
+  );
   const recordedElapsed = webhook.elapsedMs;
   emitWebhookReceived({
     githubEvent,
@@ -188,10 +211,16 @@ async function dispatchWithBudget(
       );
       return { kind: "unprocessable" };
     }
+    const code = errorCode(cause);
     recordEvent(
       input.intakeLog,
       "webhook_handler_error",
-      { event, delivery: logDelivery, message: errorMessage(cause) },
+      {
+        event,
+        delivery: logDelivery,
+        message: errorMessage(cause),
+        ...(code != null ? { errorCode: code } : {}),
+      },
       "error",
     );
     return { kind: "unavailable", reason: "failed" };
@@ -199,6 +228,7 @@ async function dispatchWithBudget(
 
   if (parsed.name === "ignored") recordEvent(input.intakeLog, "ignored_event", { event }, "debug");
 
+  const dispatchStartedAt = Date.now();
   let submitPromise: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const runDispatch = async (): Promise<DispatchOutcome> => {
@@ -209,10 +239,16 @@ async function dispatchWithBudget(
         const bot = await getAppBotIdentity(input.cfg);
         command = toIntakeCommand(input.cfg, headers, parsed, bot);
       } catch (cause) {
+        const code = errorCode(cause);
         recordEvent(
           input.intakeLog,
           "webhook_handler_error",
-          { event, delivery: logDelivery, message: errorMessage(cause) },
+          {
+            event,
+            delivery: logDelivery,
+            message: errorMessage(cause),
+            ...(code != null ? { errorCode: code } : {}),
+          },
           "error",
         );
         return { kind: "unavailable", reason: "failed" };
@@ -225,6 +261,7 @@ async function dispatchWithBudget(
         {
           event,
           delivery: logDelivery,
+          errorCode: "auth_required_unresolved",
           message: "Bot identity did not resolve intake authorization",
         },
         "error",
@@ -236,10 +273,16 @@ async function dispatchWithBudget(
       await submitPromise;
       return { kind: "accepted" };
     } catch (cause) {
+      const code = errorCode(cause);
       recordEvent(
         input.intakeLog,
         "webhook_handler_error",
-        { event, delivery: logDelivery, message: errorMessage(cause) },
+        {
+          event,
+          delivery: logDelivery,
+          message: errorMessage(cause),
+          ...(code != null ? { errorCode: code } : {}),
+        },
         "error",
       );
       return { kind: "unavailable", reason: "failed" };
@@ -259,8 +302,33 @@ async function dispatchWithBudget(
     if (submitPromise !== undefined) {
       try {
         await submitPromise;
+        const elapsedMs = Date.now() - dispatchStartedAt;
+        recordEvent(
+          input.intakeLog,
+          "webhook_submit_completed_after_budget",
+          { event: githubEvent, delivery: logDelivery, elapsedMs, responseBudgetMs },
+          "warn",
+        );
+        logWarn("webhook_submit_completed_after_budget", {
+          event: githubEvent,
+          delivery: logDelivery,
+          elapsedMs,
+          responseBudgetMs,
+        });
         return { kind: "accepted" };
-      } catch {
+      } catch (cause) {
+        const elapsedMs = Date.now() - dispatchStartedAt;
+        const code = errorCode(cause);
+        const fields = {
+          event: githubEvent,
+          delivery: logDelivery,
+          elapsedMs,
+          responseBudgetMs,
+          message: errorMessage(cause),
+          ...(code != null ? { errorCode: code } : {}),
+        };
+        recordEvent(input.intakeLog, "webhook_post_timeout_submit_failed", fields, "error");
+        logError("webhook_post_timeout_submit_failed", fields, cause);
         return { kind: "unavailable", reason: "failed" };
       }
     }
@@ -319,8 +387,18 @@ export async function processWebhookPostRequest(
       const parsed: unknown = JSON.parse(input.request.rawBody.toString("utf8"));
       if (!isRecord(parsed)) throw new Error("webhook payload must be an object");
       payload = parsed;
-    } catch {
-      recordEvent(input.intakeLog, "invalid_json", undefined, "warn");
+    } catch (cause) {
+      const contentType = input.request.headers["content-type"];
+      recordEvent(
+        input.intakeLog,
+        "invalid_json",
+        {
+          message: errorMessage(cause),
+          bodyBytes: input.request.rawBody.byteLength,
+          ...(contentType !== undefined ? { contentType } : {}),
+        },
+        "warn",
+      );
       return await rejectedResponse(
         input,
         githubEvent,
@@ -421,20 +499,34 @@ export async function processWebhookPostRequest(
         responseBudgetMs,
       },
     });
+    const latencyWarnThresholdMs = Math.ceil(responseBudgetMs * 0.75);
     if (elapsedMs > input.cfg.webhook.timeoutMs) {
-      recordEvent(
-        input.intakeLog,
-        "webhook_timeout_budget_exceeded",
-        {
-          event: githubEvent,
-          delivery: logDelivery,
-          ms: elapsedMs,
-          budgetMs: input.cfg.webhook.timeoutMs,
-        },
-        "warn",
-      );
+      const fields = {
+        event: githubEvent,
+        delivery: logDelivery,
+        ms: elapsedMs,
+        elapsedMs,
+        budgetMs: input.cfg.webhook.timeoutMs,
+        responseBudgetMs,
+      };
+      recordEvent(input.intakeLog, "webhook_timeout_budget_exceeded", fields, "warn");
+      logWarn("webhook_timeout_budget_exceeded", fields);
+    } else if (elapsedMs >= latencyWarnThresholdMs) {
+      const fields = {
+        event: githubEvent,
+        delivery: logDelivery,
+        elapsedMs,
+        responseBudgetMs,
+        utilizationPct: Math.round((elapsedMs / responseBudgetMs) * 100),
+      };
+      recordEvent(input.intakeLog, "webhook_intake_latency_high", fields, "warn");
+      logWarn("webhook_intake_latency_high", fields);
     }
-    void emitOperationLogger(input.intakeLog, { event: "webhook_handled" }).catch(() => undefined);
+    void safeEmitOperationLogger(
+      input.intakeLog,
+      { event: "webhook_handled" },
+      { githubEvent, delivery: logDelivery, stage: "handled" },
+    );
     return { status: 200, body: "ok" };
   } finally {
     const finalContext = input.intakeLog.getContext();
@@ -442,9 +534,11 @@ export async function processWebhookPostRequest(
       const webhook: unknown = finalContext.webhook;
       if (!(isRecord(webhook) && webhook.status === 200)) {
         const lastEvent = finalContext.lastEvent;
-        await emitOperationLogger(input.intakeLog, {
-          event: typeof lastEvent === "string" ? lastEvent : "webhook_request_aborted",
-        }).catch(() => undefined);
+        await safeEmitOperationLogger(
+          input.intakeLog,
+          { event: typeof lastEvent === "string" ? lastEvent : "webhook_request_aborted" },
+          { githubEvent, delivery: logDelivery, stage: "finally" },
+        );
       }
     }
   }
@@ -510,6 +604,7 @@ export function createWebhookRequestListener(
             "x-hub-signature-256": singleHeader(req.headers["x-hub-signature-256"]),
             "x-github-event": singleHeader(req.headers["x-github-event"]),
             "x-github-delivery": singleHeader(req.headers["x-github-delivery"]),
+            "content-type": singleHeader(req.headers["content-type"]),
           },
           rawBody: body.rawBody,
         },
@@ -517,7 +612,20 @@ export function createWebhookRequestListener(
       });
 
       sendText(res, result.status, result.body, result.contentType);
-    })().catch(() => {
+    })().catch((error: unknown) => {
+      const code = errorCode(error);
+      logError(
+        "webhook_http_listener_error",
+        {
+          method: req.method ?? "UNKNOWN",
+          path: (req.url ?? "/").split("?")[0] ?? "/",
+          delivery: singleHeader(req.headers["x-github-delivery"]) ?? "(missing)",
+          event: singleHeader(req.headers["x-github-event"]) ?? "",
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        },
+        error,
+      );
       sendText(res, 500, "internal server error");
     });
   };

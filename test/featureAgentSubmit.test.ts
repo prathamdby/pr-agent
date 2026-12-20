@@ -3,7 +3,8 @@ import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
 import { createFakePiSession } from "./helpers/fakePiSession.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { runValidationRepairLoop } from "../src/agent/runtime/featureSession.ts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as evlog from "../src/evlog.ts";
 import { buildSubmitTriageTool, createSubmitTriageState } from "../src/agent/triage/triageRun.ts";
 import type { TriageWorkspaceToolState } from "../src/agent/triage/triageRun.ts";
 import type { WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
@@ -102,25 +103,46 @@ describe("submitTriage tool", () => {
 describe("feature submit repair", () => {
   it.each(["verification", "description", "triage"])(
     "%s retains the error after the final capped repair",
-    async () => {
-      let error: string | null = "invalid payload";
-      let calls = 0;
-      await runValidationRepairLoop({
-        rounds: 2,
-        shouldContinue: () => true,
-        getValidationError: () => error,
-        clearValidationError: () => {
-          error = null;
-        },
-        restoreValidationError: (value: string) => {
-          error = value;
-        },
-        repair: async () => {
-          calls++;
-        },
-      });
-      expect(error).toBe("invalid payload");
-      expect(calls).toBe(2);
+    async (role) => {
+      const info = vi.spyOn(evlog, "logInfo").mockImplementation(() => undefined);
+      const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+      try {
+        let error: string | null = "invalid payload";
+        let calls = 0;
+        await runValidationRepairLoop({
+          rounds: 2,
+          role: role as "verification" | "description" | "triage",
+          phase: role,
+          shouldContinue: () => true,
+          getValidationError: () => error,
+          clearValidationError: () => {
+            error = null;
+          },
+          restoreValidationError: (value: string) => {
+            error = value;
+          },
+          repair: async () => {
+            calls++;
+          },
+        });
+        expect(error).toBe("invalid payload");
+        expect(calls).toBe(2);
+        expect(info).toHaveBeenCalledWith(
+          "validation_repair_round_started",
+          expect.objectContaining({ round: 1, maxRounds: 2, role }),
+        );
+        expect(info).toHaveBeenCalledWith(
+          "validation_repair_round_started",
+          expect.objectContaining({ round: 2, maxRounds: 2, role }),
+        );
+        expect(warn).toHaveBeenCalledWith(
+          "validation_repair_exhausted",
+          expect.objectContaining({ rounds: 2, maxRounds: 2, role }),
+        );
+      } finally {
+        info.mockRestore();
+        warn.mockRestore();
+      }
     },
   );
 });

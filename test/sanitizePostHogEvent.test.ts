@@ -211,4 +211,22 @@ describe("sanitizePostHogEvent", () => {
     };
     expect(sanitizePostHogEvent(event)).toEqual({ properties: {} });
   });
+
+  it("redacts PII in PostHog events when default PII redaction is enabled", async () => {
+    const { setDefaultPiiRedaction } = await import("../src/security/redact.ts");
+    setDefaultPiiRedaction(true);
+    try {
+      const sanitized = sanitizePostHogEvent({
+        distinctId: "alice@example.com",
+        event: "work completed",
+        properties: { detail: "email alice@example.com ip 10.20.30.40 phone +1-555-123-4567" },
+      });
+      const json = JSON.stringify(sanitized);
+      expect(json).not.toContain("alice@example.com");
+      expect(json).not.toContain("10.20.30.40");
+      expect(json).not.toContain("555-123-4567");
+    } finally {
+      setDefaultPiiRedaction(false);
+    }
+  });
 });

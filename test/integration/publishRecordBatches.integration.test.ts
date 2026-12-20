@@ -2728,11 +2728,25 @@ try {
           workItemId,
           resourceKey,
           leaseEpoch: 2,
+          executionId: expect.any(String),
+          attemptCount: attemptCap,
+          installationId: 42,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          headSha: "abc1234",
         });
         if (method === "replyAt") {
           expect(info).toHaveBeenCalledWith("agent_work_completed", {
             type: "review",
             workItemId,
+            executionId: expect.any(String),
+            attemptCount: attemptCap,
+            installationId: 42,
+            owner: "o",
+            repo: "r",
+            prNumber: 1,
+            headSha: "abc1234",
           });
         } else {
           expect(

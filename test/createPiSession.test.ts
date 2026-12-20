@@ -2862,4 +2862,103 @@ describe("Pi 1.0 compatibility", () => {
       await loop.close();
     }
   });
+
+  it("emits transport retry telemetry for HTTP 429 followed by 200", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    let hits = 0;
+    const loop = await startLoopback((_request, response) => {
+      hits += 1;
+      if (hits === 1) {
+        response.writeHead(429, {
+          "content-type": "application/json",
+          "retry-after-ms": "10",
+        });
+        response.end(JSON.stringify({ error: { message: "rate limited" } }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(openAiText("ok-after-429"));
+    });
+    const events: Array<{ kind: string; reason?: string; attempt?: number }> = [];
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: {
+          ...labConfig(path),
+          provider: { promptTimeoutMs: 30_000, retryMax: 2, maxRetryDelayMs: 5_000 },
+        },
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+        eventSink: (event) => events.push(event),
+      });
+      const result = await session.send("retry-429", ASK_SEND_OPTS);
+      expect(result.text).toBe("ok-after-429");
+      expect(hits).toBe(2);
+      expect(events.filter((event) => event.kind === "retry")).toEqual([
+        expect.objectContaining({ kind: "retry", attempt: 1, reason: "rate_limit" }),
+      ]);
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_provider_retry",
+        expect.objectContaining({
+          layer: "transport",
+          httpStatus: 429,
+          errorKind: "rate_limit",
+          attempt: 1,
+          delayMs: 10,
+          backoffMs: 10,
+        }),
+      );
+      await session.dispose();
+    } finally {
+      warn.mockRestore();
+      await loop.close();
+    }
+  });
+
+  it("emits a one-shot pre-timeout warning at 75% of wallClockTimeoutMs", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const loop = await startLoopback((_request, response) => {
+      const timer = setTimeout(() => {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(openAiText("slow-ok"));
+      }, 170);
+      response.on("close", () => clearTimeout(timer));
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+      });
+      const result = await session.send("slow", {
+        ...ASK_SEND_OPTS,
+        wallClockTimeoutMs: 200,
+      });
+      expect(result.text).toBe("slow-ok");
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_timeout_approaching",
+        expect.objectContaining({
+          kind: "wall_clock",
+          timeoutMs: 200,
+        }),
+      );
+      await session.dispose();
+    } finally {
+      warn.mockRestore();
+      await loop.close();
+    }
+  });
 });

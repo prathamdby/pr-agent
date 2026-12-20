@@ -110,4 +110,22 @@ describe("sanitizeTelemetryValue", () => {
       workItemId: "work-1",
     });
   });
+
+  it("redacts partial private keys and propagates default PII redaction", async () => {
+    const { setDefaultPiiRedaction } = await import("../src/security/redact.ts");
+    const partialPem = "prefix -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA";
+    expect(sanitizeTelemetryString(partialPem)).toBe("prefix [redacted]");
+    setDefaultPiiRedaction(true);
+    try {
+      const sanitized = sanitizeTelemetryRecord({
+        note: "alice@example.com from 192.168.1.42 call +1-555-123-4567",
+      });
+      const text = String(sanitized?.note);
+      expect(text).not.toContain("alice@example.com");
+      expect(text).not.toContain("192.168.1.42");
+      expect(text).not.toContain("555-123-4567");
+    } finally {
+      setDefaultPiiRedaction(false);
+    }
+  });
 });

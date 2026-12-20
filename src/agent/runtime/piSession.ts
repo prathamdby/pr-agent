@@ -23,7 +23,15 @@ import {
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
-import { AppError, errorMessage, toAppError, type AppErrorCode } from "../../errors/appError.ts";
+import {
+  AppError,
+  errorCode,
+  errorMessage,
+  toAppError,
+  type AppErrorCode,
+} from "../../errors/appError.ts";
+import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
+import { logWarn } from "../../evlog.ts";
 import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../../prompts/shared.ts";
 import {
   assertPhaseToolAllowed,
@@ -38,6 +46,7 @@ import {
 import { SESSION_TURN_RETRY_BASE_DELAY_MS, SESSION_TURN_RETRY_MAX } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import {
+  classifyProviderError,
   combineAbortSignals,
   exactUsageFromProviderUsage,
   mergeExactUsage,
@@ -56,12 +65,18 @@ import {
   specialistSharedCacheId,
   systemPromptStartsWithSpecialistPrefix,
 } from "./promptCachePolicy.ts";
-import { createSessionStreamFn, toolCallArgumentFailure } from "./sessionStream.ts";
+import {
+  classifyHttpRetryError,
+  createSessionStreamFn,
+  toolCallArgumentFailure,
+  type ProviderRetryEvent,
+} from "./sessionStream.ts";
 import { createSessionTrace } from "./sessionTrace.ts";
 import {
   ORCHESTRATOR_SESSION_PHASES,
   resolveThinkingLevel,
   toolExecutionMode,
+  type AgentSessionRole,
   type PiSession,
   type PiSessionCreateParams,
   type PiSessionSendOptions,
@@ -96,9 +111,32 @@ const TERMINAL_SUBMIT_TOOLS: ReadonlySet<string> = new Set([
 
 const SPECIALIST_REPEAT_NUDGE_AT = 3;
 const SPECIALIST_REPEAT_STOP_AT = 6;
+const TIMEOUT_WARN_RATIO = 0.75;
 
-function createSpecialistRepeatGuard() {
-  const streaks = new Map<string, { result: string; count: number; nudged: boolean }>();
+type RepeatToolEvent = {
+  readonly kind: "nudge" | "stop" | "warning";
+  readonly tool: string;
+  readonly repeatCount: number;
+  readonly threshold: number;
+  readonly stopThreshold?: number;
+};
+
+function safeToolArgsKey(args: unknown): string {
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function createRepeatToolGuard(opts: {
+  readonly enforce: boolean;
+  readonly onEvent: (event: RepeatToolEvent) => void;
+}) {
+  const streaks = new Map<
+    string,
+    { result: string; count: number; nudged: boolean; warned: boolean }
+  >();
   let pendingKeys: string[] = [];
 
   return {
@@ -117,20 +155,52 @@ function createSpecialistRepeatGuard() {
       for (const call of calls) {
         const result = textById.get(call.id);
         if (result === undefined) continue;
-        const key = `${call.name}\0${JSON.stringify(call.arguments)}`;
+        const key = `${call.name}\0${safeToolArgsKey(call.arguments)}`;
         const prior = streaks.get(key);
-        const count = prior != null && prior.result === result ? prior.count + 1 : 1;
-        const nudged = prior?.nudged === true;
-        streaks.set(key, { result, count, nudged });
-        if (!nudged && count >= SPECIALIST_REPEAT_NUDGE_AT && count < SPECIALIST_REPEAT_STOP_AT) {
-          nudgeKeys.push(key);
+        const sameStreak = prior != null && prior.result === result;
+        const count = sameStreak ? prior.count + 1 : 1;
+        const nudged = sameStreak && prior.nudged;
+        const warned = sameStreak && prior.warned;
+        let nextWarned = warned;
+        if (opts.enforce) {
+          if (!nudged && count >= SPECIALIST_REPEAT_NUDGE_AT && count < SPECIALIST_REPEAT_STOP_AT) {
+            nudgeKeys.push(key);
+            if (!warned) {
+              nextWarned = true;
+              opts.onEvent({
+                kind: "nudge",
+                tool: call.name,
+                repeatCount: count,
+                threshold: SPECIALIST_REPEAT_NUDGE_AT,
+                stopThreshold: SPECIALIST_REPEAT_STOP_AT,
+              });
+            }
+          }
+          if (count >= SPECIALIST_REPEAT_STOP_AT) {
+            stop = true;
+            opts.onEvent({
+              kind: "stop",
+              tool: call.name,
+              repeatCount: count,
+              threshold: SPECIALIST_REPEAT_STOP_AT,
+            });
+          }
+        } else if (!warned && count >= SPECIALIST_REPEAT_NUDGE_AT) {
+          nextWarned = true;
+          opts.onEvent({
+            kind: "warning",
+            tool: call.name,
+            repeatCount: count,
+            threshold: SPECIALIST_REPEAT_NUDGE_AT,
+          });
         }
-        if (count >= SPECIALIST_REPEAT_STOP_AT) stop = true;
+        streaks.set(key, { result, count, nudged, warned: nextWarned });
       }
-      pendingKeys = stop ? [] : nudgeKeys;
-      return stop ? "stop" : "continue";
+      pendingKeys = opts.enforce && !stop ? nudgeKeys : [];
+      return opts.enforce && stop ? "stop" : "continue";
     },
     takeNudges(): readonly string[] {
+      if (!opts.enforce) return [];
       const keys = pendingKeys;
       pendingKeys = [];
       for (const key of keys) {
@@ -154,7 +224,12 @@ function asToolArgs(args: unknown): Record<string, unknown> {
 function safeRecordMetric(event: Parameters<typeof recordReviewMetric>[0]) {
   try {
     recordReviewMetric(event);
-  } catch {}
+  } catch (error) {
+    logWarn("review_metric_record_failed", {
+      metricKind: event.kind,
+      message: errorMessage(error),
+    });
+  }
 }
 
 export function toCoreTools(
@@ -236,6 +311,7 @@ export function toCoreTools(
             ...(isToolFeedbackError(error) ? { feedback: true } : {}),
             durationMs: Date.now() - startedAt,
             errorMessage: errorMessage(error),
+            error,
           });
           throw error;
         }
@@ -244,20 +320,32 @@ export function toCoreTools(
   });
 }
 
+type SendActivityMeta = {
+  readonly role: AgentSessionRole;
+  readonly phase: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly checkpointId: string;
+};
+
 function createSendActivity(
   timeoutMs: number,
   sendAbort: AbortController,
   wallClockTimeoutMs?: number,
+  meta?: SendActivityMeta,
 ) {
   const idleEnabled = typeof timeoutMs === "number" && timeoutMs > 0;
   const wallEnabled = typeof wallClockTimeoutMs === "number" && wallClockTimeoutMs > 0;
   const enabled = idleEnabled || wallEnabled;
   const timers: Array<ReturnType<typeof setInterval>> = [];
   const wallTimers: Array<ReturnType<typeof setTimeout>> = [];
+  const warnTimers: Array<ReturnType<typeof setTimeout>> = [];
   let rejectOnTimeout: ((error: Error) => void) | undefined;
   let lastActivityAt = Date.now();
   const startedAt = Date.now();
   let rejectedKind: "idle" | "wall" | null = null;
+  let wallWarned = false;
+  let idleWarned = false;
   const markActivity = () => {
     lastActivityAt = Date.now();
   };
@@ -273,6 +361,12 @@ function createSendActivity(
           kind: "prompt_idle_timeout",
           message: `Provider prompt timeout: no activity for ${timeoutMs}ms`,
         });
+  const clearWarnTimer = (timer: ReturnType<typeof setTimeout> | undefined) => {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    const index = warnTimers.indexOf(timer);
+    if (index >= 0) warnTimers.splice(index, 1);
+  };
   return {
     markActivity,
     get rejected() {
@@ -289,11 +383,57 @@ function createSendActivity(
       }
       let interval: ReturnType<typeof setInterval> | undefined;
       let wallTimer: ReturnType<typeof setTimeout> | undefined;
+      let wallWarnTimer: ReturnType<typeof setTimeout> | undefined;
+      let idleWarnTimer: ReturnType<typeof setTimeout> | undefined;
+      const scheduleIdleWarn = () => {
+        if (!idleEnabled || idleWarned || rejectedKind !== null) return;
+        const warnAt = Math.max(1, Math.floor(timeoutMs * TIMEOUT_WARN_RATIO));
+        const delayMs = Math.max(0, warnAt - (Date.now() - lastActivityAt));
+        clearWarnTimer(idleWarnTimer);
+        idleWarnTimer = setTimeout(() => {
+          clearWarnTimer(idleWarnTimer);
+          idleWarnTimer = undefined;
+          if (rejectedKind !== null || idleWarned) return;
+          const idleElapsed = Date.now() - lastActivityAt;
+          if (idleElapsed >= warnAt) {
+            idleWarned = true;
+            logWarn("pi_session_timeout_approaching", {
+              kind: "idle",
+              elapsedMs: idleElapsed,
+              timeoutMs,
+              remainingMs: Math.max(0, timeoutMs - idleElapsed),
+              ...meta,
+            });
+            return;
+          }
+          scheduleIdleWarn();
+        }, delayMs);
+        warnTimers.push(idleWarnTimer);
+      };
       const watchdog = new Promise<never>((_, reject) => {
         rejectOnTimeout = reject;
         markActivity();
         if (wallEnabled) {
           const remainingWallMs = Math.max(0, wallClockTimeoutMs - (Date.now() - startedAt));
+          if (!wallWarned) {
+            const wallWarnAt = Math.max(1, Math.floor(wallClockTimeoutMs * TIMEOUT_WARN_RATIO));
+            const wallWarnDelayMs = Math.max(0, wallWarnAt - (Date.now() - startedAt));
+            wallWarnTimer = setTimeout(() => {
+              clearWarnTimer(wallWarnTimer);
+              wallWarnTimer = undefined;
+              if (rejectedKind !== null || wallWarned) return;
+              wallWarned = true;
+              const elapsedMs = Date.now() - startedAt;
+              logWarn("pi_session_timeout_approaching", {
+                kind: "wall_clock",
+                elapsedMs,
+                timeoutMs: wallClockTimeoutMs,
+                remainingMs: Math.max(0, wallClockTimeoutMs - elapsedMs),
+                ...meta,
+              });
+            }, wallWarnDelayMs);
+            warnTimers.push(wallWarnTimer);
+          }
           wallTimer = setTimeout(() => {
             if (rejectedKind === null) {
               rejectedKind = "wall";
@@ -304,6 +444,7 @@ function createSendActivity(
           wallTimers.push(wallTimer);
         }
         if (idleEnabled) {
+          scheduleIdleWarn();
           interval = setInterval(
             () => {
               if (Date.now() - lastActivityAt >= timeoutMs && rejectedKind === null) {
@@ -320,6 +461,8 @@ function createSendActivity(
       try {
         await Promise.race([work, watchdog]);
       } finally {
+        clearWarnTimer(wallWarnTimer);
+        clearWarnTimer(idleWarnTimer);
         if (interval !== undefined) {
           clearInterval(interval);
           const index = timers.indexOf(interval);
@@ -337,6 +480,8 @@ function createSendActivity(
       timers.length = 0;
       for (const timer of wallTimers) clearTimeout(timer);
       wallTimers.length = 0;
+      for (const timer of warnTimers) clearTimeout(timer);
+      warnTimers.length = 0;
     },
   };
 }
@@ -481,6 +626,26 @@ function absorbProducedMessages(
   }
 }
 
+const RETRY_HTTP_STATUS_RE = /\b(408|409|429|500|502|503|504|520|524|525|529)\b/;
+
+function classifyTurnRetryError(message: string): {
+  readonly errorKind: string;
+  readonly httpStatus?: number;
+} {
+  const statusMatch = RETRY_HTTP_STATUS_RE.exec(message);
+  const httpStatus = statusMatch ? Number(statusMatch[1]) : undefined;
+  const providerKind = classifyProviderError(
+    new AppError({ domain: "provider", kind: "request_failed", message }),
+  );
+  const errorKind =
+    providerKind !== "unknown"
+      ? providerKind
+      : httpStatus !== undefined
+        ? classifyHttpRetryError(httpStatus)
+        : "provider_error";
+  return httpStatus !== undefined ? { errorKind, httpStatus } : { errorKind };
+}
+
 async function runSessionTurn(
   prompt: string,
   rt: {
@@ -492,7 +657,7 @@ async function runSessionTurn(
     readonly activity: ReturnType<typeof createSendActivity>;
     readonly compaction: ReturnType<typeof createSessionCompaction>;
     readonly shouldContinue: () => boolean;
-    readonly onRetry: (attempt: number) => void;
+    readonly onRetry: (event: ProviderRetryEvent) => void;
   },
 ): Promise<{ loopError: unknown }> {
   const messages = rt.context.messages;
@@ -552,9 +717,18 @@ async function runSessionTurn(
     }
     dropTrailingErrorAssistant(messages);
     turnRetries += 1;
-    rt.onRetry(turnRetries);
+    const delayMs = SESSION_TURN_RETRY_BASE_DELAY_MS * 2 ** (turnRetries - 1);
+    const classified = classifyTurnRetryError(assistant.errorMessage ?? "");
+    rt.onRetry({
+      attempt: turnRetries,
+      errorKind: classified.errorKind,
+      ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
+      delayMs,
+      backoffMs: delayMs,
+      reason: classified.errorKind,
+    });
     try {
-      await sleepForRetry(SESSION_TURN_RETRY_BASE_DELAY_MS * 2 ** (turnRetries - 1), rt.signal);
+      await sleepForRetry(delayMs, rt.signal);
       await rt.activity.run(continueLoop());
       loopError = undefined;
     } catch (error) {
@@ -613,7 +787,12 @@ function releaseSessionCacheId(sessionCacheId: string): void {
   activeSessionCacheIds.delete(sessionCacheId);
   try {
     cleanupSessionResources(sessionCacheId);
-  } catch {}
+  } catch (error) {
+    logWarn("pi_session_cache_cleanup_failed", {
+      sessionCacheId,
+      message: errorMessage(error),
+    });
+  }
 }
 
 export async function createPiSession(params: PiSessionCreateParams): Promise<PiSession> {
@@ -629,14 +808,20 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           ...(generationId != null ? { generationId } : {}),
           ...(params.specialistId != null ? { specialistId: params.specialistId } : {}),
         });
-      } catch {}
+      } catch (error) {
+        logWarn("pi_session_event_sink_failed", {
+          role: params.role,
+          eventKind: event.kind,
+          message: errorMessage(error),
+        });
+      }
     });
   const emitSession = emitForGeneration();
   const sessionAbort = new AbortController();
   const sessionMessages: AgentMessage[] = [
     { role: "system", content: params.systemPrompt, timestamp: Date.now() },
   ];
-  const repeatGuard = params.role === "specialist" ? createSpecialistRepeatGuard() : undefined;
+  const isSpecialist = params.role === "specialist";
   const cacheIdentity = cacheIdentityFromAssignment(
     params.role,
     params.primary,
@@ -663,12 +848,38 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     });
   }
 
+  const repeatGuard = createRepeatToolGuard({
+    enforce: isSpecialist,
+    onEvent: (event) => {
+      const eventName =
+        event.kind === "nudge"
+          ? "agent_repeat_tool_call_nudge"
+          : event.kind === "stop"
+            ? "agent_repeat_tool_call_stop"
+            : "agent_repeat_tool_call_warning";
+      logWarn(eventName, {
+        role: params.role,
+        tool: event.tool,
+        repeatCount: event.repeatCount,
+        threshold: event.threshold,
+        ...(event.stopThreshold !== undefined ? { stopThreshold: event.stopThreshold } : {}),
+        enforced: isSpecialist,
+        provider: model.provider,
+        model: model.id,
+      });
+    },
+  });
+
+  let activeRetryHandler: ((event: ProviderRetryEvent) => void) | undefined;
   const { streamFn, getAttempts } = createSessionStreamFn(models, {
     cacheRetention: params.promptCachePolicy.retention,
     sessionId: sessionCacheId,
     timeoutMs: params.cfg.provider.promptTimeoutMs,
     maxRetries: params.cfg.provider.retryMax,
     maxRetryDelayMs: params.cfg.provider.maxRetryDelayMs,
+    onRetry: (event) => {
+      activeRetryHandler?.(event);
+    },
     ...(sessionRecordsPromptCacheBreak(params.role)
       ? {
           recordCacheBreak: (observed) => {
@@ -734,7 +945,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         params.hostSignal,
       ]);
       const phaseRef = { current: opts.phase };
-      const turnFlags = { protocolInvalid: false, refused: false };
+      const turnFlags = { protocolInvalid: false, refused: false, repeatStopped: false };
       const isSessionAborted = () => abortPromise != null;
       const budget = createTurnToolBudget(opts);
       let finalText = "";
@@ -744,7 +955,26 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         opts.deadlineMs ?? params.cfg.provider.promptTimeoutMs,
         sendAbort,
         opts.wallClockTimeoutMs,
+        {
+          role: params.role,
+          phase: opts.phase,
+          provider: model.provider,
+          model: model.id,
+          checkpointId: opts.checkpointId,
+        },
       );
+      const emitRetryEvent = (event: ProviderRetryEvent) => {
+        emit({
+          kind: "retry",
+          role: params.role,
+          checkpointId: opts.checkpointId,
+          provider: model.provider,
+          model: model.id,
+          attempt: event.attempt,
+          reason: event.errorKind,
+        });
+      };
+      activeRetryHandler = emitRetryEvent;
       const compaction = createSessionCompaction(params.compactionPolicy, {
         model,
         streamFn,
@@ -791,7 +1021,15 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             const auth = await models.getAuth(provider);
             trace.addSecret(auth?.auth.apiKey);
             return auth?.auth.apiKey;
-          } catch {
+          } catch (error) {
+            logWarn("pi_session_auth_lookup_failed", {
+              role: params.role,
+              provider,
+              model: model.id,
+              errorName: error instanceof Error ? error.name : undefined,
+              errorCode: errorCode(error),
+              message: errorMessage(error),
+            });
             return undefined;
           }
         },
@@ -806,7 +1044,6 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         ...(thinking === "off" ? {} : { reasoning: thinking }),
         finishTurn: async (turn) => {
           const budgetDecision = await budget.finishTurn(turn);
-          if (!repeatGuard) return budgetDecision ?? undefined;
           const calls = turn.message.content.flatMap((part) =>
             part.type === "toolCall"
               ? [{ id: part.id, name: part.name, arguments: part.arguments }]
@@ -821,9 +1058,13 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             calls,
             results,
           );
-          return action === "stop" ? { action: "end" } : (budgetDecision ?? undefined);
+          if (action === "stop") {
+            turnFlags.repeatStopped = true;
+            return { action: "end" };
+          }
+          return budgetDecision ?? undefined;
         },
-        ...(compaction.prepareNextTurn || repeatGuard || reservedTools !== tools
+        ...(compaction.prepareNextTurn || isSpecialist || reservedTools !== tools
           ? {
               prepareNextTurn: async (
                 turn: Parameters<NonNullable<AgentLoopConfig["prepareNextTurn"]>>[0],
@@ -835,7 +1076,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
                   nextContext.tools === nextTools
                     ? prepared
                     : { ...prepared, context: { ...nextContext, tools: nextTools } };
-                const nudges = repeatGuard?.takeNudges() ?? [];
+                const nudges = isSpecialist ? repeatGuard.takeNudges() : [];
                 if (nudges.length === 0) return next;
                 const messages: AgentMessage[] = nudges.map((content) => ({
                   role: "user",
@@ -958,17 +1199,23 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             !isSessionAborted() &&
             !activity.rejected &&
             !turnFlags.protocolInvalid &&
-            !budget.stopped,
-          onRetry: (attempt) => {
-            emit({
-              kind: "retry",
+            !budget.stopped &&
+            !turnFlags.repeatStopped,
+          onRetry: (event) => {
+            logWarn("pi_session_provider_retry", {
+              layer: "turn",
               role: params.role,
-              checkpointId: opts.checkpointId,
+              phase: opts.phase,
               provider: model.provider,
               model: model.id,
-              attempt,
-              reason: "provider",
+              attempt: event.attempt,
+              maxRetries: SESSION_TURN_RETRY_MAX,
+              errorKind: event.errorKind,
+              ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
+              delayMs: event.delayMs,
+              backoffMs: event.backoffMs,
             });
+            emitRetryEvent(event);
           },
         });
 
@@ -987,7 +1234,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             message: "Duplicate tool call id in one assistant message",
           });
         }
-        if (loopSignal.aborted && !budget.stopped) {
+        if (loopSignal.aborted && !budget.stopped && !turnFlags.repeatStopped) {
           throw new AppError({
             domain: "agent",
             kind: "session_aborted",
@@ -1001,14 +1248,16 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             message: "Provider declined the request (stop_reason: refusal)",
           });
         }
-        if (terminalProviderError !== undefined && !budget.stopped) throw terminalProviderError;
-        if (loopError !== undefined && !budget.stopped) {
+        if (terminalProviderError !== undefined && !budget.stopped && !turnFlags.repeatStopped) {
+          throw terminalProviderError;
+        }
+        if (loopError !== undefined && !budget.stopped && !turnFlags.repeatStopped) {
           throw toAppError(loopError, { domain: "provider", kind: "request_failed" });
         }
         const promptMeta = promptMetadataFromText(prompt);
         const durationMs = Date.now() - sendStartedAt;
         let end: TurnEnd = "completed";
-        if (budget.stopped) end = "tool_budget";
+        if (budget.stopped || turnFlags.repeatStopped) end = "tool_budget";
         else if (lastAssistant(sessionMessages)?.stopReason === "length") end = "output_limit";
         traceSpanId = trace.endSend(end);
         emit({
@@ -1027,12 +1276,23 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           ? { text: finalText, end, prompt: promptMeta, usage: aggregatedUsage }
           : { text: finalText, end, prompt: promptMeta };
       } catch (error) {
+        const classified = classifyFailure(error, {
+          phase: opts.phase,
+          provider: model.provider,
+          model: model.id,
+        });
         traceSpanId = trace.endSend(
           "failed",
           error instanceof AppError ? error.code : "runtime.session_send_failed",
           error instanceof Error ? error.message : undefined,
         );
         const durationMs = Date.now() - sendStartedAt;
+        logWarn("pi_session_send_failed", {
+          ...classifiedFailureLogFields(classified),
+          role: params.role,
+          checkpointId: opts.checkpointId,
+          durationMs,
+        });
         emit({
           kind: "failure",
           role: params.role,
@@ -1045,11 +1305,14 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             error instanceof AppError
               ? error.code
               : ("runtime.session_send_failed" satisfies AppErrorCode),
+          failureDomain: classified.failureDomain,
+          errorKind: classified.errorKind,
           durationMs,
           ...usagePayload(aggregatedUsage),
         });
         throw error;
       } finally {
+        activeRetryHandler = undefined;
         safeRecordMetric({ kind: "session_send_span", sendMs: Date.now() - sendStartedAt });
         activity.dispose();
       }

@@ -4,6 +4,7 @@ import {
   classifyGithubError,
   githubRequestPath,
   isDuplicateCheckRunCreationError,
+  isGithubRateLimitError,
   isSelfPullRequestReviewEventRejection,
   looksLikeGithubError,
 } from "../src/github/githubErrors.ts";
@@ -130,6 +131,51 @@ describe("classifyGithubError", () => {
     expect(
       classifyGithubError(Object.assign(new Error("API rate limit exceeded"), { status: 403 })),
     ).toBe("rate_limit");
+    expect(
+      isGithubRateLimitError(Object.assign(new Error("Too many requests"), { status: 429 })),
+    ).toBe(true);
+  });
+
+  it("distinguishes secondary rate limits from primary rate limits", () => {
+    const secondary = Object.assign(new Error("You have exceeded a secondary rate limit"), {
+      status: 403,
+    });
+    expect(classifyGithubError(secondary)).toBe("secondary_rate_limit");
+    expect(isGithubRateLimitError(secondary)).toBe(true);
+    expect(
+      classifyGithubError(Object.assign(new Error("Abuse detection mechanism"), { status: 403 })),
+    ).toBe("secondary_rate_limit");
+    expect(isGithubRateLimitError(Object.assign(new Error("Not Found"), { status: 404 }))).toBe(
+      false,
+    );
+  });
+
+  it("classifies HTTP 5xx responses as server_error", () => {
+    for (const status of [500, 502, 503, 504]) {
+      expect(classifyGithubError(Object.assign(new Error("Upstream failure"), { status }))).toBe(
+        "server_error",
+      );
+    }
+    expect(classifyGithubError(new Error("502 Bad Gateway"))).toBe("server_error");
+  });
+
+  it("classifies timeout and network transport errors as non-unknown", () => {
+    expect(
+      classifyGithubError(Object.assign(new Error("connect failed"), { code: "ETIMEDOUT" })),
+    ).toBe("timeout");
+    const abortError = new Error("The operation was aborted");
+    abortError.name = "AbortError";
+    expect(classifyGithubError(abortError)).toBe("timeout");
+    expect(
+      classifyGithubError(Object.assign(new Error("read failed"), { code: "ECONNRESET" })),
+    ).toBe("network");
+    expect(
+      classifyGithubError(Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" })),
+    ).toBe("network");
+    expect(
+      classifyGithubError(Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" })),
+    ).toBe("network");
+    expect(classifyGithubError(new TypeError("fetch failed"))).toBe("network");
   });
 
   it("returns unknown for unclassified errors", () => {

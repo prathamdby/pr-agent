@@ -139,14 +139,30 @@ export function bossConstructorOptions(cfg: BossConfig): ConstructorOptions {
   };
 }
 
+const PG_BOSS_EVENT_GATE_MAX_KEYS = 256;
+
 export function createPgBossEventGate(
   windowMs: number,
+  maxKeys = PG_BOSS_EVENT_GATE_MAX_KEYS,
 ): (key: string, now?: number) => number | null {
   const windows = new Map<string, { windowStart: number; repeats: number }>();
+  const capacity = Math.max(1, maxKeys);
   return (key, now = Date.now()) => {
     const window = windows.get(key);
     if (window == null || now - window.windowStart >= windowMs) {
       const previousRepeats = window?.repeats ?? 0;
+      if (window != null) {
+        windows.delete(key);
+      } else if (windows.size >= capacity) {
+        for (const [entryKey, entry] of windows) {
+          if (now - entry.windowStart >= windowMs) windows.delete(entryKey);
+        }
+        while (windows.size >= capacity) {
+          const oldestKey = windows.keys().next().value;
+          if (oldestKey === undefined) break;
+          windows.delete(oldestKey);
+        }
+      }
       windows.set(key, { windowStart: now, repeats: 0 });
       return previousRepeats;
     }
@@ -163,19 +179,37 @@ export async function createStartedBoss(cfg: BossConfig): Promise<PgBoss> {
   const boss = new PgBoss(bossConstructorOptions(cfg));
   const eventGate = createPgBossEventGate(PG_BOSS_EVENT_LOG_WINDOW_MS);
   boss.on("error", (error) => {
+    const code = errorCode(error);
     const suppressedRepeats = eventGate(pgBossEventKey(error));
     if (suppressedRepeats == null) return;
-    logError("pg_boss_error", { message: error.message, suppressedRepeats });
+    logError("pg_boss_error", {
+      message: error.message,
+      ...(code != null ? { errorCode: code } : {}),
+      suppressedRepeats,
+    });
   });
   boss.on("warning", (warning) => {
+    const code = errorCode(warning);
     const suppressedRepeats = eventGate(pgBossEventKey(warning));
     if (suppressedRepeats == null) return;
-    logWarn("pg_boss_warning", { message: warning.message, suppressedRepeats });
+    logWarn("pg_boss_warning", {
+      message: warning.message,
+      ...(code != null ? { errorCode: code } : {}),
+      suppressedRepeats,
+    });
   });
   try {
     await boss.start();
   } catch (error) {
-    await boss.stop({ close: true, graceful: false, timeout: 1_000 }).catch(() => undefined);
+    await boss
+      .stop({ close: true, graceful: false, timeout: 1_000 })
+      .catch((stopError: unknown) => {
+        const code = errorCode(stopError);
+        logWarn("pg_boss_stop_after_start_failure_failed", {
+          message: errorMessage(stopError),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+      });
     throw error;
   }
   return boss;

@@ -1,5 +1,8 @@
+import { errorCode } from "../errors/appError.ts";
 import { posthogSafePhase, type ClassifiedFailure } from "../errors/classifiedFailure.ts";
+import { logWarn } from "../evlog.ts";
 import type { ReviewRunMetricsSnapshot } from "../review/run/reviewRunMetrics.ts";
+import { sanitizeTelemetryString } from "../security/redact.ts";
 import { MAX_LOG_MESSAGE_LEN } from "../settings/index.ts";
 import { captureEvent } from "./index.ts";
 
@@ -61,6 +64,7 @@ type PublishedCompletion = { readonly outcome: "published" };
 type DurableDegradedCompletion = {
   readonly outcome: "degraded";
   readonly durableDegradation: string;
+  readonly durableDegradations?: readonly string[];
 };
 
 export type ReviewProfileFields = {
@@ -106,7 +110,11 @@ export type WorkCompletion =
     } & ReviewProfileFields &
       (
         | PublishedCompletion
-        | { readonly outcome: "degraded"; readonly degradedReason: DegradedReason }
+        | {
+            readonly outcome: "degraded";
+            readonly degradedReason: DegradedReason;
+            readonly degradedReasons?: readonly DegradedReason[];
+          }
         | { readonly outcome: "superseded" }
         | { readonly outcome: "lightweight" }
         | { readonly outcome: "failed"; readonly failure: WorkFailureReason }
@@ -170,19 +178,28 @@ function failureProps(failure: WorkFailureReason) {
   });
 }
 
+export function degradedReasonsFromReviewFlags(input: {
+  readonly publishAttempts: number;
+  readonly snapshot?: ReviewRunMetricsSnapshot | null;
+}): readonly DegradedReason[] {
+  const reasons: DegradedReason[] = [];
+  if (input.publishAttempts > 0) reasons.push("publish_retry");
+  const s = input.snapshot;
+  if (s) {
+    if (s.judgmentDegraded) reasons.push("judgment_degraded");
+    if (s.briefFallback) reasons.push("brief_fallback");
+    if (s.rateLimitCircuitOpened) reasons.push("rate_limit_circuit");
+    if (s.validationFailureCount > 0) reasons.push("validation_failure");
+    if (s.toolCallErrors > 0) reasons.push("tool_call_error");
+  }
+  return reasons;
+}
+
 export function degradedReasonFromReviewFlags(input: {
   readonly publishAttempts: number;
   readonly snapshot?: ReviewRunMetricsSnapshot | null;
 }): DegradedReason | null {
-  if (input.publishAttempts > 0) return "publish_retry";
-  const s = input.snapshot;
-  if (!s) return null;
-  if (s.judgmentDegraded) return "judgment_degraded";
-  if (s.briefFallback) return "brief_fallback";
-  if (s.rateLimitCircuitOpened) return "rate_limit_circuit";
-  if (s.validationFailureCount > 0) return "validation_failure";
-  if (s.toolCallErrors > 0) return "tool_call_error";
-  return null;
+  return degradedReasonsFromReviewFlags(input)[0] ?? null;
 }
 
 export function reviewWorkOutcome(input: {
@@ -250,6 +267,34 @@ function completionProps(c: WorkCompletion) {
   }
 }
 
+function uniqueNonEmpty(values: readonly string[]): readonly string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    if (value.length > 0 && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
+function resolveDegradedReasons(
+  outcome: WorkCompletedOutcome | "cancelled",
+  completion: WorkCompletion,
+  ciUnavailable: boolean,
+): readonly string[] {
+  if (ciUnavailable) return ["ci_unavailable"];
+  if (outcome !== "degraded") return [];
+  if (completion.kind === "review-profile" && completion.outcome === "degraded") {
+    return completion.degradedReasons != null && completion.degradedReasons.length > 0
+      ? uniqueNonEmpty([completion.degradedReason, ...completion.degradedReasons])
+      : [completion.degradedReason];
+  }
+  if ("durableDegradation" in completion) {
+    const extra = completion.durableDegradations ?? [];
+    const combined = uniqueNonEmpty([completion.durableDegradation, ...extra]);
+    return combined.length > 0 ? combined : ["durable_degradation"];
+  }
+  return ["durable_degradation"];
+}
+
 export function recordWorkCompleted(input: RecordWorkCompletedInput) {
   const { item, completion, ci } = input;
   const profile = completion.kind === "review-profile" ? completion : undefined;
@@ -259,56 +304,49 @@ export function recordWorkCompleted(input: RecordWorkCompletedInput) {
       : completion.kind === "cancelled" || completion.kind === "superseded"
         ? completion.kind
         : completion.outcome;
-  const degradedReason =
-    outcome !== "degraded"
-      ? undefined
-      : profile?.outcome === "degraded"
-        ? profile.degradedReason
-        : "durable_degradation";
   const ciUnavailable = profile?.outcome === "published" && ci?.unavailableReason != null;
-  const effectiveDegraded = ciUnavailable ? "ci_unavailable" : degradedReason;
+  const degradedReasons = resolveDegradedReasons(outcome, completion, ciUnavailable);
+  const effectiveDegraded = degradedReasons[0];
   const failure =
     completion.kind === "failure"
       ? completion.failure
       : profile != null && profile.outcome === "failed"
         ? profile.failure
         : undefined;
-  captureEvent({
-    distinctId: installationDistinctId(item.installationId),
-    event: "work completed",
-    properties: {
-      work_item_id: item.id,
-      work_type: input.workType,
-      outcome: ciUnavailable ? "degraded" : outcome,
-      reason:
-        completion.kind === "cancelled" || completion.kind === "superseded"
-          ? completion.reason
-          : (effectiveDegraded ?? failure?.errorKind ?? outcome),
-      duration_ms: profile?.durationMs ?? input.durationMs,
-      attempt_count: profile?.attemptCount ?? input.attemptCount,
-      owner: item.owner,
-      repo: item.repo,
-      pr_number: item.prNumber,
-      head_sha: item.headSha,
-      publish_attempts: profile?.publish.publishAttempts ?? 0,
-      publish_step_count: profile?.publish.publishStepCount ?? 0,
-      ...completionProps(completion),
-      ...(ci != null
-        ? definedProps({
-            ci_rollup: ci.rollup,
-            ci_failing_count: ci.failingCount,
-            ci_authored: ci.authored,
-            ci_unavailable_reason: ci.unavailableReason,
-          })
-        : {}),
-      ...(effectiveDegraded != null ? { degraded_reason: effectiveDegraded } : {}),
-      ...("durableDegradation" in completion
-        ? { durable_degradation: completion.durableDegradation }
-        : {}),
-      ...(failure != null ? failureProps(failure) : {}),
-      ...input.workspaceCheckout,
-    },
-  });
+  safeCapture(installationDistinctId(item.installationId), "work completed", () => ({
+    work_item_id: item.id,
+    work_type: input.workType,
+    outcome: ciUnavailable ? "degraded" : outcome,
+    reason:
+      completion.kind === "cancelled" || completion.kind === "superseded"
+        ? completion.reason
+        : (effectiveDegraded ?? failure?.errorKind ?? outcome),
+    duration_ms: profile?.durationMs ?? input.durationMs,
+    attempt_count: profile?.attemptCount ?? input.attemptCount,
+    owner: item.owner,
+    repo: item.repo,
+    pr_number: item.prNumber,
+    head_sha: item.headSha,
+    publish_attempts: profile?.publish.publishAttempts ?? 0,
+    publish_step_count: profile?.publish.publishStepCount ?? 0,
+    ...completionProps(completion),
+    ...(ci != null
+      ? definedProps({
+          ci_rollup: ci.rollup,
+          ci_failing_count: ci.failingCount,
+          ci_authored: ci.authored,
+          ci_unavailable_reason: ci.unavailableReason,
+        })
+      : {}),
+    ...(effectiveDegraded != null
+      ? { degraded_reason: effectiveDegraded, degraded_reasons: [...degradedReasons] }
+      : {}),
+    ...("durableDegradation" in completion
+      ? { durable_degradation: completion.durableDegradation }
+      : {}),
+    ...(failure != null ? failureProps(failure) : {}),
+    ...input.workspaceCheckout,
+  }));
 }
 
 export type WebhookOutcome = "accepted" | "duplicate" | "rejected";
@@ -321,27 +359,35 @@ export type WebhookReceived = {
 };
 
 export function captureWebhookReceived(input: WebhookReceived) {
-  captureEvent({
-    distinctId: "server",
-    event: "webhook received",
-    properties: definedProps({
+  safeCapture("server", "webhook received", () =>
+    definedProps({
       github_event: input.githubEvent,
       delivery: input.delivery,
       elapsed_ms: input.elapsedMs,
       outcome: input.outcome,
       reason: input.reason,
     }),
-  });
+  );
 }
 
 function safeCapture(
   distinctId: AnalyticsDistinctId,
   event: string,
-  properties: Record<string, unknown>,
+  buildProperties: () => Record<string, unknown>,
 ) {
   try {
-    captureEvent({ distinctId, event, properties });
-  } catch {}
+    captureEvent({ distinctId, event, properties: buildProperties() });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = errorCode(error);
+    try {
+      logWarn("analytics_capture_failed", {
+        analyticsEvent: event,
+        errorMessage: sanitizeTelemetryString(message),
+        ...(code !== undefined ? { errorCode: code } : {}),
+      });
+    } catch {}
+  }
 }
 
 export type WorkItemRetried = WorkIdentity & {
@@ -354,7 +400,7 @@ export type WorkItemRetried = WorkIdentity & {
 };
 
 export function captureWorkRetried(input: WorkItemRetried) {
-  safeCapture(installationDistinctId(input.installationId), "work item retried", {
+  safeCapture(installationDistinctId(input.installationId), "work item retried", () => ({
     work_item_id: input.workItemId,
     work_type: input.workType,
     owner: input.owner,
@@ -367,7 +413,7 @@ export function captureWorkRetried(input: WorkItemRetried) {
     escalation_kinds: [...input.escalationKinds],
     ...failureProps(input.failure),
     ...input.workspaceCheckout,
-  });
+  }));
 }
 
 export type WorkExecutionStopReason =
@@ -384,7 +430,7 @@ export function captureWorkExecutionStopped(
     readonly leaseEpoch: number | null;
   },
 ) {
-  safeCapture(installationDistinctId(input.installationId), "work execution stopped", {
+  safeCapture(installationDistinctId(input.installationId), "work execution stopped", () => ({
     work_item_id: input.workItemId,
     work_type: input.workType,
     execution_id: input.executionId,
@@ -395,7 +441,7 @@ export function captureWorkExecutionStopped(
     repo: input.repo,
     pr_number: input.prNumber,
     head_sha: input.headSha,
-  });
+  }));
 }
 
 export function captureWorkTerminal(
@@ -410,7 +456,7 @@ export function captureWorkTerminal(
   safeCapture(
     installationDistinctId(input.installationId),
     input.outcome === "cancelled" ? "work item cancelled" : "work item superseded",
-    {
+    () => ({
       work_item_id: input.workItemId,
       work_type: input.workType,
       outcome: input.outcome,
@@ -422,7 +468,7 @@ export function captureWorkTerminal(
       repo: input.repo,
       pr_number: input.prNumber,
       head_sha: input.headSha,
-    },
+    }),
   );
 }
 
@@ -438,16 +484,12 @@ export type CiStateChanged = {
 
 export function captureCiStateChanged(input: CiStateChanged) {
   if (input.fromRollup === input.toRollup) return;
-  captureEvent({
-    distinctId: installationDistinctId(input.installationId),
-    event: "ci state changed",
-    properties: {
-      owner: input.owner,
-      repo: input.repo,
-      head_sha: input.headSha,
-      from_rollup: input.fromRollup,
-      to_rollup: input.toRollup,
-      version: input.version,
-    },
-  });
+  safeCapture(installationDistinctId(input.installationId), "ci state changed", () => ({
+    owner: input.owner,
+    repo: input.repo,
+    head_sha: input.headSha,
+    from_rollup: input.fromRollup,
+    to_rollup: input.toRollup,
+    version: input.version,
+  }));
 }

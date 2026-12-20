@@ -10,6 +10,7 @@ import { createPgPool } from "../db/postgres.ts";
 import { retryTransientConnect } from "../db/transientConnect.ts";
 import { shutdownAnalytics } from "../analytics/index.ts";
 import { initTraces } from "../traces/recorder.ts";
+import { errorCode, errorMessage } from "../errors/appError.ts";
 import { logWarn, type RequestLogger } from "../evlog.ts";
 import { createStartedBoss, ensureAgentQueues, stopBoss } from "./boss.ts";
 import { createExecutionTracker, type ExecutionTracker } from "./executionTracker.ts";
@@ -41,7 +42,13 @@ export function makeAgentWorkScheduler(
           }),
         ]);
         return true;
-      } catch {
+      } catch (error) {
+        const code = errorCode(error);
+        logWarn("web_readiness_postgres_failed", {
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+          timeoutMs: HEALTH_DB_PING_TIMEOUT_MS,
+        });
         return false;
       } finally {
         if (timer !== undefined) clearTimeout(timer);
@@ -77,7 +84,13 @@ export async function openAgentWorkPool(cfg: Config): Promise<AgentWorkPoolHandl
   try {
     await retryTransientConnect(() => runMigrations(pool));
   } catch (error) {
-    await pool.end().catch(() => undefined);
+    await pool.end().catch((closeError: unknown) => {
+      const code = errorCode(closeError);
+      logWarn("agent_work_pool_close_failed", {
+        message: errorMessage(closeError),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    });
     throw error;
   }
   return {
@@ -95,7 +108,15 @@ export async function openAgentWorkBoss(
   try {
     await ensureAgentQueues(boss, cfg, pool);
   } catch (error) {
-    await stopBoss(boss, cfg.queue.shutdownDrainTimeoutSeconds * 1000).catch(() => undefined);
+    await stopBoss(boss, cfg.queue.shutdownDrainTimeoutSeconds * 1000).catch(
+      (closeError: unknown) => {
+        const code = errorCode(closeError);
+        logWarn("agent_work_boss_stop_failed", {
+          message: errorMessage(closeError),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+      },
+    );
     throw error;
   }
   return {
@@ -113,13 +134,25 @@ export async function openAgentWorkScheduler(cfg: Config): Promise<AgentWorkSche
   try {
     bossHandle = await openAgentWorkBoss(cfg, poolHandle.pool);
   } catch (error) {
-    await poolHandle.close().catch(() => undefined);
+    await poolHandle.close().catch((closeError: unknown) => {
+      const code = errorCode(closeError);
+      logWarn("agent_work_pool_close_failed", {
+        message: errorMessage(closeError),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    });
     throw error;
   }
   return {
     scheduler: makeAgentWorkScheduler(poolHandle.pool, bossHandle.boss, cfg),
     close: async () => {
-      await bossHandle.close().catch(() => undefined);
+      await bossHandle.close().catch((closeError: unknown) => {
+        const code = errorCode(closeError);
+        logWarn("agent_work_boss_close_failed", {
+          message: errorMessage(closeError),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+      });
       await poolHandle.close();
     },
   };
@@ -135,7 +168,13 @@ export async function openAgentWorkWorkerResources(
   try {
     bossHandle = await openAgentWorkBoss(cfg, poolHandle.pool, { shutdownAnalytics: false });
   } catch (error) {
-    await poolHandle.close().catch(() => undefined);
+    await poolHandle.close().catch((closeError: unknown) => {
+      const code = errorCode(closeError);
+      logWarn("agent_work_pool_close_failed", {
+        message: errorMessage(closeError),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    });
     throw error;
   }
   const executions = createExecutionTracker();

@@ -12,13 +12,27 @@ const MAX_DEPTH = 32;
 const NUL = String.fromCharCode(0);
 const MIN_SECRET_MATCH_LEN = 6;
 const SENSITIVE_KEY_CACHE_LIMIT = 2_048;
-const PARTIAL_PRIVATE_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*$/g;
-const TRACE_CREDENTIAL_RE =
-  /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----|(?:ghs_[A-Za-z0-9._-]+|gh[phorsu]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|npm_[A-Za-z0-9]{36}|sk_(?:live|test)_[A-Za-z0-9]+|sk-[A-Za-z0-9_-]+|xox(?:[a-z]-|e\.)[A-Za-z0-9.-]+|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@/gi;
-const BOT_SECRET_PRECHECK_RE = new RegExp(
-  BOT_SECRET_PATTERNS.map((pattern) => `(?:${pattern.source})`).join("|"),
+const PARTIAL_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
+  /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\b(?:mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/gi,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+];
+const OUTBOUND_SECRET_PATTERNS: readonly RegExp[] = [
+  ...BOT_SECRET_PATTERNS,
+  ...EXTRA_SECRET_PATTERNS,
+  PARTIAL_PRIVATE_KEY_RE,
+];
+const OUTBOUND_SECRET_PRECHECK_RE = new RegExp(
+  OUTBOUND_SECRET_PATTERNS.map((pattern) => `(?:${pattern.source})`).join("|"),
   "i",
 );
+
+let defaultRedactPii = false;
+
+export function setDefaultPiiRedaction(enabled: boolean) {
+  defaultRedactPii = enabled;
+}
 
 const CREDIT_CARD_RE = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g;
 const CREDIT_CARD_HINT_RE = /\d{4}[\s-]?\d{4}/;
@@ -101,9 +115,9 @@ function setProp(target: Record<string, unknown>, key: string, value: unknown) {
 }
 
 export function redactOutboundSecrets(text: string): string {
-  if (text.length < MIN_SECRET_MATCH_LEN || !BOT_SECRET_PRECHECK_RE.test(text)) return text;
+  if (text.length < MIN_SECRET_MATCH_LEN || !OUTBOUND_SECRET_PRECHECK_RE.test(text)) return text;
   let out = text;
-  for (const pattern of BOT_SECRET_PATTERNS) {
+  for (const pattern of OUTBOUND_SECRET_PATTERNS) {
     out = out.replace(pattern, "[redacted]");
   }
   return out;
@@ -147,17 +161,19 @@ export function redactPii(text: string): string {
   return out;
 }
 
-function redactString(text: string, includePii: boolean): string {
-  const noSecrets = redactOutboundSecrets(text);
+function applyStringRedaction(
+  text: string,
+  includePii: boolean,
+  custom?: (text: string) => string,
+): string {
+  const noSecrets = custom ? redactOutboundSecrets(custom(text)) : redactOutboundSecrets(text);
   return includePii ? redactPii(noSecrets) : noSecrets;
 }
 
 export function sanitizeLogMessage(raw: string): string {
   const clean = raw.split(NUL).join("");
   const bounded =
-    clean.length <= MAX_LOG_REDACTION_SCAN_LEN
-      ? clean
-      : clean.slice(0, MAX_LOG_REDACTION_SCAN_LEN).replace(PARTIAL_PRIVATE_KEY_RE, "[redacted]");
+    clean.length <= MAX_LOG_REDACTION_SCAN_LEN ? clean : clean.slice(0, MAX_LOG_REDACTION_SCAN_LEN);
   return redactOutboundSecrets(bounded).slice(0, MAX_LOG_MESSAGE_LEN);
 }
 
@@ -192,7 +208,7 @@ export function createSecretRedactor(
       for (const secret of sorted) {
         if (out.includes(secret)) out = out.split(secret).join("[redacted]");
       }
-      return out.replace(TRACE_CREDENTIAL_RE, "[redacted]");
+      return redactOutboundSecrets(out);
     },
   };
 }
@@ -202,9 +218,10 @@ function walkTelemetry(
   seen: WeakSet<object>,
   depth: number,
   includePii: boolean,
+  custom?: (text: string) => string,
 ): { readonly value: unknown; readonly changed: boolean } {
   if (typeof value === "string") {
-    const next = redactString(value, includePii);
+    const next = applyStringRedaction(value, includePii, custom);
     return { value: next, changed: next !== value };
   }
   if (value == null || typeof value === "boolean") return { value, changed: false };
@@ -219,7 +236,7 @@ function walkTelemetry(
       value:
         value.description === undefined
           ? "Symbol"
-          : `Symbol(${redactString(value.description, includePii)})`,
+          : `Symbol(${applyStringRedaction(value.description, includePii, custom)})`,
       changed: true,
     };
   }
@@ -232,12 +249,12 @@ function walkTelemetry(
     return {
       value: Number.isNaN(value.getTime())
         ? "[invalid date]"
-        : redactString(value.toISOString(), includePii),
+        : applyStringRedaction(value.toISOString(), includePii, custom),
       changed: true,
     };
   }
   if (value instanceof URL || value instanceof RegExp) {
-    return { value: redactString(value.toString(), includePii), changed: true };
+    return { value: applyStringRedaction(value.toString(), includePii, custom), changed: true };
   }
   if (value instanceof Map || value instanceof Set) return { value: UNSUPPORTED, changed: true };
 
@@ -246,7 +263,7 @@ function walkTelemetry(
     if (Array.isArray(value)) {
       let next: unknown[] | undefined;
       for (let i = 0; i < value.length; i += 1) {
-        const res = walkTelemetry(value[i], seen, depth + 1, includePii);
+        const res = walkTelemetry(value[i], seen, depth + 1, includePii, custom);
         if (next === undefined) {
           if (res.changed) {
             next = value.slice(0, i);
@@ -263,17 +280,29 @@ function walkTelemetry(
       setProp(
         next,
         "name",
-        redactString(typeof value.name === "string" ? value.name : "Error", includePii),
+        applyStringRedaction(
+          typeof value.name === "string" ? value.name : "Error",
+          includePii,
+          custom,
+        ),
       );
       setProp(
         next,
         "message",
-        redactString(typeof value.message === "string" ? value.message : "", includePii),
+        applyStringRedaction(
+          typeof value.message === "string" ? value.message : "",
+          includePii,
+          custom,
+        ),
       );
       if (typeof value.stack === "string")
-        setProp(next, "stack", redactString(value.stack, includePii));
+        setProp(next, "stack", applyStringRedaction(value.stack, includePii, custom));
       if ("cause" in value)
-        setProp(next, "cause", walkTelemetry(value.cause, seen, depth + 1, includePii).value);
+        setProp(
+          next,
+          "cause",
+          walkTelemetry(value.cause, seen, depth + 1, includePii, custom).value,
+        );
       for (const key of Object.keys(value)) {
         if (key === "name" || key === "message" || key === "stack" || key === "cause") continue;
         setProp(
@@ -281,7 +310,7 @@ function walkTelemetry(
           key,
           isSensitiveKey(key)
             ? "[redacted]"
-            : walkTelemetry(Reflect.get(value, key), seen, depth + 1, includePii).value,
+            : walkTelemetry(Reflect.get(value, key), seen, depth + 1, includePii, custom).value,
         );
       }
       return { value: next, changed: true };
@@ -304,7 +333,7 @@ function walkTelemetry(
         setProp(next, key, "[redacted]");
         continue;
       }
-      const res = walkTelemetry(Reflect.get(value, key), seen, depth + 1, includePii);
+      const res = walkTelemetry(Reflect.get(value, key), seen, depth + 1, includePii, custom);
       if (next === undefined) {
         if (res.changed) {
           next = {};
@@ -328,28 +357,34 @@ function walkTelemetry(
 
 export type TelemetrySanitizeOptions = {
   readonly redactPii?: boolean;
+  readonly redactString?: (text: string) => string;
 };
 
+function resolveIncludePii(options?: TelemetrySanitizeOptions): boolean {
+  return options?.redactPii ?? defaultRedactPii;
+}
+
 export function sanitizeTelemetryString(value: string, options?: TelemetrySanitizeOptions): string {
-  return redactString(value, options?.redactPii === true);
+  return applyStringRedaction(value, resolveIncludePii(options), options?.redactString);
 }
 
 export function sanitizeTelemetryValue(
   value: unknown,
   options?: TelemetrySanitizeOptions,
 ): unknown {
-  const includePii = options?.redactPii === true;
-  if (typeof value === "string") return redactString(value, includePii);
+  const includePii = resolveIncludePii(options);
+  const custom = options?.redactString;
+  if (typeof value === "string") return applyStringRedaction(value, includePii, custom);
   if (value == null || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
   if (typeof value === "bigint") return value.toString();
   if (typeof value === "symbol") {
     return value.description === undefined
       ? "Symbol"
-      : `Symbol(${redactString(value.description, includePii)})`;
+      : `Symbol(${applyStringRedaction(value.description, includePii, custom)})`;
   }
   if (typeof value !== "object") return UNSUPPORTED;
-  return walkTelemetry(value, new WeakSet(), 0, includePii).value;
+  return walkTelemetry(value, new WeakSet(), 0, includePii, custom).value;
 }
 
 export function sanitizeTelemetryRecord(
@@ -365,7 +400,8 @@ export function sanitizeTelemetryRecordChanges(
   value: Record<string, unknown>,
   options?: TelemetrySanitizeOptions & { readonly skipKey?: string },
 ): Record<string, unknown> | null {
-  const includePii = options?.redactPii === true;
+  const includePii = resolveIncludePii(options);
+  const custom = options?.redactString;
   const skipKey = options?.skipKey;
   const seen = new WeakSet<object>();
   seen.add(value);
@@ -378,7 +414,7 @@ export function sanitizeTelemetryRecordChanges(
       continue;
     }
     const raw = Reflect.get(value, key);
-    const res = walkTelemetry(raw, seen, 1, includePii);
+    const res = walkTelemetry(raw, seen, 1, includePii, custom);
     if (res.changed) {
       updates ??= {};
       setProp(updates, key, res.value);
@@ -394,9 +430,10 @@ export type PostHogEventMessage = {
 
 export function sanitizePostHogEvent(
   event: PostHogEventMessage | null,
+  options?: TelemetrySanitizeOptions,
 ): PostHogEventMessage | null {
   if (event == null) return null;
-  const sanitized = sanitizeTelemetryValue(event);
+  const sanitized = sanitizeTelemetryValue(event, options);
   return isRecord(sanitized) && (sanitized.properties == null || isRecord(sanitized.properties))
     ? sanitized
     : { properties: {} };

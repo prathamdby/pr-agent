@@ -110,7 +110,7 @@ Tool definitions are `$ai_tools` in the function-tool shape. Message text is
 capped at 8,192 characters and a system prompt at 24,576, with
 `[trace content truncated]` on the cut. An event over 1 MiB keeps that bounded
 output and elides middle input behind the same marker. The queue holds 400
-spans and 8 MiB. An event that still does not fit, or arrives when the queue is
+spans and 8 MiB and warns via `agent_trace_queue_high_water` at 75% fill (resetting below 50%). An event that still does not fit, or arrives when the queue is
 full, is sent metadata-only with `trace_content_dropped=true` and logs
 `agent_trace_event_degraded` or `agent_trace_span_degraded`. Those events use a
 separate reserve of 50 events and 64 KiB; past it, the event is dropped and
@@ -281,7 +281,7 @@ order by 1, 2, 3, 4;
 
 This is a metadata-only inspection: do not select question text, raw webhook bodies, or full payloads. Existing sibling groups are evidence, not corruption; the intake fix does not cancel, merge, or rewrite them, and their already-posted replies stay. Roll out the fix to every web intake replica before treating a group-free result as complete protection, and note that a code rollback reopens the old admission race. A mention becomes eligible again only after retention (`AGENT_WORK_RETENTION_SECONDS`) deletes the retained item.
 
-Worker startup and a 60s periodic timer log `agent_queue_stats` (depth/age counts), `agent_dead_letter_stats`, and `agent_work_item_age`. Empty queues are not treated as unhealthy.
+Worker startup and a 60s periodic timer log `agent_queue_stats` (depth/age counts), `agent_dead_letter_stats`, and `agent_work_item_age`. Empty queues are not treated as unhealthy. Leading `warn` alerts emit at default `info` level: `agent_queue_depth_high` (>=10 queued), `agent_queue_deferred_high` (>=10 deferred), `agent_queue_failed_present`, `agent_dead_letter_non_empty`, `agent_work_item_age_high`, `queue_diagnostics_tick_overlapped`, and `agent_queue_diagnostics_degraded`. Lease renewal emits `pr_actor_lease_renewal_slow` on high latency or low remaining TTL, and `pr_actor_lease_renewal_failed` with failure streak counts.
 
 `webhook_events.processing_decision` describes the automated plan in precedence order:
 

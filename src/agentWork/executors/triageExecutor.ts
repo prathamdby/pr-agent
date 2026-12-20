@@ -923,14 +923,21 @@ export function createTriageWorkExecution({
     execute: async (item, env) => {
       const result = await executeTriage(item, env);
       if (result == null) return { kind: "completed" };
-      const durableDegradation = result.degradation?.[0];
+      const durableDegradations = result.degradation;
+      const durableDegradation = durableDegradations?.[0];
       return {
         ...result,
         completion: {
           kind: "triage",
           scope: item.payload.scope,
           ...(durableDegradation != null
-            ? { outcome: "degraded", durableDegradation }
+            ? {
+                outcome: "degraded",
+                durableDegradation,
+                ...(durableDegradations != null && durableDegradations.length > 0
+                  ? { durableDegradations }
+                  : {}),
+              }
             : { outcome: "published" }),
         },
       };

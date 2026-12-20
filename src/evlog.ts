@@ -7,6 +7,7 @@ import {
   sanitizeTelemetryRecord,
   sanitizeTelemetryRecordChanges,
   sanitizeTelemetryString,
+  setDefaultPiiRedaction,
 } from "./security/redact.ts";
 import { isRecord } from "./util/typeGuards.ts";
 import { APP_VERSION } from "./version.ts";
@@ -20,8 +21,10 @@ let maxWideEvents = LOG_MAX_WIDE_EVENTS;
 let redactPii = false;
 let redactEpoch = 1;
 
+const WIDE_EVENTS_HIGH_WATER_RATIO = 0.8;
 const sanitizedEventEpochs = new WeakMap<Record<string, unknown>, number>();
 const preparedLoggers = new WeakSet<RequestLogger>();
+const highWaterWarnedLoggers = new WeakSet<RequestLogger>();
 
 const storage = new AsyncLocalStorage<RequestLogger>();
 
@@ -39,6 +42,28 @@ function getEvents(logger: RequestLogger): Array<Record<string, unknown>> {
   return events;
 }
 
+function recordDrop(logger: RequestLogger) {
+  const dropped = logger.getContext().eventsDropped;
+  logger.set({
+    eventsDropped: (typeof dropped === "number" ? dropped : 0) + 1,
+    eventsTruncated: true,
+  });
+}
+
+function warnWideEventsHighWater(logger: RequestLogger, count: number) {
+  if (maxWideEvents <= 0 || highWaterWarnedLoggers.has(logger)) return;
+  if (count < Math.ceil(maxWideEvents * WIDE_EVENTS_HIGH_WATER_RATIO)) return;
+  highWaterWarnedLoggers.add(logger);
+  logger.set({ eventsHighWater: true });
+  if (!levelEnabled("warn")) return;
+  globalLog.warn({
+    event: "wide_events_high_water",
+    eventsCount: count,
+    maxWideEvents,
+    utilizationPct: Math.round((count / maxWideEvents) * 100),
+  });
+}
+
 function appendSanitizedEvent(
   logger: RequestLogger,
   event: string,
@@ -46,23 +71,40 @@ function appendSanitizedEvent(
   level: WideEventLevel,
 ) {
   const events = getEvents(logger);
+  const safeEvent = sanitizeTelemetryString(event, { redactPii });
   if (events.length >= maxWideEvents) {
-    const dropped = logger.getContext().eventsDropped;
-    logger.set({
-      eventsDropped: (typeof dropped === "number" ? dropped : 0) + 1,
-      lastEvent: "events_truncated",
-    });
+    if (level === "warn" || level === "error") {
+      const evictIndex = events.findIndex(
+        (existing) => existing.level === "debug" || existing.level === "info",
+      );
+      if (evictIndex !== -1) {
+        events.splice(evictIndex, 1);
+        recordDrop(logger);
+        const entry: Record<string, unknown> = {
+          event: safeEvent,
+          level,
+          ...safeFields,
+          at: Date.now(),
+        };
+        sanitizedEventEpochs.set(entry, redactEpoch);
+        events.push(entry);
+        logger.set({ lastEvent: safeEvent });
+        return;
+      }
+    }
+    recordDrop(logger);
     return;
   }
   const entry: Record<string, unknown> = {
-    event: sanitizeTelemetryString(event, { redactPii }),
+    event: safeEvent,
     level,
     ...safeFields,
     at: Date.now(),
   };
   sanitizedEventEpochs.set(entry, redactEpoch);
   events.push(entry);
-  logger.set({ lastEvent: event });
+  logger.set({ lastEvent: safeEvent });
+  warnWideEventsHighWater(logger, events.length);
 }
 
 export function recordEvent(
@@ -138,18 +180,14 @@ export function logError(event: string, meta?: Record<string, unknown>, error?: 
   const skip = meta?.skipAnalyticsException === true;
   const rest = meta == null ? undefined : { ...meta };
   if (rest && "skipAnalyticsException" in rest) delete rest.skipAnalyticsException;
-  const safeMeta = sanitizeTelemetryRecord(rest);
-  const logMeta =
-    safeMeta === undefined || !redactPii
-      ? safeMeta
-      : sanitizeTelemetryRecord(safeMeta, { redactPii: true });
+  const safeMeta = sanitizeTelemetryRecord(rest, { redactPii });
   emitSanitizedLog(
     "error",
     (p) => {
       globalLog.error(p);
     },
     event,
-    logMeta,
+    safeMeta,
   );
   if (skip || !isAnalyticsEnabled()) return;
 
@@ -205,6 +243,7 @@ export function initEvlog(
     redactPii = nextRedact;
     redactEpoch += 1;
   }
+  setDefaultPiiRedaction(nextRedact);
   initLogger({
     env: {
       service: "pr-agent",
@@ -308,7 +347,18 @@ export async function runWithOperationLogger<T>(
     } finally {
       try {
         await emitPrepared(opLog);
-      } catch {}
+      } catch (emitError) {
+        try {
+          const safeError = sanitizeErrorForTelemetry(emitError);
+          globalLog.error({
+            event: "evlog_emit_failed",
+            method: sanitizeTelemetryString(meta.method, { redactPii }),
+            path: sanitizeTelemetryString(meta.path, { redactPii }),
+            errorName: safeError.name,
+            errorMessage: safeError.message,
+          });
+        } catch {}
+      }
     }
   });
 }
