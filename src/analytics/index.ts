@@ -1,5 +1,6 @@
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "../errors/appError.ts";
 import {
+  TRACE_PRESERVED_KEYS,
   sanitizePostHogEvent,
   sanitizeTelemetryRecord,
   sanitizeTelemetryString,
@@ -78,14 +79,15 @@ export async function createPostHogAiCapture(opts: {
     maxQueueSize: 1000,
     enableExceptionAutocapture: false,
     enableFullAiCapture: true,
-    before_send: (event) => sanitizeBeforeSend(event, { redactKeys: false }),
+    before_send: (event) => sanitizeBeforeSend(event, { preserveKeys: TRACE_PRESERVED_KEYS }),
   });
   return {
     capture(input) {
       client.captureAi({
         distinctId: sanitizeTelemetryString(input.distinctId),
         event: input.event,
-        properties: sanitizeTelemetryRecord(input.properties, { redactKeys: false }) ?? {},
+        properties:
+          sanitizeTelemetryRecord(input.properties, { preserveKeys: TRACE_PRESERVED_KEYS }) ?? {},
       });
     },
     flush: () => client.flush(),

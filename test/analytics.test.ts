@@ -551,6 +551,7 @@ describe("analytics facade", () => {
         query: "find auth middleware",
         body: "review comment body",
         apiKey: "opaque-ai-key",
+        password: "opaque-password",
         note: "Bearer secret-ai-token",
       },
     }) as { properties?: Record<string, unknown> } | undefined;
@@ -558,7 +559,8 @@ describe("analytics facade", () => {
       $ai_input: "repository text",
       query: "find auth middleware",
       body: "review comment body",
-      apiKey: "opaque-ai-key",
+      apiKey: "[redacted]",
+      password: "[redacted]",
       note: "[redacted]",
     });
     capture.capture({
@@ -568,6 +570,7 @@ describe("analytics facade", () => {
         $ai_input: "repository text",
         query: "find auth middleware",
         body: "Bearer secret-body-token",
+        apiKey: "opaque-ai-key",
         $process_person_profile: false,
       },
     });
@@ -578,6 +581,7 @@ describe("analytics facade", () => {
         $ai_input: "repository text",
         query: "find auth middleware",
         body: "[redacted]",
+        apiKey: "[redacted]",
         $process_person_profile: false,
       },
     });

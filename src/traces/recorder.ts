@@ -5,6 +5,7 @@ import { errorCode, isAppError } from "../errors/appError.ts";
 import { classifyFailure } from "../errors/classifiedFailure.ts";
 import { logWarn } from "../evlog.ts";
 import {
+  TRACE_PRESERVED_KEYS,
   createSecretRedactor,
   sanitizeTelemetryString,
   sanitizeTelemetryValue,
@@ -455,7 +456,7 @@ class TraceRecorder {
 
   redact(value: unknown): unknown {
     return sanitizeTelemetryValue(value, {
-      redactKeys: false,
+      preserveKeys: TRACE_PRESERVED_KEYS,
       redactString: (s) => this.redactor.redact(s),
     });
   }

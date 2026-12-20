@@ -88,6 +88,8 @@ const SENSITIVE_SUFFIXES = [
   "authorization",
 ];
 
+export const TRACE_PRESERVED_KEYS: ReadonlySet<string> = new Set(["query", "body"]);
+
 const sensitiveKeyCache = new Map<string, boolean>();
 
 function isSensitiveKey(key: string): boolean {
@@ -100,6 +102,16 @@ function isSensitiveKey(key: string): boolean {
   if (sensitiveKeyCache.size >= SENSITIVE_KEY_CACHE_LIMIT) sensitiveKeyCache.clear();
   sensitiveKeyCache.set(key, sensitive);
   return sensitive;
+}
+
+function shouldRedactKey(
+  key: string,
+  redactKeys: boolean,
+  preserveKeys?: ReadonlySet<string>,
+): boolean {
+  if (!redactKeys) return false;
+  if (preserveKeys?.has(key.replaceAll(/[_-]/g, "").toLowerCase())) return false;
+  return isSensitiveKey(key);
 }
 
 function setProp(target: Record<string, unknown>, key: string, value: unknown) {
@@ -220,6 +232,7 @@ function walkTelemetry(
   depth: number,
   includePii: boolean,
   redactKeys: boolean,
+  preserveKeys?: ReadonlySet<string>,
   custom?: (text: string) => string,
 ): { readonly value: unknown; readonly changed: boolean } {
   if (typeof value === "string") {
@@ -265,7 +278,15 @@ function walkTelemetry(
     if (Array.isArray(value)) {
       let next: unknown[] | undefined;
       for (let i = 0; i < value.length; i += 1) {
-        const res = walkTelemetry(value[i], seen, depth + 1, includePii, redactKeys, custom);
+        const res = walkTelemetry(
+          value[i],
+          seen,
+          depth + 1,
+          includePii,
+          redactKeys,
+          preserveKeys,
+          custom,
+        );
         if (next === undefined) {
           if (res.changed) {
             next = value.slice(0, i);
@@ -303,14 +324,15 @@ function walkTelemetry(
         setProp(
           next,
           "cause",
-          walkTelemetry(value.cause, seen, depth + 1, includePii, redactKeys, custom).value,
+          walkTelemetry(value.cause, seen, depth + 1, includePii, redactKeys, preserveKeys, custom)
+            .value,
         );
       for (const key of Object.keys(value)) {
         if (key === "name" || key === "message" || key === "stack" || key === "cause") continue;
         setProp(
           next,
           key,
-          redactKeys && isSensitiveKey(key)
+          shouldRedactKey(key, redactKeys, preserveKeys)
             ? "[redacted]"
             : walkTelemetry(
                 Reflect.get(value, key),
@@ -318,6 +340,7 @@ function walkTelemetry(
                 depth + 1,
                 includePii,
                 redactKeys,
+                preserveKeys,
                 custom,
               ).value,
         );
@@ -331,7 +354,7 @@ function walkTelemetry(
     let next: Record<string, unknown> | undefined;
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i] ?? "";
-      if (redactKeys && isSensitiveKey(key)) {
+      if (shouldRedactKey(key, redactKeys, preserveKeys)) {
         if (next === undefined) {
           next = {};
           for (let j = 0; j < i; j += 1) {
@@ -348,6 +371,7 @@ function walkTelemetry(
         depth + 1,
         includePii,
         redactKeys,
+        preserveKeys,
         custom,
       );
       if (next === undefined) {
@@ -374,6 +398,7 @@ function walkTelemetry(
 export type TelemetrySanitizeOptions = {
   readonly redactPii?: boolean;
   readonly redactKeys?: boolean;
+  readonly preserveKeys?: ReadonlySet<string>;
   readonly redactString?: (text: string) => string;
 };
 
@@ -391,6 +416,7 @@ export function sanitizeTelemetryValue(
 ): unknown {
   const includePii = resolveIncludePii(options);
   const redactKeys = options?.redactKeys ?? true;
+  const preserveKeys = options?.preserveKeys;
   const custom = options?.redactString;
   if (typeof value === "string") return applyStringRedaction(value, includePii, custom);
   if (value == null || typeof value === "boolean") return value;
@@ -402,7 +428,7 @@ export function sanitizeTelemetryValue(
       : `Symbol(${applyStringRedaction(value.description, includePii, custom)})`;
   }
   if (typeof value !== "object") return UNSUPPORTED;
-  return walkTelemetry(value, new WeakSet(), 0, includePii, redactKeys, custom).value;
+  return walkTelemetry(value, new WeakSet(), 0, includePii, redactKeys, preserveKeys, custom).value;
 }
 
 export function sanitizeTelemetryRecord(
@@ -420,6 +446,7 @@ export function sanitizeTelemetryRecordChanges(
 ): Record<string, unknown> | null {
   const includePii = resolveIncludePii(options);
   const redactKeys = options?.redactKeys ?? true;
+  const preserveKeys = options?.preserveKeys;
   const custom = options?.redactString;
   const skipKey = options?.skipKey;
   const seen = new WeakSet<object>();
@@ -427,13 +454,13 @@ export function sanitizeTelemetryRecordChanges(
   let updates: Record<string, unknown> | null = null;
   for (const key of Object.keys(value)) {
     if (key === skipKey) continue;
-    if (redactKeys && isSensitiveKey(key)) {
+    if (shouldRedactKey(key, redactKeys, preserveKeys)) {
       updates ??= {};
       setProp(updates, key, "[redacted]");
       continue;
     }
     const raw = Reflect.get(value, key);
-    const res = walkTelemetry(raw, seen, 1, includePii, redactKeys, custom);
+    const res = walkTelemetry(raw, seen, 1, includePii, redactKeys, preserveKeys, custom);
     if (res.changed) {
       updates ??= {};
       setProp(updates, key, res.value);
