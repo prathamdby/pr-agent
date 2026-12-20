@@ -32,8 +32,56 @@ const RAW_COLOR =
   /(?<![\w&-])#(?:[0-9a-f]{8}|[0-9a-f]{6}|(?=[0-9]*[a-f])[0-9a-f]{3,4})\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch)\(\s*[\d.][^)]*\)/gi;
 const SECTION_TITLE_SIZE = /clamp\(1\.875rem, 3\.4vw, 2\.625rem\)/;
 const STYLEX_BORDER_SHORTHAND = /^\s*border(?:Top|Right|Bottom|Left|Block|Inline)?\s*:/;
-const SPACING_PROPERTY =
-  /^\s*(margin(?:Top|Right|Bottom|Left|Inline|Block)?|padding(?:Top|Right|Bottom|Left|Inline|Block)?|gap|rowGap|columnGap|scrollMargin(?:Top|Right|Bottom|Left)?|scrollPadding(?:Top|Right|Bottom|Left)?|inset(?:Inline|Block)?|top|right|bottom|left)\s*:\s*"([^"]+)"/;
+const SPACING_PROPERTIES = [
+  "margin",
+  "marginTop",
+  "marginRight",
+  "marginBottom",
+  "marginLeft",
+  "marginInline",
+  "marginBlock",
+  "padding",
+  "paddingTop",
+  "paddingRight",
+  "paddingBottom",
+  "paddingLeft",
+  "paddingInline",
+  "paddingBlock",
+  "gap",
+  "rowGap",
+  "columnGap",
+  "scrollMargin",
+  "scrollMarginTop",
+  "scrollMarginRight",
+  "scrollMarginBottom",
+  "scrollMarginLeft",
+  "scrollPadding",
+  "scrollPaddingTop",
+  "scrollPaddingRight",
+  "scrollPaddingBottom",
+  "scrollPaddingLeft",
+  "inset",
+  "insetInline",
+  "insetBlock",
+  "top",
+  "right",
+  "bottom",
+  "left",
+];
+const ALLOWED_CSS_SHADOW_VARS = new Set([
+  "--shadow-ink",
+  "--shadow-edge",
+  "--shadow-brand",
+  "--shadow-neutral",
+  "--shadow-lit",
+  "--shadow-edge-weight",
+  "--shadow-drop-weight",
+  "--shadow-glow-weight",
+  "--shadow-header-weight",
+  "--shadow-menu-weight",
+  "--shadow-menu-near",
+  "--shadow-menu-lit",
+]);
 const CSS_SPACING_DECL =
   /^(?:margin|padding|scroll-margin|scroll-padding)(?:-[a-z-]+)?\s*:|^(?:row-|column-)?gap\s*:/;
 const CSS_RAW_SPACING_VALUE = /(?:^|[\s,(])-?(?:0\.[0-9]+|[1-9][0-9]*(?:\.[0-9]+)?)(?:px|rem)\b/;
@@ -102,6 +150,88 @@ function stringLiterals(text) {
       body: m[0].slice(1, -1).replace(/\$\{[^}]*\}/g, " "),
     }),
   );
+}
+
+function readStringAt(text, start) {
+  const quote = text[start];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
+  let index = start + 1;
+  let value = "";
+  let dynamic = false;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "\\") {
+      value += text[index + 1] ?? "";
+      index += 2;
+      continue;
+    }
+    if (ch === quote) return { value, end: index + 1, dynamic };
+    if (quote === "`" && ch === "$" && text[index + 1] === "{") {
+      let depth = 1;
+      index += 2;
+      while (index < text.length && depth > 0) {
+        if (text[index] === "{") depth++;
+        else if (text[index] === "}") depth--;
+        index++;
+      }
+      dynamic = true;
+      value += " ";
+      continue;
+    }
+    value += ch;
+    index++;
+  }
+  return null;
+}
+
+function findClosingBrace(text, openIndex) {
+  let depth = 0;
+  for (let index = openIndex; index < text.length; index++) {
+    const ch = text[index];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const string = readStringAt(text, index);
+      if (string === null) return -1;
+      index = string.end - 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+function stylexPropertyValues(text, property) {
+  const results = [];
+  const propertyPattern = new RegExp(`\\b${property}\\s*:\\s*`, "g");
+  let match;
+  while ((match = propertyPattern.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    const line = lineAt(text, match.index);
+    const direct = readStringAt(text, valueStart);
+    if (direct !== null) {
+      if (!direct.dynamic) results.push({ line, value: direct.value });
+      propertyPattern.lastIndex = Math.max(propertyPattern.lastIndex, direct.end);
+      continue;
+    }
+    if (text[valueStart] !== "{") continue;
+    const end = findClosingBrace(text, valueStart);
+    if (end === -1) continue;
+    const body = text.slice(valueStart + 1, end);
+    const valuePattern =
+      /(?:"(?<qkey>(?:[^"\\]|\\.)*)"|'(?<skey>(?:[^'\\]|\\.)*)'|(?<ukey>[A-Za-z_$][\w$]*))\s*:\s*(?:"(?<qval>(?:[^"\\]|\\.)*)"|'(?<sval>(?:[^'\\]|\\.)*)'|`(?<tval>[^`$]*)`)/g;
+    let valueMatch;
+    while ((valueMatch = valuePattern.exec(body)) !== null) {
+      const key = valueMatch.groups.qkey ?? valueMatch.groups.skey ?? valueMatch.groups.ukey;
+      if (!key || (key !== "default" && !key.startsWith("@") && !key.startsWith(":"))) continue;
+      const value = valueMatch.groups.qval ?? valueMatch.groups.sval ?? valueMatch.groups.tval;
+      if (typeof value === "string") results.push({ line, value });
+    }
+    propertyPattern.lastIndex = Math.max(propertyPattern.lastIndex, end + 1);
+  }
+  return results;
 }
 
 function layerDeclaration(declarations, layer, property, value, selectorPattern) {
@@ -493,38 +623,35 @@ function collect() {
     /from\s+["'](@\/[^"']*\.stylex(?:\.ts)?|\.{0,2}\/[^"']*\.stylex\.ts)["']/,
   );
   const rawBoxShadow = allTs.flatMap(({ file, text }) =>
-    [...text.matchAll(/boxShadow:\s*(["'`])((?:(?!\1).)*)\1/g)].flatMap((m) => {
-      const value = m[2];
+    stylexPropertyValues(text, "boxShadow").flatMap(({ line, value }) => {
       if (value.includes("var(--color-") || value.includes("shadows.")) return [];
-      return [{ file, line: lineAt(text, m.index), match: `boxShadow: ${value}` }];
+      return [{ file, line, match: `boxShadow: ${value}` }];
     }),
   );
   const lineHeightPrecision = allTs.flatMap(({ file, text }) =>
-    [...text.matchAll(/lineHeight:\s*"([^"]+)"/g)].flatMap((m) => {
-      const value = m[1];
+    stylexPropertyValues(text, "lineHeight").flatMap(({ line, value }) => {
       if (
         value.startsWith("var(--leading-") ||
         STOCK_LINE_HEIGHTS.has(value) ||
         /^\d+$/.test(value)
       )
         return [];
-      return [{ file, line: lineAt(text, m.index), match: `lineHeight: ${value}` }];
+      return [{ file, line, match: `lineHeight: ${value}` }];
     }),
   );
   const nonTokenSpacing = allTs.flatMap(({ file, text }) =>
-    text.split("\n").flatMap((line, index) => {
-      const m = SPACING_PROPERTY.exec(line);
-      if (!m) return [];
-      const value = m[2];
-      const allowed =
-        value === "0" ||
-        value === "auto" ||
-        value === "none" ||
-        value.includes("var(--spacing-") ||
-        (isSharedFile(file) && m[1] === "margin" && value === "-1px");
-      if (allowed) return [];
-      return [{ file, line: index + 1, match: `${m[1]}: ${value}` }];
-    }),
+    SPACING_PROPERTIES.flatMap((property) =>
+      stylexPropertyValues(text, property).flatMap(({ line, value }) => {
+        const allowed =
+          value === "0" ||
+          value === "auto" ||
+          value === "none" ||
+          value.includes("var(--spacing-") ||
+          (isSharedFile(file) && property === "margin" && value === "-1px");
+        if (allowed) return [];
+        return [{ file, line, match: `${property}: ${value}` }];
+      }),
+    ),
   );
   const cssRawSpacing = outside(":root").flatMap((d) => {
     if (!CSS_SPACING_DECL.test(d.text)) return [];
@@ -534,15 +661,14 @@ function collect() {
     return [{ file: cssFile, line: lineAt(cssText, d.index), match: d.text }];
   });
   const arbitraryTypeSize = allTs.flatMap(({ file, text }) =>
-    [...text.matchAll(/fontSize:\s*"([^"]+)"/g)].flatMap((m) => {
-      const value = m[1];
+    stylexPropertyValues(text, "fontSize").flatMap(({ line, value }) => {
       if (
         value.startsWith("var(--text-") ||
         value.startsWith("clamp(") ||
         STOCK_FONT_SIZES.has(value)
       )
         return [];
-      return [{ file, line: lineAt(text, m.index), match: `fontSize: ${value}` }];
+      return [{ file, line, match: `fontSize: ${value}` }];
     }),
   );
   const arbitraryValue = tsx.flatMap(({ file, text }) =>
@@ -775,7 +901,14 @@ function collect() {
     ],
     "non-token-spacing": nonTokenSpacing,
     "css-raw-spacing": cssRawSpacing,
-    "shadow-var": inTs(/var\(--shadow-/, ({ file }) => !isShadowsFile(file)),
+    "shadow-var": [
+      ...inTs(/var\(--shadow-/, ({ file }) => !isShadowsFile(file)),
+      ...outside(":root", "@theme").flatMap((declaration) =>
+        [...declaration.text.matchAll(/var\((--shadow-[a-z0-9-]+)\)/g)]
+          .filter((match) => !ALLOWED_CSS_SHADOW_VARS.has(match[1]))
+          .map((match) => cssHit(declaration, match)),
+      ),
+    ],
     "arbitrary-type-size": arbitraryTypeSize,
     "arbitrary-value": arbitraryValue,
     "transition-all": transitionAll,
