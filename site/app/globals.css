@@ -1164,6 +1164,10 @@
     display: none;
   }
 
+  .disclosure-plus {
+    color: var(--color-text-tertiary);
+  }
+
   .disclosure-icon {
     transition: rotate 200ms var(--ease-out-quart);
   }

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
+import { GET as documentGet } from "../api/document.ts";
 import { GET as homeGet } from "../api/home.ts";
 import { GET as indexMdGet } from "../api/index-md.ts";
 import { GET as llmsGet } from "../api/llms.ts";
@@ -158,7 +159,7 @@ describe("prerendered site artifacts", () => {
 });
 
 describe("Vercel API handlers", () => {
-  it("negotiates markdown on / and serves HTML when HTML wins", async () => {
+  it("negotiates markdown and HTML on /, keeps validators, and returns 406 for unacceptable types", async () => {
     const markdown = homeGet(
       new Request("https://example.test/", {
         headers: {
@@ -180,8 +181,21 @@ describe("Vercel API handlers", () => {
       expect(html.status).toBe(200);
       expect(html.headers.get("content-type")).toContain("text/html");
       expect(html.headers.get("vary")).toContain("Accept");
+      expect(html.headers.get("etag")).toBeTruthy();
+      expect(html.headers.get("last-modified")).toBeTruthy();
+      expect(html.headers.get("x-frame-options")).toBe("DENY");
       expect(await html.text()).toContain('<div id="root">');
     }
+    const first = homeGet(
+      new Request("https://example.test/", { headers: { Accept: "text/html" } }),
+    );
+    const etag = first.headers.get("etag") ?? "";
+    const cached = homeGet(
+      new Request("https://example.test/", {
+        headers: { Accept: "text/html", "If-None-Match": etag },
+      }),
+    );
+    expect(cached.status).toBe(304);
     const markdownFirst = homeGet(
       new Request("https://example.test/", {
         headers: { Accept: "text/markdown;q=0.9, text/html;q=0.5" },
@@ -189,6 +203,16 @@ describe("Vercel API handlers", () => {
     );
     expect(markdownFirst.status).toBe(200);
     expect(markdownFirst.headers.get("content-type")).toContain("text/markdown");
+    const unacceptable = homeGet(
+      new Request("https://example.test/", { headers: { Accept: "application/pdf" } }),
+    );
+    expect(unacceptable.status).toBe(406);
+    expect(unacceptable.headers.get("content-type")).toContain("text/plain");
+    expect(unacceptable.headers.get("cache-control")).toBe("no-store");
+    expect(unacceptable.headers.get("vary")).toBe("Accept");
+    expect(unacceptable.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(unacceptable.headers.get("x-frame-options")).toBeNull();
+    expect(await unacceptable.text()).toContain("Not Acceptable");
   });
 
   it("serves /index.md and BCP-47 language negotiation", () => {
@@ -209,7 +233,7 @@ describe("Vercel API handlers", () => {
     const text = llmsGet(new Request("https://example.test/llms"));
     expect(text.status).toBe(200);
     expect(text.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(text.headers.get("vary")).toBe("Origin");
+    expect(text.headers.get("vary")).toBeNull();
     expect(llmsJsonGet(new Request("https://example.test/llms/json")).status).toBe(200);
     const json = llmsJsonGet(new Request("https://example.test/llms/json?query=self-host"));
     expect(json.headers.get("content-type")).toContain("application/json");
@@ -222,7 +246,7 @@ describe("Vercel API handlers", () => {
     const notAllowed = mcpGet();
     expect(notAllowed.status).toBe(405);
     expect(notAllowed.headers.get("allow")).toBe("POST");
-    expect(notAllowed.headers.get("vary")).toBe("Origin");
+    expect(notAllowed.headers.get("vary")).toBeNull();
     const response = await mcpPost(
       new Request("https://example.test/mcp", {
         method: "POST",
@@ -263,7 +287,8 @@ describe("Vercel API handlers", () => {
       );
       expect(html.status).toBe(404);
       expect(html.headers.get("content-type")).toContain("text/html");
-      expect(await html.text()).toContain("404 Not Found");
+      expect(html.headers.get("x-frame-options")).toBe("DENY");
+      expect(await html.text()).toContain("This page does not exist");
     }
     const unacceptable = notFoundGet(
       new Request("https://example.test/api/not-found?path=missing", {
@@ -271,6 +296,52 @@ describe("Vercel API handlers", () => {
       }),
     );
     expect(unacceptable.status).toBe(406);
+    expect(unacceptable.headers.get("cache-control")).toBe("no-store");
+    expect(unacceptable.headers.get("x-frame-options")).toBeNull();
+    expect(await unacceptable.text()).toContain("Not Acceptable");
+  });
+
+  it("serves machine documents with content-revision validators and conditional 304", async () => {
+    for (const [doc, type] of [
+      ["sitemap", "application/xml"],
+      ["openapi", "application/json"],
+      ["agents", "text/markdown"],
+      ["llms.txt", "text/plain"],
+    ] as const) {
+      const url = `https://example.test/api/document?doc=${encodeURIComponent(doc)}`;
+      const first = await documentGet(new Request(url));
+      expect(first.status).toBe(200);
+      expect(first.headers.get("content-type") ?? "").toContain(type);
+      const etag = first.headers.get("etag");
+      expect(etag).toBeTruthy();
+      expect(first.headers.get("last-modified")).toBeTruthy();
+      const cached = await documentGet(
+        new Request(url, { headers: { "If-None-Match": etag ?? "" } }),
+      );
+      expect(cached.status).toBe(304);
+    }
+  });
+
+  it("keeps static machine routes free of global security headers and honors old per-route headers", async () => {
+    const robots = await documentGet(new Request("https://example.test/api/document?doc=robots"));
+    expect(robots.status).toBe(200);
+    expect(robots.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(robots.headers.get("x-frame-options")).toBeNull();
+    expect(robots.headers.get("content-security-policy-report-only")).toBeNull();
+    expect(robots.headers.get("x-content-type-options")).toBeNull();
+    const manifest = await documentGet(
+      new Request("https://example.test/api/document?doc=manifest"),
+    );
+    expect(manifest.status).toBe(200);
+    expect(manifest.headers.get("x-frame-options")).toBeNull();
+    expect(manifest.headers.get("x-content-type-options")).toBeNull();
+    const health = await documentGet(new Request("https://example.test/api/document?doc=health"));
+    expect(health.status).toBe(200);
+    expect(health.headers.get("cache-control")).toContain("s-maxage=3600");
+    expect(health.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(health.headers.get("x-frame-options")).toBeNull();
+    const missing = await documentGet(new Request("https://example.test/api/document?doc=unknown"));
+    expect(missing.status).toBe(404);
   });
 
   it("keeps the Vercel routes, headers, and build commands aligned with static parity", () => {
@@ -288,23 +359,43 @@ describe("Vercel API handlers", () => {
     expect(sources).toContain("/llms/json");
     expect(sources).toContain("/mcp");
     expect(sources).toContain("/index.md");
-    expect(
-      routes.some(
-        (route) =>
-          typeof route.dest === "string" &&
-          route.dest.startsWith("/api/not-found") &&
-          Array.isArray(route.has),
-      ),
-    ).toBe(true);
-    const notFound = routes.find((route) => route.dest === "/404.html");
-    expect(notFound?.status).toBe(404);
-    const notFoundHeaders = isRecord(notFound?.headers) ? notFound.headers : {};
-    expect(notFoundHeaders.vary).toBe("Accept");
-    expect(notFoundHeaders["cache-control"]).toBe("no-store");
-    const rootHeader = routes.find(
-      (route) => route.src === "/" && isRecord(route.headers) && route.headers.vary === "Accept",
-    );
-    expect(rootHeader).toBeDefined();
+    const rootRoute = routes.find((route) => route.src === "/" && route.dest === "/api/home");
+    expect(rootRoute).toBeDefined();
+    expect(rootRoute?.has).toBeUndefined();
+    const destinations = routes
+      .map((route) => route.dest)
+      .filter((dest): dest is string => typeof dest === "string");
+    for (const doc of [
+      "sitemap",
+      "openapi",
+      "agents",
+      "auth",
+      "llms.txt",
+      "robots",
+      "manifest",
+      "health",
+      "api-catalog",
+      "ai-catalog",
+      "mcp-card",
+      "skills-index",
+      "skill",
+    ]) {
+      expect(destinations).toContain(`/api/document?doc=${doc}`);
+    }
+    const fallbackIndex = routes.findIndex((route) => route.dest === "/api/not-found?path=$1");
+    const filesystemIndex = routes.findIndex((route) => route.handle === "filesystem");
+    expect(fallbackIndex).toBeGreaterThan(filesystemIndex);
+    expect(routes.some((route) => route.dest === "/404.html")).toBe(false);
+    for (const route of routes) {
+      const headers = isRecord(route.headers) ? route.headers : {};
+      for (const key of Object.keys(headers)) {
+        expect([
+          "x-frame-options",
+          "content-security-policy-report-only",
+          "x-content-type-options",
+        ]).not.toContain(key.toLowerCase());
+      }
+    }
     const headerOnly = routes.filter(
       (route) => "headers" in route && !("dest" in route) && !("status" in route),
     );
@@ -315,5 +406,7 @@ describe("Vercel API handlers", () => {
     if (!isRecord(config.functions)) throw new Error("Missing Vercel functions config");
     const homeFunction = config.functions["api/home.ts"];
     expect(isRecord(homeFunction) && homeFunction.includeFiles).toBe("dist/index.html");
+    const notFoundFunction = config.functions["api/not-found.ts"];
+    expect(isRecord(notFoundFunction) && notFoundFunction.includeFiles).toBe("dist/404.html");
   });
 });

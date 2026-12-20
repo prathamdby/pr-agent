@@ -4,7 +4,6 @@ import { TruncatedText } from "@/components/truncated-text";
 import { REPO_URL } from "@/lib/site";
 import { cx, sx } from "@/lib/ui";
 import { shadows } from "../styles/shadows.stylex";
-import { shared } from "@/styles/shared";
 
 const CLONE_COMMAND = `git clone ${REPO_URL}`;
 
@@ -144,7 +143,7 @@ export function CtaBanner() {
           review lands on your next pull request.
         </p>
         <div className={cx("card", sx(styles.card))}>
-          <TruncatedText as="code" className={cx(sx(shared.truncate), sx(styles.command))}>
+          <TruncatedText as="code" className={sx(styles.command)}>
             {CLONE_COMMAND}
           </TruncatedText>
           <div className={sx(styles.copy)}>

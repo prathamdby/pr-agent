@@ -985,7 +985,7 @@ Run these before calling a site change done. They are the checks the maintainer 
 | `site/scripts/check-budgets.mjs`      | Brotli budgets (cold entry 150 kB, route startup 50 kB, first-view CSS 20 kB)                                      |
 | `site/scripts/build-compare.mjs`      | Same-commit Redact vs React DOM byte and timing comparison                                                         |
 | `site/scripts/replay.mjs`             | Playwright replay of cold entry, warm navigation, and interactions                                                 |
-| `site/api/*.ts`                       | Vercel functions for `/`, markdown negotiation, `/index.md`, `/llms`, `/llms/json`, `/mcp`, and not-found recovery |
+| `site/api/*.ts`                       | Vercel functions for `/`, markdown/406, machine docs with validators, `/llms`, `/mcp`, and HTML not-found recovery |
 | `site/vercel.json`                    | Build/install commands, rewrites, and response headers                                                             |
 | `site/assets/logo-source.png`         | Source of the two accent blues and the social card logo                                                            |
 | `site/scripts/generate-og-image.mjs`  | Social card, hand-mirrored tokens and hero layout                                                                  |

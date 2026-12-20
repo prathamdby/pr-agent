@@ -13,26 +13,6 @@
       "continue": true
     },
     {
-      "src": "/(.*)",
-      "headers": {
-        "x-content-type-options": "nosniff",
-        "x-frame-options": "DENY",
-        "content-security-policy-report-only": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-      },
-      "continue": true
-    },
-    {
-      "src": "/",
-      "has": [
-        {
-          "type": "header",
-          "key": "accept",
-          "value": "[tT][eE][xX][tT]/[mM][aA][rR][kK][dD][oO][wW][nN]"
-        }
-      ],
-      "dest": "/api/home"
-    },
-    {
       "src": "/index.md",
       "dest": "/api/index-md"
     },
@@ -70,27 +50,16 @@
       "continue": true
     },
     {
-      "src": "/",
-      "headers": {
-        "link": "</index.md>; rel=\"alternate\"; type=\"text/markdown\", </llms.txt>; rel=\"describedby\", </.well-known/api-catalog>; rel=\"api-catalog\"; type=\"application/linkset+json\", </.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/json\"",
-        "cache-control": "public, max-age=0, s-maxage=600, stale-while-revalidate=86400",
-        "vary": "Accept"
-      },
-      "continue": true
-    },
-    {
       "src": "/robots\\.txt",
       "headers": {
-        "content-type": "text/plain; charset=utf-8",
-        "vary": "Origin"
+        "content-type": "text/plain; charset=utf-8"
       },
       "continue": true
     },
     {
       "src": "/sitemap\\.xml",
       "headers": {
-        "content-type": "application/xml; charset=utf-8",
-        "vary": "Origin"
+        "content-type": "application/xml; charset=utf-8"
       },
       "continue": true
     },
@@ -98,16 +67,14 @@
       "src": "/site\\.webmanifest",
       "headers": {
         "content-type": "application/manifest+json; charset=utf-8",
-        "cache-control": "public, max-age=86400, stale-while-revalidate=604800",
-        "vary": "Origin"
+        "cache-control": "public, max-age=86400, stale-while-revalidate=604800"
       },
       "continue": true
     },
     {
       "src": "/(llms\\.txt|openapi\\.json|agents\\.md|auth\\.md|health)",
       "headers": {
-        "cache-control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400",
-        "vary": "Origin"
+        "cache-control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400"
       },
       "continue": true
     },
@@ -149,8 +116,7 @@
     {
       "src": "/\\.well-known/(.*)",
       "headers": {
-        "cache-control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400",
-        "vary": "Origin"
+        "cache-control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400"
       },
       "continue": true
     },
@@ -191,45 +157,75 @@
       "continue": true
     },
     {
+      "src": "/",
+      "dest": "/api/home"
+    },
+    {
+      "src": "/sitemap\\.xml",
+      "dest": "/api/document?doc=sitemap"
+    },
+    {
+      "src": "/openapi\\.json",
+      "dest": "/api/document?doc=openapi"
+    },
+    {
+      "src": "/agents\\.md",
+      "dest": "/api/document?doc=agents"
+    },
+    {
+      "src": "/auth\\.md",
+      "dest": "/api/document?doc=auth"
+    },
+    {
+      "src": "/llms\\.txt",
+      "dest": "/api/document?doc=llms.txt"
+    },
+    {
+      "src": "/robots\\.txt",
+      "dest": "/api/document?doc=robots"
+    },
+    {
+      "src": "/site\\.webmanifest",
+      "dest": "/api/document?doc=manifest"
+    },
+    {
+      "src": "/health",
+      "dest": "/api/document?doc=health"
+    },
+    {
+      "src": "/\\.well-known/api-catalog",
+      "dest": "/api/document?doc=api-catalog"
+    },
+    {
+      "src": "/\\.well-known/ai-catalog\\.json",
+      "dest": "/api/document?doc=ai-catalog"
+    },
+    {
+      "src": "/\\.well-known/mcp/server-card\\.json",
+      "dest": "/api/document?doc=mcp-card"
+    },
+    {
+      "src": "/\\.well-known/agent-skills/index\\.json",
+      "dest": "/api/document?doc=skills-index"
+    },
+    {
+      "src": "/\\.well-known/agent-skills/read-pr-agent/SKILL\\.md",
+      "dest": "/api/document?doc=skill"
+    },
+    {
       "handle": "filesystem"
     },
     {
       "src": "/(.*)",
-      "has": [
-        {
-          "type": "header",
-          "key": "accept",
-          "value": "[tT][eE][xX][tT]/[mM][aA][rR][kK][dD][oO][wW][nN]"
-        }
-      ],
       "dest": "/api/not-found?path=$1"
-    },
-    {
-      "src": "/(.*)",
-      "has": [
-        {
-          "type": "header",
-          "key": "accept",
-          "value": "^\\s*\\*/\\*\\s*$"
-        }
-      ],
-      "dest": "/api/not-found?path=$1"
-    },
-    {
-      "src": "/(.*)",
-      "dest": "/404.html",
-      "status": 404,
-      "headers": {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "vary": "Accept",
-        "link": "</index.md>; rel=\"alternate\"; type=\"text/markdown\", </llms.txt>; rel=\"describedby\", </.well-known/api-catalog>; rel=\"api-catalog\"; type=\"application/linkset+json\", </.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/json\""
-      }
     }
   ],
   "functions": {
     "api/home.ts": {
       "includeFiles": "dist/index.html"
+    },
+    "api/not-found.ts": {
+      "includeFiles": "dist/404.html"
     }
   }
 }

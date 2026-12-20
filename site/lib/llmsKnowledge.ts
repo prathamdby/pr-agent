@@ -449,6 +449,7 @@ export const KNOWLEDGE_CHUNKS: readonly KnowledgeChunk[] = [
       "Machine-readable endpoints published by this site. Paths are relative to this file's origin:",
       renderResourceLinks(),
       "Accept: text/markdown on / returns the landing page as markdown with Vary: Accept, Accept-Language. /index.md serves the markdown at a fixed URL with Vary: Accept-Language.",
+      "Machine documents /llms.txt, /sitemap.xml, /openapi.json, and /agents.md, and the HTML /, send ETag and Last-Modified validators and answer If-None-Match or If-Modified-Since with 304. When Accept excludes both text/html and text/markdown, / and missing paths return 406.",
       "Both landing Markdown responses link to / as canonical. /index.md remains discoverable but is not a sitemap entry.",
       `Both pick the language of the page's fetch example from Accept-Language, for example en-us, python. Served languages are ${SERVED_LANGUAGES}. HTML / varies on Accept only.`,
       "A PR Agent deployment exposes POST /webhooks, GET /health, and GET /ready on the operator's host. This site's GET /health only checks that the landing site is serving. It does not report a deployment.",

@@ -74,7 +74,9 @@ export function ReviewSummaryMock({ compact = false, frame = "inline" }: ReviewS
         <div className={sx(styles.stackHair)}>
           <p className={sx(styles.findingTitle)}>{finding.title}</p>
           <p className={sx(styles.findingMeta)}>
-            {finding.marker} · <GhCode>{finding.file}</GhCode> · {finding.lines}
+            {`${finding.marker} · `}
+            <GhCode>{finding.file}</GhCode>
+            {` · ${finding.lines}`}
           </p>
         </div>
       ),

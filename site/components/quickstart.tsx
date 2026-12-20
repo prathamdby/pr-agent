@@ -204,7 +204,7 @@ function Step({ n, title, body, children }: StepProps) {
   return (
     <li className={cx("card", sx(styles.step))}>
       <div>
-        <p className={cx("tabular sky-tint", sx(styles.stepBadge))}>Step {n}</p>
+        <p className={cx("tabular sky-tint", sx(styles.stepBadge))}>{`Step ${n}`}</p>
         <h3 className={sx(styles.stepTitle)}>{title}</h3>
         <p className={sx(styles.stepBody)}>{body}</p>
       </div>

@@ -1,35 +1,10 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { readBuiltHtml } from "../lib/staticHtml.ts";
 import {
   conditionalHeaders,
   decorateHtmlResponse,
   landingHtmlConditional,
   negotiateHomeRequest,
 } from "../lib/siteHttp.ts";
-
-let landingHtmlCache: string | null | undefined;
-
-function landingHtml() {
-  if (landingHtmlCache !== undefined) {
-    return landingHtmlCache;
-  }
-  const candidates = [
-    fileURLToPath(new URL("../dist/index.html", import.meta.url)),
-    path.join(process.cwd(), "dist", "index.html"),
-    path.join(process.cwd(), "site", "dist", "index.html"),
-  ];
-  for (const candidate of candidates) {
-    try {
-      landingHtmlCache = readFileSync(candidate, "utf8");
-      return landingHtmlCache;
-    } catch {
-      continue;
-    }
-  }
-  landingHtmlCache = null;
-  return null;
-}
 
 export function GET(request: Request) {
   const url = new URL(request.url);
@@ -46,7 +21,7 @@ export function GET(request: Request) {
   if (notModified !== null) {
     return notModified;
   }
-  const html = landingHtml();
+  const html = readBuiltHtml("index.html");
   if (html === null) {
     return Response.redirect(new URL("/index.html", url.origin), 307);
   }

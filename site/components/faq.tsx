@@ -80,7 +80,6 @@ const styles = stylex.create({
     height: "2rem",
     flexShrink: 0,
     borderRadius: "9999px",
-    color: "var(--color-text-tertiary)",
     transitionProperty: "color, background-color",
     transitionDuration: "150ms",
     transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)",

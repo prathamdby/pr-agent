@@ -10,6 +10,8 @@ declare module "bun:test" {
     toBeLessThanOrEqual(expected: number): void;
     toBeGreaterThan(expected: number): void;
     toBeGreaterThanOrEqual(expected: number): void;
+    toBeNull(): void;
+    toBeTruthy(): void;
     toBeUndefined(): void;
     toBeDefined(): void;
     toMatch(expected: RegExp | string): void;

@@ -87,7 +87,7 @@ function highlight(code: string, language: Language) {
       return (
         <span key={key} className={sx(styles.line)}>
           <span className={sx(styles.accent)}>{head}</span>
-          {tail.length > 0 ? <span className={sx(styles.text)}> {tail.join(" ")}</span> : null}
+          {tail.length > 0 ? <span className={sx(styles.text)}>{` ${tail.join(" ")}`}</span> : null}
         </span>
       );
     }
