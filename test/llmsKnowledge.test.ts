@@ -337,11 +337,19 @@ describe("offering layer documents", () => {
       .join(process.cwd(), "site/lib/llmsNudge.ts")
       .replaceAll("/", "\\")}?direct`;
     const client = load.call({ environment: { name: "client" } } as never, moduleId, {
+      rawId: moduleId,
+      attributes: {},
+      phase: "evaluation",
       ssr: false,
     });
     expect(client).toContain("export function llmsNudgeTitle()");
     expect(
-      load.call({ environment: { name: "ssr" } } as never, moduleId, { ssr: true }),
+      load.call({ environment: { name: "ssr" } } as never, moduleId, {
+        rawId: moduleId,
+        attributes: {},
+        phase: "evaluation",
+        ssr: true,
+      }),
     ).toBeNull();
   });
 
