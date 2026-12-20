@@ -130,6 +130,8 @@ describe("settings inventory", () => {
       "spock-cli",
       "tear-spock",
       "@anomaly/tear*",
+      "bun",
+      "@oven/bun-linux-x64",
     ]);
     expect(config["legacy-peer-deps"]).toBe(true);
     expect(config["ignore-scripts"]).toBe(true);
