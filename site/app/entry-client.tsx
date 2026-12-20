@@ -1,5 +1,5 @@
 import { RouterProvider } from "@tanstack/react-router";
-import { hydrateRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
 import "./globals.css";
 import { createApp } from "./router";
 import { startAnalytics } from "./start-analytics";
@@ -10,5 +10,10 @@ if (container === null) {
 }
 const { router } = createApp();
 await router.load();
-hydrateRoot(container, <RouterProvider router={router} />);
+const app = <RouterProvider router={router} />;
+if (container.hasChildNodes()) {
+  hydrateRoot(container, app);
+} else {
+  createRoot(container).render(app);
+}
 startAnalytics();

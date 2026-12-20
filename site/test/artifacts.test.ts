@@ -353,6 +353,23 @@ describe("Vercel API handlers", () => {
     }
   });
 
+  it("serves every remaining machine document by name", async () => {
+    for (const [doc, type] of [
+      ["auth", "text/markdown"],
+      ["api-catalog", "application/linkset+json"],
+      ["ai-catalog", "application/json"],
+      ["mcp-card", "application/json"],
+      ["skills-index", "application/json"],
+      ["skill", "text/markdown"],
+    ] as const) {
+      const response = await documentGet(
+        new Request(`https://example.test/api/document?doc=${encodeURIComponent(doc)}`),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type") ?? "").toContain(type);
+    }
+  });
+
   it("keeps static machine routes free of global security headers and honors old per-route headers", async () => {
     const robots = await documentGet(new Request("https://example.test/api/document?doc=robots"));
     expect(robots.status).toBe(200);
@@ -389,36 +406,32 @@ describe("Vercel API handlers", () => {
     expect(String(config.installCommand)).toContain("bun@1.4.5-canary.20261218.1");
     expect(String(config.buildCommand)).toContain("bun run build");
     const routes = config.routes.filter(isRecord);
-    const sources = routes
-      .map((route) => route.src)
-      .filter((src): src is string => typeof src === "string");
-    expect(sources).toContain("/llms");
-    expect(sources).toContain("/llms/json");
-    expect(sources).toContain("/mcp");
-    expect(sources).toContain("/index.md");
+    const expectedRoutes: ReadonlyArray<readonly [string, string]> = [
+      ["/", "/api/home"],
+      ["/index.md", "/api/index-md"],
+      ["/llms", "/api/llms"],
+      ["/llms/json", "/api/llms-json"],
+      ["/mcp", "/api/mcp"],
+      ["/sitemap\\.xml", "/api/document?doc=sitemap"],
+      ["/openapi\\.json", "/api/document?doc=openapi"],
+      ["/agents\\.md", "/api/document?doc=agents"],
+      ["/auth\\.md", "/api/document?doc=auth"],
+      ["/llms\\.txt", "/api/document?doc=llms.txt"],
+      ["/robots\\.txt", "/api/document?doc=robots"],
+      ["/site\\.webmanifest", "/api/document?doc=manifest"],
+      ["/health", "/api/document?doc=health"],
+      ["/\\.well-known/api-catalog", "/api/document?doc=api-catalog"],
+      ["/\\.well-known/ai-catalog\\.json", "/api/document?doc=ai-catalog"],
+      ["/\\.well-known/mcp/server-card\\.json", "/api/document?doc=mcp-card"],
+      ["/\\.well-known/agent-skills/index\\.json", "/api/document?doc=skills-index"],
+      ["/\\.well-known/agent-skills/read-pr-agent/SKILL\\.md", "/api/document?doc=skill"],
+    ];
+    for (const [src, dest] of expectedRoutes) {
+      expect(routes.some((route) => route.src === src && route.dest === dest)).toBe(true);
+    }
     const rootRoute = routes.find((route) => route.src === "/" && route.dest === "/api/home");
     expect(rootRoute).toBeDefined();
     expect(rootRoute?.has).toBeUndefined();
-    const destinations = routes
-      .map((route) => route.dest)
-      .filter((dest): dest is string => typeof dest === "string");
-    for (const doc of [
-      "sitemap",
-      "openapi",
-      "agents",
-      "auth",
-      "llms.txt",
-      "robots",
-      "manifest",
-      "health",
-      "api-catalog",
-      "ai-catalog",
-      "mcp-card",
-      "skills-index",
-      "skill",
-    ]) {
-      expect(destinations).toContain(`/api/document?doc=${doc}`);
-    }
     const fallbackIndex = routes.findIndex((route) => route.dest === "/api/not-found?path=$1");
     const filesystemIndex = routes.findIndex((route) => route.handle === "filesystem");
     expect(fallbackIndex).toBeGreaterThan(filesystemIndex);

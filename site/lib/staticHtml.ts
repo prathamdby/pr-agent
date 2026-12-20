@@ -2,26 +2,34 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const cache = new Map<string, string | null>();
+const cache = new Map<string, string>();
 
 export function readBuiltHtml(name: "index.html" | "404.html") {
-  if (cache.has(name)) {
-    return cache.get(name) ?? null;
+  const cached = cache.get(name);
+  if (cached !== undefined) {
+    return cached;
   }
   const candidates = [
     fileURLToPath(new URL(`../dist/${name}`, import.meta.url)),
     path.join(process.cwd(), "dist", name),
     path.join(process.cwd(), "site", "dist", name),
   ];
-  let html: string | null = null;
   for (const candidate of candidates) {
     try {
-      html = readFileSync(candidate, "utf8");
-      break;
-    } catch {
-      continue;
+      const html = readFileSync(candidate, "utf8");
+      cache.set(name, html);
+      return html;
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        continue;
+      }
+      throw error;
     }
   }
-  cache.set(name, html);
-  return html;
+  return null;
 }
