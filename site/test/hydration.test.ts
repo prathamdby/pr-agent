@@ -269,4 +269,57 @@ describe("prerendered hydration", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 60_000);
+
+  it("caps automatic section chunk retries after a failed import", async () => {
+    const { server, origin } = await startStaticServer();
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        executablePath: chromiumPath(),
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+        reducedMotion: "reduce",
+        locale: "en-US",
+      });
+      const page = await context.newPage();
+      const exampleChunkRequests: string[] = [];
+      page.on("request", (request) => {
+        if (/\/assets\/use-cases-[^/]+\.js$/.test(request.url())) {
+          exampleChunkRequests.push(request.url());
+        }
+      });
+      await page.route("**/_vercel/insights/**", (route) => {
+        if (route.request().url().endsWith("/script.js")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/javascript",
+            body: "window.va = window.va || function () {};",
+          });
+        }
+        return route.fulfill({ status: 204, body: "" });
+      });
+      await page.route("**/assets/use-cases-*.js", (route) => route.abort());
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      for (let index = 0; index < 4; index += 1) {
+        await page.evaluate(async (step) => {
+          document.querySelector("#examples")?.scrollIntoView({ block: "center" });
+          window.scrollBy(0, step % 2 === 0 ? -80 : 80);
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+          );
+        }, index);
+        await page.waitForTimeout(150);
+      }
+      await page.waitForTimeout(500);
+      expect(exampleChunkRequests).toHaveLength(1);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
 });

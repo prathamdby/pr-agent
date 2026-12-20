@@ -282,9 +282,14 @@ export function SectionPrefetch() {
     const targets: Array<{ readonly node: Element; readonly id: SectionId }> = [];
     const onScroll = () => {
       for (const target of targets) {
+        if (target.node.getAttribute("data-section-retried") === "true") {
+          continue;
+        }
         const rect = target.node.getBoundingClientRect();
         if (rect.bottom > -1200 && rect.top < window.innerHeight + 1200) {
-          void prefetchSection(target.id).catch(() => undefined);
+          void prefetchSection(target.id).catch(() => {
+            target.node.setAttribute("data-section-retried", "true");
+          });
         }
       }
     };
@@ -306,12 +311,8 @@ export function SectionPrefetch() {
                   observer?.unobserve(entry.target);
                 },
                 () => {
-                  if (entry.target.getAttribute("data-section-retried") === "true") {
-                    return;
-                  }
                   entry.target.setAttribute("data-section-retried", "true");
                   observer?.unobserve(entry.target);
-                  observer?.observe(entry.target);
                 },
               );
             }
