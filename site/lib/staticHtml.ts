@@ -19,16 +19,8 @@ export function readBuiltHtml(name: "index.html" | "404.html") {
       const html = readFileSync(candidate, "utf8");
       cache.set(name, html);
       return html;
-    } catch (error) {
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
-        continue;
-      }
-      throw error;
+    } catch {
+      continue;
     }
   }
   return null;
