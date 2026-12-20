@@ -1,4 +1,4 @@
-import { notFoundResponse } from "../lib/siteHttp.ts";
+import { headResponse, notFoundResponse } from "../lib/siteHttp.ts";
 import { readBuiltHtml } from "../lib/staticHtml.ts";
 
 const FALLBACK_HTML =
@@ -13,4 +13,8 @@ export function GET(request: Request) {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
   return notFoundResponse(pathname, request.headers.get("Accept"), fallback);
+}
+
+export function HEAD(request: Request) {
+  return headResponse(request, GET);
 }

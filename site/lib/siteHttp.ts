@@ -331,6 +331,18 @@ export function decorateHtmlResponse(response: Response) {
   );
 }
 
+export async function headResponse(
+  request: Request,
+  handler: (request: Request) => Response | Promise<Response>,
+) {
+  const response = await handler(request);
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  });
+}
+
 export function restateAcceptAsHtml(headers: Headers) {
   const accept = headers.get("Accept");
   if (accept === null) {

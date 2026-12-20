@@ -12,6 +12,7 @@ import { siteManifestResponse } from "../lib/seo.ts";
 import {
   agentInstructionsResponse,
   conditionalHeaders,
+  headResponse,
   llmsProfileResponse,
   openApiResponse,
   sitemapResponse,
@@ -48,4 +49,8 @@ export async function GET(request: Request) {
     });
   }
   return handler(request);
+}
+
+export function HEAD(request: Request) {
+  return headResponse(request, GET);
 }

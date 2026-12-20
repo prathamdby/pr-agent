@@ -2,6 +2,7 @@ import { readBuiltHtml } from "../lib/staticHtml.ts";
 import {
   conditionalHeaders,
   decorateHtmlResponse,
+  headResponse,
   landingHtmlConditional,
   negotiateHomeRequest,
 } from "../lib/siteHttp.ts";
@@ -31,4 +32,8 @@ export function GET(request: Request) {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     }),
   );
+}
+
+export function HEAD(request: Request) {
+  return headResponse(request, GET);
 }
