@@ -511,14 +511,13 @@ function collect() {
         ? [{ file: path.relative(ROOT, SITE_PACKAGE_PATH), line: 0, match: `${name} is installed` }]
         : [],
     ),
-    ...(typeof packageJson.packageManager === "string" &&
-    packageJson.packageManager.startsWith("bun@1.5.0-canary")
+    ...(packageJson.packageManager === "bun@1.5.0"
       ? []
       : [
           {
             file: path.relative(ROOT, SITE_PACKAGE_PATH),
             line: 0,
-            match: "packageManager is not Bun canary 1.5.0",
+            match: "packageManager is not Bun 1.5.0",
           },
         ]),
     ...(packageJson.workspaces === undefined
@@ -988,12 +987,12 @@ const HINTS = {
   "zh-rules": "Keep the :lang(zh) Chinese typography rules in site/app/globals.css.",
   "html-lang": 'Keep lang="en" on the prerender template and index.html.',
   "stack-pins":
-    "Keep the pinned Redact stack versions in site/package.json (Bun canary, no Tailwind).",
+    "Keep the pinned Redact stack versions in site/package.json (Bun 1.5.0, no Tailwind).",
   "renderer-build":
     "Register Router, StyleX, react(), Babel with reactCompilerPreset, then redact(), keeping the React DOM switch.",
   "style-extraction":
     "Keep StyleX extraction on (runtimeInjection false, useCSSLayers true) and use sx().",
-  "bun-lock": "Keep site/bun.lock, remove site/package-lock.json, and pin Bun canary.",
+  "bun-lock": "Keep site/bun.lock, remove site/package-lock.json, and pin Bun 1.5.0.",
   "global-class-literal":
     "Reference a class defined in globals.css, or move the style into StyleX.",
   "sx-string": "Pass a StyleX style to sx(), not a class string; use cx() for global classes.",

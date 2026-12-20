@@ -294,10 +294,10 @@ jobs:
       - name: Install Z3 for unbounded Spock proofs
         run: sudo apt-get update && sudo apt-get install -y z3
 
-      - name: Install Bun canary
+      - name: Install Bun 1.5.0
         working-directory: ${{ runner.temp }}
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" --ignore-scripts --engine-strict --min-release-age=7 --min-release-age-exclude=bun --min-release-age-exclude=@oven/bun-linux-x64 bun@1.5.0-canary.20261219.1
+          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" --ignore-scripts --engine-strict --min-release-age=7 --min-release-age-exclude=bun --min-release-age-exclude=@oven/bun-linux-x64 bun@1.5.0
           ln -sf "$RUNNER_TEMP/pr-agent-bun/lib/node_modules/bun/node_modules/@oven/bun-linux-x64/bin/bun" "$RUNNER_TEMP/pr-agent-bun/bin/bun"
           echo "$RUNNER_TEMP/pr-agent-bun/bin" >> "$GITHUB_PATH"
 

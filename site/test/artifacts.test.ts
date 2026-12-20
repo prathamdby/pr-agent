@@ -458,7 +458,7 @@ describe("Vercel API handlers", () => {
     if (!isRecord(config) || !Array.isArray(config.routes)) throw new Error("Invalid vercel.json");
     expect(config.framework).toBe("vite");
     expect(config.outputDirectory).toBe("dist");
-    expect(String(config.installCommand)).toContain("bun@1.5.0-canary.20261219.1");
+    expect(String(config.installCommand)).toContain("bun@1.5.0");
     expect(String(config.buildCommand)).toContain("bun run build");
     const routes = config.routes.filter(isRecord);
     const expectedRoutes: ReadonlyArray<readonly [string, string]> = [
