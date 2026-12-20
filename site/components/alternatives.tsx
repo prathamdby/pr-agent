@@ -3,9 +3,7 @@ import { BrandLogo } from "@/components/brand-logos";
 import { Check, X } from "@/components/icons";
 import { Minus } from "@/components/icons-deferred";
 import { Section, SectionHeading } from "@/components/section";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import type { ComparisonMark } from "@/lib/content";
-import { alternativesQuery } from "@/lib/queries";
+import { ALTERNATIVE_ROWS, COMPARISON_CRITERIA, type ComparisonMark } from "@/lib/content";
 import { PRODUCT_NAME } from "@/lib/seo";
 import { cx, sx } from "@/lib/ui";
 import { shared } from "@/styles/shared";
@@ -17,7 +15,8 @@ type AlternativesData = {
 };
 
 function useAlternativesData() {
-  const { rows, criteria } = useSuspenseQuery(alternativesQuery).data;
+  const rows = ALTERNATIVE_ROWS;
+  const criteria = COMPARISON_CRITERIA;
   const self = rows.find((row) => row.name === PRODUCT_NAME)?.id ?? "pr-agent";
   const criteriaPercent = 26;
   const toolPercent = (100 - criteriaPercent) / rows.length;

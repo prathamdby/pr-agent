@@ -3,9 +3,16 @@ import * as stylex from "@stylexjs/stylex";
 import { ButtonLink } from "@/components/button";
 import { CodeBlock } from "@/components/code-block";
 import { ArrowUpRight } from "@/components/icons";
-import { useSuspenseQuery } from "@tanstack/react-query";
 import { Section, SectionHeading } from "@/components/section";
-import { usageQuery } from "@/lib/queries";
+import {
+  APP_FIELDS,
+  COMPOSE_SNIPPET,
+  ENV_SNIPPET,
+  QUICKSTART_HEADING,
+  QUICKSTART_INTRO,
+  QUICKSTART_STEPS,
+  SLASH_COMMANDS,
+} from "@/lib/content";
 import { DOCS_URL } from "@/lib/site";
 import { cx, sx } from "@/lib/ui";
 import { shadows } from "../styles/shadows.stylex";
@@ -214,8 +221,13 @@ function Step({ n, title, body, children }: StepProps) {
 }
 
 export function Quickstart() {
-  const { heading, intro, steps, fields, commands, compose, env } =
-    useSuspenseQuery(usageQuery).data;
+  const heading = QUICKSTART_HEADING;
+  const intro = QUICKSTART_INTRO;
+  const steps = QUICKSTART_STEPS;
+  const fields = APP_FIELDS;
+  const commands = SLASH_COMMANDS;
+  const compose = COMPOSE_SNIPPET;
+  const env = ENV_SNIPPET;
   const [stepOne, stepTwo, stepThree] = steps;
   return (
     <Section id="usage" labelledBy="usage-heading">

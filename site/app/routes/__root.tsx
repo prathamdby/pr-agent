@@ -1,13 +1,11 @@
-import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
-import { Outlet, createRootRouteWithContext, useRouterState } from "@tanstack/react-router";
+import { Outlet, createRootRoute, useRouterState } from "@tanstack/react-router";
 import { useEffect } from "react";
+import { SectionPrefetch } from "@/components/deferred-sections";
 import { NotFound } from "@/components/not-found";
 import { DocumentScrollBar } from "@/components/scroll-area";
 import { isNotFoundMatch, seoHead } from "@/lib/seo";
 
-type RouterContext = { readonly queryClient: QueryClient };
-
-export const Route = createRootRouteWithContext<RouterContext>()({
+export const Route = createRootRoute({
   component: RootLayout,
   notFoundComponent: NotFound,
 });
@@ -58,9 +56,9 @@ function HeadSync() {
 }
 
 function RootLayout() {
-  const { queryClient } = Route.useRouteContext();
   return (
-    <QueryClientProvider client={queryClient}>
+    <>
+      <SectionPrefetch />
       <a href="#main-content" className="skip-link">
         Skip to content
       </a>
@@ -69,6 +67,6 @@ function RootLayout() {
       </div>
       <DocumentScrollBar />
       <HeadSync />
-    </QueryClientProvider>
+    </>
   );
 }

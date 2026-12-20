@@ -1,13 +1,11 @@
 import type { ComponentType, ReactNode } from "react";
 import * as stylex from "@stylexjs/stylex";
-import { useSuspenseQuery } from "@tanstack/react-query";
 import { GhPill } from "@/components/github-output/primitives";
 import { Info } from "@/components/icons";
 import { Document, Eye, Question, Refresh, Wrench } from "@/components/icons-deferred";
 import { Section, SectionHeading } from "@/components/section";
 import { TruncatedText } from "@/components/truncated-text";
-import { capabilitiesQuery } from "@/lib/queries";
-import type { CapabilityId } from "@/lib/content";
+import { CAPABILITIES, type CapabilityId } from "@/lib/content";
 import { cx, sx } from "@/lib/ui";
 import { shared } from "@/styles/shared";
 
@@ -441,7 +439,7 @@ function TriageCard({ items }: { readonly items: readonly CapabilityItem[] }) {
 }
 
 export function Capabilities() {
-  const items = useSuspenseQuery(capabilitiesQuery).data;
+  const items = CAPABILITIES;
   return (
     <Section id="capabilities" labelledBy="capabilities-heading">
       <SectionHeading

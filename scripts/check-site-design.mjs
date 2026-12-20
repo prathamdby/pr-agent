@@ -59,7 +59,6 @@ const REQUIRED_PINS = {
   "babel-plugin-react-compiler": "1.0.0",
   "@tanstack/react-router": "1.171.0",
   "@tanstack/router-plugin": "1.170.1",
-  "@tanstack/react-query": "5.108.9",
   "@stylexjs/stylex": "0.19.2",
   "@stylexjs/unplugin": "0.19.2",
   "@tanstack/redact": "0.3.1",

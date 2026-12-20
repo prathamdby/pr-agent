@@ -171,4 +171,102 @@ describe("prerendered hydration", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 120_000);
+
+  it("replays early section interactions and starts analytics on interaction", async () => {
+    const { server, origin } = await startStaticServer();
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        executablePath: chromiumPath(),
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        colorScheme: "light",
+        reducedMotion: "reduce",
+        locale: "en-US",
+        isMobile: true,
+        hasTouch: true,
+      });
+      const page = await context.newPage();
+      const errors: string[] = [];
+      const analyticsRequests: string[] = [];
+      const exampleChunkRequests: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (message.type() === "error") errors.push(message.text());
+      });
+      page.on("request", (request) => {
+        const url = request.url();
+        if (/\/assets\/analytics-[^/]+\.js$/.test(url)) analyticsRequests.push(url);
+        if (/\/assets\/use-cases-[^/]+\.js$/.test(url)) exampleChunkRequests.push(url);
+      });
+      await page.route("**/_vercel/insights/**", (route) => {
+        if (route.request().url().endsWith("/script.js")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/javascript",
+            body: "window.va = window.va || function () {};",
+          });
+        }
+        return route.fulfill({ status: 204, body: "" });
+      });
+      await page.route("**/assets/use-cases-*.js", async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        await route.continue();
+      });
+
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      expect(analyticsRequests).toHaveLength(0);
+      const analyticsRequest = page.waitForRequest(
+        (request) => /\/assets\/analytics-[^/]+\.js$/.test(request.url()),
+        { timeout: 10_000 },
+      );
+      await page.evaluate(() => {
+        document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      });
+      await analyticsRequest;
+      await setTheme(page, "dark");
+      expect(exampleChunkRequests).toHaveLength(0);
+
+      const label = await page.evaluate(async () => {
+        const tabs = [...document.querySelectorAll<HTMLButtonElement>('button[role="tab"]')];
+        const target = tabs.find((tab) => tab.getAttribute("aria-selected") !== "true") ?? tabs[1];
+        if (target === undefined) {
+          throw new Error("No tabs found");
+        }
+        const text = target.textContent ?? "";
+        target.scrollIntoView({ block: "center" });
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+        );
+        const current =
+          [...document.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
+            (tab) => tab.textContent === text,
+          ) ?? target;
+        current.click();
+        return text;
+      });
+      await page.waitForFunction(
+        (text) => {
+          const tab = [...document.querySelectorAll('button[role="tab"]')].find(
+            (candidate) => candidate.textContent === text,
+          );
+          const panel = tab
+            ? document.getElementById(tab.getAttribute("aria-controls") ?? "")
+            : null;
+          return tab?.getAttribute("aria-selected") === "true" && panel !== null && !panel.hidden;
+        },
+        label,
+        { timeout: 10_000 },
+      );
+      expect(exampleChunkRequests).toHaveLength(1);
+      expect(errors).toHaveLength(0);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
 });

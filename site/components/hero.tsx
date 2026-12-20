@@ -4,9 +4,8 @@ import { CopyButton } from "@/components/copy-button";
 import { ArrowUpRight, ChevronRight, Star } from "@/components/icons";
 import { PrWindow } from "@/components/pr-window";
 import { ClaudeMark, GeminiMark, OpenAiMark } from "@/components/provider-logos";
-import { useSuspenseQuery } from "@tanstack/react-query";
 import { renderSetupPrompt } from "@/lib/agentResources";
-import { heroQuery } from "@/lib/queries";
+import { HERO_CTA_NOTE, HERO_HEADING, HERO_HEADING_PILL, HERO_SUPPORT } from "@/lib/content";
 import { REPO_URL, SITE_ORIGIN } from "@/lib/site";
 import { shared } from "@/styles/shared";
 import { shadows } from "../styles/shadows.stylex";
@@ -243,7 +242,10 @@ function AssistantMarks() {
 }
 
 export function Hero() {
-  const { heading, pill, support, note } = useSuspenseQuery(heroQuery).data;
+  const heading = HERO_HEADING;
+  const pill = HERO_HEADING_PILL;
+  const support = HERO_SUPPORT;
+  const note = HERO_CTA_NOTE;
   const separator = ": ";
   const split = heading.indexOf(separator);
   const brand = heading.slice(0, split);

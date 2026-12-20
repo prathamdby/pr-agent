@@ -1,6 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { providersQuery } from "@/lib/queries";
+import { PROVIDER_MARKS } from "@/components/provider-logos";
 import { sx } from "@/lib/ui";
 import { shared } from "../styles/shared";
 
@@ -69,7 +68,7 @@ const styles = stylex.create({
 });
 
 export function Providers() {
-  const { marks } = useSuspenseQuery(providersQuery).data;
+  const marks = PROVIDER_MARKS;
   return (
     <section
       id="providers"

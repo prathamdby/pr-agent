@@ -13,11 +13,13 @@ function trigger() {
 }
 
 function schedule() {
-  if ("requestIdleCallback" in window) {
-    window.requestIdleCallback(start, { timeout: 6000 });
-  } else {
-    setTimeout(start, 4000);
-  }
+  window.setTimeout(() => {
+    if ("requestIdleCallback" in window) {
+      window.requestIdleCallback(start, { timeout: 4000 });
+    } else {
+      start();
+    }
+  }, 2500);
 }
 
 export function startAnalytics() {

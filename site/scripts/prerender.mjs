@@ -48,18 +48,32 @@ function linkTag(entry) {
   return `<link${attrs(mapped)}/>`;
 }
 
-function manifestEntryAssets() {
+function manifestEntryAssets(notFound) {
   const manifestPath = path.join(distDir, ".vite", "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const entry = manifest["index.html"];
   if (!entry) {
     throw new Error("Missing index.html in Vite manifest");
   }
+  const preload = new Set();
+  if (!notFound) {
+    for (const key of ["index.html", ...(entry.imports ?? [])]) {
+      for (const dynamicKey of manifest[key]?.dynamicImports ?? []) {
+        if (!dynamicKey.startsWith("app/routes/")) continue;
+        const file = manifest[dynamicKey]?.file;
+        if (typeof file === "string" && file !== entry.file) preload.add(file);
+      }
+    }
+  }
   const css = (entry.css ?? []).map((file) => `/${file}`);
-  return { entryScript: `/${entry.file}`, css };
+  return {
+    entryScript: `/${entry.file}`,
+    preloadScripts: [...preload].map((file) => `/${file}`),
+    css,
+  };
 }
 
-function renderDocument({ appHtml, notFound, entryScript, css }) {
+function renderDocument({ appHtml, notFound, entryScript, preloadScripts, css }) {
   const head = seoHead(notFound, css[0] ?? "");
   const stylesheetLinks = css.map((href) => `<link rel="stylesheet" href="${href}"/>`).join("");
   const metaTags = head.meta.map(metaTag).join("");
@@ -67,11 +81,16 @@ function renderDocument({ appHtml, notFound, entryScript, css }) {
     .filter((link) => link.rel !== "stylesheet")
     .map(linkTag)
     .join("");
-  return `<!doctype html><html lang="en" class="scroll-root"><head>${stylesheetLinks}${metaTags}${linkTags}<script>${renderThemeScript()}</script><script>${ANALYTICS_SCRIPT}</script></head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script><script type="module" crossorigin src="${entryScript}"></script></body></html>`;
+  const preloadLinks = preloadScripts
+    .map((href) => `<link rel="modulepreload" crossorigin href="${href}"/>`)
+    .join("");
+  const monoPreload = notFound
+    ? ""
+    : `<link rel="preload" href="/fonts/GeistMono-Variable.woff2" as="font" type="font/woff2" crossorigin="anonymous" fetchpriority="low"/>`;
+  return `<!doctype html><html lang="en" class="scroll-root"><head>${stylesheetLinks}${metaTags}${linkTags}${monoPreload}<script>${renderThemeScript()}</script><script>${ANALYTICS_SCRIPT}</script></head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script>${preloadLinks}<script type="module" crossorigin async fetchpriority="low" src="${entryScript}"></script></body></html>`;
 }
 
 const { renderApp } = await import(path.join(siteDir, ".ssr", "entry-server.js"));
-const { entryScript, css } = manifestEntryAssets();
 const home = await renderApp("/");
 if (home.notFound) {
   throw new Error("Home route rendered as not found");
@@ -82,10 +101,18 @@ if (!missing.notFound) {
 }
 fs.writeFileSync(
   path.join(distDir, "index.html"),
-  renderDocument({ appHtml: home.appHtml, notFound: false, entryScript, css }),
+  renderDocument({
+    appHtml: home.appHtml,
+    notFound: false,
+    ...manifestEntryAssets(false),
+  }),
 );
 fs.writeFileSync(
   path.join(distDir, "404.html"),
-  renderDocument({ appHtml: missing.appHtml, notFound: true, entryScript, css }),
+  renderDocument({
+    appHtml: missing.appHtml,
+    notFound: true,
+    ...manifestEntryAssets(true),
+  }),
 );
 console.log("Prerendered index.html and 404.html");

@@ -1,20 +1,9 @@
-import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory, createRouter, type RouterHistory } from "@tanstack/react-router";
 import { routeTree } from "../routeTree.gen";
 
 export function createApp({ history }: { readonly history?: RouterHistory } = {}) {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: {
-        staleTime: Infinity,
-        gcTime: Infinity,
-        retry: false,
-      },
-    },
-  });
   const router = createRouter({
     routeTree,
-    context: { queryClient },
     history,
     defaultPreload: "intent",
     defaultPreloadDelay: 50,
@@ -22,7 +11,7 @@ export function createApp({ history }: { readonly history?: RouterHistory } = {}
     scrollRestoration: true,
   });
   router.ssr = { manifest: undefined };
-  return { router, queryClient };
+  return { router };
 }
 
 export function memoryApp(pathname: string) {

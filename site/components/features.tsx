@@ -3,8 +3,7 @@ import { ButtonLink } from "@/components/button";
 import { ArrowUpRight } from "@/components/icons";
 import { Comment, Gauge, PullRequest, Scan, Server } from "@/components/icons-deferred";
 import { Section, SectionTitle } from "@/components/section";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { featuresQuery } from "@/lib/queries";
+import { FEATURES } from "@/lib/content";
 import { DOCS_URL } from "@/lib/site";
 import { cx, sx } from "@/lib/ui";
 import { shadows } from "../styles/shadows.stylex";
@@ -129,7 +128,7 @@ const styles = stylex.create({
 });
 
 export function Features() {
-  const features = useSuspenseQuery(featuresQuery).data;
+  const features = FEATURES;
   return (
     <Section id="features" labelledBy="features-heading">
       <div className={sx(styles.layout)}>

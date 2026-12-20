@@ -13,12 +13,60 @@ import {
   llmsClientNudgePlugin,
 } from "./lib/llmsTxtPlugins.ts";
 
+const DEFERRED_SECTION =
+  /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.tsx?$/;
+
+function collapseClientSharedChunks(): PluginOption {
+  return {
+    name: "collapse-client-shared-chunks",
+    apply: "build",
+    configEnvironment(name, options) {
+      if (name !== "client") {
+        return;
+      }
+      options.build ??= {};
+      options.build.modulePreload = false;
+      const current = options.build.rolldownOptions ?? {};
+      const output = current.output;
+      const group = {
+        name: "critical",
+        priority: 30,
+        minSize: 0,
+        test: (id: string) =>
+          /\/site\/(app|components|lib|styles)\//.test(id) &&
+          !/\.css($|\?)/.test(id) &&
+          !id.includes("entry-client") &&
+          !id.includes("lib/analytics") &&
+          !DEFERRED_SECTION.test(id),
+      };
+      const applySplit = (item: Exclude<typeof output, readonly unknown[] | undefined>) => {
+        const splitting = item.codeSplitting;
+        const previous = typeof splitting === "object" && splitting !== null ? splitting : {};
+        return {
+          ...item,
+          codeSplitting: {
+            ...previous,
+            groups: [...(previous.groups ?? []), group],
+          },
+        };
+      };
+      options.build.rolldownOptions = {
+        ...current,
+        output: Array.isArray(output)
+          ? output.map((item) => applySplit(item))
+          : applySplit(output ?? {}),
+      };
+    },
+  };
+}
+
 const siteDir = fileURLToPath(new URL(".", import.meta.url));
 const renderer = process.env.SITE_RENDERER === "react-dom" ? "react-dom" : "redact";
 const outDir = process.env.SITE_OUT_DIR ?? "dist";
 
 export default defineConfig(({ isSsrBuild }) => {
   const plugins: PluginOption[] = [
+    collapseClientSharedChunks(),
     tanstackRouter({
       target: "react",
       routesDirectory: "app/routes",

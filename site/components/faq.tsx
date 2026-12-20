@@ -3,8 +3,7 @@ import { ButtonLink } from "@/components/button";
 import { ArrowUpRight } from "@/components/icons";
 import { Plus } from "@/components/icons-deferred";
 import { Section, SectionTitle } from "@/components/section";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { faqQuery } from "@/lib/queries";
+import { FAQ_ITEMS } from "@/lib/content";
 import { REPO_URL } from "@/lib/site";
 import { cx, sx } from "@/lib/ui";
 
@@ -101,7 +100,7 @@ const styles = stylex.create({
 });
 
 export function Faq() {
-  const faqItems = useSuspenseQuery(faqQuery).data;
+  const faqItems = FAQ_ITEMS;
   return (
     <Section id="faq" labelledBy="faq-heading">
       <div className={sx(styles.layout)}>

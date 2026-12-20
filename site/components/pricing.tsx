@@ -2,8 +2,7 @@ import type { ComponentType } from "react";
 import * as stylex from "@stylexjs/stylex";
 import { Server, Shield, Wallet } from "@/components/icons-deferred";
 import { SectionTitle } from "@/components/section";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { pricingQuery } from "@/lib/queries";
+import { PRICING_PLANS } from "@/lib/content";
 import { cx, sx } from "@/lib/ui";
 import { shadows } from "../styles/shadows.stylex";
 import { shared } from "@/styles/shared";
@@ -128,7 +127,7 @@ const styles = stylex.create({
 });
 
 export function Pricing() {
-  const plans = useSuspenseQuery(pricingQuery).data;
+  const plans = PRICING_PLANS;
   return (
     <section aria-labelledby="pricing-heading" className={cx("sky-band", sx(styles.section))}>
       <div id="pricing" className={cx("container-x", sx(shared.scrollMtPageSm))}>
