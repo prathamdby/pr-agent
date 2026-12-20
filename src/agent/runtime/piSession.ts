@@ -1237,7 +1237,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             message: "Duplicate tool call id in one assistant message",
           });
         }
-        if (loopSignal.aborted && !budget.stopped && !turnFlags.repeatStopped) {
+        if (loopSignal.aborted && !budget.stopped) {
           throw new AppError({
             domain: "agent",
             kind: "session_aborted",
@@ -1251,10 +1251,10 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             message: "Provider declined the request (stop_reason: refusal)",
           });
         }
-        if (terminalProviderError !== undefined && !budget.stopped && !turnFlags.repeatStopped) {
+        if (terminalProviderError !== undefined && !budget.stopped) {
           throw terminalProviderError;
         }
-        if (loopError !== undefined && !budget.stopped && !turnFlags.repeatStopped) {
+        if (loopError !== undefined && !budget.stopped) {
           throw toAppError(loopError, { domain: "provider", kind: "request_failed" });
         }
         const promptMeta = promptMetadataFromText(prompt);

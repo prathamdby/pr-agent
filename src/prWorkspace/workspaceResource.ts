@@ -17,6 +17,7 @@ import { logDebug, logWarn } from "../evlog.ts";
 import {
   LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS,
   LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY,
+  WORKSPACE_FREE_SPACE_WARN_HEADROOM_RATIO,
 } from "../settings/index.ts";
 import { isPlainObject } from "../util/typeGuards.ts";
 
@@ -209,7 +210,9 @@ export async function ensureWorkspaceFreeSpace(dir: string, minBytes: number, me
       context: { minBytes },
     });
   }
-  const warnHeadroomBytes = requiredBytes + requiredBytes / 4n;
+  const warnHeadroomBytes =
+    requiredBytes +
+    (requiredBytes * BigInt(Math.round(WORKSPACE_FREE_SPACE_WARN_HEADROOM_RATIO * 100))) / 100n;
   if (availableBytes < warnHeadroomBytes) {
     logWarn("workspace_free_space_low", {
       dir,

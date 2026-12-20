@@ -548,24 +548,38 @@ describe("analytics facade", () => {
       event: "$ai_generation",
       properties: {
         $ai_input: "repository text",
+        query: "find auth middleware",
+        body: "review comment body",
         apiKey: "opaque-ai-key",
         note: "Bearer secret-ai-token",
       },
     }) as { properties?: Record<string, unknown> } | undefined;
     expect(sanitized?.properties).toEqual({
       $ai_input: "repository text",
-      apiKey: "[redacted]",
+      query: "find auth middleware",
+      body: "review comment body",
+      apiKey: "opaque-ai-key",
       note: "[redacted]",
     });
     capture.capture({
       distinctId: "installation:1",
       event: "$ai_generation",
-      properties: { $ai_input: "repository text", $process_person_profile: false },
+      properties: {
+        $ai_input: "repository text",
+        query: "find auth middleware",
+        body: "Bearer secret-body-token",
+        $process_person_profile: false,
+      },
     });
     expect(created?.captureAi).toHaveBeenCalledWith({
       distinctId: "installation:1",
       event: "$ai_generation",
-      properties: { $ai_input: "repository text", $process_person_profile: false },
+      properties: {
+        $ai_input: "repository text",
+        query: "find auth middleware",
+        body: "[redacted]",
+        $process_person_profile: false,
+      },
     });
   });
 });

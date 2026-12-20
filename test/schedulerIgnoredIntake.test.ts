@@ -200,4 +200,35 @@ describe("webhook request admission boundary", () => {
       release();
     }
   });
+  it("logs safe metadata without raw body text for invalid webhook JSON", async () => {
+    const marker = "distinctive-malformed-webhook-payload-token";
+    const body = Buffer.from(`{"secret":"${marker}"`);
+    const contentType = "application/json; charset=utf-8";
+    const recordEventSpy = vi.spyOn(evlog, "recordEvent");
+    const submit = vi.fn(async () => undefined);
+    const baseReq = request("ping", body, true);
+    const req = {
+      ...baseReq,
+      headers: {
+        ...baseReq.headers,
+        "content-type": contentType,
+      },
+    };
+    expect(await run(req, submit)).toEqual({
+      status: 400,
+      body: "invalid json",
+    });
+    expect(submit).not.toHaveBeenCalled();
+    expect(recordEventSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      "invalid_json",
+      {
+        message: "Invalid JSON body",
+        bodyBytes: body.byteLength,
+        contentType,
+      },
+      "warn",
+    );
+    expect(JSON.stringify(recordEventSpy.mock.calls)).not.toContain(marker);
+  });
 });

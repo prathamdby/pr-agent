@@ -1,7 +1,12 @@
 import os from "node:os";
 import type { Pool, PoolClient } from "pg";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
-import { type Config, REVIEW_CANCEL_POLL_INTERVAL_MS } from "../settings/index.ts";
+import {
+  type Config,
+  LEASE_SLOW_RENEWAL_INTERVAL_RATIO,
+  LEASE_SLOW_RENEWAL_TTL_RATIO,
+  REVIEW_CANCEL_POLL_INTERVAL_MS,
+} from "../settings/index.ts";
 import { AppError, isAppError } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import { isKnownNoAcceptanceMutationError } from "../github/githubErrors.ts";
@@ -49,7 +54,10 @@ export function startLeaseRenewal(
 ): () => void {
   const ttlMs = cfg.queue.prActorLeaseTtlSeconds * 1000;
   const intervalMs = cfg.queue.prActorLeaseRenewalIntervalSeconds * 1000;
-  const slowRenewalThresholdMs = Math.max(1, Math.min(intervalMs * 0.5, ttlMs * 0.1));
+  const slowRenewalThresholdMs = Math.max(
+    1,
+    Math.min(intervalMs * LEASE_SLOW_RENEWAL_INTERVAL_RATIO, ttlMs * LEASE_SLOW_RENEWAL_TTL_RATIO),
+  );
   let lastRenewedAtMs = Date.now();
   let consecutiveFailures = 0;
   const timer = setInterval(() => {

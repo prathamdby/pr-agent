@@ -4,6 +4,7 @@ import {
   sanitizeTelemetryRecord,
   sanitizeTelemetryString,
   type PostHogEventMessage,
+  type TelemetrySanitizeOptions,
 } from "../security/redact.ts";
 import { ANALYTICS_SHUTDOWN_TIMEOUT_MS } from "../settings/index.ts";
 
@@ -46,6 +47,7 @@ let state: { readonly sink: AnalyticsSink; readonly enabled: boolean } = {
 
 function sanitizeBeforeSend<T extends PostHogEventMessage>(
   event: T | null,
+  options?: TelemetrySanitizeOptions,
 ):
   | T
   | {
@@ -55,7 +57,7 @@ function sanitizeBeforeSend<T extends PostHogEventMessage>(
     }
   | null {
   if (event == null) return null;
-  const sanitized = sanitizePostHogEvent(event);
+  const sanitized = sanitizePostHogEvent(event, options);
   if (sanitized === event) return event;
   if (sanitized == null || typeof sanitized.event !== "string") return null;
   return {
@@ -76,14 +78,14 @@ export async function createPostHogAiCapture(opts: {
     maxQueueSize: 1000,
     enableExceptionAutocapture: false,
     enableFullAiCapture: true,
-    before_send: (event) => sanitizeBeforeSend(event),
+    before_send: (event) => sanitizeBeforeSend(event, { redactKeys: false }),
   });
   return {
     capture(input) {
       client.captureAi({
         distinctId: sanitizeTelemetryString(input.distinctId),
         event: input.event,
-        properties: sanitizeTelemetryRecord(input.properties) ?? {},
+        properties: sanitizeTelemetryRecord(input.properties, { redactKeys: false }) ?? {},
       });
     },
     flush: () => client.flush(),

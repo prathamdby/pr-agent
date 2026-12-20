@@ -20,6 +20,7 @@ import {
   LOCAL_WORKSPACE_CLONE_TIMEOUT_MS,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_LIMIT_BYTES,
   LOCAL_WORKSPACE_FETCH_LOW_SPEED_TIME_SECONDS,
+  LOCAL_WORKSPACE_FETCH_SLOW_WARN_RATIO,
   LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
   LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB,
   LOCAL_WORKSPACE_MAX_FETCH_BYTES,
@@ -486,7 +487,9 @@ async function buildLocalWorkspace(
           fetchTimeoutMs,
         );
         recorder.fetchAttempts.push(succeededFetchAttempt(mode, diagnostics));
-        const fetchWarnThresholdMs = Math.ceil(fetchTimeoutMs * 0.75);
+        const fetchWarnThresholdMs = Math.ceil(
+          fetchTimeoutMs * LOCAL_WORKSPACE_FETCH_SLOW_WARN_RATIO,
+        );
         if (diagnostics.elapsedMs >= fetchWarnThresholdMs) {
           logWarn("local_pr_workspace_fetch_slow", {
             owner,

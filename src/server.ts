@@ -12,7 +12,11 @@ import {
   recordEvent,
   type RequestLogger,
 } from "./evlog.ts";
-import { type Config, GITHUB_WEBHOOK_RESPONSE_MARGIN_MS } from "./settings/index.ts";
+import {
+  type Config,
+  GITHUB_WEBHOOK_RESPONSE_MARGIN_MS,
+  WEBHOOK_LATENCY_WARN_RATIO,
+} from "./settings/index.ts";
 import { isRecord } from "./util/typeGuards.ts";
 import { toIntakeCommand } from "./webhook/intakeCommand.ts";
 import { WebhookParseError, parseGithubPayload } from "./webhook/parseGithubPayload.ts";
@@ -502,7 +506,7 @@ export async function processWebhookPostRequest(
         responseBudgetMs,
       },
     });
-    const latencyWarnThresholdMs = Math.ceil(responseBudgetMs * 0.75);
+    const latencyWarnThresholdMs = Math.ceil(responseBudgetMs * WEBHOOK_LATENCY_WARN_RATIO);
     if (elapsedMs > input.cfg.webhook.timeoutMs) {
       const fields = {
         event: githubEvent,
