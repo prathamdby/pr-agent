@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
-  "installCommand": "npm install --global --prefix /tmp/pr-agent-bun --ignore-scripts --engine-strict --min-release-age=7 --min-release-age-exclude=bun --min-release-age-exclude=@oven/bun-linux-x64 bun@1.5.0-canary.20261219.1 && ln -sf /tmp/pr-agent-bun/lib/node_modules/bun/node_modules/@oven/bun-linux-x64/bin/bun /tmp/pr-agent-bun/bin/bun && /tmp/pr-agent-bun/bin/bun install --frozen-lockfile",
+  "installCommand": "sh scripts/install-bun.sh bun@1.5.0-canary.20261219.1",
   "buildCommand": "/tmp/pr-agent-bun/bin/bun run build",
   "outputDirectory": "dist",
   "routes": [
