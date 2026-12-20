@@ -76,7 +76,18 @@ describe("site dev server", () => {
     let output = "";
     const dev = spawn(
       process.execPath,
-      ["run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"],
+      [
+        "run",
+        "dev",
+        "--",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--strictPort",
+        "--config",
+        "test/vite.dev-test.config.ts",
+      ],
       { cwd: siteDir, stdio: ["ignore", "pipe", "pipe"], detached: true },
     );
     dev.stdout.on("data", (chunk: Buffer) => {
