@@ -322,4 +322,148 @@ describe("prerendered hydration", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 60_000);
+
+  it("restores home head metadata on client navigation from the 404 page", async () => {
+    const { server, origin } = await startStaticServer();
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        executablePath: chromiumPath(),
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+        reducedMotion: "reduce",
+        locale: "en-US",
+      });
+      const page = await context.newPage();
+      const consoleErrors: string[] = [];
+      const pageErrors: string[] = [];
+      page.on("console", (message) => {
+        if (message.type() !== "error") {
+          return;
+        }
+        const url = message.location().url;
+        if (url === `${origin}/missing-route` && message.text().includes("status of 404")) {
+          return;
+        }
+        consoleErrors.push(`${message.text()} [${url}]`);
+      });
+      page.on("pageerror", (error) => {
+        pageErrors.push(error.message);
+      });
+      await page.route("**/_vercel/insights/**", (route) => {
+        if (route.request().url().endsWith("/script.js")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/javascript",
+            body: "window.va = window.va || function () {};",
+          });
+        }
+        return route.fulfill({ status: 204, body: "" });
+      });
+      const head = () =>
+        page.evaluate(() => ({
+          robots: document.querySelector('meta[name="robots"]')?.getAttribute("content") ?? null,
+          canonical: document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
+          ogUrl: document.querySelector('meta[property="og:url"]')?.getAttribute("content") ?? null,
+        }));
+
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      const home = await head();
+      expect(home.robots).toBeTruthy();
+      expect(home.canonical).toBeTruthy();
+      expect(home.ogUrl).toBeTruthy();
+
+      const response = await page.goto(`${origin}/missing-route`, {
+        waitUntil: "load",
+        timeout: 30_000,
+      });
+      expect(response?.status()).toBe(404);
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      const notFound = await head();
+      expect(notFound.robots).toBe("noindex, follow");
+      expect(notFound.canonical).toBeNull();
+      expect(notFound.ogUrl).toBeNull();
+
+      await page.getByRole("link", { name: /PR Agent home/i }).click();
+      await page.waitForURL(`${origin}/`, { timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelector('meta[name="robots"]')?.getAttribute("content") ===
+            expected.robots &&
+          document.querySelector('link[rel="canonical"]')?.getAttribute("href") ===
+            expected.canonical &&
+          document.querySelector('meta[property="og:url"]')?.getAttribute("content") ===
+            expected.ogUrl,
+        home,
+        { timeout: 30_000 },
+      );
+      expect(await head()).toEqual(home);
+      expect(pageErrors).toHaveLength(0);
+      expect(consoleErrors).toHaveLength(0);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 120_000);
+
+  it("starts analytics on the load timer without user interaction", async () => {
+    const { server, origin } = await startStaticServer();
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        executablePath: chromiumPath(),
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        colorScheme: "light",
+        reducedMotion: "reduce",
+        locale: "en-US",
+        isMobile: true,
+        hasTouch: true,
+      });
+      const page = await context.newPage();
+      const errors: string[] = [];
+      const analyticsRequests: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (message.type() === "error") errors.push(message.text());
+      });
+      page.on("request", (request) => {
+        if (/\/assets\/analytics-[^/]+\.js$/.test(request.url()))
+          analyticsRequests.push(request.url());
+      });
+      await page.route("**/_vercel/insights/**", (route) => {
+        if (route.request().url().endsWith("/script.js")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/javascript",
+            body: "window.va = window.va || function () {};",
+          });
+        }
+        return route.fulfill({ status: 204, body: "" });
+      });
+      const analyticsRequest = page.waitForRequest(
+        (request) => /\/assets\/analytics-[^/]+\.js$/.test(request.url()),
+        { timeout: 10_000 },
+      );
+
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      expect(analyticsRequests).toHaveLength(0);
+      await analyticsRequest;
+      expect(analyticsRequests).toHaveLength(1);
+      expect(errors).toHaveLength(0);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
 });

@@ -1,11 +1,18 @@
-let started = false;
+let state: "idle" | "loading" | "done" = "idle";
 
 function start() {
-  if (started) {
+  if (state !== "idle") {
     return;
   }
-  started = true;
-  void import("@/lib/analytics").then((module) => module.sampleWebVitals());
+  state = "loading";
+  void import("@/lib/analytics")
+    .then((module) => {
+      state = "done";
+      module.sampleWebVitals();
+    })
+    .catch(() => {
+      state = "idle";
+    });
 }
 
 function trigger() {
@@ -23,8 +30,8 @@ function schedule() {
 }
 
 export function startAnalytics() {
-  window.addEventListener("pointerdown", trigger, { once: true, passive: true });
-  window.addEventListener("keydown", trigger, { once: true });
+  window.addEventListener("pointerdown", trigger, { passive: true });
+  window.addEventListener("keydown", trigger);
   if (document.readyState === "complete") {
     schedule();
   } else {
