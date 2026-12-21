@@ -69,6 +69,7 @@ export type PhasedExecutorParams<TOutput extends Record<string, unknown>, TResul
     workItemId: string,
     leaseEpoch: number,
   ) => Promise<void>;
+  readonly lockCommit?: (client: PoolClient) => Promise<void>;
   readonly decode: (raw: unknown) => TOutput | null;
   readonly checkFreshness?: () => Promise<
     { readonly ok: true } | { readonly ok: false; readonly result: TResult }
@@ -266,6 +267,9 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
   await transact(async (client) => {
     if (params.fence.kind === "lease") {
       await lockLease(client, params.workItemId, params.fence.epoch);
+    }
+    if (params.lockCommit) {
+      await params.lockCommit(client);
     }
 
     if (encoded.ok) {

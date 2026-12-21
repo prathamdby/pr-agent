@@ -1,10 +1,10 @@
 import * as v from "valibot";
 import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
-import {
-  cleanupWorkOutputArtifactBestEffort,
-  runSaveThenPublish,
-  workOutputInputFingerprint,
-} from "../saveThenPublish.ts";
+import { cleanupWorkOutputArtifactBestEffort } from "../saveThenPublish.ts";
+import { canonicalInputFingerprint } from "../canonicalArtifact.ts";
+import { runPhasedExecutor } from "../executorKernel.ts";
+import { maxAttempts } from "../retryPolicy.ts";
+import { withSessionLock } from "../../db/sessionLock.ts";
 import type { BotIdentity } from "../../github/appAuth.ts";
 import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
@@ -23,14 +23,14 @@ import {
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import { logWarn } from "../../evlog.ts";
-import { ASK_PUBLISH_LENS } from "../../settings/index.ts";
+import { ASK_PUBLISH_LENS, POSTGRES_LOCK_TIMEOUT_MS } from "../../settings/index.ts";
 import { getOperationIntent } from "../operationIntentRepository.ts";
 import { askFailureReplyOperationKey, askReplyOperationKey, publishOnce } from "../publishOnce.ts";
 import { fenceForEpoch } from "../writeFence.ts";
 import { createAskExecutionId, recordAskProviderUsage } from "../askQuota.ts";
 import type { AskWorkItem } from "../types.ts";
 import type { DurableExecutionResult } from "../durableJob.ts";
-import { errorMessage } from "../../errors/appError.ts";
+import { AppError, errorMessage } from "../../errors/appError.ts";
 
 function replyTargetKindFromIntentDetail(
   value: unknown,
@@ -291,6 +291,49 @@ async function finalizeAskReplyPublish(params: {
   }
 }
 
+function withAskPublishClaim<T>(
+  pool: Pool,
+  workItemId: string,
+  apply: () => Promise<T>,
+): Promise<T> {
+  return withSessionLock(
+    pool,
+    { kind: "ask_publish", workItemId },
+    {
+      mode: "wait",
+      deadline: performance.now() + POSTGRES_LOCK_TIMEOUT_MS,
+      capacityError: (poolMax) =>
+        new AppError({
+          domain: "agent_work",
+          kind: "ask_publish_lock_capacity",
+          message: "Ask publication serialization needs a pool with at least two connections",
+          context: { workItemId, poolMax },
+        }),
+      timeoutError: new AppError({
+        domain: "agent_work",
+        kind: "ask_publish_lock_timeout",
+        message: "Ask publication lock acquisition timed out",
+        context: { workItemId, timeoutMs: POSTGRES_LOCK_TIMEOUT_MS },
+      }),
+      onAcquireError: (error) => {
+        throw error instanceof AppError
+          ? error
+          : new AppError({
+              domain: "agent_work",
+              kind: "ask_publish_lock_failed",
+              message: "Ask publication lock acquisition failed",
+              context: { workItemId },
+              cause: error,
+            });
+      },
+      onUnlockError: (error) => {
+        logWarn("ask_publish_unlock_failed", { workItemId, message: errorMessage(error) });
+      },
+    },
+    () => apply(),
+  );
+}
+
 async function publishNewAskReply(params: {
   readonly getBotIdentity: () => Promise<BotIdentity>;
   readonly pool: Pool;
@@ -298,8 +341,9 @@ async function publishNewAskReply(params: {
   readonly item: AskWorkItem;
   readonly answer: Parameters<typeof publishAskAnswer>[3];
   readonly leaseEpoch: number | null;
+  readonly executionGeneration?: string;
 }) {
-  const { getBotIdentity, pool, prSurface, item, answer, leaseEpoch } = params;
+  const { getBotIdentity, pool, prSurface, item, answer, leaseEpoch, executionGeneration } = params;
   const { payload } = item;
   const operationKey = askReplyOperationKey(item.resourceKey, payload.commentId);
   let selectedTargetKind = payload.replyTarget.kind;
@@ -329,6 +373,7 @@ async function publishNewAskReply(params: {
       resourceKey: item.resourceKey,
       reviewLens: ASK_PUBLISH_LENS,
       replyTargetKind: payload.replyTarget.kind,
+      ...(executionGeneration === undefined ? {} : { executionGeneration }),
     },
     recover: async () => {
       const bot = await getBotIdentity();
@@ -396,7 +441,13 @@ async function publishNewAskReply(params: {
 
 const askArtifactSchema = v.strictObject({
   answer: v.pipe(v.string(), v.minLength(1)),
+  executionGeneration: v.optional(v.pipe(v.string(), v.minLength(1))),
 });
+
+type SavedAskArtifact = {
+  readonly answer: string;
+  readonly executionGeneration?: string;
+};
 
 export function createAskWorkExecution({
   cfg,
@@ -482,25 +533,36 @@ export function createAskWorkExecution({
         };
       }
 
-      const inputFingerprint = workOutputInputFingerprint({
+      const executionGeneration = env.durability.executionId;
+      const inputFingerprint = canonicalInputFingerprint({
         workItemId: item.id,
         headSha,
         commentId: payload.commentId,
         replyTarget: payload.replyTarget,
       });
 
-      return runSaveThenPublish({
-        client: pool,
+      return runPhasedExecutor<SavedAskArtifact, DurableExecutionResult>({
+        pool,
         workItemId: item.id,
         artifactKind: "ask_reply",
         headSha,
         inputFingerprint,
         fence,
-        attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+        maxPublicationAttempts: maxAttempts(cfg),
+        lockCommit: async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+            `ask-commit:${item.id}`,
+          ]);
+        },
         decode: (raw) => {
           const parsed = v.safeParse(askArtifactSchema, raw);
           if (!parsed.success) return null;
-          return { answer: sanitizeAskAnswerText(parsed.output.answer) };
+          return {
+            answer: sanitizeAskAnswerText(parsed.output.answer),
+            ...(parsed.output.executionGeneration === undefined
+              ? {}
+              : { executionGeneration: parsed.output.executionGeneration }),
+          };
         },
         produce: async () => {
           await env.beginAttempt();
@@ -543,83 +605,139 @@ export function createAskWorkExecution({
               });
               return {
                 kind: "output" as const,
-                output: { answer: sanitizeAskAnswerText(result.answer) },
+                output: {
+                  answer: sanitizeAskAnswerText(result.answer),
+                  executionGeneration,
+                },
               };
             },
           );
         },
-        publish: async (output, meta) => {
-          if (meta.fromArtifact) await env.beginAttempt();
-          if (await askReplyPublished()) return { kind: "completed" as const };
-          return publishNewAskReply({
-            getBotIdentity,
-            pool,
-            prSurface,
-            item,
-            answer: output.answer,
-            leaseEpoch: env.leaseEpoch,
-          });
-        },
+        project: async (output) =>
+          withAskPublishClaim(pool, item.id, async () => {
+            if (await askReplyPublished()) return { kind: "completed" as const };
+            const concurrentRecovered = await recoverDeliveredAskReplyCommentId({
+              getBotIdentity,
+              pool,
+              prSurface,
+              item,
+            });
+            if (concurrentRecovered?.kind === "recovered") {
+              const status = await finalizeAskReplyPublish({
+                pool,
+                item,
+                commentId: concurrentRecovered.commentId,
+                targetKind: concurrentRecovered.targetKind,
+                leaseEpoch: env.leaseEpoch,
+              });
+              if (status === "degraded") {
+                return {
+                  kind: "completed" as const,
+                  degradation: [
+                    "reply_recovery_degraded",
+                  ] satisfies readonly AskDegradationReason[],
+                  completion: {
+                    kind: "ask" as const,
+                    outcome: "degraded" as const,
+                    replyTargetKind: concurrentRecovered.targetKind,
+                    durableDegradation: "reply_recovery_degraded" as const,
+                  },
+                };
+              }
+              return {
+                kind: "completed" as const,
+                completion: {
+                  kind: "ask" as const,
+                  outcome: "published" as const,
+                  replyTargetKind: concurrentRecovered.targetKind,
+                },
+              };
+            }
+            if (concurrentRecovered?.kind === "outcome_unknown") {
+              return {
+                kind: "completed" as const,
+                degradation: ["reply_outcome_unknown"] satisfies readonly AskDegradationReason[],
+                completion: {
+                  kind: "ask" as const,
+                  outcome: "degraded" as const,
+                  replyTargetKind: payload.replyTarget.kind,
+                  durableDegradation: "reply_outcome_unknown" as const,
+                },
+              };
+            }
+            return publishNewAskReply({
+              getBotIdentity,
+              pool,
+              prSurface,
+              item,
+              answer: output.answer,
+              leaseEpoch: env.leaseEpoch,
+              executionGeneration: output.executionGeneration ?? executionGeneration,
+            });
+          }),
       });
     },
     onTerminalFailure: async (item, prSurface) => {
       if (!prSurface) return;
-      if (
-        (await decideAskFailureReply({
-          getBotIdentity,
-          pool,
-          prSurface,
-          item,
-        })) === "skip"
-      )
-        return;
-      const payload = item.payload;
-      const operationKey = askFailureReplyOperationKey(item.resourceKey, item.payload.commentId);
-      await publishOnce({
-        client: pool,
-        workItemId: item.id,
-        operationKey,
-        mutationKind: "github.ask_failure_reply",
-        fence: fenceForEpoch(null),
-        detail: {
-          step: "ask_failure_reply",
-          resourceKey: item.resourceKey,
-          reviewLens: ASK_PUBLISH_LENS,
-          replyTargetKind: payload.replyTarget.kind,
-        },
-        recover: async () => {
-          const bot = await getBotIdentity();
-          const recovered = await findAskReplyOnAnyTarget({
-            prSurface,
-            item,
-            botLogin: bot.login,
-            operationKey,
-            operationInstance: item.id,
-          });
-          return recovered == null
-            ? { kind: "absent" as const }
-            : {
-                kind: "reconciled" as const,
-                value: { commentId: recovered.commentId },
-                detail: { replyTargetKind: recovered.targetKind },
-              };
-        },
-        isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
-        mutate: async () => {
-          const published = await publishAskAnswer(
+      await withAskPublishClaim(pool, item.id, async () => {
+        if (
+          (await decideAskFailureReply({
             getBotIdentity,
+            pool,
             prSurface,
             item,
-            formatAskReply({
-              question: payload.question,
-              answer: "PR Agent could not complete this ask after retries. Please try again later.",
-              replyTarget: payload.replyTarget,
-            }),
-            operationKey,
-            true,
-          );
-          return { commentId: published.commentId };
-        },
+          })) === "skip"
+        )
+          return;
+        const payload = item.payload;
+        const operationKey = askFailureReplyOperationKey(item.resourceKey, item.payload.commentId);
+        await publishOnce({
+          client: pool,
+          workItemId: item.id,
+          operationKey,
+          mutationKind: "github.ask_failure_reply",
+          fence: fenceForEpoch(null),
+          detail: {
+            step: "ask_failure_reply",
+            resourceKey: item.resourceKey,
+            reviewLens: ASK_PUBLISH_LENS,
+            replyTargetKind: payload.replyTarget.kind,
+          },
+          recover: async () => {
+            const bot = await getBotIdentity();
+            const recovered = await findAskReplyOnAnyTarget({
+              prSurface,
+              item,
+              botLogin: bot.login,
+              operationKey,
+              operationInstance: item.id,
+            });
+            return recovered == null
+              ? { kind: "absent" as const }
+              : {
+                  kind: "reconciled" as const,
+                  value: { commentId: recovered.commentId },
+                  detail: { replyTargetKind: recovered.targetKind },
+                };
+          },
+          isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
+          mutate: async () => {
+            const published = await publishAskAnswer(
+              getBotIdentity,
+              prSurface,
+              item,
+              formatAskReply({
+                question: payload.question,
+                answer:
+                  "PR Agent could not complete this ask after retries. Please try again later.",
+                replyTarget: payload.replyTarget,
+              }),
+              operationKey,
+              true,
+            );
+            return { commentId: published.commentId };
+          },
+        });
       });
     },
   };

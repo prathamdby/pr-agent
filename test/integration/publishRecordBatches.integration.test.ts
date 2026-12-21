@@ -5205,4 +5205,194 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       await cleanupWorkItem(workItemId, resourceKey);
     }
   });
+
+  it("ask and description executors replay without consuming model beginAttempt and serialize concurrent ask publish on Postgres", async () => {
+    const headSha = "9".repeat(40);
+    const askId = randomUUID();
+    const askResourceKey = `phased/ask-${askId.slice(0, 8)}#201`;
+    await insertWorkItem({ id: askId, type: "ask", resourceKey: askResourceKey, headSha });
+
+    const askItem = makeAskWorkItem({
+      id: askId,
+      owner: "o",
+      repo: "r",
+      prNumber: 201,
+      resourceKey: askResourceKey,
+      headSha,
+    });
+    const { surface: askSurface, controls: askControls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 201 },
+      { headSha },
+    );
+
+    let firstEnteredResolve: (() => void) | undefined;
+    const firstEntered = new Promise<void>((resolve) => {
+      firstEnteredResolve = resolve;
+    });
+    let allowFinishResolve: (() => void) | undefined;
+    const allowFinish = new Promise<void>((resolve) => {
+      allowFinishResolve = resolve;
+    });
+    let replyCalls = 0;
+    const baseReplyAt = askSurface.replyAt.bind(askSurface);
+    askSurface.replyAt = async (target, body) => {
+      replyCalls += 1;
+      if (replyCalls === 1) {
+        firstEnteredResolve?.();
+        await allowFinish;
+      }
+      return baseReplyAt(target, body);
+    };
+
+    vi.spyOn(askRunModule, "runAskRun").mockResolvedValue({
+      answer: "Serialized Postgres ask answer.",
+      replied: false,
+      usage: undefined,
+    });
+
+    const askExecution = createAskWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      const first = askExecution.execute(
+        askItem,
+        makeEnv({
+          item: askItem,
+          prSurface: askSurface,
+          headSha,
+          leaseEpoch: null,
+          attemptCount: 1,
+        }),
+      );
+      await firstEntered;
+
+      const second = askExecution.execute(
+        askItem,
+        makeEnv({
+          item: askItem,
+          prSurface: askSurface,
+          headSha,
+          leaseEpoch: null,
+          attemptCount: 2,
+        }),
+      );
+
+      allowFinishResolve?.();
+      await Promise.all([first, second]);
+      expect(replyCalls).toBe(1);
+      expect(askControls.replies).toHaveLength(1);
+    } finally {
+      await cleanupWorkItem(askId, askResourceKey);
+    }
+
+    const descId = randomUUID();
+    const descResourceKey = `phased/desc-${descId.slice(0, 8)}#202`;
+    await insertWorkItem({
+      id: descId,
+      type: "description",
+      resourceKey: descResourceKey,
+      headSha,
+    });
+    const descLease = await acquirePrActorLease(pool, {
+      resourceKey: descResourceKey,
+      workType: "description",
+      workItemId: descId,
+      holderId: "phased-desc-holder",
+      ttlSeconds: 60,
+    });
+    expect(descLease.acquired).toBe(true);
+    if (!descLease.acquired) return;
+
+    const descItem = makeDescriptionWorkItem({
+      id: descId,
+      owner: "o",
+      repo: "r",
+      prNumber: 202,
+      resourceKey: descResourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface: descSurface } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 202 },
+      { headSha },
+    );
+    let updateCalls = 0;
+    const baseUpdate = descSurface.updatePullRequest.bind(descSurface);
+    descSurface.updatePullRequest = async (input, marker) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        throw Object.assign(new Error("transient pre-accept"), { status: 400 });
+      }
+      return baseUpdate(input, marker);
+    };
+
+    vi.spyOn(descriptionRunModule, "runFullPrDescription").mockResolvedValue({
+      lastAssistant: {} as never,
+      published: false,
+      publishSuperseded: false,
+      mapMode: "omit",
+      payload: {
+        title: "Phased description title",
+        type: ["Enhancement"],
+        description: "- Verifies replay does not consume model beginAttempt.",
+      },
+    });
+
+    const descExecution = createDescriptionWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    let beginAttempts = 0;
+    const countedEnv = (attemptCount: number) => {
+      const base = makeEnv({
+        item: descItem,
+        prSurface: descSurface,
+        headSha,
+        leaseEpoch: descLease.leaseEpoch,
+        attemptCount,
+      });
+      return {
+        ...base,
+        beginAttempt: async () => {
+          beginAttempts += 1;
+          return base.beginAttempt();
+        },
+        withAdmittedRepositoryView: async <T>(
+          options: Parameters<typeof base.withAdmittedRepositoryView>[0],
+          run: Parameters<typeof base.withAdmittedRepositoryView<T>>[1],
+        ) => {
+          beginAttempts += 1;
+          return base.withAdmittedRepositoryView(options, run);
+        },
+      };
+    };
+
+    try {
+      await expect(descExecution.execute(descItem, countedEnv(1))).rejects.toThrow();
+      expect(beginAttempts).toBe(1);
+      const savedAfterFirst = await getWorkOutputArtifact(pool, {
+        workItemId: descId,
+        artifactKind: "description_payload",
+        fence: fenceForEpoch(descLease.leaseEpoch),
+      });
+      expect(savedAfterFirst?.attemptCount).toBe(1);
+
+      const replayed = await descExecution.execute(descItem, countedEnv(2));
+      expect(replayed).toMatchObject({
+        kind: "completed",
+        completion: expect.objectContaining({ kind: "description", outcome: "published" }),
+      });
+      expect(beginAttempts).toBe(1);
+      expect(updateCalls).toBe(2);
+      expect(await artifactCount(descId)).toBe(0);
+    } finally {
+      await cleanupWorkItem(descId, descResourceKey);
+    }
+  });
 });

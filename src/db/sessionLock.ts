@@ -10,7 +10,8 @@ export type SessionLockKey =
       readonly reviewLens: AnyReviewLens;
     }
   | { readonly kind: "progress"; readonly resourceKey: string; readonly reviewLens: AnyReviewLens }
-  | { readonly kind: "thread_mutation"; readonly resourceKey: string };
+  | { readonly kind: "thread_mutation"; readonly resourceKey: string }
+  | { readonly kind: "ask_publish"; readonly workItemId: string };
 
 type TrySessionLockOptions = {
   readonly mode: "try";
@@ -84,6 +85,12 @@ export function withSessionLock<T>(
 ): Promise<T>;
 export function withSessionLock<T>(
   pool: Pool,
+  key: Extract<SessionLockKey, { kind: "ask_publish" }>,
+  options: WaitSessionLockOptions,
+  apply: (client: PoolClient) => Promise<T>,
+): Promise<T>;
+export function withSessionLock<T>(
+  pool: Pool,
   key: Extract<SessionLockKey, { kind: "own_verdict" }>,
   options: TrySessionLockOptions,
   apply: (client: PoolClient) => Promise<T>,
@@ -104,7 +111,9 @@ export async function withSessionLock<T>(
       ? `own-verdict:${key.workItemId}:${key.reviewLens}`
       : key.kind === "thread_mutation"
         ? `thread-mutation:${key.resourceKey}`
-        : JSON.stringify([key.resourceKey, key.reviewLens]);
+        : key.kind === "ask_publish"
+          ? `ask-publish:${key.workItemId}`
+          : JSON.stringify([key.resourceKey, key.reviewLens]);
   const reservation = reservations.get(pool) ?? { count: 0 };
   reservations.set(pool, reservation);
   const deadline = options.mode === "wait" ? options.deadline : Infinity;
