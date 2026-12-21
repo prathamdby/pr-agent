@@ -1,4 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_FEATURE_ASK,
+  DEFAULT_FEATURE_COMMIT_STATUS,
+  DEFAULT_FEATURE_DESCRIBE,
+  DEFAULT_FEATURE_REVIEW,
+  DEFAULT_FEATURE_REVIEW_CADENCE,
+  DEFAULT_FEATURE_REVIEW_LABELS,
+  DEFAULT_FEATURE_TITLE_REWRITE,
+  DEFAULT_FEATURE_TRIAGE,
+  DEFAULT_FEATURE_VERIFICATION,
+} from "../src/settings/index.ts";
 import { loadConfigWithBaseEnv as load } from "./helpers/config.ts";
 
 describe("feature config", () => {
@@ -12,15 +23,15 @@ describe("feature config", () => {
   it("defaults features to current behavior", async () => {
     const cfg = await load({});
     expect(cfg.features).toEqual({
-      review: "approval",
-      reviewCadence: "once",
-      describe: "auto",
-      verification: "auto",
-      ask: "manual",
-      triage: "manual",
-      reviewLabels: "size",
-      commitStatus: false,
-      titleRewrite: true,
+      review: DEFAULT_FEATURE_REVIEW,
+      reviewCadence: DEFAULT_FEATURE_REVIEW_CADENCE,
+      describe: DEFAULT_FEATURE_DESCRIBE,
+      verification: DEFAULT_FEATURE_VERIFICATION,
+      ask: DEFAULT_FEATURE_ASK,
+      triage: DEFAULT_FEATURE_TRIAGE,
+      reviewLabels: DEFAULT_FEATURE_REVIEW_LABELS,
+      commitStatus: DEFAULT_FEATURE_COMMIT_STATUS,
+      titleRewrite: DEFAULT_FEATURE_TITLE_REWRITE,
     });
   });
 

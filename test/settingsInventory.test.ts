@@ -63,17 +63,30 @@ describe("settings inventory", () => {
     }
   });
 
-  it("docs/configuration.md documents every ENV and EXTERNAL_ENV key", () => {
+  it("docs/configuration.md tables cover every ENV and EXTERNAL_ENV key", () => {
     const configurationDoc = fs.readFileSync(
       path.join(process.cwd(), "docs", "configuration.md"),
       "utf8",
     );
+    const tableRows = configurationDoc
+      .split("\n")
+      .filter((line) => line.startsWith("|"))
+      .join("\n");
     for (const key of [...Object.values(ENV), ...Object.values(EXTERNAL_ENV)]) {
       expect(
-        new RegExp(`(?<![A-Z0-9_])${key}(?![A-Z0-9_])`).test(configurationDoc),
-        `missing ${key} in docs/configuration.md; add a row for every env key`,
+        new RegExp(`(?<![A-Z0-9_])${key}(?![A-Z0-9_])`).test(tableRows),
+        `missing ${key} in docs/configuration.md tables; update scripts/surfaceRegistry.ts and run npm run gen:surfaces`,
       ).toBe(true);
     }
+  });
+
+  it("generated settings surfaces stay in sync with scripts/surfaceRegistry.ts", () => {
+    const output = execFileSync(
+      process.execPath,
+      [path.join(process.cwd(), "scripts", "gen-surfaces.mjs"), "--check"],
+      { encoding: "utf8" },
+    );
+    expect(output).toContain("Generated surfaces up to date");
   });
 
   it("keeps the CI check job and npm run check on one ordered step list", () => {

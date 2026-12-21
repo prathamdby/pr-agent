@@ -18,15 +18,15 @@ If a repository rule conflicts with the task, say so and wait before you break i
 
 ## Add a setting
 
-`test/settingsInventory.test.ts` checks that env keys reach `.env.example`, `docs/configuration.md`, and `docs/features.md`. It does not check the code wiring:
+`scripts/surfaceRegistry.ts` owns generated `.env.example`, `docs/configuration.md` tables, and the `docs/features.md` table. Run `npm run gen:surfaces`; `check:guards` fails on drift.
 
-| Change                       | Also update                                                        |
-| ---------------------------- | ------------------------------------------------------------------ |
-| New or changed feature       | `envKeys.ts`, `config.ts`, `index.ts`                              |
-| New or renamed env var       | `envKeys.ts`, `config.ts`, `index.ts`                              |
-| New or changed code constant | `constants.ts` (or `reviewConstants.ts`), rows in configuration.md |
+| Change                 | Also update                                                     |
+| ---------------------- | --------------------------------------------------------------- |
+| New or changed feature | `envKeys.ts`, `config.ts`, `scripts/surfaceRegistry.ts`         |
+| New or renamed env var | `envKeys.ts`, `config.ts`, `scripts/surfaceRegistry.ts`         |
+| New/changed constant   | `constants.ts` or `reviewConstants.ts`, `docs/configuration.md` |
 
-Keep one copy of each default in `src/settings/config.ts`. A named constant with one production owner stays private to that module.
+Keep one default per key in `src/settings/envKeys.ts` or `constants.ts`. Single-owner constants stay private.
 
 ## New external service
 
