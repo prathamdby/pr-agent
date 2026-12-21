@@ -349,6 +349,71 @@ describe("route dispatcher HTTP contract", () => {
     expect(markdown.status).toBe(304);
   });
 
+  it("applies skipHtmlConditional only to home HTML requests", async () => {
+    const htmlHome = await handleSiteRequest(
+      requestFor("/", { headers: { Accept: "text/html" } }),
+      docs,
+    );
+    const htmlEtag = htmlHome.headers.get("etag") ?? "";
+    const htmlLastModified = htmlHome.headers.get("last-modified") ?? "";
+    expect(htmlEtag.length).toBeGreaterThan(0);
+
+    const htmlConditionalDefault = await handleSiteRequest(
+      requestFor("/", {
+        headers: {
+          Accept: "text/html",
+          "If-None-Match": htmlEtag,
+          "If-Modified-Since": htmlLastModified,
+        },
+      }),
+      docs,
+    );
+    expect(htmlConditionalDefault.status).toBe(304);
+
+    const htmlConditionalSkipped = await handleSiteRequest(
+      requestFor("/", {
+        headers: {
+          Accept: "text/html",
+          "If-None-Match": htmlEtag,
+          "If-Modified-Since": htmlLastModified,
+        },
+      }),
+      docs,
+      { skipHtmlConditional: true },
+    );
+    expect(htmlConditionalSkipped.status).toBe(200);
+
+    const mdHome = await handleSiteRequest(
+      requestFor("/", { headers: { Accept: "text/markdown" } }),
+      docs,
+    );
+    const mdEtag = mdHome.headers.get("etag") ?? "";
+    const mdLastModified = mdHome.headers.get("last-modified") ?? "";
+    const mdConditional = await handleSiteRequest(
+      requestFor("/", {
+        headers: {
+          Accept: "text/markdown",
+          "If-None-Match": mdEtag,
+          "If-Modified-Since": mdLastModified,
+        },
+      }),
+      docs,
+      { skipHtmlConditional: true },
+    );
+    expect(mdConditional.status).toBe(304);
+
+    const indexMd = await handleSiteRequest(requestFor("/index.md"), docs);
+    const indexMdEtag = indexMd.headers.get("etag") ?? "";
+    const indexMdConditional = await handleSiteRequest(
+      requestFor("/index.md", {
+        headers: { "If-None-Match": indexMdEtag },
+      }),
+      docs,
+      { skipHtmlConditional: true },
+    );
+    expect(indexMdConditional.status).toBe(304);
+  });
+
   it("mirrors GET status and headers with empty bodies for real HEAD requests across every route and error", async () => {
     for (const route of SITE_ROUTES) {
       const headers: HeadersInit = route.pathname === "/" ? { Accept: "text/html" } : {};

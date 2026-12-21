@@ -232,9 +232,13 @@ describe("site dev server", () => {
         pendingRequests.delete(request.url());
       });
       page.on("console", (message) => {
-        if (message.type() === "error") {
-          consoleErrors.push(message.text());
+        if (message.type() !== "error") {
+          return;
         }
+        if (message.location().url.endsWith("/missing-in-dev") && message.text().includes("404")) {
+          return;
+        }
+        consoleErrors.push(message.text());
       });
       page.on("pageerror", (error) => {
         pageErrors.push(error.message);
@@ -332,18 +336,22 @@ describe("site dev server", () => {
         expect(rendered.headerWrapPosition).toBe("sticky");
         expect(rendered.dateModified).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
         expect(Number.isNaN(Date.parse(rendered.dateModified))).toBe(false);
+        await page.waitForLoadState("networkidle");
         expect(pageErrors).toHaveLength(0);
         expect(consoleErrors).toHaveLength(0);
+        expect(failedRequests).toHaveLength(0);
 
         // Hydrate real 404 route in browser without errors
         const notFoundNav = await page.goto(`${origin}/missing-in-dev`, {
-          waitUntil: "load",
+          waitUntil: "networkidle",
           timeout: 60_000,
         });
         expect(notFoundNav?.status()).toBe(404);
         const notFoundRobots = await page.locator('meta[name="robots"]').getAttribute("content");
         expect(notFoundRobots).toBe("noindex, follow");
         expect(pageErrors).toHaveLength(0);
+        expect(consoleErrors).toHaveLength(0);
+        expect(failedRequests).toHaveLength(0);
       } catch (error) {
         const state = await page
           .evaluate(() => ({
