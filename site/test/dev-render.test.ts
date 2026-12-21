@@ -185,17 +185,42 @@ describe("site dev server", () => {
           const header = document.querySelector("header");
           const heading = document.querySelector("h1");
           const wrap = document.querySelector(".site-header");
+          const ldScript = document.querySelector('script[type="application/ld+json"]');
+          let dateModified = "";
+          if (ldScript?.textContent) {
+            const parsed: unknown = JSON.parse(ldScript.textContent);
+            if (typeof parsed === "object" && parsed !== null) {
+              const graph: unknown = Reflect.get(parsed, "@graph");
+              if (Array.isArray(graph)) {
+                for (const node of graph) {
+                  if (
+                    typeof node === "object" &&
+                    node !== null &&
+                    Reflect.get(node, "@type") === "WebSite"
+                  ) {
+                    const value: unknown = Reflect.get(node, "dateModified");
+                    if (typeof value === "string") {
+                      dateModified = value;
+                    }
+                  }
+                }
+              }
+            }
+          }
           return {
             headerText: header?.textContent ?? "",
             headingText: heading?.textContent ?? "",
             rootChildren: document.getElementById("root")?.childElementCount ?? 0,
             headerWrapPosition: wrap ? getComputedStyle(wrap).position : "",
+            dateModified,
           };
         });
         expect(rendered.headerText).toContain("PR Agent");
         expect(rendered.headingText.length).toBeGreaterThan(0);
         expect(rendered.rootChildren).toBeGreaterThan(0);
         expect(rendered.headerWrapPosition).toBe("sticky");
+        expect(rendered.dateModified).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        expect(Number.isNaN(Date.parse(rendered.dateModified))).toBe(false);
         expect(pageErrors).toHaveLength(0);
         expect(consoleErrors).toHaveLength(0);
       } catch (error) {

@@ -15,6 +15,6 @@
     "typescript/restrict-template-expressions": "error",
     "eslint/no-underscore-dangle": ["warn", { "allow": ["_exhaustive"] }]
   },
-  "ignorePatterns": ["dist/**", ".ssr/**", "routeTree.gen.ts"],
+  "ignorePatterns": ["dist/**", ".ssr/**", ".generated/**", "routeTree.gen.ts"],
   "options": { "typeAware": true, "typeCheck": false }
 }

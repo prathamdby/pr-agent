@@ -18,13 +18,13 @@ export function GET(request: Request) {
   if (negotiated !== null) {
     return negotiated;
   }
-  const notModified = landingHtmlConditional(conditional.ifNoneMatch, conditional.ifModifiedSince);
-  if (notModified !== null) {
-    return notModified;
-  }
   const html = readBuiltHtml("index.html");
   if (html === null) {
     return Response.redirect(new URL("/index.html", url.origin), 307);
+  }
+  const notModified = landingHtmlConditional(conditional.ifNoneMatch, conditional.ifModifiedSince);
+  if (notModified !== null) {
+    return notModified;
   }
   return decorateHtmlResponse(
     new Response(html, {

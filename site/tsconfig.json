@@ -28,5 +28,5 @@
     "test/**/*.ts",
     "api/**/*.ts"
   ],
-  "exclude": ["node_modules", "dist", ".ssr", "scripts"]
+  "exclude": ["node_modules", "dist", ".ssr", ".generated", "scripts"]
 }
