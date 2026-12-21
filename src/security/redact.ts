@@ -28,6 +28,24 @@ const OUTBOUND_SECRET_PRECHECK_RE = new RegExp(
   OUTBOUND_SECRET_PATTERNS.map((pattern) => `(?:${pattern.source})`).join("|"),
   "i",
 );
+const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
+  /\bghp_[A-Za-z0-9]{20,}\b/,
+  /\bghs_(?:[A-Za-z0-9._-]*\.[A-Za-z0-9._-]+|[A-Za-z0-9]{20,}\b)/,
+  /\bgh[oru]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bsk-[A-Za-z0-9_-]{10,}\b/,
+  /\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bxox(?:[a-z]-|e\.)[A-Za-z0-9.-]+/i,
+  /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/i,
+  /\b(?:DATABASE_URL|(?:OPENAI|ANTHROPIC|GOOGLE_GENERATIVE_AI|CURSOR)_API_KEY|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?[A-Za-z0-9_./:@+-]{12,}["']?/i,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
+];
 
 let defaultRedactPii = false;
 
@@ -134,6 +152,11 @@ export function redactOutboundSecrets(text: string): string {
     out = out.replace(pattern, "[redacted]");
   }
   return out;
+}
+
+export function containsHighConfidenceSecret(text: string): boolean {
+  if (text.length < MIN_SECRET_MATCH_LEN) return false;
+  return HIGH_CONFIDENCE_SECRET_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 export function redactPii(text: string): string {

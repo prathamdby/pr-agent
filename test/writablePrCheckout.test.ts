@@ -45,6 +45,8 @@ import {
   formatCoAuthoredByTrailer,
   gitPersonFromGithubUser,
   githubNoreplyEmail,
+  TriageCancelledError,
+  TriageClosedPullRequestError,
 } from "../src/agent/triage/triagePolicy.ts";
 import { spillTextToSessionFile } from "../src/agent/tools/readWorkspaceTextFile.ts";
 import { replayPreviewHunks } from "../src/agent/triage/triageRender.ts";
@@ -1095,5 +1097,43 @@ describe("writable PR checkout", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("rethrows cancellation and closed-PR errors from replayPreviewHunks instead of collecting commitErrors", async () => {
+    const hunk = {
+      threadRootCommentId: 7,
+      subject: "fix: apply hunk",
+      diff: "diff --git a/src.txt b/src.txt\n--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-one\n+two\n",
+    };
+    const fakeCheckout = (error: Error) =>
+      ({
+        dir: "/tmp/unused",
+        headRef: "main",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(async () => {
+          throw error;
+        }),
+        push: vi.fn(),
+        listCommittedShas: () => [],
+        listCommittedDetails: () => [],
+      }) as unknown as Parameters<typeof replayPreviewHunks>[0]["checkout"];
+
+    await expect(
+      replayPreviewHunks({
+        checkout: fakeCheckout(new TriageCancelledError()),
+        hunks: [hunk],
+        applyDiff: async () => undefined,
+        resetUncommitted: async () => undefined,
+      }),
+    ).rejects.toBeInstanceOf(TriageCancelledError);
+
+    await expect(
+      replayPreviewHunks({
+        checkout: fakeCheckout(new TriageClosedPullRequestError()),
+        hunks: [hunk],
+        applyDiff: async () => undefined,
+        resetUncommitted: async () => undefined,
+      }),
+    ).rejects.toBeInstanceOf(TriageClosedPullRequestError);
   });
 });

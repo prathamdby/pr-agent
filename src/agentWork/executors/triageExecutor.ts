@@ -14,6 +14,7 @@ import {
   TRIAGE_FORK_PR_NOTICE,
   TRIAGE_NO_ELIGIBLE_FINDINGS,
   TRIAGE_PUBLISH_LENS,
+  TRIAGE_STALE_HEAD_NOTICE,
   TRIAGE_THREAD_NOT_ELIGIBLE,
   TRIAGE_SUMMARY_SENTINEL,
 } from "../../settings/index.ts";
@@ -27,16 +28,18 @@ import type { ReviewThreadResolution } from "../../github/reviewThreadResolution
 import { warnReviewThreadResolutionDegraded } from "../../github/reviewThreadResolution.ts";
 import {
   fetchBotFindingThreads,
+  hasAuthorizedMaintainerDecision,
   resolveReviewThreadRootId,
   type BotFindingThread,
 } from "../../review/run/reviewPriorFeedback.ts";
 import { loadFindingInventoryFromThreads } from "../../review/findingMarker.ts";
 import {
   TriagePayloadSchema,
+  validateTriageVerdicts,
   type TriagePayload,
   type TriageVerdict,
 } from "../../review/triageSchema.ts";
-import { redactOutboundSecrets } from "../../security/redact.ts";
+import { containsHighConfidenceSecret, redactOutboundSecrets } from "../../security/redact.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import { runFullPrTriage } from "../../agent/triage/triageRun.ts";
 import {
@@ -72,7 +75,7 @@ import { canonicalInputFingerprint } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
 import { listTriageEligibleInlineReviews } from "../publishRecordRepository.ts";
 import { type DurableExecutionContext, type DurableExecutionResult } from "../durableJob.ts";
-import { maxAttempts, type EscalationPlan } from "../retryPolicy.ts";
+import { maxAttempts } from "../retryPolicy.ts";
 import { triageMode, type TriageWorkPayload, type AgentWorkItem } from "../types.ts";
 import { fenceForEpoch } from "../writeFence.ts";
 import { toError } from "../../errors/appError.ts";
@@ -451,6 +454,9 @@ function triageInputFingerprint(params: {
       severity: thread.severity ?? null,
       findingId: thread.findingId ?? null,
       humanReplyCount: thread.humanReplies.length,
+      humanReplies: thread.humanReplies,
+      authorizedReplies: thread.authorizedReplies ?? [],
+      hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
     })),
   });
 }
@@ -458,18 +464,32 @@ function triageInputFingerprint(params: {
 function decodeTriageCanonicalOutput(
   raw: unknown,
   expectedMode: "apply" | "preview",
+  inventory: readonly BotFindingThread[],
 ): TriageCanonicalOutput | null {
   if (!isRecord(raw) || raw.mode !== expectedMode || !Array.isArray(raw.hunks)) {
     return null;
   }
   const parsedPayload = v.safeParse(TriagePayloadSchema, raw.payload);
   if (!parsedPayload.success) return null;
-  const fixedIds = new Set(
-    parsedPayload.output.verdicts
-      .filter((verdict) => verdict.verdict === "fixed")
-      .map((verdict) => verdict.threadRootCommentId),
+  const fixedVerdicts = parsedPayload.output.verdicts.filter(
+    (verdict): verdict is Extract<TriageVerdict, { verdict: "fixed" }> =>
+      verdict.verdict === "fixed",
+  );
+  const fixedCommitShas = new Set(fixedVerdicts.map((verdict) => verdict.commitSha.toLowerCase()));
+  const validationIssues = validateTriageVerdicts({
+    payload: parsedPayload.output,
+    inventory: inventory.map((thread) => ({
+      threadRootCommentId: thread.rootCommentId,
+      hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
+    })),
+    committedShas: [...fixedCommitShas],
+  });
+  if (validationIssues.length > 0) return null;
+  const fixedShaByThreadId = new Map(
+    fixedVerdicts.map((verdict) => [verdict.threadRootCommentId, verdict.commitSha.toLowerCase()]),
   );
   const seenHunkIds = new Set<number>();
+  const seenCommitShas = new Set<string>();
   const hunks: TriagePreviewHunk[] = [];
   for (const entry of raw.hunks) {
     if (!isRecord(entry)) return null;
@@ -483,17 +503,23 @@ function decodeTriageCanonicalOutput(
     ) {
       return null;
     }
-    if (seenHunkIds.has(entry.threadRootCommentId) || !fixedIds.has(entry.threadRootCommentId)) {
+    const commitSha = fixedShaByThreadId.get(entry.threadRootCommentId);
+    if (
+      commitSha == null ||
+      seenHunkIds.has(entry.threadRootCommentId) ||
+      seenCommitShas.has(commitSha)
+    ) {
       return null;
     }
     seenHunkIds.add(entry.threadRootCommentId);
+    seenCommitShas.add(commitSha);
     hunks.push({
       threadRootCommentId: entry.threadRootCommentId,
       subject: entry.subject,
       diff: entry.diff,
     });
   }
-  if (seenHunkIds.size !== fixedIds.size) return null;
+  if (seenCommitShas.size !== fixedCommitShas.size) return null;
   return {
     mode: expectedMode,
     payload: parsedPayload.output,
@@ -520,7 +546,7 @@ function redactTriageVerdict(verdict: TriageVerdict): TriageVerdict {
 
 function sanitizeTriageCanonicalOutput(output: TriageCanonicalOutput): TriageCanonicalOutput {
   for (const hunk of output.hunks) {
-    if (redactOutboundSecrets(hunk.diff) !== hunk.diff) {
+    if (containsHighConfidenceSecret(hunk.diff)) {
       throw new AppError({
         domain: "triage",
         kind: "patch_secret_detected",
@@ -580,10 +606,20 @@ function remapAppliedPayload(params: {
   readonly payload: TriagePayload;
   readonly appliedCommits: ReadonlyMap<number, string>;
 }): TriagePayload {
+  const replayedShaByOriginalSha = new Map<string, string>();
+  for (const verdict of params.payload.verdicts) {
+    if (verdict.verdict !== "fixed") continue;
+    const sha = params.appliedCommits.get(verdict.threadRootCommentId);
+    if (sha != null) {
+      replayedShaByOriginalSha.set(verdict.commitSha.toLowerCase(), sha);
+    }
+  }
   const verdicts: TriageVerdict[] = [];
   for (const verdict of params.payload.verdicts) {
     if (verdict.verdict === "fixed") {
-      const sha = params.appliedCommits.get(verdict.threadRootCommentId);
+      const sha =
+        params.appliedCommits.get(verdict.threadRootCommentId) ??
+        replayedShaByOriginalSha.get(verdict.commitSha.toLowerCase());
       if (sha != null) verdicts.push({ ...verdict, commitSha: sha });
     } else {
       verdicts.push(verdict);
@@ -592,7 +628,7 @@ function remapAppliedPayload(params: {
   return { verdicts };
 }
 
-async function publishClosedPrReport(params: {
+type TerminalDegradedReportParams = {
   readonly pool: Pool;
   readonly item: TriageWorkItem;
   readonly prSurface: PrSurface;
@@ -602,7 +638,13 @@ async function publishClosedPrReport(params: {
   readonly previouslyResolvedCount: number;
   readonly reportContext: TriageReportContext;
   readonly leaseEpoch: number | null;
-}): Promise<TriageExecuteResult> {
+};
+
+async function publishTerminalDegradedReport(
+  params: TerminalDegradedReportParams,
+  message: string,
+  degradation: TriageDegradationReason,
+): Promise<TriageExecuteResult> {
   await publishTriageReportOnly({
     pool: params.pool,
     workItemId: params.item.id,
@@ -618,7 +660,7 @@ async function publishClosedPrReport(params: {
     leaseEpoch: params.leaseEpoch,
     ...params.reportContext,
     body: reportOnlyBody({
-      message: TRIAGE_CLOSED_PR_NOTICE,
+      message,
       headSha: params.headSha,
       inventoryCount: params.inventory.length,
       previouslyResolvedCount: params.previouslyResolvedCount,
@@ -628,8 +670,18 @@ async function publishClosedPrReport(params: {
   });
   return {
     kind: "completed",
-    degradation: ["push_closed"] satisfies readonly TriageDegradationReason[],
+    degradation: [degradation] satisfies readonly TriageDegradationReason[],
   };
+}
+
+function publishClosedPrReport(params: TerminalDegradedReportParams): Promise<TriageExecuteResult> {
+  return publishTerminalDegradedReport(params, TRIAGE_CLOSED_PR_NOTICE, "push_closed");
+}
+
+function publishStaleHeadReport(
+  params: TerminalDegradedReportParams,
+): Promise<TriageExecuteResult> {
+  return publishTerminalDegradedReport(params, TRIAGE_STALE_HEAD_NOTICE, "push_stale");
 }
 
 async function runPhasedTriage(params: {
@@ -650,7 +702,6 @@ async function runPhasedTriage(params: {
   readonly leaseEpoch: number | null;
   readonly signal: AbortSignal;
   readonly mode: "apply" | "preview";
-  readonly escalation?: EscalationPlan;
 }): Promise<TriageExecuteResult> {
   const inputFingerprint = triageInputFingerprint({
     headSha: params.headSha,
@@ -691,7 +742,7 @@ async function runPhasedTriage(params: {
     maxPublicationAttempts: maxAttempts(params.cfg),
     redact: sanitizeTriageCanonicalOutput,
     ...(transact != null ? { transact } : {}),
-    decode: (raw) => decodeTriageCanonicalOutput(raw, params.mode),
+    decode: (raw) => decodeTriageCanonicalOutput(raw, params.mode, params.inventory),
     checkFreshness: async () => {
       await ensureTriageNotCancelled(params.env);
       return { ok: true as const };
@@ -737,7 +788,7 @@ async function runPhasedTriage(params: {
               cwd: checkout.dir,
               scope: params.scope,
               refreshBeforeTool: async () => ensureTriageNotCancelled(params.env),
-              escalation: params.escalation,
+              escalation: params.env.escalation,
               sessionContext: params.env.durability,
               signal: params.signal,
             });
@@ -830,73 +881,80 @@ async function runPhasedTriage(params: {
       }
 
       const { commitAttribution, token } = await openCheckoutContext();
-      return withWritablePrCheckout(
-        {
-          owner: params.item.owner,
-          repo: params.item.repo,
-          headRef: params.headRef,
-          headSha: params.headSha,
-          installationToken: token,
-          botIdentity: params.botIdentity,
-          commitAttribution,
-          beforeCommit: () =>
-            ensureTriageWriteAllowed({
-              env: params.env,
-              prSurface: params.prSurface,
-            }),
-          beforePush: () =>
-            ensureTriageWriteAllowed({
-              env: params.env,
-              prSurface: params.prSurface,
-            }),
-        },
-        async (checkout) => {
-          let replayed: Awaited<ReturnType<typeof replayPreviewHunks>>;
-          try {
-            replayed = await replayPreviewHunks({
-              checkout,
-              hunks: output.hunks,
-            });
-          } catch (error) {
-            if (!(error instanceof TriageClosedPullRequestError)) throw error;
-            return publishClosedPrReport(params);
-          }
-          const payload = remapAppliedPayload({
-            payload: output.payload,
-            appliedCommits: replayed.commitByThreadRootCommentId,
-          });
-          await ensureTriageNotCancelled(params.env);
-          const publish = await publishTriage({
-            pool: params.pool,
-            workItemId: params.item.id,
-            resourceKey: params.item.resourceKey,
-            installationId: params.item.installationId,
-            prSurface: params.prSurface,
+      try {
+        return await withWritablePrCheckout(
+          {
             owner: params.item.owner,
             repo: params.item.repo,
-            prNumber: params.item.prNumber,
+            headRef: params.headRef,
             headSha: params.headSha,
-            checkout,
-            inventory: params.inventory,
-            resolutionByRootCommentId: params.resolutionByRootCommentId,
-            payload,
-            previouslyResolvedCount: params.previouslyResolvedCount,
-            leaseEpoch: params.leaseEpoch,
-            signal: params.signal,
-            ...params.reportContext,
-          });
-          const completed = completedFromPublish(publish);
-          const replayDegradation: readonly TriageDegradationReason[] =
-            replayed.commitErrors.length > 0 ? ["replay_commit_errors"] : [];
-          if (replayDegradation.length > 0) {
-            return {
-              kind: "completed",
-              degradation: [...(completed.degradation ?? []), ...replayDegradation],
-            };
-          }
-          return completed;
-        },
-      );
+            installationToken: token,
+            botIdentity: params.botIdentity,
+            commitAttribution,
+            beforeCommit: () =>
+              ensureTriageWriteAllowed({
+                env: params.env,
+                prSurface: params.prSurface,
+              }),
+            beforePush: () =>
+              ensureTriageWriteAllowed({
+                env: params.env,
+                prSurface: params.prSurface,
+              }),
+          },
+          async (checkout) => {
+            let replayed: Awaited<ReturnType<typeof replayPreviewHunks>>;
+            try {
+              replayed = await replayPreviewHunks({
+                checkout,
+                hunks: output.hunks,
+              });
+            } catch (error) {
+              if (!(error instanceof TriageClosedPullRequestError)) throw error;
+              return publishClosedPrReport(params);
+            }
+            const payload = remapAppliedPayload({
+              payload: output.payload,
+              appliedCommits: replayed.commitByThreadRootCommentId,
+            });
+            await ensureTriageNotCancelled(params.env);
+            const publish = await publishTriage({
+              pool: params.pool,
+              workItemId: params.item.id,
+              resourceKey: params.item.resourceKey,
+              installationId: params.item.installationId,
+              prSurface: params.prSurface,
+              owner: params.item.owner,
+              repo: params.item.repo,
+              prNumber: params.item.prNumber,
+              headSha: params.headSha,
+              checkout,
+              inventory: params.inventory,
+              resolutionByRootCommentId: params.resolutionByRootCommentId,
+              payload,
+              previouslyResolvedCount: params.previouslyResolvedCount,
+              leaseEpoch: params.leaseEpoch,
+              signal: params.signal,
+              ...params.reportContext,
+            });
+            const completed = completedFromPublish(publish);
+            const replayDegradation: readonly TriageDegradationReason[] =
+              replayed.commitErrors.length > 0 ? ["replay_commit_errors"] : [];
+            if (replayDegradation.length > 0) {
+              return {
+                kind: "completed",
+                degradation: [...(completed.degradation ?? []), ...replayDegradation],
+              };
+            }
+            return completed;
+          },
+        );
+      } catch (error) {
+        if (error instanceof AppError && error.code === "pr_workspace.head_sha_mismatch") {
+          return publishStaleHeadReport(params);
+        }
+        throw error;
+      }
     },
   });
 }
@@ -958,10 +1016,16 @@ async function runBulkFromPreview(params: {
         }),
     },
     async (checkout) => {
-      const replayed = await replayPreviewHunks({
-        checkout,
-        hunks: params.approvedHunks,
-      });
+      let replayed: Awaited<ReturnType<typeof replayPreviewHunks>>;
+      try {
+        replayed = await replayPreviewHunks({
+          checkout,
+          hunks: params.approvedHunks,
+        });
+      } catch (error) {
+        if (!(error instanceof TriageClosedPullRequestError)) throw error;
+        return publishClosedPrReport(params);
+      }
       const payload = remapBulkPayload({
         payload: params.preview.payload,
         approvedIds: params.approvedIds,
@@ -1222,7 +1286,6 @@ export function createTriageWorkExecution({
           botIdentity: discovered.botIdentity,
           scope,
           mode,
-          escalation: env.escalation,
         });
       default: {
         const exhaustive: never = mode;
