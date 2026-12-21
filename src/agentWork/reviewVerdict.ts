@@ -1062,8 +1062,16 @@ export function refreshSummaryCommentVerdictBanner(
   return updated !== body ? updated : null;
 }
 
+export type VerificationVerdictRefreshOutcome =
+  | { readonly kind: "applied" }
+  | { readonly kind: "skipped"; readonly reason: string }
+  | { readonly kind: "failed"; readonly message: string };
+
 export async function refreshReviewVerdictAfterVerification(params: {
-  readonly cfg: Config;
+  readonly cfg: {
+    readonly features: Pick<Config["features"], "review" | "reviewCadence" | "commitStatus">;
+    readonly review: Pick<Config["review"], "checkFailSeverity">;
+  };
   readonly pool: Pool;
   readonly prSurface: PrSurface;
   readonly workItemId: string;
@@ -1073,9 +1081,11 @@ export async function refreshReviewVerdictAfterVerification(params: {
   readonly canPublish: () => Promise<boolean>;
   readonly degradation: readonly VerificationDegradationReason[];
   readonly resolutionDeniedRootCommentIds?: readonly number[];
-}) {
+}): Promise<VerificationVerdictRefreshOutcome> {
   const { prSurface, pool, resourceKey, workItemId } = params;
+  let outcome: VerificationVerdictRefreshOutcome = { kind: "applied" };
   const skip = (reason: string) => {
+    outcome = { kind: "skipped", reason };
     logInfo("verification_review_verdict_skipped", { workItemId, resourceKey, reason });
   };
   try {
@@ -1083,7 +1093,10 @@ export async function refreshReviewVerdictAfterVerification(params: {
       pool,
       resourceKey,
     )(async () => {
-      if (!(await params.canPublish())) return;
+      if (!(await params.canPublish())) {
+        outcome = { kind: "skipped", reason: "cannot_publish" };
+        return;
+      }
       if (await getActiveReviewWorkItem(pool, resourceKey)) {
         skip("active_review");
         return;
@@ -1124,6 +1137,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
         targetEvent === "REQUEST_CHANGES" &&
         params.degradation.every((r) => r === "thread_resolution_degraded");
       if (params.degradation.length > 0 && !degradedApprove && !degradedRequestChanges) {
+        outcome = { kind: "skipped", reason: "verification_degraded" };
         logInfo("verification_review_verdict_skipped", {
           workItemId,
           resourceKey,
@@ -1132,7 +1146,10 @@ export async function refreshReviewVerdictAfterVerification(params: {
         });
         return;
       }
-      if (!(await params.canPublish())) return;
+      if (!(await params.canPublish())) {
+        outcome = { kind: "skipped", reason: "cannot_publish" };
+        return;
+      }
       if (await getActiveReviewWorkItem(pool, resourceKey)) {
         skip("active_review");
         return;
@@ -1278,12 +1295,15 @@ export async function refreshReviewVerdictAfterVerification(params: {
   } catch (error) {
     if (isAppError(error) && error.code === "agent_work.thread_mutation_lock_timeout") {
       skip(error.code);
-      return;
+      return outcome;
     }
+    const message = errorMessage(error);
     logWarn("verification_review_verdict_failed", {
       workItemId,
       resourceKey,
-      message: errorMessage(error),
+      message,
     });
+    return { kind: "failed", message };
   }
+  return outcome;
 }

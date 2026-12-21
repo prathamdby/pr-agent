@@ -24,13 +24,18 @@ import {
 import type { WorkType } from "../../src/agentWork/types.ts";
 import { canonicalInputFingerprint } from "../../src/agentWork/canonicalArtifact.ts";
 import { runPhasedExecutor } from "../../src/agentWork/executorKernel.ts";
+import { getLatestReviewVerdictState } from "../../src/agentWork/publishRecordRepository.ts";
 import {
   getVerdictProjection,
   getVerdictProjectionForRecovery,
   listStrandedPendingVerdictProjections,
   postgresVerdictProjectionStore,
+  upsertVerdictProjection,
 } from "../../src/agentWork/verdictProjectionRepository.ts";
-import { recoverStrandedVerdictProjections } from "../../src/agentWork/verdictProjector.ts";
+import {
+  buildVerificationVerdictProjectionPayload,
+  recoverStrandedVerdictProjections,
+} from "../../src/agentWork/verdictProjector.ts";
 import {
   getWorkOutputArtifact,
   saveWorkOutputArtifact,
@@ -5906,6 +5911,283 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       expect(projected?.payload).not.toHaveProperty("provisional");
     } finally {
       await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("verification executor: replays saved artifact without consuming model beginAttempt and projects verification_verdict outbox", async () => {
+    const headSha = "e".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `phased/verify-replay-${id.slice(0, 8)}#204`;
+    await insertWorkItem({ id, type: "verification", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "verification",
+      workItemId: id,
+      holderId: "phased-verify-holder",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeVerificationWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 204,
+      resourceKey,
+      headSha,
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 204 },
+      { headSha },
+    );
+    controls.setPushedCommits([{ sha: headSha, subject: "fix finding" }]);
+    controls.setPullRequestReviews([
+      {
+        id: 89,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "CHANGES_REQUESTED",
+        htmlUrl: "https://github.com/o/r/pull/204#pullrequestreview-89",
+      },
+    ]);
+    controls.setReviewComments([
+      {
+        id: 501,
+        inReplyToId: null,
+        pullRequestReviewId: 89,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FC1 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
+        path: "src/app.ts",
+        line: 10,
+        originalLine: 10,
+        htmlUrl: "https://github.com/o/r/pull/204#discussion_r501",
+      },
+    ]);
+    controls.setThreads(
+      new Map([
+        [
+          501,
+          {
+            threadNodeId: "PRRT_501",
+            rootCommentId: 501,
+            isResolved: false,
+            isOutdated: false,
+            diffSide: "RIGHT",
+            path: "src/app.ts",
+            line: 10,
+            startLine: null,
+            originalLine: 10,
+            originalStartLine: null,
+            commentsComplete: true,
+            comments: [
+              {
+                databaseId: 501,
+                authorLogin: "pr-agent[bot]",
+                body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FC1 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
+                createdAt: "2026-01-01T00:00:00Z",
+                updatedAt: "2026-01-01T00:00:00Z",
+                url: "https://github.com/o/r/pull/204#discussion_r501",
+              },
+            ],
+          },
+        ],
+      ]),
+    );
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, detail)
+       VALUES ($1, $2, $3, 'review', 'inline_review', '89', 'completed', '{"reviewIds":[89]}'::jsonb)`,
+      [randomUUID(), id, resourceKey],
+    );
+
+    let resolveCalls = 0;
+    const baseResolve = surface.resolveInlineReviewThread.bind(surface);
+    surface.resolveInlineReviewThread = async (threadNodeId) => {
+      resolveCalls += 1;
+      if (resolveCalls === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
+      return baseResolve(threadNodeId);
+    };
+
+    let llmRuns = 0;
+    vi.spyOn(verificationRunModule, "runVerification").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        submitted: true,
+        payload: {
+          verdicts: [
+            {
+              threadRootCommentId: 501,
+              verdict: "fixed",
+              evidence: "Guard added in commit",
+              commitSha: headSha,
+            },
+          ],
+        },
+      };
+    });
+
+    const execution = createVerificationWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    let beginAttempts = 0;
+    const countedEnv = (attemptCount: number) => {
+      const base = makeEnv({
+        item,
+        prSurface: surface,
+        headSha,
+        leaseEpoch: lease.leaseEpoch,
+        attemptCount,
+      });
+      let admitted = false;
+      const admit = async () => {
+        if (!admitted) {
+          admitted = true;
+          beginAttempts += 1;
+        }
+        return base.beginAttempt();
+      };
+      return {
+        ...base,
+        beginAttempt: admit,
+        withAdmittedRepositoryView: async <T>(
+          options: Parameters<typeof base.withAdmittedRepositoryView>[0],
+          run: Parameters<typeof base.withAdmittedRepositoryView<T>>[1],
+        ) => {
+          await admit();
+          return base.withAdmittedRepositoryView(options, run);
+        },
+      };
+    };
+
+    try {
+      await expect(execution.execute(item, countedEnv(1))).rejects.toMatchObject({
+        code: "operation_intent.mutation_failed",
+      });
+      expect(llmRuns).toBe(1);
+      expect(beginAttempts).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+      const pending = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "verification_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(pending?.verdictStatus).toBe("pending");
+
+      const replayed = await execution.execute(item, countedEnv(2));
+      expect(replayed).toMatchObject({ kind: "completed" });
+      expect(llmRuns).toBe(1);
+      expect(beginAttempts).toBe(1);
+      expect(await artifactCount(id)).toBe(0);
+      const projected = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "verification_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(projected?.verdictStatus).toBe("projected");
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("verification executor: recovers stranded verification_verdict outbox row after crash", async () => {
+    const headSha = "9".repeat(40);
+    const reviewId = randomUUID();
+    const verifyId = randomUUID();
+    const resourceKey = `phased/verify-stranded-${verifyId.slice(0, 8)}#205`;
+    await insertWorkItem({ id: reviewId, type: "review", resourceKey, headSha });
+    await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [reviewId]);
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
+       VALUES ($1, $2, $3, 'review', 'summary_comment', 'completed', '901', $4::jsonb)`,
+      [randomUUID(), reviewId, resourceKey, JSON.stringify({ headSha })],
+    );
+    await insertWorkItem({ id: verifyId, type: "verification", resourceKey, headSha });
+    await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [verifyId]);
+
+    const verdictPayload = buildVerificationVerdictProjectionPayload({
+      headSha,
+      cfg,
+      degradation: [],
+    });
+    await upsertVerdictProjection(pool, {
+      workItemId: verifyId,
+      projectionKind: "verification_verdict",
+      resourceKey,
+      reviewLens: "verification",
+      headSha,
+      payload: verdictPayload,
+      fence: fenceForEpoch(null),
+    });
+    await pool.query(
+      "UPDATE verdict_projections SET updated_at = NOW() - INTERVAL '120 seconds' WHERE work_item_id = $1",
+      [verifyId],
+    );
+
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 205 },
+      { headSha },
+    );
+
+    try {
+      const recovered = await recoverStrandedVerdictProjections({
+        cfg,
+        pool,
+        minAgeSeconds: 30,
+        createPrSurface: async (core) => (core.id === verifyId ? surface : null),
+      });
+      expect(recovered.projected).toBeGreaterThanOrEqual(1);
+      const row = await getVerdictProjection(pool, {
+        workItemId: verifyId,
+        projectionKind: "verification_verdict",
+        fence: fenceForEpoch(null),
+      });
+      expect(row?.verdictStatus).toBe("projected");
+      expect(controls.events.some((e) => e.kind === "finishReviewCheck")).toBe(true);
+    } finally {
+      await cleanupWorkItem(verifyId, resourceKey);
+      await cleanupWorkItem(reviewId, resourceKey);
+    }
+  });
+
+  it("getLatestReviewVerdictState: recognizes summary_comment rows for partial blocking and cross-head carry", async () => {
+    const h1 = "1".repeat(40);
+    const h2 = "2".repeat(40);
+    const w1 = randomUUID();
+    const resourceKey = `phased/summary-comment-state-${w1.slice(0, 8)}#206`;
+    await insertWorkItem({ id: w1, type: "review", resourceKey, headSha: h1 });
+    await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [w1]);
+
+    try {
+      await pool.query(
+        `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
+         VALUES ($1, $2, $3, 'review', 'summary_comment', 'completed', '910', $4::jsonb)`,
+        [randomUUID(), w1, resourceKey, JSON.stringify({ headSha: h1, partialCoverage: true })],
+      );
+      const partialState = await getLatestReviewVerdictState(pool, resourceKey, h1);
+      expect(partialState.outcome).toBe("incomplete");
+
+      await pool.query(
+        `UPDATE publish_records SET detail = $2::jsonb
+         WHERE work_item_id = $1 AND step = 'summary_comment'`,
+        [w1, JSON.stringify({ headSha: h1 })],
+      );
+      const carried = await getLatestReviewVerdictState(pool, resourceKey, h2, {
+        allowCrossHeadCarry: true,
+      });
+      expect(carried.outcome).toBe("complete_published");
+      expect(carried.carriedFromHeadSha).toBe(h1);
+    } finally {
+      await cleanupWorkItem(w1, resourceKey);
     }
   });
 });
