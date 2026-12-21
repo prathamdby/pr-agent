@@ -56,6 +56,7 @@ export type PhasedExecutorParams<TOutput extends Record<string, unknown>, TResul
   readonly artifactKind: WorkOutputArtifactKind;
   readonly headSha: string;
   readonly inputFingerprint: string;
+  readonly compatibleInputFingerprints?: readonly string[];
   readonly fence: WriteFence;
   readonly maxPublicationAttempts?: number;
   readonly artifactStore?: KernelArtifactStore;
@@ -154,6 +155,7 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
         row: existingRow,
         expectedHeadSha: params.headSha,
         expectedInputFingerprint: params.inputFingerprint,
+        compatibleInputFingerprints: params.compatibleInputFingerprints,
         decode: params.decode,
       });
       if (decoded.ok) {
@@ -162,12 +164,33 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
           return replayFreshness.result;
         }
 
+        if (decoded.legacyFingerprintMatched) {
+          await transact(async (client) => {
+            if (params.fence.kind === "lease") {
+              await lockLease(client, params.workItemId, params.fence.epoch);
+            }
+            if (params.lockCommit) {
+              await params.lockCommit(client);
+            }
+            await artifactStore.saveWorkOutputArtifact(client, {
+              workItemId: params.workItemId,
+              artifactKind: params.artifactKind,
+              headSha: params.headSha,
+              inputFingerprint: params.inputFingerprint,
+              payload: decoded.output,
+              preEncodedEnvelope: existingRow.envelope,
+              fence: params.fence,
+              attemptCount: 0,
+            });
+          });
+        }
+
         const nextPublicationAttempt =
           (await artifactStore.incrementWorkOutputArtifactAttempt(params.pool, {
             workItemId: params.workItemId,
             artifactKind: params.artifactKind,
             fence: params.fence,
-          })) ?? existingRow.attemptCount + 1;
+          })) ?? (decoded.legacyFingerprintMatched ? 1 : existingRow.attemptCount + 1);
 
         ensurePublicationBudget({
           workItemId: params.workItemId,

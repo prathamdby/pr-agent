@@ -615,4 +615,75 @@ describe("description work definition", () => {
     expect(beginAttempt).not.toHaveBeenCalled();
     expect(mocks.runDescriptionRun).not.toHaveBeenCalled();
   });
+
+  it("replays a legacy pre-upgrade description artifact and resets model attempt count", async () => {
+    const item = descriptionItem("slash");
+    const validPayload = {
+      title: "Add phased description publication",
+      type: ["Enhancement"] as const,
+      description: "- Cuts over description executor to runPhasedExecutor.",
+    };
+    const legacyEnvelope = JSON.stringify({ payload: validPayload });
+    const inputParts = {
+      workItemId: item.id,
+      headSha: "head",
+      source: item.payload.source,
+      userSupplement: item.payload.userSupplement ?? null,
+    };
+    const legacyFp = artifactRepo.workOutputInputFingerprint(inputParts);
+    const canonicalFp = canonicalInputFingerprint(inputParts);
+    expect(legacyFp).not.toBe(canonicalFp);
+
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "description_payload",
+      headSha: "head",
+      inputFingerprint: legacyFp,
+      envelope: legacyEnvelope,
+      payloadHash: artifactRepo.sha256Hex(legacyEnvelope),
+      encodedBytes: Buffer.byteLength(legacyEnvelope, "utf8"),
+      leaseEpoch: 1,
+      attemptCount: cfg.queue.retryLimit + 1,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockResolvedValueOnce(1);
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+    const spec = createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).description;
+
+    const result = await spec.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: fakeDurablePrSurface(),
+        headSha: "head",
+        leaseEpoch: 1,
+        job: makeDurableJobMetadata(),
+        beginAttempt,
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "description", outcome: "published", source: "slash" },
+    });
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(mocks.runDescriptionRun).not.toHaveBeenCalled();
+    expect(artifactRepo.saveWorkOutputArtifact).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        workItemId: item.id,
+        artifactKind: "description_payload",
+        inputFingerprint: canonicalFp,
+        attemptCount: 0,
+      }),
+    );
+  });
 });

@@ -1,6 +1,9 @@
 import * as v from "valibot";
 import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
-import { cleanupWorkOutputArtifactBestEffort } from "../saveThenPublish.ts";
+import {
+  cleanupWorkOutputArtifactBestEffort,
+  workOutputInputFingerprint,
+} from "../saveThenPublish.ts";
 import { canonicalInputFingerprint } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
 import { maxAttempts } from "../retryPolicy.ts";
@@ -25,7 +28,12 @@ import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import { logWarn } from "../../evlog.ts";
 import { ASK_PUBLISH_LENS, POSTGRES_LOCK_TIMEOUT_MS } from "../../settings/index.ts";
 import { getOperationIntent } from "../operationIntentRepository.ts";
-import { askFailureReplyOperationKey, askReplyOperationKey, publishOnce } from "../publishOnce.ts";
+import {
+  askFailureReplyOperationKey,
+  askReplyOperationKey,
+  publishOnce,
+  throwIfExecutionAborted,
+} from "../publishOnce.ts";
 import { fenceForEpoch } from "../writeFence.ts";
 import { createAskExecutionId, recordAskProviderUsage } from "../askQuota.ts";
 import type { AskWorkItem } from "../types.ts";
@@ -342,8 +350,10 @@ async function publishNewAskReply(params: {
   readonly answer: Parameters<typeof publishAskAnswer>[3];
   readonly leaseEpoch: number | null;
   readonly executionGeneration?: string;
+  readonly signal?: AbortSignal;
 }) {
-  const { getBotIdentity, pool, prSurface, item, answer, leaseEpoch, executionGeneration } = params;
+  const { getBotIdentity, pool, prSurface, item, answer, leaseEpoch, executionGeneration, signal } =
+    params;
   const { payload } = item;
   const operationKey = askReplyOperationKey(item.resourceKey, payload.commentId);
   let selectedTargetKind = payload.replyTarget.kind;
@@ -368,6 +378,7 @@ async function publishNewAskReply(params: {
     operationKey,
     mutationKind: "github.ask_reply",
     leaseEpoch,
+    signal,
     detail: {
       step: "ask_reply",
       resourceKey: item.resourceKey,
@@ -534,12 +545,26 @@ export function createAskWorkExecution({
       }
 
       const executionGeneration = env.durability.executionId;
-      const inputFingerprint = canonicalInputFingerprint({
+      const inputFingerprintParts = {
         workItemId: item.id,
         headSha,
         commentId: payload.commentId,
         replyTarget: payload.replyTarget,
-      });
+      };
+      const inputFingerprint = canonicalInputFingerprint(inputFingerprintParts);
+      const legacyInputFingerprint = workOutputInputFingerprint(inputFingerprintParts);
+      const assertAskPublishActive = async () => {
+        throwIfExecutionAborted(env.signal, { workItemId: item.id });
+        if (await env.shouldAbortPublish()) {
+          throwIfExecutionAborted(env.signal, { workItemId: item.id });
+          throw new AppError({
+            domain: "agent_work",
+            kind: "execution_aborted",
+            message: "Ask publication was aborted before completion",
+            context: { workItemId: item.id },
+          });
+        }
+      };
 
       return runPhasedExecutor<SavedAskArtifact, DurableExecutionResult>({
         pool,
@@ -547,8 +572,13 @@ export function createAskWorkExecution({
         artifactKind: "ask_reply",
         headSha,
         inputFingerprint,
+        compatibleInputFingerprints: [legacyInputFingerprint],
         fence,
         maxPublicationAttempts: maxAttempts(cfg),
+        checkFreshness: async () => {
+          await assertAskPublishActive();
+          return { ok: true };
+        },
         lockCommit: async (client) => {
           await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
             `ask-commit:${item.id}`,
@@ -615,6 +645,7 @@ export function createAskWorkExecution({
         },
         project: async (output) =>
           withAskPublishClaim(pool, item.id, async () => {
+            await assertAskPublishActive();
             if (await askReplyPublished()) return { kind: "completed" as const };
             const concurrentRecovered = await recoverDeliveredAskReplyCommentId({
               getBotIdentity,
@@ -665,6 +696,7 @@ export function createAskWorkExecution({
                 },
               };
             }
+            await assertAskPublishActive();
             return publishNewAskReply({
               getBotIdentity,
               pool,
@@ -673,6 +705,7 @@ export function createAskWorkExecution({
               answer: output.answer,
               leaseEpoch: env.leaseEpoch,
               executionGeneration: output.executionGeneration ?? executionGeneration,
+              signal: env.signal,
             });
           }),
       });

@@ -40,6 +40,7 @@ import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../set
 import { canonicalInputFingerprint } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
 import { maxAttempts } from "../retryPolicy.ts";
+import { workOutputInputFingerprint } from "../saveThenPublish.ts";
 import { fenceForEpoch } from "../writeFence.ts";
 
 const descriptionArtifactSchema = v.strictObject({
@@ -119,12 +120,14 @@ export function createDescriptionWorkExecution({
       const publication = publicationFor(item, env.leaseEpoch);
       const fence = fenceForEpoch(env.leaseEpoch);
 
-      const inputFingerprint = canonicalInputFingerprint({
+      const inputFingerprintParts = {
         workItemId: item.id,
         headSha,
         source: payload.source,
         userSupplement: payload.userSupplement ?? null,
-      });
+      };
+      const inputFingerprint = canonicalInputFingerprint(inputFingerprintParts);
+      const legacyInputFingerprint = workOutputInputFingerprint(inputFingerprintParts);
 
       const recordPublishStep = (detail?: Record<string, unknown>) =>
         publication.record({ step: "pr_body", ...(detail === undefined ? {} : { detail }) });
@@ -141,6 +144,7 @@ export function createDescriptionWorkExecution({
         artifactKind: "description_payload",
         headSha,
         inputFingerprint,
+        compatibleInputFingerprints: [legacyInputFingerprint],
         fence,
         maxPublicationAttempts: maxAttempts(cfg),
         decode: (raw) => {
