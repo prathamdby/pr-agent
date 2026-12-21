@@ -1,4 +1,3 @@
-import { useId, useRef, useState, type KeyboardEvent } from "react";
 import * as stylex from "@stylexjs/stylex";
 import { ButtonLink } from "@/components/button";
 import { AskReplyMock } from "@/components/github-output/ask-reply";
@@ -9,7 +8,7 @@ import { ArrowUpRight } from "@/components/icons";
 import { Section, SectionHeading } from "@/components/section";
 import { REPO_URL } from "@/lib/site";
 import { cx, sx } from "@/lib/ui";
-import { shadows } from "../styles/shadows.stylex";
+import { shared } from "@/styles/shared";
 
 type CaseKind = "review" | "describe" | "ask" | "triage";
 
@@ -119,16 +118,7 @@ const styles = stylex.create({
     height: "2.75rem",
     fontSize: "var(--text-ui)",
   },
-  tabSelected: {
-    backgroundColor: "var(--color-surface)",
-    color: "var(--color-text)",
-    boxShadow: shadows.soft,
-  },
-  tabUnselected: {
-    fontWeight: 400,
-  },
   panel: {
-    display: "grid",
     gap: "var(--spacing-inline)",
     height: {
       "@media (min-width: 64rem)": "39rem",
@@ -259,40 +249,6 @@ const styles = stylex.create({
 });
 
 export function UseCases() {
-  const [active, setActive] = useState<CaseKind>("review");
-  const [pointerPick, setPointerPick] = useState<{ kind: CaseKind; n: number } | null>(null);
-  const baseId = useId();
-  const tabs = useRef(new Map<CaseKind, HTMLButtonElement>());
-
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const index = CASES.findIndex((item) => item.kind === active);
-    let next: number;
-    switch (event.key) {
-      case "ArrowRight":
-        next = (index + 1) % CASES.length;
-        break;
-      case "ArrowLeft":
-        next = (index - 1 + CASES.length) % CASES.length;
-        break;
-      case "Home":
-        next = 0;
-        break;
-      case "End":
-        next = CASES.length - 1;
-        break;
-      default:
-        return;
-    }
-    event.preventDefault();
-    const target = CASES[next];
-    if (target === undefined) {
-      return;
-    }
-    setPointerPick(null);
-    setActive(target.kind);
-    tabs.current.get(target.kind)?.focus();
-  };
-
   return (
     <Section id="examples" labelledBy="examples-heading">
       <SectionHeading
@@ -303,62 +259,44 @@ export function UseCases() {
       />
 
       <div className={cx("tabs-shell", sx(styles.shell))}>
+        {CASES.map((item) => (
+          <input
+            key={`radio-${item.kind}`}
+            type="radio"
+            name="use-cases-tab"
+            id={`use-cases-radio-${item.kind}`}
+            value={item.kind}
+            defaultChecked={item.kind === "review"}
+            data-case={item.kind}
+            className={cx("tabs-radio", sx(shared.srOnly))}
+          />
+        ))}
+
         <div
-          role="tablist"
+          role="group"
           aria-label="Output examples"
-          onKeyDown={onKeyDown}
-          className={sx(styles.tablist)}
+          className={cx("tabs-strip", sx(styles.tablist))}
         >
-          {CASES.map((item) => {
-            const selected = item.kind === active;
-            return (
-              <button
-                key={item.kind}
-                type="button"
-                role="tab"
-                id={`${baseId}-tab-${item.kind}`}
-                aria-selected={selected}
-                aria-controls={`${baseId}-panel-${item.kind}`}
-                tabIndex={selected ? 0 : -1}
-                ref={(node) => {
-                  if (node === null) {
-                    tabs.current.delete(item.kind);
-                  } else {
-                    tabs.current.set(item.kind, node);
-                  }
-                }}
-                onClick={() => {
-                  if (!selected) {
-                    setPointerPick((current) => ({ kind: item.kind, n: (current?.n ?? 0) + 1 }));
-                  }
-                  setActive(item.kind);
-                }}
-                className={cx(
-                  "btn tabs-tab",
-                  selected
-                    ? sx(styles.tab, styles.tabSelected)
-                    : cx("btn-ghost", sx(styles.tab, styles.tabUnselected)),
-                )}
-              >
-                <span>{item.tab}</span>
-              </button>
-            );
-          })}
+          {CASES.map((item) => (
+            <label
+              key={item.kind}
+              htmlFor={`use-cases-radio-${item.kind}`}
+              data-case={item.kind}
+              className={cx("btn tabs-tab", sx(styles.tab))}
+            >
+              <span>{item.tab}</span>
+            </label>
+          ))}
         </div>
 
         {CASES.map((item) => (
           <div
             key={item.kind}
-            role="tabpanel"
-            id={`${baseId}-panel-${item.kind}`}
-            aria-labelledby={`${baseId}-tab-${item.kind}`}
-            hidden={item.kind !== active}
+            id={`use-cases-panel-${item.kind}`}
+            data-case={item.kind}
             className={cx("tabs-panel", sx(styles.panel))}
           >
-            <div
-              key={pointerPick?.kind === item.kind ? pointerPick.n : item.kind}
-              className={sx(styles.copy, pointerPick?.kind === item.kind ? styles.panelIn : null)}
-            >
+            <div className={sx(styles.copy, styles.panelIn)}>
               <code className={sx(styles.command)}>{item.command}</code>
               <h3 className={sx(styles.title)}>{item.title}</h3>
               <p className={sx(styles.description)}>{item.description}</p>

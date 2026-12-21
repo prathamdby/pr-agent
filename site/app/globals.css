@@ -977,6 +977,22 @@
     position: relative;
   }
 
+  .copy-label-idle {
+    visibility: visible;
+  }
+
+  .copy-label-done {
+    visibility: hidden;
+  }
+
+  .btn[data-copied="true"] .copy-label-idle {
+    visibility: hidden;
+  }
+
+  .btn[data-copied="true"] .copy-label-done {
+    visibility: visible;
+  }
+
   @media (prefers-reduced-motion: no-preference) {
     .btn[data-copied="true"]::before {
       content: "";
@@ -1126,11 +1142,30 @@
       0 32px 32px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight)));
   }
 
+  .tabs-radio {
+    pointer-events: none;
+  }
+
+  .tabs-strip {
+    display: grid;
+  }
+
   .tabs-tab {
     border-radius: calc(var(--tabs-radius) - var(--tabs-pad));
+    background: transparent;
+    color: var(--color-text-secondary);
+    font-weight: 400;
+  }
+
+  @media (hover: hover) {
+    .tabs-tab:hover {
+      background: var(--color-surface-hover);
+      color: var(--color-text);
+    }
   }
 
   .tabs-panel {
+    display: none;
     margin-top: var(--tabs-pad);
     padding: var(--tabs-panel-pad);
     border-radius: calc(var(--tabs-radius) - var(--tabs-pad));
@@ -1141,6 +1176,36 @@
       0 2px 2px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
       0 4px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
       0 8px 8px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight)));
+  }
+
+  .tabs-radio[data-case="review"]:checked ~ .tabs-panel[data-case="review"],
+  .tabs-radio[data-case="describe"]:checked ~ .tabs-panel[data-case="describe"],
+  .tabs-radio[data-case="ask"]:checked ~ .tabs-panel[data-case="ask"],
+  .tabs-radio[data-case="triage"]:checked ~ .tabs-panel[data-case="triage"] {
+    display: grid;
+  }
+
+  .tabs-radio[data-case="review"]:checked ~ .tabs-strip .tabs-tab[data-case="review"],
+  .tabs-radio[data-case="describe"]:checked ~ .tabs-strip .tabs-tab[data-case="describe"],
+  .tabs-radio[data-case="ask"]:checked ~ .tabs-strip .tabs-tab[data-case="ask"],
+  .tabs-radio[data-case="triage"]:checked ~ .tabs-strip .tabs-tab[data-case="triage"] {
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-weight: 500;
+    box-shadow:
+      0 0 0 1px rgb(var(--shadow-edge, var(--shadow-ink)) / calc(0.05 * var(--shadow-edge-weight))),
+      0 1px 1px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
+      0 2px 2px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
+      0 4px 4px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight))),
+      0 8px 8px rgb(var(--shadow-ink) / calc(0.03 * var(--shadow-drop-weight)));
+  }
+
+  .tabs-radio[data-case="review"]:focus-visible ~ .tabs-strip .tabs-tab[data-case="review"],
+  .tabs-radio[data-case="describe"]:focus-visible ~ .tabs-strip .tabs-tab[data-case="describe"],
+  .tabs-radio[data-case="ask"]:focus-visible ~ .tabs-strip .tabs-tab[data-case="ask"],
+  .tabs-radio[data-case="triage"]:focus-visible ~ .tabs-strip .tabs-tab[data-case="triage"] {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
   }
 
   .tabs-media {

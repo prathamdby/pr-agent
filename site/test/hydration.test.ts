@@ -205,7 +205,53 @@ describe("prerendered hydration", () => {
     }
   }, 120_000);
 
-  it("replays early section interactions and starts analytics on interaction", async () => {
+  it("runs native radio tabs and disclosures with JavaScript disabled", async () => {
+    const { server, origin } = await startStaticServer();
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        executablePath: chromiumPath(),
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+        reducedMotion: "reduce",
+        locale: "en-US",
+        javaScriptEnabled: false,
+      });
+      const page = await context.newPage();
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.locator('label[for="use-cases-radio-describe"]').click();
+      const tabState = await page.evaluate(() => ({
+        checked: document.querySelector<HTMLInputElement>("#use-cases-radio-describe")?.checked,
+        describeDisplay: getComputedStyle(
+          document.querySelector<HTMLElement>("#use-cases-panel-describe")!,
+        ).display,
+        reviewDisplay: getComputedStyle(
+          document.querySelector<HTMLElement>("#use-cases-panel-review")!,
+        ).display,
+      }));
+      expect(tabState).toEqual({
+        checked: true,
+        describeDisplay: "grid",
+        reviewDisplay: "none",
+      });
+
+      const summary = page.locator("#faq details.disclosure summary").nth(1);
+      await summary.click();
+      const faqOpen = await page.evaluate(
+        () => document.querySelectorAll<HTMLDetailsElement>("#faq details.disclosure")[1]?.open,
+      );
+      expect(faqOpen).toBe(true);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it("switches native controls before chunk load, preserves selection across mount, and starts analytics on interaction", async () => {
     const { server, origin } = await startStaticServer();
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
@@ -221,6 +267,7 @@ describe("prerendered hydration", () => {
         isMobile: true,
         hasTouch: true,
       });
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
       const page = await context.newPage();
       const errors: string[] = [];
       const analyticsRequests: string[] = [];
@@ -263,38 +310,50 @@ describe("prerendered hydration", () => {
       await setTheme(page, "dark");
       expect(exampleChunkRequests).toHaveLength(0);
 
-      const label = await page.evaluate(async () => {
-        const tabs = [...document.querySelectorAll<HTMLButtonElement>('button[role="tab"]')];
-        const target = tabs.find((tab) => tab.getAttribute("aria-selected") !== "true") ?? tabs[1];
-        if (target === undefined) {
-          throw new Error("No tabs found");
+      const chunkResponse = page.waitForResponse(
+        (response) => /\/assets\/use-cases-[^/]+\.js$/.test(response.url()),
+        { timeout: 10_000 },
+      );
+      const immediate = await page.evaluate(async () => {
+        const label = document.querySelector<HTMLLabelElement>(
+          'label[for="use-cases-radio-triage"]',
+        );
+        if (label === null) {
+          throw new Error("Missing triage tab label");
         }
-        const text = target.textContent ?? "";
-        target.scrollIntoView({ block: "center" });
+        label.scrollIntoView({ block: "center" });
         await new Promise((resolve) =>
           requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
         );
-        const current =
-          [...document.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
-            (tab) => tab.textContent === text,
-          ) ?? target;
-        current.click();
-        return text;
+        label.click();
+        const radio = document.querySelector<HTMLInputElement>("#use-cases-radio-triage");
+        const panel = document.querySelector<HTMLElement>("#use-cases-panel-triage");
+        return {
+          checked: radio?.checked ?? false,
+          display: panel ? getComputedStyle(panel).display : "",
+        };
       });
-      await page.waitForFunction(
-        (text) => {
-          const tab = [...document.querySelectorAll('button[role="tab"]')].find(
-            (candidate) => candidate.textContent === text,
-          );
-          const panel = tab
-            ? document.getElementById(tab.getAttribute("aria-controls") ?? "")
-            : null;
-          return tab?.getAttribute("aria-selected") === "true" && panel !== null && !panel.hidden;
-        },
-        label,
-        { timeout: 10_000 },
-      );
+      expect(immediate).toEqual({ checked: true, display: "grid" });
+
+      await chunkResponse;
+      await page.waitForTimeout(100);
+      const afterMount = await page.evaluate(() => ({
+        checked:
+          document.querySelector<HTMLInputElement>("#use-cases-radio-triage")?.checked ?? false,
+        display: getComputedStyle(document.querySelector<HTMLElement>("#use-cases-panel-triage")!)
+          .display,
+      }));
+      expect(afterMount).toEqual({ checked: true, display: "grid" });
       expect(exampleChunkRequests).toHaveLength(1);
+
+      await page.locator("#usage button[data-copy-text]").first().click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector<HTMLButtonElement>("#usage button[data-copy-text]")?.dataset
+            .copied === "true",
+        undefined,
+        { timeout: 5_000 },
+      );
       expect(errors).toHaveLength(0);
       await context.close();
     } finally {
@@ -303,7 +362,7 @@ describe("prerendered hydration", () => {
     }
   }, 60_000);
 
-  it("caps automatic section chunk retries after a failed import", async () => {
+  it("caps automatic section chunk retries after a failed import while native controls keep working", async () => {
     const { server, origin } = await startStaticServer();
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
@@ -349,6 +408,14 @@ describe("prerendered hydration", () => {
       }
       await page.waitForTimeout(500);
       expect(exampleChunkRequests).toHaveLength(1);
+
+      await page.locator('label[for="use-cases-radio-ask"]').click();
+      const askVisible = await page.evaluate(() => ({
+        checked: document.querySelector<HTMLInputElement>("#use-cases-radio-ask")?.checked ?? false,
+        display: getComputedStyle(document.querySelector<HTMLElement>("#use-cases-panel-ask")!)
+          .display,
+      }));
+      expect(askVisible).toEqual({ checked: true, display: "grid" });
       await context.close();
     } finally {
       await browser?.close();
