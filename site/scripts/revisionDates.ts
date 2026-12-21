@@ -28,6 +28,10 @@ export const REVISION_INPUTS: Readonly<Record<RevisionId, readonly string[]>> = 
     "lib/acceptLanguage.ts",
     "lib/site.ts",
     "lib/agentResources.ts",
+    "lib/discovery.ts",
+    "lib/llmsNudge.ts",
+    "lib/llmsKnowledge.ts",
+    "lib/generatedRegistry.json",
     "lib/seo.ts",
     "lib/theme.ts",
     "lib/webMcp.ts",
@@ -176,7 +180,7 @@ export function resolveRevisionDates(options: ResolveDatesOptions = {}): Revisio
   const env = options.env ?? process.env;
   const siteDir = path.resolve(options.siteDir ?? DEFAULT_SITE_DIR);
 
-  if (env.SOURCE_DATE_EPOCH !== undefined) {
+  if (env.SOURCE_DATE_EPOCH !== undefined && env.SOURCE_DATE_EPOCH.trim() !== "") {
     const epochIso = parseSourceDateEpoch(env.SOURCE_DATE_EPOCH);
     return readRevisionDates({
       landing: epochIso,

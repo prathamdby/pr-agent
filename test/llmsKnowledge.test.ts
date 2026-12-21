@@ -485,6 +485,14 @@ describe("content revision build", () => {
       for (const id of REVISION_IDS) {
         expect(noGit[id]).toBe(fixedNow.toISOString());
       }
+      const blankEpoch = resolveRevisionDates({
+        siteDir: dir,
+        env: { SOURCE_DATE_EPOCH: "   " },
+        now: () => fixedNow,
+      });
+      for (const id of REVISION_IDS) {
+        expect(blankEpoch[id]).toBe(fixedNow.toISOString());
+      }
     });
 
     withTempDir((dir) => {
@@ -519,6 +527,32 @@ describe("content revision build", () => {
       for (const id of REVISION_IDS) {
         expect(shallowDates[id]).toBe("2026-02-20T12:00:00.000Z");
       }
+
+      fs.writeFileSync(path.join(origin, "lib", "llmsKnowledge.ts"), "export const k = 1;\n");
+      git(origin, ["add", "."]);
+      git(origin, ["commit", "-q", "-m", "third"], {
+        GIT_AUTHOR_DATE: "2026-03-05T14:00:00Z",
+        GIT_COMMITTER_DATE: "2026-03-05T14:00:00Z",
+      });
+      const knowledgeDates = resolveRevisionDates({
+        siteDir: origin,
+        env: {},
+        now: () => fixedNow,
+      });
+      expect(knowledgeDates.landing).toBe("2026-03-05T14:00:00.000Z");
+      expect(knowledgeDates.llms).toBe("2026-03-05T14:00:00.000Z");
+      expect(knowledgeDates.sitemap).toBe("2026-03-05T14:00:00.000Z");
+
+      fs.mkdirSync(path.join(origin, "components"), { recursive: true });
+      fs.writeFileSync(path.join(origin, "components", "new.tsx"), "export const x = 1;\n");
+      const untrackedDates = resolveRevisionDates({
+        siteDir: origin,
+        env: {},
+        now: () => fixedNow,
+      });
+      expect(untrackedDates.landing).toBe(fixedNow.toISOString());
+      expect(untrackedDates.sitemap).toBe(fixedNow.toISOString());
+      fs.rmSync(path.join(origin, "components", "new.tsx"));
 
       fs.writeFileSync(path.join(origin, "lib", "content.ts"), "export const a = 3;\n");
       const dirtyDates = resolveRevisionDates({ siteDir: origin, env: {}, now: () => fixedNow });
@@ -560,6 +594,38 @@ describe("content revision build", () => {
       expect(() =>
         finalizeRevisionManifest({ siteDir: dir, outDir: distDir, generatedDir }),
       ).toThrow("does not match landing revision date");
+
+      fs.writeFileSync(
+        path.join(distDir, "index.html"),
+        "<!doctype html><html><body></body></html>",
+      );
+      expect(() =>
+        finalizeRevisionManifest({ siteDir: dir, outDir: distDir, generatedDir }),
+      ).toThrow("Prerendered index.html is missing JSON-LD metadata");
+
+      fs.writeFileSync(
+        path.join(distDir, "index.html"),
+        '<!doctype html><html><body><script type="application/ld+json">{"@context":"https://schema.org"}</script></body></html>',
+      );
+      expect(() =>
+        finalizeRevisionManifest({ siteDir: dir, outDir: distDir, generatedDir }),
+      ).toThrow("Prerendered index.html JSON-LD is malformed");
+
+      fs.writeFileSync(
+        path.join(distDir, "index.html"),
+        `<!doctype html><html><body><script type="application/ld+json">${JSON.stringify({
+          "@context": "https://schema.org",
+          "@graph": [{ "@type": "WebSite", dateModified: dates.landing }],
+        })}</script></body></html>`,
+      );
+      expect(() =>
+        finalizeRevisionManifest({ siteDir: dir, outDir: distDir, generatedDir }),
+      ).toThrow("Emitted static document is missing: sitemap.xml");
+
+      fs.writeFileSync(path.join(distDir, "sitemap.xml"), "wrong");
+      expect(() =>
+        finalizeRevisionManifest({ siteDir: dir, outDir: distDir, generatedDir }),
+      ).toThrow("Emitted static document disagrees with renderer: sitemap.xml");
     });
   });
 
