@@ -103,6 +103,21 @@ function ensurePublicationBudget(params: {
   }
 }
 
+const OVERSIZED_BYPASS_SENTINEL_KEY = "__prAgentOversizedBypass";
+
+function isOversizedBypassEnvelope(envelope: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(envelope);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      (parsed as Record<string, unknown>)[OVERSIZED_BYPASS_SENTINEL_KEY] === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function runPhasedExecutor<TOutput extends Record<string, unknown>, TResult>(
   params: PhasedExecutorParams<TOutput, TResult>,
 ): Promise<TResult> {
@@ -118,81 +133,97 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
     fence: params.fence,
   });
 
+  let priorOversizedAttempts = 0;
+
   if (existingRow != null) {
-    const decoded = decodeCanonicalArtifact({
-      row: existingRow,
-      expectedHeadSha: params.headSha,
-      expectedInputFingerprint: params.inputFingerprint,
-      decode: params.decode,
-    });
-    if (decoded.ok) {
-      const replayFreshness = await params.checkFreshness?.();
-      if (replayFreshness && !replayFreshness.ok) {
-        return replayFreshness.result;
-      }
-
-      const nextPublicationAttempt =
-        (await artifactStore.incrementWorkOutputArtifactAttempt(params.pool, {
-          workItemId: params.workItemId,
-          artifactKind: params.artifactKind,
-          fence: params.fence,
-        })) ?? existingRow.attemptCount + 1;
-
+    if (
+      existingRow.headSha === params.headSha &&
+      existingRow.inputFingerprint === params.inputFingerprint &&
+      isOversizedBypassEnvelope(existingRow.envelope)
+    ) {
+      priorOversizedAttempts = existingRow.attemptCount;
       ensurePublicationBudget({
         workItemId: params.workItemId,
         artifactKind: params.artifactKind,
-        publicationAttempt: nextPublicationAttempt,
+        publicationAttempt: priorOversizedAttempts + 1,
         maxPublicationAttempts: params.maxPublicationAttempts,
       });
-
-      const pendingVerdict =
-        params.verdictProjectionKind != null
-          ? await verdictStore.getVerdictProjection(params.pool, {
-              workItemId: params.workItemId,
-              projectionKind: params.verdictProjectionKind,
-              fence: params.fence,
-            })
-          : null;
-
-      logInfo("executor_kernel_artifact_recovered", {
-        workItemId: params.workItemId,
-        artifactKind: params.artifactKind,
-        headSha: params.headSha,
-        publicationAttempt: nextPublicationAttempt,
-        hasVerdictProjection: pendingVerdict != null,
+    } else {
+      const decoded = decodeCanonicalArtifact({
+        row: existingRow,
+        expectedHeadSha: params.headSha,
+        expectedInputFingerprint: params.inputFingerprint,
+        decode: params.decode,
       });
+      if (decoded.ok) {
+        const replayFreshness = await params.checkFreshness?.();
+        if (replayFreshness && !replayFreshness.ok) {
+          return replayFreshness.result;
+        }
 
-      const result = await params.project(decoded.output, {
-        fromArtifact: true,
-        publicationAttempt: nextPublicationAttempt,
-        verdictProjection: pendingVerdict,
-      });
+        const nextPublicationAttempt =
+          (await artifactStore.incrementWorkOutputArtifactAttempt(params.pool, {
+            workItemId: params.workItemId,
+            artifactKind: params.artifactKind,
+            fence: params.fence,
+          })) ?? existingRow.attemptCount + 1;
 
-      if (
-        pendingVerdict != null &&
-        pendingVerdict.verdictStatus === "pending" &&
-        params.projectVerdict
-      ) {
-        await params.projectVerdict(pendingVerdict);
-      }
-
-      if (shouldCleanup(result)) {
-        await cleanupWorkOutputArtifactBestEffort({
-          store: artifactStore,
-          client: params.pool,
+        ensurePublicationBudget({
           workItemId: params.workItemId,
           artifactKind: params.artifactKind,
-          fence: params.fence,
+          publicationAttempt: nextPublicationAttempt,
+          maxPublicationAttempts: params.maxPublicationAttempts,
         });
-      }
-      return result;
-    }
 
-    logInfo("executor_kernel_artifact_invalidated", {
-      workItemId: params.workItemId,
-      artifactKind: params.artifactKind,
-      reason: decoded.reason,
-    });
+        const pendingVerdict =
+          params.verdictProjectionKind != null
+            ? await verdictStore.getVerdictProjection(params.pool, {
+                workItemId: params.workItemId,
+                projectionKind: params.verdictProjectionKind,
+                fence: params.fence,
+              })
+            : null;
+
+        logInfo("executor_kernel_artifact_recovered", {
+          workItemId: params.workItemId,
+          artifactKind: params.artifactKind,
+          headSha: params.headSha,
+          publicationAttempt: nextPublicationAttempt,
+          hasVerdictProjection: pendingVerdict != null,
+        });
+
+        const result = await params.project(decoded.output, {
+          fromArtifact: true,
+          publicationAttempt: nextPublicationAttempt,
+          verdictProjection: pendingVerdict,
+        });
+
+        if (
+          pendingVerdict != null &&
+          pendingVerdict.verdictStatus === "pending" &&
+          params.projectVerdict
+        ) {
+          await params.projectVerdict(pendingVerdict);
+        }
+
+        if (shouldCleanup(result)) {
+          await cleanupWorkOutputArtifactBestEffort({
+            store: artifactStore,
+            client: params.pool,
+            workItemId: params.workItemId,
+            artifactKind: params.artifactKind,
+            fence: params.fence,
+          });
+        }
+        return result;
+      }
+
+      logInfo("executor_kernel_artifact_invalidated", {
+        workItemId: params.workItemId,
+        artifactKind: params.artifactKind,
+        reason: decoded.reason,
+      });
+    }
   }
 
   const produced = await params.produce();
@@ -248,6 +279,20 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
         fence: params.fence,
         attemptCount: 0,
       });
+    } else {
+      committed.savedRow = await artifactStore.saveWorkOutputArtifact(client, {
+        workItemId: params.workItemId,
+        artifactKind: params.artifactKind,
+        headSha: params.headSha,
+        inputFingerprint: params.inputFingerprint,
+        payload: {
+          [OVERSIZED_BYPASS_SENTINEL_KEY]: true,
+          encodedBytes: encoded.encodedBytes,
+          maxBytes: encoded.maxBytes,
+        },
+        fence: params.fence,
+        attemptCount: priorOversizedAttempts,
+      });
     }
 
     if (produced.verdictProjection != null) {
@@ -289,7 +334,7 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
 
   let outputToProject: TOutput = encoded.payload;
   const committedRow = committed.savedRow;
-  if (committedRow != null) {
+  if (committedRow != null && encoded.ok) {
     const roundtripped = params.decode(JSON.parse(committedRow.envelope) as unknown);
     if (roundtripped != null) outputToProject = roundtripped;
   } else {
@@ -303,8 +348,8 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
           workItemId: params.workItemId,
           artifactKind: params.artifactKind,
           fence: params.fence,
-        })) ?? 1)
-      : 1;
+        })) ?? priorOversizedAttempts + 1)
+      : priorOversizedAttempts + 1;
 
   ensurePublicationBudget({
     workItemId: params.workItemId,

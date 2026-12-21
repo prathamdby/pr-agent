@@ -63,6 +63,8 @@ import {
   transitionCancelRequestedLostRunning,
   transitionCancelRequestedStaleQueued,
 } from "./workItemStateRepository.ts";
+import { isRecord } from "../util/typeGuards.ts";
+import { supersedePendingVerdictProjectionsForWorkItem } from "./verdictProjectionRepository.ts";
 import { recoverStrandedVerdictProjections } from "./verdictProjector.ts";
 import type { WorkType } from "./types.ts";
 
@@ -752,6 +754,7 @@ async function finishCancelRequestedRunningWork(pool: Pool) {
   );
   for (const row of rows.rows) {
     if (!(await transitionCancelRequestedLostRunning(pool, row))) continue;
+    await supersedePendingVerdictProjectionsForWorkItem(pool, row.id);
     const core = await getWorkItemCore(pool, row.id);
     if (core == null) continue;
     await recordLostRunningTerminal(
@@ -782,6 +785,7 @@ export async function reconcileLostRunningWork(params: {
         params.cfg.queue.prActorLeaseTtlSeconds + STALE_QUEUED_WORK_GRACE_SECONDS,
       );
       if (!marked) continue;
+      await supersedePendingVerdictProjectionsForWorkItem(params.pool, item.workItemId);
       await recordLostRunningTerminal(params.pool, core, {
         kind: "failure",
         failure: {
@@ -864,7 +868,7 @@ export async function reconcileStrandedVerdictProjections(params: {
     pool: params.pool,
     limit: params.limit,
     minAgeSeconds: params.minAgeSeconds,
-    createPrSurface: async (core) => {
+    createPrSurface: async (core, row) => {
       const saved = await loadGithubCapabilityObservation(params.pool, core);
       const available = availableInstallationCapabilities({
         appId: params.cfg.github.appId,
@@ -896,9 +900,11 @@ export async function reconcileStrandedVerdictProjections(params: {
               });
             },
       );
+      const hasReviewEvent = isRecord(row.payload) && row.payload.reviewEvent != null;
       if (
         capabilities.access("checksWrite") !== "available" &&
-        capabilities.access("statusesWrite") !== "available"
+        capabilities.access("statusesWrite") !== "available" &&
+        !(hasReviewEvent && capabilities.access("reviewWrite") === "available")
       ) {
         return null;
       }

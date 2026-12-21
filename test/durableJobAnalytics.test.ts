@@ -2111,4 +2111,153 @@ describe("executor kernel, canonical artifacts, and verdict projector", () => {
     expect(publishReviewEvent).toHaveBeenCalledTimes(1);
     expect(stores.getVerdict()?.verdictStatus).toBe("projected");
   });
+
+  it("marks invalid verdict projection payloads failed without marking projected", async () => {
+    const stores = createInMemoryStores(1);
+    const fakePool = {} as Pool;
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const row = await stores.verdictStore.upsertVerdictProjection(fakePool, {
+      workItemId: "wi-invalid",
+      projectionKind: "review_verdict",
+      resourceKey: "o/r#1",
+      reviewLens: "review",
+      headSha: "abc123",
+      payload: { schemaVersion: 2 },
+      fence: fenceForEpoch(1),
+    });
+    expect(row).not.toBeNull();
+    if (!row) return;
+
+    const result = await projectVerdictOutboxRow({
+      pool: fakePool,
+      store: stores.verdictStore,
+      prSurface: surface,
+      row,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      fence: fenceForEpoch(1),
+    });
+
+    expect(result).toEqual({ kind: "invalid" });
+    expect(stores.getVerdict()?.verdictStatus).toBe("failed");
+    expect(stores.getVerdict()?.lastError).toBe("Invalid verdict projection payload");
+  });
+
+  it("defers verdict projection when closeOwnVerdict leaves surfaces unresolved or verification projector is absent", async () => {
+    const stores = createInMemoryStores(1);
+    const fakePool = {} as Pool;
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const reviewRow = await stores.verdictStore.upsertVerdictProjection(fakePool, {
+      workItemId: "wi-unresolved",
+      projectionKind: "review_verdict",
+      resourceKey: "o/r#1",
+      reviewLens: "review",
+      headSha: "abc123",
+      payload: {
+        schemaVersion: 1,
+        kind: "review_verdict",
+        headSha: "abc123",
+        reviewLens: "review",
+        outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+        commitStatusEnabled: false,
+        reviewEvent: { event: "APPROVE", commitId: "abc123", blockingCount: 0 },
+      },
+      fence: fenceForEpoch(1),
+    });
+    expect(reviewRow).not.toBeNull();
+    if (!reviewRow) return;
+
+    const publishReviewEvent = vi.fn(async () => undefined);
+    const unresolvedResult = await projectVerdictOutboxRow({
+      pool: fakePool,
+      store: stores.verdictStore,
+      prSurface: surface,
+      row: reviewRow,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      fence: fenceForEpoch(1),
+      closeOwnVerdict: async () => ({ applied: false, reason: "check_unresolved" }),
+      publishReviewEvent,
+    });
+    expect(unresolvedResult).toEqual({ kind: "deferred", reason: "check_unresolved" });
+    expect(publishReviewEvent).not.toHaveBeenCalled();
+    expect(stores.getVerdict()?.verdictStatus).toBe("pending");
+    expect(stores.getVerdict()?.publicationAttempts).toBe(1);
+
+    const vStores = createInMemoryStores(1);
+    const vRow = await vStores.verdictStore.upsertVerdictProjection(fakePool, {
+      workItemId: "wi-verif",
+      projectionKind: "verification_verdict",
+      resourceKey: "o/r#1",
+      reviewLens: "verification",
+      headSha: "abc123",
+      payload: {
+        schemaVersion: 1,
+        kind: "verification_verdict",
+        headSha: "abc123",
+        reviewLens: "verification",
+        outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+        commitStatusEnabled: false,
+      },
+      fence: fenceForEpoch(1),
+    });
+    expect(vRow).not.toBeNull();
+    if (!vRow) return;
+
+    const vResult = await projectVerdictOutboxRow({
+      pool: fakePool,
+      store: vStores.verdictStore,
+      prSurface: surface,
+      row: vRow,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      fence: fenceForEpoch(1),
+    });
+    expect(vResult).toEqual({ kind: "deferred", reason: "verification_projector_unavailable" });
+    expect(vStores.getVerdict()?.verdictStatus).toBe("pending");
+  });
+
+  it("enforces maxPublicationAttempts on oversized bypass outputs without rerunning produce past budget", async () => {
+    const stores = createInMemoryStores(1);
+    const fakePool = {} as Pool;
+    const fakeClient = {} as import("pg").PoolClient;
+    let produceCalls = 0;
+    const seenAttempts: number[] = [];
+    const oversizedBody = "x".repeat(1_200_000);
+
+    const run = () =>
+      runPhasedExecutor({
+        pool: fakePool,
+        workItemId: "wi-oversized-budget",
+        artifactKind: "description_payload",
+        headSha: "sha-1",
+        inputFingerprint: canonicalInputFingerprint({ headSha: "sha-1" }),
+        fence: fenceForEpoch(1),
+        maxPublicationAttempts: 2,
+        oversizedPolicy: "bypass",
+        artifactStore: stores.artifactStore,
+        transact: async (fn) => fn(fakeClient),
+        lockLease: async () => undefined,
+        decode: decodeBody,
+        produce: async () => {
+          produceCalls += 1;
+          return { kind: "output", output: { body: oversizedBody } };
+        },
+        project: async (_output, meta) => {
+          seenAttempts.push(meta.publicationAttempt);
+          throw new Error("transient publish failure");
+        },
+      });
+
+    await expect(run()).rejects.toThrow("transient publish failure");
+    await expect(run()).rejects.toThrow("transient publish failure");
+    await expect(run()).rejects.toMatchObject({
+      code: "agent_work.publication_attempts_exhausted",
+    });
+    expect(seenAttempts).toEqual([1, 2]);
+    expect(produceCalls).toBe(2);
+  });
 });

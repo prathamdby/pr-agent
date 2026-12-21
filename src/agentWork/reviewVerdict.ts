@@ -738,70 +738,103 @@ function isTerminalWorkStatus(status: WorkStatus): boolean {
   return status !== "queued" && status !== "running";
 }
 
+export type CloseOwnVerdictResult = {
+  readonly applied: boolean;
+  readonly reason?: string;
+};
+
 async function closeReviewVerdict(
   params: ReviewVerdictParams & {
     readonly outcome: OwnVerdictOutcome;
     readonly detailsUrl?: string;
   },
-) {
+): Promise<CloseOwnVerdictResult> {
   const leaseEpoch = params.leaseEpoch ?? null;
   if (leaseEpoch === null) {
     const core = await getWorkItemCore(params.pool, params.workItemId);
-    if (!core || !isTerminalWorkStatus(core.status)) return;
+    if (!core || !isTerminalWorkStatus(core.status)) {
+      return { applied: false, reason: "non_terminal_without_lease" };
+    }
   }
   const surfaces = ownVerdictSurfaces(params.outcome);
-  await withOwnVerdictClose(params.pool, { ...params, leaseEpoch }, async (client) => {
-    const statusEnabled =
-      params.commitStatusEnabled ||
-      (await hasOwnVerdictSurfaceAcceptance(client, params, "status"));
-    const record = await claimOwnVerdict(client, {
-      ...params,
-      leaseEpoch,
-      selected: {
-        conclusion: surfaces.checkRun,
-        summary: surfaces.summary,
-        ...(params.detailsUrl == null ? {} : { detailsUrl: params.detailsUrl }),
-        status: { headSha: params.headSha, enabled: statusEnabled, state: surfaces.commitStatus },
-      },
-    });
-    const selected: SelectedOwnVerdict | null | undefined = record?.selected;
-    if (!record || !selected) return;
-    if (!record.checkApplied) await completeSelectedCheck(client, { ...params, leaseEpoch });
-    if (
-      !ownVerdictStatusApplicable(selected) ||
-      record.statusApplied ||
-      record.statusState === "skipped-for-this-run" ||
-      !selected.status
-    ) {
-      return;
-    }
-    const applied = await writeOwnCommitStatus({
-      pool: client,
-      prSurface: params.prSurface,
-      workItemId: params.workItemId,
-      resourceKey: params.resourceKey,
-      owner: params.owner,
-      repo: params.repo,
-      prNumber: params.prNumber,
-      headSha: selected.status.headSha,
-      state: selected.status.state,
-      description: selected.summary,
-      targetUrl: selected.detailsUrl,
-      leaseEpoch,
-    });
-    if (applied) {
-      await recordOwnVerdictSurfaceApplied(client, { ...params, leaseEpoch, selected }, "status");
-    } else {
-      const available = hasAccess(params.prSurface, "statusesWrite");
-      const applicable = await hasOwnVerdictSurfaceAcceptance(client, params, "status");
-      await recordOwnVerdictSurfaceState(
-        client,
-        { ...params, leaseEpoch, selected },
-        "status",
-        available ? "unresolved" : applicable ? "blocked" : "skipped-for-this-run",
-      );
-    }
-  });
+  const lockedResult = await withOwnVerdictClose(
+    params.pool,
+    { ...params, leaseEpoch },
+    async (client): Promise<CloseOwnVerdictResult> => {
+      const statusEnabled =
+        params.commitStatusEnabled ||
+        (await hasOwnVerdictSurfaceAcceptance(client, params, "status"));
+      const record = await claimOwnVerdict(client, {
+        ...params,
+        leaseEpoch,
+        selected: {
+          conclusion: surfaces.checkRun,
+          summary: surfaces.summary,
+          ...(params.detailsUrl == null ? {} : { detailsUrl: params.detailsUrl }),
+          status: { headSha: params.headSha, enabled: statusEnabled, state: surfaces.commitStatus },
+        },
+      });
+      const selected: SelectedOwnVerdict | null | undefined = record?.selected;
+      if (!record || !selected) {
+        return { applied: false, reason: "claim_not_acquired" };
+      }
+      if (!record.checkApplied) await completeSelectedCheck(client, { ...params, leaseEpoch });
+      if (
+        ownVerdictStatusApplicable(selected) &&
+        !record.statusApplied &&
+        record.statusState !== "skipped-for-this-run" &&
+        selected.status
+      ) {
+        const applied = await writeOwnCommitStatus({
+          pool: client,
+          prSurface: params.prSurface,
+          workItemId: params.workItemId,
+          resourceKey: params.resourceKey,
+          owner: params.owner,
+          repo: params.repo,
+          prNumber: params.prNumber,
+          headSha: selected.status.headSha,
+          state: selected.status.state,
+          description: selected.summary,
+          targetUrl: selected.detailsUrl,
+          leaseEpoch,
+        });
+        if (applied) {
+          await recordOwnVerdictSurfaceApplied(
+            client,
+            { ...params, leaseEpoch, selected },
+            "status",
+          );
+        } else {
+          const available = hasAccess(params.prSurface, "statusesWrite");
+          const applicable = await hasOwnVerdictSurfaceAcceptance(client, params, "status");
+          await recordOwnVerdictSurfaceState(
+            client,
+            { ...params, leaseEpoch, selected },
+            "status",
+            available ? "unresolved" : applicable ? "blocked" : "skipped-for-this-run",
+          );
+        }
+      }
+      const finalRecord = await getOwnVerdictCloseRecord(client, params);
+      const checkResolved =
+        finalRecord?.checkApplied === true || finalRecord?.checkState === "skipped-for-this-run";
+      const statusResolved =
+        !ownVerdictStatusApplicable(selected) ||
+        finalRecord?.statusApplied === true ||
+        finalRecord?.statusState === "skipped-for-this-run";
+      if (checkResolved && statusResolved) {
+        return { applied: true };
+      }
+      return {
+        applied: false,
+        reason: !checkResolved
+          ? `check_${finalRecord?.checkState ?? "unresolved"}`
+          : `status_${finalRecord.statusState}`,
+      };
+    },
+  );
+  return lockedResult ?? { applied: false, reason: "own_verdict_lock_contended" };
 }
 
 export async function closeReviewVerdictsForWorkItems(
@@ -847,6 +880,19 @@ export async function closeReviewVerdictsForWorkItems(
   );
 }
 
+export async function closeOwnVerdictWithResult(
+  params: ReviewVerdictParams & { readonly outcome: OwnVerdictOutcome },
+): Promise<CloseOwnVerdictResult> {
+  const summaryCommentId =
+    params.summaryCommentId === undefined
+      ? await getSummaryCommentGithubId(params.pool, params.resourceKey, params.reviewLens)
+      : params.summaryCommentId;
+  return closeReviewVerdict({
+    ...params,
+    detailsUrl: reviewCheckDetailsUrl(params.owner, params.repo, params.prNumber, summaryCommentId),
+  });
+}
+
 export function reviewVerdict(params: ReviewVerdictParams) {
   const detailsUrl = async () =>
     reviewCheckDetailsUrl(
@@ -857,7 +903,7 @@ export function reviewVerdict(params: ReviewVerdictParams) {
         ? await getSummaryCommentGithubId(params.pool, params.resourceKey, params.reviewLens)
         : params.summaryCommentId,
     );
-  const close = async (outcome: OwnVerdictOutcome) => {
+  const close = async (outcome: OwnVerdictOutcome): Promise<void> => {
     await closeReviewVerdict({ ...params, outcome, detailsUrl: await detailsUrl() });
   };
   return {

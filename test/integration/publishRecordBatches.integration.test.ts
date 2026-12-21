@@ -5059,6 +5059,77 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         projectionKind: "review_verdict",
       });
       expect(afterRecovery?.verdictStatus).toBe("projected");
+
+      const idSup = randomUUID();
+      const idNewer = randomUUID();
+      const rkSup = `kernel/sup-${idSup.slice(0, 8)}#103`;
+      await insertWorkItem({ id: idSup, type: "review", resourceKey: rkSup, headSha: head2 });
+      try {
+        const leaseSup = await acquirePrActorLease(pool, {
+          resourceKey: rkSup,
+          workType: "review",
+          workItemId: idSup,
+          holderId: "w-sup",
+          ttlSeconds: 60,
+        });
+        expect(leaseSup.acquired).toBe(true);
+        if (!leaseSup.acquired) return;
+        await runPhasedExecutor({
+          pool,
+          workItemId: idSup,
+          artifactKind: "review_summary",
+          headSha: head2,
+          inputFingerprint: fp,
+          fence: fenceForEpoch(leaseSup.leaseEpoch),
+          verdictProjectionKind: "review_verdict",
+          decode: decodeBody,
+          produce: async () => ({
+            kind: "output",
+            output: { body: "obsolete" },
+            verdictProjection: {
+              projectionKind: "review_verdict",
+              resourceKey: rkSup,
+              reviewLens: "review",
+              headSha: head2,
+              payload: {
+                schemaVersion: 1,
+                kind: "review_verdict",
+                headSha: head2,
+                reviewLens: "review",
+                outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+                commitStatusEnabled: false,
+                reviewEvent: { event: "APPROVE", commitId: head2, blockingCount: 0 },
+              },
+            },
+          }),
+          project: async () => "ok",
+        });
+        await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [idSup]);
+        await insertWorkItem({
+          id: idNewer,
+          type: "review",
+          resourceKey: rkSup,
+          headSha: "f".repeat(40),
+        });
+        let calledSurface = false;
+        await recoverStrandedVerdictProjections({
+          cfg,
+          pool,
+          createPrSurface: async () => {
+            calledSurface = true;
+            return surface;
+          },
+        });
+        expect(calledSurface).toBe(false);
+        const supRow = await getVerdictProjectionForRecovery(pool, {
+          workItemId: idSup,
+          projectionKind: "review_verdict",
+        });
+        expect(supRow?.verdictStatus).toBe("superseded");
+      } finally {
+        await cleanupWorkItem(idNewer, rkSup);
+        await cleanupWorkItem(idSup, rkSup);
+      }
     } finally {
       await cleanupWorkItem(idRetry, rkRetry);
     }

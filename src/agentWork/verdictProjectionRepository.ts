@@ -1,5 +1,10 @@
 import type { Pool, PoolClient } from "pg";
 import { queryOne } from "../db/postgres.ts";
+import {
+  DEFERRED_HEAD_SHA,
+  VERDICT_PROJECTION_SWEEP_BATCH_SIZE,
+  VERDICT_PROJECTION_SWEEP_MIN_AGE_SECONDS,
+} from "../settings/index.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import { canonicalJsonStringify } from "./canonicalArtifact.ts";
@@ -453,6 +458,63 @@ export async function markVerdictProjectionFailed(
   });
 }
 
+export async function supersedePendingVerdictProjectionsForWorkItem(
+  client: Pool | PoolClient,
+  workItemId: string,
+): Promise<number> {
+  const res = await client.query(
+    `UPDATE verdict_projections
+        SET verdict_status = 'superseded',
+            updated_at = now()
+      WHERE work_item_id = $1
+        AND verdict_status = 'pending'`,
+    [workItemId],
+  );
+  return res.rowCount ?? 0;
+}
+
+export async function isVerdictProjectionStaleForResource(
+  client: Pool | PoolClient,
+  params: {
+    readonly workItemId: string;
+    readonly resourceKey: string;
+    readonly workType: string;
+    readonly reviewLens: string;
+    readonly headSha: string;
+  },
+): Promise<boolean> {
+  const res = await client.query<{ stale: boolean }>(
+    `SELECT EXISTS (
+        SELECT 1
+          FROM agent_work_items cur
+          JOIN agent_work_items newer
+            ON newer.resource_key = $2
+           AND newer.id <> cur.id
+           AND newer.status NOT IN ('cancelled', 'superseded')
+           AND (newer.created_at, newer.id) > (cur.created_at, cur.id)
+         WHERE cur.id = $1
+           AND (
+             (newer.type = $3 AND newer.review_lens = $4)
+             OR (
+               newer.type IN ('review', 'verification')
+               AND newer.head_sha <> ''
+               AND newer.head_sha <> $6
+               AND newer.head_sha <> $5
+             )
+           )
+      ) AS stale`,
+    [
+      params.workItemId,
+      params.resourceKey,
+      params.workType,
+      params.reviewLens,
+      params.headSha,
+      DEFERRED_HEAD_SHA,
+    ],
+  );
+  return res.rows[0]?.stale === true;
+}
+
 export async function listStrandedPendingVerdictProjections(
   pool: Pool,
   params?: {
@@ -460,8 +522,8 @@ export async function listStrandedPendingVerdictProjections(
     readonly minAgeSeconds?: number;
   },
 ): Promise<readonly VerdictProjectionRow[]> {
-  const limit = params?.limit ?? 50;
-  const minAgeSeconds = params?.minAgeSeconds ?? 60;
+  const limit = params?.limit ?? VERDICT_PROJECTION_SWEEP_BATCH_SIZE;
+  const minAgeSeconds = params?.minAgeSeconds ?? VERDICT_PROJECTION_SWEEP_MIN_AGE_SECONDS;
   const result = await pool.query<DbVerdictProjectionRow>(
     `SELECT vp.work_item_id, vp.projection_kind, vp.resource_key, vp.review_lens, vp.head_sha,
             vp.verdict_status, vp.payload_hash, vp.payload, vp.lease_epoch, vp.publication_attempts,
@@ -469,16 +531,24 @@ export async function listStrandedPendingVerdictProjections(
        FROM verdict_projections vp
        JOIN agent_work_items w
          ON w.id = vp.work_item_id
+       LEFT JOIN github_repository_capabilities g
+         ON g.installation_id = w.installation_id
+        AND g.owner = w.owner
+        AND g.repo = w.repo
       WHERE vp.verdict_status = 'pending'
         AND (
-          w.status IN ('completed', 'failed', 'cancelled', 'superseded')
+          w.status IN ('failed', 'cancelled', 'superseded')
           OR (
-            vp.updated_at < now() - ($2 * interval '1 second')
-            AND NOT EXISTS (
-              SELECT 1
-                FROM pr_actor_leases l
-               WHERE l.work_item_id = vp.work_item_id
-                 AND l.expires_at > now()
+            w.status = 'completed'
+            AND (
+              vp.publication_attempts = 0
+              OR vp.updated_at < now() - ($2 * interval '1 second')
+            )
+            AND (
+              g.installation_id IS NULL
+              OR g.capabilities->>'checksWrite' = 'available'
+              OR g.capabilities->>'statusesWrite' = 'available'
+              OR (vp.payload ? 'reviewEvent' AND g.capabilities->>'reviewWrite' = 'available')
             )
           )
         )

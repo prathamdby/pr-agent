@@ -3,6 +3,7 @@ import * as v from "valibot";
 import { errorMessage } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import type { PrSurface } from "../github/prSurface.ts";
+import { threadMutationLock } from "../review/findingMarker.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
 import {
   DEFERRED_HEAD_SHA,
@@ -11,9 +12,16 @@ import {
   type AnyReviewLens,
   type Config,
 } from "../settings/index.ts";
-import { reviewVerdict, type GithubReviewEvent, type OwnVerdictOutcome } from "./reviewVerdict.ts";
+import {
+  closeOwnVerdictWithResult,
+  type CloseOwnVerdictResult,
+  type GithubReviewEvent,
+  type OwnVerdictOutcome,
+} from "./reviewVerdict.ts";
 import type { AgentWorkItemCore } from "./types.ts";
 import {
+  getVerdictProjectionForRecovery,
+  isVerdictProjectionStaleForResource,
   listStrandedPendingVerdictProjections,
   postgresVerdictProjectionStore,
   type VerdictProjectionRow,
@@ -86,6 +94,7 @@ export type VerdictProjectResult =
   | { readonly kind: "projected" }
   | { readonly kind: "already_projected" }
   | { readonly kind: "superseded" }
+  | { readonly kind: "deferred"; readonly reason: string }
   | { readonly kind: "invalid" };
 
 function resolveReviewLens(raw: string): AnyReviewLens {
@@ -106,7 +115,7 @@ export async function projectVerdictOutboxRow(params: {
     readonly payload: VerdictProjectionPayload;
     readonly reviewLens: AnyReviewLens;
     readonly leaseEpoch: number | null;
-  }) => Promise<void>;
+  }) => Promise<CloseOwnVerdictResult | void>;
   readonly publishReviewEvent?: (input: {
     readonly event: GithubReviewEvent;
     readonly commitId: string;
@@ -154,12 +163,26 @@ export async function projectVerdictOutboxRow(params: {
   const leaseEpoch = params.fence.kind === "lease" ? params.fence.epoch : null;
   const reviewLens = resolveReviewLens(payload.reviewLens);
 
+  if (payload.kind === "verification_verdict" && !params.closeOwnVerdict) {
+    await store
+      .recordVerdictProjectionAttempt(params.pool, {
+        workItemId: row.workItemId,
+        projectionKind: row.projectionKind,
+        fence: params.fence,
+        error: "Verification verdict projector unavailable",
+      })
+      .catch(() => undefined);
+    return { kind: "deferred", reason: "verification_projector_unavailable" };
+  }
+
   try {
+    let closeResult: CloseOwnVerdictResult;
     if (params.closeOwnVerdict) {
-      await params.closeOwnVerdict({ payload, reviewLens, leaseEpoch });
+      const custom = await params.closeOwnVerdict({ payload, reviewLens, leaseEpoch });
+      closeResult = custom ?? { applied: true };
     } else {
       const outcome: OwnVerdictOutcome = payload.outcome;
-      await reviewVerdict({
+      closeResult = await closeOwnVerdictWithResult({
         pool: params.pool,
         prSurface: params.prSurface,
         owner: params.owner,
@@ -173,7 +196,21 @@ export async function projectVerdictOutboxRow(params: {
         leaseEpoch,
         signal: params.signal,
         summaryCommentId: payload.summaryCommentId,
-      }).close(outcome);
+        outcome,
+      });
+    }
+
+    if (!closeResult.applied) {
+      const reason = closeResult.reason ?? "verdict_surface_unresolved";
+      await store
+        .recordVerdictProjectionAttempt(params.pool, {
+          workItemId: row.workItemId,
+          projectionKind: row.projectionKind,
+          fence: params.fence,
+          error: reason,
+        })
+        .catch(() => undefined);
+      return { kind: "deferred", reason };
     }
 
     if (payload.reviewEvent) {
@@ -236,7 +273,10 @@ export async function recoverStrandedVerdictProjections(params: {
   readonly store?: VerdictProjectionStore;
   readonly limit?: number;
   readonly minAgeSeconds?: number;
-  readonly createPrSurface: (core: AgentWorkItemCore) => Promise<PrSurface | null>;
+  readonly createPrSurface: (
+    core: AgentWorkItemCore,
+    row: VerdictProjectionRow,
+  ) => Promise<PrSurface | null>;
 }): Promise<{ readonly scanned: number; readonly projected: number; readonly failed: number }> {
   const rows = await listStrandedPendingVerdictProjections(params.pool, {
     limit: params.limit,
@@ -248,28 +288,75 @@ export async function recoverStrandedVerdictProjections(params: {
 
   for (const row of rows) {
     try {
-      const core = await getWorkItemCore(params.pool, row.workItemId);
-      if (core == null || core.headSha === DEFERRED_HEAD_SHA) {
-        await store.markVerdictProjectionSuperseded(params.pool, {
-          workItemId: row.workItemId,
-          projectionKind: row.projectionKind,
+      const lock = threadMutationLock(params.pool, row.resourceKey);
+      const outcome = await lock(async () => {
+        const latestRow =
+          (await getVerdictProjectionForRecovery(params.pool, {
+            workItemId: row.workItemId,
+            projectionKind: row.projectionKind,
+          })) ?? row;
+        if (latestRow.verdictStatus !== "pending") return null;
+
+        const core = await getWorkItemCore(params.pool, latestRow.workItemId);
+        if (
+          core == null ||
+          core.headSha === DEFERRED_HEAD_SHA ||
+          core.status === "cancelled" ||
+          core.status === "superseded" ||
+          core.status === "failed"
+        ) {
+          await store.markVerdictProjectionSuperseded(params.pool, {
+            workItemId: latestRow.workItemId,
+            projectionKind: latestRow.projectionKind,
+            fence: fenceForEpoch(null),
+          });
+          return null;
+        }
+        if (core.status !== "completed") return null;
+
+        const decoded = decodeVerdictProjectionPayload(latestRow.payload);
+        if (decoded != null) {
+          const stale = await isVerdictProjectionStaleForResource(params.pool, {
+            workItemId: latestRow.workItemId,
+            resourceKey: latestRow.resourceKey,
+            workType: core.type,
+            reviewLens: core.reviewLens ?? latestRow.reviewLens,
+            headSha: decoded.headSha,
+          });
+          if (stale) {
+            await store.markVerdictProjectionSuperseded(params.pool, {
+              workItemId: latestRow.workItemId,
+              projectionKind: latestRow.projectionKind,
+              fence: fenceForEpoch(null),
+            });
+            return null;
+          }
+        }
+
+        const prSurface = await params.createPrSurface(core, latestRow);
+        if (prSurface == null) {
+          await store
+            .recordVerdictProjectionAttempt(params.pool, {
+              workItemId: latestRow.workItemId,
+              projectionKind: latestRow.projectionKind,
+              fence: fenceForEpoch(null),
+              error: "surface_unavailable",
+            })
+            .catch(() => undefined);
+          return null;
+        }
+        return projectVerdictOutboxRow({
+          pool: params.pool,
+          store,
+          prSurface,
+          row: latestRow,
+          owner: core.owner,
+          repo: core.repo,
+          prNumber: core.prNumber,
           fence: fenceForEpoch(null),
         });
-        continue;
-      }
-      const prSurface = await params.createPrSurface(core);
-      if (prSurface == null) continue;
-      const result = await projectVerdictOutboxRow({
-        pool: params.pool,
-        store,
-        prSurface,
-        row,
-        owner: core.owner,
-        repo: core.repo,
-        prNumber: core.prNumber,
-        fence: fenceForEpoch(null),
       });
-      if (result.kind === "projected") projected += 1;
+      if (outcome?.kind === "projected") projected += 1;
     } catch (error) {
       failed += 1;
       logWarn("stranded_verdict_projection_recovery_failed", {
