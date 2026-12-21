@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -458,7 +459,7 @@ describe("Vercel API handlers", () => {
     if (!isRecord(config) || !Array.isArray(config.routes)) throw new Error("Invalid vercel.json");
     expect(config.framework).toBe("vite");
     expect(config.outputDirectory).toBe("dist");
-    expect(String(config.installCommand)).toContain("bun@1.5.0-canary.20261219.1");
+    expect(String(config.installCommand)).toBe("sh scripts/install-bun.sh bun@1.5.0");
     expect(String(config.buildCommand)).toContain("bun run build");
     const routes = config.routes.filter(isRecord);
     const expectedRoutes: ReadonlyArray<readonly [string, string]> = [
@@ -523,5 +524,33 @@ describe("Vercel API handlers", () => {
     expect(isRecord(homeFunction) && homeFunction.includeFiles).toBe("dist/index.html");
     const notFoundFunction = config.functions["api/not-found.ts"];
     expect(isRecord(notFoundFunction) && notFoundFunction.includeFiles).toBe("dist/404.html");
+  });
+
+  it("resolves type-aware site lint rules with the built-in linter", () => {
+    const fixture = path.join(siteDir, "test", `__lint_guard_${process.pid}.ts`);
+    fs.writeFileSync(
+      fixture,
+      "async function probe() {\n  return 1;\n}\n\nexport function caller() {\n  probe();\n}\n",
+    );
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "lint",
+          "--no-script",
+          "--config",
+          "oxlint.json",
+          "--deny-warnings",
+          path.relative(siteDir, fixture),
+        ],
+        { cwd: siteDir, encoding: "utf8" },
+      );
+      const output = `${result.stdout}\n${result.stderr}`;
+      expect(result.status).toBe(1);
+      expect(output).toContain("no-floating-promises");
+      expect(output).toContain("Promises must be awaited");
+    } finally {
+      fs.rmSync(fixture, { force: true });
+    }
   });
 });

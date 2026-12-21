@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-bun_package="${1:-bun@1.5.0-canary.20261219.1}"
+bun_package="${1:-bun@1.5.0}"
 prefix=/tmp/pr-agent-bun
 
 npm install --global --prefix "$prefix" \
