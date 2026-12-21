@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
-import {
-  DEFAULT_REVIEW_CHECK_FAIL_SEVERITY,
-  DEFAULT_REVIEW_TESTS_EVIDENCE,
-  ENV,
-  type Config,
-} from "../src/settings/index.ts";
+import { ENV, type Config } from "../src/settings/index.ts";
 import { CONFIG_BASE_ENV, loadConfigWithBaseEnv as load } from "./helpers/config.ts";
 import { TEST_PRIVATE_KEY_PEM } from "./helpers/testKey.ts";
 
@@ -22,8 +17,8 @@ describe("loadConfig validation", () => {
     expect(cfg.runtime.port).toBe(3000);
     expect(cfg.provider.promptTimeoutMs).toBe(300_000);
     expect(cfg.review.specialistTimeoutMs).toBe(900_000);
-    expect(cfg.review.testsEvidence).toBe(DEFAULT_REVIEW_TESTS_EVIDENCE);
-    expect(cfg.review.checkFailSeverity).toBe(DEFAULT_REVIEW_CHECK_FAIL_SEVERITY);
+    expect(cfg.review.testsEvidence).toBe(false);
+    expect(cfg.review.checkFailSeverity).toBe("P2");
     expect(cfg.provider.retryMax).toBe(2);
     expect(cfg.provider.maxRetryDelayMs).toBe(60_000);
     expect(cfg.queue.retryLimit).toBe(3);

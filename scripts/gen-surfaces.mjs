@@ -54,7 +54,7 @@ function assertRegistryCompleteness() {
   assertExactSet(".env.example keys", exampleKeys, [...envKeys, ...externalKeys]);
 }
 
-function assertExactSet(label, actual, expected) {
+export function assertExactSet(label, actual, expected) {
   const seen = new Set();
   for (const key of actual) {
     if (seen.has(key)) {
@@ -237,9 +237,8 @@ function writeAtomic(filePath, content) {
   fs.renameSync(tempPath, filePath);
 }
 
-function main() {
-  const checkOnly = process.argv.includes("--check");
-  const expected = buildExpectedSurfaces(ROOT);
+export function syncGeneratedSurfaces(rootDir = ROOT, { checkOnly = false } = {}) {
+  const expected = buildExpectedSurfaces(rootDir);
   const drifted = [];
 
   for (const target of expected) {
@@ -250,6 +249,13 @@ function main() {
       writeAtomic(target.absPath, target.content);
     }
   }
+
+  return { expected, drifted };
+}
+
+function main() {
+  const checkOnly = process.argv.includes("--check");
+  const { expected, drifted } = syncGeneratedSurfaces(ROOT, { checkOnly });
 
   if (checkOnly) {
     if (drifted.length > 0) {

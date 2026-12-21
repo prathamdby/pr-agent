@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { parse as parseYaml } from "yaml";
@@ -80,13 +82,95 @@ describe("settings inventory", () => {
     }
   });
 
-  it("generated settings surfaces stay in sync with scripts/surfaceRegistry.ts", () => {
-    const output = execFileSync(
-      process.execPath,
-      [path.join(process.cwd(), "scripts", "gen-surfaces.mjs"), "--check"],
-      { encoding: "utf8" },
-    );
-    expect(output).toContain("Generated surfaces up to date");
+  it("validates generated region markers, key sets, and atomic writes in gen-surfaces", async () => {
+    const genSurfacesUrl = pathToFileURL(
+      path.join(process.cwd(), "scripts", "gen-surfaces.mjs"),
+    ).href;
+    const { assertExactSet, buildExpectedSurfaces, syncGeneratedSurfaces } = (await import(
+      genSurfacesUrl
+    )) as {
+      assertExactSet: (
+        label: string,
+        actual: readonly string[],
+        expected: readonly string[],
+      ) => void;
+      buildExpectedSurfaces: (
+        rootDir?: string,
+      ) => Array<{ relPath: string; absPath: string; content: string }>;
+      syncGeneratedSurfaces: (
+        rootDir?: string,
+        opts?: { checkOnly?: boolean },
+      ) => { expected: Array<{ relPath: string }>; drifted: string[] };
+    };
+    expect(() => assertExactSet("sample", ["A", "A"], ["A"])).toThrow(/duplicate key: A/);
+    expect(() => assertExactSet("sample", ["A"], ["A", "B"])).toThrow(/missing=\[B\]/);
+    expect(() => assertExactSet("sample", ["A", "C"], ["A"])).toThrow(/extra=\[C\]/);
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-surfaces-"));
+    try {
+      const docsDir = path.join(tempRoot, "docs");
+      fs.mkdirSync(docsDir, { recursive: true });
+      const configPath = path.join(docsDir, "configuration.md");
+      const featuresPath = path.join(docsDir, "features.md");
+
+      fs.writeFileSync(configPath, "no markers\n", "utf8");
+      fs.writeFileSync(featuresPath, "", "utf8");
+      expect(() => buildExpectedSurfaces(tempRoot)).toThrow(/missing start marker/);
+
+      fs.writeFileSync(
+        configPath,
+        [
+          "<!-- GENERATED:configuration-features:start -->",
+          "<!-- GENERATED:configuration-features:start -->",
+          "<!-- GENERATED:configuration-features:end -->",
+        ].join("\n"),
+        "utf8",
+      );
+      expect(() => buildExpectedSurfaces(tempRoot)).toThrow(/duplicate start marker/);
+
+      fs.writeFileSync(
+        configPath,
+        [
+          "<!-- GENERATED:configuration-features:end -->",
+          "<!-- GENERATED:configuration-features:start -->",
+        ].join("\n"),
+        "utf8",
+      );
+      expect(() => buildExpectedSurfaces(tempRoot)).toThrow(/end marker before start marker/);
+
+      fs.writeFileSync(
+        configPath,
+        [
+          "<!-- GENERATED:configuration-features:start -->",
+          "<!-- GENERATED:configuration-features:end -->",
+          "<!-- GENERATED:configuration-required:start -->",
+          "<!-- GENERATED:configuration-required:end -->",
+          "<!-- GENERATED:configuration-tuning:start -->",
+          "<!-- GENERATED:configuration-tuning:end -->",
+          "<!-- GENERATED:configuration-external-secrets:start -->",
+          "<!-- GENERATED:configuration-external-secrets:end -->",
+        ].join("\n"),
+        "utf8",
+      );
+      fs.writeFileSync(
+        featuresPath,
+        ["<!-- GENERATED:features-table:start -->", "<!-- GENERATED:features-table:end -->"].join(
+          "\n",
+        ),
+        "utf8",
+      );
+
+      const first = syncGeneratedSurfaces(tempRoot, { checkOnly: false });
+      expect(first.drifted).toEqual([".env.example", "docs/configuration.md", "docs/features.md"]);
+      expect(fs.existsSync(path.join(tempRoot, ".env.example"))).toBe(true);
+      expect(fs.readdirSync(tempRoot).some((entry) => entry.includes(".tmp-"))).toBe(false);
+      expect(fs.readdirSync(docsDir).some((entry) => entry.includes(".tmp-"))).toBe(false);
+
+      const second = syncGeneratedSurfaces(tempRoot, { checkOnly: true });
+      expect(second.drifted).toEqual([]);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
   it("keeps the CI check job and npm run check on one ordered step list", () => {
