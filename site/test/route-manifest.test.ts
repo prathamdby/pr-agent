@@ -173,6 +173,18 @@ describe("generated Vercel deployment configuration", () => {
       expect(drift.ok).toBe(false);
       expect(drift.reason ?? "").toContain("bun run --cwd site emit:vercel");
       expect(fs.readFileSync(fixturePath, "utf8")).toBe(mutatedText);
+
+      const missingPath = path.join(tempDir, "missing.json");
+      const missing = checkVercelConfig(missingPath);
+      expect(missing.ok).toBe(false);
+      expect(missing.reason ?? "").toContain("Missing");
+
+      const malformedPath = path.join(tempDir, "malformed.json");
+      fs.writeFileSync(malformedPath, "{", "utf8");
+      const malformed = checkVercelConfig(malformedPath);
+      expect(malformed.ok).toBe(false);
+      expect(malformed.reason ?? "").toContain("Malformed JSON");
+      expect(fs.readFileSync(malformedPath, "utf8")).toBe("{");
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

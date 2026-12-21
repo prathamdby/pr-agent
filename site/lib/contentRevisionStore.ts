@@ -10,6 +10,7 @@ import {
 
 let cachedManifest: ContentRevisionManifest | null = null;
 let testManifestOverride: ContentRevisionManifest | null = null;
+let testManifestError: Error | null = null;
 
 function defaultManifestCandidates() {
   const candidates = [
@@ -49,6 +50,9 @@ export function readRevisionManifestFromPaths(
 }
 
 export function getContentRevisionManifest() {
+  if (testManifestError !== null) {
+    throw testManifestError;
+  }
   if (testManifestOverride !== null) {
     return testManifestOverride;
   }
@@ -68,7 +72,12 @@ export function setContentRevisionManifestForTest(manifest: ContentRevisionManif
   testManifestOverride = manifest === null ? null : readRevisionManifest(manifest);
 }
 
+export function setContentRevisionErrorForTest(error: Error | null) {
+  testManifestError = error;
+}
+
 export function resetContentRevisionStore() {
   cachedManifest = null;
   testManifestOverride = null;
+  testManifestError = null;
 }

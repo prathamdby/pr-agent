@@ -15,6 +15,7 @@ import { entityTag, httpDate, type ContentRevisionManifest } from "../lib/conten
 import {
   getContentRevisionManifest,
   resetContentRevisionStore,
+  setContentRevisionErrorForTest,
   setContentRevisionManifestForTest,
 } from "../lib/contentRevisionStore.ts";
 import { handleSiteRequest } from "../lib/routeDispatcher.ts";
@@ -501,6 +502,7 @@ describe("route dispatcher HTTP contract", () => {
   });
 
   it("handles missing HTML fallbacks cleanly without reading content revisions", async () => {
+    setContentRevisionErrorForTest(new Error("must not read content revisions"));
     const throwingDocs: HtmlDocuments = {
       index: () => null,
       notFound: () => null,
