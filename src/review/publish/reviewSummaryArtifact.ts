@@ -1,5 +1,6 @@
 import * as v from "valibot";
 import { canonicalInputFingerprint } from "../../agentWork/canonicalArtifact.ts";
+import { workOutputInputFingerprint } from "../../agentWork/saveThenPublish.ts";
 import type { FindingId } from "../findingMarker.ts";
 import { redactReviewPayloadSecrets } from "../findingPipeline.ts";
 import {
@@ -124,6 +125,18 @@ export function reviewSummaryArtifactInputFingerprint(params: {
   readonly reviewLens: ReviewMode;
 }): string {
   return canonicalInputFingerprint({
+    workItemId: params.workItemId,
+    headSha: params.headSha,
+    reviewLens: params.reviewLens,
+  });
+}
+
+export function legacyReviewSummaryArtifactInputFingerprint(params: {
+  readonly workItemId: string;
+  readonly headSha: string;
+  readonly reviewLens: ReviewMode;
+}): string {
+  return workOutputInputFingerprint({
     workItemId: params.workItemId,
     headSha: params.headSha,
     reviewLens: params.reviewLens,

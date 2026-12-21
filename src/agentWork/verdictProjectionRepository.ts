@@ -551,6 +551,7 @@ export async function listStrandedPendingVerdictProjections(
           w.status IN ('failed', 'cancelled', 'superseded')
           OR (
             w.status = 'completed'
+            AND COALESCE((vp.payload->>'provisional')::boolean, false) = false
             AND (
               vp.publication_attempts = 0
               OR vp.updated_at < now() - (

@@ -816,4 +816,54 @@ describe("publishReviewSummaryOnly", () => {
       blockingCount: 0,
     });
   });
+
+  it("skips reviewVerdict.close and close-outcome review when deferVerdictProjection is true", async () => {
+    const pool = { connect: vi.fn() } as unknown as Pool;
+    const { surface, upsertProgressComment } = configuredSummarySurface();
+    const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
+    const close = vi.fn<(outcome: verdictOwner.OwnVerdictOutcome) => Promise<void>>(
+      async () => undefined,
+    );
+    const actualVerdict = verdictOwner.reviewVerdict;
+    vi.spyOn(verdictOwner, "reviewVerdict").mockImplementation((params) => {
+      const verdict = actualVerdict(params);
+      return { ...verdict, close };
+    });
+
+    const session = createReviewPublishSession({
+      cfg: makeTestConfig({
+        features: { ...makeTestConfig().features, commitStatus: false, reviewLabels: "off" },
+      }),
+      ctx: {
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        headSha: "sha",
+        hasDescriptionReviewMap: false,
+      },
+      prSurface: surface,
+      findingInventory: completeFindingInventory(),
+      pool,
+      verdictWorkItemId: "wi-defer-1",
+      verdictResourceKey: "o/r#1",
+      verdictLeaseEpoch: 1,
+      workItemId: "wi-defer-1",
+    });
+
+    const result = await publishReviewSummaryOnly(session, {
+      payload: makeReviewPayload({ findings: [] }),
+      ledger: createFindingLedger(),
+      coverage: { kind: "full" },
+      deferVerdictProjection: true,
+    });
+
+    expect(result).toEqual({
+      kind: "published",
+      summaryCommentId: 2,
+      check: { conclusion: "success", blockingCount: 0 },
+    });
+    expect(upsertProgressComment).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+    expect(publishThreadBatch).not.toHaveBeenCalled();
+  });
 });

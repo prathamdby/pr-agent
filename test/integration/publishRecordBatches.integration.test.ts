@@ -35,8 +35,11 @@ import {
   getWorkOutputArtifact,
   saveWorkOutputArtifact,
 } from "../../src/agentWork/workOutputArtifactRepository.ts";
-import type { FindingId } from "../../src/review/findingMarker.ts";
-import { reviewSummaryArtifactInputFingerprint } from "../../src/review/publish/reviewSummaryArtifact.ts";
+import { renderFindingMarker, type FindingId } from "../../src/review/findingMarker.ts";
+import {
+  legacyReviewSummaryArtifactInputFingerprint,
+  reviewSummaryArtifactInputFingerprint,
+} from "../../src/review/publish/reviewSummaryArtifact.ts";
 import { createFindingLedger } from "../../src/review/orchestrator/orchestratorTypes.ts";
 import * as orchestratorRunModule from "../../src/review/orchestrator/orchestratorRun.ts";
 import { reviewPayloadFromFindings } from "../../src/review/reviewSchema.ts";
@@ -5617,6 +5620,283 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       expect(projected?.verdictStatus).toBe("projected");
       const finishChecks = controls.events.filter((e) => e.kind === "finishReviewCheck");
       expect(finishChecks.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("refreshes review_verdict to settled success after duplicate cleanup resolves the only P1 blocker", async () => {
+    const id = randomUUID();
+    const headSha = "8".repeat(40);
+    const resourceKey = `phased/dup-settled-${id.slice(0, 8)}#14`;
+    await insertWorkItem({ id, type: "review", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "review",
+      workItemId: id,
+      holderId: "dup-settled-holder",
+      ttlSeconds: 120,
+    });
+    if (!lease.acquired) throw new Error("expected lease");
+    const item = makeReviewWorkItem({
+      id,
+      owner: "phased",
+      repo: `dup-settled-${id.slice(0, 8)}`,
+      prNumber: 14,
+      resourceKey,
+      headSha,
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: item.owner, repo: item.repo, prNumber: item.prNumber },
+      { headSha },
+    );
+    const canonicalId = "f_01ARZ3NDEKTSV4RRFFQ69G5FD1" as FindingId;
+    const duplicateId = "f_01ARZ3NDEKTSV4RRFFQ69G5FD2" as FindingId;
+    const dupFinding = {
+      severity: "P1" as const,
+      file: "src/dup.ts",
+      startLine: 12,
+      endLine: 12,
+      title: "Duplicate blocking bug",
+      detail: "Same defect already tracked by canonical resolved thread.",
+      fixPrompt: "No action needed once canonical fix lands.",
+      confidence: 5,
+      category: "bug" as const,
+    };
+    controls.setPullRequestReviews([
+      {
+        id: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "COMMENTED",
+        htmlUrl: `https://github.com/${item.owner}/${item.repo}/pull/14#pullrequestreview-101`,
+      },
+    ]);
+    controls.setReviewComments([
+      {
+        id: 501,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `${renderFindingMarker({ id: canonicalId, severity: "P3", lens: "correctness" })}\nCanonical non-blocking finding`,
+        path: "src/dup.ts",
+        line: 12,
+        originalLine: 12,
+        htmlUrl: `https://github.com/${item.owner}/${item.repo}/pull/14#discussion_r501`,
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: 502,
+        inReplyToId: null,
+        pullRequestReviewId: 101,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `${renderFindingMarker({ id: duplicateId, severity: "P1", lens: "correctness" })}\nDuplicate blocking bug`,
+        path: "src/dup.ts",
+        line: 12,
+        originalLine: 12,
+        htmlUrl: `https://github.com/${item.owner}/${item.repo}/pull/14#discussion_r502`,
+        createdAt: "2026-01-01T00:01:00Z",
+      },
+    ]);
+    controls.setThreads(
+      new Map([
+        [501, { threadNodeId: "PRRT_canonical_1", isResolved: false }],
+        [502, { threadNodeId: "PRRT_duplicate_2", isResolved: false }],
+      ]),
+    );
+
+    const ledger = {
+      ...createFindingLedger(),
+      accepted: [
+        {
+          kind: "posted" as const,
+          source: "correctness" as const,
+          placement: { finding: dupFinding, inlineLine: 12, inlinePosted: true },
+          findingId: duplicateId,
+          reviewId: 502,
+        },
+      ],
+      postedInlineCount: 1,
+      threadCallCount: 1,
+    };
+
+    vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview").mockResolvedValueOnce({
+      lastAssistant: {} as never,
+      published: true,
+      publishAttempts: 0,
+      publishStepCount: 1,
+      publishSuperseded: false,
+      coverage: { kind: "full" },
+      publicationPlan: {
+        payload: reviewPayloadFromFindings([dupFinding]),
+        ledger,
+        coverage: { kind: "full" },
+        declaredDuplicateGroups: [[canonicalId, duplicateId]],
+      },
+    });
+
+    const execution = createReviewWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      const result = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 1,
+        }),
+      );
+      expect(result).toMatchObject({ kind: "completed" });
+      const projected = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "review_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(projected?.verdictStatus).toBe("projected");
+      expect(projected?.payload).toMatchObject({
+        outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+        reviewEvent: { event: "APPROVE", blockingCount: 0 },
+      });
+      expect(projected?.payload).not.toHaveProperty("provisional");
+      const verdictReviews = controls.events.filter((e) => e.kind === "publishThreadBatch");
+      expect(verdictReviews).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "publishThreadBatch",
+            review: expect.objectContaining({ event: "APPROVE" }),
+          }),
+        ]),
+      );
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("excludes provisional review_verdict rows from sweep and replays legacy review_summary fingerprints", async () => {
+    const id = randomUUID();
+    const headSha = "9".repeat(40);
+    const resourceKey = `phased/legacy-prov-${id.slice(0, 8)}#15`;
+    await insertWorkItem({ id, type: "review", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "review",
+      workItemId: id,
+      holderId: "legacy-prov-holder",
+      ttlSeconds: 120,
+    });
+    if (!lease.acquired) throw new Error("expected lease");
+    const item = makeReviewWorkItem({
+      id,
+      owner: "phased",
+      repo: `legacy-prov-${id.slice(0, 8)}`,
+      prNumber: 15,
+      resourceKey,
+      headSha,
+    });
+    const { surface } = createFakePrSurface(
+      { owner: item.owner, repo: item.repo, prNumber: item.prNumber },
+      { headSha },
+    );
+
+    const legacyFp = legacyReviewSummaryArtifactInputFingerprint({
+      workItemId: id,
+      headSha,
+      reviewLens: "review",
+    });
+    const canonicalFp = reviewSummaryArtifactInputFingerprint({
+      workItemId: id,
+      headSha,
+      reviewLens: "review",
+    });
+    expect(legacyFp).not.toBe(canonicalFp);
+
+    await saveWorkOutputArtifact(pool, {
+      workItemId: id,
+      artifactKind: "review_summary",
+      headSha,
+      inputFingerprint: legacyFp,
+      payload: {
+        payload: reviewPayloadFromFindings([]),
+        ledger: createFindingLedger(),
+        coverage: { kind: "full" },
+        policyUnavailable: false,
+      },
+      fence: fenceForEpoch(lease.leaseEpoch),
+      attemptCount: cfg.queue.retryLimit + 1,
+    });
+
+    await pool.query(
+      `INSERT INTO verdict_projections (
+         work_item_id, projection_kind, resource_key, review_lens, head_sha,
+         verdict_status, payload_hash, payload, lease_epoch, publication_attempts,
+         created_at, updated_at
+       )
+       VALUES ($1, 'review_verdict', $2, 'review', $3, 'pending', repeat('a', 64), $4::jsonb, $5, 0, now() - interval '10 minutes', now() - interval '10 minutes')`,
+      [
+        id,
+        resourceKey,
+        headSha,
+        JSON.stringify({
+          schemaVersion: 1,
+          kind: "review_verdict",
+          headSha,
+          reviewLens: "review",
+          outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+          commitStatusEnabled: false,
+          provisional: true,
+          reviewEvent: { event: "APPROVE", commitId: headSha, blockingCount: 0 },
+        }),
+        lease.leaseEpoch,
+      ],
+    );
+
+    await pool.query(`UPDATE agent_work_items SET status = 'completed' WHERE id = $1`, [id]);
+    const sweptWhileProvisional = await listStrandedPendingVerdictProjections(pool, {
+      limit: 50,
+      minAgeSeconds: 0,
+    });
+    expect(sweptWhileProvisional.some((row) => row.workItemId === id)).toBe(false);
+
+    await pool.query(`UPDATE agent_work_items SET status = 'running' WHERE id = $1`, [id]);
+    const orchSpy = vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview");
+    const execution = createReviewWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+
+    try {
+      const result = await execution.execute(
+        item,
+        makeEnv({
+          item,
+          prSurface: surface,
+          headSha,
+          leaseEpoch: lease.leaseEpoch,
+          attemptCount: 1,
+        }),
+      );
+      expect(result).toMatchObject({ kind: "completed" });
+      expect(orchSpy).not.toHaveBeenCalled();
+      const projected = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "review_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(projected?.verdictStatus).toBe("projected");
+      expect(projected?.payload).not.toHaveProperty("provisional");
     } finally {
       await cleanupWorkItem(id, resourceKey);
     }

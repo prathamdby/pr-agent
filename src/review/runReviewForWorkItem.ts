@@ -106,6 +106,7 @@ import {
 } from "./publish/reviewPublish.ts";
 import {
   decodeReviewSummaryArtifact,
+  legacyReviewSummaryArtifactInputFingerprint,
   reviewSummaryArtifactInputFingerprint,
   type SavedReviewSummaryArtifact,
 } from "./publish/reviewSummaryArtifact.ts";
@@ -724,17 +725,40 @@ async function tryCompleteFromPublishedReceipt(
       fence,
     });
     if (pendingVerdict != null && pendingVerdict.verdictStatus === "pending") {
-      await projectVerdictOutboxRow({
-        pool: ctx.pool,
-        prSurface: ctx.prSurface,
-        row: pendingVerdict,
+      const receiptOutcome = ownVerdictFromSummaryDetail(summaryDetail);
+      const settledPayload = buildVerdictProjectionPayload({
+        kind: "review_verdict",
+        headSha: ctx.headSha,
+        reviewLens: ctx.reviewLens,
+        outcome: receiptOutcome,
+        commitStatusEnabled: ctx.commitStatusEnabled,
+        summaryCommentId: publishContext.progressCommentGithubId,
         owner: ctx.item.owner,
         repo: ctx.item.repo,
         prNumber: ctx.item.prNumber,
-        fence,
-        signal: ctx.env.signal,
-        summaryCommentIdOverride: publishContext.progressCommentGithubId,
       });
+      const settledRow = await postgresVerdictProjectionStore.upsertVerdictProjection(ctx.pool, {
+        workItemId: pendingVerdict.workItemId,
+        projectionKind: pendingVerdict.projectionKind,
+        resourceKey: pendingVerdict.resourceKey,
+        reviewLens: ctx.reviewLens,
+        headSha: ctx.headSha,
+        payload: settledPayload,
+        fence,
+      });
+      if (settledRow != null) {
+        await projectVerdictOutboxRow({
+          pool: ctx.pool,
+          prSurface: ctx.prSurface,
+          row: settledRow,
+          owner: ctx.item.owner,
+          repo: ctx.item.repo,
+          prNumber: ctx.item.prNumber,
+          fence,
+          signal: ctx.env.signal,
+          summaryCommentIdOverride: publishContext.progressCommentGithubId,
+        });
+      }
     } else {
       await closeStoredReviewVerdict(ctx, {
         outcome: ownVerdictFromSummaryDetail(summaryDetail),
@@ -821,6 +845,11 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
     headSha: ctx.headSha,
     reviewLens: ctx.reviewLens,
   });
+  const legacyInputFingerprint = legacyReviewSummaryArtifactInputFingerprint({
+    workItemId: ctx.item.id,
+    headSha: ctx.headSha,
+    reviewLens: ctx.reviewLens,
+  });
 
   let projectSucceeded = false;
   let projectedSummary: {
@@ -834,6 +863,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
     artifactKind: "review_summary",
     headSha: ctx.headSha,
     inputFingerprint,
+    compatibleInputFingerprints: [legacyInputFingerprint],
     fence,
     maxPublicationAttempts: maxAttempts(ctx.cfg),
     verdictProjectionKind: "review_verdict",
@@ -1053,6 +1083,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
               owner: ctx.item.owner,
               repo: ctx.item.repo,
               prNumber: ctx.item.prNumber,
+              provisional: true,
             });
 
             return {

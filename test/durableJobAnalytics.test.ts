@@ -2218,6 +2218,47 @@ describe("executor kernel, canonical artifacts, and verdict projector", () => {
     });
     expect(vResult).toEqual({ kind: "deferred", reason: "verification_projector_unavailable" });
     expect(vStores.getVerdict()?.verdictStatus).toBe("pending");
+
+    const pStores = createInMemoryStores(1);
+    const provisionalRow = await pStores.verdictStore.upsertVerdictProjection(fakePool, {
+      workItemId: "wi-provisional",
+      projectionKind: "review_verdict",
+      resourceKey: "o/r#1",
+      reviewLens: "review",
+      headSha: "abc123",
+      payload: {
+        schemaVersion: 1,
+        kind: "review_verdict",
+        headSha: "abc123",
+        reviewLens: "review",
+        outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+        commitStatusEnabled: false,
+        provisional: true,
+        reviewEvent: { event: "APPROVE", commitId: "abc123", blockingCount: 0 },
+      },
+      fence: fenceForEpoch(1),
+    });
+    expect(provisionalRow).not.toBeNull();
+    if (!provisionalRow) return;
+
+    const provisionalClose = vi.fn(async () => ({ applied: true }));
+    const provisionalReviewEvent = vi.fn(async () => undefined);
+    const provisionalResult = await projectVerdictOutboxRow({
+      pool: fakePool,
+      store: pStores.verdictStore,
+      prSurface: surface,
+      row: provisionalRow,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      fence: fenceForEpoch(1),
+      closeOwnVerdict: provisionalClose,
+      publishReviewEvent: provisionalReviewEvent,
+    });
+    expect(provisionalResult).toEqual({ kind: "deferred", reason: "provisional_verdict" });
+    expect(provisionalClose).not.toHaveBeenCalled();
+    expect(provisionalReviewEvent).not.toHaveBeenCalled();
+    expect(pStores.getVerdict()?.verdictStatus).toBe("pending");
   });
 
   it("enforces maxPublicationAttempts on oversized bypass outputs without rerunning produce past budget", async () => {

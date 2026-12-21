@@ -86,6 +86,7 @@ const verdictProjectionPayloadSchema = v.object({
   commitStatusEnabled: v.boolean(),
   summaryCommentId: v.optional(v.nullable(v.union([v.string(), v.number()]))),
   reviewEvent: v.optional(reviewEventSchema),
+  provisional: v.optional(v.boolean()),
 });
 
 export type VerdictProjectionPayload = v.InferOutput<typeof verdictProjectionPayloadSchema>;
@@ -106,6 +107,7 @@ export function buildVerdictProjectionPayload(params: {
   readonly repo?: string;
   readonly prNumber?: number;
   readonly operationKey?: string;
+  readonly provisional?: boolean;
 }): VerdictProjectionPayload {
   const event = githubReviewEventFromCloseOutcome(params.outcome);
   const summaryUrl =
@@ -124,6 +126,7 @@ export function buildVerdictProjectionPayload(params: {
     outcome: params.outcome,
     commitStatusEnabled: params.commitStatusEnabled,
     ...(params.summaryCommentId !== undefined ? { summaryCommentId: params.summaryCommentId } : {}),
+    ...(params.provisional === true ? { provisional: true } : {}),
     ...(event != null
       ? {
           reviewEvent: {
@@ -210,6 +213,10 @@ export async function projectVerdictOutboxRow(params: {
       fence: params.fence,
     });
     return { kind: "superseded" };
+  }
+
+  if (payload.provisional === true) {
+    return { kind: "deferred", reason: "provisional_verdict" };
   }
 
   const leaseEpoch = params.fence.kind === "lease" ? params.fence.epoch : null;
