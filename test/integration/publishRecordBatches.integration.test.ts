@@ -11,10 +11,14 @@ import {
 } from "../../src/agentWork/publishOnce.ts";
 import * as askRunModule from "../../src/agent/ask/askRun.ts";
 import * as descriptionRunModule from "../../src/agent/description/descriptionRun.ts";
+import * as triageRenderModule from "../../src/agent/triage/triageRender.ts";
+import * as triageRunModule from "../../src/agent/triage/triageRun.ts";
 import * as verificationRunModule from "../../src/agent/verification/verificationRun.ts";
+import * as writablePrCheckoutModule from "../../src/prWorkspace/writablePrCheckout.ts";
 import { createDurableExecutionContext } from "../../src/agentWork/durableJob.ts";
 import { createAskWorkExecution } from "../../src/agentWork/executors/askExecutor.ts";
 import { createDescriptionWorkExecution } from "../../src/agentWork/executors/descriptionExecutor.ts";
+import { createTriageWorkExecution } from "../../src/agentWork/executors/triageExecutor.ts";
 import { createVerificationWorkExecution } from "../../src/agentWork/executors/verificationExecutor.ts";
 import {
   productionInstallationSurface,
@@ -57,6 +61,7 @@ import {
   makeAskWorkItem,
   makeDescriptionWorkItem,
   makeReviewWorkItem,
+  makeTriageWorkItem,
   makeVerificationWorkItem,
 } from "../helpers/agentWorkItems.ts";
 import { makeDurableJobMetadata, mockWorkClaim } from "../helpers/executorDurableHarness.ts";
@@ -3605,7 +3610,8 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       | ReturnType<typeof makeAskWorkItem>
       | ReturnType<typeof makeDescriptionWorkItem>
       | ReturnType<typeof makeVerificationWorkItem>
-      | ReturnType<typeof makeReviewWorkItem>;
+      | ReturnType<typeof makeReviewWorkItem>
+      | ReturnType<typeof makeTriageWorkItem>;
     readonly prSurface: ReturnType<typeof createFakePrSurface>["surface"];
     readonly headSha: string;
     readonly leaseEpoch: number | null;
@@ -6596,6 +6602,223 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       expect(result).toMatchObject({ kind: "completed" });
       expect(runSpy).not.toHaveBeenCalled();
       expect(beginAttempts).toBe(0);
+      expect(await artifactCount(id)).toBe(0);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("triage executor: persists triage_payload with push blocked in Produce and replays apply on fresh checkout without LLM or beginAttempt", async () => {
+    const headSha = "f".repeat(40);
+    const committedSha = "c".repeat(40);
+    const replayedSha = "d".repeat(40);
+    const diff =
+      "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-bad\n+ok\n";
+    const id = randomUUID();
+    const resourceKey = `phased/triage-replay-${id.slice(0, 8)}#207`;
+    await insertWorkItem({ id, type: "triage", resourceKey, headSha });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "triage",
+      workItemId: id,
+      holderId: "phased-triage-holder",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeTriageWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 207,
+      resourceKey,
+      headSha,
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 207 },
+      { headSha },
+    );
+    controls.setPullRequestReviews([
+      {
+        id: 91,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "CHANGES_REQUESTED",
+        htmlUrl: "https://github.com/o/r/pull/207#pullrequestreview-91",
+      },
+    ]);
+    controls.setReviewComments([
+      {
+        id: 601,
+        inReplyToId: null,
+        pullRequestReviewId: 91,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FC2 lens=correctness sev=P1 -->\n**[P1]** Guard null`,
+        path: "src/app.ts",
+        line: 1,
+        originalLine: 1,
+        htmlUrl: "https://github.com/o/r/pull/207#discussion_r601",
+      },
+    ]);
+    controls.setThreads(
+      new Map([
+        [
+          601,
+          {
+            threadNodeId: "PRRT_601",
+            rootCommentId: 601,
+            isResolved: false,
+            isOutdated: false,
+            diffSide: "RIGHT",
+            path: "src/app.ts",
+            line: 1,
+            startLine: null,
+            originalLine: 1,
+            originalStartLine: null,
+            commentsComplete: true,
+            comments: [
+              {
+                databaseId: 601,
+                authorLogin: "pr-agent[bot]",
+                body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FC2 lens=correctness sev=P1 -->\n**[P1]** Guard null`,
+                createdAt: "2026-01-01T00:00:00Z",
+                updatedAt: "2026-01-01T00:00:00Z",
+                url: "https://github.com/o/r/pull/207#discussion_r601",
+              },
+            ],
+          },
+        ],
+      ]),
+    );
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, detail)
+       VALUES ($1, $2, $3, 'review', 'inline_review', '91', 'completed', '{"reviewIds":[91]}'::jsonb)`,
+      [randomUUID(), id, resourceKey],
+    );
+
+    let produceBeforePushBlocked = false;
+    let projectPushes = 0;
+    let checkoutCalls = 0;
+    vi.spyOn(writablePrCheckoutModule, "withWritablePrCheckout").mockImplementation(
+      async (params, run) => {
+        checkoutCalls += 1;
+        if (checkoutCalls === 1) {
+          try {
+            await params.beforePush?.();
+          } catch (error) {
+            if (error instanceof AppError && error.code === "triage.produce_push_blocked") {
+              produceBeforePushBlocked = true;
+            }
+          }
+          return run({
+            dir: "/tmp/triage-produce",
+            reader: {} as never,
+            headRef: "feature",
+            baseSha: headSha,
+            commit: vi.fn(),
+            push: async () => {
+              await params.beforePush?.();
+            },
+            listCommittedShas: () => [committedSha],
+            listCommittedDetails: () => [{ sha: committedSha, subject: "fix: guard null", diff }],
+          });
+        }
+        return run({
+          dir: "/tmp/triage-project",
+          reader: {} as never,
+          headRef: "feature",
+          baseSha: headSha,
+          commit: vi.fn(async () => ({ sha: replayedSha, diff })),
+          push: async () => {
+            await params.beforePush?.();
+            projectPushes += 1;
+            if (projectPushes === 1) {
+              throw Object.assign(new Error("transient 400 before push accept"), { status: 400 });
+            }
+            controls.setPushedCommits([{ sha: replayedSha, subject: "fix: guard null" }]);
+          },
+          listCommittedShas: () => [replayedSha],
+          listCommittedDetails: () => [{ sha: replayedSha, subject: "fix: guard null", diff }],
+        });
+      },
+    );
+    vi.spyOn(triageRenderModule, "replayPreviewHunks").mockImplementation(async ({ checkout }) => {
+      await checkout.commit({ files: ["src/app.ts"], subject: "fix: guard null" });
+      return {
+        commitByThreadRootCommentId: new Map([[601, replayedSha]]),
+        commitErrors: [],
+      };
+    });
+    let llmRuns = 0;
+    vi.spyOn(triageRunModule, "runFullPrTriage").mockImplementation(async () => {
+      llmRuns += 1;
+      return {
+        lastAssistant: {} as never,
+        submitted: true,
+        payload: {
+          verdicts: [
+            {
+              verdict: "fixed",
+              threadRootCommentId: 601,
+              commitSha: committedSha,
+              evidence: "guarded null",
+            },
+          ],
+        },
+        commitByThreadRootCommentId: new Map([[601, committedSha]]),
+        commitErrors: [],
+      };
+    });
+
+    const execution = createTriageWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    let beginAttempts = 0;
+    const countedEnv = (attemptCount: number) => {
+      const base = makeEnv({
+        item,
+        prSurface: surface,
+        headSha,
+        leaseEpoch: lease.leaseEpoch,
+        attemptCount,
+      });
+      return {
+        ...base,
+        beginAttempt: async () => {
+          beginAttempts += 1;
+          return base.beginAttempt();
+        },
+      };
+    };
+
+    try {
+      await expect(execution.execute(item, countedEnv(1))).rejects.toMatchObject({
+        code: "operation_intent.mutation_failed",
+      });
+      expect(produceBeforePushBlocked).toBe(true);
+      expect(llmRuns).toBe(1);
+      expect(beginAttempts).toBe(1);
+      expect(projectPushes).toBe(1);
+      expect(await artifactCount(id)).toBe(1);
+      const saved = await getWorkOutputArtifact(pool, {
+        workItemId: id,
+        artifactKind: "triage_payload",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(saved?.artifactKind).toBe("triage_payload");
+
+      const replayed = await execution.execute(item, countedEnv(2));
+      expect(replayed).toMatchObject({ kind: "completed" });
+      expect(llmRuns).toBe(1);
+      expect(beginAttempts).toBe(1);
+      expect(projectPushes).toBe(2);
       expect(await artifactCount(id)).toBe(0);
     } finally {
       await cleanupWorkItem(id, resourceKey);

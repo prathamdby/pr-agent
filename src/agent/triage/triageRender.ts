@@ -14,7 +14,11 @@ import { renderPolicySuggestionForDismissed } from "../../review/repoPolicy.ts";
 import type { BotFindingThread } from "../../review/run/reviewPriorFeedback.ts";
 import type { TriagePayload, TriageVerdict } from "../../review/triageSchema.ts";
 import { TRIAGE_PREVIEW_SENTINEL, TRIAGE_SUMMARY_SENTINEL } from "../../settings/index.ts";
-import { pathsFromUnifiedDiff } from "./triagePolicy.ts";
+import {
+  pathsFromUnifiedDiff,
+  TriageCancelledError,
+  TriageClosedPullRequestError,
+} from "./triagePolicy.ts";
 
 const exec = promisify(execFile);
 
@@ -311,6 +315,9 @@ export async function replayPreviewHunks(params: {
           errorMessage: errorMessage(resetError),
           ...(code !== undefined ? { errorCode: code } : {}),
         });
+      }
+      if (error instanceof TriageCancelledError || error instanceof TriageClosedPullRequestError) {
+        throw error;
       }
       commitErrors.push({
         threadRootCommentId: hunk.threadRootCommentId,

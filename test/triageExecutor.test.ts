@@ -136,9 +136,23 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
     ...actual,
     assertPrActorLeaseHeld: vi.fn().mockResolvedValue(undefined),
     isPrActorLeaseHeld: vi.fn().mockResolvedValue(true),
+    lockPrActorLeaseForUpdate: vi.fn().mockResolvedValue(undefined),
   };
 });
 
+vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/agentWork/workOutputArtifactRepository.ts")>();
+  return {
+    ...actual,
+    saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    incrementWorkOutputArtifactAttempt: vi.fn().mockResolvedValue(1),
+    deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+  };
+});
+
+import * as artifactRepo from "../src/agentWork/workOutputArtifactRepository.ts";
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import { makeTriageWorkItem } from "./helpers/agentWorkItems.ts";
@@ -310,9 +324,9 @@ describe("triage work definition", () => {
     );
     mocks.parseStoredTriagePreviewDetail.mockImplementation((detail) => detail);
     mocks.write.mockResolvedValue(undefined);
-    mocks.completed.mockResolvedValue(null);
-    mocks.withoutNewer.mockResolvedValue(null);
-    mocks.latest.mockResolvedValue(null);
+    mocks.completed.mockReset().mockResolvedValue(null);
+    mocks.withoutNewer.mockReset().mockResolvedValue(null);
+    mocks.latest.mockReset().mockResolvedValue(null);
     mocks.done.mockResolvedValue(false);
     mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map());
     mocks.shouldSkipWork.mockResolvedValue(false);
@@ -541,12 +555,46 @@ describe("triage work definition", () => {
   });
 
   it("blocks tool writes and commit/push after the lease is stolen", async () => {
+    const committedSha = "c".repeat(40);
+    const diff = "diff --git a/src/app.ts b/src/app.ts\n+ok\n";
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+      run({
+        dir: "/tmp/checkout",
+        headRef: "branch",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(),
+        push: vi.fn(),
+        listCommittedShas: () => [committedSha],
+        listCommittedDetails: () => [{ sha: committedSha, subject: "fix: app", diff }],
+      }),
+    );
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          { verdict: "fixed", threadRootCommentId: 1, commitSha: committedSha, evidence: "fixed" },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
     await runExecution();
-    const checkoutParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0];
+    const produceCheckoutParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0];
+    const projectCheckoutParams = mocks.withWritablePrCheckout.mock.calls[1]?.[0];
     const triageParams = mocks.runFullPrTriage.mock.calls[0]?.[0];
     vi.mocked(prActorLease.isPrActorLeaseHeld).mockResolvedValue(false);
-    await expect(checkoutParams.beforeCommit()).rejects.toMatchObject({ code: "triage.cancelled" });
-    await expect(checkoutParams.beforePush()).rejects.toMatchObject({ code: "triage.cancelled" });
+    await expect(produceCheckoutParams.beforeCommit()).rejects.toMatchObject({
+      code: "triage.cancelled",
+    });
+    await expect(produceCheckoutParams.beforePush()).rejects.toMatchObject({
+      code: "triage.produce_push_blocked",
+    });
+    await expect(projectCheckoutParams.beforeCommit()).rejects.toMatchObject({
+      code: "triage.cancelled",
+    });
+    await expect(projectCheckoutParams.beforePush()).rejects.toMatchObject({
+      code: "triage.cancelled",
+    });
     await expect(triageParams.refreshBeforeTool("commitFix")).rejects.toMatchObject({
       code: "triage.cancelled",
     });
@@ -587,9 +635,36 @@ describe("triage work definition", () => {
   });
 
   it("passes durable cancellation and final PR-state guards through the seams", async () => {
+    const committedSha = "c".repeat(40);
+    const diff = "diff --git a/src/app.ts b/src/app.ts\n+ok\n";
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+      run({
+        dir: "/tmp/checkout",
+        headRef: "branch",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(),
+        push: vi.fn(),
+        listCommittedShas: () => [committedSha],
+        listCommittedDetails: () => [{ sha: committedSha, subject: "fix: app", diff }],
+      }),
+    );
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          { verdict: "fixed", threadRootCommentId: 1, commitSha: committedSha, evidence: "fixed" },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
     await runExecution();
 
-    const checkoutParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0] as {
+    const produceParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0] as {
+      beforeCommit: () => Promise<void>;
+      beforePush: () => Promise<void>;
+    };
+    const projectParams = mocks.withWritablePrCheckout.mock.calls[1]?.[0] as {
       beforeCommit: () => Promise<void>;
       beforePush: () => Promise<void>;
     };
@@ -597,8 +672,12 @@ describe("triage work definition", () => {
       refreshBeforeTool: (toolName: string) => Promise<void>;
     };
 
-    await expect(checkoutParams.beforeCommit()).resolves.toBeUndefined();
-    await expect(checkoutParams.beforePush()).resolves.toBeUndefined();
+    await expect(produceParams.beforeCommit()).resolves.toBeUndefined();
+    await expect(produceParams.beforePush()).rejects.toMatchObject({
+      code: "triage.produce_push_blocked",
+    });
+    await expect(projectParams.beforeCommit()).resolves.toBeUndefined();
+    await expect(projectParams.beforePush()).resolves.toBeUndefined();
 
     durablePrSurfaceControls().setPullRequest({
       additions: 0,
@@ -611,10 +690,13 @@ describe("triage work definition", () => {
       merged_at: null,
       head: { sha: "a".repeat(40) },
     });
-    await expect(checkoutParams.beforeCommit()).rejects.toMatchObject({
+    await expect(produceParams.beforeCommit()).rejects.toMatchObject({
       code: "triage.closed_pull_request",
     });
-    await expect(checkoutParams.beforePush()).rejects.toMatchObject({
+    await expect(projectParams.beforeCommit()).rejects.toMatchObject({
+      code: "triage.closed_pull_request",
+    });
+    await expect(projectParams.beforePush()).rejects.toMatchObject({
       code: "triage.closed_pull_request",
     });
 
@@ -628,8 +710,31 @@ describe("triage work definition", () => {
     ["closed", false, null],
     ["merged", true, "2026-01-01T00:00:00Z"],
   ] as const)("blocks both write guards for a %s PR", async (_label, merged, mergedAt) => {
+    const committedSha = "c".repeat(40);
+    const diff = "diff --git a/src/app.ts b/src/app.ts\n+ok\n";
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+      run({
+        dir: "/tmp/checkout",
+        headRef: "branch",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(),
+        push: vi.fn(),
+        listCommittedShas: () => [committedSha],
+        listCommittedDetails: () => [{ sha: committedSha, subject: "fix: app", diff }],
+      }),
+    );
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          { verdict: "fixed", threadRootCommentId: 1, commitSha: committedSha, evidence: "fixed" },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
     await runExecution();
-    const checkoutParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0] as {
+    const projectParams = mocks.withWritablePrCheckout.mock.calls[1]?.[0] as {
       beforeCommit: () => Promise<void>;
       beforePush: () => Promise<void>;
     };
@@ -645,10 +750,10 @@ describe("triage work definition", () => {
       head: { sha: "a".repeat(40) },
     });
 
-    await expect(checkoutParams.beforeCommit()).rejects.toMatchObject({
+    await expect(projectParams.beforeCommit()).rejects.toMatchObject({
       code: "triage.closed_pull_request",
     });
-    await expect(checkoutParams.beforePush()).rejects.toMatchObject({
+    await expect(projectParams.beforePush()).rejects.toMatchObject({
       code: "triage.closed_pull_request",
     });
   });
@@ -1501,6 +1606,352 @@ describe("triage work definition", () => {
 
     expect(mocks.withWritablePrCheckout).not.toHaveBeenCalled();
     expect(mocks.publishTriage).not.toHaveBeenCalled();
+  });
+
+  it("blocks push on the Produce checkout for both apply and preview modes", async () => {
+    await runExecution();
+    const applyProduceParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0] as {
+      beforePush: () => Promise<void>;
+    };
+    await expect(applyProduceParams.beforePush()).rejects.toMatchObject({
+      code: "triage.produce_push_blocked",
+    });
+
+    mocks.withWritablePrCheckout.mockClear();
+    mockDurableExecution(item({ payload: { mode: "preview" } }));
+    await runExecution();
+    const previewProduceParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0] as {
+      beforePush: () => Promise<void>;
+    };
+    await expect(previewProduceParams.beforePush()).rejects.toMatchObject({
+      code: "triage.produce_push_blocked",
+    });
+  });
+
+  it("replays a saved apply triage_payload artifact on a fresh checkout without rerunning the agent or calling beginAttempt", async () => {
+    const workItem = item();
+    const headSha = "a".repeat(40);
+    const committedSha = "c".repeat(40);
+    const replayedSha = "d".repeat(40);
+    const diff =
+      "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-bad\n+ok\n";
+    const saved: {
+      row: import("../src/agentWork/workOutputArtifactRepository.ts").WorkOutputArtifactRow | null;
+    } = { row: null };
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockImplementation(async () => saved.row);
+    vi.mocked(artifactRepo.saveWorkOutputArtifact).mockImplementation(async (_client, params) => {
+      const envelope = params.preEncodedEnvelope ?? JSON.stringify(params.payload);
+      saved.row = {
+        workItemId: params.workItemId,
+        artifactKind: params.artifactKind,
+        headSha: params.headSha,
+        inputFingerprint: params.inputFingerprint,
+        payloadHash: artifactRepo.sha256Hex(envelope),
+        envelope,
+        encodedBytes: Buffer.byteLength(envelope, "utf8"),
+        leaseEpoch: params.fence.kind === "lease" ? params.fence.epoch : null,
+        attemptCount: params.attemptCount,
+      };
+      return saved.row;
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockImplementation(async () => {
+      if (saved.row != null) {
+        saved.row = { ...saved.row, attemptCount: saved.row.attemptCount + 1 };
+        return saved.row.attemptCount;
+      }
+      return 1;
+    });
+    vi.mocked(artifactRepo.deleteWorkOutputArtifact).mockImplementation(async () => {
+      saved.row = null;
+      return true;
+    });
+
+    const produceCheckout = {
+      dir: "/tmp/produce",
+      headRef: "branch",
+      baseSha: headSha,
+      commit: vi.fn(),
+      push: vi.fn(),
+      listCommittedShas: () => [committedSha],
+      listCommittedDetails: () => [{ sha: committedSha, subject: "fix: app", diff }],
+    };
+    const projectCheckout = {
+      dir: "/tmp/project",
+      headRef: "branch",
+      baseSha: headSha,
+      commit: vi.fn(),
+      push: vi.fn(),
+      listCommittedShas: () => [replayedSha],
+      listCommittedDetails: () => [{ sha: replayedSha, subject: "fix: app", diff }],
+    };
+    let checkoutCalls = 0;
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) => {
+      checkoutCalls += 1;
+      return run(checkoutCalls === 1 ? produceCheckout : projectCheckout);
+    });
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed",
+            threadRootCommentId: 1,
+            commitSha: committedSha,
+            evidence: "fixed",
+          },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
+    mocks.replayPreviewHunks.mockResolvedValue({
+      commitByThreadRootCommentId: new Map([[1, replayedSha]]),
+      commitErrors: [],
+    });
+    mocks.publishTriage
+      .mockRejectedValueOnce(new Error("transient pre-push failure"))
+      .mockResolvedValueOnce({ pushOutcome: "pushed", missingThreadAction: false });
+
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+    configureExecution(async (spec) =>
+      spec.execute(
+        workItem,
+        createDurableExecutionContext({
+          pool,
+          item: workItem,
+          prSurface: fakeDurablePrSurface(),
+          headSha,
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt,
+          signal: new AbortController().signal,
+          getEscalation: () => undefined,
+          getClaim: () => undefined,
+        }),
+      ),
+    );
+
+    await expect(runExecution()).rejects.toThrow("transient pre-push failure");
+    expect(mocks.runFullPrTriage).toHaveBeenCalledTimes(1);
+    expect(beginAttempt).toHaveBeenCalledTimes(1);
+    expect(saved.row).not.toBeNull();
+    expect(saved.row?.artifactKind).toBe("triage_payload");
+
+    const replayed = await runExecution();
+    expect(replayed).toMatchObject({ kind: "completed" });
+    expect(mocks.runFullPrTriage).toHaveBeenCalledTimes(1);
+    expect(beginAttempt).toHaveBeenCalledTimes(1);
+    expect(mocks.replayPreviewHunks).toHaveBeenCalledTimes(2);
+    expect(mocks.publishTriage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        payload: {
+          verdicts: [
+            expect.objectContaining({
+              verdict: "fixed",
+              threadRootCommentId: 1,
+              commitSha: replayedSha,
+            }),
+          ],
+        },
+      }),
+    );
+    expect(saved.row).toBeNull();
+  });
+
+  it("replays a saved preview triage_payload artifact without opening a checkout or calling beginAttempt", async () => {
+    const workItem = item({ payload: { mode: "preview" } });
+    const headSha = "a".repeat(40);
+    const committedSha = "c".repeat(40);
+    const diff =
+      "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-bad\n+ok\n";
+    const saved: {
+      row: import("../src/agentWork/workOutputArtifactRepository.ts").WorkOutputArtifactRow | null;
+    } = { row: null };
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockImplementation(async () => saved.row);
+    vi.mocked(artifactRepo.saveWorkOutputArtifact).mockImplementation(async (_client, params) => {
+      const envelope = params.preEncodedEnvelope ?? JSON.stringify(params.payload);
+      saved.row = {
+        workItemId: params.workItemId,
+        artifactKind: params.artifactKind,
+        headSha: params.headSha,
+        inputFingerprint: params.inputFingerprint,
+        payloadHash: artifactRepo.sha256Hex(envelope),
+        envelope,
+        encodedBytes: Buffer.byteLength(envelope, "utf8"),
+        leaseEpoch: params.fence.kind === "lease" ? params.fence.epoch : null,
+        attemptCount: params.attemptCount,
+      };
+      return saved.row;
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockImplementation(async () => {
+      if (saved.row != null) {
+        saved.row = { ...saved.row, attemptCount: saved.row.attemptCount + 1 };
+        return saved.row.attemptCount;
+      }
+      return 1;
+    });
+    vi.mocked(artifactRepo.deleteWorkOutputArtifact).mockImplementation(async () => {
+      saved.row = null;
+      return true;
+    });
+
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+      run({
+        dir: "/tmp/produce",
+        headRef: "branch",
+        baseSha: headSha,
+        commit: vi.fn(),
+        push: vi.fn(),
+        listCommittedShas: () => [committedSha],
+        listCommittedDetails: () => [{ sha: committedSha, subject: "fix: app", diff }],
+      }),
+    );
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed",
+            threadRootCommentId: 1,
+            commitSha: committedSha,
+            evidence: "fixed",
+          },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
+    mocks.publishTriagePreview
+      .mockRejectedValueOnce(new Error("transient preview post failure"))
+      .mockResolvedValueOnce(undefined);
+
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+    configureExecution(async (spec) =>
+      spec.execute(
+        workItem,
+        createDurableExecutionContext({
+          pool,
+          item: workItem,
+          prSurface: fakeDurablePrSurface(),
+          headSha,
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt,
+          signal: new AbortController().signal,
+          getEscalation: () => undefined,
+          getClaim: () => undefined,
+        }),
+      ),
+    );
+
+    await expect(runExecution()).rejects.toThrow("transient preview post failure");
+    expect(mocks.withWritablePrCheckout).toHaveBeenCalledTimes(1);
+    expect(mocks.runFullPrTriage).toHaveBeenCalledTimes(1);
+    expect(beginAttempt).toHaveBeenCalledTimes(1);
+
+    const replayed = await runExecution();
+    expect(replayed).toMatchObject({ kind: "completed" });
+    expect(mocks.withWritablePrCheckout).toHaveBeenCalledTimes(1);
+    expect(mocks.runFullPrTriage).toHaveBeenCalledTimes(1);
+    expect(beginAttempt).toHaveBeenCalledTimes(1);
+    expect(mocks.publishTriagePreview).toHaveBeenCalledTimes(2);
+    expect(saved.row).toBeNull();
+  });
+
+  it("rejects patches containing outbound secrets without corrupting or persisting diffs, while redacting prose", async () => {
+    const committedSha = "c".repeat(40);
+    const leakedToken = `ghp_${"A".repeat(36)}`;
+    const secretDiff = `diff --git a/src/app.ts b/src/app.ts\n+const token = "${leakedToken}";\n`;
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+      run({
+        dir: "/tmp/produce",
+        headRef: "branch",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(),
+        push: vi.fn(),
+        listCommittedShas: () => [committedSha],
+        listCommittedDetails: () => [{ sha: committedSha, subject: "fix: app", diff: secretDiff }],
+      }),
+    );
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed",
+            threadRootCommentId: 1,
+            commitSha: committedSha,
+            evidence: "added token",
+          },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
+
+    await expect(runExecution()).rejects.toMatchObject({ code: "triage.patch_secret_detected" });
+    expect(vi.mocked(artifactRepo.saveWorkOutputArtifact)).not.toHaveBeenCalled();
+    expect(mocks.publishTriage).not.toHaveBeenCalled();
+
+    vi.mocked(artifactRepo.saveWorkOutputArtifact).mockClear();
+    mocks.replayPreviewHunks.mockClear();
+    const cleanDiff =
+      "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-bad\n+ok\n";
+    let savedEnvelope: string | undefined;
+    vi.mocked(artifactRepo.saveWorkOutputArtifact).mockImplementation(async (_client, params) => {
+      savedEnvelope = params.preEncodedEnvelope ?? JSON.stringify(params.payload);
+      return null;
+    });
+    mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+      run({
+        dir: "/tmp/produce",
+        headRef: "branch",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(),
+        push: vi.fn(),
+        listCommittedShas: () => [committedSha],
+        listCommittedDetails: () => [
+          { sha: committedSha, subject: `fix: rotate ${leakedToken}`, diff: cleanDiff },
+        ],
+      }),
+    );
+    mocks.runFullPrTriage.mockResolvedValue({
+      submitted: true,
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed",
+            threadRootCommentId: 1,
+            commitSha: committedSha,
+            evidence: `removed ${leakedToken}`,
+          },
+        ],
+      },
+      commitByThreadRootCommentId: new Map([[1, committedSha]]),
+      commitErrors: [],
+    });
+    mocks.replayPreviewHunks.mockResolvedValue({
+      commitByThreadRootCommentId: new Map([[1, "d".repeat(40)]]),
+      commitErrors: [],
+    });
+    mocks.publishTriage.mockResolvedValue({ pushOutcome: "pushed", missingThreadAction: false });
+
+    await runExecution();
+
+    expect(savedEnvelope).toBeDefined();
+    expect(savedEnvelope).not.toContain(leakedToken);
+    expect(savedEnvelope).toContain("[redacted]");
+    expect(mocks.replayPreviewHunks).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hunks: [
+          expect.objectContaining({
+            threadRootCommentId: 1,
+            subject: "fix: rotate [redacted]",
+            diff: cleanDiff,
+          }),
+        ],
+      }),
+    );
   });
 });
 
