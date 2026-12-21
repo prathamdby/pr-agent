@@ -1058,7 +1058,7 @@ describe("createPiSession terminal provider outcomes", () => {
     await expect(runnerSession.send("second", ASK_SEND_OPTS)).resolves.toMatchObject({
       text: "recovered",
     });
-    expect(secondSendRoles).not.toContain("assistant");
+    expect(secondSendRoles).toEqual(["system"]);
   });
 
   it("keeps usage from error turns when the send later fails", async () => {
@@ -1090,6 +1090,209 @@ describe("createPiSession terminal provider outcomes", () => {
       .catch((value: unknown) => value);
     expect(error).toMatchObject({ code: "provider.request_failed" });
     expect(events.map((event) => event.kind)).toContain("usage");
+  });
+
+  it("discards working history across rejected sends and ignores late callbacks after timeout", async () => {
+    let callIndex = 0;
+    let triggerLateTurnEnd: (() => Promise<void>) | undefined;
+    const seenRequests: Array<Array<{ role: string; content: unknown }>> = [];
+    runAgentLoop.mockImplementation(async (prompts, context, config, emit: LoopEmit) => {
+      callIndex += 1;
+      const messages = (context as { messages: Array<{ role: string; content: unknown }> })
+        .messages;
+      seenRequests.push(messages.map((m) => ({ role: m.role, content: m.content })));
+      if (callIndex === 1) {
+        const user = (prompts as Array<{ role: string; content: unknown }>)[0]!;
+        const assistant = Object.freeze(makeAssistant("committed-answer", { stopReason: "stop" }));
+        await emit({ type: "turn_end", toolResults: [], message: assistant });
+        return [Object.freeze(user), assistant];
+      }
+      if (callIndex === 2) {
+        const cfgObj = config as {
+          beforeToolCall: (input: {
+            assistantMessage: unknown;
+            toolCall: { id: string; name: string; arguments: Record<string, unknown> };
+            args: Record<string, unknown>;
+            context: unknown;
+          }) => Promise<{ block?: boolean; terminate?: boolean } | undefined>;
+        };
+        const dupAssistant = makeAssistant("", {
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "dup", name: "readFile", arguments: {} },
+            { type: "toolCall", id: "dup", name: "readFile", arguments: {} },
+          ],
+        });
+        await cfgObj.beforeToolCall({
+          assistantMessage: dupAssistant,
+          toolCall: { id: "dup", name: "readFile", arguments: {} },
+          args: {},
+          context,
+        });
+        await emit({
+          type: "turn_end",
+          toolResults: [makeToolResult("dup", "readFile")],
+          message: dupAssistant,
+        });
+        return [(prompts as unknown[])[0], dupAssistant, makeToolResult("dup", "readFile")];
+      }
+      if (callIndex === 3) {
+        const refused = {
+          ...makeAssistant("refused text", { stopReason: "stop" }),
+          rawStopReason: "refusal",
+        };
+        await emit({ type: "turn_end", toolResults: [], message: refused });
+        return [(prompts as unknown[])[0], refused];
+      }
+      if (callIndex === 4) {
+        return await new Promise((resolve) => {
+          triggerLateTurnEnd = async () => {
+            const lateAssistant = makeAssistant("late-after-timeout", { stopReason: "stop" });
+            await emit({ type: "turn_end", toolResults: [], message: lateAssistant });
+            resolve([(prompts as unknown[])[0], lateAssistant]);
+          };
+        });
+      }
+      const recovered = makeAssistant("final-ok", { stopReason: "stop" });
+      await emit({ type: "turn_end", toolResults: [], message: recovered });
+      return [(prompts as unknown[])[0], recovered];
+    });
+
+    const session = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "sys",
+      tools: [],
+      executors: {},
+    });
+    await expect(session.send("turn-1", ASK_SEND_OPTS)).resolves.toMatchObject({
+      text: "committed-answer",
+    });
+    await expect(session.send("dup-send", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "provider.protocol_invalid",
+    });
+    await expect(session.send("refused-send", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "provider.refusal",
+    });
+    await expect(
+      session.send("timeout-send", { ...ASK_SEND_OPTS, deadlineMs: 15 }),
+    ).rejects.toMatchObject({
+      code: "pi.prompt_idle_timeout",
+    });
+    await triggerLateTurnEnd?.();
+    await expect(session.send("turn-after-failures", ASK_SEND_OPTS)).resolves.toMatchObject({
+      text: "final-ok",
+    });
+
+    const expectedCommitted = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "turn-1" },
+      { role: "assistant", content: [{ type: "text", text: "committed-answer" }] },
+    ];
+    expect(seenRequests[1]).toEqual(expectedCommitted);
+    expect(seenRequests[2]).toEqual(expectedCommitted);
+    expect(seenRequests[3]).toEqual(expectedCommitted);
+    expect(seenRequests[4]).toEqual(expectedCommitted);
+    await session.dispose();
+  });
+
+  it("rejects concurrent sends with a typed error without corrupting the active send", async () => {
+    let releaseFirst: (() => void) | undefined;
+    const seenContexts: string[][] = [];
+    runAgentLoop.mockImplementation(async (prompts, context, _config, emit: LoopEmit) => {
+      const messages = (context as { messages: Array<{ role: string }> }).messages;
+      seenContexts.push(messages.map((m) => m.role));
+      if (runAgentLoop.mock.calls.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      const assistant = makeAssistant("ok", { stopReason: "stop" });
+      await emit({ type: "turn_end", toolResults: [], message: assistant });
+      return [(prompts as unknown[])[0], assistant];
+    });
+
+    const session = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "sys",
+      tools: [],
+      executors: {},
+    });
+    const first = session.send("first", ASK_SEND_OPTS);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await expect(session.send("concurrent", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "runtime.session_send_in_progress",
+    });
+    releaseFirst?.();
+    await expect(first).resolves.toMatchObject({ text: "ok" });
+    await expect(session.send("second", ASK_SEND_OPTS)).resolves.toMatchObject({ text: "ok" });
+    expect(seenContexts).toEqual([["system"], ["system", "user", "assistant"]]);
+    await session.dispose();
+  });
+
+  it("rejects a pending send on dispose and discards its working transcript", async () => {
+    let started: (() => void) | undefined;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    runAgentLoop.mockImplementation(
+      async (prompts, _context, _config, emit: LoopEmit, signal?: AbortSignal) => {
+        started?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        const late = makeAssistant("should-not-commit", { stopReason: "stop" });
+        await emit({ type: "turn_end", toolResults: [], message: late });
+        return [(prompts as unknown[])[0], late];
+      },
+    );
+
+    const session = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "sys",
+      tools: [],
+      executors: {},
+    });
+    const pending = session.send("in-flight", ASK_SEND_OPTS);
+    await startedPromise;
+    await session.dispose();
+    await expect(pending).rejects.toMatchObject({ code: "runtime.session_disposed" });
+    await expect(session.send("after-dispose", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "runtime.session_disposed",
+    });
+  });
+
+  it("discards working history on host cancellation without affecting later sends", async () => {
+    let call = 0;
+    const seenMessages: Array<Array<{ role: string; content: unknown }>> = [];
+    runAgentLoop.mockImplementation(async (prompts, context, _config, emit: LoopEmit) => {
+      call += 1;
+      const messages = (context as { messages: Array<{ role: string; content: unknown }> })
+        .messages;
+      seenMessages.push(messages.map((m) => ({ role: m.role, content: m.content })));
+      const assistant = makeAssistant(`reply-${call}`, { stopReason: "stop" });
+      await emit({ type: "turn_end", toolResults: [], message: assistant });
+      return [(prompts as unknown[])[0], assistant];
+    });
+
+    const host = new AbortController();
+    const session = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "sys",
+      tools: [],
+      executors: {},
+      hostSignal: host.signal,
+    });
+    await session.send("committed", ASK_SEND_OPTS);
+    host.abort();
+    await expect(session.send("cancelled", ASK_SEND_OPTS)).rejects.toMatchObject({
+      code: "agent.session_aborted",
+    });
+    expect(seenMessages[1]).toEqual([
+      { role: "system", content: "sys" },
+      { role: "user", content: "committed" },
+      { role: "assistant", content: [{ type: "text", text: "reply-1" }] },
+    ]);
+    await session.dispose();
   });
 });
 
@@ -1467,6 +1670,7 @@ type InspectedRequest = {
   readonly hasToolMarker: boolean;
   readonly hasCheckpointPrompt: boolean;
   readonly sawFederationToken: boolean;
+  readonly rawBody: string;
 };
 
 type Loopback = {
@@ -1496,6 +1700,7 @@ function inspectRequest(
   path: string,
   headers: IncomingMessage["headers"],
   body: unknown,
+  rawBody: string,
 ): InspectedRequest {
   const authorization = headerValue(headers, "authorization");
   const apiKey = headerValue(headers, "x-api-key");
@@ -1525,6 +1730,7 @@ function inspectRequest(
       includesMarker(body, FEDERATION_TOKEN) ||
       authorization?.includes(FEDERATION_TOKEN) === true ||
       apiKey === FEDERATION_TOKEN,
+    rawBody,
   };
 }
 
@@ -1722,7 +1928,7 @@ async function startLoopback(
             body = undefined;
           }
         }
-        const inspected = inspectRequest(request.url ?? "/", request.headers, body);
+        const inspected = inspectRequest(request.url ?? "/", request.headers, body, raw);
         requests.push(inspected);
         await respond(inspected, response, requests.length - 1);
       } catch {
@@ -3064,6 +3270,93 @@ describe("Pi 1.0 compatibility", () => {
       );
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it("omits failed send history from the next provider HTTP request across refusal, duplicate tool ids, and overflow failure", async () => {
+    const loop = await startLoopback((request, response, index) => {
+      if (index === 0) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(openAiText("baseline-accepted"));
+        return;
+      }
+      if (index === 1) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(openAiText("refused-body", "refusal"));
+        return;
+      }
+      if (index === 2) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(openAiDuplicateToolIds());
+        return;
+      }
+      if (index === 3) {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error: {
+              message: "Your input exceeds the context window of this model",
+              type: "invalid_request_error",
+            },
+          }),
+        );
+        return;
+      }
+      if (request.hasCheckpointPrompt) {
+        response.writeHead(500, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "compaction summary failed" } }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(openAiText("after-all-failures"));
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model", contextWindow: 128_000 }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [objectTool("execute", "run"), objectTool("listChangedFiles", "list")],
+        executors: {
+          execute: async () => ({ ok: true }),
+          listChangedFiles: async () => ({ note: TOOL_MARKER }),
+        },
+      });
+
+      const first = await session.send(
+        `committed-prompt-marker ${"p".repeat(85_000)}`,
+        ASK_SEND_OPTS,
+      );
+      expect(first.text).toBe("baseline-accepted");
+
+      await expectAppCode(session.send("refused-prompt-marker", ASK_SEND_OPTS), "provider.refusal");
+      await expectAppCode(
+        session.send("dup-tool-prompt-marker", ASK_SEND_OPTS),
+        "provider.protocol_invalid",
+      );
+      await expectAppCode(
+        session.send(`overflow-prompt-marker ${"q".repeat(85_000)}`, ASK_SEND_OPTS),
+        "provider.request_failed",
+      );
+
+      const finalResult = await session.send("clean-followup-marker", ASK_SEND_OPTS);
+      expect(finalResult.text).toBe("after-all-failures");
+
+      const finalRequest = loop.requests.at(-1)?.rawBody ?? "";
+      expect(finalRequest).toContain("committed-prompt-marker");
+      expect(finalRequest).toContain("baseline-accepted");
+      expect(finalRequest).toContain("clean-followup-marker");
+      expect(finalRequest).not.toContain("refused-prompt-marker");
+      expect(finalRequest).not.toContain("refused-body");
+      expect(finalRequest).not.toContain("dup-tool-prompt-marker");
+      expect(finalRequest).not.toContain("overflow-prompt-marker");
+      await session.dispose();
+    } finally {
+      await loop.close();
     }
   });
 });

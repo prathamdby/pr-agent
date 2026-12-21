@@ -853,6 +853,124 @@ describe("createPiSession seam", () => {
     }
   });
 
+  it("discards provisional repeat-tool streaks and pending nudges when a send fails", async () => {
+    const real = realAgentLoop.current;
+    expect(real).toBeTypeOf("function");
+    let sendNumber = 0;
+    const secondSendRequests: string[] = [];
+    runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) => {
+      sendNumber += 1;
+      let turn = 0;
+      return real!(prompts, context, config, emit, signal, async (_model, llmContext) => {
+        turn += 1;
+        if (sendNumber === 2) {
+          secondSendRequests.push(JSON.stringify(llmContext.messages));
+        }
+        const stream = createAssistantMessageEventStream();
+        if (sendNumber === 1 && turn <= 3) {
+          stream.end({
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: `fail-${turn}`,
+                name: "execute",
+                arguments: { code: "same" },
+              },
+            ],
+            api: "openai-completions",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stopReason: "toolUse",
+            timestamp: 1,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          });
+          return stream;
+        }
+        if (sendNumber === 1) {
+          throw new Error("boom after provisional streak");
+        }
+        if (turn === 1) {
+          stream.end({
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "ok-1", name: "execute", arguments: { code: "same" } },
+            ],
+            api: "openai-completions",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stopReason: "toolUse",
+            timestamp: 1,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          });
+          return stream;
+        }
+        stream.end({
+          role: "assistant",
+          content: [{ type: "text", text: "clean-after-failed-streak" }],
+          api: "openai-completions",
+          provider: "openai",
+          model: "gpt-4o-mini",
+          stopReason: "stop",
+          timestamp: 1,
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        });
+        return stream;
+      });
+    });
+
+    const session = await createPiSession({
+      role: "specialist",
+      specialistId: "security",
+      primary: { provider: "openai", model: "gpt-4o-mini" },
+      thinkingPolicy: DEFAULT_THINKING_POLICY,
+      compactionPolicy: compactionPolicyForRole("specialist"),
+      promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
+      toolPolicy: DEFAULT_TOOL_POLICY,
+      systemPrompt: "system",
+      eventSink: () => undefined,
+      cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+      tools: [],
+      executors: {},
+    });
+    try {
+      await expect(
+        session.send("first-fails", { phase: "specialist", checkpointId: "cp-1" }),
+      ).rejects.toMatchObject({ code: "provider.request_failed" });
+      const second = await session.send("second-ok", {
+        phase: "specialist",
+        checkpointId: "cp-2",
+      });
+      expect(second.text).toBe("clean-after-failed-streak");
+      expect(second.end).toBe("completed");
+      expect(secondSendRequests.join("\n")).not.toContain(SPECIALIST_REPEATED_EXECUTE_NUDGE);
+      expect(secondSendRequests.join("\n")).not.toContain("first-fails");
+    } finally {
+      await session.dispose();
+    }
+  });
+
   it("warns on repeated tool calls in non-specialist roles without stopping", async () => {
     const real = realAgentLoop.current;
     expect(real).toBeTypeOf("function");
