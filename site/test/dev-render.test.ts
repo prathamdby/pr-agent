@@ -4,6 +4,7 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { renderLlmsTxt } from "../lib/llmsKnowledge.ts";
+import { renderHomeMarkdown } from "../lib/pageMarkdown.ts";
 import { chromiumPath } from "./chromium.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
@@ -71,7 +72,7 @@ function stopProcess(pid: number | undefined): void {
 }
 
 describe("site dev server", () => {
-  it("renders the header without console errors", async () => {
+  it("renders SSR HTML, hydrates cleanly, and matches production route parity", async () => {
     const port = await freePort();
     const origin = `http://127.0.0.1:${port}`;
     let output = "";
@@ -100,11 +101,115 @@ describe("site dev server", () => {
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
       await waitForDevServer(origin, () => output);
+
+      // HTML SSR response for / carries dev no-store and discovery headers
+      const homeHtmlRes = await fetch(`${origin}/`, {
+        headers: { Accept: "text/html", "If-None-Match": '"stale-dev-etag"' },
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(homeHtmlRes.status).toBe(200);
+      expect(homeHtmlRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(homeHtmlRes.headers.get("cache-control")).toBe("no-store");
+      expect(homeHtmlRes.headers.get("vary")).toContain("Accept");
+      expect(homeHtmlRes.headers.get("link")).toContain('rel="alternate"');
+      const homeHtml = await homeHtmlRes.text();
+      expect(homeHtml).toContain('<html lang="en" class="scroll-root">');
+      expect(homeHtml).toContain("<h1");
+
+      // Content negotiation for / returns Markdown twin
+      const homeMdRes = await fetch(`${origin}/`, {
+        headers: { Accept: "text/markdown" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(homeMdRes.status).toBe(200);
+      expect(homeMdRes.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+      expect(await homeMdRes.text()).toBe(renderHomeMarkdown());
+
+      // Machine-readable documents
       const llmsResponse = await fetch(`${origin}/llms.txt`, {
         signal: AbortSignal.timeout(5_000),
       });
       expect(llmsResponse.status).toBe(200);
+      expect(llmsResponse.headers.get("content-type")).toBe("text/plain; charset=utf-8");
       expect(await llmsResponse.text()).toBe(renderLlmsTxt());
+
+      for (const [pathname, expectedType] of [
+        ["/index.md", "text/markdown; charset=utf-8"],
+        ["/robots.txt", "text/plain; charset=utf-8"],
+        ["/sitemap.xml", "application/xml; charset=utf-8"],
+        ["/openapi.json", "application/json"],
+        ["/site.webmanifest", "application/manifest+json; charset=utf-8"],
+        [
+          "/.well-known/api-catalog",
+          'application/linkset+json; charset=utf-8; profile="https://www.rfc-editor.org/info/rfc9727"',
+        ],
+        ["/.well-known/ai-catalog.json", "application/json; charset=utf-8"],
+        ["/.well-known/mcp/server-card.json", "application/json; charset=utf-8"],
+        ["/.well-known/agent-skills/index.json", "application/json; charset=utf-8"],
+      ] as const) {
+        const res = await fetch(`${origin}${pathname}`, { signal: AbortSignal.timeout(5_000) });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe(expectedType);
+      }
+
+      // MCP POST JSON-RPC and HEAD/GET 405 enforcement
+      const mcpInit = await fetch(`${origin}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(mcpInit.status).toBe(200);
+      expect(mcpInit.headers.get("content-type")).toBe("application/json; charset=utf-8");
+      const mcpPayload: unknown = await mcpInit.json();
+      expect(typeof mcpPayload === "object" && mcpPayload !== null && "result" in mcpPayload).toBe(
+        true,
+      );
+
+      const mcpHead = await fetch(`${origin}/mcp`, {
+        method: "HEAD",
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(mcpHead.status).toBe(405);
+      expect(mcpHead.headers.get("allow")).toBe("POST");
+      expect(await mcpHead.text()).toBe("");
+
+      // Unsupported method on GET-only route -> 405 with Allow + no-store
+      const postLlms = await fetch(`${origin}/llms.txt`, {
+        method: "POST",
+        body: "ignored",
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(postLlms.status).toBe(405);
+      expect(postLlms.headers.get("allow")).toBe("GET, HEAD");
+      expect(postLlms.headers.get("cache-control")).toBe("no-store");
+
+      // Direct /api/* requests return 404 recovery instead of exposing source handlers
+      const directApi = await fetch(`${origin}/api/home`, {
+        headers: { Accept: "text/markdown" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(directApi.status).toBe(404);
+      expect(directApi.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+
+      // Real HTTP 404 for unknown routes in HTML and Markdown
+      const missingHtmlRes = await fetch(`${origin}/missing-in-dev`, {
+        headers: { Accept: "text/html" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(missingHtmlRes.status).toBe(404);
+      expect(missingHtmlRes.headers.get("cache-control")).toBe("no-store");
+      const missingHtml = await missingHtmlRes.text();
+      expect(missingHtml).toContain('content="noindex, follow"');
+
+      const missingMdRes = await fetch(`${origin}/missing-in-dev`, {
+        headers: { Accept: "text/markdown" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(missingMdRes.status).toBe(404);
+      expect(missingMdRes.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+      expect(await missingMdRes.text()).toContain("/missing-in-dev");
+
       browser = await chromium.launch({
         executablePath: chromiumPath(),
         args: ["--no-sandbox", "--disable-dev-shm-usage"],
@@ -140,7 +245,7 @@ describe("site dev server", () => {
       });
       page.on("response", (response) => {
         responseCount += 1;
-        if (response.status() >= 400) {
+        if (response.status() >= 400 && !response.url().endsWith("/missing-in-dev")) {
           failedRequests.push(`${response.status()} ${response.url()}`);
         }
       });
@@ -170,7 +275,7 @@ describe("site dev server", () => {
       });
       try {
         await page.bringToFront();
-        await page.goto(`${origin}/`, { waitUntil: "commit", timeout: 30_000 });
+        await page.goto(`${origin}/`, { waitUntil: "load", timeout: 60_000 });
         await page.waitForFunction(
           () => {
             const header = document.querySelector("header");
@@ -229,6 +334,16 @@ describe("site dev server", () => {
         expect(Number.isNaN(Date.parse(rendered.dateModified))).toBe(false);
         expect(pageErrors).toHaveLength(0);
         expect(consoleErrors).toHaveLength(0);
+
+        // Hydrate real 404 route in browser without errors
+        const notFoundNav = await page.goto(`${origin}/missing-in-dev`, {
+          waitUntil: "load",
+          timeout: 60_000,
+        });
+        expect(notFoundNav?.status()).toBe(404);
+        const notFoundRobots = await page.locator('meta[name="robots"]').getAttribute("content");
+        expect(notFoundRobots).toBe("noindex, follow");
+        expect(pageErrors).toHaveLength(0);
       } catch (error) {
         const state = await page
           .evaluate(() => ({
@@ -274,6 +389,7 @@ describe("site dev server", () => {
           cause: error,
         });
       }
+      await page.unrouteAll({ behavior: "ignoreErrors" });
       await context.close();
     } finally {
       await browser?.close();

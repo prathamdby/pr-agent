@@ -12,6 +12,7 @@ import {
   llmsTxtServePlugin,
   llmsClientNudgePlugin,
 } from "./lib/llmsTxtPlugins.ts";
+import { routeManifestVitePlugin } from "./lib/routeManifestVitePlugin.ts";
 import { readPreparedRevisionDates, resolveRevisionDates } from "./scripts/revisionDates.ts";
 
 const DEFERRED_SECTION =
@@ -93,10 +94,11 @@ export default defineConfig(({ command, isSsrBuild }) => {
       llmsTxtBuildPlugin(),
       llmsTxtServePlugin(),
       contentRevisionBuildPlugin(),
+      routeManifestVitePlugin({ revisionDates }),
     );
   }
   return {
-    appType: "spa",
+    appType: command === "serve" ? "custom" : "spa",
     ssr: { noExternal: true },
     resolve: {
       alias: { "@": resolve(siteDir) },
