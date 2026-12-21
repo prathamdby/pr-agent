@@ -166,6 +166,7 @@ export async function projectVerdictOutboxRow(params: {
   readonly fence: WriteFence;
   readonly signal?: AbortSignal;
   readonly summaryCommentIdOverride?: string | number | null;
+  readonly holdingThreadMutationLock?: boolean;
   readonly closeOwnVerdict?: (input: {
     readonly payload: VerdictProjectionPayload;
     readonly reviewLens: AnyReviewLens;
@@ -304,10 +305,7 @@ export async function projectVerdictOutboxRow(params: {
           leaseEpoch,
         });
       } else {
-        await threadMutationLock(
-          params.pool,
-          row.resourceKey,
-        )(() =>
+        const publishEvent = () =>
           publishReviewVerdictEvent({
             prSurface: params.prSurface,
             event: reviewEvent.event,
@@ -319,8 +317,12 @@ export async function projectVerdictOutboxRow(params: {
             blockingCount: reviewEvent.blockingCount,
             reason: reviewEvent.reason,
             summaryUrl,
-          }),
-        );
+          });
+        if (params.holdingThreadMutationLock) {
+          await publishEvent();
+        } else {
+          await threadMutationLock(params.pool, row.resourceKey)(publishEvent);
+        }
       }
     }
     if (unresolved != null) return await deferUnresolved(unresolved);
@@ -445,6 +447,7 @@ export async function recoverStrandedVerdictProjections(params: {
           repo: core.repo,
           prNumber: core.prNumber,
           fence: fenceForEpoch(null),
+          holdingThreadMutationLock: true,
         });
       });
       if (outcome?.kind === "projected") projected += 1;

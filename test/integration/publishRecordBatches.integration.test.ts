@@ -5025,6 +5025,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
                   reviewLens: "review",
                   outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
                   commitStatusEnabled: false,
+                  reviewEvent: { event: "APPROVE", commitId: head2, blockingCount: 0 },
                 },
               },
             };
@@ -5065,7 +5066,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       const stranded = await listStrandedPendingVerdictProjections(pool, { limit: 20 });
       expect(stranded.some((row) => row.workItemId === idRetry)).toBe(true);
 
-      const { surface } = createFakePrSurface(
+      const { surface, controls } = createFakePrSurface(
         { owner: "o", repo: "r", prNumber: 102 },
         { headSha: head2 },
       );
@@ -5075,6 +5076,12 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         createPrSurface: async () => surface,
       });
       expect(recovered.projected).toBeGreaterThanOrEqual(1);
+      expect(recovered.failed).toBe(0);
+      expect(
+        controls.events.some(
+          (event) => event.kind === "publishThreadBatch" && event.review.event === "APPROVE",
+        ),
+      ).toBe(true);
       const afterRecovery = await getVerdictProjectionForRecovery(pool, {
         workItemId: idRetry,
         projectionKind: "review_verdict",
