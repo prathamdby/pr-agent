@@ -449,7 +449,7 @@ transcripts. Workers do not read or write `review_run_artifacts`. Before GitHub
 delivery, `ask`, `description`, `verification`, and `review` persist their
 validated, secret-redacted publication output in `work_output_artifacts`
 (migration 048) bound to work item, head SHA, input fingerprint, and lease
-epoch so pre-acceptance delivery retries resend without rerunning the model.
+epoch so pre-acceptance delivery retries resend without rerunning the model, and `verdict_projections` (migration 049) stores the durable verdict projection outbox committed alongside artifacts so check runs, commit statuses, and review verdicts converge after crashes.
 Rows are deleted after publication completes and cascade with
 `agent_work_items` retention. A configured PostHog project still keeps
 credential-redacted prompts and tool arguments. An empty

@@ -35,6 +35,19 @@ import {
 import { initAnalytics, shutdownAnalytics } from "../src/analytics/index.ts";
 import { AppError } from "../src/errors/appError.ts";
 import {
+  canonicalInputFingerprint,
+  canonicalJsonStringify,
+  decodeCanonicalArtifact,
+  encodeCanonicalArtifact,
+} from "../src/agentWork/canonicalArtifact.ts";
+import { runPhasedExecutor } from "../src/agentWork/executorKernel.ts";
+import {
+  decodeVerdictProjectionPayload,
+  projectVerdictOutboxRow,
+} from "../src/agentWork/verdictProjector.ts";
+import { sha256Hex } from "../src/agentWork/workOutputArtifactRepository.ts";
+import { fenceForEpoch } from "../src/agentWork/writeFence.ts";
+import {
   makeAskWorkItem,
   makeDescriptionWorkItem,
   makeReviewWorkItem,
@@ -1713,5 +1726,389 @@ describe("durableJob analytics forwarding", () => {
       expect(repo.markWorkCompleted).toHaveBeenCalled();
       await drainTraces();
     });
+  });
+});
+
+describe("executor kernel, canonical artifacts, and verdict projector", () => {
+  const createInMemoryStores = (initialEpoch = 1) => {
+    let liveEpoch = initialEpoch;
+    const state: {
+      artifact:
+        | import("../src/agentWork/workOutputArtifactRepository.ts").WorkOutputArtifactRow
+        | null;
+      verdict:
+        | import("../src/agentWork/verdictProjectionRepository.ts").VerdictProjectionRow
+        | null;
+    } = { artifact: null, verdict: null };
+
+    const checkLease = (epoch: number | null) => {
+      if (epoch != null && epoch !== liveEpoch) {
+        throw new AppError({
+          domain: "agent_work",
+          kind: "pr_actor_lease_lost",
+          message: "Lease lost",
+        });
+      }
+    };
+
+    const artifactStore: import("../src/agentWork/executorKernel.ts").KernelArtifactStore = {
+      async saveWorkOutputArtifact(_client, params) {
+        const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+        checkLease(epoch);
+        const envelope = params.preEncodedEnvelope ?? canonicalJsonStringify(params.payload);
+        state.artifact = {
+          workItemId: params.workItemId,
+          artifactKind: params.artifactKind,
+          headSha: params.headSha,
+          inputFingerprint: params.inputFingerprint,
+          payloadHash: sha256Hex(envelope),
+          envelope,
+          encodedBytes: Buffer.byteLength(envelope, "utf8"),
+          leaseEpoch: epoch,
+          attemptCount: params.attemptCount,
+        };
+        return state.artifact;
+      },
+      async getWorkOutputArtifact(_client, params) {
+        const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+        checkLease(epoch);
+        return state.artifact;
+      },
+      async deleteWorkOutputArtifact(_client, params) {
+        const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+        checkLease(epoch);
+        const existed = state.artifact != null;
+        state.artifact = null;
+        return existed;
+      },
+      async incrementWorkOutputArtifactAttempt(_client, params) {
+        const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+        checkLease(epoch);
+        if (state.artifact == null) return null;
+        const next = state.artifact.attemptCount + 1;
+        state.artifact = { ...state.artifact, attemptCount: next };
+        return next;
+      },
+    };
+
+    const verdictStore: import("../src/agentWork/verdictProjectionRepository.ts").VerdictProjectionStore =
+      {
+        async upsertVerdictProjection(_client, params) {
+          const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+          checkLease(epoch);
+          const canonical = canonicalJsonStringify(params.payload);
+          const now = new Date();
+          state.verdict = {
+            workItemId: params.workItemId,
+            projectionKind: params.projectionKind,
+            resourceKey: params.resourceKey,
+            reviewLens: params.reviewLens,
+            headSha: params.headSha,
+            verdictStatus: "pending",
+            payloadHash: sha256Hex(canonical),
+            payload: params.payload,
+            leaseEpoch: epoch,
+            publicationAttempts: 0,
+            lastError: null,
+            projectedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          return state.verdict;
+        },
+        async getVerdictProjection(_client, params) {
+          const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+          checkLease(epoch);
+          return state.verdict;
+        },
+        async recordVerdictProjectionAttempt(_client, params) {
+          const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+          checkLease(epoch);
+          if (state.verdict == null) return null;
+          state.verdict = {
+            ...state.verdict,
+            publicationAttempts: state.verdict.publicationAttempts + 1,
+            lastError: params.error ?? null,
+          };
+          return state.verdict;
+        },
+        async markVerdictProjectionProjected(_client, params) {
+          const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+          checkLease(epoch);
+          if (state.verdict == null || state.verdict.verdictStatus !== "pending") return false;
+          state.verdict = { ...state.verdict, verdictStatus: "projected", projectedAt: new Date() };
+          return true;
+        },
+        async markVerdictProjectionSuperseded(_client, params) {
+          const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+          checkLease(epoch);
+          if (state.verdict == null || state.verdict.verdictStatus !== "pending") return false;
+          state.verdict = { ...state.verdict, verdictStatus: "superseded" };
+          return true;
+        },
+        async markVerdictProjectionFailed(_client, params) {
+          const epoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+          checkLease(epoch);
+          if (state.verdict == null || state.verdict.verdictStatus !== "pending") return false;
+          state.verdict = { ...state.verdict, verdictStatus: "failed", lastError: params.error };
+          return true;
+        },
+      };
+
+    return {
+      artifactStore,
+      verdictStore,
+      getArtifact: () => state.artifact,
+      getVerdict: () => state.verdict,
+      checkLease,
+    };
+  };
+
+  const decodeBody = (raw: unknown): { readonly body: string } | null => {
+    if (typeof raw !== "object" || raw === null || !("body" in raw)) return null;
+    return typeof raw.body === "string" ? { body: raw.body } : null;
+  };
+
+  it("produces deterministic canonical JSON and detects corrupted or stale artifacts", () => {
+    const a = canonicalInputFingerprint({ b: 2, a: { y: 1, x: 2 }, ignored: undefined });
+    const b = canonicalInputFingerprint({ a: { x: 2, y: 1 }, b: 2 });
+    expect(a).toBe(b);
+    expect(canonicalJsonStringify({ z: 1, a: 2 })).toBe('{"a":2,"z":1}');
+
+    const encoded = encodeCanonicalArtifact({ payload: { body: "ok" } });
+    expect(encoded.ok).toBe(true);
+    if (!encoded.ok) return;
+    const baseRow = {
+      workItemId: "wi-1",
+      artifactKind: "ask_reply" as const,
+      headSha: "sha-1",
+      inputFingerprint: "fp-1",
+      payloadHash: encoded.payloadHash,
+      envelope: encoded.envelope,
+      encodedBytes: encoded.encodedBytes,
+      leaseEpoch: 1,
+      attemptCount: 0,
+    };
+
+    expect(
+      decodeCanonicalArtifact({
+        row: baseRow,
+        expectedHeadSha: "sha-2",
+        expectedInputFingerprint: "fp-1",
+        decode: decodeBody,
+      }),
+    ).toEqual({ ok: false, reason: "stale_head" });
+    expect(
+      decodeCanonicalArtifact({
+        row: baseRow,
+        expectedHeadSha: "sha-1",
+        expectedInputFingerprint: "fp-2",
+        decode: decodeBody,
+      }),
+    ).toEqual({ ok: false, reason: "fingerprint_mismatch" });
+    expect(
+      decodeCanonicalArtifact({
+        row: { ...baseRow, envelope: '{"body":"tampered"}' },
+        expectedHeadSha: "sha-1",
+        expectedInputFingerprint: "fp-1",
+        decode: decodeBody,
+      }),
+    ).toEqual({ ok: false, reason: "hash_mismatch" });
+  });
+
+  it("commits artifact and verdict projection atomically under lease lock, recovers before produce, and tracks publication attempts separately", async () => {
+    const stores = createInMemoryStores(1);
+    const fakePool = {} as Pool;
+    const fakeClient = {} as import("pg").PoolClient;
+    const lockOrder: string[] = [];
+    let modelAttempts = 0;
+    let projectCalls = 0;
+
+    const runOnce = async (failProject: boolean) =>
+      runPhasedExecutor({
+        pool: fakePool,
+        workItemId: "wi-1",
+        artifactKind: "review_summary",
+        headSha: "sha-1",
+        inputFingerprint: canonicalInputFingerprint({ headSha: "sha-1" }),
+        fence: fenceForEpoch(1),
+        maxPublicationAttempts: 3,
+        artifactStore: stores.artifactStore,
+        verdictStore: stores.verdictStore,
+        verdictProjectionKind: "review_verdict",
+        transact: async (fn) => {
+          lockOrder.push("begin");
+          const result = await fn(fakeClient);
+          lockOrder.push("commit");
+          return result;
+        },
+        lockLease: async (_c, _id, epoch) => {
+          lockOrder.push(`lock:${epoch}`);
+          stores.checkLease(epoch);
+        },
+        decode: decodeBody,
+        produce: async () => {
+          modelAttempts += 1;
+          return {
+            kind: "output",
+            output: { body: "review body" },
+            verdictProjection: {
+              projectionKind: "review_verdict",
+              resourceKey: "o/r#1",
+              reviewLens: "review",
+              headSha: "sha-1",
+              payload: {
+                schemaVersion: 1,
+                kind: "review_verdict",
+                headSha: "sha-1",
+                reviewLens: "review",
+                outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+                commitStatusEnabled: false,
+              },
+            },
+            commitExtra: async () => {
+              lockOrder.push("commitExtra");
+            },
+          };
+        },
+        project: async (_output, meta) => {
+          projectCalls += 1;
+          if (failProject) throw new Error("transient 502");
+          return meta;
+        },
+        projectVerdict: async (row) => {
+          await stores.verdictStore.markVerdictProjectionProjected(fakePool, {
+            workItemId: row.workItemId,
+            projectionKind: row.projectionKind,
+            payloadHash: row.payloadHash,
+            fence: fenceForEpoch(1),
+          });
+        },
+      });
+
+    await expect(runOnce(true)).rejects.toThrow("transient 502");
+    expect(modelAttempts).toBe(1);
+    expect(projectCalls).toBe(1);
+    expect(lockOrder).toEqual(["begin", "lock:1", "commitExtra", "commit"]);
+    expect(stores.getArtifact()?.attemptCount).toBe(1);
+    expect(stores.getVerdict()?.verdictStatus).toBe("pending");
+
+    const recoveredMeta = await runOnce(false);
+    expect(modelAttempts).toBe(1);
+    expect(projectCalls).toBe(2);
+    expect(recoveredMeta.fromArtifact).toBe(true);
+    expect(recoveredMeta.publicationAttempt).toBe(2);
+    expect(stores.getArtifact()).toBeNull();
+    expect(stores.getVerdict()?.verdictStatus).toBe("projected");
+  });
+
+  it("enforces publication_attempts_exhausted and rejects stale lease epochs at commit lock", async () => {
+    const stores = createInMemoryStores(1);
+    const fakePool = {} as Pool;
+    const fakeClient = {} as import("pg").PoolClient;
+    let modelAttempts = 0;
+
+    const run = () =>
+      runPhasedExecutor({
+        pool: fakePool,
+        workItemId: "wi-budget",
+        artifactKind: "description_payload",
+        headSha: "sha-1",
+        inputFingerprint: canonicalInputFingerprint({ headSha: "sha-1" }),
+        fence: fenceForEpoch(1),
+        maxPublicationAttempts: 1,
+        artifactStore: stores.artifactStore,
+        transact: async (fn) => fn(fakeClient),
+        lockLease: async () => undefined,
+        decode: decodeBody,
+        produce: async () => {
+          modelAttempts += 1;
+          return { kind: "output", output: { body: "desc" } };
+        },
+        project: async () => {
+          throw new Error("network reset");
+        },
+      });
+
+    await expect(run()).rejects.toThrow("network reset");
+    await expect(run()).rejects.toMatchObject({
+      code: "agent_work.publication_attempts_exhausted",
+    });
+    expect(modelAttempts).toBe(1);
+
+    const staleStores = createInMemoryStores(2);
+    await expect(
+      runPhasedExecutor({
+        pool: fakePool,
+        workItemId: "wi-stale",
+        artifactKind: "review_summary",
+        headSha: "sha-1",
+        inputFingerprint: canonicalInputFingerprint({ headSha: "sha-1" }),
+        fence: fenceForEpoch(1),
+        artifactStore: {
+          ...staleStores.artifactStore,
+          getWorkOutputArtifact: async () => null,
+        },
+        verdictStore: staleStores.verdictStore,
+        transact: async (fn) => fn(fakeClient),
+        lockLease: async (_c, _id, epoch) => staleStores.checkLease(epoch),
+        decode: decodeBody,
+        produce: async () => ({ kind: "output", output: { body: "stale" } }),
+        project: async () => "ok",
+      }),
+    ).rejects.toMatchObject({ code: "agent_work.pr_actor_lease_lost" });
+    expect(staleStores.getArtifact()).toBeNull();
+    expect(staleStores.getVerdict()).toBeNull();
+  });
+
+  it("projects valid review verdict outbox rows and marks them projected", async () => {
+    const stores = createInMemoryStores(1);
+    const fakePool = {} as Pool;
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const payload = {
+      schemaVersion: 1 as const,
+      kind: "review_verdict" as const,
+      headSha: "abc123",
+      reviewLens: "review",
+      outcome: { kind: "published" as const, conclusion: "success" as const, blockingCount: 0 },
+      commitStatusEnabled: false,
+      reviewEvent: {
+        event: "APPROVE" as const,
+        commitId: "abc123",
+        blockingCount: 0,
+      },
+    };
+    expect(decodeVerdictProjectionPayload(payload)).not.toBeNull();
+    const row = await stores.verdictStore.upsertVerdictProjection(fakePool, {
+      workItemId: "wi-v1",
+      projectionKind: "review_verdict",
+      resourceKey: "o/r#1",
+      reviewLens: "review",
+      headSha: "abc123",
+      payload,
+      fence: fenceForEpoch(1),
+    });
+    expect(row).not.toBeNull();
+    if (!row) return;
+
+    const closeOwnVerdict = vi.fn(async () => undefined);
+    const publishReviewEvent = vi.fn(async () => undefined);
+    const result = await projectVerdictOutboxRow({
+      pool: fakePool,
+      store: stores.verdictStore,
+      prSurface: surface,
+      row,
+      owner: "o",
+      repo: "r",
+      prNumber: 1,
+      fence: fenceForEpoch(1),
+      closeOwnVerdict,
+      publishReviewEvent,
+    });
+
+    expect(result).toEqual({ kind: "projected" });
+    expect(closeOwnVerdict).toHaveBeenCalledTimes(1);
+    expect(publishReviewEvent).toHaveBeenCalledTimes(1);
+    expect(stores.getVerdict()?.verdictStatus).toBe("projected");
   });
 });

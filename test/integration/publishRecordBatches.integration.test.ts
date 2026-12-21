@@ -22,6 +22,13 @@ import {
   workOutputInputFingerprint,
 } from "../../src/agentWork/saveThenPublish.ts";
 import type { WorkType } from "../../src/agentWork/types.ts";
+import { canonicalInputFingerprint } from "../../src/agentWork/canonicalArtifact.ts";
+import { runPhasedExecutor } from "../../src/agentWork/executorKernel.ts";
+import {
+  getVerdictProjectionForRecovery,
+  listStrandedPendingVerdictProjections,
+} from "../../src/agentWork/verdictProjectionRepository.ts";
+import { recoverStrandedVerdictProjections } from "../../src/agentWork/verdictProjector.ts";
 import {
   getWorkOutputArtifact,
   saveWorkOutputArtifact,
@@ -4873,6 +4880,187 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       expect(await artifactCount(id)).toBe(0);
     } finally {
       await cleanupWorkItem(id, resourceKey);
+    }
+  });
+
+  it("executor kernel: atomic commit rollback, separate publication attempts, and stranded verdict projection recovery", async () => {
+    const head1 = "d".repeat(40);
+    const idRollback = randomUUID();
+    const rkRollback = `kernel/rollback-${idRollback.slice(0, 8)}#101`;
+    await insertWorkItem({
+      id: idRollback,
+      type: "review",
+      resourceKey: rkRollback,
+      headSha: head1,
+    });
+    const leaseRollback = await acquirePrActorLease(pool, {
+      resourceKey: rkRollback,
+      workType: "review",
+      workItemId: idRollback,
+      holderId: "kernel-it-1",
+      ttlSeconds: 60,
+    });
+    expect(leaseRollback.acquired).toBe(true);
+    if (!leaseRollback.acquired) return;
+
+    const decodeBody = (raw: unknown): { readonly body: string } | null => {
+      if (typeof raw !== "object" || raw === null || !("body" in raw)) return null;
+      return typeof raw.body === "string" ? { body: raw.body } : null;
+    };
+
+    try {
+      await expect(
+        runPhasedExecutor({
+          pool,
+          workItemId: idRollback,
+          artifactKind: "review_summary",
+          headSha: head1,
+          inputFingerprint: canonicalInputFingerprint({ id: idRollback, headSha: head1 }),
+          fence: fenceForEpoch(leaseRollback.leaseEpoch),
+          decode: decodeBody,
+          produce: async () => ({
+            kind: "output",
+            output: { body: "must rollback" },
+            verdictProjection: {
+              projectionKind: "review_verdict",
+              resourceKey: rkRollback,
+              reviewLens: "review",
+              headSha: head1,
+              payload: {
+                schemaVersion: 1,
+                kind: "review_verdict",
+                headSha: head1,
+                reviewLens: "review",
+                outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+                commitStatusEnabled: false,
+              },
+            },
+            commitExtra: async () => {
+              throw new Error("simulated atomic commit failure");
+            },
+          }),
+          project: async () => "never",
+        }),
+      ).rejects.toThrow("simulated atomic commit failure");
+
+      expect(
+        await getWorkOutputArtifact(pool, {
+          workItemId: idRollback,
+          artifactKind: "review_summary",
+          fence: fenceForEpoch(leaseRollback.leaseEpoch),
+        }),
+      ).toBeNull();
+      expect(
+        await getVerdictProjectionForRecovery(pool, {
+          workItemId: idRollback,
+          projectionKind: "review_verdict",
+        }),
+      ).toBeNull();
+    } finally {
+      await cleanupWorkItem(idRollback, rkRollback);
+    }
+
+    const head2 = "e".repeat(40);
+    const idRetry = randomUUID();
+    const rkRetry = `kernel/retry-${idRetry.slice(0, 8)}#102`;
+    await insertWorkItem({ id: idRetry, type: "review", resourceKey: rkRetry, headSha: head2 });
+    const leaseRetry = await acquirePrActorLease(pool, {
+      resourceKey: rkRetry,
+      workType: "review",
+      workItemId: idRetry,
+      holderId: "kernel-it-2",
+      ttlSeconds: 60,
+    });
+    expect(leaseRetry.acquired).toBe(true);
+    if (!leaseRetry.acquired) return;
+
+    try {
+      let produceCalls = 0;
+      const fp = canonicalInputFingerprint({ id: idRetry, headSha: head2 });
+      await expect(
+        runPhasedExecutor({
+          pool,
+          workItemId: idRetry,
+          artifactKind: "review_summary",
+          headSha: head2,
+          inputFingerprint: fp,
+          fence: fenceForEpoch(leaseRetry.leaseEpoch),
+          verdictProjectionKind: "review_verdict",
+          decode: decodeBody,
+          produce: async () => {
+            produceCalls += 1;
+            return {
+              kind: "output",
+              output: { body: "durable review" },
+              verdictProjection: {
+                projectionKind: "review_verdict",
+                resourceKey: rkRetry,
+                reviewLens: "review",
+                headSha: head2,
+                payload: {
+                  schemaVersion: 1,
+                  kind: "review_verdict",
+                  headSha: head2,
+                  reviewLens: "review",
+                  outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+                  commitStatusEnabled: false,
+                },
+              },
+            };
+          },
+          project: async () => {
+            throw new Error("transient github error");
+          },
+        }),
+      ).rejects.toThrow("transient github error");
+
+      const firstArtifact = await getWorkOutputArtifact(pool, {
+        workItemId: idRetry,
+        artifactKind: "review_summary",
+        fence: fenceForEpoch(leaseRetry.leaseEpoch),
+      });
+      expect(firstArtifact?.attemptCount).toBe(1);
+
+      const meta = await runPhasedExecutor({
+        pool,
+        workItemId: idRetry,
+        artifactKind: "review_summary",
+        headSha: head2,
+        inputFingerprint: fp,
+        fence: fenceForEpoch(leaseRetry.leaseEpoch),
+        verdictProjectionKind: "review_verdict",
+        decode: decodeBody,
+        produce: async () => {
+          produceCalls += 1;
+          return { kind: "output", output: { body: "should not rerun" } };
+        },
+        project: async (_output, projectMeta) => projectMeta,
+      });
+      expect(produceCalls).toBe(1);
+      expect(meta.fromArtifact).toBe(true);
+      expect(meta.publicationAttempt).toBe(2);
+
+      await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [idRetry]);
+      const stranded = await listStrandedPendingVerdictProjections(pool, { limit: 20 });
+      expect(stranded.some((row) => row.workItemId === idRetry)).toBe(true);
+
+      const { surface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 102 },
+        { headSha: head2 },
+      );
+      const recovered = await recoverStrandedVerdictProjections({
+        cfg,
+        pool,
+        createPrSurface: async () => surface,
+      });
+      expect(recovered.projected).toBeGreaterThanOrEqual(1);
+      const afterRecovery = await getVerdictProjectionForRecovery(pool, {
+        workItemId: idRetry,
+        projectionKind: "review_verdict",
+      });
+      expect(afterRecovery?.verdictStatus).toBe("projected");
+    } finally {
+      await cleanupWorkItem(idRetry, rkRetry);
     }
   });
 });

@@ -90,11 +90,12 @@ export async function saveWorkOutputArtifact(
     readonly headSha: string;
     readonly inputFingerprint: string;
     readonly payload: Record<string, unknown>;
+    readonly preEncodedEnvelope?: string;
     readonly fence: WriteFence;
     readonly attemptCount: number;
   },
 ): Promise<WorkOutputArtifactRow | null> {
-  const envelope = JSON.stringify(redactArtifactValue(params.payload));
+  const envelope = params.preEncodedEnvelope ?? JSON.stringify(redactArtifactValue(params.payload));
   const encodedBytes = Buffer.byteLength(envelope, "utf8");
   if (encodedBytes > WORK_OUTPUT_ARTIFACT_MAX_BYTES) {
     logWarn("work_output_artifact_oversized", {
@@ -266,4 +267,54 @@ export async function deleteWorkOutputArtifact(
     },
   );
   return deleted;
+}
+
+export async function incrementWorkOutputArtifactAttempt(
+  client: Pool | PoolClient,
+  params: {
+    readonly workItemId: string;
+    readonly artifactKind: WorkOutputArtifactKind;
+    readonly fence: WriteFence;
+  },
+): Promise<number | null> {
+  const leaseEpoch = leaseEpochOf(params.fence);
+  const row = await fencedWrite(
+    client,
+    params.workItemId,
+    params.fence,
+    { before: true },
+    async () => {
+      if (leaseEpoch != null) {
+        return queryOne<{ attempt_count: number }>(
+          client,
+          `UPDATE work_output_artifacts
+              SET attempt_count = attempt_count + 1,
+                  updated_at = now()
+            WHERE work_item_id = $1
+              AND artifact_kind = $2
+              AND (lease_epoch IS NULL OR lease_epoch <= $3)
+              AND EXISTS (
+                SELECT 1
+                  FROM pr_actor_leases l
+                 WHERE l.work_item_id = $1
+                   AND l.lease_epoch = $3
+                   AND l.expires_at > now()
+              )
+            RETURNING attempt_count`,
+          [params.workItemId, params.artifactKind, leaseEpoch],
+        );
+      }
+      return queryOne<{ attempt_count: number }>(
+        client,
+        `UPDATE work_output_artifacts
+            SET attempt_count = attempt_count + 1,
+                updated_at = now()
+          WHERE work_item_id = $1
+            AND artifact_kind = $2
+          RETURNING attempt_count`,
+        [params.workItemId, params.artifactKind],
+      );
+    },
+  );
+  return row ? row.attempt_count : null;
 }

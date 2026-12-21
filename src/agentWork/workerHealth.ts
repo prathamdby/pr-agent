@@ -63,6 +63,7 @@ import {
   transitionCancelRequestedLostRunning,
   transitionCancelRequestedStaleQueued,
 } from "./workItemStateRepository.ts";
+import { recoverStrandedVerdictProjections } from "./verdictProjector.ts";
 import type { WorkType } from "./types.ts";
 
 export const WORKER_CONSUMER_QUEUES = [
@@ -839,6 +840,84 @@ export async function reconcileLostRunningWork(params: {
       });
     }
   }
+
+  try {
+    await reconcileStrandedVerdictProjections({
+      cfg: params.cfg,
+      pool: params.pool,
+    });
+  } catch (error) {
+    logWarn("stranded_verdict_projections_sweep_failed", {
+      message: errorMessage(error),
+    });
+  }
+}
+
+export async function reconcileStrandedVerdictProjections(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly limit?: number;
+  readonly minAgeSeconds?: number;
+}) {
+  return recoverStrandedVerdictProjections({
+    cfg: params.cfg,
+    pool: params.pool,
+    limit: params.limit,
+    minAgeSeconds: params.minAgeSeconds,
+    createPrSurface: async (core) => {
+      const saved = await loadGithubCapabilityObservation(params.pool, core);
+      const available = availableInstallationCapabilities({
+        appId: params.cfg.github.appId,
+        installationId: core.installationId,
+        owner: core.owner,
+        repo: core.repo,
+      });
+      const unknown = unknownInstallationCapabilities(
+        available.scope,
+        String(saved?.generation ?? 0),
+      );
+      const capabilities = createReviewCapabilityPolicy(
+        saved == null
+          ? available
+          : {
+              ...available,
+              generation: String(saved.generation),
+              availability: { ...unknown.availability, ...saved.capabilities },
+            },
+        saved == null
+          ? undefined
+          : async (operation) => {
+              await recordGithubCapabilityDenial(params.pool, {
+                installationId: core.installationId,
+                owner: core.owner,
+                repo: core.repo,
+                generation: saved.generation,
+                operation,
+              });
+            },
+      );
+      if (
+        capabilities.access("checksWrite") !== "available" &&
+        capabilities.access("statusesWrite") !== "available"
+      ) {
+        return null;
+      }
+      const installation = await productionInstallationSurface.token(
+        params.cfg,
+        core.installationId,
+      );
+      return productionInstallationSurface.create({
+        cfg: params.cfg,
+        installationId: core.installationId,
+        owner: core.owner,
+        repo: core.repo,
+        prNumber: core.prNumber,
+        installation,
+        capabilities,
+        mutationBoundary: unfencedSurface(),
+      });
+    },
+  });
 }
 
 async function finishCancelRequestedQueuedWork(pool: Pool) {

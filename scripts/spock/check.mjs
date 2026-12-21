@@ -344,6 +344,31 @@ function checkAnchors() {
     "cleanupWorkOutputArtifactBestEffort(",
   ]);
 
+  const kernelSrc = readRepo("src/agentWork/executorKernel.ts");
+  const runKernel = sliceExport(kernelSrc, "export async function runPhasedExecutor");
+  requireOrder("runPhasedExecutor", runKernel, [
+    "artifactStore.getWorkOutputArtifact(",
+    "decodeCanonicalArtifact(",
+    "params.produce()",
+    "lockLease(client, params.workItemId, params.fence.epoch)",
+    "artifactStore.saveWorkOutputArtifact(",
+    "verdictStore.upsertVerdictProjection(",
+    "artifactStore.incrementWorkOutputArtifactAttempt(",
+    "params.project(",
+    "cleanupWorkOutputArtifactBestEffort(",
+  ]);
+  const verdictRepoSrc = readRepo("src/agentWork/verdictProjectionRepository.ts");
+  const upsertVerdict = sliceExport(
+    verdictRepoSrc,
+    "export async function upsertVerdictProjection",
+  );
+  requireIncludes("upsertVerdictProjection", upsertVerdict, "fencedWrite(");
+  requireIncludes(
+    "upsertVerdictProjection",
+    upsertVerdict,
+    "verdict_projections.lease_epoch <= EXCLUDED.lease_epoch",
+  );
+
   const ci = readRepo("src/review/ci.ts");
   const classify = sliceExport(ci, "export function classifySnapshot");
   requireOrder("classifySnapshot", classify, [
