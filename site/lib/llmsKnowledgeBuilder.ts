@@ -523,7 +523,7 @@ export function buildLlmsTxt(chunks: readonly KnowledgeChunk[]) {
       "",
       "The repository docs are written for the person who installs and runs PR Agent. This file is the same facts for an agent.",
       "The human landing page is sparse by design. This file is the full offering layer.",
-      "The landing page ships prerendered static HTML for every public route. The header, hero, footer, and scroll bar hydrate on load; sections below the fold stay static HTML and load their client chunks when they approach the viewport or receive an interaction, replaying interactions made before a chunk arrives. Client navigation preloads routes on hover, focus, or touch. The insights script starts after the window load event, and sampled web-vitals analytics waits for an interaction or 2.5 seconds after load.",
+      "The landing page ships prerendered static HTML for every public route. The header, hero, footer, and scroll bar hydrate on load; sections below the fold stay static HTML islands powered by native controls and document-delegated progressive enhancements, with bounded viewport and link prefetch for client chunks. Client navigation preloads routes on hover, focus, or touch. The insights script starts after the window load event, and sampled web-vitals analytics waits for an interaction or 2.5 seconds after load.",
       "Read `When to use PR Agent` first if you are deciding whether to bring PR Agent up at all.",
       "Queryable knowledge: GET /llms?query=your_question (plain text) or GET /llms/json?query=your_question (JSON).",
       "Broad queries such as all or everything return this whole file. Specific queries return matching sections.",

@@ -139,20 +139,6 @@ const styles = stylex.create({
       "@media (min-width: 64rem)": "var(--spacing-inset-xl)",
     },
   },
-  panelIn: {
-    animationName: {
-      "@media (prefers-reduced-motion: no-preference)": "panel-in",
-    },
-    animationDuration: {
-      "@media (prefers-reduced-motion: no-preference)": "200ms",
-    },
-    animationTimingFunction: {
-      "@media (prefers-reduced-motion: no-preference)": "var(--ease-out-quart)",
-    },
-    animationFillMode: {
-      "@media (prefers-reduced-motion: no-preference)": "both",
-    },
-  },
   command: {
     display: "inline-flex",
     width: "fit-content",
@@ -296,7 +282,7 @@ export function UseCases() {
             data-case={item.kind}
             className={cx("tabs-panel", sx(styles.panel))}
           >
-            <div className={sx(styles.copy, styles.panelIn)}>
+            <div className={sx(styles.copy)}>
               <code className={sx(styles.command)}>{item.command}</code>
               <h3 className={sx(styles.title)}>{item.title}</h3>
               <p className={sx(styles.description)}>{item.description}</p>

@@ -70,16 +70,29 @@ function onTruncateLeave(event: Event) {
   node.removeAttribute("title");
 }
 
-function onTabsKeyDown(event: KeyboardEvent) {
-  if (event.key !== "Home" && event.key !== "End") {
+function onTabsPointerDown(event: PointerEvent) {
+  const target = event.target;
+  if (!(target instanceof Element)) {
     return;
   }
+  const tab = target.closest(".tabs-tab");
+  const shell = tab?.closest<HTMLElement>(".tabs-shell");
+  if (shell !== null && shell !== undefined) {
+    shell.dataset.panelMotion = "pointer";
+  }
+}
+
+function onTabsKeyDown(event: KeyboardEvent) {
   const target = event.target;
   if (!(target instanceof HTMLInputElement) || !target.classList.contains("tabs-radio")) {
     return;
   }
-  const shell = target.closest(".tabs-shell");
+  const shell = target.closest<HTMLElement>(".tabs-shell");
   if (shell === null) {
+    return;
+  }
+  delete shell.dataset.panelMotion;
+  if (event.key !== "Home" && event.key !== "End") {
     return;
   }
   const radios = [...shell.querySelectorAll<HTMLInputElement>("input.tabs-radio")];
@@ -119,6 +132,7 @@ export function attachProgressiveEnhancements(doc: Document = document): () => v
   };
 
   doc.addEventListener("click", onClick);
+  doc.addEventListener("pointerdown", onTabsPointerDown);
   doc.addEventListener("pointerover", onTruncateEnter);
   doc.addEventListener("pointerout", onTruncateLeave);
   doc.addEventListener("focusin", onTruncateEnter);
@@ -129,6 +143,7 @@ export function attachProgressiveEnhancements(doc: Document = document): () => v
 
   return () => {
     doc.removeEventListener("click", onClick);
+    doc.removeEventListener("pointerdown", onTabsPointerDown);
     doc.removeEventListener("pointerover", onTruncateEnter);
     doc.removeEventListener("pointerout", onTruncateLeave);
     doc.removeEventListener("focusin", onTruncateEnter);

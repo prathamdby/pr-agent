@@ -251,7 +251,7 @@ describe("prerendered hydration", () => {
     }
   }, 60_000);
 
-  it("switches native controls before chunk load, preserves selection across mount, and starts analytics on interaction", async () => {
+  it("handles native controls, copy reset, tab keys, truncation tooltips, scrollbars, and analytics on interaction", async () => {
     const { server, origin } = await startStaticServer();
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
@@ -346,6 +346,107 @@ describe("prerendered hydration", () => {
       expect(afterMount).toEqual({ checked: true, display: "grid" });
       expect(exampleChunkRequests).toHaveLength(1);
 
+      await page.locator('label[for="use-cases-radio-describe"]').click();
+      const pointerMotion = await page.evaluate(
+        () => document.querySelector<HTMLElement>(".tabs-shell")?.dataset.panelMotion ?? null,
+      );
+      expect(pointerMotion).toBe("pointer");
+
+      await page.locator("#use-cases-radio-review").focus();
+      await page.keyboard.press("End");
+      const afterEnd = await page.evaluate(() => ({
+        motion: document.querySelector<HTMLElement>(".tabs-shell")?.dataset.panelMotion ?? null,
+        activeId: document.activeElement?.id ?? "",
+        triageChecked:
+          document.querySelector<HTMLInputElement>("#use-cases-radio-triage")?.checked ?? false,
+        triageDisplay: getComputedStyle(
+          document.querySelector<HTMLElement>("#use-cases-panel-triage")!,
+        ).display,
+      }));
+      expect(afterEnd).toEqual({
+        motion: null,
+        activeId: "use-cases-radio-triage",
+        triageChecked: true,
+        triageDisplay: "grid",
+      });
+
+      await page.keyboard.press("Home");
+      const afterHome = await page.evaluate(() => ({
+        motion: document.querySelector<HTMLElement>(".tabs-shell")?.dataset.panelMotion ?? null,
+        activeId: document.activeElement?.id ?? "",
+        reviewChecked:
+          document.querySelector<HTMLInputElement>("#use-cases-radio-review")?.checked ?? false,
+        reviewDisplay: getComputedStyle(
+          document.querySelector<HTMLElement>("#use-cases-panel-review")!,
+        ).display,
+      }));
+      expect(afterHome).toEqual({
+        motion: null,
+        activeId: "use-cases-radio-review",
+        reviewChecked: true,
+        reviewDisplay: "grid",
+      });
+
+      const truncatedResult = await page.evaluate(() => {
+        const nodes = [...document.querySelectorAll<HTMLElement>("[data-truncated-text]")];
+        const clipped = nodes.find((node) => node.scrollWidth > node.clientWidth) ?? null;
+        const unclipped = nodes.find((node) => node.scrollWidth <= node.clientWidth) ?? null;
+        if (clipped === null || unclipped === null) {
+          return {
+            foundClipped: clipped !== null,
+            foundUnclipped: unclipped !== null,
+          };
+        }
+        const expectedTitle = (clipped.textContent ?? "").replace(/\s+/g, " ").trim();
+        clipped.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+        const onPointerOver = clipped.getAttribute("title");
+        clipped.dispatchEvent(new PointerEvent("pointerout", { bubbles: true }));
+        const onPointerOut = clipped.getAttribute("title");
+        clipped.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+        const onFocusIn = clipped.getAttribute("title");
+        clipped.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+        const onFocusOut = clipped.getAttribute("title");
+        unclipped.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+        const unclippedTitle = unclipped.getAttribute("title");
+        return {
+          foundClipped: true,
+          foundUnclipped: true,
+          expectedTitle,
+          onPointerOver,
+          onPointerOut,
+          onFocusIn,
+          onFocusOut,
+          unclippedTitle,
+        };
+      });
+      expect(truncatedResult.foundClipped).toBe(true);
+      expect(truncatedResult.foundUnclipped).toBe(true);
+      expect(truncatedResult.onPointerOver).toBe(truncatedResult.expectedTitle);
+      expect(truncatedResult.onPointerOut).toBeNull();
+      expect(truncatedResult.onFocusIn).toBe(truncatedResult.expectedTitle);
+      expect(truncatedResult.onFocusOut).toBeNull();
+      expect(truncatedResult.unclippedTitle).toBeNull();
+
+      await page.waitForFunction(
+        () => {
+          const area = [...document.querySelectorAll<HTMLElement>("[data-scroll-area]")].find(
+            (candidate) => {
+              const viewport = candidate.querySelector<HTMLElement>(".scroll-area-viewport");
+              return viewport !== null && viewport.scrollWidth > viewport.clientWidth;
+            },
+          );
+          const bar = area?.querySelector<HTMLElement>(".scroll-bar") ?? null;
+          const thumb = area?.querySelector<HTMLElement>(".scroll-bar-thumb") ?? null;
+          return (
+            bar?.dataset.overflow === "true" &&
+            thumb !== null &&
+            thumb.getBoundingClientRect().width > 0
+          );
+        },
+        undefined,
+        { timeout: 5_000 },
+      );
+
       await page.locator("#usage button[data-copy-text]").first().click();
       await page.waitForFunction(
         () =>
@@ -354,6 +455,50 @@ describe("prerendered hydration", () => {
         undefined,
         { timeout: 5_000 },
       );
+      const copiedState = await page.evaluate(() => {
+        const button = document.querySelector<HTMLButtonElement>("#usage button[data-copy-text]");
+        return {
+          copied: button?.dataset.copied ?? null,
+          idleShown:
+            button?.querySelector('[data-copy-icon="idle"]')?.getAttribute("data-shown") ?? null,
+          doneShown:
+            button?.querySelector('[data-copy-icon="done"]')?.getAttribute("data-shown") ?? null,
+          statusRole: button?.nextElementSibling?.getAttribute("role") ?? null,
+          statusText: button?.nextElementSibling?.textContent ?? null,
+        };
+      });
+      expect(copiedState).toEqual({
+        copied: "true",
+        idleShown: "false",
+        doneShown: "true",
+        statusRole: "status",
+        statusText: "Copied to clipboard",
+      });
+
+      await page.waitForFunction(
+        () =>
+          document.querySelector<HTMLButtonElement>("#usage button[data-copy-text]")?.dataset
+            .copied === "false",
+        undefined,
+        { timeout: 5_000 },
+      );
+      const resetState = await page.evaluate(() => {
+        const button = document.querySelector<HTMLButtonElement>("#usage button[data-copy-text]");
+        return {
+          copied: button?.dataset.copied ?? null,
+          idleShown:
+            button?.querySelector('[data-copy-icon="idle"]')?.getAttribute("data-shown") ?? null,
+          doneShown:
+            button?.querySelector('[data-copy-icon="done"]')?.getAttribute("data-shown") ?? null,
+          statusText: button?.nextElementSibling?.textContent ?? null,
+        };
+      });
+      expect(resetState).toEqual({
+        copied: "false",
+        idleShown: "true",
+        doneShown: "false",
+        statusText: "",
+      });
       expect(errors).toHaveLength(0);
       await context.close();
     } finally {
@@ -488,9 +633,31 @@ describe("prerendered hydration", () => {
       expect(notFound.canonical).toBeNull();
       expect(notFound.ogUrl).toBeNull();
 
-      await page.getByRole("link", { name: /PR Agent home/i }).click();
+      let abortedUseCasesOnce = false;
+      await page.route("**/assets/use-cases-*.js", (route) => {
+        if (!abortedUseCasesOnce) {
+          abortedUseCasesOnce = true;
+          return route.abort();
+        }
+        return route.continue();
+      });
+
+      const homeLink = page.getByRole("link", { name: /PR Agent home/i });
+      const failedHoverPrefetch = page.waitForEvent("requestfailed", (request) =>
+        /\/assets\/use-cases-[^/]+\.js$/.test(request.url()),
+      );
+      await homeLink.hover();
+      await failedHoverPrefetch;
+      expect(abortedUseCasesOnce).toBe(true);
+
+      await homeLink.click();
       await page.waitForURL(`${origin}/`, { timeout: 30_000 });
       await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      await page.waitForSelector("#use-cases-radio-review", { state: "attached", timeout: 30_000 });
+      await page.waitForSelector("#usage [data-scroll-area]", {
+        state: "visible",
+        timeout: 30_000,
+      });
       await page.waitForFunction(
         (expected) =>
           document.querySelector('meta[name="robots"]')?.getAttribute("content") ===
@@ -502,9 +669,14 @@ describe("prerendered hydration", () => {
         home,
         { timeout: 30_000 },
       );
+      await page.unroute("**/assets/use-cases-*.js");
       expect(await head()).toEqual(home);
       expect(pageErrors).toHaveLength(0);
-      expect(consoleErrors).toHaveLength(0);
+      expect(
+        consoleErrors.filter(
+          (entry) => !(entry.includes("assets/use-cases-") && entry.includes("ERR_FAILED")),
+        ),
+      ).toHaveLength(0);
       await context.close();
     } finally {
       await browser?.close();

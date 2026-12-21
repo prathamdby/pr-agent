@@ -104,8 +104,8 @@ function ClientIsland({
       return undefined;
     }
     let alive = true;
-    const mount = () => {
-      void prefetchSection(sectionId)
+    const mount = (force = false) => {
+      void prefetchSection(sectionId, force ? { force: true } : undefined)
         .then((mod) => {
           if (!alive) {
             return;
@@ -124,11 +124,11 @@ function ClientIsland({
         .catch(() => {});
     };
     if (html === "" || isSectionOpen(sectionId)) {
-      mount();
+      mount(html === "");
     }
     const unsubscribe = onSectionPrefetch((opened) => {
       if (opened === sectionId) {
-        mount();
+        mount(false);
       }
     });
     return () => {

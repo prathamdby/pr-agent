@@ -280,6 +280,7 @@ describe("site dev server", () => {
           failedRequests.push(`${response.status()} ${response.url()}`);
         }
       });
+      const islandsGate = Promise.withResolvers<void>();
       let routeQueue = Promise.resolve();
       await page.route(`${origin}/**`, (route) => {
         const url = route.request().url();
@@ -296,6 +297,12 @@ describe("site dev server", () => {
         const type = route.request().resourceType();
         if (type !== "script" && type !== "stylesheet") {
           return route.continue();
+        }
+        if (url.includes("/components/use-cases.tsx") || url.includes("/components/faq.tsx")) {
+          return islandsGate.promise.then(async () => {
+            const response = await route.fetch();
+            await route.fulfill({ response });
+          });
         }
         const request = routeQueue.then(async () => {
           const response = await route.fetch();
@@ -363,6 +370,153 @@ describe("site dev server", () => {
         expect(rendered.headerWrapPosition).toBe("sticky");
         expect(rendered.dateModified).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
         expect(Number.isNaN(Date.parse(rendered.dateModified))).toBe(false);
+        // Mutate SSR native controls before below-the-fold islands mount in DEV, then verify
+        // ClientIsland actually replaces the DOM and preserves both radio and <details> state.
+        const ssrPrepared = await page.evaluate(() => {
+          const triageRadio = document.querySelector<HTMLInputElement>("#use-cases-radio-triage");
+          const faqDetail =
+            document.querySelectorAll<HTMLDetailsElement>("#faq details.disclosure")[1];
+          if (triageRadio === null || faqDetail === undefined) {
+            return false;
+          }
+          triageRadio.checked = true;
+          faqDetail.open = true;
+          Reflect.set(window, "__ssrTriageRadio", triageRadio);
+          Reflect.set(window, "__ssrFaqDetail", faqDetail);
+          return true;
+        });
+        expect(ssrPrepared).toBe(true);
+
+        await page.waitForFunction(
+          () =>
+            document.querySelector("#examples")?.getAttribute("data-section-chunk") === "examples",
+          undefined,
+          { timeout: 30_000 },
+        );
+        await page.evaluate(() => {
+          document.querySelector("#examples")?.scrollIntoView({ block: "center" });
+        });
+        islandsGate.resolve();
+        await page.waitForFunction(
+          () => {
+            const current = document.querySelector<HTMLInputElement>("#use-cases-radio-triage");
+            return current !== null && current !== Reflect.get(window, "__ssrTriageRadio");
+          },
+          undefined,
+          { timeout: 30_000 },
+        );
+        await page.evaluate(() => {
+          document.querySelector("#faq")?.scrollIntoView({ block: "center" });
+        });
+        await page.waitForFunction(
+          () => {
+            const current =
+              document.querySelectorAll<HTMLDetailsElement>("#faq details.disclosure")[1] ?? null;
+            return current !== null && current !== Reflect.get(window, "__ssrFaqDetail");
+          },
+          undefined,
+          { timeout: 30_000 },
+        );
+        const preservedAcrossMount = await page.evaluate(() => ({
+          triageChecked:
+            document.querySelector<HTMLInputElement>("#use-cases-radio-triage")?.checked ?? false,
+          faqOpen:
+            document.querySelectorAll<HTMLDetailsElement>("#faq details.disclosure")[1]?.open ??
+            false,
+        }));
+        expect(preservedAcrossMount).toEqual({ triageChecked: true, faqOpen: true });
+
+        // Exercise scroll-bar-manager element registration, duplicate no-op guard, and cleanup.
+        const scrollHelpers = await page.evaluate(async (modulePath: string) => {
+          const loaded: unknown = await import(modulePath);
+          if (typeof loaded !== "object" || loaded === null) {
+            throw new Error("scroll-bar-manager module did not load");
+          }
+          const register = Reflect.get(loaded, "registerScrollAreaElement");
+          const cleanupIn = Reflect.get(loaded, "cleanupScrollAreasIn");
+          const enhance = Reflect.get(loaded, "enhanceScrollAreas");
+          if (
+            typeof register !== "function" ||
+            typeof cleanupIn !== "function" ||
+            typeof enhance !== "function"
+          ) {
+            throw new Error("Missing scroll-bar-manager exports");
+          }
+          const registerScrollAreaElement = (container: HTMLElement): (() => void) => {
+            const result: unknown = register(container);
+            return typeof result === "function" ? () => void result() : () => {};
+          };
+          const cleanupScrollAreasIn = (root: ParentNode) => {
+            cleanupIn(root);
+          };
+          const enhanceScrollAreas = (root: ParentNode): (() => void) => {
+            const result: unknown = enhance(root);
+            return typeof result === "function" ? () => void result() : () => {};
+          };
+
+          const incomplete = document.createElement("div");
+          incomplete.dataset.scrollArea = "x";
+          const noopIncomplete = registerScrollAreaElement(incomplete);
+          noopIncomplete();
+
+          const host = document.createElement("div");
+          host.style.position = "fixed";
+          host.style.top = "0";
+          host.style.left = "0";
+          host.style.width = "160px";
+          const area = document.createElement("div");
+          area.dataset.scrollArea = "x";
+          const viewport = document.createElement("div");
+          viewport.className = "scroll-area-viewport";
+          viewport.style.width = "160px";
+          viewport.style.overflowX = "auto";
+          const wide = document.createElement("div");
+          wide.style.width = "640px";
+          wide.style.height = "20px";
+          viewport.append(wide);
+          const bar = document.createElement("div");
+          bar.className = "scroll-bar";
+          bar.style.width = "160px";
+          bar.style.height = "6px";
+          const thumb = document.createElement("div");
+          thumb.className = "scroll-bar-thumb";
+          bar.append(thumb);
+          area.append(viewport, bar);
+          host.append(area);
+          document.body.append(host);
+
+          const cleanupFirst = registerScrollAreaElement(area);
+          const cleanupDuplicate = registerScrollAreaElement(area);
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+          );
+          const widthAfterRegister = thumb.getBoundingClientRect().width;
+          // Duplicate registration returns a no-op cleanup and must not tear down the active entry.
+          cleanupDuplicate();
+          viewport.scrollLeft = 100;
+          viewport.dispatchEvent(new Event("scroll"));
+          await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+          const activeAfterDuplicateCleanup = thumb.getBoundingClientRect().width > 0;
+
+          cleanupScrollAreasIn(host);
+          const cleanupEnhanced = enhanceScrollAreas(host);
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+          );
+          const widthAfterReenhance = thumb.getBoundingClientRect().width;
+          cleanupEnhanced();
+          cleanupFirst();
+          host.remove();
+          return {
+            widthAfterRegister,
+            activeAfterDuplicateCleanup,
+            widthAfterReenhance,
+          };
+        }, "/lib/scroll-bar-manager.ts");
+        expect(scrollHelpers.widthAfterRegister).toBeGreaterThan(0);
+        expect(scrollHelpers.activeAfterDuplicateCleanup).toBe(true);
+        expect(scrollHelpers.widthAfterReenhance).toBeGreaterThan(0);
+
         await page.waitForLoadState("networkidle");
         expect(pageErrors).toHaveLength(0);
         expect(consoleErrors).toHaveLength(0);

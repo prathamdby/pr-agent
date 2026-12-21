@@ -52,12 +52,15 @@ export function createSectionChunkController(loaders: LoaderMap) {
     };
   };
 
-  const prefetchSection = (id: SectionId): Promise<unknown> => {
+  const prefetchSection = (
+    id: SectionId,
+    options?: { readonly force?: boolean },
+  ): Promise<unknown> => {
     const current = getSectionStatus(id);
     if (current === "ready") {
       return Promise.resolve(modules.get(id));
     }
-    if (current === "failed") {
+    if (current === "failed" && options?.force !== true) {
       return Promise.reject(new Error(`Section chunk "${id}" already failed to load`));
     }
     const existing = inflight.get(id);

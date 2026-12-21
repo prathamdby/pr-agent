@@ -106,6 +106,32 @@ describe("section chunk controller", () => {
     expect(counts.examples).toBe(1);
   });
 
+  it("allows forced retry after a failed speculative prefetch and caches the loaded module", async () => {
+    let shouldFail = true;
+    const recoveredMod = { UseCases: () => null };
+    const { counts, loaders } = makeLoaders({
+      examples: () =>
+        shouldFail ? Promise.reject(new Error("transient offline")) : Promise.resolve(recoveredMod),
+    });
+    const controller = createSectionChunkController(loaders);
+
+    await expectRejection(controller.prefetchSection("examples"));
+    expect(controller.getSectionStatus("examples")).toBe("failed");
+    expect(counts.examples).toBe(1);
+
+    await expectRejection(controller.prefetchSection("examples"));
+    expect(counts.examples).toBe(1);
+
+    shouldFail = false;
+    const loaded = await controller.prefetchSection("examples", { force: true });
+    expect(loaded).toBe(recoveredMod);
+    expect(controller.getSectionStatus("examples")).toBe("ready");
+    expect(counts.examples).toBe(2);
+
+    expect(await controller.prefetchSection("examples")).toBe(recoveredMod);
+    expect(counts.examples).toBe(2);
+  });
+
   it("prefetches all sections without unhandled rejections when one fails", async () => {
     const { counts, loaders } = makeLoaders({
       faq: () => Promise.reject(new Error("offline")),

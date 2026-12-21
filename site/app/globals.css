@@ -1212,6 +1212,12 @@
     border-radius: calc(var(--tabs-radius) - var(--tabs-pad) - var(--tabs-panel-pad));
   }
 
+  @media (prefers-reduced-motion: no-preference) {
+    .tabs-shell[data-panel-motion="pointer"] .tabs-panel > :first-child {
+      animation: var(--animate-panel-in);
+    }
+  }
+
   /* Native disclosure with the marker removed so the icon on the right can carry the state. */
   .disclosure > summary {
     list-style: none;
