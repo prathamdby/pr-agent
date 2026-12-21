@@ -1261,6 +1261,70 @@ describe("createPiSession terminal provider outcomes", () => {
     });
   });
 
+  it("blocks late beforeToolCall invocations after send timeout or session disposal", async () => {
+    type BeforeToolCallFn = (input: {
+      assistantMessage: unknown;
+      toolCall: { id: string; name: string; arguments: Record<string, unknown> };
+      args: Record<string, unknown>;
+      context: unknown;
+    }) => Promise<{ block?: boolean; terminate?: boolean } | undefined>;
+    let capturedBeforeToolCall: BeforeToolCallFn | undefined;
+    let capturedContext: unknown;
+    let started: (() => void) | undefined;
+    let startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    runAgentLoop.mockImplementation(
+      async (_prompts, context, config, _emit, signal?: AbortSignal) => {
+        capturedBeforeToolCall = (config as { beforeToolCall: BeforeToolCallFn }).beforeToolCall;
+        capturedContext = context;
+        started?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return [];
+      },
+    );
+
+    const session = await createPiRunnerSession({
+      cfg,
+      systemPrompt: "sys",
+      tools: [],
+      executors: {},
+    });
+    await expect(
+      session.send("timeout-send", { ...ASK_SEND_OPTS, deadlineMs: 15 }),
+    ).rejects.toMatchObject({ code: "pi.prompt_idle_timeout" });
+    const toolAssistant = makeAssistant("", {
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "late_1", name: "readFile", arguments: {} }],
+    });
+    await expect(
+      capturedBeforeToolCall?.({
+        assistantMessage: toolAssistant,
+        toolCall: { id: "late_1", name: "readFile", arguments: {} },
+        args: {},
+        context: capturedContext,
+      }),
+    ).resolves.toMatchObject({ block: true, terminate: true });
+
+    startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = session.send("dispose-send", ASK_SEND_OPTS);
+    await startedPromise;
+    await session.dispose();
+    await expect(pending).rejects.toMatchObject({ code: "runtime.session_disposed" });
+    await expect(
+      capturedBeforeToolCall?.({
+        assistantMessage: toolAssistant,
+        toolCall: { id: "late_2", name: "readFile", arguments: {} },
+        args: {},
+        context: capturedContext,
+      }),
+    ).resolves.toMatchObject({ block: true, terminate: true });
+  });
+
   it("discards working history on host cancellation without affecting later sends", async () => {
     let call = 0;
     const seenMessages: Array<Array<{ role: string; content: unknown }>> = [];
@@ -2804,6 +2868,69 @@ describe("Pi 1.0 compatibility", () => {
       await session.dispose();
     } finally {
       await window.close();
+    }
+
+    const followUpEvents: Array<{ kind: string; reason?: string }> = [];
+    const persistedWindow = await startLoopback((_request, response, index) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (index === 1) {
+        response.end(openAiTools([{ id: "call_keep", name: "listChangedFiles", arguments: "{}" }]));
+        return;
+      }
+      if (index === 0) {
+        response.end(openAiText("prefix-acked"));
+        return;
+      }
+      if (index === 2) {
+        response.end(openAiText("summary text"));
+        return;
+      }
+      if (index === 3) {
+        response.end(openAiText("after-compact-final-reply"));
+        return;
+      }
+      response.end(openAiText("third-send-reply"));
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${persistedWindow.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model", contextWindow: 17_000, maxTokens: 4_096 }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [objectTool("listChangedFiles", "list")],
+        executors: {
+          listChangedFiles: async () => ({ note: TOOL_MARKER }),
+        },
+        eventSink: (event) => followUpEvents.push(event),
+      });
+      await session.send("prefix", ASK_SEND_OPTS);
+      const largeMarker = "LARGE_PROMPT_MARKER_";
+      const compactedResult = await session.send(
+        `${largeMarker}${"x".repeat(85_000)}`,
+        ASK_SEND_OPTS,
+      );
+      expect(compactedResult.text).toBe("after-compact-final-reply");
+      expect(
+        followUpEvents.some((event) => event.kind === "compaction" && event.reason === "window"),
+      ).toBe(true);
+      const requestCountBeforeThird = persistedWindow.requests.length;
+      const thirdResult = await session.send("third-send-prompt", ASK_SEND_OPTS);
+      expect(thirdResult.text).toBe("third-send-reply");
+      const thirdRequest = persistedWindow.requests[requestCountBeforeThird];
+      expect(thirdRequest).toBeDefined();
+      expect(thirdRequest?.hasSummaryPrefix).toBe(true);
+      expect(thirdRequest?.hasSystemMarker).toBe(true);
+      expect(thirdRequest?.hasToolMarker).toBe(true);
+      expect(thirdRequest?.rawBody).toContain("after-compact-final-reply");
+      expect(thirdRequest?.rawBody).toContain("third-send-prompt");
+      expect(thirdRequest?.rawBody).not.toContain(largeMarker);
+      await session.dispose();
+    } finally {
+      await persistedWindow.close();
     }
 
     const review = await startLoopback((_request, response, index) => {
