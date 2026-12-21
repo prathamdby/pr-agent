@@ -232,7 +232,7 @@ A: On a VPS you control, then put HTTPS in front of the web process. A panel suc
 ## Data privacy
 
 Self-hosted. Postgres, pg-boss, webhook bodies, and work-item state stay on your infrastructure.
-Coalesced CI attribution stays in retained pg-boss job JSON, independently of AGENT_EVENTS_ENABLED. QUEUE_RETENTION_SECONDS defaults to 14 days; QUEUE_DELETE_AFTER_SECONDS defaults to seven days after completion. Job deletion removes this evidence.
+Coalesced CI attribution stays in retained pg-boss job JSON, independently of AGENT_EVENTS_ENABLED. QUEUE_RETENTION_SECONDS defaults to 14 days; QUEUE_DELETE_AFTER_SECONDS defaults to 7 days after completion. Job deletion removes this evidence.
 Duplicate evidence stays local: incoming delivery ID, body fingerprint, and dedupe guard reason, not another body copy. These patterns do not prove malicious intent. WEBHOOK_EVENTS_RETENTION_SECONDS expires it by its own arrival age (30 days by default), independently of accepted events and replay reservations. RETENTION_ENABLED=false leaves it unpurged.
 You own the GitHub App credentials.
 Review, description, ask, triage, verification, and CI-summary text leave your network only when the worker calls your configured provider.

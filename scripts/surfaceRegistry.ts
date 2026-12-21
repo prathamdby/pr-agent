@@ -1,4 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
+  ACK_QUEUE,
+  ASK_QUEUE,
+  CI_PROJECTION_QUEUE,
   COMMAND_FEATURE_MODES,
   DEFAULT_ACK_CONCURRENCY,
   DEFAULT_AGENT_EVENTS_ENABLED,
@@ -67,6 +72,7 @@ import {
   DEFAULT_VERIFICATION_CONCURRENCY,
   DEFAULT_WEBHOOK_EVENTS_RETENTION_SECONDS,
   DESCRIBE_FEATURE_MODES,
+  DESCRIPTION_QUEUE,
   ENV,
   EXTERNAL_ENV,
   GITHUB_AUTHOR_ASSOCIATIONS,
@@ -75,9 +81,13 @@ import {
   REVIEW_CADENCE_MODES,
   REVIEW_CHECK_FAIL_SEVERITIES,
   REVIEW_FEATURE_MODES,
+  RETENTION_QUEUE,
   REVIEW_LABELS_MODES,
+  REVIEW_QUEUE,
   ROLE_VALUES,
+  TRIAGE_QUEUE,
   VERIFICATION_FEATURE_MODES,
+  VERIFICATION_QUEUE,
 } from "../src/settings/index.ts";
 
 export type EnvKey = (typeof ENV)[keyof typeof ENV];
@@ -1061,4 +1071,117 @@ export function formatDocDefault(spec: EnvSurfaceSpec): string {
   }
   const _exhaustive: never = spec.defaultSpec;
   throw new Error(`Unhandled defaultSpec: ${String(_exhaustive)}`);
+}
+
+export const SITE_QUEUE_NAMES = [
+  ACK_QUEUE,
+  CI_PROJECTION_QUEUE,
+  REVIEW_QUEUE,
+  ASK_QUEUE,
+  DESCRIPTION_QUEUE,
+  TRIAGE_QUEUE,
+  VERIFICATION_QUEUE,
+  RETENTION_QUEUE,
+].map((queue) => queue.replace(/^agent-work-/, ""));
+
+export type SiteGeneratedFeatureEntry = {
+  readonly key: FeatureEnvKey;
+  readonly label: string;
+  readonly values: readonly string[];
+  readonly defaultValue: string;
+};
+
+export type SiteGeneratedRegistry = {
+  readonly features: readonly SiteGeneratedFeatureEntry[];
+  readonly defaults: {
+    readonly piProvider: string;
+    readonly piModel: string;
+    readonly slashAllowedAssociations: string;
+    readonly reviewCheckFailSeverity: string;
+    readonly logRedact: boolean;
+    readonly composePort: string;
+    readonly queueRetentionDays: number;
+    readonly queueDeleteAfterDays: number;
+    readonly webhookEventsRetentionDays: number;
+    readonly agentEventsRetentionDays: number;
+  };
+  readonly externalProviderKeys: readonly ExternalEnvKey[];
+  readonly queues: readonly string[];
+  readonly runtime: {
+    readonly nodeRange: string;
+    readonly npmRange: string;
+    readonly pinnedNodeVersion: string;
+    readonly siteBunVersion: string;
+    readonly minReleaseAgeExclusions: readonly string[];
+  };
+};
+
+export function buildSiteRegistryProjection(rootDir: string): SiteGeneratedRegistry {
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8")) as {
+    engines?: { node?: string };
+    devEngines?: { packageManager?: { version?: string } };
+  };
+  const sitePkg = JSON.parse(
+    fs.readFileSync(path.join(rootDir, "site", "package.json"), "utf8"),
+  ) as {
+    packageManager?: string;
+  };
+  const pinnedNodeVersion = fs.readFileSync(path.join(rootDir, ".node-version"), "utf8").trim();
+  const npmrc = fs.readFileSync(path.join(rootDir, ".npmrc"), "utf8");
+  const minReleaseAgeExclusions = npmrc
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("min-release-age-exclude[]="))
+    .map((line) => line.slice("min-release-age-exclude[]=".length));
+
+  const nodeRange = rootPkg.engines?.node;
+  const npmRange = rootPkg.devEngines?.packageManager?.version;
+  const sitePackageManager = sitePkg.packageManager ?? "";
+  const siteBunVersion = sitePackageManager.startsWith("bun@")
+    ? sitePackageManager.slice("bun@".length)
+    : "";
+
+  if (!nodeRange || !npmRange || !pinnedNodeVersion || !siteBunVersion) {
+    throw new Error(
+      "Missing required runtime manifest metadata for site/lib/generatedRegistry.json",
+    );
+  }
+
+  const features: SiteGeneratedFeatureEntry[] = CONFIGURATION_FEATURE_ORDER.map((key) => {
+    const spec = ENV_SURFACES[key];
+    if (spec.defaultSpec.kind !== "value") {
+      throw new Error(`Feature ${key} must have a literal defaultSpec`);
+    }
+    return {
+      key,
+      label: spec.label,
+      values: (spec.allowedValues ?? []).map((value) => String(value)),
+      defaultValue: String(spec.defaultSpec.value),
+    };
+  });
+
+  return {
+    features,
+    defaults: {
+      piProvider: DEFAULT_PI_PROVIDER,
+      piModel: DEFAULT_PI_MODEL,
+      slashAllowedAssociations: DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
+      reviewCheckFailSeverity: DEFAULT_REVIEW_CHECK_FAIL_SEVERITY,
+      logRedact: DEFAULT_LOG_REDACT,
+      composePort: resolveEnvExampleValue(ENV.PORT),
+      queueRetentionDays: DEFAULT_QUEUE_RETENTION_SECONDS / 86_400,
+      queueDeleteAfterDays: DEFAULT_QUEUE_DELETE_AFTER_SECONDS / 86_400,
+      webhookEventsRetentionDays: DEFAULT_WEBHOOK_EVENTS_RETENTION_SECONDS / 86_400,
+      agentEventsRetentionDays: DEFAULT_AGENT_EVENTS_RETENTION_SECONDS / 86_400,
+    },
+    externalProviderKeys: [...EXTERNAL_ENV_ORDER],
+    queues: [...SITE_QUEUE_NAMES],
+    runtime: {
+      nodeRange,
+      npmRange,
+      pinnedNodeVersion,
+      siteBunVersion,
+      minReleaseAgeExclusions,
+    },
+  };
 }

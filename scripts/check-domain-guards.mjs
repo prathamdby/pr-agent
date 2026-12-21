@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ENV } from "../src/settings/envKeys.ts";
+import { KNOWLEDGE_CHUNKS } from "../site/lib/llmsKnowledge.ts";
 import * as ts from "tsrs/unstable/ast";
 import { API } from "tsrs/unstable/sync";
 import {
@@ -924,11 +926,51 @@ function runAllDomainGuards() {
   failures.push(...checkMigrationsGuard());
   failures.push(...checkSourceIndexDdlGuard());
 
-  const envKeys = fs.readFileSync(path.join(ROOT, "src", "settings", "envKeys.ts"), "utf8");
-  const llms = fs.readFileSync(path.join(ROOT, "site", "lib", "llmsKnowledge.ts"), "utf8");
-  for (const match of envKeys.matchAll(/"(FEATURE_[A-Z_]+)"/g)) {
-    if (!llms.includes(match[1])) {
-      fail(`site drift: ${match[1]} missing from site/lib/llmsKnowledge.ts`);
+  const exportedFeatureKeys = Object.values(ENV).filter((key) => key.startsWith("FEATURE_"));
+  const exportedFeatureSet = new Set(exportedFeatureKeys);
+  const registryPath = path.join(ROOT, "site", "lib", "generatedRegistry.json");
+  if (!fs.existsSync(registryPath)) {
+    fail("site drift: site/lib/generatedRegistry.json is missing; run npm run gen:surfaces");
+  } else {
+    const parsedRegistry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    const registryKeys = Array.isArray(parsedRegistry?.features)
+      ? parsedRegistry.features
+          .map((entry) => (typeof entry?.key === "string" ? entry.key : ""))
+          .filter(Boolean)
+      : [];
+    const registrySet = new Set(registryKeys);
+    if (registrySet.size !== registryKeys.length) {
+      fail("site drift: site/lib/generatedRegistry.json contains duplicate feature keys");
+    }
+    for (const key of exportedFeatureKeys) {
+      if (!registrySet.has(key)) {
+        fail(`site drift: ${key} missing from site/lib/generatedRegistry.json`);
+      }
+    }
+    for (const key of registryKeys) {
+      if (!exportedFeatureSet.has(key)) {
+        fail(`site drift: unknown feature ${key} in site/lib/generatedRegistry.json`);
+      }
+    }
+  }
+
+  const featuresChunk = KNOWLEDGE_CHUNKS.find((chunk) => chunk.id === "features");
+  if (!featuresChunk) {
+    fail("site drift: features chunk missing from site/lib/llmsKnowledge.ts");
+  } else {
+    for (const key of exportedFeatureKeys) {
+      if (!new RegExp(`^${key}:`, "m").test(featuresChunk.body)) {
+        fail(
+          `site drift: ${key} missing from rendered features chunk in site/lib/llmsKnowledge.ts`,
+        );
+      }
+    }
+  }
+
+  const committedLlmsTxt = fs.readFileSync(path.join(ROOT, "site", "public", "llms.txt"), "utf8");
+  for (const key of exportedFeatureKeys) {
+    if (!new RegExp(`^${key}:`, "m").test(committedLlmsTxt)) {
+      fail(`site drift: ${key} missing from site/public/llms.txt`);
     }
   }
 

@@ -357,7 +357,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run check:site`                                          | Site check, lint, format check, production build, Bun tests, and design guard                                                        |
 | `npm run check:site-design`                                   | Landing site design-system check against `scripts/baselines/site-design-baseline.json`                                               |
 | `npm run site:generate-og`                                    | Generate landing OG assets                                                                                                           |
-| `npm run gen:surfaces`                                        | Regenerate `.env.example`, `docs/configuration.md` tables, and `docs/features.md` table from `scripts/surfaceRegistry.ts`            |
+| `npm run gen:surfaces`                                        | Regenerate `.env.example`, `docs/configuration.md`, `docs/features.md`, `site/lib/generatedRegistry.json`, `site/public/llms.txt`    |
 | `npm run gen:migration`                                       | Mint `migrations/NNN_<slug>.sql`. Refuses gaps, collisions, and duplicate slugs                                                      |
 | `npm run release:dry-run`                                     | Preview the next automated release version and changelog locally without modifying files                                             |
 

@@ -8,6 +8,7 @@ import {
   llmsClientNudgePlugin,
   llmsTxtBuildPlugin,
   llmsTxtServePlugin,
+  llmsWatchedModules,
 } from "../site/lib/llmsTxtPlugins.ts";
 import { AGENT_RESOURCES, DOC_LINKS } from "../site/lib/agentResources.ts";
 import {
@@ -41,11 +42,14 @@ import { renderSitemapXml } from "../site/lib/discovery.ts";
 import { FETCH_MARKDOWN_LANGUAGES } from "../site/lib/content.ts";
 import {
   FEATURE_KEYS,
+  GENERATED_REGISTRY,
   KNOWLEDGE_CHUNKS,
   LLMS_TXT_TOKEN_ESTIMATE,
   MAX_HITS,
   MAX_QUERY_CHARS,
   answerAgentQuery,
+  buildKnowledgeChunks,
+  buildLlmsTxt,
   llmsNudgeTitle,
   parseAgentQuery,
   renderAnswerJson,
@@ -271,7 +275,43 @@ describe("offering layer documents", () => {
     expect(json.tokenEstimate).toBe(LLMS_TXT_TOKEN_ESTIMATE);
   });
 
-  it("fails the build when committed llms.txt disagrees and does not rewrite it", () => {
+  it("derives llms.txt facts dynamically from the passed registry projection", () => {
+    const customRegistry = {
+      ...GENERATED_REGISTRY,
+      features: [...GENERATED_REGISTRY.features]
+        .toReversed()
+        .map((feature) =>
+          feature.key === "FEATURE_REVIEW"
+            ? { ...feature, values: ["off", "approval", "auto"], defaultValue: "approval" }
+            : feature,
+        ),
+      defaults: {
+        ...GENERATED_REGISTRY.defaults,
+        piProvider: "custom-provider",
+        piModel: "custom-model-v2",
+        composePort: "4040",
+        queueDeleteAfterDays: 14,
+      },
+      externalProviderKeys: ["CUSTOM_API_KEY"],
+      queues: ["custom.queue"],
+      runtime: {
+        ...GENERATED_REGISTRY.runtime,
+        pinnedNodeVersion: "24.99.0",
+        siteBunVersion: "1.9.9",
+      },
+    };
+    const rendered = buildLlmsTxt(buildKnowledgeChunks(customRegistry));
+    expect(rendered).toContain("FEATURE_REVIEW: off | approval | auto. Default approval.");
+    expect(rendered).toContain("custom-provider / custom-model-v2");
+    expect(rendered).toContain("HTTP port is 4040");
+    expect(rendered).toContain("QUEUE_DELETE_AFTER_SECONDS defaults to 14 days after completion");
+    expect(rendered).toContain("CUSTOM_API_KEY");
+    expect(rendered).toContain("custom.queue");
+    expect(rendered).toContain("Node 24.99.0");
+    expect(rendered).toContain("Bun 1.9.9");
+  });
+
+  it("fails the build when committed llms.txt disagrees and does not rewrite it", async () => {
     const writeFileSync = vi.fn();
     const plugin = llmsTxtBuildPlugin({
       readFileSync: (() => "stale") as unknown as typeof fs.readFileSync,
@@ -284,11 +324,11 @@ describe("offering layer documents", () => {
     if (typeof start !== "function") {
       throw new Error("buildStart missing");
     }
-    expect(() => start.call({} as never, {} as never)).toThrow(LLMS_TXT_MISMATCH);
+    await expect(start.call({} as never, {} as never)).rejects.toThrow(LLMS_TXT_MISMATCH);
     expect(writeFileSync).not.toHaveBeenCalled();
   });
 
-  it("accepts a committed llms.txt that matches the renderer", () => {
+  it("accepts a committed llms.txt that matches the renderer", async () => {
     const writeFileSync = vi.fn();
     const plugin = llmsTxtBuildPlugin({
       readFileSync: (() => "fresh") as unknown as typeof fs.readFileSync,
@@ -299,19 +339,27 @@ describe("offering layer documents", () => {
     if (typeof start !== "function") {
       throw new Error("buildStart missing");
     }
-    expect(() => start.call({} as never, {} as never)).not.toThrow();
+    await expect(start.call({} as never, {} as never)).resolves.toBeUndefined();
     expect(writeFileSync).not.toHaveBeenCalled();
   });
 
-  it("rewrites llms.txt in dev and stays off the production build", () => {
+  it("rewrites llms.txt in dev via fresh module reload and stays off production build", async () => {
+    const watchedList = llmsWatchedModules();
+    expect(watchedList.some((file) => file.endsWith("site/lib/generatedRegistry.json"))).toBe(true);
+
     const writes: string[] = [];
+    const invalidated: unknown[] = [];
+    let version = 0;
+    const registryNode = { id: "generatedRegistry.json", importers: new Set<unknown>() };
+    const knowledgeNode = { id: "llmsKnowledge.ts", importers: new Set<unknown>() };
+    registryNode.importers.add(knowledgeNode);
+
     const plugin = llmsTxtServePlugin({
       writeFileSync: (_path, data) => {
         writes.push(
           typeof data === "string" ? data : Buffer.from(data as Uint8Array).toString("utf8"),
         );
       },
-      render: () => "rendered",
     });
     expect(plugin.apply).toBe("serve");
     expect(plugin.buildStart).toBeUndefined();
@@ -321,9 +369,23 @@ describe("offering layer documents", () => {
     }
     const watched: string[] = [];
     const changes: Array<(file: string) => void> = [];
+    const ssrLoadModule = vi.fn(async () => {
+      version += 1;
+      return { renderLlmsTxt: () => `fresh-v${version}` };
+    });
     void configure.call(
       {} as never,
       {
+        moduleGraph: {
+          getModulesByFile(file: string) {
+            if (file.endsWith("generatedRegistry.json")) return new Set([registryNode]);
+            return undefined;
+          },
+          invalidateModule(mod: unknown) {
+            invalidated.push(mod);
+          },
+        },
+        ssrLoadModule,
         watcher: {
           add(files: string | readonly string[]) {
             watched.push(...(Array.isArray(files) ? files : [files]));
@@ -334,18 +396,29 @@ describe("offering layer documents", () => {
         },
       } as never,
     );
-    expect(writes).toEqual(["rendered"]);
-    expect(watched.length).toBeGreaterThan(0);
+    await vi.waitFor(() => {
+      expect(writes).toEqual(["fresh-v1"]);
+    });
+    expect(watched).toEqual([...watchedList]);
+    expect(invalidated).toContain(registryNode);
+    expect(invalidated).toContain(knowledgeNode);
     changes[0]?.(watched[0] ?? "");
-    expect(writes).toEqual(["rendered", "rendered"]);
+    await vi.waitFor(() => {
+      expect(writes).toEqual(["fresh-v1", "fresh-v2"]);
+    });
     changes[0]?.("/tmp/unrelated.ts");
-    expect(writes).toEqual(["rendered", "rendered"]);
+    await Promise.resolve();
+    expect(writes).toEqual(["fresh-v1", "fresh-v2"]);
+    expect(ssrLoadModule).toHaveBeenCalledTimes(2);
   });
 
-  it("loads the client nudge through portable module ids but not during SSR", () => {
+  it("loads the client nudge through portable module ids, refreshes in dev, and skips SSR", async () => {
     const plugin = llmsClientNudgePlugin();
     const load = plugin.load;
-    if (typeof load !== "function") throw new Error("load missing");
+    const configure = plugin.configureServer;
+    if (typeof load !== "function" || typeof configure !== "function") {
+      throw new Error("plugin hooks missing");
+    }
     const moduleId = `${path
       .join(process.cwd(), "site/lib/llmsNudge.ts")
       .replaceAll("/", "\\")}?direct`;
@@ -364,6 +437,33 @@ describe("offering layer documents", () => {
         ssr: true,
       }),
     ).toBeNull();
+
+    const changes: Array<(file: string) => void> = [];
+    const watched: string[] = [];
+    void configure.call(
+      {} as never,
+      {
+        ssrLoadModule: vi.fn(async () => ({ llmsNudgeTitle: () => "refreshed-nudge" })),
+        watcher: {
+          add(files: string | readonly string[]) {
+            watched.push(...(Array.isArray(files) ? files : [files]));
+          },
+          on(event: string, cb: (file: string) => void) {
+            if (event === "change") changes.push(cb);
+          },
+        },
+      } as never,
+    );
+    changes[0]?.(watched[0] ?? "");
+    await vi.waitFor(() => {
+      const updated = load.call({ environment: { name: "client" } } as never, moduleId, {
+        rawId: moduleId,
+        attributes: {},
+        phase: "evaluation",
+        ssr: false,
+      });
+      expect(updated).toContain("refreshed-nudge");
+    });
   });
 
   it("emits an index payload when query is empty", () => {

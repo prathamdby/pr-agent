@@ -18,7 +18,7 @@ If a repository rule conflicts with the task, say so and wait before you break i
 
 ## Add a setting
 
-`scripts/surfaceRegistry.ts` owns generated `.env.example`, `docs/configuration.md` tables, and the `docs/features.md` table. Run `npm run gen:surfaces`; `check:guards` fails on drift.
+`scripts/surfaceRegistry.ts` generates `.env.example`, `docs/configuration.md`, `docs/features.md`, `site/lib/generatedRegistry.json`, and `site/public/llms.txt`. Run `npm run gen:surfaces`; `check:guards` fails on drift.
 
 | Change                 | Also update                                                     |
 | ---------------------- | --------------------------------------------------------------- |
