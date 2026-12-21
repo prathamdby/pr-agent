@@ -4,6 +4,11 @@ import type { PgBoss } from "pg-boss";
 import * as v from "valibot";
 import type { ReviewCoverage } from "../orchestrator/orchestratorTypes.ts";
 import type { ReviewPayload } from "../reviewSchema.ts";
+import type {
+  PlannedInlineBatch,
+  PlannedInlinePlacement,
+  PublishedPlannedBatchOutcome,
+} from "./reviewPublicationPlan.ts";
 import { safeEmitPublishEvent, type AgentEventsContext } from "../../agent/runtime/agentEvents.ts";
 import { createFeaturePiSession } from "../../agent/runtime/featureSession.ts";
 import {
@@ -1227,6 +1232,19 @@ export type FindingBatchResult =
   | { readonly kind: "budget_exhausted"; readonly delta: FindingLedgerDelta }
   | { readonly kind: "stopped"; readonly reason: PublishStopReason };
 
+export type PlanFindingBatchResult =
+  | {
+      readonly kind: "planned";
+      readonly delta: FindingLedgerDelta;
+      readonly batch: PlannedInlineBatch;
+    }
+  | { readonly kind: "empty"; readonly delta: FindingLedgerDelta }
+  | { readonly kind: "budget_exhausted"; readonly delta: FindingLedgerDelta };
+
+export type PublishPlannedBatchResult =
+  | PublishedPlannedBatchOutcome
+  | { readonly kind: "stopped"; readonly reason: PublishStopReason };
+
 export type FindingBatchInput = {
   readonly source: FindingSource;
   readonly ledger: FindingLedger;
@@ -1462,6 +1480,393 @@ function storedPlacement(
     finding: placement.finding,
     resolvedLine: placement.inlineLine,
     findingId: placement.findingId,
+  };
+}
+
+async function resolveBatchBoundPolicyFooters(params: {
+  readonly inlineTargets: readonly IdentifiedInlinePlacement[];
+  readonly input: FindingBatchInput;
+}): Promise<ReadonlyMap<string, readonly string[]>> {
+  const inlineFindings = params.inlineTargets.map((placement) => placement.finding);
+  const precomputedBound = params.input.precomputedBoundByKey;
+  const unjudgedInlineFindings = precomputedBound
+    ? inlineFindings.filter(
+        (finding) => !precomputedBound.judgedKeys.has(reviewFindingPlacementKey(finding)),
+      )
+    : inlineFindings;
+  const resolvedBoundByKey =
+    unjudgedInlineFindings.length > 0
+      ? await resolveBoundPolicyFooters({
+          policy: params.input.repoPolicy ?? { kind: "absent" },
+          findings: unjudgedInlineFindings,
+          judge: params.input.boundPolicyJudge,
+          evidenceLedger: params.input.evidenceLedger,
+          isPathInCheckout: params.input.isPathInCheckout,
+          readCheckoutFile: params.input.readCheckoutFile,
+        })
+      : new Map<string, readonly string[]>();
+  return precomputedBound == null
+    ? resolvedBoundByKey
+    : new Map<string, readonly string[]>([...precomputedBound.boundByKey, ...resolvedBoundByKey]);
+}
+
+function toPlannedInlinePlacement(
+  placement: IdentifiedInlinePlacement,
+  boundPolicyPaths: readonly string[] | undefined,
+): PlannedInlinePlacement {
+  if (placement.inlineLine == null) {
+    throw new AppError({
+      domain: "review",
+      kind: "posted_placement_missing_line",
+      message: "Planned inline placement is missing its resolved line",
+    });
+  }
+  return {
+    finding: placement.finding,
+    inlineLine: placement.inlineLine,
+    inlinePosted: true,
+    findingId: placement.findingId,
+    ...(placement.reopens != null ? { reopens: placement.reopens } : {}),
+    ...(placement.relatedLinks != null && placement.relatedLinks.length > 0
+      ? { relatedLinks: [...placement.relatedLinks] }
+      : {}),
+    ...(boundPolicyPaths != null && boundPolicyPaths.length > 0
+      ? { boundPolicyPaths: [...boundPolicyPaths] }
+      : {}),
+  };
+}
+
+export async function planFindingBatch(
+  batch: readonly ReviewFinding[],
+  session: ReviewPublishSession,
+  input: FindingBatchInput,
+): Promise<PlanFindingBatchResult> {
+  const prepared = prepareReviewPayloadForPublish({
+    payload: reviewPayloadFromFindings(batch),
+    cachedDiffIndex: session.cachedDiffIndex,
+    enforceInlineAnchorValidation: false,
+    evidenceLedger: input.evidenceLedger,
+    headSha: session.ctx.headSha,
+    checkoutCoverage: input.checkoutCoverage,
+    isPathInCheckout: input.isPathInCheckout,
+  });
+  if (!prepared.ok) {
+    throw new AppError({
+      domain: "review",
+      kind: "finding_batch_invalid",
+      message: prepared.error,
+    });
+  }
+
+  const remainingInline = Math.max(
+    0,
+    session.cfg.review.maxInlineComments - input.ledger.postedInlineCount,
+  );
+  const judged = input.judged !== false;
+  const coverageGapCeiling = input.coverageGapCeiling ?? (() => undefined);
+  const reconciledBatch = reconcileBatch(
+    prepared.prepared.placements,
+    input.source,
+    input.reconciled,
+    judged,
+    coverageGapCeiling,
+  );
+  const intentWorkItemId = session.operationIntent?.workItemId ?? session.workItemId;
+  const targets = prepareFindingsForPublish({
+    payload: prepared.prepared.payload,
+    cachedDiffIndex: session.cachedDiffIndex,
+    inlinePlacements: reconciledBatch.postable,
+    identify: reconciledBatch.identify,
+    maxInlineComments: remainingInline,
+    findingIdScope: findingIdScope(session, input.source),
+  });
+  const reconciledDelta = {
+    reaffirmed: reconciledBatch.reaffirmed,
+    suppressedDismissedCount: reconciledBatch.suppressedDismissedCount,
+  };
+  const suppressedCount =
+    reconciledBatch.reaffirmed.length + reconciledBatch.suppressedDismissedCount;
+
+  if (
+    input.ledger.threadBudgetExhausted ||
+    input.ledger.threadCallCount >= session.cfg.review.maxThreadPublishCalls
+  ) {
+    const accepted = acceptedSummaryPlacements({
+      targets: targets.placements,
+      planned: targets.planned,
+      batch: reconciledBatch,
+      source: input.source,
+      budgetExhausted: true,
+    });
+    return {
+      kind: "budget_exhausted",
+      delta: emptyDelta({ accepted, ...reconciledDelta, threadBudgetExhausted: true }),
+    };
+  }
+
+  const acceptedBeforePublish = acceptedSummaryPlacements({
+    targets: targets.placements,
+    planned: targets.planned,
+    batch: reconciledBatch,
+    source: input.source,
+  });
+  if (targets.inline.length === 0) {
+    return {
+      kind: "empty",
+      delta: emptyDelta({ accepted: acceptedBeforePublish, ...reconciledDelta }),
+    };
+  }
+
+  const batchId =
+    intentWorkItemId != null
+      ? deterministicInlineBatchId({
+          workItemId: intentWorkItemId,
+          headSha: session.ctx.headSha,
+          findingIds: targets.inline.map((placement) => placement.findingId),
+        })
+      : crypto.randomUUID();
+  const boundByKey = await resolveBatchBoundPolicyFooters({
+    inlineTargets: targets.inline,
+    input,
+  });
+  const plannedBatch: PlannedInlineBatch = {
+    batchId,
+    source: input.source,
+    placements: targets.inline.map((placement) =>
+      toPlannedInlinePlacement(
+        placement,
+        boundByKey.get(reviewFindingPlacementKey(placement.finding)),
+      ),
+    ),
+    suppressedCount,
+    capDowngraded: targets.dropped.inlineCommentCapExcluded,
+  };
+  const plannedAccepted: AcceptedPlacement[] = targets.inline.map((placement) => ({
+    kind: "posted",
+    source: input.source,
+    placement: ledgerPlacement(placement),
+    findingId: placement.findingId,
+    reviewId: 0,
+    ...(placement.reopens != null ? { reopens: placement.reopens } : {}),
+  }));
+  return {
+    kind: "planned",
+    batch: plannedBatch,
+    delta: emptyDelta({
+      accepted: [...acceptedBeforePublish, ...plannedAccepted],
+      ...reconciledDelta,
+      inlineReviewIds: [],
+      postedInlineCount: targets.inline.length,
+    }),
+  };
+}
+
+export async function publishPlannedInlineBatch(
+  batch: PlannedInlineBatch,
+  session: ReviewPublishSession,
+): Promise<PublishPlannedBatchResult> {
+  if (batch.placements.length === 0) {
+    return { kind: "empty", anchorDroppedFindingIds: new Set() };
+  }
+  if (session.recordPublishStep && session.workItemId == null) {
+    throw new AppError({
+      domain: "review",
+      kind: "work_item_id_required",
+      message: "workItemId is required when recording an inline review batch",
+    });
+  }
+  const stopReason = await session.stopReason();
+  if (stopReason != null) return { kind: "stopped", reason: stopReason };
+
+  const progressCommentUrl = (await session.resolveProgressCommentUrl())?.trim();
+  if (!progressCommentUrl) {
+    throw new AppError({
+      domain: "review",
+      kind: "progress_comment_url_required",
+      message:
+        "Progress comment URL is required before publishing a specialist review batch; the progress stub must exist first",
+    });
+  }
+
+  const intentWorkItemId = session.operationIntent?.workItemId ?? session.workItemId;
+  const operationKey = reviewInlineBatchOperationKey(batch.batchId);
+  const operationMarker =
+    intentWorkItemId == null ? null : operationIntentMarker(operationKey, intentWorkItemId);
+  const inlineTargets: IdentifiedInlinePlacement[] = batch.placements.map((placement) => ({
+    finding: placement.finding,
+    inlineLine: placement.inlineLine,
+    inlinePosted: true,
+    findingId: placement.findingId,
+    ...(placement.reopens != null ? { reopens: placement.reopens } : {}),
+    ...(placement.relatedLinks != null ? { relatedLinks: placement.relatedLinks } : {}),
+  }));
+  const boundByFindingId = new Map<FindingId, readonly string[]>(
+    batch.placements.map((placement) => [placement.findingId, placement.boundPolicyPaths ?? []]),
+  );
+
+  const publishInline = () =>
+    publishInlineReviewComments({
+      prSurface: session.prSurface,
+      renderReviewBody: () =>
+        `${renderSpecialistReviewBody({
+          specialist: batch.source,
+          progressCommentUrl,
+          lensMarker: renderReviewPointerLensMarker("review"),
+        })}${operationMarker == null ? "" : `\n${operationMarker}`}`,
+      event: "COMMENT",
+      commitId: session.ctx.headSha,
+      inlinePlacements: inlineTargets,
+      renderCommentBody: (placement) =>
+        renderInlineThreadBody(
+          placement.finding,
+          session.ctx,
+          {
+            id: placement.findingId,
+            lens: batch.source,
+            reopens: placement.reopens,
+            relatedLinks: placement.relatedLinks,
+          },
+          boundByFindingId.get(placement.findingId) ?? [],
+        ),
+    });
+
+  const recoverInline = async () => {
+    if (operationMarker == null) return { kind: "absent" as const };
+    const found = await findPublishedThreadBatch(
+      session.prSurface,
+      operationMarker,
+      session.ctx.headSha,
+    );
+    if (found == null) return { kind: "absent" as const };
+    const comments = await session.prSurface.listReviewComments();
+    if (comments.truncated) {
+      throw new AppError({
+        domain: "operation_intent",
+        kind: "recovery_failed",
+        message: "Review recovery needs a complete exact batch comment observation",
+      });
+    }
+    const observed = comments.comments.filter(
+      (comment) => comment.pullRequestReviewId === found.reviewId && comment.inReplyToId == null,
+    );
+    if (observed.length === 0) return { kind: "absent" as const };
+    const botLogin = await session.prSurface.getBotLogin();
+    const plannedIds = new Set(inlineTargets.map((placement) => placement.findingId));
+    const postedIds = new Set<FindingId>();
+    for (const comment of observed) {
+      const marker = parseOwnedFindingMarker(
+        { body: comment.body, authorLogin: comment.authorLogin, isRoot: true },
+        botLogin,
+      );
+      if (marker == null || !plannedIds.has(marker.id) || postedIds.has(marker.id))
+        return { kind: "absent" as const };
+      postedIds.add(marker.id);
+    }
+    const postedPlacements = inlineTargets.filter((placement) =>
+      postedIds.has(placement.findingId),
+    );
+    const anchorDroppedPlacements = inlineTargets
+      .filter((placement) => !postedIds.has(placement.findingId))
+      .map((placement) => ({ ...placement, inlinePosted: false }));
+    return {
+      kind: "reconciled" as const,
+      value: {
+        review: { id: found.reviewId, url: found.reviewUrl },
+        postedPlacements,
+        anchorDroppedPlacements,
+        lineResolutionFallback: anchorDroppedPlacements.length > 0,
+      },
+    };
+  };
+
+  const publishStartedAt = Date.now();
+  const inlineResult = await (session.operationIntent == null
+    ? publishInline()
+    : publishOnce<
+        Awaited<ReturnType<typeof publishInlineReviewComments<IdentifiedInlinePlacement>>>
+      >({
+        decodeResult: (value) => {
+          v.assert(inlineResultSchema, value);
+          return value;
+        },
+        fence: fenceForEpoch(session.operationIntent.leaseEpoch),
+        client: session.operationIntent.client,
+        workItemId: session.operationIntent.workItemId,
+        operationKey,
+        mutationKind: "github.inline_review",
+        leaseEpoch: session.operationIntent.leaseEpoch,
+        detail: {
+          step: "inline_review",
+          resourceKey: session.operationIntent.resourceKey,
+          reviewLens: batch.source,
+          batchId: batch.batchId,
+          operationMarker,
+        },
+        recover: recoverInline,
+        isKnownNoAcceptanceError: isDefinitelyNoAcceptanceReviewError,
+        mutate: publishInline,
+      }));
+  const publishLatencyMs = Math.max(0, Date.now() - publishStartedAt);
+
+  const posted = inlineResult.postedPlacements;
+  const anchorDroppedFindingIds = new Set(
+    inlineResult.anchorDroppedPlacements.map((placement) => placement.findingId),
+  );
+  const review = inlineResult.review;
+  if (!review) {
+    return { kind: "empty", anchorDroppedFindingIds };
+  }
+
+  const batchRecord: StoredInlineBatch | undefined = session.workItemId
+    ? {
+        version: 3,
+        batchId: batch.batchId,
+        workItemId: session.workItemId,
+        specialist: batch.source,
+        headSha: session.ctx.headSha,
+        reviewId: review.id,
+        reviewUrl: review.url,
+        event: "COMMENT",
+        findingIds: posted.map((placement) => placement.findingId),
+        placements: posted.map(storedPlacement),
+        counts: {
+          posted: posted.length,
+          suppressed: batch.suppressedCount,
+          capDowngraded: batch.capDowngraded,
+          anchorDropped: inlineResult.anchorDroppedPlacements.length,
+        },
+      }
+    : undefined;
+  if (session.recordPublishStep && batchRecord) {
+    await session.recordPublishStep("inline_review", {
+      githubId: review.id,
+      meta: batchRecord,
+    });
+  }
+
+  if (session.agentEvents) {
+    safeEmitPublishEvent(session.agentEvents, session.cfg, {
+      specialist: batch.source,
+      batchId: batch.batchId,
+      postedCount: posted.length,
+      suppressedCount: batch.suppressedCount,
+      capDowngraded: batch.capDowngraded,
+      anchorDropped: inlineResult.anchorDroppedPlacements.length,
+      latencyMs: publishLatencyMs,
+    });
+  }
+
+  return {
+    kind: "published",
+    reviewId: review.id,
+    postedFindingIds: new Set(posted.map((placement) => placement.findingId)),
+    anchorDroppedFindingIds,
+    inlineLineByFindingId: new Map(
+      posted.map((placement) => [placement.findingId, placement.inlineLine]),
+    ),
+    inlineCommentUrlByFindingId: new Map(
+      posted.map((placement) => [placement.findingId, placement.inlineCommentUrl]),
+    ),
   };
 }
 

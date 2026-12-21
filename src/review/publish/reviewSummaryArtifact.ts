@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { workOutputInputFingerprint } from "../../agentWork/saveThenPublish.ts";
+import { canonicalInputFingerprint } from "../../agentWork/canonicalArtifact.ts";
 import type { FindingId } from "../findingMarker.ts";
 import { redactReviewPayloadSecrets } from "../findingPipeline.ts";
 import {
@@ -13,6 +13,7 @@ import {
   type ReviewMode,
   type ReviewPayload,
 } from "../reviewSchema.ts";
+import { plannedInlineBatchSchema, type PlannedInlineBatch } from "./reviewPublicationPlan.ts";
 
 const findingSourceSchema = v.picklist(["review", ...SPECIALIST_IDS]);
 const specialistIdSchema = v.picklist([...SPECIALIST_IDS]);
@@ -95,6 +96,7 @@ const reviewSummaryArtifactSchema = v.strictObject({
   payload: createReviewPayloadSchema(),
   ledger: findingLedgerSchema,
   coverage: reviewCoverageSchema,
+  plannedInlineBatches: v.optional(v.array(plannedInlineBatchSchema)),
   policyAlert: v.optional(v.string()),
   policyUnavailable: v.boolean(),
   renames: v.optional(v.array(v.tuple([v.string(), v.string()]))),
@@ -107,6 +109,7 @@ export type SavedReviewSummaryArtifact = {
   readonly payload: ReviewPayload;
   readonly ledger: FindingLedger;
   readonly coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>;
+  readonly plannedInlineBatches?: readonly PlannedInlineBatch[];
   readonly policyAlert?: string;
   readonly policyUnavailable: boolean;
   readonly renames?: readonly (readonly [string, string])[];
@@ -120,7 +123,7 @@ export function reviewSummaryArtifactInputFingerprint(params: {
   readonly headSha: string;
   readonly reviewLens: ReviewMode;
 }): string {
-  return workOutputInputFingerprint({
+  return canonicalInputFingerprint({
     workItemId: params.workItemId,
     headSha: params.headSha,
     reviewLens: params.reviewLens,
@@ -135,6 +138,9 @@ export function decodeReviewSummaryArtifact(raw: unknown): SavedReviewSummaryArt
     payload: redactedPayload,
     ledger: parsed.output.ledger,
     coverage: parsed.output.coverage,
+    ...(parsed.output.plannedInlineBatches === undefined
+      ? {}
+      : { plannedInlineBatches: parsed.output.plannedInlineBatches }),
     ...(parsed.output.policyAlert === undefined ? {} : { policyAlert: parsed.output.policyAlert }),
     policyUnavailable: parsed.output.policyUnavailable,
     ...(parsed.output.renames === undefined ? {} : { renames: parsed.output.renames }),

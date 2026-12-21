@@ -91,6 +91,7 @@ export async function publishReviewSummaryOnly(
     readonly coverage?: ReviewCoverage;
     readonly staleReview?: boolean;
     readonly startedAtMs?: number;
+    readonly deferVerdictProjection?: boolean;
   },
 ): Promise<PublishSummaryOnlyResult> {
   const coverage = input.coverage ?? { kind: "full" };
@@ -133,6 +134,8 @@ export async function publishReviewSummaryOnly(
   const check = findingCheck(findingView);
   const startedAt = Date.now();
   const closeOutcome = closeOutcomeForCoverage(coverage, check);
+  const settledOutcome =
+    closeOutcome.kind === "not_published" ? { kind: "published" as const, ...check } : closeOutcome;
   if (coverage.kind === "partial" && (coverage.paths?.length ?? 0) > 0) {
     logWarn("review_unread_changed_files", {
       count: coverage.paths?.length ?? 0,
@@ -335,36 +338,36 @@ export async function publishReviewSummaryOnly(
     updated: summary.updated,
   });
 
-  const settledOutcome =
-    closeOutcome.kind === "not_published" ? { kind: "published" as const, ...check } : closeOutcome;
-  if (session.verdict != null) {
-    await reviewVerdict({
-      pool: session.verdict.pool,
+  if (!input.deferVerdictProjection) {
+    if (session.verdict != null) {
+      await reviewVerdict({
+        pool: session.verdict.pool,
+        prSurface: session.prSurface,
+        owner,
+        repo,
+        prNumber,
+        workItemId: session.verdict.workItemId,
+        resourceKey: session.verdict.resourceKey,
+        reviewLens: mode,
+        headSha,
+        leaseEpoch: session.verdict.leaseEpoch,
+        commitStatusEnabled: session.cfg.features.commitStatus,
+        summaryCommentId: summary.id,
+      }).close(settledOutcome);
+    }
+    await tryPublishCloseOutcomeReview({
       prSurface: session.prSurface,
+      outcome: settledOutcome,
+      headSha,
+      summaryCommentId: summary.id,
+      workItemId: session.verdict?.workItemId ?? session.workItemId,
+      pool: session.verdict?.pool ?? session.pool,
+      leaseEpoch: session.verdict?.leaseEpoch,
       owner,
       repo,
       prNumber,
-      workItemId: session.verdict.workItemId,
-      resourceKey: session.verdict.resourceKey,
-      reviewLens: mode,
-      headSha,
-      leaseEpoch: session.verdict.leaseEpoch,
-      commitStatusEnabled: session.cfg.features.commitStatus,
-      summaryCommentId: summary.id,
-    }).close(settledOutcome);
+    });
   }
-  await tryPublishCloseOutcomeReview({
-    prSurface: session.prSurface,
-    outcome: settledOutcome,
-    headSha,
-    summaryCommentId: summary.id,
-    workItemId: session.verdict?.workItemId ?? session.workItemId,
-    pool: session.verdict?.pool ?? session.pool,
-    leaseEpoch: session.verdict?.leaseEpoch,
-    owner,
-    repo,
-    prNumber,
-  });
 
   if (!labelsAvailable) return finishPublished(summary.id);
   if (currentLabels instanceof Error) {

@@ -25,6 +25,7 @@ import type { WorkType } from "../../src/agentWork/types.ts";
 import { canonicalInputFingerprint } from "../../src/agentWork/canonicalArtifact.ts";
 import { runPhasedExecutor } from "../../src/agentWork/executorKernel.ts";
 import {
+  getVerdictProjection,
   getVerdictProjectionForRecovery,
   listStrandedPendingVerdictProjections,
   postgresVerdictProjectionStore,
@@ -597,8 +598,12 @@ try {
           "UPDATE pr_actor_leases SET expires_at = now() - interval '1 second' WHERE work_item_id = $1",
           [id],
         );
-        if (atCap)
-          await pool.query("UPDATE agent_work_items SET attempt_count = 4 WHERE id = $1", [id]);
+        if (atCap) {
+          await pool.query(
+            "UPDATE work_output_artifacts SET attempt_count = 4 WHERE work_item_id = $1 AND artifact_kind = 'review_summary'",
+            [id],
+          );
+        }
         const resumed = start(dir, "resume");
         const resumedOutcome = await resumed.message;
         await new Promise<void>((resolve) => {
@@ -612,27 +617,19 @@ try {
           JSON.stringify({ resumedOutcome, output: resumed.output() }, null, 2),
         );
         expect(resumedOutcome.kind).toBe(atCap ? "failed" : "completed");
-        expect(resumedOutcome.admissions).toBe(1);
-        expect(resumedOutcome.views).toBe(atCap || summaryCrash ? 0 : 1);
+        expect(resumedOutcome.admissions).toBe(0);
+        expect(resumedOutcome.views).toBe(0);
         if (atCap) {
-          expect(resumedOutcome.code).toBe("agent_work.attempts_exhausted");
+          expect(resumedOutcome.code).toBe("agent_work.publication_attempts_exhausted");
         } else {
-          expect(resumedOutcome.attemptCount).toBe(3);
+          expect(resumedOutcome.attemptCount).toBe(2);
           expect(resumedOutcome.leaseEpoch).not.toBe(boundary.leaseEpoch);
           const sessions = (await readFile(join(dir, "sessions.jsonl"), "utf8"))
             .trim()
             .split("\n")
             .map((line) => JSON.parse(line));
-          const originalIds = new Set(
-            sessions.filter((event) => event.pid === boundary.pid).map((event) => event.sessionId),
-          );
           const newSessions = sessions.filter((event) => event.pid === resumedOutcome.pid);
-          if (summaryCrash) {
-            expect(newSessions).toHaveLength(0);
-          } else {
-            expect(newSessions.length).toBeGreaterThan(0);
-            expect(newSessions.every((event) => !originalIds.has(event.sessionId))).toBe(true);
-          }
+          expect(newSessions).toHaveLength(0);
           expect(
             remote.upserts.filter((body: string) => body.includes("Mergeability")),
           ).toHaveLength(1);
@@ -3959,23 +3956,31 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
     const baseUpsert = surface.upsertProgressComment.bind(surface);
     surface.upsertProgressComment = async (body, sentinel, hintId) => {
       summaryUpsertCalls += 1;
+      if (summaryUpsertCalls === 1) {
+        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
+      }
       return baseUpsert(body, sentinel, hintId);
     };
 
     let llmRuns = 0;
-    vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview").mockImplementation(
-      async (params) => {
-        llmRuns += 1;
-        const payload = reviewPayloadFromFindings([]);
-        const ledger = createFindingLedger();
-        await params.saveSummaryArtifact?.({
+    vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview").mockImplementation(async () => {
+      llmRuns += 1;
+      const payload = reviewPayloadFromFindings([]);
+      const ledger = createFindingLedger();
+      return {
+        lastAssistant: {} as never,
+        published: true,
+        publishAttempts: 0,
+        publishStepCount: 1,
+        publishSuperseded: false,
+        coverage: { kind: "full" },
+        publicationPlan: {
           payload,
           ledger,
           coverage: { kind: "full" },
-        });
-        throw Object.assign(new Error("400 transient pre-accept"), { status: 400 });
-      },
-    );
+        },
+      };
+    });
 
     const execution = createReviewWorkExecution({
       cfg,
@@ -3993,12 +3998,24 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       await expect(runAttempt(1)).rejects.toThrow("400 transient pre-accept");
       expect(llmRuns).toBe(1);
       expect(await artifactCount(id)).toBe(1);
+      const pendingVerdict = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "review_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(pendingVerdict?.verdictStatus).toBe("pending");
 
       const second = await runAttempt(2);
       expect(second).toMatchObject({ kind: "completed" });
       expect(llmRuns).toBe(1);
-      expect(summaryUpsertCalls).toBe(1);
+      expect(summaryUpsertCalls).toBe(2);
       expect(await artifactCount(id)).toBe(0);
+      const projectedVerdict = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "review_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(projectedVerdict?.verdictStatus).toBe("projected");
     } finally {
       await cleanupWorkItem(id, resourceKey);
     }
@@ -5393,6 +5410,215 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       expect(await artifactCount(descId)).toBe(0);
     } finally {
       await cleanupWorkItem(descId, descResourceKey);
+    }
+  });
+
+  it("review executor: commits multi-batch plan atomically, recovers mid-project without duplicating batch 1 or rerunning LLM, and projects verdict outbox", async () => {
+    const headSha = "f".repeat(40);
+    const id = randomUUID();
+    const resourceKey = `phased/review-multi-${id.slice(0, 8)}#203`;
+    await insertWorkItem({ id, type: "review", resourceKey, headSha, reviewLens: "review" });
+    const lease = await acquirePrActorLease(pool, {
+      resourceKey,
+      workType: "review",
+      workItemId: id,
+      holderId: "phased-review-holder",
+      ttlSeconds: 60,
+    });
+    expect(lease.acquired).toBe(true);
+    if (!lease.acquired) return;
+
+    const item = makeReviewWorkItem({
+      id,
+      owner: "o",
+      repo: "r",
+      prNumber: 203,
+      resourceKey,
+      headSha,
+      reviewLens: "review",
+      source: "slash",
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 203 },
+      { headSha },
+    );
+    const finding1 = {
+      severity: "P1" as const,
+      file: "src/a.ts",
+      startLine: 10,
+      endLine: 10,
+      title: "Null dereference in handler",
+      detail: "Input payload may be undefined before accessing value.",
+      fixPrompt: "Guard input before reading value.",
+      confidence: 5,
+      category: "bug" as const,
+    };
+    const finding2 = {
+      severity: "P1" as const,
+      file: "src/b.ts",
+      startLine: 20,
+      endLine: 20,
+      title: "Missing authz check on delete",
+      detail: "Caller ownership is not verified before deleting record.",
+      fixPrompt: "Check record owner matches authenticated caller.",
+      confidence: 5,
+      category: "security" as const,
+    };
+    const f1Id = "f_01ARZ3NDEKTSV4RRFFQ69G5FB1" as FindingId;
+    const f2Id = "f_01ARZ3NDEKTSV4RRFFQ69G5FB2" as FindingId;
+    const ledger = {
+      ...createFindingLedger(),
+      accepted: [
+        {
+          kind: "posted" as const,
+          source: "correctness" as const,
+          placement: { finding: finding1, inlineLine: 10, inlinePosted: true },
+          findingId: f1Id,
+          reviewId: 0,
+        },
+        {
+          kind: "posted" as const,
+          source: "security" as const,
+          placement: { finding: finding2, inlineLine: 20, inlinePosted: true },
+          findingId: f2Id,
+          reviewId: 0,
+        },
+      ],
+      postedInlineCount: 2,
+      threadCallCount: 2,
+    };
+    const plannedInlineBatches = [
+      {
+        batchId: `batch-1-${id.slice(0, 8)}`,
+        source: "correctness" as const,
+        placements: [
+          {
+            finding: finding1,
+            inlineLine: 10,
+            inlinePosted: true as const,
+            findingId: f1Id,
+          },
+        ],
+        suppressedCount: 0,
+        capDowngraded: 0,
+      },
+      {
+        batchId: `batch-2-${id.slice(0, 8)}`,
+        source: "security" as const,
+        placements: [
+          {
+            finding: finding2,
+            inlineLine: 20,
+            inlinePosted: true as const,
+            findingId: f2Id,
+          },
+        ],
+        suppressedCount: 0,
+        capDowngraded: 0,
+      },
+    ];
+
+    let inlineBatchCalls = 0;
+    const basePublishThreadBatch = surface.publishThreadBatch.bind(surface);
+    surface.publishThreadBatch = async (input) => {
+      if (input.comments && input.comments.length > 0) {
+        inlineBatchCalls += 1;
+        if (inlineBatchCalls === 2) {
+          throw Object.assign(new Error("transient 400 on batch 2"), { status: 400 });
+        }
+      }
+      return basePublishThreadBatch(input);
+    };
+
+    let llmRuns = 0;
+    let produceEventsBeforeReturn = -1;
+    vi.spyOn(orchestratorRunModule, "runOrchestratedPrReview").mockImplementation(
+      async (params) => {
+        expect(params.publicationMode).toBe("plan");
+        llmRuns += 1;
+        produceEventsBeforeReturn = controls.events.filter(
+          (e) => e.kind === "publishThreadBatch" || e.kind === "upsertProgressComment",
+        ).length;
+        return {
+          lastAssistant: {} as never,
+          published: true,
+          publishAttempts: 0,
+          publishStepCount: 3,
+          publishSuperseded: false,
+          coverage: { kind: "full" },
+          publicationPlan: {
+            payload: reviewPayloadFromFindings([finding1, finding2]),
+            ledger,
+            coverage: { kind: "full" },
+            plannedInlineBatches,
+          },
+        };
+      },
+    );
+
+    const execution = createReviewWorkExecution({
+      cfg,
+      pool,
+      boss: fakeBoss,
+      installationSurface,
+    });
+    let beginAttempts = 0;
+    const countedEnv = (attemptCount: number) => {
+      const base = makeEnv({
+        item,
+        prSurface: surface,
+        headSha,
+        leaseEpoch: lease.leaseEpoch,
+        attemptCount,
+      });
+      return {
+        ...base,
+        beginAttempt: async () => {
+          beginAttempts += 1;
+          return base.beginAttempt();
+        },
+        withAdmittedRepositoryView: async <T>(
+          options: Parameters<typeof base.withAdmittedRepositoryView>[0],
+          run: Parameters<typeof base.withAdmittedRepositoryView<T>>[1],
+        ) => {
+          beginAttempts += 1;
+          return base.withAdmittedRepositoryView(options, run);
+        },
+      };
+    };
+
+    try {
+      await expect(execution.execute(item, countedEnv(1))).rejects.toThrow(
+        "transient 400 on batch 2",
+      );
+      expect(produceEventsBeforeReturn).toBe(0);
+      expect(llmRuns).toBe(1);
+      expect(beginAttempts).toBe(1);
+      expect(inlineBatchCalls).toBe(2);
+      expect(await artifactCount(id)).toBe(1);
+      const pending = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "review_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(pending?.verdictStatus).toBe("pending");
+
+      const replay = await execution.execute(item, countedEnv(2));
+      expect(replay).toMatchObject({ kind: "completed" });
+      expect(llmRuns).toBe(1);
+      expect(beginAttempts).toBe(1);
+      expect(inlineBatchCalls).toBe(3);
+      expect(await artifactCount(id)).toBe(0);
+      const projected = await getVerdictProjection(pool, {
+        workItemId: id,
+        projectionKind: "review_verdict",
+        fence: fenceForEpoch(lease.leaseEpoch),
+      });
+      expect(projected?.verdictStatus).toBe("projected");
+      const finishChecks = controls.events.filter((e) => e.kind === "finishReviewCheck");
+      expect(finishChecks.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await cleanupWorkItem(id, resourceKey);
     }
   });
 });

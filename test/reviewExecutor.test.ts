@@ -151,7 +151,24 @@ vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOrigina
     ...actual,
     saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
     getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    incrementWorkOutputArtifactAttempt: vi.fn().mockResolvedValue(1),
     deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+  };
+});
+vi.mock("../src/agentWork/verdictProjectionRepository.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/agentWork/verdictProjectionRepository.ts")>();
+  return {
+    ...actual,
+    postgresVerdictProjectionStore: {
+      ...actual.postgresVerdictProjectionStore,
+      getVerdictProjection: vi.fn().mockResolvedValue(null),
+      upsertVerdictProjection: vi.fn().mockResolvedValue(null),
+      markVerdictProjectionProjected: vi.fn().mockResolvedValue(false),
+      markVerdictProjectionSuperseded: vi.fn().mockResolvedValue(false),
+      markVerdictProjectionFailed: vi.fn().mockResolvedValue(false),
+      recordVerdictProjectionAttempt: vi.fn().mockResolvedValue(false),
+    },
   };
 });
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => ({

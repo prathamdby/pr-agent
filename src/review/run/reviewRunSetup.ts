@@ -55,6 +55,7 @@ import {
   type EvidenceLedger,
 } from "../evidenceLedger.ts";
 import type { FindingCheck } from "../findingLifecycle.ts";
+import type { FindingInventory } from "../findingMarker.ts";
 import {
   SPECIALIST_IDS,
   type AcceptedPlacement,
@@ -62,6 +63,7 @@ import {
   type ReviewCoverage,
   type SpecialistId,
 } from "../orchestrator/orchestratorTypes.ts";
+import type { ReviewPublicationPlanCore } from "../publish/reviewPublicationPlan.ts";
 import type { RecordPublishStepWithCoordination } from "../publish/reviewPublish.ts";
 import type { RepoPolicyResult } from "../repoPolicy.ts";
 import type { WorkSource } from "../reviewSchema.ts";
@@ -636,6 +638,9 @@ export type ReviewRunResult = {
   readonly lastFailure?: ClassifiedFailure;
   readonly findingCheck?: FindingCheck;
   readonly coverage?: ReviewCoverage;
+  readonly publicationPlan?: ReviewPublicationPlanCore;
+  readonly failureNoticeNeeded?: boolean;
+  readonly findingInventory?: FindingInventory;
 };
 
 export type ReviewRunSetup = {

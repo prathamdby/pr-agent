@@ -39,10 +39,13 @@ import {
   type FindingLedger,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
+  planFindingBatch,
   publishFindingBatch,
+  publishPlannedInlineBatch,
   reconciledFindingKey,
   type FindingBatchInput,
 } from "../src/review/publish/reviewPublish.ts";
+import { reconcileLedgerAfterPlannedBatches } from "../src/review/publish/reviewPublicationPlan.ts";
 import type { BoundPolicyJudgePair } from "../src/review/publish/reviewPublish.ts";
 import {
   createReviewPublishSession,
@@ -1301,5 +1304,35 @@ describe("publishFindingBatch", () => {
     expect(
       (await publishStoreState.store.getOperationIntent(pool, "wi-crash", operationKey))?.status,
     ).toBe("reconciled");
+  });
+
+  it("planFindingBatch plans inline batches without mutating GitHub and reconciles ledger after Project", async () => {
+    const [session, input] = batchContext(
+      createFindingLedger(),
+      vi.fn(async () => undefined),
+      {
+        workItemId: "wi-plan-1",
+      },
+    );
+    const planned = await planFindingBatch([finding], session, input);
+    expect(planned.kind).toBe("planned");
+    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
+    if (planned.kind !== "planned") return;
+    expect(planned.batch.placements).toHaveLength(1);
+    expect(planned.delta.accepted).toEqual([
+      expect.objectContaining({ kind: "posted", reviewId: 0 }),
+    ]);
+
+    const published = await publishPlannedInlineBatch(planned.batch, session);
+    expect(published.kind).toBe("published");
+    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
+    if (published.kind !== "published") return;
+
+    const plannedLedger = applyFindingLedgerDelta(createFindingLedger(), planned.delta);
+    const reconciled = reconcileLedgerAfterPlannedBatches(plannedLedger, [published]);
+    expect(reconciled.accepted).toEqual([
+      expect.objectContaining({ kind: "posted", reviewId: published.reviewId }),
+    ]);
+    expect(reconciled.postedInlineCount).toBe(1);
   });
 });
