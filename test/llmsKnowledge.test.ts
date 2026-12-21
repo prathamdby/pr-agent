@@ -346,6 +346,9 @@ describe("offering layer documents", () => {
   it("rewrites llms.txt in dev via fresh module reload and stays off production build", async () => {
     const watchedList = llmsWatchedModules();
     expect(watchedList.some((file) => file.endsWith("site/lib/generatedRegistry.json"))).toBe(true);
+    expect(watchedList.some((file) => file.endsWith("site/lib/llmsKnowledgeBuilder.ts"))).toBe(
+      true,
+    );
 
     const writes: string[] = [];
     const invalidated: unknown[] = [];
@@ -463,6 +466,177 @@ describe("offering layer documents", () => {
         ssr: false,
       });
       expect(updated).toContain("refreshed-nudge");
+    });
+  });
+
+  it("serializes overlapping dev llms rewrites and recovers after reload failures", async () => {
+    const writes: string[] = [];
+    const loggedErrors: string[] = [];
+    const fixedErrors: unknown[] = [];
+    const changes: Array<(file: string) => void> = [];
+    const watched: string[] = [];
+
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let callCount = 0;
+
+    const plugin = llmsTxtServePlugin({
+      writeFileSync: (_path, data) => {
+        writes.push(
+          typeof data === "string" ? data : Buffer.from(data as Uint8Array).toString("utf8"),
+        );
+      },
+    });
+    const configure = plugin.configureServer;
+    if (typeof configure !== "function") throw new Error("configureServer missing");
+
+    const ssrLoadModule = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return { renderLlmsTxt: () => "initial" };
+      }
+      if (callCount === 2) {
+        await firstGate;
+        return { renderLlmsTxt: () => "ordered-1" };
+      }
+      if (callCount === 3) {
+        return { renderLlmsTxt: () => "ordered-2" };
+      }
+      if (callCount === 4) {
+        throw new SyntaxError("invalid generatedRegistry.json");
+      }
+      return { renderLlmsTxt: () => "recovered" };
+    });
+
+    let resolveErrorLogged: ((msg: string) => void) | undefined;
+    const errorLogged = new Promise<string>((resolve) => {
+      resolveErrorLogged = resolve;
+    });
+    void configure.call(
+      {} as never,
+      {
+        config: {
+          logger: {
+            error(msg: string) {
+              loggedErrors.push(msg);
+              resolveErrorLogged?.(msg);
+            },
+          },
+        },
+        ssrFixStacktrace(error: Error) {
+          fixedErrors.push(error);
+        },
+        ssrLoadModule,
+        watcher: {
+          add(files: string | readonly string[]) {
+            watched.push(...(Array.isArray(files) ? files : [files]));
+          },
+          on(event: string, cb: (file: string) => void) {
+            if (event === "change") changes.push(cb);
+          },
+        },
+      } as never,
+    );
+
+    await vi.waitFor(() => {
+      expect(writes).toEqual(["initial"]);
+    });
+
+    changes[0]?.(watched[0] ?? "");
+    changes[0]?.(watched[0] ?? "");
+    releaseFirst?.();
+    await vi.waitFor(() => {
+      expect(writes).toEqual(["initial", "ordered-1", "ordered-2"]);
+    });
+
+    changes[0]?.(watched[0] ?? "");
+    const errMsg = await errorLogged;
+    expect(errMsg).toContain("invalid generatedRegistry.json");
+    expect(loggedErrors).toHaveLength(1);
+    expect(fixedErrors).toHaveLength(1);
+    expect(writes).toEqual(["initial", "ordered-1", "ordered-2"]);
+
+    changes[0]?.(watched[0] ?? "");
+    await vi.waitFor(() => {
+      expect(writes).toEqual(["initial", "ordered-1", "ordered-2", "recovered"]);
+    });
+  });
+
+  it("keeps the last client nudge title on dev reload failure and recovers on the next edit", async () => {
+    const plugin = llmsClientNudgePlugin();
+    const load = plugin.load;
+    const configure = plugin.configureServer;
+    if (typeof load !== "function" || typeof configure !== "function") {
+      throw new Error("plugin hooks missing");
+    }
+    const moduleId = path.join(process.cwd(), "site/lib/llmsNudge.ts");
+    const loggedErrors: string[] = [];
+    const changes: Array<(file: string) => void> = [];
+    const watched: string[] = [];
+    let attempt = 0;
+
+    let resolveNudgeErrorLogged: ((msg: string) => void) | undefined;
+    const nudgeErrorLogged = new Promise<string>((resolve) => {
+      resolveNudgeErrorLogged = resolve;
+    });
+    void configure.call(
+      {} as never,
+      {
+        config: {
+          logger: {
+            error(msg: string) {
+              loggedErrors.push(msg);
+              resolveNudgeErrorLogged?.(msg);
+            },
+          },
+        },
+        ssrLoadModule: vi.fn(async () => {
+          attempt += 1;
+          if (attempt === 1) {
+            throw new SyntaxError("broken module");
+          }
+          return { llmsNudgeTitle: () => "recovered-nudge" };
+        }),
+        watcher: {
+          add(files: string | readonly string[]) {
+            watched.push(...(Array.isArray(files) ? files : [files]));
+          },
+          on(event: string, cb: (file: string) => void) {
+            if (event === "change") changes.push(cb);
+          },
+        },
+      } as never,
+    );
+
+    const before = load.call({ environment: { name: "client" } } as never, moduleId, {
+      rawId: moduleId,
+      attributes: {},
+      phase: "evaluation",
+      ssr: false,
+    });
+    changes[0]?.(watched[0] ?? "");
+    const nudgeErrMsg = await nudgeErrorLogged;
+    expect(nudgeErrMsg).toContain("broken module");
+    expect(loggedErrors).toHaveLength(1);
+    const afterFailure = load.call({ environment: { name: "client" } } as never, moduleId, {
+      rawId: moduleId,
+      attributes: {},
+      phase: "evaluation",
+      ssr: false,
+    });
+    expect(afterFailure).toBe(before);
+
+    changes[0]?.(watched[0] ?? "");
+    await vi.waitFor(() => {
+      const recovered = load.call({ environment: { name: "client" } } as never, moduleId, {
+        rawId: moduleId,
+        attributes: {},
+        phase: "evaluation",
+        ssr: false,
+      });
+      expect(recovered).toContain("recovered-nudge");
     });
   });
 

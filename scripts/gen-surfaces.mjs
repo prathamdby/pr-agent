@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ENV, EXTERNAL_ENV } from "../src/settings/index.ts";
-import { buildKnowledgeChunks, buildLlmsTxt } from "../site/lib/llmsKnowledge.ts";
+import { buildKnowledgeChunks, buildLlmsTxt } from "../site/lib/llmsKnowledgeBuilder.ts";
 import {
   CONFIGURATION_FEATURE_ORDER,
   CONFIGURATION_REQUIRED_ORDER,

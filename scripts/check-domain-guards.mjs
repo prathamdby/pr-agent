@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ENV } from "../src/settings/envKeys.ts";
-import { KNOWLEDGE_CHUNKS } from "../site/lib/llmsKnowledge.ts";
+import { buildKnowledgeChunks } from "../site/lib/llmsKnowledgeBuilder.ts";
 import * as ts from "tsrs/unstable/ast";
 import { API } from "tsrs/unstable/sync";
 import {
@@ -926,53 +926,14 @@ function runAllDomainGuards() {
   failures.push(...checkMigrationsGuard());
   failures.push(...checkSourceIndexDdlGuard());
 
-  const exportedFeatureKeys = Object.values(ENV).filter((key) => key.startsWith("FEATURE_"));
-  const exportedFeatureSet = new Set(exportedFeatureKeys);
   const registryPath = path.join(ROOT, "site", "lib", "generatedRegistry.json");
-  if (!fs.existsSync(registryPath)) {
-    fail("site drift: site/lib/generatedRegistry.json is missing; run npm run gen:surfaces");
-  } else {
-    const parsedRegistry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
-    const registryKeys = Array.isArray(parsedRegistry?.features)
-      ? parsedRegistry.features
-          .map((entry) => (typeof entry?.key === "string" ? entry.key : ""))
-          .filter(Boolean)
-      : [];
-    const registrySet = new Set(registryKeys);
-    if (registrySet.size !== registryKeys.length) {
-      fail("site drift: site/lib/generatedRegistry.json contains duplicate feature keys");
-    }
-    for (const key of exportedFeatureKeys) {
-      if (!registrySet.has(key)) {
-        fail(`site drift: ${key} missing from site/lib/generatedRegistry.json`);
-      }
-    }
-    for (const key of registryKeys) {
-      if (!exportedFeatureSet.has(key)) {
-        fail(`site drift: unknown feature ${key} in site/lib/generatedRegistry.json`);
-      }
-    }
-  }
-
-  const featuresChunk = KNOWLEDGE_CHUNKS.find((chunk) => chunk.id === "features");
-  if (!featuresChunk) {
-    fail("site drift: features chunk missing from site/lib/llmsKnowledge.ts");
-  } else {
-    for (const key of exportedFeatureKeys) {
-      if (!new RegExp(`^${key}:`, "m").test(featuresChunk.body)) {
-        fail(
-          `site drift: ${key} missing from rendered features chunk in site/lib/llmsKnowledge.ts`,
-        );
-      }
-    }
-  }
-
-  const committedLlmsTxt = fs.readFileSync(path.join(ROOT, "site", "public", "llms.txt"), "utf8");
-  for (const key of exportedFeatureKeys) {
-    if (!new RegExp(`^${key}:`, "m").test(committedLlmsTxt)) {
-      fail(`site drift: ${key} missing from site/public/llms.txt`);
-    }
-  }
+  const llmsPath = path.join(ROOT, "site", "public", "llms.txt");
+  failures.push(
+    ...checkSiteDrift({
+      registryText: fs.existsSync(registryPath) ? fs.readFileSync(registryPath, "utf8") : null,
+      llmsText: fs.existsSync(llmsPath) ? fs.readFileSync(llmsPath, "utf8") : null,
+    }),
+  );
 
   checkBannedPackages();
   checkDisabledOxlintRules();
@@ -984,6 +945,105 @@ function runAllDomainGuards() {
     process.exit(1);
   }
   console.log("Domain guards passed.");
+}
+
+export function checkSiteDrift({
+  registryText,
+  llmsText,
+  expectedFeatureKeys = Object.values(ENV).filter((key) => key.startsWith("FEATURE_")),
+}) {
+  const driftFailures = [];
+  const expectedFeatureSet = new Set(expectedFeatureKeys);
+  let parsedRegistry = null;
+
+  if (registryText === null) {
+    driftFailures.push(
+      "site drift: site/lib/generatedRegistry.json is missing; run npm run gen:surfaces",
+    );
+  } else {
+    let validJson = true;
+    try {
+      const parsed = JSON.parse(registryText);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        validJson = false;
+      } else {
+        parsedRegistry = parsed;
+      }
+    } catch {
+      validJson = false;
+    }
+
+    if (!validJson) {
+      driftFailures.push(
+        "site drift: site/lib/generatedRegistry.json is malformed JSON; run npm run gen:surfaces",
+      );
+    } else {
+      const registryKeys = Array.isArray(parsedRegistry.features)
+        ? parsedRegistry.features
+            .map((entry) => (typeof entry?.key === "string" ? entry.key : ""))
+            .filter(Boolean)
+        : [];
+      const registrySet = new Set(registryKeys);
+      let keysValid = true;
+      if (registrySet.size !== registryKeys.length) {
+        keysValid = false;
+        driftFailures.push(
+          "site drift: site/lib/generatedRegistry.json contains duplicate feature keys",
+        );
+      }
+      for (const key of expectedFeatureKeys) {
+        if (!registrySet.has(key)) {
+          keysValid = false;
+          driftFailures.push(`site drift: ${key} missing from site/lib/generatedRegistry.json`);
+        }
+      }
+      for (const key of registryKeys) {
+        if (!expectedFeatureSet.has(key)) {
+          keysValid = false;
+          driftFailures.push(
+            `site drift: unknown feature ${key} in site/lib/generatedRegistry.json`,
+          );
+        }
+      }
+
+      if (keysValid) {
+        try {
+          const chunks = buildKnowledgeChunks(parsedRegistry);
+          const featuresChunk = chunks.find((chunk) => chunk.id === "features");
+          if (!featuresChunk) {
+            driftFailures.push(
+              "site drift: features chunk missing from site/lib/llmsKnowledgeBuilder.ts",
+            );
+          } else {
+            for (const key of expectedFeatureKeys) {
+              if (!new RegExp(`^${key}:`, "m").test(featuresChunk.body)) {
+                driftFailures.push(
+                  `site drift: ${key} missing from rendered features chunk in site/lib/llmsKnowledgeBuilder.ts`,
+                );
+              }
+            }
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          driftFailures.push(
+            `site drift: failed to build knowledge chunks from site/lib/generatedRegistry.json (${message})`,
+          );
+        }
+      }
+    }
+  }
+
+  if (llmsText === null) {
+    driftFailures.push("site drift: site/public/llms.txt is missing; run npm run gen:surfaces");
+  } else {
+    for (const key of expectedFeatureKeys) {
+      if (!new RegExp(`^${key}:`, "m").test(llmsText)) {
+        driftFailures.push(`site drift: ${key} missing from site/public/llms.txt`);
+      }
+    }
+  }
+
+  return driftFailures;
 }
 
 if (path.resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {

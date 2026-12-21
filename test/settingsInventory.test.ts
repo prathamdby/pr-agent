@@ -199,6 +199,15 @@ describe("settings inventory", () => {
 
       const second = syncGeneratedSurfaces(tempRoot, { checkOnly: true });
       expect(second.drifted).toEqual([]);
+
+      fs.writeFileSync(
+        path.join(siteLibDir, "generatedRegistry.json"),
+        "<<<<<<< HEAD\n{bad",
+        "utf8",
+      );
+      const recovered = syncGeneratedSurfaces(tempRoot, { checkOnly: false });
+      expect(recovered.drifted).toEqual(["site/lib/generatedRegistry.json"]);
+      expect(syncGeneratedSurfaces(tempRoot, { checkOnly: true }).drifted).toEqual([]);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }

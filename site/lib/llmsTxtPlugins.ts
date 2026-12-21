@@ -24,6 +24,7 @@ export function llmsWatchedModules() {
   return ((pinnedReturn: readonly string[]) => pinnedReturn)(
     [
       "generatedRegistry.json",
+      "llmsKnowledgeBuilder.ts",
       "llmsKnowledge.ts",
       "agentResources.ts",
       "discovery.ts",
@@ -73,6 +74,32 @@ async function loadFreshKnowledgeModule(
   return typeof loaded === "object" && loaded !== null ? loaded : null;
 }
 
+function reportDevReloadError(server: ViteDevServer, label: string, error: unknown) {
+  if (error instanceof Error && typeof server.ssrFixStacktrace === "function") {
+    server.ssrFixStacktrace(error);
+  }
+  const detail = error instanceof Error ? error.message : String(error);
+  const logger = server.config?.logger;
+  if (logger !== undefined && typeof logger.error === "function") {
+    logger.error(`[${label}] failed to reload llms knowledge: ${detail}`, {
+      error: error instanceof Error ? error : undefined,
+    });
+  }
+}
+
+function createSerializedReloader(server: ViteDevServer, label: string, task: () => Promise<void>) {
+  let queue: Promise<void> = Promise.resolve();
+  return () => {
+    queue = queue.then(async () => {
+      try {
+        await task();
+      } catch (error) {
+        reportDevReloadError(server, label, error);
+      }
+    });
+  };
+}
+
 export function llmsTxtBuildPlugin(io: LlmsTxtIo = {}) {
   const read = io.readFileSync ?? readFileSync;
   const render = io.render ?? renderLlmsTxt;
@@ -111,16 +138,16 @@ export function llmsTxtServePlugin(io: LlmsTxtIo = {}) {
         }
         return renderLlmsTxt();
       };
-      const rewrite = async () => {
+      const scheduleRewrite = createSerializedReloader(server, "emit-llms-txt-serve", async () => {
         const rendered = await renderFresh();
         write(path, rendered);
-      };
+      });
       const onFileEvent = (file: string) => {
         if (normalizedWatched.has(normalizePath(file))) {
-          void rewrite();
+          scheduleRewrite();
         }
       };
-      void rewrite();
+      scheduleRewrite();
       server.watcher.add([...watched]);
       server.watcher.on("change", onFileEvent);
       server.watcher.on("add", onFileEvent);
@@ -137,19 +164,23 @@ export function llmsClientNudgePlugin() {
     name: "llms-client-nudge-inline",
     enforce: "pre",
     configureServer(server) {
-      const refresh = async () => {
-        const mod = await loadFreshKnowledgeModule(server, watched);
-        const fn: unknown = mod !== null ? Reflect.get(mod, "llmsNudgeTitle") : undefined;
-        if (typeof fn === "function") {
-          const next: unknown = fn();
-          if (typeof next === "string") {
-            latestTitle = next;
+      const scheduleRefresh = createSerializedReloader(
+        server,
+        "llms-client-nudge-inline",
+        async () => {
+          const mod = await loadFreshKnowledgeModule(server, watched);
+          const fn: unknown = mod !== null ? Reflect.get(mod, "llmsNudgeTitle") : undefined;
+          if (typeof fn === "function") {
+            const next: unknown = fn();
+            if (typeof next === "string") {
+              latestTitle = next;
+            }
           }
-        }
-      };
+        },
+      );
       const onFileEvent = (file: string) => {
         if (normalizedWatched.has(normalizePath(file))) {
-          void refresh();
+          scheduleRefresh();
         }
       };
       server.watcher.add([...watched]);
