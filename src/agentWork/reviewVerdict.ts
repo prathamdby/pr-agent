@@ -1081,6 +1081,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
   readonly canPublish: () => Promise<boolean>;
   readonly degradation: readonly VerificationDegradationReason[];
   readonly resolutionDeniedRootCommentIds?: readonly number[];
+  readonly holdingThreadMutationLock?: boolean;
 }): Promise<VerificationVerdictRefreshOutcome> {
   const { prSurface, pool, resourceKey, workItemId } = params;
   let outcome: VerificationVerdictRefreshOutcome = { kind: "applied" };
@@ -1088,11 +1089,11 @@ export async function refreshReviewVerdictAfterVerification(params: {
     outcome = { kind: "skipped", reason };
     logInfo("verification_review_verdict_skipped", { workItemId, resourceKey, reason });
   };
+  const runLocked = params.holdingThreadMutationLock
+    ? <T>(fn: () => Promise<T>) => fn()
+    : threadMutationLock(pool, resourceKey);
   try {
-    await threadMutationLock(
-      pool,
-      resourceKey,
-    )(async () => {
+    await runLocked(async () => {
       if (!(await params.canPublish())) {
         outcome = { kind: "skipped", reason: "cannot_publish" };
         return;
@@ -1176,6 +1177,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
           operationKey: `verification:verdict_review:${workItemId}:${params.headSha}:${event}`,
         });
       }
+      const surfaceFailures: string[] = [];
       const canRefreshCheckAndStatus =
         conclusion === "failure" || latestReview.outcome === "complete_published";
       const baseCheckSummary = checkRunFindingsSummary(check.blockingCount);
@@ -1217,6 +1219,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
                   },
                 });
               } catch (recordError) {
+                surfaceFailures.push(`check_run_record: ${errorMessage(recordError)}`);
                 logCheckRunWarning("verification_check_run_record_failed", recordError, {
                   owner: prSurface.owner,
                   repo: prSurface.repo,
@@ -1243,6 +1246,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
             });
           }
         } catch (checkError) {
+          surfaceFailures.push(`check_run: ${errorMessage(checkError)}`);
           logCheckRunWarning("verification_check_run_refresh_failed", checkError, {
             owner: prSurface.owner,
             repo: prSurface.repo,
@@ -1264,6 +1268,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
             targetUrl: inventory.summaryUrl,
           });
         } catch (statusError) {
+          surfaceFailures.push(`commit_status: ${errorMessage(statusError)}`);
           logWarn("verification_commit_status_refresh_failed", {
             workItemId,
             resourceKey,
@@ -1285,11 +1290,15 @@ export async function refreshReviewVerdictAfterVerification(params: {
           }
         }
       } catch (summaryError) {
+        surfaceFailures.push(`summary_comment: ${errorMessage(summaryError)}`);
         logWarn("verification_summary_refresh_failed", {
           workItemId,
           resourceKey,
           message: errorMessage(summaryError),
         });
+      }
+      if (surfaceFailures.length > 0) {
+        outcome = { kind: "failed", message: surfaceFailures.join("; ") };
       }
     });
   } catch (error) {

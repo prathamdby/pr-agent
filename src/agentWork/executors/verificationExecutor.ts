@@ -22,6 +22,11 @@ import {
 import type { PoolClient } from "pg";
 import { canonicalInputFingerprint, decodeCanonicalArtifact } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
+import { workOutputInputFingerprint } from "../saveThenPublish.ts";
+import {
+  postgresVerdictProjectionStore,
+  type VerdictProjectionRow,
+} from "../verdictProjectionRepository.ts";
 import {
   buildVerificationVerdictProjectionPayload,
   projectVerdictOutboxRow,
@@ -423,19 +428,21 @@ export function createVerificationWorkExecution({
       const fence = fenceForEpoch(env.leaseEpoch);
       const pushedShas = pushedCommits.map((commit) => commit.sha);
       const sortedChangedFilePaths = [...changedFilePaths].toSorted();
-      const fingerprintForInventory = (threadsForRun: readonly BotFindingThread[]) =>
-        canonicalInputFingerprint({
-          workItemId: item.id,
-          headSha,
-          inventoryIds: threadsForRun.map((thread) => thread.rootCommentId),
-          objectionKeys: threadsForRun.flatMap((thread) =>
-            (thread.objections ?? []).map(
-              (objection) =>
-                `${thread.rootCommentId}:${objection.commentId}:${objection.updatedAt}`,
-            ),
+      const fingerprintPayloadForInventory = (threadsForRun: readonly BotFindingThread[]) => ({
+        workItemId: item.id,
+        headSha,
+        inventoryIds: threadsForRun.map((thread) => thread.rootCommentId),
+        objectionKeys: threadsForRun.flatMap((thread) =>
+          (thread.objections ?? []).map(
+            (objection) => `${thread.rootCommentId}:${objection.commentId}:${objection.updatedAt}`,
           ),
-          changedFilePaths: sortedChangedFilePaths,
-        });
+        ),
+        changedFilePaths: sortedChangedFilePaths,
+      });
+      const fingerprintForInventory = (threadsForRun: readonly BotFindingThread[]) =>
+        canonicalInputFingerprint(fingerprintPayloadForInventory(threadsForRun));
+      const legacyFingerprintForInventory = (threadsForRun: readonly BotFindingThread[]) =>
+        workOutputInputFingerprint(fingerprintPayloadForInventory(threadsForRun));
       const decodeForInventory =
         (threadsForRun: readonly BotFindingThread[]) =>
         (raw: unknown): SavedVerificationArtifact | null => {
@@ -459,6 +466,7 @@ export function createVerificationWorkExecution({
 
       const fullCapped = capObjectionAnswers(orderedThreads);
       const fullFingerprint = fingerprintForInventory(fullCapped.threads);
+      const fullLegacyFingerprint = legacyFingerprintForInventory(fullCapped.threads);
       const existingRow = await getWorkOutputArtifact(pool, {
         workItemId: item.id,
         artifactKind: "verification_payload",
@@ -469,12 +477,14 @@ export function createVerificationWorkExecution({
       let activeDeferred = 0;
       let activeNarrowed = false;
       let activeFingerprint = fullFingerprint;
+      let activeLegacyFingerprint = fullLegacyFingerprint;
 
       if (existingRow != null) {
         const decodedFull = decodeCanonicalArtifact({
           row: existingRow,
           expectedHeadSha: headSha,
           expectedInputFingerprint: fullFingerprint,
+          compatibleInputFingerprints: [fullLegacyFingerprint],
           decode: decodeForInventory(fullCapped.threads),
         });
         if (decodedFull.ok) {
@@ -482,15 +492,18 @@ export function createVerificationWorkExecution({
           activeDeferred = fullCapped.deferred;
           activeNarrowed = false;
           activeFingerprint = fullFingerprint;
+          activeLegacyFingerprint = fullLegacyFingerprint;
         } else if (orderedThreads.length > MAX_ESCALATED_VERIFICATION_INVENTORY) {
           const narrowedCapped = capObjectionAnswers(
             orderedThreads.slice(0, MAX_ESCALATED_VERIFICATION_INVENTORY),
           );
           const narrowedFingerprint = fingerprintForInventory(narrowedCapped.threads);
+          const narrowedLegacyFingerprint = legacyFingerprintForInventory(narrowedCapped.threads);
           const decodedNarrowed = decodeCanonicalArtifact({
             row: existingRow,
             expectedHeadSha: headSha,
             expectedInputFingerprint: narrowedFingerprint,
+            compatibleInputFingerprints: [narrowedLegacyFingerprint],
             decode: decodeForInventory(narrowedCapped.threads),
           });
           if (decodedNarrowed.ok) {
@@ -498,6 +511,7 @@ export function createVerificationWorkExecution({
             activeDeferred = narrowedCapped.deferred;
             activeNarrowed = true;
             activeFingerprint = narrowedFingerprint;
+            activeLegacyFingerprint = narrowedLegacyFingerprint;
           }
         }
       }
@@ -510,6 +524,7 @@ export function createVerificationWorkExecution({
         activeThreads = capped.threads;
         activeDeferred = capped.deferred;
         activeFingerprint = fingerprintForInventory(activeThreads);
+        activeLegacyFingerprint = legacyFingerprintForInventory(activeThreads);
         if (capped.deferred > 0) {
           logInfo("verification_objections_deferred", {
             workItemId: item.id,
@@ -533,6 +548,7 @@ export function createVerificationWorkExecution({
       const publishedVerdictState: {
         degradation: readonly VerificationDegradationReason[];
         resolutionDeniedRootCommentIds?: readonly number[];
+        refreshedRow?: VerdictProjectionRow;
       } = {
         degradation: baselineDegradation,
       };
@@ -549,6 +565,7 @@ export function createVerificationWorkExecution({
         verdictProjectionKind: "verification_verdict",
         headSha,
         inputFingerprint: activeFingerprint,
+        compatibleInputFingerprints: [activeLegacyFingerprint],
         fence,
         maxPublicationAttempts: maxAttempts(cfg),
         ...(transact != null ? { transact } : {}),
@@ -627,6 +644,7 @@ export function createVerificationWorkExecution({
                     headSha,
                     cfg,
                     degradation: baselineDegradation,
+                    provisional: true,
                   }),
                 },
               };
@@ -670,7 +688,26 @@ export function createVerificationWorkExecution({
           publishedVerdictState.resolutionDeniedRootCommentIds =
             publish.resolutionDeniedRootCommentIds;
 
-          if (meta.verdictProjection == null) {
+          if (meta.verdictProjection != null) {
+            const settledPayload = buildVerificationVerdictProjectionPayload({
+              headSha,
+              cfg,
+              degradation: reasons,
+              ...(publish.resolutionDeniedRootCommentIds != null
+                ? { resolutionDeniedRootCommentIds: publish.resolutionDeniedRootCommentIds }
+                : {}),
+            });
+            publishedVerdictState.refreshedRow =
+              (await postgresVerdictProjectionStore.upsertVerdictProjection(pool, {
+                workItemId: item.id,
+                projectionKind: "verification_verdict",
+                resourceKey: item.resourceKey,
+                reviewLens: VERIFICATION_PUBLISH_LENS,
+                headSha,
+                payload: settledPayload,
+                fence,
+              })) ?? undefined;
+          } else {
             await refreshReviewVerdict(reasons, publish.resolutionDeniedRootCommentIds);
           }
 
@@ -719,7 +756,7 @@ export function createVerificationWorkExecution({
           await projectVerdictOutboxRow({
             pool,
             prSurface,
-            row,
+            row: publishedVerdictState.refreshedRow ?? row,
             owner: item.owner,
             repo: item.repo,
             prNumber: item.prNumber,

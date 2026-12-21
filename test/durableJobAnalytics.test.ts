@@ -41,10 +41,16 @@ import {
   encodeCanonicalArtifact,
 } from "../src/agentWork/canonicalArtifact.ts";
 import { runPhasedExecutor } from "../src/agentWork/executorKernel.ts";
+import * as findingMarkerModule from "../src/review/findingMarker.ts";
 import {
+  buildVerificationVerdictProjectionPayload,
   decodeVerdictProjectionPayload,
   projectVerdictOutboxRow,
 } from "../src/agentWork/verdictProjector.ts";
+import {
+  VERIFICATION_DEGRADATION_REASONS,
+  type VerificationDegradationReason,
+} from "../src/agentWork/verificationThreadLedger.ts";
 import { sha256Hex } from "../src/agentWork/workOutputArtifactRepository.ts";
 import { fenceForEpoch } from "../src/agentWork/writeFence.ts";
 import {
@@ -2186,39 +2192,6 @@ describe("executor kernel, canonical artifacts, and verdict projector", () => {
     expect(stores.getVerdict()?.verdictStatus).toBe("pending");
     expect(stores.getVerdict()?.publicationAttempts).toBe(1);
 
-    const vStores = createInMemoryStores(1);
-    const vRow = await vStores.verdictStore.upsertVerdictProjection(fakePool, {
-      workItemId: "wi-verif",
-      projectionKind: "verification_verdict",
-      resourceKey: "o/r#1",
-      reviewLens: "verification",
-      headSha: "abc123",
-      payload: {
-        schemaVersion: 1,
-        kind: "verification_verdict",
-        headSha: "abc123",
-        reviewLens: "verification",
-        outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
-        commitStatusEnabled: false,
-      },
-      fence: fenceForEpoch(1),
-    });
-    expect(vRow).not.toBeNull();
-    if (!vRow) return;
-
-    const vResult = await projectVerdictOutboxRow({
-      pool: fakePool,
-      store: vStores.verdictStore,
-      prSurface: surface,
-      row: vRow,
-      owner: "o",
-      repo: "r",
-      prNumber: 1,
-      fence: fenceForEpoch(1),
-    });
-    expect(vResult).toEqual({ kind: "deferred", reason: "verification_projector_unavailable" });
-    expect(vStores.getVerdict()?.verdictStatus).toBe("pending");
-
     const pStores = createInMemoryStores(1);
     const provisionalRow = await pStores.verdictStore.upsertVerdictProjection(fakePool, {
       workItemId: "wi-provisional",
@@ -2259,6 +2232,261 @@ describe("executor kernel, canonical artifacts, and verdict projector", () => {
     expect(provisionalClose).not.toHaveBeenCalled();
     expect(provisionalReviewEvent).not.toHaveBeenCalled();
     expect(pStores.getVerdict()?.verdictStatus).toBe("pending");
+  });
+
+  it("decodes verification_verdict payloads for every VerificationDegradationReason", () => {
+    const reasons: readonly VerificationDegradationReason[] = [
+      "thread_resolution_degraded",
+      "thread_resolution_denied",
+      "compare_files_truncated",
+      "verdict_mapping_incomplete",
+      "inventory_narrowed",
+      "stale_head",
+      "objection_answers_capped",
+      "objection_detection_incomplete",
+    ];
+    expect(new Set(reasons)).toEqual(new Set(VERIFICATION_DEGRADATION_REASONS));
+    for (const reason of reasons) {
+      const payload = buildVerificationVerdictProjectionPayload({
+        headSha: "a".repeat(40),
+        cfg: {
+          features: { review: "auto", reviewCadence: "every_push", commitStatus: false },
+          review: { checkFailSeverity: "P2" },
+        },
+        degradation: [reason],
+      });
+      const decoded = decodeVerdictProjectionPayload(payload);
+      expect(decoded).not.toBeNull();
+      expect(decoded?.kind).toBe("verification_verdict");
+      if (decoded?.kind === "verification_verdict") {
+        expect(decoded.degradation).toEqual([reason]);
+      }
+    }
+  });
+
+  it("maps verification_verdict skip, lock-timeout, transient, and surface failures accurately", async () => {
+    const headSha = "b".repeat(40);
+    const makeVerifRow = async (
+      stores: ReturnType<typeof createInMemoryStores>,
+      workItemId: string,
+      opts?: { readonly provisional?: boolean; readonly commitStatus?: boolean },
+    ) => {
+      const row = await stores.verdictStore.upsertVerdictProjection({} as Pool, {
+        workItemId,
+        projectionKind: "verification_verdict",
+        resourceKey: "o/r#1",
+        reviewLens: "verification",
+        headSha,
+        payload: buildVerificationVerdictProjectionPayload({
+          headSha,
+          cfg: {
+            features: {
+              review: "auto",
+              reviewCadence: "every_push",
+              commitStatus: opts?.commitStatus ?? false,
+            },
+            review: { checkFailSeverity: "P2" },
+          },
+          degradation: [],
+          ...(opts?.provisional ? { provisional: true } : {}),
+        }),
+        fence: fenceForEpoch(1),
+      });
+      if (!row) throw new Error("expected verification_verdict row");
+      return row;
+    };
+
+    const makePool = (opts?: { readonly activeReview?: boolean }) =>
+      ({
+        query: vi.fn(async (sql: string) => {
+          if (sql.includes("FROM agent_work_items") && sql.includes("type = 'review'")) {
+            return { rows: opts?.activeReview ? [{ id: "active-review-1" }] : [] };
+          }
+          if (sql.includes("FROM publish_records pr")) {
+            return {
+              rows: [
+                {
+                  work_item_id: "rev-1",
+                  status: "completed",
+                  detail: { headSha },
+                  head_sha: headSha,
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        }),
+      }) as unknown as Pool;
+
+    const lockSpy = vi
+      .spyOn(findingMarkerModule, "threadMutationLock")
+      .mockImplementation(() => async (run) => run());
+    try {
+      const pStores = createInMemoryStores(1);
+      const pRow = await makeVerifRow(pStores, "wi-verif-prov", { provisional: true });
+      const { surface: pSurface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool(),
+          store: pStores.verdictStore,
+          prSurface: pSurface,
+          row: pRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+        }),
+      ).toEqual({ kind: "deferred", reason: "provisional_verdict" });
+      expect(pStores.getVerdict()?.verdictStatus).toBe("pending");
+
+      const aStores = createInMemoryStores(1);
+      const aRow = await makeVerifRow(aStores, "wi-verif-cannot");
+      const { surface: aSurface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool(),
+          store: aStores.verdictStore,
+          prSurface: aSurface,
+          row: aRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+          verificationOverrides: {
+            degradation: [],
+            canPublish: async () => false,
+          },
+        }),
+      ).toEqual({ kind: "superseded" });
+      expect(aStores.getVerdict()?.verdictStatus).toBe("superseded");
+
+      const bStores = createInMemoryStores(1);
+      const bRow = await makeVerifRow(bStores, "wi-verif-throw");
+      const { surface: bSurface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      bSurface.getBotLogin = async () => {
+        throw new Error("github bot login outage");
+      };
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool(),
+          store: bStores.verdictStore,
+          prSurface: bSurface,
+          row: bRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+        }),
+      ).toEqual({ kind: "deferred" });
+      expect(bStores.getVerdict()?.verdictStatus).toBe("pending");
+      expect(bStores.getVerdict()?.publicationAttempts).toBe(1);
+
+      const dStores = createInMemoryStores(1);
+      const dRow = await makeVerifRow(dStores, "wi-verif-active-review");
+      const { surface: dSurface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool({ activeReview: true }),
+          store: dStores.verdictStore,
+          prSurface: dSurface,
+          row: dRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+        }),
+      ).toEqual({ kind: "deferred" });
+      expect(dStores.getVerdict()?.verdictStatus).toBe("pending");
+      expect(dStores.getVerdict()?.publicationAttempts).toBe(1);
+
+      const eStores = createInMemoryStores(1);
+      const eRow = await makeVerifRow(eStores, "wi-verif-inv-partial");
+      const { surface: eSurface, controls: eControls } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      eControls.setThreadResolutionStatus("partial", "graphql truncated");
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool(),
+          store: eStores.verdictStore,
+          prSurface: eSurface,
+          row: eRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+        }),
+      ).toEqual({ kind: "deferred" });
+      expect(eStores.getVerdict()?.verdictStatus).toBe("pending");
+      expect(eStores.getVerdict()?.publicationAttempts).toBe(1);
+
+      const fStores = createInMemoryStores(1);
+      const fRow = await makeVerifRow(fStores, "wi-verif-surface-fail", { commitStatus: true });
+      const { surface: fSurface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      fSurface.finishReviewCheck = async () => {
+        throw new Error("check run 502");
+      };
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool(),
+          store: fStores.verdictStore,
+          prSurface: fSurface,
+          row: fRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+        }),
+      ).toEqual({ kind: "deferred" });
+      expect(fStores.getVerdict()?.verdictStatus).toBe("pending");
+      expect(fStores.getVerdict()?.publicationAttempts).toBe(1);
+
+      lockSpy.mockImplementationOnce(() => async () => {
+        throw new AppError({
+          domain: "agent_work",
+          kind: "thread_mutation_lock_timeout",
+          message: "lock timeout",
+        });
+      });
+      const cStores = createInMemoryStores(1);
+      const cRow = await makeVerifRow(cStores, "wi-verif-lock");
+      const { surface: cSurface } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 1 },
+        { headSha },
+      );
+      expect(
+        await projectVerdictOutboxRow({
+          pool: makePool(),
+          store: cStores.verdictStore,
+          prSurface: cSurface,
+          row: cRow,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          fence: fenceForEpoch(1),
+        }),
+      ).toEqual({ kind: "deferred" });
+      expect(cStores.getVerdict()?.verdictStatus).toBe("pending");
+      expect(cStores.getVerdict()?.publicationAttempts).toBe(1);
+    } finally {
+      lockSpy.mockRestore();
+    }
   });
 
   it("enforces maxPublicationAttempts on oversized bypass outputs without rerunning produce past budget", async () => {
