@@ -301,29 +301,6 @@ function withHeaders(response: Response, apply: (headers: Headers) => void) {
   );
 }
 
-export async function withoutModulePreload(response: Response) {
-  const type = response.headers.get("content-type") ?? "";
-  if (!type.includes("text/html")) {
-    return response;
-  }
-  const html = await response.text();
-  const next = html.replace(/<link rel="modulepreload" href="[^"]+"\/>/g, "");
-  if (next === html) {
-    return new Response(html, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  }
-  const headers = new Headers(response.headers);
-  headers.delete("content-length");
-  return new Response(next, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
-
 export function decorateHtmlResponse(response: Response) {
   return ((pinnedReturn: Response) => pinnedReturn)(
     withHeaders(response, (headers) => {
@@ -338,32 +315,6 @@ export function decorateHtmlResponse(response: Response) {
       }
     }),
   );
-}
-
-export async function headResponse(
-  request: Request,
-  handler: (request: Request) => Response | Promise<Response>,
-) {
-  const response = await handler(request);
-  return new Response(null, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: new Headers(response.headers),
-  });
-}
-
-export function restateAcceptAsHtml(headers: Headers) {
-  const accept = headers.get("Accept");
-  if (accept === null) {
-    return;
-  }
-  const rendersHtml = accept
-    .split(",")
-    .some((part) => part.trimStart().startsWith(HTML_TYPE) || part.trimStart().startsWith("*/*"));
-  if (rendersHtml) {
-    return;
-  }
-  headers.set("Accept", HTML_TYPE);
 }
 
 export function notFoundResponse(pathname: string, accept: string | null, rendered: Response) {

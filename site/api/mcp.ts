@@ -1,13 +1,15 @@
-import { mcpMethodNotAllowed, mcpPostResponse } from "../lib/mcpServer.ts";
+import { dispatchFixedPath } from "../lib/vercelAdapter.ts";
 
-export function POST(request: Request) {
-  return mcpPostResponse(request);
+function handle(request: Request) {
+  return dispatchFixedPath(request, "/mcp");
 }
 
-export function GET() {
-  return mcpMethodNotAllowed();
-}
-
-export function HEAD() {
-  return mcpMethodNotAllowed();
-}
+export {
+  handle as GET,
+  handle as HEAD,
+  handle as POST,
+  handle as PUT,
+  handle as PATCH,
+  handle as DELETE,
+  handle as OPTIONS,
+};
