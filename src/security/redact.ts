@@ -45,6 +45,10 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/i,
   /\b(?:DATABASE_URL|(?:OPENAI|ANTHROPIC|GOOGLE_GENERATIVE_AI|CURSOR)_API_KEY|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?[A-Za-z0-9_./:@+-]{12,}["']?/i,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
+  /\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["'`](?!\s*["'`])[^"'`\s${}]{6,}["'`]/i,
+  /\bAuthorization["']?\s*:\s*(?:["'`]?\s*(?:Basic|Bearer|Token|Digest)\s+[A-Za-z0-9._~+/=-]{8,}|["'`][A-Za-z0-9._~+/=-]{12,}["'`])/i,
+  /\b(?:verification|one[- ]time|2fa|mfa|security|auth(?:entication)?)\s+code\s*(?:[:=]|is)\s*\d{4,8}\b/i,
+  /\b(?:otp|passcode)\s*(?:[:=]|is)\s*\d{4,8}\b/i,
 ];
 
 let defaultRedactPii = false;

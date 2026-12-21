@@ -2019,6 +2019,38 @@ describe("triage work definition", () => {
         ],
       }),
     );
+
+    const syntheticSecret = "a".repeat(16);
+    const syntheticBasicHeader = [
+      "Authorization:",
+      "Basic",
+      Buffer.from("user:pass").toString("base64"),
+    ].join(" ");
+    for (const literalSecretDiff of [
+      `diff --git a/src/app.ts b/src/app.ts\n+const clientSecret = "${syntheticSecret}";\n`,
+      `diff --git a/src/app.ts b/src/app.ts\n+${syntheticBasicHeader}\n`,
+    ]) {
+      vi.mocked(artifactRepo.saveWorkOutputArtifact).mockClear();
+      mocks.publishTriage.mockClear();
+      mocks.withWritablePrCheckout.mockImplementation(async (_params, run) =>
+        run({
+          dir: "/tmp/checkout",
+          headRef: "branch",
+          baseSha: "a".repeat(40),
+          commit: vi.fn(),
+          push: vi.fn(),
+          listCommittedShas: () => [committedSha],
+          listCommittedDetails: () => [
+            { sha: committedSha, subject: "fix: auth", diff: literalSecretDiff },
+          ],
+        }),
+      );
+      await expect(runExecution()).rejects.toMatchObject({
+        code: "triage.patch_secret_detected",
+      });
+      expect(vi.mocked(artifactRepo.saveWorkOutputArtifact)).not.toHaveBeenCalled();
+      expect(mocks.publishTriage).not.toHaveBeenCalled();
+    }
   });
 
   it("degrades with replay_commit_errors and drops only failed fixed verdicts on apply replay", async () => {
