@@ -1,50 +1,43 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { renderRobotsTxt } from "../lib/discovery.ts";
-import { renderSitemapXml } from "../lib/discovery.ts";
-import { lastmodForSitemapPath } from "../lib/contentRevision.ts";
-import { renderLlmsTxt } from "../lib/llmsKnowledge.ts";
-import { renderOpenApiDocument } from "../lib/openapi.ts";
-import { siteManifest } from "../lib/seo.ts";
-import { renderAgentInstructionsMarkdown, renderHomeMarkdown } from "../lib/pageMarkdown.ts";
-import {
-  renderAuthMd,
-  renderReadPrAgentSkill,
-  renderSiteHealth,
-  renderMcpServerCard,
-  renderAiCatalog,
-  renderApiCatalog,
-  renderAgentSkillsIndex,
-} from "../lib/agentDiscovery.ts";
+import { STATIC_EMITTED_ROUTES } from "../lib/routeManifest.ts";
+import { readPreparedRevisionDates } from "./revisionDates.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
-const distDir = path.join(siteDir, process.env.SITE_OUT_DIR ?? "dist");
 
-async function write(relPath, body) {
-  const target = path.join(distDir, relPath);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, body);
+function resolveContainedTarget(distDir, relPath) {
+  const resolvedDist = path.resolve(distDir);
+  const target = path.resolve(resolvedDist, relPath);
+  if (!target.startsWith(`${resolvedDist}${path.sep}`)) {
+    throw new Error(`Static emission path escapes output directory: ${relPath}`);
+  }
+  return target;
 }
 
-const files = {
-  "robots.txt": renderRobotsTxt(),
-  "sitemap.xml": renderSitemapXml(lastmodForSitemapPath),
-  "llms.txt": renderLlmsTxt(),
-  "agents.md": renderAgentInstructionsMarkdown(),
-  "openapi.json": JSON.stringify(renderOpenApiDocument()),
-  "site.webmanifest": `${JSON.stringify(siteManifest(), null, 2)}\n`,
-  health: renderSiteHealth(),
-  "auth.md": renderAuthMd(),
-  "index.md": renderHomeMarkdown(),
-  ".well-known/ai-catalog.json": renderAiCatalog(),
-  ".well-known/api-catalog": renderApiCatalog(),
-  ".well-known/mcp/server-card.json": renderMcpServerCard(),
-  ".well-known/agent-skills/index.json": await renderAgentSkillsIndex(),
-  ".well-known/agent-skills/read-pr-agent/SKILL.md": renderReadPrAgentSkill(),
-};
-
-for (const [relPath, body] of Object.entries(files)) {
-  await write(relPath, body);
+export async function emitStaticDocuments(
+  distDir = path.resolve(siteDir, process.env.SITE_OUT_DIR ?? "dist"),
+  revisionDates = readPreparedRevisionDates({ siteDir }),
+) {
+  const seen = new Set();
+  const emitted = [];
+  for (const route of STATIC_EMITTED_ROUTES) {
+    const relPath = route.staticEmission.relativePath;
+    if (seen.has(relPath)) {
+      throw new Error(`Duplicate static emission target: ${relPath}`);
+    }
+    seen.add(relPath);
+    const target = resolveContainedTarget(distDir, relPath);
+    const body = await route.staticEmission.render(revisionDates);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, body);
+    emitted.push(relPath);
+  }
+  return emitted;
 }
-console.log(`Emitted ${Object.keys(files).length} static machine-readable files`);
+
+const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isCli) {
+  const emitted = await emitStaticDocuments();
+  console.log(`Emitted ${emitted.length} static machine-readable files`);
+}

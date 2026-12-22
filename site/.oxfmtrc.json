@@ -1,5 +1,5 @@
 {
-  "ignorePatterns": ["dist/**", ".ssr/**", "routeTree.gen.ts", "node_modules/**"],
+  "ignorePatterns": ["dist/**", ".ssr/**", ".generated/**", "routeTree.gen.ts", "node_modules/**"],
   "printWidth": 100,
   "semi": true,
   "singleQuote": false

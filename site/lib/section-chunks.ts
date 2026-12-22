@@ -11,6 +11,9 @@ export const sectionLoaders = {
 } as const;
 
 export type SectionId = keyof typeof sectionLoaders;
+export type SectionChunkStatus = "idle" | "loading" | "ready" | "failed";
+
+type LoaderMap = Record<SectionId, () => Promise<unknown>>;
 
 const HASH_TO_SECTION: Record<string, SectionId> = {
   providers: "providers",
@@ -23,53 +26,90 @@ const HASH_TO_SECTION: Record<string, SectionId> = {
   usage: "usage",
 };
 
-const inflight = new Map<SectionId, Promise<unknown>>();
-const opened = new Set<SectionId>();
-const listeners = new Set<(id: SectionId) => void>();
+export function createSectionChunkController(loaders: LoaderMap) {
+  const status = new Map<SectionId, SectionChunkStatus>();
+  const inflight = new Map<SectionId, Promise<unknown>>();
+  const modules = new Map<SectionId, unknown>();
+  const listeners = new Set<(id: SectionId) => void>();
 
-function openSection(id: SectionId) {
-  if (opened.has(id)) {
-    return;
-  }
-  opened.add(id);
-  listeners.forEach((listener) => {
-    listener(id);
-  });
-}
+  const notify = (id: SectionId) => {
+    listeners.forEach((listener) => {
+      listener(id);
+    });
+  };
 
-export function onSectionPrefetch(listener: (id: SectionId) => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
+  const getSectionStatus = (id: SectionId): SectionChunkStatus => status.get(id) ?? "idle";
+
+  const isSectionOpen = (id: SectionId): boolean => {
+    const current = getSectionStatus(id);
+    return current === "loading" || current === "ready";
+  };
+
+  const onSectionPrefetch = (listener: (id: SectionId) => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+
+  const prefetchSection = (
+    id: SectionId,
+    options?: { readonly force?: boolean },
+  ): Promise<unknown> => {
+    const current = getSectionStatus(id);
+    if (current === "ready") {
+      return Promise.resolve(modules.get(id));
+    }
+    if (current === "failed" && options?.force !== true) {
+      return Promise.reject(new Error(`Section chunk "${id}" already failed to load`));
+    }
+    const existing = inflight.get(id);
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    status.set(id, "loading");
+    const pending = loaders[id]()
+      .then((mod) => {
+        modules.set(id, mod);
+        status.set(id, "ready");
+        inflight.delete(id);
+        return mod;
+      })
+      .catch((error: unknown) => {
+        status.set(id, "failed");
+        inflight.delete(id);
+        throw error;
+      });
+    inflight.set(id, pending);
+    notify(id);
+    return pending;
+  };
+
+  const prefetchAllSections = () => {
+    for (const id of Object.keys(loaders)) {
+      if (isSectionId(id)) {
+        void prefetchSection(id).catch(() => {});
+      }
+    }
+  };
+
+  return {
+    getSectionStatus,
+    isSectionOpen,
+    onSectionPrefetch,
+    prefetchSection,
+    prefetchAllSections,
   };
 }
 
-export function isSectionOpen(id: SectionId) {
-  return opened.has(id);
-}
+const defaultController = createSectionChunkController(sectionLoaders);
 
-export function prefetchSection(id: SectionId) {
-  openSection(id);
-  const existing = inflight.get(id);
-  if (existing !== undefined) {
-    return existing;
-  }
-  const pending = sectionLoaders[id]();
-  pending.catch(() => {
-    inflight.delete(id);
-    opened.delete(id);
-  });
-  inflight.set(id, pending);
-  return pending;
-}
-
-export function prefetchAllSections() {
-  for (const id of Object.keys(sectionLoaders)) {
-    if (isSectionId(id)) {
-      void prefetchSection(id);
-    }
-  }
-}
+export const getSectionStatus = defaultController.getSectionStatus;
+export const isSectionOpen = defaultController.isSectionOpen;
+export const onSectionPrefetch = defaultController.onSectionPrefetch;
+export const prefetchSection = defaultController.prefetchSection;
+export const prefetchAllSections = defaultController.prefetchAllSections;
 
 export function sectionIdFromHref(href: string) {
   const hashIndex = href.indexOf("#");
