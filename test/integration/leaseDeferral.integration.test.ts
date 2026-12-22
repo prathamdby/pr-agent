@@ -1061,6 +1061,47 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
     }
   });
 
+  it("does not repeat the drain wait when a handler outlives shutdown", async () => {
+    const caseId = randomUUID();
+    const drainSeconds = 3;
+    const resources = await openAgentWorkWorkerResources(
+      makeTestConfig({
+        runtime: { databaseUrl: DATABASE_URL, role: "worker" },
+        queue: { ...queueConfig.queue, shutdownDrainTimeoutSeconds: drainSeconds },
+      }),
+      { settleTimeoutMs: 100 },
+    );
+    resources.boss.on("error", () => undefined);
+    let started: () => void = () => undefined;
+    const handlerStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await resources.boss.work(CI_PROJECTION_QUEUE, { pollingIntervalSeconds: 0.5 }, async () =>
+        resources.executions.track(async () => {
+          started();
+          await released;
+        }),
+      );
+      await resources.boss.send(CI_PROJECTION_QUEUE, { caseId });
+      await handlerStarted;
+
+      const closingAt = performance.now();
+      await resources.close();
+      const closeSeconds = (performance.now() - closingAt) / 1_000;
+
+      expect(closeSeconds).toBeGreaterThanOrEqual(drainSeconds - 0.1);
+      expect(closeSeconds).toBeLessThan(drainSeconds + 2);
+    } finally {
+      release();
+      await pool.query(`DELETE FROM pgboss.job WHERE data->>'caseId' = $1`, [caseId]);
+    }
+  });
+
   it("flips pre-existing key_strict_fifo queue policies when migration 023 replays", async () => {
     const { rows: regclass } = await pool.query<{ reg: string | null }>(
       `SELECT to_regclass('pgboss.queue')::text AS reg`,

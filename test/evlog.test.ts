@@ -13,6 +13,7 @@ import {
   LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS,
 } from "../src/settings/index.ts";
 import { APP_VERSION, readAppVersion } from "../src/version.ts";
+import { makeTestConfig } from "./helpers/config.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
 
@@ -787,5 +788,64 @@ describe("PostHog log shipping", () => {
     expect(
       requests.reduce((total, init) => total + Buffer.byteLength(bodyOf(init)), 0),
     ).toBeLessThanOrEqual(LOG_SHIPPING_MAX_QUEUED_BYTES);
+  });
+
+  it.each([
+    ["a clean close", async () => ({ close: async () => undefined }), 0],
+    [
+      "a failed close",
+      async () => ({ close: async () => Promise.reject(new Error("close failed")) }),
+      1,
+    ],
+    ["a failed start", async () => Promise.reject(new Error("port in use")), 1],
+  ])("exits only after the last lines arrive following %s", async (_case, startServer, code) => {
+    const requested = deferred<void>();
+    const delivered = deferred<Response>();
+    const exited = deferred<unknown>();
+    stubFetch(() => {
+      requested.resolve();
+      return delivered.promise;
+    });
+    vi.spyOn(process, "once").mockImplementation((signal, listener) => {
+      if (signal === "SIGTERM") listener(signal);
+      return process;
+    });
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const exit = vi.spyOn(process, "exit").mockImplementation((exitCode) => {
+      exited.resolve(exitCode);
+      return undefined as never;
+    });
+    const { projectToken, host, processRole: role } = { ...shipTo, processRole: "web" as const };
+    const cfg = makeTestConfig({
+      runtime: { role },
+      logging: { level: "info", pretty: false, redact: true },
+      posthog: { projectToken, host },
+    });
+    vi.resetModules();
+    vi.doMock("../src/settings/index.ts", async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      loadConfig: async () => cfg,
+    }));
+    vi.doMock("../src/analytics/index.ts", async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      initAnalytics: async () => undefined,
+    }));
+    vi.doMock("../src/github/appAuth.ts", () => ({ prewarmAppBotIdentity: () => undefined }));
+    vi.doMock("../src/server.ts", () => ({ startWebhookServer: startServer }));
+
+    try {
+      await import("../src/index.ts");
+      await requested.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(exit).not.toHaveBeenCalled();
+
+      delivered.resolve(new Response("{}"));
+      await expect(exited.promise).resolves.toBe(code);
+    } finally {
+      for (const module of ["settings/index", "analytics/index", "github/appAuth", "server"]) {
+        vi.doUnmock(`../src/${module}.ts`);
+      }
+      vi.resetModules();
+    }
   });
 });
