@@ -6,7 +6,7 @@ import { renderThemeScript } from "../lib/theme.ts";
 import { seoHead } from "../lib/seo.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
-const distDir = path.join(siteDir, process.env.SITE_OUT_DIR ?? "dist");
+const distDir = path.resolve(siteDir, process.env.SITE_OUT_DIR ?? "dist");
 
 const ANALYTICS_SCRIPT =
   'window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)};function loadInsights(){var script=document.createElement("script");script.src="/_vercel/insights/script.js";script.defer=!0;document.head.appendChild(script)}if(document.readyState==="complete")loadInsights();else addEventListener("load",loadInsights,{once:!0});';

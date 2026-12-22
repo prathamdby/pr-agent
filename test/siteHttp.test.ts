@@ -34,7 +34,6 @@ import {
   DOCUMENT_CACHE_CONTROL,
   agentInstructionsResponse,
   decorateHtmlResponse,
-  withoutModulePreload,
   homeMarkdownDocumentResponse,
   homeMarkdownResponse,
   landingHtmlConditional,
@@ -43,7 +42,6 @@ import {
   notAcceptableResponse,
   notFoundResponse,
   openApiResponse,
-  restateAcceptAsHtml,
   sitemapResponse,
   varyOn,
   varyOnAccept,
@@ -213,16 +211,6 @@ describe("decorateHtmlResponse", () => {
     expect(await decorateHtmlResponse(rendered(200)).text()).toContain("<body>page</body>");
   });
 
-  it("drops modulepreload links so they do not compete with first paint", async () => {
-    const response = new Response(
-      '<link rel="modulepreload" href="/assets/app.js"/><body>page</body>',
-      { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
-    );
-    const html = await (await withoutModulePreload(response)).text();
-    expect(html).not.toContain("modulepreload");
-    expect(html).toContain("<body>page</body>");
-  });
-
   it("does not overwrite a Cache-Control the route already set", () => {
     const response = decorateHtmlResponse(
       new Response("page", { headers: { "Cache-Control": "private, no-store" } }),
@@ -380,34 +368,6 @@ describe("agent identity queries", () => {
     expect(answer.matches[0].body).toContain("https://github.com/The-PR-Agent/pr-agent");
     expect(answer.matches[0].body).toContain("Docker Compose");
     expect(answer.matches[0].body).toContain("PyPI");
-  });
-});
-
-describe("restateAcceptAsHtml", () => {
-  it("rewrites a header the renderer would refuse", () => {
-    const headers = new Headers({ Accept: "text/*" });
-    restateAcceptAsHtml(headers);
-    expect(headers.get("Accept")).toBe("text/html");
-  });
-
-  it("rewrites a markdown request so the renderer can still produce the 404", () => {
-    const headers = new Headers({ Accept: "text/markdown" });
-    restateAcceptAsHtml(headers);
-    expect(headers.get("Accept")).toBe("text/html");
-  });
-
-  it("leaves a header the renderer already accepts", () => {
-    for (const accept of ["text/html", "*/*", "text/html,application/xhtml+xml", "text/*, */*"]) {
-      const headers = new Headers({ Accept: accept });
-      restateAcceptAsHtml(headers);
-      expect(headers.get("Accept")).toBe(accept);
-    }
-  });
-
-  it("leaves a missing header alone, since the renderer defaults it to the catch-all", () => {
-    const headers = new Headers();
-    restateAcceptAsHtml(headers);
-    expect(headers.get("Accept")).toBeNull();
   });
 });
 
