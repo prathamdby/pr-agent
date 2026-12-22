@@ -139,7 +139,7 @@ These rules are followed without exception. They are grouped the way the site ap
 | `--font-sans` | `"Allo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif` | Everything except code                |
 | `--font-mono` | `"Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`          | `code`, `pre`, `kbd`, commands, paths |
 
-Both faces are variable (`font-weight: 100 900`), `font-display: swap`, self-hosted under `site/public/fonts/`. Allo’s licence is `site/public/fonts/licenses/allo-OFL.txt`. Geist Mono’s licence is `site/public/fonts/licenses/geist-OFL.txt`. `site/lib/seo.ts` emits the sans file preload link (`rel="preload" as="font" type="font/woff2" crossOrigin="anonymous"`), and `site/scripts/prerender.mjs` writes it into the document. Mono loads on demand. The woff2 files are produced by `python3 site/scripts/subset-site-fonts.py` from the TTF masters in `site/assets/fonts/`. The script requires fontTools 4.68.0 and brotli 1.2.1 (`python3 -m pip install fonttools==4.68.0 brotli==1.2.1`). They keep Latin-1, Latin Extended-A, and the painted extras. Rerun the script when painted text gains a missing character or when a new weight or OpenType feature is used.
+Both faces are variable (`font-weight: 100 900`), `font-display: swap`, self-hosted under `site/public/fonts/`. Allo’s licence is `site/public/fonts/licenses/allo-OFL.txt`. Geist Mono’s licence is `site/public/fonts/licenses/geist-OFL.txt`. `site/lib/seo.ts` emits the sans file preload link (`rel="preload" as="font" type="font/woff2" crossOrigin="anonymous"`), and `site/lib/htmlDocument.ts` writes it into both prerendered and dev SSR documents. Mono loads on demand. The woff2 files are produced by `python3 site/scripts/subset-site-fonts.py` from the TTF masters in `site/assets/fonts/`. The script requires fontTools 4.68.0 and brotli 1.2.1 (`python3 -m pip install fonttools==4.68.0 brotli==1.2.1`). They keep Latin-1, Latin Extended-A, and the painted extras. Rerun the script when painted text gains a missing character or when a new weight or OpenType feature is used.
 
 Allo’s roundness stays at its default, 50. The subset script pins `ROND` there before subsetting, because the pages never move that axis, and optical size still follows the font size. It passes `ccmp`, `liga`, `kern`, `tnum`, and `calt`. `code`, `pre`, and `kbd` set `font-feature-settings: normal`.
 
@@ -332,7 +332,7 @@ Rules that go with the table:
 Light is the default set of values; dark re-points a subset of them. There is one mechanism and it is the same for every component.
 
 - **The switch.** `data-theme="light" | "dark"` on `<html>`. In `globals.css` the `:root` block holds the light primitives and a nested `&[data-theme="dark"]` block re-points the ones that flip (the table under [Primitives](#primitives)), sets `color-scheme: dark`, and flips the weights of shadows, clouds, type, and the header edge. Semantic tokens and components never change.
-- **Before first paint.** `renderThemeScript()` in `site/lib/theme.ts` is inlined in the head by `site/scripts/prerender.mjs`. It reads `localStorage.theme` (`"light"` or `"dark"`), falls back to `prefers-color-scheme`, sets `data-theme`, and updates `theme-color` (`#ffffff` or `#0b111c`, from `THEME_CHROME`). The theme attribute sits on `<html>` outside the React root, so hydration never owns it. Nothing flashes.
+- **Before first paint.** `renderThemeScript()` in `site/lib/theme.ts` is inlined in the head by `site/lib/htmlDocument.ts`. It reads `localStorage.theme` (`"light"` or `"dark"`), falls back to `prefers-color-scheme`, sets `data-theme`, and updates `theme-color` (`#ffffff` or `#0b111c`, from `THEME_CHROME`). The theme attribute sits on `<html>` outside the React root, so hydration never owns it. Nothing flashes.
 - **The toggle.** `site/components/theme-toggle.tsx`: a two-slot pill (`.theme-toggle`) with a raised thumb (`.theme-thumb`) that slides 30px under the active slot. Sun and Moon are Hugeicons at 1rem (`styles.icon`), stroke 1.5. The group is named “Theme” and the buttons “Light theme” and “Dark theme” with `aria-pressed`. A click keeps the choice in memory and tries to store it, so the system preference only decides until the reader picks, even when storage is blocked. With no choice in memory or storage the page follows the system as it changes. It sits before the GitHub link on desktop and before “Deploy” on a phone. Below a `23.5rem` header it leaves the bar and shows in the mobile menu.
 - **Motion.** The thumb travels in 200ms on `cubic-bezier(0.2, 0.8, 0.2, 1)`. The sun turns 90° as it goes inactive; the moon settles from −30° on `cubic-bezier(0.34, 1.16, 0.64, 1)`. The page crossfades in 200ms through a view transition, and is instant where the API is missing or motion is reduced.
 - **What stays light in dark.** The footer wordmark and the pricing `$0` keep their light cloud fill (`cloud-*` tokens), the primary button keeps its blue, and `on-accent` stays white. Cloud puffs on skies turn into a faint haze (`--color-haze` at `--cloud-strength`).
@@ -740,7 +740,7 @@ Run these before calling a site change done. They are the checks the maintainer 
    | `truncate-tooltip`         | a non-`TruncatedText` element using `shared.truncate`                                                                     |
    | `numeric-stability`        | `table` or `.tabular` missing `tabular-nums` or `geometricPrecision`                                                      |
    | `zh-rules`                 | missing `:lang(zh)` autospace, trim-start, or justified 26em paragraph rules                                              |
-   | `html-lang`                | the prerender template or `index.html` missing `lang="en"`                                                                |
+   | `html-lang`                | `site/lib/htmlDocument.ts` or `index.html` missing `lang="en"`                                                            |
    | `stack-pins`               | a required Redact-stack version drifted, Tailwind installed, workspaces set, or Bun 1.5.0 unpinned                        |
    | `renderer-build`           | Router, StyleX, react(), Babel with reactCompilerPreset, or redact() missing or out of order, or React DOM switch removed |
    | `style-extraction`         | StyleX runtime injection on, CSS layers off, or `stylex.props` used instead of `sx`                                       |
@@ -762,58 +762,60 @@ Run these before calling a site change done. They are the checks the maintainer 
 
 ## File map
 
-| Path                                    | Owns                                                                                                                                                          |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `site/app/globals.css`                  | Fonts, `:root` primitives and semantic tokens, radii, shadows, motion, base layer, global surface/sky recipes                                                 |
-| `site/app/routes/__root.tsx`            | TanStack Router root route, skip link, `.page-frame`, and client robots, canonical, and `og:url` sync                                                         |
-| `site/app/routes/index.tsx`             | Landing route, section order, deferred section islands, `edgeBase="wash"` on `Header`                                                                         |
-| `site/app/router.tsx`                   | Router setup, preload settings, browser and memory routers                                                                                                    |
-| `site/app/entry-client.tsx`             | Client hydration, deferred analytics start                                                                                                                    |
-| `site/app/entry-server.tsx`             | Prerender renderer (`renderToString`) for every public route                                                                                                  |
-| `site/app/start-analytics.ts`           | Interaction- or idle-triggered Vercel Web Analytics and sampled `web-vitals/attribution` reporting                                                            |
-| `site/components/section.tsx`           | `Section`, `SectionHeading`, `SectionTitle`, `Eyebrow` (StyleX)                                                                                               |
-| `site/components/truncated-text.tsx`    | `TruncatedText`: sets a title only while a label is actually cut                                                                                              |
-| `site/components/button.tsx`            | `Button`, `ButtonLink` over the global `.btn` classes                                                                                                         |
-| `site/components/icons.tsx`             | Every UI icon (Hugeicons)                                                                                                                                     |
-| `site/components/header.tsx`            | Sticky header, transparent until it sticks, floating mobile menu, scrim, and `.toolbar-edge`                                                                  |
-| `site/components/theme-toggle.tsx`      | The light and dark switch                                                                                                                                     |
-| `site/components/hero.tsx`              | Hero copy, word pill, staggered entrance, window stage under the hero sky                                                                                     |
-| `site/components/pr-window.tsx`         | The decorative pull request window                                                                                                                            |
-| `site/components/providers.tsx`         | Provider strip                                                                                                                                                |
-| `site/components/provider-logos.tsx`    | Model provider marks                                                                                                                                          |
-| `site/components/features.tsx`          | “How it works” timeline                                                                                                                                       |
-| `site/components/use-cases.tsx`         | Output example tabs                                                                                                                                           |
-| `site/components/capabilities.tsx`      | Commands bento, loop card, triage card                                                                                                                        |
-| `site/components/pricing.tsx`           | Pricing sky band, cloud `$0` figure, and three shell cards                                                                                                    |
-| `site/components/alternatives.tsx`      | Comparison table and cards                                                                                                                                    |
-| `site/components/brand-logos.tsx`       | Competitor marks                                                                                                                                              |
-| `site/components/faq.tsx`               | Native accordion                                                                                                                                              |
-| `site/components/quickstart.tsx`        | Installation steps                                                                                                                                            |
-| `site/components/code-block.tsx`        | `CodeBlock`                                                                                                                                                   |
-| `site/components/copy-button.tsx`       | `CopyButton`                                                                                                                                                  |
-| `site/components/cta-banner.tsx`        | Closing banner on the sky fold, word pill, clone command                                                                                                      |
-| `site/components/footer.tsx`            | Footer columns, legal bar with social marks, wordmark, on the sky fold                                                                                        |
-| `site/components/not-found.tsx`         | 404 page                                                                                                                                                      |
-| `site/components/github-output/*.tsx`   | GitHub-styled primitives and the four output mocks                                                                                                            |
-| `site/styles/shadows.stylex.ts`         | StyleX shadow constants (the only component-side reader of shadow primitives)                                                                                 |
-| `site/styles/shared.ts`                 | Shared StyleX helpers (scroll margin, sr-only, truncate)                                                                                                      |
-| `site/lib/content.ts`                   | Every line of page copy                                                                                                                                       |
-| `site/lib/section-chunks.ts`            | Deferred section loaders and prefetch state for below-the-fold islands                                                                                        |
-| `site/components/deferred-sections.tsx` | Server static-island wrappers, viewport/scroll prefetch, and early-interaction replay                                                                         |
-| `site/lib/analytics.ts`                 | Web-vitals sampling, route/release attribution, and Vercel `track()` calls                                                                                    |
-| `site/lib/agentResources.ts`            | Every machine-readable URL                                                                                                                                    |
-| `site/lib/pageMarkdown.ts`              | Markdown twin of the page and the 404                                                                                                                         |
-| `site/lib/llmsKnowledge.ts`             | `renderLlmsTxt` and the agent profile                                                                                                                         |
-| `site/lib/theme.ts`                     | Storage key, `theme-color` values, and the inline theme script                                                                                                |
-| `site/scripts/prerender.mjs`            | Static HTML renderer for `/` and `/404.html`, with head metadata, Allo and low-priority Geist Mono preloads, route chunk preload, theme script, and analytics |
-| `site/scripts/generate-static.mjs`      | Machine-readable static files and `llms.txt` emission                                                                                                         |
-| `site/scripts/check-budgets.mjs`        | Brotli budgets (cold entry 150 kB, route startup 50 kB, first-view CSS 20 kB)                                                                                 |
-| `site/scripts/build-compare.mjs`        | Same-commit Redact vs React DOM byte and timing comparison                                                                                                    |
-| `site/scripts/replay.mjs`               | Playwright replay of cold entry, warm navigation, and interactions                                                                                            |
-| `site/api/*.ts`                         | Vercel functions for `/`, markdown/406, machine docs with validators, `/llms`, `/mcp`, and HTML not-found recovery                                            |
-| `site/vercel.json`                      | Build/install commands, rewrites, and response headers                                                                                                        |
-| `site/assets/logo-source.png`           | Source of the two accent blues and the social card logo                                                                                                       |
-| `site/scripts/generate-og-image.mjs`    | Social card, hand-mirrored tokens and hero layout                                                                                                             |
-| `site/scripts/subset-site-fonts.py`     | Subset Allo and Geist Mono `woff2` from the TTF masters                                                                                                       |
-| `site/assets/fonts/`                    | Allo and Geist Mono variable `ttf` for the social card, plus licences                                                                                         |
-| `site/public/fonts/`                    | Subset Allo and Geist Mono `woff2` plus licences                                                                                                              |
+| Path                                    | Owns                                                                                                                                 |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `site/app/globals.css`                  | Fonts, `:root` primitives and semantic tokens, radii, shadows, motion, base layer, global surface/sky recipes                        |
+| `site/app/routes/__root.tsx`            | TanStack Router root route, skip link, `.page-frame`, and client robots, canonical, and `og:url` sync                                |
+| `site/app/routes/index.tsx`             | Landing route, section order, deferred section islands, `edgeBase="wash"` on `Header`                                                |
+| `site/app/router.tsx`                   | Router setup, preload settings, browser and memory routers                                                                           |
+| `site/app/entry-client.tsx`             | Client hydration, deferred analytics start                                                                                           |
+| `site/app/entry-server.tsx`             | Prerender renderer (`renderToString`) for every public route                                                                         |
+| `site/app/start-analytics.ts`           | Interaction- or idle-triggered Vercel Web Analytics and sampled `web-vitals/attribution` reporting                                   |
+| `site/components/section.tsx`           | `Section`, `SectionHeading`, `SectionTitle`, `Eyebrow` (StyleX)                                                                      |
+| `site/components/truncated-text.tsx`    | `TruncatedText`: sets a title only while a label is actually cut                                                                     |
+| `site/components/button.tsx`            | `Button`, `ButtonLink` over the global `.btn` classes                                                                                |
+| `site/components/icons.tsx`             | Every UI icon (Hugeicons)                                                                                                            |
+| `site/components/header.tsx`            | Sticky header, transparent until it sticks, floating mobile menu, scrim, and `.toolbar-edge`                                         |
+| `site/components/theme-toggle.tsx`      | The light and dark switch                                                                                                            |
+| `site/components/hero.tsx`              | Hero copy, word pill, staggered entrance, window stage under the hero sky                                                            |
+| `site/components/pr-window.tsx`         | The decorative pull request window                                                                                                   |
+| `site/components/providers.tsx`         | Provider strip                                                                                                                       |
+| `site/components/provider-logos.tsx`    | Model provider marks                                                                                                                 |
+| `site/components/features.tsx`          | “How it works” timeline                                                                                                              |
+| `site/components/use-cases.tsx`         | Output example tabs                                                                                                                  |
+| `site/components/capabilities.tsx`      | Commands bento, loop card, triage card                                                                                               |
+| `site/components/pricing.tsx`           | Pricing sky band, cloud `$0` figure, and three shell cards                                                                           |
+| `site/components/alternatives.tsx`      | Comparison table and cards                                                                                                           |
+| `site/components/brand-logos.tsx`       | Competitor marks                                                                                                                     |
+| `site/components/faq.tsx`               | Native accordion                                                                                                                     |
+| `site/components/quickstart.tsx`        | Installation steps                                                                                                                   |
+| `site/components/code-block.tsx`        | `CodeBlock`                                                                                                                          |
+| `site/components/copy-button.tsx`       | `CopyButton`                                                                                                                         |
+| `site/components/cta-banner.tsx`        | Closing banner on the sky fold, word pill, clone command                                                                             |
+| `site/components/footer.tsx`            | Footer columns, legal bar with social marks, wordmark, on the sky fold                                                               |
+| `site/components/not-found.tsx`         | 404 page                                                                                                                             |
+| `site/components/github-output/*.tsx`   | GitHub-styled primitives and the four output mocks                                                                                   |
+| `site/styles/shadows.stylex.ts`         | StyleX shadow constants (the only component-side reader of shadow primitives)                                                        |
+| `site/styles/shared.ts`                 | Shared StyleX helpers (scroll margin, sr-only, truncate)                                                                             |
+| `site/lib/content.ts`                   | Every line of page copy                                                                                                              |
+| `site/lib/section-chunks.ts`            | Deferred section loaders and prefetch state for below-the-fold islands                                                               |
+| `site/components/deferred-sections.tsx` | Server static-island wrappers, viewport/scroll prefetch, and early-interaction replay                                                |
+| `site/lib/analytics.ts`                 | Web-vitals sampling, route/release attribution, and Vercel `track()` calls                                                           |
+| `site/lib/agentResources.ts`            | Every machine-readable URL                                                                                                           |
+| `site/lib/pageMarkdown.ts`              | Markdown twin of the page and the 404                                                                                                |
+| `site/lib/llmsKnowledge.ts`             | `renderLlmsTxt` and the agent profile                                                                                                |
+| `site/lib/theme.ts`                     | Storage key, `theme-color` values, and the inline theme script                                                                       |
+| `site/lib/htmlDocument.ts`              | Shared HTML document template for prerender and Vite dev SSR, with head metadata, font preloads, theme script, WebMCP, and analytics |
+| `site/lib/routeManifestVitePlugin.ts`   | Dev-only Vite middleware serving the route manifest, SSR HTML (`no-store`), negotiation, `/mcp`, and real HTTP 404s                  |
+| `site/scripts/prerender.mjs`            | Static HTML writer for `/` and `/404.html` using `site/lib/htmlDocument.ts` and the Vite client manifest                             |
+| `site/scripts/generate-static.mjs`      | Machine-readable static files and `llms.txt` emission                                                                                |
+| `site/scripts/check-budgets.mjs`        | Brotli budgets (cold entry 150 kB, route startup 50 kB, first-view CSS 20 kB)                                                        |
+| `site/scripts/build-compare.mjs`        | Same-commit Redact vs React DOM byte and timing comparison                                                                           |
+| `site/scripts/replay.mjs`               | Playwright replay of cold entry, warm navigation, and interactions                                                                   |
+| `site/api/*.ts`                         | Vercel functions for `/`, markdown/406, machine docs with validators, `/llms`, `/mcp`, and HTML not-found recovery                   |
+| `site/vercel.json`                      | Build/install commands, rewrites, and response headers                                                                               |
+| `site/assets/logo-source.png`           | Source of the two accent blues and the social card logo                                                                              |
+| `site/scripts/generate-og-image.mjs`    | Social card, hand-mirrored tokens and hero layout                                                                                    |
+| `site/scripts/subset-site-fonts.py`     | Subset Allo and Geist Mono `woff2` from the TTF masters                                                                              |
+| `site/assets/fonts/`                    | Allo and Geist Mono variable `ttf` for the social card, plus licences                                                                |
+| `site/public/fonts/`                    | Subset Allo and Geist Mono `woff2` plus licences                                                                                     |

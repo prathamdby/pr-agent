@@ -70,9 +70,21 @@ export async function handleNotFoundRequest(
   return finalizeResponse(method, response);
 }
 
+export type SiteDispatchOptions = {
+  readonly skipHtmlConditional?: boolean;
+};
+
+function requestWithoutConditionals(request: Request): Request {
+  const headers = new Headers(request.headers);
+  headers.delete("If-None-Match");
+  headers.delete("If-Modified-Since");
+  return new Request(request.url, { method: request.method, headers });
+}
+
 export async function handleSiteRequest(
   request: Request,
   documents: HtmlDocuments,
+  options?: SiteDispatchOptions,
 ): Promise<Response> {
   const url = new URL(request.url);
   const route = SITE_ROUTES_BY_PATH.get(url.pathname);
@@ -88,6 +100,13 @@ export async function handleSiteRequest(
     return finalizeResponse(method, response);
   }
 
-  const response = await route.handle(request, documents);
+  const effectiveRequest =
+    options?.skipHtmlConditional === true &&
+    route.kind === "home" &&
+    negotiateType(request.headers.get("Accept"), ["text/html", "text/markdown"]) === "text/html"
+      ? requestWithoutConditionals(request)
+      : request;
+
+  const response = await route.handle(effectiveRequest, documents);
   return finalizeResponse(method, response);
 }

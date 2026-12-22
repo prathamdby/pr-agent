@@ -1808,6 +1808,18 @@ export const styles = stylex.create({
     });
   });
 
+  it("flags html-lang when lang=en is removed from site/lib/htmlDocument.ts", () => {
+    withDesignFixture((root) => {
+      const docPath = join(root, "site", "lib", "htmlDocument.ts");
+      const original = readFileSync(docPath, "utf8");
+      writeFileSync(docPath, original.replace('<html lang="en"', "<html"));
+      const result = runDesignCheck(root);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain("FAIL html-lang");
+      expect(result.stdout).toContain("site/lib/htmlDocument.ts");
+    });
+  });
+
   it("refuses to bootstrap the baseline under CI", () => {
     withDesignFixture((root) => {
       const result = runDesignCheck(root, ["--bootstrap"], { ...process.env, CI: "true" });

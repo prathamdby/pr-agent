@@ -68,6 +68,10 @@ export function revisionFor(id: ContentRevisionId): ContentRevision {
   return getContentRevisionManifest()[id];
 }
 
+export function setRuntimeContentRevisionManifest(manifest: ContentRevisionManifest | null) {
+  cachedManifest = manifest === null ? null : readRevisionManifest(manifest);
+}
+
 export function setContentRevisionManifestForTest(manifest: ContentRevisionManifest | null) {
   testManifestOverride = manifest === null ? null : readRevisionManifest(manifest);
 }

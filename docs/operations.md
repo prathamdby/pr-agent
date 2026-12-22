@@ -352,7 +352,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run test:watch`                                          | Vitest watch mode                                                                                                                    |
 | `npm run test:integration`                                    | Vitest integration suite (requires Postgres; fails fast if unreachable)                                                              |
 | `npm run test:integration:inventory`                          | Same suite, but may skip DB cases and the Docker-dependent compose suite when those dependencies are absent                          |
-| `npm run site:dev`                                            | Landing site local dev (`bun run --cwd site dev`)                                                                                    |
+| `npm run site:dev`                                            | Landing site local dev with SSR HTML (`no-store`), manifest route parity, `/mcp`, and real HTTP 404s                                 |
 | `npm run site:build`                                          | Landing site production build, prerender, static files, and budgets                                                                  |
 | `npm run check:site`                                          | Site check, lint, format check, production build, Bun tests, and design guard                                                        |
 | `npm run check:site-design`                                   | Landing site design-system check against `scripts/baselines/site-design-baseline.json`                                               |
