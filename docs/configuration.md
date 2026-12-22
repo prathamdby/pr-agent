@@ -772,6 +772,7 @@ limits do not change the pool defaults below or add an environment setting.
 | `QUEUE_DIAGNOSTICS_QUEUED_WARN_THRESHOLD`        | 10      | per-queue queued count that triggers a queue depth warning                                                     |
 | `QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD`      | 10      | per-queue deferred count that triggers a queue depth warning                                                   |
 | `QUEUE_DIAGNOSTICS_OLDEST_RUNNING_WARN_MS`       | 300000  | oldest running work item age that triggers a warning                                                           |
+| `QUEUE_DIAGNOSTICS_DEAD_LETTER_CAUSE_LIMIT`      | 5       | most recent distinct failure messages listed per dead-letter queue in its warning                              |
 | `GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO`          | 0.1     | remaining GitHub rate-limit ratio below which a headroom warning logs                                          |
 | `WIDE_EVENTS_HIGH_WATER_RATIO`                   | 0.8     | fraction of `LOG_MAX_WIDE_EVENTS` that triggers a high-water warning                                           |
 | `CACHE_HIT_DROP_BASELINE`                        | 0.5     | minimum previous-turn prompt cache hit rate before drop warnings apply                                         |

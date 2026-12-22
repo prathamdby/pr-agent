@@ -12,7 +12,9 @@ import {
 import { reviewVerdict } from "../../src/agentWork/reviewVerdict.ts";
 import { withOwnVerdictClose } from "../../src/agentWork/publishRecordRepository.ts";
 import {
+  collectQueueDiagnostics,
   listTerminalReviewsWithOpenOwnChecks,
+  logQueueDiagnosticsReport,
   reconcileLostRunningWork,
   reconcileStaleQueuedWork,
 } from "../../src/agentWork/workerHealth.ts";
@@ -22,7 +24,6 @@ import {
   markWorkCompleted,
 } from "../../src/agentWork/workItemStateRepository.ts";
 import { recordReviewCheckRun } from "../../src/agentWork/publishRecordRepository.ts";
-import { collectQueueDiagnostics } from "../../src/agentWork/workerHealth.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
 import * as analytics from "../../src/analytics/index.ts";
@@ -42,6 +43,8 @@ import {
   DEFAULT_QUEUE_RETRY_LIMIT,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
   ASK_QUEUE,
+  CI_PROJECTION_DEAD_LETTER_QUEUE,
+  CI_PROJECTION_QUEUE,
   DESCRIPTION_QUEUE,
   REVIEW_QUEUE,
   STALE_QUEUED_WORK_GRACE_SECONDS,
@@ -244,6 +247,56 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     );
     return rows[0]?.outstanding_count ?? null;
   }
+
+  it("reports why jobs died once per new dead letter", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const reported = new Map<string, string>();
+    const die = async (failure: Error | string) => {
+      const id = await boss.send(CI_PROJECTION_QUEUE, { owner: OWNER }, { retryLimit: 0 });
+      const [job] = await boss.fetch(CI_PROJECTION_QUEUE);
+      expect(job?.id).toBe(id);
+      await boss.fail(CI_PROJECTION_QUEUE, job!.id, failure as object);
+    };
+    const tick = async () => {
+      logQueueDiagnosticsReport(
+        await collectQueueDiagnostics({
+          boss,
+          pool,
+          now: new Date(),
+          diagnosticQueues: [],
+          dlqQueues: [CI_PROJECTION_DEAD_LETTER_QUEUE],
+        }),
+        reported,
+      );
+      return logWarn.mock.calls
+        .filter(([event]) => event === "agent_dead_letter_non_empty")
+        .map(([, meta]) => meta);
+    };
+
+    await die(new Error("GitHub returned 502"));
+    await die("pg-boss shut down while active");
+    await die(new Error("GitHub returned 502"));
+    await tick();
+    const first = await tick();
+    expect(first).toEqual([
+      expect.objectContaining({
+        queue: CI_PROJECTION_DEAD_LETTER_QUEUE,
+        queued: 3,
+        newestAt: expect.any(String),
+        causes: [
+          { cause: "GitHub returned 502", jobs: 2 },
+          { cause: "pg-boss shut down while active", jobs: 1 },
+        ],
+      }),
+    ]);
+
+    await die(new Error("installation suspended"));
+    const second = await tick();
+    expect(second).toHaveLength(2);
+    expect(second[1]).toMatchObject({
+      causes: [{ cause: "installation suspended", jobs: 1 }, { jobs: 2 }, { jobs: 1 }],
+    });
+  });
 
   it("flags a queued review with no live lease and no pg-boss job", async () => {
     const { id } = await insertAgedQueuedWork();
