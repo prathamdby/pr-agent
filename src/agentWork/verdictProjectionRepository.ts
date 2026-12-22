@@ -563,7 +563,10 @@ export async function listStrandedPendingVerdictProjections(
               g.installation_id IS NULL
               OR g.capabilities->>'checksWrite' = 'available'
               OR g.capabilities->>'statusesWrite' = 'available'
-              OR (vp.payload ? 'reviewEvent' AND g.capabilities->>'reviewWrite' = 'available')
+              OR (
+                (vp.projection_kind = 'verification_verdict' OR vp.payload ? 'reviewEvent')
+                AND g.capabilities->>'reviewWrite' = 'available'
+              )
             )
           )
         )

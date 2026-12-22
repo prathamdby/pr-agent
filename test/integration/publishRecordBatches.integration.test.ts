@@ -16,7 +16,12 @@ import { createDurableExecutionContext } from "../../src/agentWork/durableJob.ts
 import { createAskWorkExecution } from "../../src/agentWork/executors/askExecutor.ts";
 import { createDescriptionWorkExecution } from "../../src/agentWork/executors/descriptionExecutor.ts";
 import { createVerificationWorkExecution } from "../../src/agentWork/executors/verificationExecutor.ts";
-import type { InstallationSurface } from "../../src/agentWork/installationSurface.ts";
+import {
+  productionInstallationSurface,
+  saveGithubCapabilityObservation,
+  type InstallationSurface,
+} from "../../src/agentWork/installationSurface.ts";
+import { reconcileStrandedVerdictProjections } from "../../src/agentWork/workerHealth.ts";
 import {
   runSaveThenPublish,
   workOutputInputFingerprint,
@@ -6154,6 +6159,90 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       expect(row?.verdictStatus).toBe("projected");
       expect(controls.events.some((e) => e.kind === "finishReviewCheck")).toBe(true);
     } finally {
+      await cleanupWorkItem(verifyId, resourceKey);
+      await cleanupWorkItem(reviewId, resourceKey);
+    }
+  });
+
+  it("sweeps a stranded verification verdict when only review writes are granted", async () => {
+    const headSha = "8".repeat(40);
+    const reviewId = randomUUID();
+    const verifyId = randomUUID();
+    const resourceKey = `phased/verify-review-only-${verifyId.slice(0, 8)}#209`;
+    await insertWorkItem({ id: reviewId, type: "review", resourceKey, headSha });
+    await insertWorkItem({ id: verifyId, type: "verification", resourceKey, headSha });
+    await pool.query(
+      "UPDATE agent_work_items SET status = 'completed' WHERE id = ANY($1::uuid[])",
+      [[reviewId, verifyId]],
+    );
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
+       VALUES ($1, $2, $3, 'review', 'summary_comment', 'completed', '930', $4::jsonb)`,
+      [randomUUID(), reviewId, resourceKey, JSON.stringify({ headSha })],
+    );
+    await upsertVerdictProjection(pool, {
+      workItemId: verifyId,
+      projectionKind: "verification_verdict",
+      resourceKey,
+      reviewLens: "verification",
+      headSha,
+      payload: buildVerificationVerdictProjectionPayload({ headSha, cfg, degradation: [] }),
+      fence: fenceForEpoch(null),
+    });
+    await saveGithubCapabilityObservation(pool, {
+      installationId: 1,
+      owner: "o",
+      repo: "r",
+      observation: {
+        generation: 1,
+        capabilities: {
+          checksWrite: "denied",
+          statusesWrite: "denied",
+          reviewWrite: "available",
+        },
+      },
+    });
+    const { surface, controls } = createFakePrSurface(
+      { owner: "o", repo: "r", prNumber: 7 },
+      { headSha },
+    );
+    controls.setPullRequestReviews([
+      {
+        id: 93,
+        userId: 1,
+        authorLogin: "pr-agent[bot]",
+        body: "PR Agent Review",
+        commitId: headSha,
+        state: "CHANGES_REQUESTED",
+        htmlUrl: "https://github.com/o/r/pull/7#pullrequestreview-93",
+      },
+    ]);
+    vi.spyOn(productionInstallationSurface, "token").mockResolvedValue({
+      token: "synthetic-integration-token",
+      expiresAtTs: Date.now() + 60_000,
+      ttlMs: 60_000,
+    });
+    vi.spyOn(productionInstallationSurface, "create").mockResolvedValue(surface);
+
+    try {
+      await reconcileStrandedVerdictProjections({ cfg, pool });
+
+      const row = await getVerdictProjection(pool, {
+        workItemId: verifyId,
+        projectionKind: "verification_verdict",
+        fence: fenceForEpoch(null),
+      });
+      expect(row?.verdictStatus).toBe("projected");
+      expect(
+        controls.events.some(
+          (event) => event.kind === "publishThreadBatch" && event.review.event === "APPROVE",
+        ),
+      ).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await pool.query(
+        "DELETE FROM github_repository_capabilities WHERE installation_id = 1 AND owner = 'o' AND repo = 'r'",
+      );
       await cleanupWorkItem(verifyId, resourceKey);
       await cleanupWorkItem(reviewId, resourceKey);
     }

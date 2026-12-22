@@ -899,11 +899,13 @@ export async function reconcileStrandedVerdictProjections(params: {
               });
             },
       );
-      const hasReviewEvent = isRecord(row.payload) && row.payload.reviewEvent != null;
+      const writesReviewEvent =
+        row.projectionKind === "verification_verdict" ||
+        (isRecord(row.payload) && row.payload.reviewEvent != null);
       if (
         capabilities.access("checksWrite") !== "available" &&
         capabilities.access("statusesWrite") !== "available" &&
-        !(hasReviewEvent && capabilities.access("reviewWrite") === "available")
+        !(writesReviewEvent && capabilities.access("reviewWrite") === "available")
       ) {
         return null;
       }
