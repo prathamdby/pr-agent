@@ -211,29 +211,34 @@ describe("prerendered site artifacts", () => {
       .join("\n");
     expect(css).toContain("@keyframes rise");
     expect(css).toContain("@keyframes panel-in");
-    const marker = "@media (prefers-reduced-motion: no-preference)";
-    const start = css.indexOf(marker);
-    expect(start).toBeGreaterThan(-1);
-    const open = css.indexOf("{", start);
-    let depth = 0;
-    let end = -1;
-    for (let index = open; index < css.length; index += 1) {
-      const char = css[index];
-      if (char === "{") depth += 1;
-      if (char === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          end = index;
-          break;
+    const marker = /@media\s*\(prefers-reduced-motion:\s*no-preference\)/g;
+    const gatedBlocks: string[] = [];
+    for (const match of css.matchAll(marker)) {
+      const open = css.indexOf("{", match.index);
+      let depth = 0;
+      let end = -1;
+      for (let index = open; index < css.length; index += 1) {
+        const char = css[index];
+        if (char === "{") {
+          depth += 1;
+        } else if (char === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            end = index;
+            break;
+          }
         }
       }
+      expect(end).toBeGreaterThan(open);
+      gatedBlocks.push(css.slice(open, end));
     }
-    expect(end).toBeGreaterThan(open);
-    const gated = css.slice(open, end);
+    expect(gatedBlocks.length).toBeGreaterThan(0);
+    const gated = gatedBlocks.join("\n");
     expect(gated).toContain("animation-name: rise");
-    expect(gated).toContain("animation-name: panel-in");
     expect(gated).toContain("animation-delay: 60ms");
     expect(gated).toContain("animation-delay: .12s");
+    expect(gated).toMatch(/\.tabs-shell\[data-panel-motion="?pointer"?\]/);
+    expect(gated).toContain("var(--animate-panel-in)");
   });
 
   it("resolves type-aware site lint rules with the built-in linter", () => {
