@@ -1747,10 +1747,11 @@ export async function runOrchestratedPrReview(
         else state.judgment = "degraded";
         break;
       }
-      case "repair_brief":
+      case "repair_brief": {
+        let repairSent = true;
         await runValidationRepairLoop({
           rounds: VALIDATION_REPAIR_ROUNDS,
-          shouldContinue: () => briefTool.getBrief() == null && !sessionRetired,
+          shouldContinue: () => repairSent && briefTool.getBrief() == null && !sessionRetired,
           getValidationError: () =>
             briefTool.getValidationError() ?? ORCHESTRATOR_MISSING_BRIEF_ERROR,
           clearValidationError: briefTool.clearValidationError,
@@ -1760,11 +1761,13 @@ export async function runOrchestratedPrReview(
               renderOrchestratorBriefRepair(validationError),
               { maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS },
             );
+            repairSent = repair.kind === "sent";
             if (repair.kind === "sent") lastText = repair.text;
             else state.judgment = "degraded";
           },
         });
         break;
+      }
       case "stop_on_host_abort":
         await stopForHostAbort();
         break;
@@ -1816,24 +1819,32 @@ export async function runOrchestratedPrReview(
           ),
         );
         break;
-      case "repair_summary":
+      case "repair_summary": {
+        let repairSent = true;
         await runValidationRepairLoop({
           rounds: VALIDATION_REPAIR_ROUNDS,
           shouldContinue: () =>
-            !summaryState.published && !sessionRetired && state.lifecycle.kind === "running",
+            repairSent &&
+            !summaryState.published &&
+            !sessionRetired &&
+            state.lifecycle.kind === "running",
           getValidationError: () =>
             summaryState.lastValidationError ?? ORCHESTRATOR_MISSING_SUMMARY_ERROR,
           clearValidationError: () => {
             summaryState.lastValidationError = null;
           },
-          repair: async (validationError) =>
-            finishSummarySend(
-              await sendWithRetry("synthesis", renderOrchestratorSummaryRepair(validationError), {
-                maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS,
-              }),
-            ),
+          repair: async (validationError) => {
+            const repair = await sendWithRetry(
+              "synthesis",
+              renderOrchestratorSummaryRepair(validationError),
+              { maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS },
+            );
+            repairSent = repair.kind === "sent";
+            await finishSummarySend(repair);
+          },
         });
         break;
+      }
       case "recover_summary":
         recoveryRoundsRun += 1;
         await finishSummarySend(

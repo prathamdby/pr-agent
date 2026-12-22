@@ -1978,6 +1978,55 @@ describe("runOrchestratedPrReview", () => {
     expect(repair).toContain("seeded-pr-context");
   });
 
+  it("stops repairing the brief when the repair send also fails", async () => {
+    const createDefault = runner.createSession.getMockImplementation();
+    if (!createDefault) throw new Error("Missing session mock");
+    const phases: string[] = [];
+    runner.createSession.mockImplementation(async (sessionParams) => {
+      const session = await createDefault(sessionParams);
+      return {
+        ...session,
+        send: vi.fn(async (prompt, opts) => {
+          phases.push(opts.phase);
+          if (opts.phase === "recon") throw new Error("Stream ended without finish_reason");
+          return session.send(prompt, opts);
+        }),
+      };
+    });
+    const run = runOrchestratedPrReview(params());
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+
+    await expect(run).resolves.toMatchObject({ published: true });
+    expect(phases.filter((phase) => phase === "recon")).toHaveLength(4);
+    expect(testState.briefMessages).toHaveLength(4);
+  });
+
+  it("stops repairing the summary when the repair send also fails", async () => {
+    const createDefault = runner.createSession.getMockImplementation();
+    if (!createDefault) throw new Error("Missing session mock");
+    const phases: string[] = [];
+    runner.createSession.mockImplementation(async (sessionParams) => {
+      const session = await createDefault(sessionParams);
+      return {
+        ...session,
+        send: vi.fn(async (prompt, opts) => {
+          phases.push(opts.phase);
+          if (opts.phase === "synthesis") throw new Error("Stream ended without finish_reason");
+          return session.send(prompt, opts);
+        }),
+      };
+    });
+    const run = runOrchestratedPrReview(params());
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+
+    await expect(run).resolves.toMatchObject({ published: true });
+    expect(phases.filter((phase) => phase === "synthesis")).toHaveLength(8);
+  });
+
   it("fences fallback pull request metadata before specialist dispatch", async () => {
     testState.reconSubmitsBrief = false;
     const run = runOrchestratedPrReview({

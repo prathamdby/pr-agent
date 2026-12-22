@@ -580,7 +580,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `SESSION_OVERFLOW_COMPACT_MAX`               | 1. compact-and-continue after a context-overflow assistant error; a second overflow is terminal                                                                 |
 | `SPECIALIST_REPEAT_NUDGE_AT`                 | 3 identical tool-call results in a specialist session. The next specialist request carries one nudge                                                            |
 | `SPECIALIST_REPEAT_STOP_AT`                  | 6 identical tool-call results in a specialist session. That specialist's turn ends and a submitted report is kept. Other specialists continue                   |
-| `VALIDATION_REPAIR_ROUNDS`                   | 3                                                                                                                                                               |
+| `VALIDATION_REPAIR_ROUNDS`                   | 3. In a review, the brief and summary repairs stop early when a repair send fails twice at the provider.                                                        |
 | `SUBMIT_ONLY_MAX_TOOL_ROUNDS`                | 2 per submit-only turn (repair, synthesis, summary recovery, CI summary, policy judge); not scaled by escalation                                                |
 | `PUBLISH_RECOVERY_ROUNDS`                    | 2 summary recovery sends                                                                                                                                        |
 | `ReviewValidationFailureKind`                | Validation failure metric categories                                                                                                                            |
