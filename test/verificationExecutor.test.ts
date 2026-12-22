@@ -2,7 +2,7 @@ import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
 import { isRecord } from "../src/util/typeGuards.ts";
 import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
 import type { PgBoss } from "pg-boss";
 import * as evlog from "../src/evlog.ts";
@@ -55,9 +55,21 @@ vi.mock("../src/review/repoPolicy.ts", async (importOriginal) => ({
   loadRepoPolicy: mocks.loadRepoPolicy,
 }));
 
+vi.mock("../src/db/postgres.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/db/postgres.ts")>()),
+  inTransaction: async (
+    client: PoolClient,
+    fn: (client: PoolClient) => Promise<unknown>,
+  ): Promise<unknown> => fn(client),
+}));
+
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/agentWork/prActorLease.ts")>();
-  return { ...actual, isPrActorLeaseHeld: vi.fn().mockResolvedValue(true) };
+  return {
+    ...actual,
+    isPrActorLeaseHeld: vi.fn().mockResolvedValue(true),
+    lockPrActorLeaseForUpdate: vi.fn().mockResolvedValue(undefined),
+  };
 });
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
@@ -89,7 +101,49 @@ vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOrigina
     ...actual,
     saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
     getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
+    incrementWorkOutputArtifactAttempt: vi.fn().mockResolvedValue(1),
     deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+  };
+});
+vi.mock("../src/agentWork/verdictProjectionRepository.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/agentWork/verdictProjectionRepository.ts")>();
+  const upsertVerdictProjection = vi.fn(async (_client, params) => ({
+    workItemId: params.workItemId,
+    projectionKind: params.projectionKind,
+    resourceKey: params.resourceKey,
+    reviewLens: params.reviewLens,
+    headSha: params.headSha,
+    payload: params.payload,
+    payloadHash: params.payloadHash,
+    verdictStatus: "pending" as const,
+    attemptCount: 0,
+    lastError: null,
+    projectedAt: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  }));
+  const getVerdictProjection = vi.fn().mockResolvedValue(null);
+  const recordVerdictProjectionAttempt = vi.fn().mockResolvedValue(1);
+  const markVerdictProjectionProjected = vi.fn().mockResolvedValue(true);
+  const markVerdictProjectionSuperseded = vi.fn().mockResolvedValue(true);
+  const markVerdictProjectionFailed = vi.fn().mockResolvedValue(true);
+  return {
+    ...actual,
+    upsertVerdictProjection,
+    getVerdictProjection,
+    recordVerdictProjectionAttempt,
+    markVerdictProjectionProjected,
+    markVerdictProjectionSuperseded,
+    markVerdictProjectionFailed,
+    postgresVerdictProjectionStore: {
+      upsertVerdictProjection,
+      getVerdictProjection,
+      recordVerdictProjectionAttempt,
+      markVerdictProjectionProjected,
+      markVerdictProjectionSuperseded,
+      markVerdictProjectionFailed,
+    },
   };
 });
 vi.mock("../src/agentWork/verificationThreadLedger.ts", async (importOriginal) => {

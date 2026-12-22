@@ -258,7 +258,7 @@ export async function getLatestReviewVerdictState(
 		     FROM publish_records pr
 		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
 		    WHERE pr.resource_key = $1
-		      AND pr.step = 'summary'
+		      AND pr.step IN ('summary_comment', 'summary')
 		      AND pr.review_lens != 'verification'
 		      AND COALESCE(pr.detail->>'headSha', awi.head_sha) = $2
 		    ORDER BY pr.updated_at DESC, pr.id DESC
@@ -294,7 +294,7 @@ export async function getLatestReviewVerdictState(
 		     FROM publish_records pr
 		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
 		    WHERE pr.resource_key = $1
-		      AND pr.step = 'summary'
+		      AND pr.step IN ('summary_comment', 'summary')
 		      AND pr.review_lens != 'verification'
 		    ORDER BY pr.updated_at DESC, pr.id DESC
 		    LIMIT 1`,

@@ -10,6 +10,8 @@ import {
   DEFERRED_HEAD_SHA,
   isAnyReviewLens,
   normalizeReviewLens,
+  REVIEW_CADENCE_MODES,
+  REVIEW_FEATURE_MODES,
   type AnyReviewLens,
   type Config,
 } from "../settings/index.ts";
@@ -17,6 +19,7 @@ import { getSummaryCommentGithubId } from "./publishRecordRepository.ts";
 import {
   closeOwnVerdictWithResult,
   githubReviewEventFromCloseOutcome,
+  refreshReviewVerdictAfterVerification,
   reviewCheckDetailsUrl,
   type CloseOwnVerdictResult,
   type GithubReviewEvent,
@@ -32,6 +35,11 @@ import {
   type VerdictProjectionRow,
   type VerdictProjectionStore,
 } from "./verdictProjectionRepository.ts";
+import {
+  VERIFICATION_DEGRADATION_REASONS,
+  verificationHeadFreshness,
+  type VerificationDegradationReason,
+} from "./verificationThreadLedger.ts";
 import { getWorkItemCore } from "./workItemStateRepository.ts";
 import { fenceForEpoch, type WriteFence } from "./writeFence.ts";
 
@@ -77,9 +85,11 @@ const reviewEventSchema = v.object({
   summaryUrl: v.optional(v.string()),
 });
 
-const verdictProjectionPayloadSchema = v.object({
+const verificationDegradationReasonSchema = v.picklist(VERIFICATION_DEGRADATION_REASONS);
+
+const reviewVerdictProjectionPayloadSchema = v.object({
   schemaVersion: v.literal(1),
-  kind: v.picklist(["review_verdict", "verification_verdict"]),
+  kind: v.literal("review_verdict"),
   headSha: v.pipe(v.string(), v.minLength(1)),
   reviewLens: v.pipe(v.string(), v.minLength(1)),
   outcome: ownVerdictOutcomeSchema,
@@ -89,6 +99,30 @@ const verdictProjectionPayloadSchema = v.object({
   provisional: v.optional(v.boolean()),
 });
 
+const verificationVerdictProjectionPayloadSchema = v.object({
+  schemaVersion: v.literal(1),
+  kind: v.literal("verification_verdict"),
+  headSha: v.pipe(v.string(), v.minLength(1)),
+  reviewMode: v.picklist(REVIEW_FEATURE_MODES),
+  reviewCadence: v.picklist(REVIEW_CADENCE_MODES),
+  checkFailSeverity: v.picklist(["P0", "P1", "P2", "P3"]),
+  commitStatusEnabled: v.boolean(),
+  degradation: v.array(verificationDegradationReasonSchema),
+  resolutionDeniedRootCommentIds: v.optional(v.array(v.pipe(v.number(), v.integer()))),
+  provisional: v.optional(v.boolean()),
+});
+
+const verdictProjectionPayloadSchema = v.variant("kind", [
+  reviewVerdictProjectionPayloadSchema,
+  verificationVerdictProjectionPayloadSchema,
+]);
+
+export type ReviewVerdictProjectionPayload = v.InferOutput<
+  typeof reviewVerdictProjectionPayloadSchema
+>;
+export type VerificationVerdictProjectionPayload = v.InferOutput<
+  typeof verificationVerdictProjectionPayloadSchema
+>;
 export type VerdictProjectionPayload = v.InferOutput<typeof verdictProjectionPayloadSchema>;
 
 export function decodeVerdictProjectionPayload(raw: unknown): VerdictProjectionPayload | null {
@@ -97,7 +131,7 @@ export function decodeVerdictProjectionPayload(raw: unknown): VerdictProjectionP
 }
 
 export function buildVerdictProjectionPayload(params: {
-  readonly kind: VerdictProjectionKind;
+  readonly kind: Extract<VerdictProjectionKind, "review_verdict">;
   readonly headSha: string;
   readonly reviewLens: AnyReviewLens;
   readonly outcome: OwnVerdictOutcome;
@@ -108,7 +142,7 @@ export function buildVerdictProjectionPayload(params: {
   readonly prNumber?: number;
   readonly operationKey?: string;
   readonly provisional?: boolean;
-}): VerdictProjectionPayload {
+}): ReviewVerdictProjectionPayload {
   const event = githubReviewEventFromCloseOutcome(params.outcome);
   const summaryUrl =
     params.owner != null && params.repo != null && params.prNumber != null
@@ -144,15 +178,50 @@ export function buildVerdictProjectionPayload(params: {
   };
 }
 
+export function buildVerificationVerdictProjectionPayload(params: {
+  readonly headSha: string;
+  readonly cfg: {
+    readonly features: Pick<Config["features"], "review" | "reviewCadence" | "commitStatus">;
+    readonly review: Pick<Config["review"], "checkFailSeverity">;
+  };
+  readonly degradation: readonly VerificationDegradationReason[];
+  readonly resolutionDeniedRootCommentIds?: readonly number[];
+  readonly provisional?: boolean;
+}): VerificationVerdictProjectionPayload {
+  return {
+    schemaVersion: 1,
+    kind: "verification_verdict",
+    headSha: params.headSha,
+    reviewMode: params.cfg.features.review,
+    reviewCadence: params.cfg.features.reviewCadence,
+    checkFailSeverity: params.cfg.review.checkFailSeverity,
+    commitStatusEnabled: params.cfg.features.commitStatus,
+    degradation: [...params.degradation],
+    ...(params.resolutionDeniedRootCommentIds != null &&
+    params.resolutionDeniedRootCommentIds.length > 0
+      ? { resolutionDeniedRootCommentIds: [...params.resolutionDeniedRootCommentIds] }
+      : {}),
+    ...(params.provisional === true ? { provisional: true } : {}),
+  };
+}
+
 export type VerdictProjectResult =
   | { readonly kind: "projected" }
   | { readonly kind: "already_projected" }
   | { readonly kind: "superseded" }
-  | { readonly kind: "deferred"; readonly reason: string }
+  | { readonly kind: "deferred"; readonly reason?: string }
   | { readonly kind: "invalid" };
 
 function resolveReviewLens(raw: string): AnyReviewLens {
   return isAnyReviewLens(raw) ? normalizeReviewLens(raw) : "review";
+}
+
+function isTransientVerificationSkipReason(reason: string): boolean {
+  return (
+    reason === "agent_work.thread_mutation_lock_timeout" ||
+    reason === "active_review" ||
+    reason.startsWith("inventory_")
+  );
 }
 
 export async function projectVerdictOutboxRow(params: {
@@ -167,8 +236,13 @@ export async function projectVerdictOutboxRow(params: {
   readonly signal?: AbortSignal;
   readonly summaryCommentIdOverride?: string | number | null;
   readonly holdingThreadMutationLock?: boolean;
+  readonly verificationOverrides?: {
+    readonly degradation: readonly VerificationDegradationReason[];
+    readonly resolutionDeniedRootCommentIds?: readonly number[];
+    readonly canPublish: () => Promise<boolean>;
+  };
   readonly closeOwnVerdict?: (input: {
-    readonly payload: VerdictProjectionPayload;
+    readonly payload: ReviewVerdictProjectionPayload;
     readonly reviewLens: AnyReviewLens;
     readonly leaseEpoch: number | null;
   }) => Promise<CloseOwnVerdictResult | void>;
@@ -221,6 +295,74 @@ export async function projectVerdictOutboxRow(params: {
   }
 
   const leaseEpoch = params.fence.kind === "lease" ? params.fence.epoch : null;
+
+  if (payload.kind === "verification_verdict") {
+    const degradation = params.verificationOverrides?.degradation ?? payload.degradation;
+    const resolutionDeniedRootCommentIds =
+      params.verificationOverrides?.resolutionDeniedRootCommentIds ??
+      payload.resolutionDeniedRootCommentIds;
+    const canPublish =
+      params.verificationOverrides?.canPublish ??
+      (async () =>
+        verificationHeadFreshness(payload.headSha, await params.prSurface.getHeadSha()).kind ===
+        "fresh");
+    const outcome = await refreshReviewVerdictAfterVerification({
+      cfg: {
+        features: {
+          review: payload.reviewMode,
+          reviewCadence: payload.reviewCadence,
+          commitStatus: payload.commitStatusEnabled,
+        },
+        review: {
+          checkFailSeverity: payload.checkFailSeverity,
+        },
+      },
+      pool: params.pool,
+      prSurface: params.prSurface,
+      workItemId: row.workItemId,
+      resourceKey: row.resourceKey,
+      headSha: payload.headSha,
+      leaseEpoch,
+      canPublish,
+      degradation,
+      ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
+      ...(params.holdingThreadMutationLock ? { holdingThreadMutationLock: true } : {}),
+    });
+
+    if (outcome.kind === "applied") {
+      await store.markVerdictProjectionProjected(params.pool, {
+        workItemId: row.workItemId,
+        projectionKind: row.projectionKind,
+        payloadHash: row.payloadHash,
+        fence: params.fence,
+      });
+      logInfo("verdict_projection_projected", {
+        workItemId: row.workItemId,
+        projectionKind: row.projectionKind,
+        headSha: payload.headSha,
+        reviewLens: "verification",
+      });
+      return { kind: "projected" };
+    }
+    if (outcome.kind === "skipped" && !isTransientVerificationSkipReason(outcome.reason)) {
+      await store.markVerdictProjectionSuperseded(params.pool, {
+        workItemId: row.workItemId,
+        projectionKind: row.projectionKind,
+        fence: params.fence,
+      });
+      return { kind: "superseded" };
+    }
+    await store
+      .recordVerdictProjectionAttempt(params.pool, {
+        workItemId: row.workItemId,
+        projectionKind: row.projectionKind,
+        fence: params.fence,
+        error: outcome.kind === "failed" ? outcome.message : outcome.reason,
+      })
+      .catch(() => undefined);
+    return { kind: "deferred" };
+  }
+
   const reviewLens = resolveReviewLens(payload.reviewLens);
   let resolvedSummaryCommentId =
     params.summaryCommentIdOverride !== undefined
@@ -232,18 +374,6 @@ export async function projectVerdictOutboxRow(params: {
       row.resourceKey,
       reviewLens,
     );
-  }
-
-  if (payload.kind === "verification_verdict" && !params.closeOwnVerdict) {
-    await store
-      .recordVerdictProjectionAttempt(params.pool, {
-        workItemId: row.workItemId,
-        projectionKind: row.projectionKind,
-        fence: params.fence,
-        error: "Verification verdict projector unavailable",
-      })
-      .catch(() => undefined);
-    return { kind: "deferred", reason: "verification_projector_unavailable" };
   }
 
   try {

@@ -15,15 +15,18 @@ export { matchesVerificationThreadCompletion, type VerificationThreadCompletion 
 
 export type { VerificationFailureSurface };
 
-export type VerificationDegradationReason =
-  | "thread_resolution_degraded"
-  | "thread_resolution_denied"
-  | "compare_files_truncated"
-  | "verdict_mapping_incomplete"
-  | "inventory_narrowed"
-  | "stale_head"
-  | "objection_answers_capped"
-  | "objection_detection_incomplete";
+export const VERIFICATION_DEGRADATION_REASONS = [
+  "thread_resolution_degraded",
+  "thread_resolution_denied",
+  "compare_files_truncated",
+  "verdict_mapping_incomplete",
+  "inventory_narrowed",
+  "stale_head",
+  "objection_answers_capped",
+  "objection_detection_incomplete",
+] as const;
+
+export type VerificationDegradationReason = (typeof VERIFICATION_DEGRADATION_REASONS)[number];
 
 export type VerificationHeadFreshness =
   | { readonly kind: "fresh" }
