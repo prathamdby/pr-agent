@@ -164,6 +164,11 @@ PostHog side. Those properties live on `posthog.ai_events`, not on the slim
 `events` properties. A generation whose choices have no `role` and `content`
 also renders as an empty conversation.
 
+Folded provider retries are one generation, not model latency. Unknown catalog
+prices are omitted, not sent as zero. `raw_stop_reason` of `refusal` means the
+provider's safety classifier declined the request. The session raises
+`provider.refusal` without a retry or an empty-text nudge.
+
 ## PostHog Logs
 
 A non-empty `POSTHOG_PROJECT_TOKEN` also sends the structured log lines of web
@@ -181,11 +186,6 @@ during an outage. `log_shipping_dropped` on the host gives the reason: an HTTP
 error, a full buffer, or one line too large for a request.
 `log_shipping_recovered` carries `droppedEvents`, the number of lines PostHog
 does not have. Read those lines from the host log.
-
-Folded provider retries are one generation, not model latency. Unknown catalog
-prices are omitted, not sent as zero. `raw_stop_reason` of `refusal` means the
-provider's safety classifier declined the request. The session raises
-`provider.refusal` without a retry or an empty-text nudge.
 
 ## Installation access recovery
 

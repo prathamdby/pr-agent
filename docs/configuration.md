@@ -792,6 +792,8 @@ limits do not change the pool defaults below or add an environment setting.
 | `ANALYTICS_SHUTDOWN_TIMEOUT_MS`                  | 5000    | PostHog flush bound during shutdown; on the worker it runs concurrently with the durable dispatch window       |
 | `LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS`               | 3000    | wait for the last log lines to reach PostHog, after everything else has closed                                 |
 | `LOG_SHIPPING_MAX_REQUEST_BYTES`                 | 1500000 | largest log request to PostHog, which rejects bodies over 2 MiB; a larger single line stays on the host        |
+| `LOG_SHIPPING_MAX_QUEUED_LINES`                  | 1000    | most log lines that wait in memory for PostHog; a full queue leaves new lines on the host only                 |
+| `LOG_SHIPPING_MAX_QUEUED_BYTES`                  | 8388608 | most memory those lines may take, counted as their largest possible request size                               |
 
 ### Other
 

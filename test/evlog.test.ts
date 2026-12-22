@@ -7,6 +7,8 @@ import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
 import { sanitizePostHogEvent, sanitizeTelemetryRecord } from "../src/security/redact.ts";
 import {
+  LOG_SHIPPING_MAX_QUEUED_BYTES,
+  LOG_SHIPPING_MAX_QUEUED_LINES,
   LOG_SHIPPING_MAX_REQUEST_BYTES,
   LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS,
 } from "../src/settings/index.ts";
@@ -564,6 +566,13 @@ describe("PostHog log shipping", () => {
     vi.stubGlobal("fetch", fetchMock);
     return fetchMock;
   };
+  const deferred = <T>() => {
+    let resolve: (value: T) => void = () => undefined;
+    const promise = new Promise<T>((settle) => {
+      resolve = settle;
+    });
+    return { promise, resolve };
+  };
   const bodyOf = (init: RequestInit) => (typeof init.body === "string" ? init.body : "");
   const recordsIn = (init: RequestInit) =>
     (JSON.parse(bodyOf(init)) as LogsRequest).resourceLogs
@@ -740,5 +749,43 @@ describe("PostHog log shipping", () => {
     expect(localLines(warn)).toMatchObject([
       { event: "log_shipping_shutdown_incomplete", unsentEvents: 2 },
     ]);
+  });
+
+  it.each([
+    ["line count", LOG_SHIPPING_MAX_QUEUED_LINES + 53, "x"],
+    ["size", 20, '"'.repeat(LOG_SHIPPING_MAX_REQUEST_BYTES / 20)],
+  ])("caps queued lines by %s and counts every line it drops", async (_limit, count, text) => {
+    vi.useFakeTimers();
+    const online = deferred<void>();
+    const fetchMock = stubFetch(async () => {
+      await online.promise;
+      return new Response("{}");
+    });
+    start();
+
+    for (let id = 1; id <= count; id += 1) evlog.logInfo("queued", { id, text });
+    expect(localLines(warn)).toMatchObject([
+      { event: "log_shipping_dropped", message: "log shipping buffer is full" },
+    ]);
+    const flushed = evlog.flushShippedLogs();
+    await vi.advanceTimersByTimeAsync(LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS);
+    await flushed;
+    const unsentEvents = Number(localLines(warn).at(-1)?.unsentEvents);
+
+    online.resolve();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await evlog.flushShippedLogs();
+
+    const requests = fetchMock.mock.calls.map(([, init]) => init);
+    const shipped = requests.flatMap(recordsIn).map(({ line }) => line);
+    const recoveries = shipped.filter((line) => line.event === "log_shipping_recovered");
+    const printed = [...localLines(info), ...localLines(warn)];
+    expect(recoveries).toMatchObject([{ droppedEvents: printed.length - shipped.length }]);
+    expect(unsentEvents).toBeGreaterThan(0);
+    expect(unsentEvents).toBeLessThan(count);
+    expect(unsentEvents).toBeLessThanOrEqual(LOG_SHIPPING_MAX_QUEUED_LINES);
+    expect(
+      requests.reduce((total, init) => total + Buffer.byteLength(bodyOf(init)), 0),
+    ).toBeLessThanOrEqual(LOG_SHIPPING_MAX_QUEUED_BYTES);
   });
 });
