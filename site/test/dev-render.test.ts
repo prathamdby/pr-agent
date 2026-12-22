@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { renderLlmsTxt } from "../lib/llmsKnowledge.ts";
 import { chromiumPath } from "./chromium.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
@@ -99,6 +100,11 @@ describe("site dev server", () => {
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
       await waitForDevServer(origin, () => output);
+      const llmsResponse = await fetch(`${origin}/llms.txt`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(llmsResponse.status).toBe(200);
+      expect(await llmsResponse.text()).toBe(renderLlmsTxt());
       browser = await chromium.launch({
         executablePath: chromiumPath(),
         args: ["--no-sandbox", "--disable-dev-shm-usage"],

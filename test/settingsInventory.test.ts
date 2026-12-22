@@ -82,6 +82,21 @@ describe("settings inventory", () => {
     }
   });
 
+  it("keeps site/lib/generatedRegistry.json narrow and aligned with ENV and EXTERNAL_ENV", () => {
+    const projection = JSON.parse(
+      fs.readFileSync(path.join(process.cwd(), "site", "lib", "generatedRegistry.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(projection).not.toHaveProperty("softwareVersion");
+    expect(projection).not.toHaveProperty("version");
+    const projectedFeatureKeys = (projection.features as Array<{ key: string }>).map(
+      (entry) => entry.key,
+    );
+    expect(projectedFeatureKeys).toEqual(
+      Object.values(ENV).filter((key) => key.startsWith("FEATURE_")),
+    );
+    expect(projection.externalProviderKeys).toEqual(Object.values(EXTERNAL_ENV));
+  });
+
   it("validates generated region markers, key sets, and atomic writes in gen-surfaces", async () => {
     const genSurfacesUrl = pathToFileURL(
       path.join(process.cwd(), "scripts", "gen-surfaces.mjs"),
@@ -109,7 +124,15 @@ describe("settings inventory", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-surfaces-"));
     try {
       const docsDir = path.join(tempRoot, "docs");
+      const siteLibDir = path.join(tempRoot, "site", "lib");
+      const sitePublicDir = path.join(tempRoot, "site", "public");
       fs.mkdirSync(docsDir, { recursive: true });
+      fs.mkdirSync(siteLibDir, { recursive: true });
+      fs.mkdirSync(sitePublicDir, { recursive: true });
+      for (const rel of ["package.json", ".node-version", ".npmrc", "site/package.json"]) {
+        fs.copyFileSync(path.join(process.cwd(), rel), path.join(tempRoot, rel));
+      }
+
       const configPath = path.join(docsDir, "configuration.md");
       const featuresPath = path.join(docsDir, "features.md");
 
@@ -161,13 +184,30 @@ describe("settings inventory", () => {
       );
 
       const first = syncGeneratedSurfaces(tempRoot, { checkOnly: false });
-      expect(first.drifted).toEqual([".env.example", "docs/configuration.md", "docs/features.md"]);
+      expect(first.drifted).toEqual([
+        ".env.example",
+        "docs/configuration.md",
+        "docs/features.md",
+        "site/lib/generatedRegistry.json",
+        "site/public/llms.txt",
+      ]);
       expect(fs.existsSync(path.join(tempRoot, ".env.example"))).toBe(true);
+      expect(fs.existsSync(path.join(siteLibDir, "generatedRegistry.json"))).toBe(true);
+      expect(fs.existsSync(path.join(sitePublicDir, "llms.txt"))).toBe(true);
       expect(fs.readdirSync(tempRoot).some((entry) => entry.includes(".tmp-"))).toBe(false);
       expect(fs.readdirSync(docsDir).some((entry) => entry.includes(".tmp-"))).toBe(false);
 
       const second = syncGeneratedSurfaces(tempRoot, { checkOnly: true });
       expect(second.drifted).toEqual([]);
+
+      fs.writeFileSync(
+        path.join(siteLibDir, "generatedRegistry.json"),
+        "<<<<<<< HEAD\n{bad",
+        "utf8",
+      );
+      const recovered = syncGeneratedSurfaces(tempRoot, { checkOnly: false });
+      expect(recovered.drifted).toEqual(["site/lib/generatedRegistry.json"]);
+      expect(syncGeneratedSurfaces(tempRoot, { checkOnly: true }).drifted).toEqual([]);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }

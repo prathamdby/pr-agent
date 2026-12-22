@@ -35,6 +35,7 @@ export const REVISION_INPUTS: Readonly<Record<RevisionId, readonly string[]>> = 
     "scripts/revisionDates.ts",
   ],
   llms: [
+    "lib/llmsKnowledgeBuilder.ts",
     "lib/llmsKnowledge.ts",
     "lib/content.ts",
     "lib/agentResources.ts",
@@ -47,6 +48,7 @@ export const REVISION_INPUTS: Readonly<Record<RevisionId, readonly string[]>> = 
   ],
   agents: [
     "lib/pageMarkdown.ts",
+    "lib/llmsKnowledgeBuilder.ts",
     "lib/llmsKnowledge.ts",
     "lib/content.ts",
     "lib/agentResources.ts",
@@ -57,6 +59,7 @@ export const REVISION_INPUTS: Readonly<Record<RevisionId, readonly string[]>> = 
     "lib/openapi.ts",
     "lib/agentResources.ts",
     "lib/content.ts",
+    "lib/llmsKnowledgeBuilder.ts",
     "lib/llmsKnowledge.ts",
     "lib/site.ts",
     "lib/contentRevisionCheck.ts",

@@ -123,6 +123,12 @@ describe("prerendered site artifacts", () => {
       expect(fs.existsSync(path.join(distDir, file))).toBe(true);
     }
     expect(read("llms.txt")).toBe(renderLlmsTxt());
+    const registryJson = parseJson(
+      fs.readFileSync(path.join(siteDir, "lib", "generatedRegistry.json"), "utf8"),
+    );
+    if (!isRecord(registryJson)) throw new Error("Invalid generatedRegistry.json");
+    expect(registryJson).not.toHaveProperty("softwareVersion");
+    expect(registryJson).not.toHaveProperty("version");
     expect(read("health")).toBe(renderSiteHealth());
     expect(read("robots.txt")).toContain(
       "Sitemap: https://pr-agent-prathamdby.vercel.app/sitemap.xml",

@@ -1,0 +1,94 @@
+{
+  "features": [
+    {
+      "key": "FEATURE_REVIEW",
+      "label": "Review",
+      "values": ["manual", "auto", "approval"],
+      "defaultValue": "approval"
+    },
+    {
+      "key": "FEATURE_REVIEW_CADENCE",
+      "label": "Review cadence",
+      "values": ["once", "every_push"],
+      "defaultValue": "once"
+    },
+    {
+      "key": "FEATURE_DESCRIBE",
+      "label": "Description",
+      "values": ["off", "manual", "auto"],
+      "defaultValue": "auto"
+    },
+    {
+      "key": "FEATURE_VERIFICATION",
+      "label": "Verification",
+      "values": ["off", "manual", "auto"],
+      "defaultValue": "auto"
+    },
+    {
+      "key": "FEATURE_ASK",
+      "label": "Ask",
+      "values": ["off", "manual"],
+      "defaultValue": "manual"
+    },
+    {
+      "key": "FEATURE_TRIAGE",
+      "label": "Triage",
+      "values": ["off", "manual"],
+      "defaultValue": "manual"
+    },
+    {
+      "key": "FEATURE_REVIEW_LABELS",
+      "label": "Review labels",
+      "values": ["off", "size", "size+security"],
+      "defaultValue": "size"
+    },
+    {
+      "key": "FEATURE_COMMIT_STATUS",
+      "label": "Commit status",
+      "values": ["false", "true"],
+      "defaultValue": "false"
+    },
+    {
+      "key": "FEATURE_TITLE_REWRITE",
+      "label": "Title rewrite",
+      "values": ["false", "true"],
+      "defaultValue": "true"
+    }
+  ],
+  "defaults": {
+    "piProvider": "openai",
+    "piModel": "gpt-4o-mini",
+    "slashAllowedAssociations": "OWNER,MEMBER,COLLABORATOR",
+    "reviewCheckFailSeverity": "P2",
+    "logRedact": true,
+    "composePort": "7224",
+    "queueRetentionDays": 14,
+    "queueDeleteAfterDays": 7,
+    "webhookEventsRetentionDays": 30,
+    "agentEventsRetentionDays": 30
+  },
+  "externalProviderKeys": ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+  "queues": [
+    "ack",
+    "ci-projection",
+    "review",
+    "ask",
+    "description",
+    "triage",
+    "verification",
+    "retention"
+  ],
+  "runtime": {
+    "nodeRange": "^22.22.0 || >=24.11.0",
+    "npmRange": ">=11.19.1 <12",
+    "pinnedNodeVersion": "24.22.1",
+    "siteBunVersion": "1.5.0",
+    "minReleaseAgeExclusions": [
+      "@tanstack/redact",
+      "@interfere/landmines",
+      "spock-cli",
+      "tear-spock",
+      "@anomaly/tear*"
+    ]
+  }
+}

@@ -21,7 +21,7 @@ Before you add or change markup, a style, or client-side interaction under `site
 
 - An identical-value swap replaces a literal with a token that holds exactly that value. It needs no approval, but prove it with a 0 px screenshot diff.
 - Any other visible change to a shipped section is the maintainer's call. Propose it with before and after screenshots and wait. Copy changes stay behind the root copy gate.
-- Do not change human-facing wording (`lib/content.ts`, component copy, metadata, or the landing markdown twin) without explicit approval. Agent-facing `llmsKnowledge.ts` updates and regenerated `public/llms.txt` are allowed in the same change when facts change.
+- Do not change human-facing wording (`lib/content.ts`, component copy, metadata, or the landing markdown twin) without explicit approval. Agent-facing `llmsKnowledge.ts` updates and `npm run gen:surfaces` regeneration of `lib/generatedRegistry.json` and `public/llms.txt` are allowed in the same change when facts change.
 
 ## Verify
 

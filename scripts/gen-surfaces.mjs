@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ENV, EXTERNAL_ENV } from "../src/settings/index.ts";
+import { buildKnowledgeChunks, buildLlmsTxt } from "../site/lib/llmsKnowledgeBuilder.ts";
 import {
   CONFIGURATION_FEATURE_ORDER,
   CONFIGURATION_REQUIRED_ORDER,
@@ -13,6 +14,7 @@ import {
   EXTERNAL_ENV_ORDER,
   EXTERNAL_ENV_SURFACES,
   FEATURE_SURFACES,
+  buildSiteRegistryProjection,
   formatDocDefault,
   resolveEnvExampleValue,
 } from "./surfaceRegistry.ts";
@@ -159,6 +161,37 @@ function renderFeaturesTable() {
   );
 }
 
+function formatJsonValue(value, indent, linePrefixLength) {
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    const allPrimitive = value.every(
+      (item) => item === null || (typeof item !== "object" && typeof item !== "function"),
+    );
+    if (allPrimitive) {
+      const inline = `[${value.map((item) => JSON.stringify(item)).join(", ")}]`;
+      if (linePrefixLength + inline.length <= 100) {
+        return inline;
+      }
+    }
+    const nextIndent = indent + 2;
+    const pad = " ".repeat(nextIndent);
+    const items = value.map((item) => `${pad}${formatJsonValue(item, nextIndent, nextIndent)}`);
+    return `[\n${items.join(",\n")}\n${" ".repeat(indent)}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value);
+    if (entries.length === 0) return "{}";
+    const nextIndent = indent + 2;
+    const pad = " ".repeat(nextIndent);
+    const lines = entries.map(([key, entryValue]) => {
+      const prefix = `${pad}${JSON.stringify(key)}: `;
+      return `${prefix}${formatJsonValue(entryValue, nextIndent, prefix.length)}`;
+    });
+    return `{\n${lines.join(",\n")}\n${" ".repeat(indent)}}`;
+  }
+  return JSON.stringify(value);
+}
+
 function replaceGeneratedRegion(source, regionId, replacement, relPath) {
   const startMarker = `<!-- GENERATED:${regionId}:start -->`;
   const endMarker = `<!-- GENERATED:${regionId}:end -->`;
@@ -220,6 +253,10 @@ export function buildExpectedSurfaces(rootDir = ROOT) {
     "docs/features.md",
   );
 
+  const siteRegistry = buildSiteRegistryProjection(rootDir);
+  const generatedRegistryJson = `${formatJsonValue(siteRegistry, 0, 0)}\n`;
+  const llmsTxt = buildLlmsTxt(buildKnowledgeChunks(siteRegistry));
+
   return [
     {
       relPath: ".env.example",
@@ -228,6 +265,16 @@ export function buildExpectedSurfaces(rootDir = ROOT) {
     },
     { relPath: "docs/configuration.md", absPath: configurationPath, content: configurationDoc },
     { relPath: "docs/features.md", absPath: featuresPath, content: featuresDoc },
+    {
+      relPath: "site/lib/generatedRegistry.json",
+      absPath: path.join(rootDir, "site", "lib", "generatedRegistry.json"),
+      content: generatedRegistryJson,
+    },
+    {
+      relPath: "site/public/llms.txt",
+      absPath: path.join(rootDir, "site", "public", "llms.txt"),
+      content: llmsTxt,
+    },
   ];
 }
 

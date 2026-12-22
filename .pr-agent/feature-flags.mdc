@@ -7,7 +7,9 @@ globs:
   - "scripts/surfaceRegistry.ts"
   - ".env.example"
   - "docs/features.md"
+  - "site/lib/generatedRegistry.json"
+  - "site/public/llms.txt"
   - "test/settingsInventory.test.ts"
   - "test/featureConfig.test.ts"
 ---
-The nine `FEATURE_*` keys in `ENV` (`src/settings/envKeys.ts`) are the only user-facing capability switches, including `FEATURE_REVIEW_CADENCE`. Allowed modes and defaults live in `src/settings/envKeys.ts` and are parsed by `loadConfig` (`src/settings/config.ts`) via `readEnum` or `readBool`, which throw `config.invalid_enum`. Auto triggers stay fixed in `runDelivery` (`src/agentWork/intake/delivery.ts`); do not add env knobs for them. Approval mode decides author trust on open and consumes awaiting state once through `src/agentWork/intake/workItemRepository.ts`. A new feature or mode updates `Features`, `ENV`, `src/settings/config.ts`, and `scripts/surfaceRegistry.ts`, then regenerates `.env.example`, `docs/configuration.md`, and `docs/features.md` with `npm run gen:surfaces`. Guards: `scripts/gen-surfaces.mjs`, `test/settingsInventory.test.ts`, `test/featureConfig.test.ts`.
+The nine `FEATURE_*` keys in `ENV` (`src/settings/envKeys.ts`) are the only user-facing capability switches, including `FEATURE_REVIEW_CADENCE`. Allowed modes and defaults live in `src/settings/envKeys.ts` and are parsed by `loadConfig` (`src/settings/config.ts`) via `readEnum` or `readBool`, which throw `config.invalid_enum`. Auto triggers stay fixed in `runDelivery` (`src/agentWork/intake/delivery.ts`); do not add env knobs for them. Approval mode decides author trust on open and consumes awaiting state once through `src/agentWork/intake/workItemRepository.ts`. A new feature or mode updates `Features`, `ENV`, `src/settings/config.ts`, and `scripts/surfaceRegistry.ts`, then regenerates `.env.example`, `docs/configuration.md`, `docs/features.md`, `site/lib/generatedRegistry.json`, and `site/public/llms.txt` with `npm run gen:surfaces`. Guards: `scripts/gen-surfaces.mjs`, `test/settingsInventory.test.ts`, `test/featureConfig.test.ts`.
