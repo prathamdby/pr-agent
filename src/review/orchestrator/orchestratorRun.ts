@@ -82,7 +82,14 @@ import {
   type AcceptedOpenThread,
   type FindingInventory,
 } from "../findingMarker.ts";
+import { redactWorkOutputArtifactPayload } from "../../agentWork/workOutputArtifactRepository.ts";
+import { redactOutboundSecrets } from "../../security/redact.ts";
+import { redactReviewPayloadSecrets } from "../findingPipeline.ts";
 import { publishReviewSummaryOnly } from "../publish/publishSummaryOnly.ts";
+import type {
+  PlannedInlineBatch,
+  ReviewPublicationPlanCore,
+} from "../publish/reviewPublicationPlan.ts";
 import {
   createBoundPolicyJudge,
   createReviewPublishSession,
@@ -166,6 +173,7 @@ export type OrchestratedReviewRunParams = ReviewRunParams & {
   readonly prBody: string | null;
   readonly escalation?: EscalationPlan;
   readonly saveSummaryArtifact?: ReviewPublishSession["saveSummaryArtifact"];
+  readonly publicationMode?: "live" | "plan";
   readonly createSession: typeof createFeaturePiSession;
 };
 
@@ -717,6 +725,25 @@ export async function runOrchestratedPrReview(
       state.skippedSpecialists,
     );
   const agentEvents = resolveAgentEventsContext(params.cfg, params.sessionContext);
+  const planOnly = params.publicationMode === "plan";
+  const plannedInlineBatches: PlannedInlineBatch[] = [];
+  const planCapture: {
+    publicationPlan: ReviewPublicationPlanCore | null;
+    failureNoticeNeeded: boolean;
+  } = {
+    publicationPlan: null,
+    failureNoticeNeeded: false,
+  };
+  const recordPublicationPlan = (plan: Omit<ReviewPublicationPlanCore, "plannedInlineBatches">) => {
+    const startedAtMs = plan.startedAtMs ?? snapshotReviewRunMetrics()?.startedAtMs;
+    planCapture.publicationPlan = {
+      ...plan,
+      ...(plannedInlineBatches.length > 0
+        ? { plannedInlineBatches: [...plannedInlineBatches] }
+        : {}),
+      ...(startedAtMs === undefined ? {} : { startedAtMs }),
+    };
+  };
   const coordination = params.recordPublishStep?.summaryCommentCoordination;
   const tickBase: ProgressTickBase | null = coordination
     ? {
@@ -829,6 +856,13 @@ export async function runOrchestratedPrReview(
     inventory: findingInventory,
     evidenceLedgerFor: sourceLedger,
     initialLedger: initialLedger(params),
+    ...(planOnly
+      ? {
+          recordPlannedBatch: (batch: PlannedInlineBatch) => {
+            plannedInlineBatches.push(batch);
+          },
+        }
+      : {}),
   });
   setup.bindReviewThreads(() =>
     openReviewThreads(findingInventory, acceptedOpenThreads(publishThread.getLedger())),
@@ -843,6 +877,7 @@ export async function runOrchestratedPrReview(
     state: summaryState,
     getLedger: publishThread.getLedger,
     getCoverage: coverageNow,
+    ...(planOnly ? { planSummary: recordPublicationPlan } : {}),
   });
   const declareDuplicate = buildDeclareDuplicateTool({
     phaseRef,
@@ -1356,12 +1391,42 @@ export async function runOrchestratedPrReview(
     if (summaryState.published) return;
     await tickQueue.closeAndDrain();
     const ledger = publishThread.getLedger();
+    const coverage = coverageNow();
+    if (planOnly) {
+      if (coverage.kind === "none") {
+        throw new AppError({
+          domain: "review",
+          kind: "summary_coverage_none",
+          message: "Cannot publish a review summary when every specialist failed",
+          context: { failedSpecialists: coverage.failed },
+        });
+      }
+      const redactedPayload = redactReviewPayloadSecrets(
+        redactWorkOutputArtifactPayload(reviewPayloadFromFindings(ledgerFindings(ledger))),
+      );
+      const redactedLedger = redactWorkOutputArtifactPayload(ledger);
+      const redactedPolicyAlert =
+        publishSession.policyAlert === undefined
+          ? undefined
+          : redactOutboundSecrets(publishSession.policyAlert);
+      const declaredDuplicateGroups = publishSession.duplicateCleanup.declaredGroups();
+      recordPublicationPlan({
+        payload: redactedPayload,
+        ledger: redactedLedger,
+        coverage,
+        ...(redactedPolicyAlert === undefined ? {} : { policyAlert: redactedPolicyAlert }),
+        ...(declaredDuplicateGroups.length > 0 ? { declaredDuplicateGroups } : {}),
+      });
+      summaryState.published = true;
+      state.summary = { kind: "published" };
+      return;
+    }
     let result: Awaited<ReturnType<typeof publishReviewSummaryOnly>>;
     try {
       result = await publishReviewSummaryOnly(publishSession, {
         payload: reviewPayloadFromFindings(ledgerFindings(ledger)),
         ledger,
-        coverage: coverageNow(),
+        coverage,
       });
     } catch (error) {
       publishAttempts += 1;
@@ -1378,6 +1443,11 @@ export async function runOrchestratedPrReview(
 
   const publishFailureNotice = async () => {
     await tickQueue.closeAndDrain();
+    if (planOnly) {
+      planCapture.failureNoticeNeeded = true;
+      state.summary = { kind: "failed" };
+      return;
+    }
     const lastFailure = snapshotReviewRunMetrics()?.lastFailure ?? undefined;
     await publishReviewRunFailureNotice({
       cfg: params.cfg,
@@ -1904,5 +1974,10 @@ export async function runOrchestratedPrReview(
           coverage: coverageNow(),
         }
       : {}),
+    ...(planCapture.publicationPlan != null
+      ? { publicationPlan: planCapture.publicationPlan }
+      : {}),
+    ...(planCapture.failureNoticeNeeded ? { failureNoticeNeeded: true } : {}),
+    ...(planOnly ? { findingInventory } : {}),
   };
 }

@@ -531,7 +531,7 @@ export function renderFailureNoticeWithFindings(
 
 export async function publishReviewRunFailureNotice(params: {
   readonly cfg: Config;
-  readonly setup: ReviewRunSetup;
+  readonly setup: Pick<ReviewRunSetup, "prSurface">;
   readonly summaryCoordination?: SummaryCommentCoordination;
   readonly owner: string;
   readonly repo: string;

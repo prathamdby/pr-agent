@@ -5,6 +5,7 @@ import { logInfo, logWarn } from "../evlog.ts";
 import type { PrSurface } from "../github/prSurface.ts";
 import { threadMutationLock } from "../review/findingMarker.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
+import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../review/reviewSchema.ts";
 import {
   DEFERRED_HEAD_SHA,
   isAnyReviewLens,
@@ -12,8 +13,11 @@ import {
   type AnyReviewLens,
   type Config,
 } from "../settings/index.ts";
+import { getSummaryCommentGithubId } from "./publishRecordRepository.ts";
 import {
   closeOwnVerdictWithResult,
+  githubReviewEventFromCloseOutcome,
+  reviewCheckDetailsUrl,
   type CloseOwnVerdictResult,
   type GithubReviewEvent,
   type OwnVerdictOutcome,
@@ -24,6 +28,7 @@ import {
   isVerdictProjectionStaleForResource,
   listStrandedPendingVerdictProjections,
   postgresVerdictProjectionStore,
+  type VerdictProjectionKind,
   type VerdictProjectionRow,
   type VerdictProjectionStore,
 } from "./verdictProjectionRepository.ts";
@@ -81,6 +86,7 @@ const verdictProjectionPayloadSchema = v.object({
   commitStatusEnabled: v.boolean(),
   summaryCommentId: v.optional(v.nullable(v.union([v.string(), v.number()]))),
   reviewEvent: v.optional(reviewEventSchema),
+  provisional: v.optional(v.boolean()),
 });
 
 export type VerdictProjectionPayload = v.InferOutput<typeof verdictProjectionPayloadSchema>;
@@ -88,6 +94,54 @@ export type VerdictProjectionPayload = v.InferOutput<typeof verdictProjectionPay
 export function decodeVerdictProjectionPayload(raw: unknown): VerdictProjectionPayload | null {
   const parsed = v.safeParse(verdictProjectionPayloadSchema, raw);
   return parsed.success ? parsed.output : null;
+}
+
+export function buildVerdictProjectionPayload(params: {
+  readonly kind: VerdictProjectionKind;
+  readonly headSha: string;
+  readonly reviewLens: AnyReviewLens;
+  readonly outcome: OwnVerdictOutcome;
+  readonly commitStatusEnabled: boolean;
+  readonly summaryCommentId?: string | number | null;
+  readonly owner?: string;
+  readonly repo?: string;
+  readonly prNumber?: number;
+  readonly operationKey?: string;
+  readonly provisional?: boolean;
+}): VerdictProjectionPayload {
+  const event = githubReviewEventFromCloseOutcome(params.outcome);
+  const summaryUrl =
+    params.owner != null && params.repo != null && params.prNumber != null
+      ? reviewCheckDetailsUrl(params.owner, params.repo, params.prNumber, params.summaryCommentId)
+      : undefined;
+  const reason =
+    params.outcome.kind === "published" && params.outcome.conclusion === "neutral"
+      ? `${FINDING_INVENTORY_UNAVAILABLE_NOTE} PR Agent did not approve.`
+      : undefined;
+  return {
+    schemaVersion: 1,
+    kind: params.kind,
+    headSha: params.headSha,
+    reviewLens: params.reviewLens,
+    outcome: params.outcome,
+    commitStatusEnabled: params.commitStatusEnabled,
+    ...(params.summaryCommentId !== undefined ? { summaryCommentId: params.summaryCommentId } : {}),
+    ...(params.provisional === true ? { provisional: true } : {}),
+    ...(event != null
+      ? {
+          reviewEvent: {
+            event,
+            commitId: params.headSha,
+            ...(params.operationKey != null ? { operationKey: params.operationKey } : {}),
+            ...(params.outcome.kind === "published"
+              ? { blockingCount: params.outcome.blockingCount }
+              : {}),
+            ...(reason != null ? { reason } : {}),
+            ...(summaryUrl != null ? { summaryUrl } : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 export type VerdictProjectResult =
@@ -111,6 +165,8 @@ export async function projectVerdictOutboxRow(params: {
   readonly prNumber: number;
   readonly fence: WriteFence;
   readonly signal?: AbortSignal;
+  readonly summaryCommentIdOverride?: string | number | null;
+  readonly holdingThreadMutationLock?: boolean;
   readonly closeOwnVerdict?: (input: {
     readonly payload: VerdictProjectionPayload;
     readonly reviewLens: AnyReviewLens;
@@ -160,8 +216,23 @@ export async function projectVerdictOutboxRow(params: {
     return { kind: "superseded" };
   }
 
+  if (payload.provisional === true) {
+    return { kind: "deferred", reason: "provisional_verdict" };
+  }
+
   const leaseEpoch = params.fence.kind === "lease" ? params.fence.epoch : null;
   const reviewLens = resolveReviewLens(payload.reviewLens);
+  let resolvedSummaryCommentId =
+    params.summaryCommentIdOverride !== undefined
+      ? params.summaryCommentIdOverride
+      : payload.summaryCommentId;
+  if (resolvedSummaryCommentId == null && !params.closeOwnVerdict) {
+    resolvedSummaryCommentId = await getSummaryCommentGithubId(
+      params.pool,
+      row.resourceKey,
+      reviewLens,
+    );
+  }
 
   if (payload.kind === "verification_verdict" && !params.closeOwnVerdict) {
     await store
@@ -195,7 +266,7 @@ export async function projectVerdictOutboxRow(params: {
         commitStatusEnabled: payload.commitStatusEnabled,
         leaseEpoch,
         signal: params.signal,
-        summaryCommentId: payload.summaryCommentId,
+        summaryCommentId: resolvedSummaryCommentId,
         outcome,
       });
     }
@@ -218,30 +289,40 @@ export async function projectVerdictOutboxRow(params: {
       return await deferUnresolved(unresolved);
 
     if (payload.reviewEvent) {
+      const reviewEvent = payload.reviewEvent;
+      const summaryUrl =
+        reviewEvent.summaryUrl ??
+        reviewCheckDetailsUrl(params.owner, params.repo, params.prNumber, resolvedSummaryCommentId);
       if (params.publishReviewEvent) {
         await params.publishReviewEvent({
-          event: payload.reviewEvent.event,
-          commitId: payload.reviewEvent.commitId,
-          operationKey: payload.reviewEvent.operationKey,
-          blockingCount: payload.reviewEvent.blockingCount,
-          reason: payload.reviewEvent.reason,
-          summaryUrl: payload.reviewEvent.summaryUrl,
+          event: reviewEvent.event,
+          commitId: reviewEvent.commitId,
+          operationKey: reviewEvent.operationKey,
+          blockingCount: reviewEvent.blockingCount,
+          reason: reviewEvent.reason,
+          summaryUrl,
           reviewLens,
           leaseEpoch,
         });
       } else {
-        await publishReviewVerdictEvent({
-          prSurface: params.prSurface,
-          event: payload.reviewEvent.event,
-          headSha: payload.reviewEvent.commitId,
-          workItemId: row.workItemId,
-          pool: params.pool,
-          leaseEpoch,
-          operationKey: payload.reviewEvent.operationKey,
-          blockingCount: payload.reviewEvent.blockingCount,
-          reason: payload.reviewEvent.reason,
-          summaryUrl: payload.reviewEvent.summaryUrl,
-        });
+        const publishEvent = () =>
+          publishReviewVerdictEvent({
+            prSurface: params.prSurface,
+            event: reviewEvent.event,
+            headSha: reviewEvent.commitId,
+            workItemId: row.workItemId,
+            pool: params.pool,
+            leaseEpoch,
+            operationKey: reviewEvent.operationKey,
+            blockingCount: reviewEvent.blockingCount,
+            reason: reviewEvent.reason,
+            summaryUrl,
+          });
+        if (params.holdingThreadMutationLock) {
+          await publishEvent();
+        } else {
+          await threadMutationLock(params.pool, row.resourceKey)(publishEvent);
+        }
       }
     }
     if (unresolved != null) return await deferUnresolved(unresolved);
@@ -366,6 +447,7 @@ export async function recoverStrandedVerdictProjections(params: {
           repo: core.repo,
           prNumber: core.prNumber,
           fence: fenceForEpoch(null),
+          holdingThreadMutationLock: true,
         });
       });
       if (outcome?.kind === "projected") projected += 1;

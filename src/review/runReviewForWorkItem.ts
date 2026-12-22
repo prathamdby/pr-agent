@@ -3,12 +3,12 @@ import type { Pool } from "pg";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
 import { prBodyHasDescriptionReviewMap } from "../agent/description/descriptionRender.ts";
 import { resolveAgentEventsContext, safeEmitCoverageEvent } from "../agent/runtime/agentEvents.ts";
-import { assistantFromText } from "../agent/runtime/featureSession.ts";
 import {
   openRunRateLimitCircuit,
   type createFeaturePiSession,
 } from "../agent/runtime/featureSession.ts";
 import type { DurableExecutionContext, DurableExecutionResult } from "../agentWork/durableJob.ts";
+import { runPhasedExecutor } from "../agentWork/executorKernel.ts";
 import { getOperationIntent } from "../agentWork/operationIntentRepository.ts";
 import {
   createPublishContext,
@@ -21,6 +21,7 @@ import {
   loadReviewExecutorPublishContext,
   type ReviewExecutorPublishContext,
 } from "../agentWork/publishRecordRepository.ts";
+import { maxAttempts } from "../agentWork/retryPolicy.ts";
 import {
   schedulePushFollowUp,
   staleHeadReplacementExhaustedError,
@@ -31,11 +32,22 @@ import {
 import {
   closeOutcomeForCoverage,
   ownVerdictFromSummaryDetail,
+  reviewCheckDetailsUrl,
   reviewVerdict,
   type OwnVerdictOutcome,
 } from "../agentWork/reviewVerdict.ts";
+import { cleanupWorkOutputArtifactBestEffort } from "../agentWork/saveThenPublish.ts";
 import type { ReviewWorkItem, ReviewWorkPayload } from "../agentWork/types.ts";
+import {
+  postgresVerdictProjectionStore,
+  type VerdictProjectionRow,
+} from "../agentWork/verdictProjectionRepository.ts";
+import {
+  buildVerdictProjectionPayload,
+  projectVerdictOutboxRow,
+} from "../agentWork/verdictProjector.ts";
 import { getWorkItem, shouldSkipWork } from "../agentWork/workItemStateRepository.ts";
+import { fenceForEpoch } from "../agentWork/writeFence.ts";
 import {
   degradedReasonsFromReviewFlags,
   durationMsFromClaim,
@@ -69,28 +81,34 @@ import {
   type Config,
 } from "../settings/index.ts";
 import { isRecord } from "../util/typeGuards.ts";
+import { buildFindingView, findingCheck } from "./findingLifecycle.ts";
+import { loadFindingInventoryOrUnavailable, type FindingInventory } from "./findingMarker.ts";
 import { runOrchestratedPrReview } from "./orchestrator/orchestratorRun.ts";
-import type { ReviewRunGate, ReviewRunTiming } from "./orchestrator/orchestratorTypes.ts";
+import {
+  ledgerFindings,
+  type ReviewRunGate,
+  type ReviewRunTiming,
+} from "./orchestrator/orchestratorTypes.ts";
 import {
   buildReviewPathProfile,
   buildReviewPreflightMetadataFromPullRequestFiles,
 } from "./placement.ts";
-import {
-  cleanupWorkOutputArtifactBestEffort,
-  loadValidatedWorkOutputArtifact,
-  postgresWorkOutputArtifactStore,
-} from "../agentWork/saveThenPublish.ts";
-import { fenceForEpoch } from "../agentWork/writeFence.ts";
-import { loadFindingInventoryOrUnavailable } from "./findingMarker.ts";
 import { publishReviewSummaryOnly } from "./publish/publishSummaryOnly.ts";
+import {
+  reconcileLedgerAfterPlannedBatches,
+  type PublishedPlannedBatchOutcome,
+} from "./publish/reviewPublicationPlan.ts";
 import {
   attachSummaryCommentCoordination,
   createReviewPublishSession,
+  publishPlannedInlineBatch,
   tryPublishCloseOutcomeReview,
 } from "./publish/reviewPublish.ts";
 import {
   decodeReviewSummaryArtifact,
+  legacyReviewSummaryArtifactInputFingerprint,
   reviewSummaryArtifactInputFingerprint,
+  type SavedReviewSummaryArtifact,
 } from "./publish/reviewSummaryArtifact.ts";
 import {
   loadAgentInstructionFiles,
@@ -99,8 +117,9 @@ import {
   renderProposedPolicyChanges,
   renderRepoPolicyBlock,
 } from "./repoPolicy.ts";
-import type { ReviewMode } from "./reviewSchema.ts";
+import { REVIEW_SUMMARY_SENTINEL, type ReviewMode } from "./reviewSchema.ts";
 import { fetchPriorInlineFeedbackBlockForReview } from "./run/reviewPriorFeedback.ts";
+import { publishReviewRunFailureNotice } from "./run/reviewRender.ts";
 import {
   initReviewRunMetrics,
   logReviewRunCompleted,
@@ -461,6 +480,7 @@ async function handleReviewPublishResult(
   ctx: ReviewWorkCtx,
   result: ReviewRunResult,
   policyUnavailable: boolean,
+  opts?: { readonly skipVerdictClose?: boolean },
 ): Promise<DurableExecutionResult> {
   const snapshot = snapshotReviewRunMetrics();
   const outcome = reviewWorkOutcome({
@@ -482,7 +502,9 @@ async function handleReviewPublishResult(
         publishAttempts: result.publishAttempts,
         publishStepCount: result.publishStepCount,
       });
-      await closeStoredReviewVerdict(ctx, { outcome: { kind: "superseded" } });
+      if (!opts?.skipVerdictClose) {
+        await closeStoredReviewVerdict(ctx, { outcome: { kind: "superseded" } });
+      }
     } else {
       const lastFailure =
         result.lastFailure ??
@@ -502,7 +524,9 @@ async function handleReviewPublishResult(
         publishAttempts: result.publishAttempts,
         publishStepCount: result.publishStepCount,
       });
-      await closeStoredReviewVerdict(ctx, { outcome: { kind: "not_published" }, lastFailure });
+      if (!opts?.skipVerdictClose) {
+        await closeStoredReviewVerdict(ctx, { outcome: { kind: "not_published" }, lastFailure });
+      }
     }
   } else {
     ctx.profile.record({
@@ -510,21 +534,23 @@ async function handleReviewPublishResult(
       publishAttempts: result.publishAttempts,
       publishStepCount: result.publishStepCount,
     });
-    const composed = closeOutcomeForCoverage(result.coverage, result.findingCheck);
-    await closeStoredReviewVerdict(ctx, {
-      outcome:
-        composed.kind === "not_published"
-          ? result.findingCheck != null
-            ? { kind: "published", ...result.findingCheck }
-            : ownVerdictFromSummaryDetail(
-                await createPublishContext(ctx.pool, {
-                  workItemId: ctx.item.id,
-                  resourceKey: ctx.item.resourceKey,
-                  reviewLens: ctx.reviewLens,
-                }).completed("summary_comment"),
-              )
-          : composed,
-    });
+    if (!opts?.skipVerdictClose) {
+      const composed = closeOutcomeForCoverage(result.coverage, result.findingCheck);
+      await closeStoredReviewVerdict(ctx, {
+        outcome:
+          composed.kind === "not_published"
+            ? result.findingCheck != null
+              ? { kind: "published", ...result.findingCheck }
+              : ownVerdictFromSummaryDetail(
+                  await createPublishContext(ctx.pool, {
+                    workItemId: ctx.item.id,
+                    resourceKey: ctx.item.resourceKey,
+                    reviewLens: ctx.reviewLens,
+                  }).completed("summary_comment"),
+                )
+            : composed,
+      });
+    }
   }
   const degradation: ReviewDegradationReason[] = [];
   if (!(result.published || result.publishSuperseded)) degradation.push("publish_not_completed");
@@ -587,170 +613,50 @@ async function assembleTrustedReviewContext(
   return { repoPolicy, trustedContext };
 }
 
-async function runFullReviewAgainstRepositoryView(
-  ctx: ReviewWorkCtx,
-  opts: {
-    readonly publishContext: ReviewExecutorPublishContext;
-    readonly publishAbortState: { staleHead?: boolean };
-    readonly staleHeadAtPublish: { value: boolean };
-    readonly priorInlineFeedback: Promise<SettledPriorInlineFeedback>;
-    readonly repositoryView: PrRepositoryView;
-  },
-): Promise<DurableExecutionResult> {
-  const { publishContext, publishAbortState, staleHeadAtPublish, repositoryView } = opts;
-  const priorResult = await opts.priorInlineFeedback;
-  if (!priorResult.ok) throw priorResult.error;
-
-  const checkoutCoverage = repositoryView.workspace.reader.getCoverage();
-  const agentEventsContext = resolveAgentEventsContext(ctx.cfg, {
-    pool: ctx.pool,
-    workItemId: ctx.item.id,
-    installationId: ctx.item.installationId,
-    owner: ctx.item.owner,
-    repo: ctx.item.repo,
-    prNumber: ctx.item.prNumber,
-  });
-  if (agentEventsContext) {
-    safeEmitCoverageEvent(agentEventsContext, ctx.cfg, {
-      coverageMode: checkoutCoverage.mode,
-      pathsInCheckout: checkoutCoverage.pathsInCheckout,
-      truncated: checkoutCoverage.changeSetTruncated,
-    });
-  }
-
-  const { repoPolicy, trustedContext } = await assembleTrustedReviewContext(
-    repositoryView,
-    priorResult.value,
-    checkoutCoverage,
-  );
-  const timing = reviewRunTimingFromJob(ctx.env.job);
-  const result = await runOrchestratedPrReview({
-    cfg: ctx.cfg,
-    prSurface: ctx.prSurface,
-    owner: ctx.item.owner,
-    repo: ctx.item.repo,
-    prNumber: ctx.item.prNumber,
-    headSha: ctx.headSha,
-    mode: ctx.reviewLens,
-    userSupplement: ctx.payload.userSupplement,
-    trustedContext,
-    workItemId: ctx.item.id,
-    resumedPlacements: publishContext.resumedPlacements,
-    cwd: repositoryView.agentCwd,
-    workspace: repositoryView.workspace,
-    repoPolicy,
-    shouldLinkToSummary: publishContext.shouldLinkToSummary,
-    progressCommentIdHint: publishContext.progressCommentGithubId,
-    hasDescriptionReviewMap: prBodyHasDescriptionReviewMap(ctx.env.pullRequest?.body),
-    initialPublishState: {
-      published: publishContext.publishState.summaryPublished,
-      inlineReviewIds: publishContext.publishState.inlineReviewIds,
-      threadCallCount: publishContext.publishState.threadCallCount,
-    },
-    recordPublishStep: attachSummaryCommentCoordination(
-      (step, detail) =>
-        createPublishContext(ctx.pool, {
-          workItemId: ctx.item.id,
-          resourceKey: ctx.item.resourceKey,
-          reviewLens: ctx.reviewLens,
-          step,
-          githubId: detail?.githubId,
-          detail: detail?.meta,
-          leaseEpoch: ctx.leaseEpoch,
-        }).record(),
-      {
-        pool: ctx.pool,
+function makeRecordPublishStep(ctx: ReviewWorkCtx) {
+  return attachSummaryCommentCoordination(
+    (step, detail) =>
+      createPublishContext(ctx.pool, {
         workItemId: ctx.item.id,
         resourceKey: ctx.item.resourceKey,
+        reviewLens: ctx.reviewLens,
+        step,
+        githubId: detail?.githubId,
+        detail: detail?.meta,
         leaseEpoch: ctx.leaseEpoch,
-      },
-    ),
-    reviewSource: ctx.payload.source,
-    staleHeadRescheduled: ctx.payload.staleHeadRescheduled,
-    publishAbortState,
-    timing,
-    gate: reviewRunGate(ctx, timing, publishAbortState, staleHeadAtPublish),
-    prTitle: ctx.env.pullRequest?.title ?? "",
-    prBody: ctx.env.pullRequest?.body ?? null,
-    shouldAbortPublish: async () => {
-      if (await ctx.env.shouldAbortPublish()) return true;
-      if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
-        staleHeadAtPublish.value = true;
-        publishAbortState.staleHead = true;
-        return true;
-      }
-      return false;
-    },
-    saveSummaryArtifact: async (artifact) => {
-      const renames: Array<readonly [string, string]> = [];
-      const deletedPaths: string[] = [];
-      for (const file of repositoryView.workspace.reader.changedFiles) {
-        if (file.status === "renamed" && file.oldPath != null)
-          renames.push([file.oldPath, file.path]);
-        if (file.status === "deleted") deletedPaths.push(file.path);
-      }
-      await postgresWorkOutputArtifactStore.saveWorkOutputArtifact(ctx.pool, {
-        workItemId: ctx.item.id,
-        artifactKind: "review_summary",
-        headSha: ctx.headSha,
-        inputFingerprint: reviewSummaryArtifactInputFingerprint({
-          workItemId: ctx.item.id,
-          headSha: ctx.headSha,
-          reviewLens: ctx.reviewLens,
-        }),
-        payload: {
-          payload: artifact.payload,
-          ledger: artifact.ledger,
-          coverage: artifact.coverage,
-          ...(artifact.policyAlert === undefined ? {} : { policyAlert: artifact.policyAlert }),
-          policyUnavailable: repositoryView.workspace.policySnapshot.kind === "unavailable",
-          ...(renames.length > 0 ? { renames } : {}),
-          ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
-          ...(artifact.declaredDuplicateGroups != null &&
-          artifact.declaredDuplicateGroups.length > 0
-            ? { declaredDuplicateGroups: artifact.declaredDuplicateGroups }
-            : {}),
-          ...(artifact.startedAtMs === undefined ? {} : { startedAtMs: artifact.startedAtMs }),
-        },
-        fence: fenceForEpoch(ctx.leaseEpoch),
-        attemptCount: ctx.env.claim?.attemptCount ?? ctx.item.attemptCount,
-      });
-    },
-    boss: ctx.boss,
-    sessionContext: ctx.env.durability,
-    signal: ctx.env.signal,
-    escalation: ctx.env.escalation,
-    createSession: ctx.createSession,
-  });
-
-  if (result.stopReason === "host_abort" && !result.published) {
-    throw new AppError({
-      domain: "agent",
-      kind: "session_aborted",
-      message: "Review stopped because the host aborted this run",
-      context: { workItemId: ctx.item.id },
-    });
-  }
-  if (staleHeadAtPublish.value) {
-    if (ctx.payload.staleHeadRescheduled) throw staleHeadReplacementExhaustedError(ctx.item);
-    const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
-      closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
-    );
-    if (reschedule) return reschedule;
-  }
-  if (result.published) {
-    await cleanupWorkOutputArtifactBestEffort({
-      client: ctx.pool,
+      }).record(),
+    {
+      pool: ctx.pool,
       workItemId: ctx.item.id,
-      artifactKind: "review_summary",
-      fence: fenceForEpoch(ctx.leaseEpoch),
-    });
-  }
-  return handleReviewPublishResult(
-    ctx,
-    result,
-    repositoryView.workspace.policySnapshot.kind === "unavailable",
+      resourceKey: ctx.item.resourceKey,
+      leaseEpoch: ctx.leaseEpoch,
+    },
   );
+}
+
+function computeVerdictOutcomeForPlan(params: {
+  readonly plan: SavedReviewSummaryArtifact;
+  readonly findingInventory: FindingInventory | undefined;
+  readonly checkFailSeverity: Config["review"]["checkFailSeverity"];
+}): OwnVerdictOutcome {
+  const inventory: FindingInventory = params.findingInventory ?? {
+    completeness: "complete",
+    findings: new Map(),
+    sameIdCopies: [],
+    canonicalOf: () => null,
+  };
+  const findingView = buildFindingView(
+    inventory,
+    {
+      kind: "reviewed",
+      ledger: params.plan.ledger,
+      duplicates: [],
+    },
+    params.checkFailSeverity,
+  );
+  const check = findingCheck(findingView);
+  const closeOutcome = closeOutcomeForCoverage(params.plan.coverage, check);
+  return closeOutcome.kind === "not_published" ? { kind: "published", ...check } : closeOutcome;
 }
 
 function matchesSummaryCommentReceipt(result: unknown, commentId: number | null) {
@@ -805,17 +711,60 @@ async function tryCompleteFromPublishedReceipt(
       (await ctx.prSurface.getHeadSha()) === ctx.headSha;
   }
   if (!usable) return false;
+  const fence = fenceForEpoch(ctx.leaseEpoch);
+  const storedVerdict = await postgresVerdictProjectionStore.getVerdictProjection(ctx.pool, {
+    workItemId: ctx.item.id,
+    projectionKind: "review_verdict",
+    fence,
+  });
+  const unsettled = storedVerdict?.verdictStatus === "pending" ? storedVerdict : null;
+  const settledRow =
+    unsettled == null
+      ? null
+      : await postgresVerdictProjectionStore.upsertVerdictProjection(ctx.pool, {
+          workItemId: unsettled.workItemId,
+          projectionKind: unsettled.projectionKind,
+          resourceKey: unsettled.resourceKey,
+          reviewLens: ctx.reviewLens,
+          headSha: ctx.headSha,
+          payload: buildVerdictProjectionPayload({
+            kind: "review_verdict",
+            headSha: ctx.headSha,
+            reviewLens: ctx.reviewLens,
+            outcome: ownVerdictFromSummaryDetail(summaryDetail),
+            commitStatusEnabled: ctx.commitStatusEnabled,
+            summaryCommentId: publishContext.progressCommentGithubId,
+            owner: ctx.item.owner,
+            repo: ctx.item.repo,
+            prNumber: ctx.item.prNumber,
+          }),
+          fence,
+        });
   await cleanupWorkOutputArtifactBestEffort({
     client: ctx.pool,
     workItemId: ctx.item.id,
     artifactKind: "review_summary",
-    fence: fenceForEpoch(ctx.leaseEpoch),
+    fence,
   });
   try {
-    await closeStoredReviewVerdict(ctx, {
-      outcome: ownVerdictFromSummaryDetail(summaryDetail),
-      summaryCommentId: publishContext.progressCommentGithubId,
-    });
+    if (unsettled == null) {
+      await closeStoredReviewVerdict(ctx, {
+        outcome: ownVerdictFromSummaryDetail(summaryDetail),
+        summaryCommentId: publishContext.progressCommentGithubId,
+      });
+    } else if (settledRow != null) {
+      await projectVerdictOutboxRow({
+        pool: ctx.pool,
+        prSurface: ctx.prSurface,
+        row: settledRow,
+        owner: ctx.item.owner,
+        repo: ctx.item.repo,
+        prNumber: ctx.item.prNumber,
+        fence,
+        signal: ctx.env.signal,
+        summaryCommentIdOverride: publishContext.progressCommentGithubId,
+      });
+    }
   } catch (error) {
     logWarn("review_receipt_cleanup_deferred", {
       workItemId: ctx.item.id,
@@ -826,159 +775,52 @@ async function tryCompleteFromPublishedReceipt(
   return true;
 }
 
-async function tryReplaySavedReviewSummary(
+async function resolveProjectProgressCommentUrl(
   ctx: ReviewWorkCtx,
   publishContext: ReviewExecutorPublishContext,
-): Promise<DurableExecutionResult | null> {
-  const fence = fenceForEpoch(ctx.leaseEpoch);
-  const inputFingerprint = reviewSummaryArtifactInputFingerprint({
-    workItemId: ctx.item.id,
-    headSha: ctx.headSha,
-    reviewLens: ctx.reviewLens,
-  });
-  const saved = await loadValidatedWorkOutputArtifact({
-    client: ctx.pool,
-    workItemId: ctx.item.id,
-    artifactKind: "review_summary",
-    headSha: ctx.headSha,
-    inputFingerprint,
-    fence,
-    decode: decodeReviewSummaryArtifact,
-  });
-  if (saved == null) return null;
-
-  await ctx.env.beginAttempt();
-  logInfo("work_output_artifact_reused", {
-    workItemId: ctx.item.id,
-    artifactKind: "review_summary",
-    headSha: ctx.headSha,
-    attemptCount: ctx.env.claim?.attemptCount ?? ctx.item.attemptCount,
-  });
-
-  if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
-    if (ctx.payload.staleHeadRescheduled) throw staleHeadReplacementExhaustedError(ctx.item);
-    const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
-      closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
-    );
-    if (reschedule) return reschedule;
-  }
-
-  const staleHeadAtPublish = { value: false };
-  const publishAbortState: { staleHead?: boolean } = {};
-  const recordPublishStep = attachSummaryCommentCoordination(
-    (step, detail) =>
-      createPublishContext(ctx.pool, {
-        workItemId: ctx.item.id,
-        resourceKey: ctx.item.resourceKey,
-        reviewLens: ctx.reviewLens,
-        step,
-        githubId: detail?.githubId,
-        detail: detail?.meta,
-        leaseEpoch: ctx.leaseEpoch,
-      }).record(),
-    {
-      pool: ctx.pool,
-      workItemId: ctx.item.id,
-      resourceKey: ctx.item.resourceKey,
-      leaseEpoch: ctx.leaseEpoch,
-    },
-  );
-  const findingInventory = await loadFindingInventoryOrUnavailable(ctx.prSurface, {
-    renames: new Map(saved.renames ?? []),
-    deletedPaths: new Set(saved.deletedPaths ?? []),
-  });
-  const publishSession = createReviewPublishSession({
-    cfg: ctx.cfg,
-    ctx: {
+): Promise<string> {
+  let commentId: number | null | undefined = publishContext.progressCommentGithubId;
+  try {
+    commentId =
+      (await getSummaryCommentGithubId(ctx.pool, ctx.item.resourceKey, ctx.reviewLens)) ??
+      publishContext.progressCommentGithubId;
+  } catch (error) {
+    logWarn("review_progress_comment_lookup_failed", {
       owner: ctx.item.owner,
       repo: ctx.item.repo,
-      prNumber: ctx.item.prNumber,
-      headSha: ctx.headSha,
-      hasDescriptionReviewMap: prBodyHasDescriptionReviewMap(ctx.env.pullRequest?.body),
-    },
-    prSurface: ctx.prSurface,
-    findingInventory,
-    mode: ctx.reviewLens,
-    shouldLinkToSummary: publishContext.shouldLinkToSummary,
-    progressCommentIdHint: publishContext.progressCommentGithubId,
-    recordPublishStep,
-    agentEvents: resolveAgentEventsContext(ctx.cfg, ctx.env.durability) ?? undefined,
-    workItemId: ctx.item.id,
-    operationIntent: {
-      client: ctx.pool,
-      workItemId: ctx.item.id,
-      resourceKey: ctx.item.resourceKey,
-      leaseEpoch: ctx.leaseEpoch,
-    },
-    pool: ctx.pool,
-    installationId: ctx.item.installationId,
-    boss: ctx.boss,
-    verdictWorkItemId: ctx.item.id,
-    verdictResourceKey: ctx.item.resourceKey,
-    verdictLeaseEpoch: ctx.leaseEpoch,
-    shouldAbortPublish: async () => {
-      if (await ctx.env.shouldAbortPublish()) return true;
-      if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
-        staleHeadAtPublish.value = true;
-        publishAbortState.staleHead = true;
-        return true;
-      }
-      return false;
-    },
-    publishAbortState,
-    ...(saved.policyAlert === undefined ? {} : { policyAlert: saved.policyAlert }),
-  });
-  for (const group of saved.declaredDuplicateGroups ?? []) {
-    publishSession.duplicateCleanup.declare(group);
+      pr: ctx.item.prNumber,
+      message: errorMessage(error),
+    });
   }
-
-  const published = await publishReviewSummaryOnly(publishSession, {
-    payload: saved.payload,
-    ledger: saved.ledger,
-    coverage: saved.coverage,
-    ...(saved.startedAtMs === undefined ? {} : { startedAtMs: saved.startedAtMs }),
-  });
-  if (published.kind === "stopped") {
-    if (staleHeadAtPublish.value || published.reason === "stale_head") {
-      if (ctx.payload.staleHeadRescheduled) throw staleHeadReplacementExhaustedError(ctx.item);
-      const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
-        closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
-      );
-      if (reschedule) return reschedule;
-    }
-    return handleReviewPublishResult(
-      ctx,
-      {
-        lastAssistant: assistantFromText(ctx.cfg, "", ctx.cfg.models.provider),
-        published: false,
-        publishSuperseded: true,
-        publishAttempts: 1,
-        publishStepCount: 0,
-        coverage: saved.coverage,
-      },
-      saved.policyUnavailable,
-    );
+  if (commentId == null) {
+    const resolved = await ctx.prSurface
+      .resolveProgressComment(REVIEW_SUMMARY_SENTINEL, publishContext.progressCommentGithubId)
+      .catch(() => null);
+    commentId = resolved?.id ?? null;
   }
-
-  await cleanupWorkOutputArtifactBestEffort({
-    client: ctx.pool,
-    workItemId: ctx.item.id,
-    artifactKind: "review_summary",
-    fence,
-  });
-  return handleReviewPublishResult(
-    ctx,
-    {
-      lastAssistant: assistantFromText(ctx.cfg, "", ctx.cfg.models.provider),
-      published: true,
-      publishSuperseded: false,
-      publishAttempts: 1,
-      publishStepCount: 1,
-      coverage: saved.coverage,
-      findingCheck: published.check,
-    },
-    saved.policyUnavailable,
+  return (
+    reviewCheckDetailsUrl(ctx.item.owner, ctx.item.repo, ctx.item.prNumber, commentId) ??
+    `https://github.com/${ctx.item.owner}/${ctx.item.repo}/pull/${ctx.item.prNumber}`
   );
+}
+
+async function supersedePendingVerdictBestEffort(
+  ctx: ReviewWorkCtx,
+  row: VerdictProjectionRow | null,
+) {
+  if (row == null || row.verdictStatus !== "pending") return;
+  await postgresVerdictProjectionStore
+    .markVerdictProjectionSuperseded(ctx.pool, {
+      workItemId: row.workItemId,
+      projectionKind: row.projectionKind,
+      fence: fenceForEpoch(ctx.leaseEpoch),
+    })
+    .catch((error: unknown) => {
+      logWarn("verdict_projection_supersede_failed", {
+        workItemId: ctx.item.id,
+        message: errorMessage(error),
+      });
+    });
 }
 
 async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionResult> {
@@ -997,43 +839,525 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
   await ctx.env.ensureReviewAccess?.();
   await verdictFor(ctx, { headSha: ctx.headSha, signal: ctx.env.signal }).pending();
 
-  const replayed = await tryReplaySavedReviewSummary(ctx, publishContext);
-  if (replayed != null) return replayed;
-
-  const lightweight = await runLightweightCompletionOrSkip(ctx);
-  if (lightweight.done) return lightweight.result;
-
-  const priorInlineFeedback = fetchPriorInlineFeedback(ctx);
-  const staleHeadAtPublish = { value: false };
-  const publishAbortState: { staleHead?: boolean } = {};
-  const rateLimitCircuit = await openRunRateLimitCircuit({
-    pool: ctx.pool,
-    installationId: ctx.item.installationId,
-    type: "review",
+  const fence = fenceForEpoch(ctx.leaseEpoch);
+  const inputFingerprint = reviewSummaryArtifactInputFingerprint({
     workItemId: ctx.item.id,
-    onOpened: () => {
-      recordReviewMetric({ kind: "rate_limit_circuit_opened" });
-    },
+    headSha: ctx.headSha,
+    reviewLens: ctx.reviewLens,
   });
-  return runWithRateLimitCircuit(rateLimitCircuit, () =>
-    ctx.env.withAdmittedRepositoryView(
-      {
-        repositorySizeKb: ctx.payload.repositorySizeKb,
-        ...(lightweight.prefetchedPrFiles !== undefined
-          ? { prFiles: lightweight.prefetchedPrFiles }
-          : {}),
-        baseSha: extractPullRequestBaseSha(ctx.env.pullRequest) ?? undefined,
-      },
-      (repositoryView) =>
-        runFullReviewAgainstRepositoryView(ctx, {
-          publishContext,
-          publishAbortState,
-          staleHeadAtPublish,
-          priorInlineFeedback,
-          repositoryView,
-        }),
-    ),
-  );
+  const legacyInputFingerprint = legacyReviewSummaryArtifactInputFingerprint({
+    workItemId: ctx.item.id,
+    headSha: ctx.headSha,
+    reviewLens: ctx.reviewLens,
+  });
+
+  let projectSucceeded = false;
+  let projectedSummary: {
+    readonly summaryCommentId: number;
+    readonly settledOutcome: OwnVerdictOutcome;
+  } | null = null;
+
+  return runPhasedExecutor<SavedReviewSummaryArtifact, DurableExecutionResult>({
+    pool: ctx.pool,
+    workItemId: ctx.item.id,
+    artifactKind: "review_summary",
+    headSha: ctx.headSha,
+    inputFingerprint,
+    compatibleInputFingerprints: [legacyInputFingerprint],
+    fence,
+    maxPublicationAttempts: maxAttempts(ctx.cfg),
+    verdictProjectionKind: "review_verdict",
+    decode: decodeReviewSummaryArtifact,
+    checkFreshness: async () => {
+      if ((await ctx.prSurface.getHeadSha()) === ctx.headSha) {
+        return { ok: true };
+      }
+      if (ctx.payload.staleHeadRescheduled) throw staleHeadReplacementExhaustedError(ctx.item);
+      const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
+        closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
+      );
+      if (reschedule) return { ok: false, result: reschedule };
+      return { ok: true };
+    },
+    produce: async () => {
+      const lightweight = await runLightweightCompletionOrSkip(ctx);
+      if (lightweight.done) {
+        return { kind: "short_circuit", result: lightweight.result };
+      }
+
+      const priorInlineFeedback = fetchPriorInlineFeedback(ctx);
+      const staleHeadAtPublish = { value: false };
+      const publishAbortState: { staleHead?: boolean } = {};
+      const rateLimitCircuit = await openRunRateLimitCircuit({
+        pool: ctx.pool,
+        installationId: ctx.item.installationId,
+        type: "review",
+        workItemId: ctx.item.id,
+        onOpened: () => {
+          recordReviewMetric({ kind: "rate_limit_circuit_opened" });
+        },
+      });
+
+      return runWithRateLimitCircuit(rateLimitCircuit, () =>
+        ctx.env.withAdmittedRepositoryView(
+          {
+            repositorySizeKb: ctx.payload.repositorySizeKb,
+            ...(lightweight.prefetchedPrFiles !== undefined
+              ? { prFiles: lightweight.prefetchedPrFiles }
+              : {}),
+            baseSha: extractPullRequestBaseSha(ctx.env.pullRequest) ?? undefined,
+          },
+          async (repositoryView) => {
+            const priorResult = await priorInlineFeedback;
+            if (!priorResult.ok) throw priorResult.error;
+
+            const checkoutCoverage = repositoryView.workspace.reader.getCoverage();
+            const agentEventsContext = resolveAgentEventsContext(ctx.cfg, {
+              pool: ctx.pool,
+              workItemId: ctx.item.id,
+              installationId: ctx.item.installationId,
+              owner: ctx.item.owner,
+              repo: ctx.item.repo,
+              prNumber: ctx.item.prNumber,
+            });
+            if (agentEventsContext) {
+              safeEmitCoverageEvent(agentEventsContext, ctx.cfg, {
+                coverageMode: checkoutCoverage.mode,
+                pathsInCheckout: checkoutCoverage.pathsInCheckout,
+                truncated: checkoutCoverage.changeSetTruncated,
+              });
+            }
+
+            const { repoPolicy, trustedContext } = await assembleTrustedReviewContext(
+              repositoryView,
+              priorResult.value,
+              checkoutCoverage,
+            );
+            const timing = reviewRunTimingFromJob(ctx.env.job);
+            const recordPublishStep = makeRecordPublishStep(ctx);
+            const result = await runOrchestratedPrReview({
+              cfg: ctx.cfg,
+              prSurface: ctx.prSurface,
+              owner: ctx.item.owner,
+              repo: ctx.item.repo,
+              prNumber: ctx.item.prNumber,
+              headSha: ctx.headSha,
+              mode: ctx.reviewLens,
+              userSupplement: ctx.payload.userSupplement,
+              trustedContext,
+              workItemId: ctx.item.id,
+              resumedPlacements: publishContext.resumedPlacements,
+              cwd: repositoryView.agentCwd,
+              workspace: repositoryView.workspace,
+              repoPolicy,
+              shouldLinkToSummary: publishContext.shouldLinkToSummary,
+              progressCommentIdHint: publishContext.progressCommentGithubId,
+              hasDescriptionReviewMap: prBodyHasDescriptionReviewMap(ctx.env.pullRequest?.body),
+              initialPublishState: {
+                published: publishContext.publishState.summaryPublished,
+                inlineReviewIds: publishContext.publishState.inlineReviewIds,
+                threadCallCount: publishContext.publishState.threadCallCount,
+              },
+              recordPublishStep,
+              reviewSource: ctx.payload.source,
+              staleHeadRescheduled: ctx.payload.staleHeadRescheduled,
+              publishAbortState,
+              timing,
+              gate: reviewRunGate(ctx, timing, publishAbortState, staleHeadAtPublish),
+              prTitle: ctx.env.pullRequest?.title ?? "",
+              prBody: ctx.env.pullRequest?.body ?? null,
+              shouldAbortPublish: async () => {
+                if (await ctx.env.shouldAbortPublish()) return true;
+                if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
+                  staleHeadAtPublish.value = true;
+                  publishAbortState.staleHead = true;
+                  return true;
+                }
+                return false;
+              },
+              publicationMode: "plan",
+              boss: ctx.boss,
+              sessionContext: ctx.env.durability,
+              signal: ctx.env.signal,
+              escalation: ctx.env.escalation,
+              createSession: ctx.createSession,
+            });
+
+            if (result.stopReason === "host_abort" && !result.published) {
+              throw new AppError({
+                domain: "agent",
+                kind: "session_aborted",
+                message: "Review stopped because the host aborted this run",
+                context: { workItemId: ctx.item.id },
+              });
+            }
+            if (staleHeadAtPublish.value || result.stopReason === "stale_head") {
+              if (ctx.payload.staleHeadRescheduled) {
+                throw staleHeadReplacementExhaustedError(ctx.item);
+              }
+              const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
+                closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
+              );
+              if (reschedule) return { kind: "short_circuit" as const, result: reschedule };
+            }
+
+            const policyUnavailable =
+              repositoryView.workspace.policySnapshot.kind === "unavailable";
+            if (result.publicationPlan == null) {
+              if (result.failureNoticeNeeded) {
+                const inventory =
+                  result.findingInventory ??
+                  (await loadFindingInventoryOrUnavailable(ctx.prSurface, {
+                    renames: new Map(),
+                    deletedPaths: new Set(),
+                  }));
+                await publishReviewRunFailureNotice({
+                  cfg: ctx.cfg,
+                  setup: { prSurface: ctx.prSurface },
+                  summaryCoordination: recordPublishStep.summaryCommentCoordination,
+                  owner: ctx.item.owner,
+                  repo: ctx.item.repo,
+                  prNumber: ctx.item.prNumber,
+                  reviewMode: ctx.reviewLens,
+                  publishAttempts: result.publishAttempts,
+                  ...(result.lastFailure != null ? { lastFailure: result.lastFailure } : {}),
+                  findingView: buildFindingView(
+                    inventory,
+                    { kind: "not_reviewed" },
+                    ctx.cfg.review.checkFailSeverity,
+                  ),
+                });
+              }
+              return {
+                kind: "short_circuit" as const,
+                result: await handleReviewPublishResult(ctx, result, policyUnavailable),
+              };
+            }
+
+            const renames: Array<readonly [string, string]> = [];
+            const deletedPaths: string[] = [];
+            for (const file of repositoryView.workspace.reader.changedFiles) {
+              if (file.status === "renamed" && file.oldPath != null) {
+                renames.push([file.oldPath, file.path]);
+              }
+              if (file.status === "deleted") {
+                deletedPaths.push(file.path);
+              }
+            }
+
+            const output: SavedReviewSummaryArtifact = {
+              payload: result.publicationPlan.payload,
+              ledger: result.publicationPlan.ledger,
+              coverage: result.publicationPlan.coverage,
+              ...(result.publicationPlan.plannedInlineBatches != null &&
+              result.publicationPlan.plannedInlineBatches.length > 0
+                ? { plannedInlineBatches: result.publicationPlan.plannedInlineBatches }
+                : {}),
+              ...(result.publicationPlan.policyAlert === undefined
+                ? {}
+                : { policyAlert: result.publicationPlan.policyAlert }),
+              policyUnavailable,
+              ...(renames.length > 0 ? { renames } : {}),
+              ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
+              ...(result.publicationPlan.declaredDuplicateGroups != null &&
+              result.publicationPlan.declaredDuplicateGroups.length > 0
+                ? { declaredDuplicateGroups: result.publicationPlan.declaredDuplicateGroups }
+                : {}),
+              ...(result.publicationPlan.startedAtMs === undefined
+                ? {}
+                : { startedAtMs: result.publicationPlan.startedAtMs }),
+            };
+
+            const initialOutcome = computeVerdictOutcomeForPlan({
+              plan: output,
+              findingInventory: result.findingInventory,
+              checkFailSeverity: ctx.cfg.review.checkFailSeverity,
+            });
+            const verdictPayload = buildVerdictProjectionPayload({
+              kind: "review_verdict",
+              headSha: ctx.headSha,
+              reviewLens: ctx.reviewLens,
+              outcome: initialOutcome,
+              commitStatusEnabled: ctx.commitStatusEnabled,
+              summaryCommentId: publishContext.progressCommentGithubId,
+              owner: ctx.item.owner,
+              repo: ctx.item.repo,
+              prNumber: ctx.item.prNumber,
+              provisional: true,
+            });
+
+            return {
+              kind: "output" as const,
+              output,
+              verdictProjection: {
+                projectionKind: "review_verdict" as const,
+                resourceKey: ctx.item.resourceKey,
+                reviewLens: ctx.reviewLens,
+                headSha: ctx.headSha,
+                payload: verdictPayload,
+              },
+            };
+          },
+        ),
+      );
+    },
+    project: async (saved, meta) => {
+      projectSucceeded = false;
+      projectedSummary = null;
+      if (meta.fromArtifact) {
+        logInfo("work_output_artifact_reused", {
+          workItemId: ctx.item.id,
+          artifactKind: "review_summary",
+          headSha: ctx.headSha,
+          attemptCount: meta.publicationAttempt,
+        });
+      }
+
+      const staleHeadAtPublish = { value: false };
+      const publishAbortState: { staleHead?: boolean } = {};
+      const recordPublishStep = makeRecordPublishStep(ctx);
+      const findingInventory = await loadFindingInventoryOrUnavailable(ctx.prSurface, {
+        renames: new Map(saved.renames ?? []),
+        deletedPaths: new Set(saved.deletedPaths ?? []),
+      });
+      const publishSession = createReviewPublishSession({
+        cfg: ctx.cfg,
+        ctx: {
+          owner: ctx.item.owner,
+          repo: ctx.item.repo,
+          prNumber: ctx.item.prNumber,
+          headSha: ctx.headSha,
+          hasDescriptionReviewMap: prBodyHasDescriptionReviewMap(ctx.env.pullRequest?.body),
+        },
+        prSurface: ctx.prSurface,
+        findingInventory,
+        mode: ctx.reviewLens,
+        shouldLinkToSummary: publishContext.shouldLinkToSummary,
+        progressCommentIdHint: publishContext.progressCommentGithubId,
+        recordPublishStep,
+        agentEvents: resolveAgentEventsContext(ctx.cfg, ctx.env.durability) ?? undefined,
+        workItemId: ctx.item.id,
+        operationIntent: {
+          client: ctx.pool,
+          workItemId: ctx.item.id,
+          resourceKey: ctx.item.resourceKey,
+          leaseEpoch: ctx.leaseEpoch,
+        },
+        pool: ctx.pool,
+        installationId: ctx.item.installationId,
+        boss: ctx.boss,
+        verdictWorkItemId: ctx.item.id,
+        verdictResourceKey: ctx.item.resourceKey,
+        verdictLeaseEpoch: ctx.leaseEpoch,
+        resolveProgressCommentUrl: () => resolveProjectProgressCommentUrl(ctx, publishContext),
+        shouldAbortPublish: async () => {
+          if (await ctx.env.shouldAbortPublish()) return true;
+          if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
+            staleHeadAtPublish.value = true;
+            publishAbortState.staleHead = true;
+            return true;
+          }
+          return false;
+        },
+        publishAbortState,
+        ...(saved.policyAlert === undefined ? {} : { policyAlert: saved.policyAlert }),
+      });
+
+      for (const group of saved.declaredDuplicateGroups ?? []) {
+        publishSession.duplicateCleanup.declare(group);
+      }
+
+      const handleStopped = async (
+        reason: "superseded" | "stale_head",
+        stepsCompleted: number,
+      ): Promise<DurableExecutionResult> => {
+        await supersedePendingVerdictBestEffort(ctx, meta.verdictProjection);
+        if (staleHeadAtPublish.value || reason === "stale_head") {
+          if (ctx.payload.staleHeadRescheduled) {
+            throw staleHeadReplacementExhaustedError(ctx.item);
+          }
+          const reschedule = await scheduleStaleHeadReplacement(ctx, () =>
+            closeStoredReviewVerdict(ctx, { outcome: { kind: "stale_head" } }),
+          );
+          if (reschedule) return reschedule;
+        }
+        return handleReviewPublishResult(
+          ctx,
+          {
+            lastAssistant: {
+              role: "assistant",
+              content: [],
+              api: "openai-responses",
+              provider: ctx.cfg.models.provider,
+              model: ctx.cfg.models.model,
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: "stop",
+              timestamp: Date.now(),
+            },
+            published: false,
+            publishSuperseded: true,
+            publishAttempts: meta.publicationAttempt,
+            publishStepCount: stepsCompleted,
+            coverage: saved.coverage,
+          },
+          saved.policyUnavailable,
+        );
+      };
+
+      const publishedBatchOutcomes: PublishedPlannedBatchOutcome[] = [];
+      let completedSteps = 0;
+      for (const batch of saved.plannedInlineBatches ?? []) {
+        const batchResult = await publishPlannedInlineBatch(batch, publishSession);
+        if (batchResult.kind === "stopped") {
+          return handleStopped(batchResult.reason, completedSteps);
+        }
+        publishedBatchOutcomes.push(batchResult);
+        completedSteps += 1;
+      }
+
+      const effectiveLedger = reconcileLedgerAfterPlannedBatches(
+        saved.ledger,
+        publishedBatchOutcomes,
+      );
+      const effectivePayload =
+        publishedBatchOutcomes.length > 0
+          ? { ...saved.payload, findings: ledgerFindings(effectiveLedger) }
+          : saved.payload;
+
+      const published = await publishReviewSummaryOnly(publishSession, {
+        payload: effectivePayload,
+        ledger: effectiveLedger,
+        coverage: saved.coverage,
+        ...(saved.startedAtMs === undefined ? {} : { startedAtMs: saved.startedAtMs }),
+        deferVerdictProjection: true,
+      });
+      if (published.kind === "stopped") {
+        return handleStopped(published.reason, completedSteps);
+      }
+      completedSteps += 1;
+      const closeOutcome = closeOutcomeForCoverage(saved.coverage, published.check);
+      const settledOutcome: OwnVerdictOutcome =
+        closeOutcome.kind === "not_published"
+          ? { kind: "published", ...published.check }
+          : closeOutcome;
+      projectSucceeded = true;
+      projectedSummary = {
+        summaryCommentId: published.summaryCommentId,
+        settledOutcome,
+      };
+
+      if (meta.verdictProjection == null) {
+        const verdictPayload = buildVerdictProjectionPayload({
+          kind: "review_verdict",
+          headSha: ctx.headSha,
+          reviewLens: ctx.reviewLens,
+          outcome: settledOutcome,
+          commitStatusEnabled: ctx.commitStatusEnabled,
+          summaryCommentId: published.summaryCommentId,
+          owner: ctx.item.owner,
+          repo: ctx.item.repo,
+          prNumber: ctx.item.prNumber,
+        });
+        const row = await postgresVerdictProjectionStore.upsertVerdictProjection(ctx.pool, {
+          workItemId: ctx.item.id,
+          projectionKind: "review_verdict",
+          resourceKey: ctx.item.resourceKey,
+          reviewLens: ctx.reviewLens,
+          headSha: ctx.headSha,
+          payload: verdictPayload,
+          fence,
+        });
+        if (row != null) {
+          await projectVerdictOutboxRow({
+            pool: ctx.pool,
+            prSurface: ctx.prSurface,
+            row,
+            owner: ctx.item.owner,
+            repo: ctx.item.repo,
+            prNumber: ctx.item.prNumber,
+            fence,
+            signal: ctx.env.signal,
+            summaryCommentIdOverride: published.summaryCommentId,
+          });
+        }
+      }
+
+      return handleReviewPublishResult(
+        ctx,
+        {
+          lastAssistant: {
+            role: "assistant",
+            content: [],
+            api: "openai-responses",
+            provider: ctx.cfg.models.provider,
+            model: ctx.cfg.models.model,
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+          published: true,
+          publishSuperseded: false,
+          publishAttempts: meta.publicationAttempt,
+          publishStepCount: completedSteps,
+          coverage: saved.coverage,
+          findingCheck: published.check,
+        },
+        saved.policyUnavailable,
+        { skipVerdictClose: true },
+      );
+    },
+    projectVerdict: async (verdictRow) => {
+      if (!projectSucceeded || projectedSummary == null) return;
+      const summary = projectedSummary;
+      const refreshedPayload = buildVerdictProjectionPayload({
+        kind: "review_verdict",
+        headSha: ctx.headSha,
+        reviewLens: ctx.reviewLens,
+        outcome: summary.settledOutcome,
+        commitStatusEnabled: ctx.commitStatusEnabled,
+        summaryCommentId: summary.summaryCommentId,
+        owner: ctx.item.owner,
+        repo: ctx.item.repo,
+        prNumber: ctx.item.prNumber,
+      });
+      const refreshedRow =
+        (await postgresVerdictProjectionStore.upsertVerdictProjection(ctx.pool, {
+          workItemId: verdictRow.workItemId,
+          projectionKind: verdictRow.projectionKind,
+          resourceKey: verdictRow.resourceKey,
+          reviewLens: ctx.reviewLens,
+          headSha: ctx.headSha,
+          payload: refreshedPayload,
+          fence,
+        })) ?? verdictRow;
+      await projectVerdictOutboxRow({
+        pool: ctx.pool,
+        prSurface: ctx.prSurface,
+        row: refreshedRow,
+        owner: ctx.item.owner,
+        repo: ctx.item.repo,
+        prNumber: ctx.item.prNumber,
+        fence,
+        signal: ctx.env.signal,
+        summaryCommentIdOverride: summary.summaryCommentId,
+      });
+    },
+    cleanupOnProject: () => projectSucceeded,
+  });
 }
 
 export type ReviewRunDependencies = {

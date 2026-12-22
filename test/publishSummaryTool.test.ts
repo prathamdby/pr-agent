@@ -108,6 +108,7 @@ function buildTool(params: {
   getLedger: () => FindingLedger;
   getCoverage?: () => ReviewCoverage;
   state?: ReturnType<typeof createPublishSummaryState>;
+  planSummary?: Parameters<typeof buildPublishSummaryTool>[0]["planSummary"];
 }) {
   return buildPublishSummaryTool({
     phaseRef: createOrchestratorPhaseRef("synthesis"),
@@ -115,6 +116,7 @@ function buildTool(params: {
     getLedger: params.getLedger,
     getCoverage: params.getCoverage ?? (() => ({ kind: "full" })),
     state: params.state ?? createPublishSummaryState(),
+    planSummary: params.planSummary,
   });
 }
 
@@ -333,5 +335,26 @@ describe("buildPublishSummaryTool", () => {
     await tool.executor(summaryInput());
 
     expect(vi.mocked(publishReviewSummaryOnly).mock.calls[0]?.[1].coverage).toEqual(coverage);
+  });
+
+  it("captures publication plan without calling publishReviewSummaryOnly in plan mode", async () => {
+    const state = createPublishSummaryState();
+    const ledger = createFindingLedger({ accepted: [accepted("finding-1", finding(10))] });
+    const captured: Array<{ payload: ReviewPayload }> = [];
+    const tool = buildTool({
+      getLedger: () => ledger,
+      state,
+      planSummary: (plan) => {
+        captured.push({ payload: plan.payload });
+      },
+    });
+
+    const result = await tool.executor(summaryInput());
+
+    expect(result).toEqual({ ok: true, summaryCommentId: 0 });
+    expect(state.published).toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.payload.findings).toHaveLength(1);
+    expect(publishReviewSummaryOnly).not.toHaveBeenCalled();
   });
 });

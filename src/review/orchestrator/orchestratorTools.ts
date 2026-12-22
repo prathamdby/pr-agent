@@ -72,8 +72,11 @@ import {
   publishReviewSummaryOnly,
   type PublishSummaryOnlyResult,
 } from "../publish/publishSummaryOnly.ts";
+import { redactWorkOutputArtifactPayload } from "../../agentWork/workOutputArtifactRepository.ts";
+import { redactOutboundSecrets } from "../../security/redact.ts";
 import {
   findingIdScope,
+  planFindingBatch,
   publishFindingBatch,
   reconciledFindingKey,
   resolveBoundPolicyFootersWithStatus,
@@ -83,6 +86,10 @@ import {
   type PublishStopReason,
   type ReviewPublishSession,
 } from "../publish/reviewPublish.ts";
+import type {
+  PlannedInlineBatch,
+  ReviewPublicationPlanCore,
+} from "../publish/reviewPublicationPlan.ts";
 import {
   cappedFindingSeverity,
   createReviewPayloadSchema,
@@ -1679,8 +1686,9 @@ export function buildPublishSummaryTool(params: {
   readonly state: PublishSummaryState;
   readonly getLedger: () => FindingLedger;
   readonly getCoverage: () => ReviewCoverage;
+  readonly planSummary?: (plan: Omit<ReviewPublicationPlanCore, "plannedInlineBatches">) => void;
 }) {
-  const { state, getLedger, getCoverage, session } = params;
+  const { state, getLedger, getCoverage, session, planSummary } = params;
   function failValidation(
     kind: "publish_summary_validation_failed" | "publish_summary_semantic_validation_failed",
     message: string,
@@ -1733,6 +1741,39 @@ export function buildPublishSummaryTool(params: {
     }
     state.lastValidationError = null;
     const payload = redactReviewPayloadSecrets(candidate);
+    if (planSummary != null) {
+      const coverage = getCoverage();
+      if (coverage.kind === "none") {
+        throw toAppError(
+          new AppError({
+            domain: "review",
+            kind: "summary_coverage_none",
+            message: "Cannot publish a review summary when every specialist failed",
+            context: { failedSpecialists: coverage.failed },
+          }),
+          {
+            domain: "review",
+            kind: "publish_summary_failed",
+            context: { owner: session.ctx.owner, repo: session.ctx.repo, pr: session.ctx.prNumber },
+          },
+        );
+      }
+      const redactedPayload = redactReviewPayloadSecrets(redactWorkOutputArtifactPayload(payload));
+      const redactedLedger = redactWorkOutputArtifactPayload(ledger);
+      const redactedPolicyAlert =
+        session.policyAlert === undefined ? undefined : redactOutboundSecrets(session.policyAlert);
+      const declaredDuplicateGroups = session.duplicateCleanup.declaredGroups();
+      planSummary({
+        payload: redactedPayload,
+        ledger: redactedLedger,
+        coverage,
+        ...(redactedPolicyAlert === undefined ? {} : { policyAlert: redactedPolicyAlert }),
+        ...(declaredDuplicateGroups.length > 0 ? { declaredDuplicateGroups } : {}),
+      });
+      state.published = true;
+      state.stoppedReason = null;
+      return { ok: true, summaryCommentId: 0 };
+    }
     let result: PublishSummaryOnlyResult;
     try {
       result = await publishReviewSummaryOnly(session, {
@@ -1944,6 +1985,7 @@ export function buildPublishThreadTool(params: {
   readonly evidenceLedgerFor?: (source: FindingSource) => EvidenceLedger;
   readonly initialLedger?: FindingLedger;
   readonly serialize?: AsyncMutex;
+  readonly recordPlannedBatch?: (batch: PlannedInlineBatch) => void;
 }) {
   let stopReason: PublishStopReason | null = null;
   let publishedBatchCount = 0;
@@ -2095,24 +2137,35 @@ export function buildPublishThreadTool(params: {
       const outcomes = reconcileBatch(prepared, redacted, repeated, overlapRoundsLeft, specialist);
       const findings = redacted.filter((_, index) => !repeated.has(index));
       let result: FindingBatchResult;
+      const batchInput: FindingBatchInput = {
+        ...params.policy,
+        ...(precomputedBoundByKey != null ? { precomputedBoundByKey } : {}),
+        ...(params.evidenceLedgerFor
+          ? { evidenceLedger: params.evidenceLedgerFor(specialist) }
+          : {}),
+        source: specialist,
+        ledger,
+        reconciled: { inventory, outcomes },
+        judged,
+        coverageGapCeiling: (finding) =>
+          coverageGapCeilingForFinding({
+            specialist,
+            reportFindings: specialistReport?.findings ?? [],
+            finding,
+          }),
+      };
       try {
-        result = await publishFindingBatch(findings, session, {
-          ...params.policy,
-          ...(precomputedBoundByKey != null ? { precomputedBoundByKey } : {}),
-          ...(params.evidenceLedgerFor
-            ? { evidenceLedger: params.evidenceLedgerFor(specialist) }
-            : {}),
-          source: specialist,
-          ledger,
-          reconciled: { inventory, outcomes },
-          judged,
-          coverageGapCeiling: (finding) =>
-            coverageGapCeilingForFinding({
-              specialist,
-              reportFindings: specialistReport?.findings ?? [],
-              finding,
-            }),
-        });
+        if (params.recordPlannedBatch != null) {
+          const planned = await planFindingBatch(findings, session, batchInput);
+          if (planned.kind === "planned") {
+            params.recordPlannedBatch(planned.batch);
+            result = { kind: "published", delta: planned.delta, reviewId: 0 };
+          } else {
+            result = planned;
+          }
+        } else {
+          result = await publishFindingBatch(findings, session, batchInput);
+        }
       } catch (error) {
         throw toAppError(error, {
           domain: "review",

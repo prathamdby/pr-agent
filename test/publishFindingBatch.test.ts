@@ -39,10 +39,13 @@ import {
   type FindingLedger,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
+  planFindingBatch,
   publishFindingBatch,
+  publishPlannedInlineBatch,
   reconciledFindingKey,
   type FindingBatchInput,
 } from "../src/review/publish/reviewPublish.ts";
+import { reconcileLedgerAfterPlannedBatches } from "../src/review/publish/reviewPublicationPlan.ts";
 import type { BoundPolicyJudgePair } from "../src/review/publish/reviewPublish.ts";
 import {
   createReviewPublishSession,
@@ -1301,5 +1304,234 @@ describe("publishFindingBatch", () => {
     expect(
       (await publishStoreState.store.getOperationIntent(pool, "wi-crash", operationKey))?.status,
     ).toBe("reconciled");
+  });
+
+  it("planFindingBatch plans inline batches without mutating GitHub and reconciles ledger after Project", async () => {
+    const [session, input] = batchContext(
+      createFindingLedger(),
+      vi.fn(async () => undefined),
+      {
+        workItemId: "wi-plan-1",
+      },
+    );
+    const planned = await planFindingBatch([finding], session, input);
+    expect(planned.kind).toBe("planned");
+    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
+    if (planned.kind !== "planned") return;
+    expect(planned.batch.placements).toHaveLength(1);
+    expect(planned.delta.accepted).toEqual([
+      expect.objectContaining({ kind: "posted", reviewId: 0 }),
+    ]);
+
+    const published = await publishPlannedInlineBatch(planned.batch, session);
+    expect(published.kind).toBe("published");
+    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
+    if (published.kind !== "published") return;
+
+    const plannedLedger = applyFindingLedgerDelta(createFindingLedger(), planned.delta);
+    const reconciled = reconcileLedgerAfterPlannedBatches(plannedLedger, [published]);
+    expect(reconciled.accepted).toEqual([
+      expect.objectContaining({ kind: "posted", reviewId: published.reviewId }),
+    ]);
+    expect(reconciled.postedInlineCount).toBe(1);
+  });
+
+  it("reconcileLedgerAfterPlannedBatches downgrades anchor-dropped placements and preserves posted placements", () => {
+    const droppedId = legacyFindingId("anchor-drop-x");
+    const keptId = legacyFindingId("anchor-kept-y");
+    const droppedLedger = createFindingLedger({
+      accepted: [
+        {
+          kind: "posted",
+          source: "correctness",
+          placement: { finding, inlineLine: 10, inlinePosted: true },
+          findingId: droppedId,
+          reviewId: 0,
+        },
+      ],
+      postedInlineCount: 1,
+    });
+    const downgraded = reconcileLedgerAfterPlannedBatches(droppedLedger, [
+      {
+        kind: "published",
+        reviewId: 7,
+        postedFindingIds: new Set(),
+        anchorDroppedFindingIds: new Set([droppedId]),
+        inlineLineByFindingId: new Map(),
+        inlineCommentUrlByFindingId: new Map(),
+      },
+    ]);
+    expect(downgraded.accepted).toEqual([
+      expect.objectContaining({
+        kind: "summary_only",
+        reason: "anchor",
+        findingId: droppedId,
+        placement: {
+          finding,
+          inlineLine: null,
+          inlinePosted: false,
+        },
+      }),
+    ]);
+    expect(downgraded.postedInlineCount).toBe(0);
+
+    const keptLedger = createFindingLedger({
+      accepted: [
+        {
+          kind: "posted",
+          source: "correctness",
+          placement: { finding, inlineLine: 10, inlinePosted: true },
+          findingId: keptId,
+          reviewId: 0,
+        },
+      ],
+      postedInlineCount: 1,
+    });
+    const kept = reconcileLedgerAfterPlannedBatches(keptLedger, [
+      {
+        kind: "published",
+        reviewId: 7,
+        postedFindingIds: new Set([keptId]),
+        anchorDroppedFindingIds: new Set(),
+        inlineLineByFindingId: new Map([[keptId, 10]]),
+        inlineCommentUrlByFindingId: new Map(),
+      },
+    ]);
+    expect(kept.accepted).toEqual([
+      expect.objectContaining({
+        kind: "posted",
+        reviewId: 7,
+        findingId: keptId,
+      }),
+    ]);
+    expect(kept.postedInlineCount).toBe(1);
+  });
+
+  it("planFindingBatch returns budget_exhausted after reaching maxThreadPublishCalls", async () => {
+    const [session, input] = batchContext(
+      createFindingLedger({ threadCallCount: 1 }),
+      vi.fn(async () => undefined),
+      {
+        cfg: makeTestConfig({ review: { maxThreadPublishCalls: 1 } }),
+        workItemId: "wi-plan-budget",
+      },
+    );
+    const exhausted = await planFindingBatch([finding], session, input);
+    expect(exhausted.kind).toBe("budget_exhausted");
+    expect(exhausted.delta.threadBudgetExhausted).toBe(true);
+    expect(exhausted.delta.accepted).toEqual([
+      expect.objectContaining({
+        kind: "summary_only",
+        reason: "budget",
+      }),
+    ]);
+    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
+
+    const [freshSession, freshInput] = batchContext(
+      createFindingLedger(),
+      vi.fn(async () => undefined),
+      {
+        cfg: makeTestConfig({ review: { maxThreadPublishCalls: 1 } }),
+        workItemId: "wi-plan-budget-2",
+      },
+    );
+    const first = await planFindingBatch([finding], freshSession, freshInput);
+    expect(first.kind).toBe("planned");
+    const afterFirst = applyFindingLedgerDelta(createFindingLedger(), first.delta);
+    expect(afterFirst.threadCallCount).toBe(1);
+
+    const secondFinding: ReviewFinding = {
+      ...finding,
+      startLine: 11,
+      endLine: 11,
+      title: "Second",
+    };
+    const [secondSession, secondInput] = batchContext(
+      afterFirst,
+      vi.fn(async () => undefined),
+      {
+        cfg: makeTestConfig({ review: { maxThreadPublishCalls: 1 } }),
+        workItemId: "wi-plan-budget-2",
+        seedFindings: [secondFinding],
+        cachedDiffIndex: cachedDiffForLines("src/a.ts", [10, 11]),
+      },
+    );
+    const second = await planFindingBatch([secondFinding], secondSession, secondInput);
+    expect(second.kind).toBe("budget_exhausted");
+    expect(second.delta.threadBudgetExhausted).toBe(true);
+    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
+  });
+
+  it("publishPlannedInlineBatch recovers after crash between GitHub accept and reconcile without remutating", async () => {
+    const pool = stubPool;
+    const [session, input] = batchContext(
+      createFindingLedger(),
+      vi.fn(async () => undefined),
+      {
+        workItemId: "wi-plan-crash",
+        operationIntent: { client: pool, workItemId: "wi-plan-crash", resourceKey: "o/r#1" },
+      },
+    );
+    recordLineTenRead(input);
+    const planned = await planFindingBatch([finding], session, input);
+    expect(planned.kind).toBe("planned");
+    if (planned.kind !== "planned") return;
+
+    const plannedFindingId = planned.batch.placements[0]?.findingId;
+    if (!plannedFindingId) throw new Error("expected planned finding id");
+
+    vi.spyOn(publishStoreState.store, "reconcileOperationIntent").mockRejectedValueOnce(
+      new Error("crash before planned batch reconcile"),
+    );
+
+    await expect(publishPlannedInlineBatch(planned.batch, session)).rejects.toThrow(
+      "crash before planned batch reconcile",
+    );
+    expect(harness.publishThreadBatch).toHaveBeenCalledTimes(1);
+
+    harness.publishThreadBatch.mockClear();
+    const recovered = await publishPlannedInlineBatch(planned.batch, session);
+    expect(recovered.kind).toBe("published");
+    if (recovered.kind !== "published") return;
+    expect(recovered.reviewId).toBe(1);
+    expect(recovered.postedFindingIds.has(plannedFindingId)).toBe(true);
+    expect(harness.publishThreadBatch).not.toHaveBeenCalled();
+  });
+
+  it("planFindingBatch keeps boundPolicyPaths and renders bound policy footers during publishPlannedInlineBatch", async () => {
+    const judge = vi.fn(async (pairs: readonly BoundPolicyJudgePair[]) =>
+      pairs.map((pair) => pair.id),
+    );
+    const [session, input] = batchContext(
+      createFindingLedger(),
+      vi.fn(async () => undefined),
+      {
+        workItemId: "wi-plan-policy",
+        boundPolicyJudge: judge,
+        repoPolicy: {
+          kind: "ok",
+          policy: {
+            rules: [
+              {
+                filename: "always.mdc",
+                relativePath: ".pr-agent/always.mdc",
+                alwaysApply: true,
+                globs: [],
+                body: "Always apply.",
+              },
+            ],
+          },
+        },
+      },
+    );
+    const planned = await planFindingBatch([finding], session, input);
+    expect(planned.kind).toBe("planned");
+    if (planned.kind !== "planned") return;
+    expect(planned.batch.placements[0]?.boundPolicyPaths).toContain(".pr-agent/always.mdc");
+
+    const published = await publishPlannedInlineBatch(planned.batch, session);
+    expect(published.kind).toBe("published");
+    const publishedBody = harness.publishThreadBatch.mock.calls[0]?.[0]?.comments?.[0]?.body ?? "";
+    expect(publishedBody).toContain("<sub>Bound · .pr-agent/always.mdc</sub>");
   });
 });
