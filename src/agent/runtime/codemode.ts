@@ -380,7 +380,7 @@ function buildCodemodePiToolFromEligible(eligible: readonly PiTool[]): PiTool {
   const description = [
     "Run an async JavaScript program in an isolated sandbox to batch, filter, or cross-reference the read-only workspace tools declared above in one turn.",
     "Write raw JavaScript with top-level await (not a Markdown fence). Use Promise.all or Promise.allSettled for independent reads, text(value) to emit output, store(key, value) and load(key) to keep JSON data across codemode calls in this session, and exit() to finish early.",
-    "Only the declared read-only tools.* helpers are available (matching the sibling tool contracts above); there is no filesystem, network, or mutation access. Output and return value cap at 32,000 chars, so filter and slice inside the script. Successful nested reads and available diffs inside codemode count as opened files for coverage, but do not grant line citations; call readWorkspaceFile or getWorkspaceDiff directly for unseeded lines you cite.",
+    `Only the declared read-only tools.* helpers are available (matching the sibling tool contracts above); there is no filesystem, network, or mutation access. Output and return value cap at 32,000 chars, so filter and slice inside the script. One script can make at most ${CODEMODE_MAX_NESTED_CALLS} tools.* calls and every call past that throws, so pick the paths that matter and use another codemode call for the rest. Successful nested reads and available diffs inside codemode count as opened files for coverage, but do not grant line citations; call readWorkspaceFile or getWorkspaceDiff directly for unseeded lines you cite.`,
     "",
     declarations,
   ].join("\n");
@@ -486,11 +486,13 @@ export function createCodemodeAgentTool(params: {
               });
             }
             if (callSeq > CODEMODE_MAX_NESTED_CALLS) {
-              logWarn("codemode_nested_calls_limit_exceeded", {
-                nestedCallCount: callSeq,
-                maxNestedCalls: CODEMODE_MAX_NESTED_CALLS,
-                tool: tool.name,
-              });
+              if (callSeq === CODEMODE_MAX_NESTED_CALLS + 1) {
+                logWarn("codemode_nested_calls_limit_exceeded", {
+                  nestedCallCount: callSeq,
+                  maxNestedCalls: CODEMODE_MAX_NESTED_CALLS,
+                  tool: tool.name,
+                });
+              }
               throw new Error(
                 `Codemode nested call limit (${CODEMODE_MAX_NESTED_CALLS}) exceeded; narrow the loop or split across turns.`,
               );

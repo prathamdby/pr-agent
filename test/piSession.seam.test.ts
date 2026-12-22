@@ -1576,6 +1576,22 @@ describe("native Pi codemode runtime", () => {
         "codemode_nested_calls_limit_exceeded",
         expect.objectContaining({ nestedCallCount: 65, maxNestedCalls: 64 }),
       );
+      expect(handle!.piTool.description).toContain("at most 64 tools.* calls");
+
+      warn.mockClear();
+      const fanOut = await handle!.agentTool.execute("c-fan-out", {
+        code: `
+          const settled = await Promise.allSettled(
+            Array.from({ length: 80 }, () => tools.listChangedFiles({})),
+          );
+          return settled.filter((entry) => entry.status === "rejected").length;
+        `,
+      });
+      const fanOutText = fanOut.content[0];
+      expect(fanOutText?.type === "text" ? fanOutText.text : "").toContain("16");
+      expect(
+        warn.mock.calls.filter(([event]) => event === "codemode_nested_calls_limit_exceeded"),
+      ).toHaveLength(1);
 
       const big = await handle!.agentTool.execute("c-big", {
         code: `text("a".repeat(40_000));`,
