@@ -43,13 +43,50 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/i,
-  /\b(?:DATABASE_URL|(?:OPENAI|ANTHROPIC|GOOGLE_GENERATIVE_AI|CURSOR)_API_KEY|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?[A-Za-z0-9_./:@+-]{12,}["']?/i,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
-  /\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["'`](?!\s*["'`])[^"'`\s${}]{6,}["'`]/i,
   /\bAuthorization["']?\s*:\s*(?:["'`]?\s*(?:Basic|Bearer|Token|Digest)\s+[A-Za-z0-9._~+/=-]{8,}|["'`][A-Za-z0-9._~+/=-]{12,}["'`])/i,
   /\b(?:verification|one[- ]time|2fa|mfa|security|auth(?:entication)?)\s+code\s*(?:[:=]|is)\s*\d{4,8}\b/i,
   /\b(?:otp|passcode)\s*(?:[:=]|is)\s*\d{4,8}\b/i,
 ];
+
+const CREDENTIAL_ASSIGNMENT_PATTERNS: readonly RegExp[] = [
+  /\b(?:DATABASE_URL|(?:OPENAI|ANTHROPIC|GOOGLE_GENERATIVE_AI|CURSOR)_API_KEY|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?(?<value>[A-Za-z0-9_./:@+-]{12,})/gi,
+  /\bBearer\s+(?<value>[A-Za-z0-9._~+/=-]{16,})/gi,
+  /\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["'`](?<value>[^"'`\s${}]{6,})["'`]/gi,
+  /\b[A-Za-z0-9_-]*(?:secret|private)[_-]?key["']?\s*[=:]\s*["'`](?<value>(?=[^"'`]*\d)[^"'`\s${}]{8,})["'`]/gi,
+];
+const UNQUOTED_CREDENTIAL_PATTERNS: readonly RegExp[] = [
+  /^[+ -]?[ \t]*(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|TOKEN|API_?KEY)[ \t]*=[ \t]*(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
+  /^[+ -]?[ \t]*(?:-[ \t]+)?(?:[a-z0-9]+[_-])*(?:password|passwd|client[_-]secret|secret[_-]key|api[_-]key):[ \t]+(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
+];
+const PLACEHOLDER_VALUE_RE =
+  /^(?:<[^<>]*>|\[redacted\]|[x*.]+|(?:(?:test|fake|mock|dummy|example|sample|placeholder|your|my|change[_-]?me|redacted|here|token|password|passwd|secret|api|key|client|access|refresh|auth|value)[_-]?)+)$/i;
+const ENV_REFERENCE_RE =
+  /^(?:[A-Z]+(?:_[A-Z0-9]+)+|(?:process\.env|import\.meta\.env|os\.environ|env|config|cfg|settings)\.[\w.]+)$/;
+const IDENTIFIER_VALUE_RE = /^[A-Za-z]+(?:[_-][A-Za-z0-9]+)+$/;
+
+function isLiteralCredential(value: string): boolean {
+  return !PLACEHOLDER_VALUE_RE.test(value) && !ENV_REFERENCE_RE.test(value);
+}
+
+function isUnquotedLiteralCredential(value: string): boolean {
+  return (
+    /[a-z]/.test(value) &&
+    /\d/.test(value) &&
+    !IDENTIFIER_VALUE_RE.test(value) &&
+    isLiteralCredential(value)
+  );
+}
+
+function matchesCredential(
+  text: string,
+  pattern: RegExp,
+  isSecretValue: (value: string) => boolean,
+): boolean {
+  for (const match of text.matchAll(pattern)) {
+    if (isSecretValue(match.groups?.value ?? "")) return true;
+  }
+  return false;
+}
 
 let defaultRedactPii = false;
 
@@ -160,7 +197,15 @@ export function redactOutboundSecrets(text: string): string {
 
 export function containsHighConfidenceSecret(text: string): boolean {
   if (text.length < MIN_SECRET_MATCH_LEN) return false;
-  return HIGH_CONFIDENCE_SECRET_PATTERNS.some((pattern) => pattern.test(text));
+  return (
+    HIGH_CONFIDENCE_SECRET_PATTERNS.some((pattern) => pattern.test(text)) ||
+    CREDENTIAL_ASSIGNMENT_PATTERNS.some((pattern) =>
+      matchesCredential(text, pattern, isLiteralCredential),
+    ) ||
+    UNQUOTED_CREDENTIAL_PATTERNS.some((pattern) =>
+      matchesCredential(text, pattern, isUnquotedLiteralCredential),
+    )
+  );
 }
 
 export function redactPii(text: string): string {

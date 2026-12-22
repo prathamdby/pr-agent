@@ -13,7 +13,11 @@ import { renderCiRollupMarker } from "../../review/ci.ts";
 import { renderPolicySuggestionForDismissed } from "../../review/repoPolicy.ts";
 import type { BotFindingThread } from "../../review/run/reviewPriorFeedback.ts";
 import type { TriagePayload, TriageVerdict } from "../../review/triageSchema.ts";
-import { TRIAGE_PREVIEW_SENTINEL, TRIAGE_SUMMARY_SENTINEL } from "../../settings/index.ts";
+import {
+  TRIAGE_PREVIEW_SENTINEL,
+  TRIAGE_SECRET_SKIP_REASON,
+  TRIAGE_SUMMARY_SENTINEL,
+} from "../../settings/index.ts";
 import {
   pathsFromUnifiedDiff,
   TriageCancelledError,
@@ -25,7 +29,9 @@ const exec = promisify(execFile);
 export type TriagePreviewHunk = {
   readonly threadRootCommentId: number;
   readonly subject: string;
+  readonly body?: readonly string[];
   readonly diff: string;
+  readonly binaryContainsSecret?: boolean;
 };
 
 export type TriageBulkOutcome = "applied" | "skipped" | "failed";
@@ -110,13 +116,26 @@ export function classifyTriageBulkOutcomes(params: {
   );
 }
 
+function elideBinaryPatches(diff: string): string {
+  return diff
+    .split(/^(?=diff --git )/m)
+    .map((section) => {
+      const marker = "\nGIT binary patch\n";
+      const start = section.indexOf(marker);
+      return start < 0 ? section : `${section.slice(0, start)}\nBinary content omitted\n`;
+    })
+    .join("");
+}
+
 export function renderTriagePreview(params: {
   readonly headSha: string;
   readonly inventory: readonly BotFindingThread[];
   readonly hunks: readonly TriagePreviewHunk[];
+  readonly payload?: TriagePayload;
   readonly scope?: TriageScope;
   readonly threadRootCommentId?: number;
 }): string {
+  const verdictById = new Map(params.payload?.verdicts.map((v) => [v.threadRootCommentId, v]));
   const hunkById = new Map(params.hunks.map((h) => [h.threadRootCommentId, h]));
   const lines = [
     TRIAGE_PREVIEW_SENTINEL,
@@ -139,10 +158,14 @@ export function renderTriagePreview(params: {
       `Thread root: \`${thread.rootCommentId}\` · ${renderTableCode(thread.path)} L${thread.line} · [thread](${thread.threadUrl})`,
       "",
     );
-    if (!hunk?.diff.trim()) {
+    const verdict = verdictById.get(thread.rootCommentId);
+    if (verdict?.verdict === "skipped" && verdict.reason === TRIAGE_SECRET_SKIP_REASON) {
+      lines.push(`Skipped: ${verdict.reason}`, "");
+    } else if (!hunk?.diff.trim()) {
       lines.push("No would-be diff for this finding.", "");
     } else {
-      lines.push(hunk.subject, "", "```diff", hunk.diff.replace(/```/g, ""), "```", "");
+      const shown = elideBinaryPatches(hunk.diff).replace(/```/g, "");
+      lines.push(hunk.subject, "", "```diff", shown, "```", "");
     }
   }
   return lines.join("\n");
@@ -303,7 +326,11 @@ export async function replayPreviewHunks(params: {
     }
     try {
       await applyDiff(params.checkout.dir, hunk.diff);
-      const committed = await params.checkout.commit({ files, subject: hunk.subject });
+      const committed = await params.checkout.commit({
+        files,
+        subject: hunk.subject,
+        ...(hunk.body !== undefined ? { body: hunk.body } : {}),
+      });
       commitByThreadRootCommentId.set(hunk.threadRootCommentId, committed.sha);
     } catch (error) {
       try {

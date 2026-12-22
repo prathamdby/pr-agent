@@ -161,6 +161,10 @@ export const TRIAGE_ALL_PRIOR_FINDINGS_RESOLVED =
   "All prior PR Agent inline findings on this pull request are already resolved.";
 export const TRIAGE_FORK_PR_NOTICE =
   "PR Agent cannot push fixes to fork branches. Triage ran in report-only mode.";
+export const TRIAGE_SECRET_SKIP_REASON =
+  "The patch contained a detected secret, so PR Agent did not save it. Apply this fix manually.";
+export const TRIAGE_REPLAY_SKIP_REASON =
+  "PR Agent could not replay the saved fix, so it was not pushed. Apply this fix manually.";
 export const TRIAGE_STALE_HEAD_NOTICE =
   "The pull request head changed while triage was running; no fixes were pushed. Re-run `/triage`.";
 export const TRIAGE_THREAD_RESOLUTION_NOTICE =

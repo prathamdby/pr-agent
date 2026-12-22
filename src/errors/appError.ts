@@ -183,7 +183,6 @@ export const APP_ERROR_KINDS = {
     "missing_submit",
     "old_text_ambiguous",
     "old_text_not_found",
-    "patch_secret_detected",
     "path_exists",
     "path_not_implicated",
     "preview_push_blocked",

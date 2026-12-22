@@ -11,6 +11,7 @@ import {
 import { isTriageControlPath, normalizeRepoRelativePath } from "../agent/triage/triagePolicy.ts";
 import { AppError, isAppError } from "../errors/appError.ts";
 import type { BotIdentity } from "../github/appAuth.ts";
+import { containsHighConfidenceSecret } from "../security/redact.ts";
 import {
   LOCAL_WORKSPACE_CLONE_TIMEOUT_MS,
   LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
@@ -56,11 +57,15 @@ export type WritablePrCheckout = {
   readonly commit: (args: CommitArgs) => Promise<{ sha: string; diff: string }>;
   readonly push: () => Promise<void>;
   readonly listCommittedShas: () => readonly string[];
-  readonly listCommittedDetails: () => readonly {
-    readonly sha: string;
-    readonly subject: string;
-    readonly diff: string;
-  }[];
+  readonly listCommittedDetails: () => readonly CommittedDetail[];
+};
+
+export type CommittedDetail = {
+  readonly sha: string;
+  readonly subject: string;
+  readonly body?: readonly string[];
+  readonly diff: string;
+  readonly binaryContainsSecret?: boolean;
 };
 
 export class StaleHeadPushError extends AppError {
@@ -386,7 +391,7 @@ export async function withWritablePrCheckout<T>(
     const remoteUrl = params.remoteUrlOverride ?? `https://github.com/${owner}/${repo}.git`;
     const maxFetchBytes = params.maxFetchBytes ?? LOCAL_WORKSPACE_MAX_FETCH_BYTES;
     const objectsDir = join(dir, ".git", "objects");
-    const committed: { sha: string; subject: string; diff: string }[] = [];
+    const committed: CommittedDetail[] = [];
     const defaultAttribution =
       params.commitAttribution ?? buildTriageCommitAttribution({ botIdentity, triggerer: null });
     const botPerson = botGitPerson(botIdentity);
@@ -452,7 +457,22 @@ export async function withWritablePrCheckout<T>(
         const pathspecs = files.map((f) => `:(literal)${f}`);
         await git(["reset"]);
         await git(["add", "--", ...pathspecs]);
-        const { stdout: diff } = await git(["diff", "--cached", "--", ...pathspecs]);
+        const stagedDiff = async (format: "--binary" | "--text") =>
+          (
+            await git([
+              "diff",
+              "--cached",
+              format,
+              "--no-textconv",
+              "--no-ext-diff",
+              "--",
+              ...pathspecs,
+            ])
+          ).stdout;
+        const diff = await stagedDiff("--binary");
+        const binaryContainsSecret =
+          diff.includes("\nGIT binary patch\n") &&
+          containsHighConfidenceSecret(await stagedDiff("--text"));
         const changedLines = diff
           .split("\n")
           .filter((l) => /^[+-]/.test(l) && !l.startsWith("+++") && !l.startsWith("---")).length;
@@ -471,7 +491,13 @@ export async function withWritablePrCheckout<T>(
           gitIdentityEnv(args.person ?? defaultAttribution.person),
         );
         const committedSha = (await git(["rev-parse", "HEAD"])).stdout.trim();
-        committed.push({ sha: committedSha, subject: args.subject, diff });
+        committed.push({
+          sha: committedSha,
+          subject: args.subject,
+          ...(args.body !== undefined && args.body.length > 0 ? { body: args.body } : {}),
+          diff,
+          ...(binaryContainsSecret ? { binaryContainsSecret } : {}),
+        });
         return { sha: committedSha, diff };
       },
       push: async () => {

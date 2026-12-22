@@ -14,6 +14,8 @@ import {
   TRIAGE_FORK_PR_NOTICE,
   TRIAGE_NO_ELIGIBLE_FINDINGS,
   TRIAGE_PUBLISH_LENS,
+  TRIAGE_REPLAY_SKIP_REASON,
+  TRIAGE_SECRET_SKIP_REASON,
   TRIAGE_STALE_HEAD_NOTICE,
   TRIAGE_THREAD_NOT_ELIGIBLE,
   TRIAGE_SUMMARY_SENTINEL,
@@ -40,7 +42,7 @@ import {
   type TriageVerdict,
 } from "../../review/triageSchema.ts";
 import { containsHighConfidenceSecret, redactOutboundSecrets } from "../../security/redact.ts";
-import { isRecord } from "../../util/typeGuards.ts";
+import { isRecord, isStringArray } from "../../util/typeGuards.ts";
 import { runFullPrTriage } from "../../agent/triage/triageRun.ts";
 import {
   previewApprovalSets,
@@ -499,7 +501,8 @@ function decodeTriageCanonicalOutput(
       entry.threadRootCommentId <= 0 ||
       typeof entry.subject !== "string" ||
       entry.subject.length === 0 ||
-      typeof entry.diff !== "string"
+      typeof entry.diff !== "string" ||
+      (entry.body !== undefined && !isStringArray(entry.body))
     ) {
       return null;
     }
@@ -516,6 +519,7 @@ function decodeTriageCanonicalOutput(
     hunks.push({
       threadRootCommentId: entry.threadRootCommentId,
       subject: entry.subject,
+      ...(isStringArray(entry.body) ? { body: entry.body } : {}),
       diff: entry.diff,
     });
   }
@@ -544,27 +548,53 @@ function redactTriageVerdict(verdict: TriageVerdict): TriageVerdict {
   }
 }
 
-function sanitizeTriageCanonicalOutput(output: TriageCanonicalOutput): TriageCanonicalOutput {
-  for (const hunk of output.hunks) {
-    if (containsHighConfidenceSecret(hunk.diff)) {
-      throw new AppError({
-        domain: "triage",
-        kind: "patch_secret_detected",
-        message: "Triage patch diff contains a detected secret pattern and cannot be persisted",
-        context: { threadRootCommentId: hunk.threadRootCommentId },
-      });
-    }
+function sanitizeTriageCanonicalOutput(
+  output: TriageCanonicalOutput,
+  workItemId: string,
+): TriageCanonicalOutput {
+  const flaggedThreadIds = new Set(
+    output.hunks
+      .filter(
+        (hunk) => hunk.binaryContainsSecret === true || containsHighConfidenceSecret(hunk.diff),
+      )
+      .map((hunk) => hunk.threadRootCommentId),
+  );
+  const withheldShas = new Set(
+    output.payload.verdicts.flatMap((verdict) =>
+      verdict.verdict === "fixed" && flaggedThreadIds.has(verdict.threadRootCommentId)
+        ? [verdict.commitSha.toLowerCase()]
+        : [],
+    ),
+  );
+  if (flaggedThreadIds.size > 0) {
+    logWarn("triage_patch_secret_withheld", {
+      workItemId,
+      threadRootCommentIds: [...flaggedThreadIds],
+    });
   }
   return {
     mode: output.mode,
     payload: {
-      verdicts: output.payload.verdicts.map(redactTriageVerdict),
+      verdicts: output.payload.verdicts.map((verdict) =>
+        verdict.verdict === "fixed" && withheldShas.has(verdict.commitSha.toLowerCase())
+          ? {
+              verdict: "skipped",
+              threadRootCommentId: verdict.threadRootCommentId,
+              reason: TRIAGE_SECRET_SKIP_REASON,
+            }
+          : redactTriageVerdict(verdict),
+      ),
     },
-    hunks: output.hunks.map((hunk) => ({
-      threadRootCommentId: hunk.threadRootCommentId,
-      subject: redactOutboundSecrets(hunk.subject),
-      diff: hunk.diff,
-    })),
+    hunks: output.hunks
+      .filter((hunk) => !flaggedThreadIds.has(hunk.threadRootCommentId))
+      .map((hunk) => ({
+        threadRootCommentId: hunk.threadRootCommentId,
+        subject: redactOutboundSecrets(hunk.subject),
+        ...(hunk.body !== undefined
+          ? { body: hunk.body.filter((line) => redactOutboundSecrets(line) === line) }
+          : {}),
+        diff: hunk.diff,
+      })),
   };
 }
 
@@ -596,7 +626,9 @@ function buildTriageHunks(params: {
     hunks.push({
       threadRootCommentId,
       subject: detail.subject,
+      ...(detail.body !== undefined ? { body: detail.body } : {}),
       diff: detail.diff,
+      ...(detail.binaryContainsSecret === true ? { binaryContainsSecret: true } : {}),
     });
   }
   return hunks;
@@ -620,7 +652,15 @@ function remapAppliedPayload(params: {
       const sha =
         params.appliedCommits.get(verdict.threadRootCommentId) ??
         replayedShaByOriginalSha.get(verdict.commitSha.toLowerCase());
-      if (sha != null) verdicts.push({ ...verdict, commitSha: sha });
+      verdicts.push(
+        sha != null
+          ? { ...verdict, commitSha: sha }
+          : {
+              verdict: "skipped",
+              threadRootCommentId: verdict.threadRootCommentId,
+              reason: TRIAGE_REPLAY_SKIP_REASON,
+            },
+      );
     } else {
       verdicts.push(verdict);
     }
@@ -735,7 +775,7 @@ async function runPhasedTriage(params: {
     inputFingerprint,
     fence,
     maxPublicationAttempts: maxAttempts(params.cfg),
-    redact: sanitizeTriageCanonicalOutput,
+    redact: (output) => sanitizeTriageCanonicalOutput(output, params.item.id),
     decode: (raw) => decodeTriageCanonicalOutput(raw, params.mode, params.inventory),
     checkFreshness: async () => {
       await ensureTriageNotCancelled(params.env);
