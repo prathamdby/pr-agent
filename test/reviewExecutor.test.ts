@@ -204,6 +204,11 @@ import * as publishCloseOutcomeReview from "../src/review/publish/reviewPublish.
 import * as findingInventory from "../src/review/findingMarker.ts";
 import * as prSurfaceModule from "../src/github/prSurface.ts";
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
+import { deleteWorkOutputArtifact } from "../src/agentWork/workOutputArtifactRepository.ts";
+import {
+  postgresVerdictProjectionStore,
+  type VerdictProjectionRow,
+} from "../src/agentWork/verdictProjectionRepository.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 
 let runExecution: () => Promise<unknown>;
@@ -594,6 +599,33 @@ describe("review work definition", () => {
     expect(verdictMethods.close).toHaveBeenCalledTimes(1);
     expect(mocks.withPrRepositoryView).not.toHaveBeenCalled();
     expect(mocks.runOrchestratedPrReview).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved summary when a receipt cannot settle its provisional verdict", async () => {
+    mocks.loadPublishContext.mockResolvedValue({
+      publishState: { summaryPublished: true, inlineReviewIds: [], threadCallCount: 0 },
+      shouldLinkToSummary: false,
+      resumedPlacements: [],
+      progressCommentGithubId: 2,
+    });
+    mocks.completed.mockResolvedValue({
+      lightweightCompletion: true,
+      ownVerdictKind: "published",
+      ownCheckFailing: false,
+    });
+    vi.mocked(postgresVerdictProjectionStore.getVerdictProjection).mockResolvedValueOnce({
+      workItemId: "wi-1",
+      projectionKind: "review_verdict",
+      resourceKey: "o/r#1",
+      verdictStatus: "pending",
+    } as VerdictProjectionRow);
+    vi.mocked(postgresVerdictProjectionStore.upsertVerdictProjection).mockRejectedValueOnce(
+      new Error("verdict store unavailable"),
+    );
+
+    await expect(runExecution()).rejects.toThrow("verdict store unavailable");
+
+    expect(deleteWorkOutputArtifact).not.toHaveBeenCalled();
   });
 
   it("refuses an unfinished resumed review at the cap before preparing its admitted repository view", async () => {

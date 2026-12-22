@@ -712,6 +712,34 @@ async function tryCompleteFromPublishedReceipt(
   }
   if (!usable) return false;
   const fence = fenceForEpoch(ctx.leaseEpoch);
+  const storedVerdict = await postgresVerdictProjectionStore.getVerdictProjection(ctx.pool, {
+    workItemId: ctx.item.id,
+    projectionKind: "review_verdict",
+    fence,
+  });
+  const unsettled = storedVerdict?.verdictStatus === "pending" ? storedVerdict : null;
+  const settledRow =
+    unsettled == null
+      ? null
+      : await postgresVerdictProjectionStore.upsertVerdictProjection(ctx.pool, {
+          workItemId: unsettled.workItemId,
+          projectionKind: unsettled.projectionKind,
+          resourceKey: unsettled.resourceKey,
+          reviewLens: ctx.reviewLens,
+          headSha: ctx.headSha,
+          payload: buildVerdictProjectionPayload({
+            kind: "review_verdict",
+            headSha: ctx.headSha,
+            reviewLens: ctx.reviewLens,
+            outcome: ownVerdictFromSummaryDetail(summaryDetail),
+            commitStatusEnabled: ctx.commitStatusEnabled,
+            summaryCommentId: publishContext.progressCommentGithubId,
+            owner: ctx.item.owner,
+            repo: ctx.item.repo,
+            prNumber: ctx.item.prNumber,
+          }),
+          fence,
+        });
   await cleanupWorkOutputArtifactBestEffort({
     client: ctx.pool,
     workItemId: ctx.item.id,
@@ -719,50 +747,22 @@ async function tryCompleteFromPublishedReceipt(
     fence,
   });
   try {
-    const pendingVerdict = await postgresVerdictProjectionStore.getVerdictProjection(ctx.pool, {
-      workItemId: ctx.item.id,
-      projectionKind: "review_verdict",
-      fence,
-    });
-    if (pendingVerdict != null && pendingVerdict.verdictStatus === "pending") {
-      const receiptOutcome = ownVerdictFromSummaryDetail(summaryDetail);
-      const settledPayload = buildVerdictProjectionPayload({
-        kind: "review_verdict",
-        headSha: ctx.headSha,
-        reviewLens: ctx.reviewLens,
-        outcome: receiptOutcome,
-        commitStatusEnabled: ctx.commitStatusEnabled,
-        summaryCommentId: publishContext.progressCommentGithubId,
-        owner: ctx.item.owner,
-        repo: ctx.item.repo,
-        prNumber: ctx.item.prNumber,
-      });
-      const settledRow = await postgresVerdictProjectionStore.upsertVerdictProjection(ctx.pool, {
-        workItemId: pendingVerdict.workItemId,
-        projectionKind: pendingVerdict.projectionKind,
-        resourceKey: pendingVerdict.resourceKey,
-        reviewLens: ctx.reviewLens,
-        headSha: ctx.headSha,
-        payload: settledPayload,
-        fence,
-      });
-      if (settledRow != null) {
-        await projectVerdictOutboxRow({
-          pool: ctx.pool,
-          prSurface: ctx.prSurface,
-          row: settledRow,
-          owner: ctx.item.owner,
-          repo: ctx.item.repo,
-          prNumber: ctx.item.prNumber,
-          fence,
-          signal: ctx.env.signal,
-          summaryCommentIdOverride: publishContext.progressCommentGithubId,
-        });
-      }
-    } else {
+    if (unsettled == null) {
       await closeStoredReviewVerdict(ctx, {
         outcome: ownVerdictFromSummaryDetail(summaryDetail),
         summaryCommentId: publishContext.progressCommentGithubId,
+      });
+    } else if (settledRow != null) {
+      await projectVerdictOutboxRow({
+        pool: ctx.pool,
+        prSurface: ctx.prSurface,
+        row: settledRow,
+        owner: ctx.item.owner,
+        repo: ctx.item.repo,
+        prNumber: ctx.item.prNumber,
+        fence,
+        signal: ctx.env.signal,
+        summaryCommentIdOverride: publishContext.progressCommentGithubId,
       });
     }
   } catch (error) {
