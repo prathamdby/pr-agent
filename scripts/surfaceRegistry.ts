@@ -724,7 +724,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     defaultSpec: { kind: "value", value: DEFAULT_LOG_REDACT },
     allowedValues: BOOLEAN_VALUES,
     notes:
-      "gate PII pattern redaction (emails, phone numbers, credit cards, non-loopback IPv4 addresses, and IBANs) across `evlog`, PostHog events and exceptions, and PostHog AI traces; secret-shaped substrings are always scrubbed and `agent_events` uses field allowlisting. Accepts only `true`/`false` (empty → default); legacy `1`/`yes`/`TRUE` fail startup.",
+      "gate PII pattern redaction (emails, phone numbers, credit cards, non-loopback IPv4 addresses, and IBANs) across `evlog`, PostHog events, exceptions, and logs, and PostHog AI traces; secret-shaped substrings are always scrubbed and `agent_events` uses field allowlisting. Accepts only `true`/`false` (empty → default); legacy `1`/`yes`/`TRUE` fail startup.",
     exampleComments: [
       "Redact secret-shaped substrings from logs (default true). Only true/false; empty uses default.",
     ],
@@ -735,15 +735,17 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     defaultSpec: { kind: "value", value: DEFAULT_POSTHOG_PROJECT_TOKEN },
     docDefaultOverride: "empty",
     notes:
-      "optional analytics and worker AI traces; empty token sends nothing and opens no trace client. Product events stay metadata. AI traces include credential-redacted repository text. Failed sink construction restores a no-op sink. OSS installs need no PostHog setup.",
-    exampleComments: ["Empty token disables capture; host empty uses posthog-node default"],
+      "optional analytics, worker AI traces, and web and worker logs; empty token sends nothing and opens no trace client. Product events stay metadata. AI traces include credential-redacted repository text. Logs are the redacted lines the host prints. Failed sink construction restores a no-op sink. OSS installs need no PostHog setup.",
+    exampleComments: [
+      "Empty token disables events, AI traces, and log shipping; empty host uses https://us.i.posthog.com",
+    ],
   },
   POSTHOG_HOST: {
     label: "PostHog host",
     docSection: "required",
     defaultSpec: { kind: "value", value: DEFAULT_POSTHOG_HOST },
     docDefaultOverride: "empty",
-    notes: "optional host override when token is set; empty uses posthog-node default",
+    notes: "optional host override when token is set; empty uses `https://us.i.posthog.com`",
   },
 };
 

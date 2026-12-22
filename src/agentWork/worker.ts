@@ -294,6 +294,7 @@ async function runWorkerDiagnostics(
   pool: Pool,
   boss: PgBoss,
   now: Date,
+  reportedDeadLetters: Map<string, string>,
 ): Promise<void> {
   const startedAtMs = Date.now();
   const report = await collectQueueDiagnostics({
@@ -302,7 +303,7 @@ async function runWorkerDiagnostics(
     now,
     lostRunningMinAgeSeconds: cfg.queue.prActorLeaseTtlSeconds + STALE_QUEUED_WORK_GRACE_SECONDS,
   });
-  logQueueDiagnosticsReport(report);
+  logQueueDiagnosticsReport(report, reportedDeadLetters);
   await runDiagnosticSweep("lost_running_work_sweep_failed", () =>
     reconcileLostRunningWork({
       cfg,
@@ -425,7 +426,9 @@ export async function startWorkerConsumers(
     verificationConcurrency: cfg.concurrency.verification,
   });
 
-  const runDiagnostics = (now: Date) => runWorkerDiagnostics(cfg, pool, boss, now);
+  const reportedDeadLetters = new Map<string, string>();
+  const runDiagnostics = (now: Date) =>
+    runWorkerDiagnostics(cfg, pool, boss, now, reportedDeadLetters);
   await runDiagnostics(new Date());
 
   const diagnostics = startPeriodicQueueDiagnostics({

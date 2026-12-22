@@ -7,6 +7,7 @@ import {
   CI_PROJECTION_MAX_RETRIES,
   CI_PROJECTION_RETRY_MAX_DELAY_SECONDS,
   REVIEW_SUMMARY_SENTINEL,
+  SUBMIT_ONLY_MAX_TOOL_ROUNDS,
   TRIAGE_SUMMARY_SENTINEL,
   VERIFICATION_PUBLISH_LENS,
   isAnyReviewLens,
@@ -125,7 +126,7 @@ function createAgentCiSummaryAuthor(cfg: Config): CiSummaryAuthor {
         condensedLogs: input.condensedLogs,
       });
       const turn = await session.send(prompt, {
-        maxToolRounds: 0,
+        maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS,
         phase: "ci_summary",
         checkpointId: "ci_summary:ci_summary",
       });

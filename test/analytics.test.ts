@@ -834,9 +834,12 @@ describe("posthog ai traces", () => {
   });
 
   it.each([
-    [{ accepted: false }, "schema_validation"],
-    [{ ok: false }, "tool_result_error"],
-  ])("records a tool rejection %j as %s", async (payload, message) => {
+    [false, JSON.stringify({ accepted: false }), {}, "schema_validation"],
+    [false, JSON.stringify({ ok: false }), {}, "tool_result_error"],
+    [true, "threadRootCommentId 2 is missing a verdict", {}, "threadRootCommentId 2 is missing"],
+    [true, "[codemode script error]", { ok: false, error: "paths is not defined" }, "paths is not"],
+    [true, "", {}, "tool_error"],
+  ])("records a tool failure (isError=%s, %s)", async (isError, text, details, message) => {
     const seen: Array<Record<string, unknown>> = [];
     install({
       capture(input) {
@@ -866,8 +869,8 @@ describe("posthog ai traces", () => {
         type: "tool_execution_end",
         toolCallId: "call-1",
         toolName: "execute",
-        isError: false,
-        result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
+        isError,
+        result: { content: [{ type: "text", text }], details },
       });
       trace.dispose();
     });
@@ -875,7 +878,7 @@ describe("posthog ai traces", () => {
 
     expect(seen.find((event) => event.$ai_span_name === "tool:execute")).toMatchObject({
       status: "error",
-      $ai_error: { code: "tool_error", message },
+      $ai_error: { code: "tool_error", message: expect.stringContaining(message) },
     });
   });
 

@@ -122,6 +122,13 @@ import {
   type SpecialistReport,
 } from "./orchestratorTypes.ts";
 
+const cappedBriefText = (maxChars: number, description: string) =>
+  v.pipe(
+    v.string(),
+    v.maxLength(maxChars),
+    v.description(`${description} At most ${maxChars} characters.`),
+  );
+
 export const briefCodeAnchorSchema = v.pipe(
   v.object({
     path: v.pipe(v.string(), v.minLength(1), v.maxLength(500)),
@@ -138,7 +145,10 @@ export const briefContextSliceSchema = v.pipe(
     startLine: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
     endLine: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
     symbol: v.optional(v.pipe(v.string(), v.maxLength(160))),
-    why: v.pipe(v.string(), v.minLength(1), v.maxLength(300)),
+    why: v.pipe(
+      cappedBriefText(300, "What this slice lets the specialist verify."),
+      v.minLength(1),
+    ),
     lenses: v.optional(
       v.pipe(
         v.array(v.picklist(SPECIALIST_IDS)),
@@ -154,14 +164,17 @@ export type BriefCodeAnchor = v.InferOutput<typeof briefCodeAnchorSchema>;
 export type BriefContextSlice = v.InferOutput<typeof briefContextSliceSchema>;
 
 export const specialistBriefSchema = v.object({
-  prIntent: v.pipe(v.string(), v.minLength(1), v.maxLength(2000)),
-  architectureNotes: v.pipe(v.string(), v.maxLength(6000)),
+  prIntent: v.pipe(cappedBriefText(2000, "What the pull request sets out to do."), v.minLength(1)),
+  architectureNotes: cappedBriefText(6000, "Cross-cutting invariants."),
   riskAreas: v.pipe(
     v.array(
       v.object({
-        area: v.pipe(v.string(), v.maxLength(200)),
+        area: cappedBriefText(200, "Short name for the risk."),
         files: v.pipe(v.array(v.string()), v.maxLength(20)),
-        reason: v.pipe(v.string(), v.maxLength(500)),
+        reason: cappedBriefText(
+          1000,
+          "The concrete hypothesis and what the owning specialist verifies.",
+        ),
         lenses: v.optional(
           v.pipe(
             v.array(v.picklist(SPECIALIST_IDS)),
@@ -174,12 +187,12 @@ export const specialistBriefSchema = v.object({
     ),
     v.maxLength(12),
   ),
-  fileMap: v.pipe(v.string(), v.maxLength(6000)),
+  fileMap: cappedBriefText(6000, "Navigation notes for the changed files."),
   specialistFocus: v.object({
-    correctness: v.pipe(v.string(), v.maxLength(1500)),
-    security: v.pipe(v.string(), v.maxLength(1500)),
-    quality: v.pipe(v.string(), v.maxLength(1500)),
-    tests: v.pipe(v.string(), v.maxLength(1500)),
+    correctness: cappedBriefText(1500, "Charter for the correctness lens."),
+    security: cappedBriefText(1500, "Charter for the security lens."),
+    quality: cappedBriefText(1500, "Charter for the quality lens."),
+    tests: cappedBriefText(1500, "Charter for the tests lens."),
   }),
   contextSlices: v.optional(v.pipe(v.array(briefContextSliceSchema), v.maxLength(24))),
   skipSpecialists: v.optional(

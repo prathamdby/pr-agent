@@ -21,6 +21,7 @@ import { parseToolInput } from "../../agent/tools/toolHelpers.ts";
 import { escalatedToolRounds, type EscalationPlan } from "../../agentWork/retryPolicy.ts";
 import { specialistSpanFromContext } from "../../analytics/workSpan.ts";
 import { AppError } from "../../errors/appError.ts";
+import { classifyFailure } from "../../errors/classifiedFailure.ts";
 import { MISSING_REPORT_ERROR, renderSpecialistReportRepair } from "../../prompts/shared.ts";
 import {
   automatedQualitySystemPrompt,
@@ -29,6 +30,7 @@ import {
   buildAutomatedSystemPrompt,
 } from "../../prompts/specialistPrompts.ts";
 import type { CheckoutCoverage } from "../../prWorkspace/repositoryReader.ts";
+import { sanitizeTelemetryString } from "../../security/redact.ts";
 import {
   MAX_TOOL_ROUNDS,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,
@@ -493,6 +495,11 @@ async function runSpecialistOutcome(params: RunSpecialistParams): Promise<Specia
   );
 }
 
+function failureText(error: AppError): string {
+  const { errorMessage, causeChain } = classifyFailure(error);
+  return sanitizeTelemetryString([errorMessage, ...(causeChain ?? [])].join(": "));
+}
+
 export async function runSpecialist(params: RunSpecialistParams): Promise<SpecialistOutcome> {
   const outcome = await runSpecialistOutcome(params);
   if (outcome.kind !== "error") {
@@ -507,7 +514,12 @@ export async function runSpecialist(params: RunSpecialistParams): Promise<Specia
     stage: "run",
     outcome: outcome.kind,
     latencyMs: outcome.durationMs,
-    ...(outcome.kind === "error" ? { errorReason: outcome.error.code } : {}),
+    ...(outcome.kind === "error"
+      ? {
+          errorReason: outcome.error.code,
+          errorMessage: failureText(outcome.error),
+        }
+      : {}),
     ...(typeof errorCtx?.classification === "string"
       ? { classification: errorCtx.classification }
       : {}),

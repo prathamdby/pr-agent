@@ -546,20 +546,18 @@ export function createTurnToolBudget(
     reserved != null && results.some((r) => r.toolName === reserved);
   const succeededReserved = (results: readonly BudgetToolResult[]) =>
     reserved != null && results.some((r) => r.toolName === reserved && !r.isError);
+  const awaitingReserved = () => terminalOnly() && reservedSuccesses === 0;
 
   const finishTurn: FinishTurn = ({ toolResults }) => {
     if (opts.maxToolRounds == null || toolResults.length === 0) return undefined;
     if (succeededReserved(toolResults)) return { action: "end" };
-    if (hasReserved(toolResults)) {
+    if (hasReserved(toolResults) || awaitingReserved()) {
       return reservedSuccesses > 0 || reservedAttempts + 1 >= maxReservedAttempts
         ? { action: "end" }
         : undefined;
     }
     if (stopped || investigationTurns + 1 >= opts.maxToolRounds) {
-      if (reserved != null && reservedSuccesses === 0 && investigationTurns < opts.maxToolRounds) {
-        return undefined;
-      }
-      return { action: "end" };
+      return reserved != null && reservedSuccesses === 0 ? undefined : { action: "end" };
     }
     return undefined;
   };
@@ -587,7 +585,7 @@ export function createTurnToolBudget(
       reservedAttempts += 1;
       reservedSuccesses += 1;
       if (toolResults.some((r) => r.toolName !== reserved)) investigationTurns += 1;
-    } else if (hasReserved(toolResults)) {
+    } else if (hasReserved(toolResults) || awaitingReserved()) {
       reservedAttempts += 1;
       if (toolResults.some((r) => r.toolName !== reserved)) investigationTurns += 1;
       if (
@@ -598,10 +596,12 @@ export function createTurnToolBudget(
       }
     } else {
       investigationTurns += 1;
-      if (opts.maxToolRounds != null && investigationTurns >= opts.maxToolRounds) {
-        if (reserved == null || reservedSuccesses > 0 || investigationTurns > opts.maxToolRounds) {
-          stopped = true;
-        }
+      if (
+        opts.maxToolRounds != null &&
+        investigationTurns >= opts.maxToolRounds &&
+        (reserved == null || reservedSuccesses > 0)
+      ) {
+        stopped = true;
       }
     }
   }

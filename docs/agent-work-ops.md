@@ -169,13 +169,32 @@ prices are omitted, not sent as zero. `raw_stop_reason` of `refusal` means the
 provider's safety classifier declined the request. The session raises
 `provider.refusal` without a retry or an empty-text nudge.
 
+## PostHog Logs
+
+A non-empty `POSTHOG_PROJECT_TOKEN` also sends the structured log lines of web
+and worker to PostHog Logs. The message is the same JSON line the host prints,
+plus `processRole` (`web` or `worker`), and each top-level field is a filterable
+attribute. `service.name` is `pr-agent`.
+
+A webhook or a job is one line, and what happened inside it is in `events`. The
+severity of the line does not reflect a warning or an error inside `events`, so
+search the message for the event name, for example `agent_work_failed`, instead
+of filtering by severity alone.
+
+Logs are missing when the token is empty, when `LOG_LEVEL` filters them, or
+during an outage. `log_shipping_dropped` on the host gives the reason: an HTTP
+error, a full buffer, or one line too large for a request.
+`log_shipping_recovered` carries `droppedEvents`, the number of lines PostHog
+does not have. Read those lines from the host log.
+
 ## Installation access recovery
 
 Each new review observes fresh grants for its App installation and repository,
 not account-wide state. Authentication and real head/identity reads precede exact
 receipt recovery. Only new work requires essential read/publication access.
 Optional reads and writes use an explicit run policy, not shared feature flags.
-Contents write is not required for reviews.
+Contents write is not required for reviews. Resolving or reopening a finding
+thread does require it.
 
 Inspect scoped metadata and counters with bound identifiers:
 
@@ -281,7 +300,7 @@ order by 1, 2, 3, 4;
 
 This is a metadata-only inspection: do not select question text, raw webhook bodies, or full payloads. Existing sibling groups are evidence, not corruption; the intake fix does not cancel, merge, or rewrite them, and their already-posted replies stay. Roll out the fix to every web intake replica before treating a group-free result as complete protection, and note that a code rollback reopens the old admission race. A mention becomes eligible again only after retention (`AGENT_WORK_RETENTION_SECONDS`) deletes the retained item.
 
-Worker startup and a 60s periodic timer log `agent_queue_stats` (depth/age counts), `agent_dead_letter_stats`, and `agent_work_item_age`. Empty queues are not treated as unhealthy. Leading `warn` alerts emit at default `info` level: `agent_queue_depth_high` (>=10 queued), `agent_queue_deferred_high` (>=10 deferred), `agent_queue_failed_present`, `agent_dead_letter_non_empty`, `agent_work_item_age_high`, `queue_diagnostics_tick_overlapped`, and `agent_queue_diagnostics_degraded`. Lease renewal emits `pr_actor_lease_renewal_slow` on high latency or low remaining TTL, and `pr_actor_lease_renewal_failed` with failure streak counts.
+Worker startup and a 60s periodic timer log `agent_queue_stats` (depth/age counts), `agent_dead_letter_stats`, and `agent_work_item_age`. Empty queues are not treated as unhealthy. Leading `warn` alerts emit at default `info` level: `agent_queue_depth_high` (>=10 queued), `agent_queue_deferred_high` (>=10 deferred), `agent_queue_failed_present`, `agent_dead_letter_non_empty`, `agent_work_item_age_high`, `queue_diagnostics_tick_overlapped`, and `agent_queue_diagnostics_degraded`. `agent_dead_letter_non_empty` is logged once per worker start and again only when a newer job dies, not on every tick; `queued` is pg-boss's cached count, and `causes` lists up to `QUEUE_DIAGNOSTICS_DEAD_LETTER_CAUSE_LIMIT` recent failure messages with the number of jobs behind each. If that lookup fails, the worker logs `agent_dead_letter_causes_failed` and still reports the count. Lease renewal emits `pr_actor_lease_renewal_slow` on high latency or low remaining TTL, and `pr_actor_lease_renewal_failed` with failure streak counts.
 
 `webhook_events.processing_decision` describes the automated plan in precedence order:
 
@@ -528,10 +547,11 @@ and rollback by the previous release:
 ### Review-thread resolution denial
 
 `github.review_thread_resolution_denied` is a typed terminal verification
-denial. Only a structured forbidden response scoped to `resolveReviewThread`
-with no accepted mutation result proves that child's nonacceptance. Mixed,
-rate-limited, incomplete, or ambiguous responses retain normal unknown/retry
-handling. Wrapper text alone does not prove permission failure.
+denial. Only a structured forbidden response scoped to `resolveReviewThread` or
+`unresolveReviewThread` with no accepted mutation result proves that child's
+nonacceptance. Mixed, rate-limited, incomplete, or ambiguous responses retain
+normal unknown/retry handling. Wrapper text alone does not prove permission
+failure.
 
 An accepted stub reply before the resolution denial remains accepted. The
 parent workflow cannot claim nonacceptance from that child's denial. Completion
@@ -540,10 +560,12 @@ operation key, head, verdict, and required stub/resolution outcomes. Resource
 history, another work item's completion, or an old terminal boolean is not proof.
 Unknown parents stay fail-closed; do not remutate an accepted child.
 
-Check App Pull requests write permission and installation access before a new
-`/verify`. This PR's local denial proof does not establish a live permission
-cause. Pause both active and queued verification execution before downgrade;
-setting the feature off alone cannot block retained queued work.
+GitHub requires App Contents write for both mutations. Pull requests write is
+not enough. Grant it, accept the updated permissions on the installation, then
+run a new `/verify`. The warning's `action` field repeats these steps.
+
+Pause both active and queued verification execution before downgrade; setting
+the feature off alone cannot block retained queued work.
 
 ### Review admission after close
 
@@ -672,7 +694,7 @@ or schema reversal.
 - Lost-running marks for a leased type lock the lease key first, SHARE-locking its table if the key is missing. An ask skips that lease row and table lock. Every mark then SHARE-locks `pgboss.job` and locks the work row. The liveness predicate still requires no live lease and no live job. All acquisition is NOWAIT. Contention or protected-query cancellation rolls back without marking; the next 60-second diagnostics pass retries. Statement and idle-in-transaction limits are local (1,000 ms each), not a total wall-clock deadline or new pool setting. The broad job lock can briefly delay unrelated enqueue/heartbeat/retention lanes and may defer cleanup under busy traffic. Inspect repeated `agent_work_running_lost` candidates and database lock/query activity before claiming recovery succeeded; an unexpected or fatal database error still emits the reconciliation warning. Upgrade all workers to remove the old snapshot race; no migration, backfill, web change, or setting is needed. A code rollback preserves terminal rows but restores future race risk. Do not reopen failed work or clear leases as rollback cleanup.
 - Worker shutdown logs `agent_worker_shutdown_incomplete` when queue work outlives the bounded handler settle and the extra durable-dispatch window. Shutdown itself never writes a terminal state; a durable dispatch dropped at that cutoff has a lapsed-or-released lease and no live job once its watchdog chain ends, so it converges to this same conditional `worker_lost` failure write on a later worker. The warning names counts only; recovery is the persisted mark, not the log line.
 - Manual recovery: read `agent_work_items.status`, `last_error`, the lease, and whether a job is still live. Wait for `worker_lost` or `queue_delivery_lost`. Retry or delete a failed pg-boss job only after the work row is terminal. Do not delete a `running` work row. Clear a lease only when that work row is already terminal and no publish intent is `outcome_unknown`: `UPDATE pr_actor_leases SET work_item_id = NULL, holder_id = NULL, expires_at = now() WHERE resource_key = … AND work_type = …`. The next delivery re-acquires it. Clearing a live lease can publish twice.
-- Dead-letter queues (`*-dead`) are archival only (no consumers). Redrive only after the originating `agent_work_items` row is terminal and the failure cause is understood; prefer `pg-boss` redrive/retry APIs over ad-hoc SQL deletes.
+- Dead-letter queues (`*-dead`) are archival only (no consumers). A dead job stays until `QUEUE_RETENTION_SECONDS` passes. To see why each one died, run `SELECT name, id, data, created_on, COALESCE(source_output, output) AS failure FROM pgboss.job WHERE name LIKE 'agent-work-%-dead' ORDER BY created_on DESC`. A failure of `pg-boss shut down while active` means a deploy ended the last attempt. Redrive only after the originating `agent_work_items` row is terminal and the failure cause is understood; prefer `pg-boss` redrive/retry APIs over ad-hoc SQL deletes.
 - If a worker crashes mid-job, pg-boss heartbeat/expiration retries the job and the lapsed PR actor lease is re-acquired by the next delivery; `publishOnce.ts` owns mutation intent sequencing and scoped `publish_records` completion evidence.
 - Leased execution surfaces reread durable cancellation before entering an intent and again in its final mutation callback, then reassert lease ownership. Visible cancellation blocks feature output even before the observer aborts the signal. A still-owned request-only cancel follows the runner's cancelled terminal path; stale holders do not terminalize another execution's row. Cancellation notices and verdict cleanup keep their existing signal/epoch fences. Requests already in flight cannot be withdrawn.
 - Nested `PrSurface` operation keys include the parent operation key, method, and input hash. `updatePullRequest` persists under its retained wire name `publishDescription`, so retained description rows resolve by parent, name, and marker. When inspecting `operation_intents`, expect distinct inputs to have separate rows and identical retries to reuse a row. Unleased ask replies and their conversation fallback still share the outer ask reply intent.

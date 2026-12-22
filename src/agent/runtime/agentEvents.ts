@@ -559,6 +559,7 @@ export function createDurableLifecycleEventSink(
 function recordNonGenerationSpan(span: WorkSpan) {
   if (span.kind === "llm_generation") return;
   const extra: Record<string, string | number | boolean | null> = {};
+  const errorReason = span.errorReason ?? span.kind;
   if (span.kind === "publish_span") extra.publish_step = span.publishStep;
   if (span.kind === "specialist_span") {
     extra.stage = span.stage;
@@ -577,7 +578,15 @@ function recordNonGenerationSpan(span: WorkSpan) {
     spanName: span.spanName,
     status: span.isError ? "error" : "ok",
     latencyMs: span.latencyMs,
-    ...(span.isError ? { isError: true, error: span.errorReason ?? span.kind } : {}),
+    ...(span.isError
+      ? {
+          isError: true,
+          error:
+            span.kind === "specialist_span" && span.errorMessage != null
+              ? { code: errorReason, message: span.errorMessage }
+              : errorReason,
+        }
+      : {}),
     ...("phase" in span ? { phase: span.phase } : {}),
     ...(span.specialistId != null ? { specialist: span.specialistId } : {}),
     ...(Object.keys(extra).length > 0 ? { extra } : {}),

@@ -3878,6 +3878,27 @@ describe("workspace search optimizations", () => {
     }
   });
 
+  it("searches a tree whose matches outnumber the call stack", async () => {
+    const root = await mkdtemp(join(tmpdir(), "git-grep-many-matches-"));
+    const matchCount = 300_000;
+    try {
+      await writeWorkspaceFiles(root, { "src/generated.ts": "x\n".repeat(matchCount) });
+      const found = await gitGrepWorkspace(
+        { privateGitDir: join(root, ".git"), agentCwd: root },
+        { query: "x", maxResults: 20, timeoutMs: 20_000, maxOutputBytes: 50_000_000 },
+      );
+      expect(found.truncated).toBe(true);
+      expect(found.matches).toHaveLength(matchCount);
+      expect(found.matches.at(-1)).toEqual({
+        path: "src/generated.ts",
+        line: matchCount,
+        text: "x",
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps all ranked terms and excludes sensitive files on under-cap exclude-path search", async () => {
     const root = await mkdtemp(join(tmpdir(), "ranked-exclude-under-cap-"));
     try {

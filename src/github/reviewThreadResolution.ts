@@ -511,10 +511,10 @@ export async function resolveReviewThread(
   try {
     response = await octokit.graphql(RESOLVE_REVIEW_THREAD_MUTATION, { threadId: threadNodeId });
   } catch (error) {
-    throwResolutionDenial(error, threadNodeId);
+    throwThreadMutationDenial(error, threadNodeId, "resolveReviewThread");
     throw error;
   }
-  throwResolutionDenial(response, threadNodeId);
+  throwThreadMutationDenial(response, threadNodeId, "resolveReviewThread");
   const data = isRecord(response) && isRecord(response.data) ? response.data : response;
   const mutation = isRecord(data) ? data.resolveReviewThread : undefined;
   const thread = isRecord(mutation) ? mutation.thread : undefined;
@@ -526,11 +526,15 @@ export async function resolveReviewThread(
   }
 }
 
-function throwResolutionDenial(response: unknown, threadNodeId: string) {
+function throwThreadMutationDenial(
+  response: unknown,
+  threadNodeId: string,
+  mutation: "resolveReviewThread" | "unresolveReviewThread",
+) {
   if (!isRecord(response) || isGithubRateLimitError(response)) return;
   const errors = response.errors;
   const data = Object.hasOwn(response, "data") ? response.data : response;
-  if (data != null && (!isRecord(data) || data.resolveReviewThread != null)) return;
+  if (data != null && (!isRecord(data) || data[mutation] != null)) return;
   if (
     !Array.isArray(errors) ||
     errors.length === 0 ||
@@ -540,7 +544,7 @@ function throwResolutionDenial(response: unknown, threadNodeId: string) {
         (error.type === "FORBIDDEN" ||
           (isRecord(error.extensions) && error.extensions.code === "FORBIDDEN")) &&
         Array.isArray(error.path) &&
-        error.path[0] === "resolveReviewThread",
+        error.path[0] === mutation,
     )
   ) {
     return;
@@ -549,8 +553,8 @@ function throwResolutionDenial(response: unknown, threadNodeId: string) {
     domain: "github",
     kind: "review_thread_resolution_denied",
     message:
-      "GitHub denied review-thread resolution. Grant the App Pull requests write access " +
-      "and confirm this installation can resolve the finding thread, then run /verify.",
+      "GitHub denied review-thread resolution. Grant the App Contents write access, " +
+      "accept the updated permissions on this installation, then run /verify.",
     context: { threadNodeId, mutationAccepted: false },
     cause: response,
   });
@@ -562,9 +566,14 @@ export async function unresolveReviewThread(
   expiresAtTs?: number,
 ) {
   const octokit = installationOctokit(token, expiresAtTs);
-  const response: unknown = await octokit.graphql(UNRESOLVE_REVIEW_THREAD_MUTATION, {
-    threadId: threadNodeId,
-  });
+  let response: unknown;
+  try {
+    response = await octokit.graphql(UNRESOLVE_REVIEW_THREAD_MUTATION, { threadId: threadNodeId });
+  } catch (error) {
+    throwThreadMutationDenial(error, threadNodeId, "unresolveReviewThread");
+    throw error;
+  }
+  throwThreadMutationDenial(response, threadNodeId, "unresolveReviewThread");
   const data = isRecord(response) && isRecord(response.data) ? response.data : response;
   const mutation = isRecord(data) ? data.unresolveReviewThread : undefined;
   const thread = isRecord(mutation) ? mutation.thread : undefined;

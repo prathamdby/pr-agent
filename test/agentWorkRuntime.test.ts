@@ -81,8 +81,8 @@ const runtimeMocks = vi.hoisted(() => {
     getQueueStats: vi.fn(async () => []),
     getDb: vi.fn(() => ({ executeSql: vi.fn(async () => undefined) })),
     deleteQueue: vi.fn(async () => undefined),
-    stop: vi.fn(async () => {
-      trace.push("boss.stop");
+    stop: vi.fn(async (options?: { readonly close?: boolean }) => {
+      trace.push(options?.close === false ? "boss.drain" : "boss.stop");
     }),
   };
 
@@ -165,8 +165,8 @@ function resetMocks() {
   runtimeMocks.bossInstance.deleteQueue.mockReset();
   runtimeMocks.bossInstance.deleteQueue.mockResolvedValue(undefined);
   runtimeMocks.bossInstance.stop.mockReset();
-  runtimeMocks.bossInstance.stop.mockImplementation(async () => {
-    runtimeMocks.trace.push("boss.stop");
+  runtimeMocks.bossInstance.stop.mockImplementation(async (options) => {
+    runtimeMocks.trace.push(options?.close === false ? "boss.drain" : "boss.stop");
   });
   runtimeMocks.pool.end.mockClear();
   runtimeMocks.shutdownAnalytics.mockReset();
@@ -198,7 +198,12 @@ describe("agent work runtime teardown", () => {
     const resources = await openAgentWorkWorkerResources(cfg);
     await resources.close();
 
-    expect(runtimeMocks.trace).toEqual(["boss.stop", "analytics.shutdown", "pool.end"]);
+    expect(runtimeMocks.trace).toEqual([
+      "boss.drain",
+      "analytics.shutdown",
+      "boss.stop",
+      "pool.end",
+    ]);
     expect(runtimeMocks.shutdownAnalytics).toHaveBeenCalledTimes(1);
     expect(runtimeMocks.warnings).not.toContain("agent_worker_shutdown_incomplete");
   });
@@ -245,10 +250,11 @@ describe("agent work runtime teardown", () => {
     expect(poolEndedBeforeRelease).toBe(false);
     expect(durableResolved).toBe(true);
     expect(runtimeMocks.trace).toEqual([
-      "boss.stop",
+      "boss.drain",
       "analytics.start",
       "durable.mark",
       "analytics.done",
+      "boss.stop",
       "pool.end",
     ]);
     expect(Date.now() - started).toBeLessThan(2_000);
@@ -292,9 +298,10 @@ describe("agent work runtime teardown", () => {
     expect(poolEndedBeforeRelease).toBe(false);
     expect(result).toBe(analyticsError);
     expect(runtimeMocks.trace).toEqual([
-      "boss.stop",
+      "boss.drain",
       "analytics.failed",
       "durable.mark",
+      "boss.stop",
       "pool.end",
     ]);
     expect(runtimeMocks.shutdownAnalytics).toHaveBeenCalledTimes(1);

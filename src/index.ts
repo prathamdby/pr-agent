@@ -1,6 +1,6 @@
 import { LOG_MAX_WIDE_EVENTS, loadConfig } from "./settings/index.ts";
 import { initAnalytics } from "./analytics/index.ts";
-import { initEvlog, logError, logInfo } from "./evlog.ts";
+import { flushShippedLogs, initEvlog, logError, logInfo } from "./evlog.ts";
 import { sanitizeErrorForTelemetry } from "./errors/appError.ts";
 import { APP_VERSION } from "./version.ts";
 
@@ -10,6 +10,7 @@ async function boot(): Promise<void> {
     maxWideEvents: LOG_MAX_WIDE_EVENTS,
     pretty: cfg.logging.pretty,
     redact: cfg.logging.redact,
+    shipTo: { ...cfg.posthog, processRole: cfg.runtime.role },
   });
   await initAnalytics({ projectToken: cfg.posthog.projectToken, host: cfg.posthog.host });
   logInfo("boot", {
@@ -45,19 +46,24 @@ async function boot(): Promise<void> {
     logInfo("shutdown", { signal, role: cfg.runtime.role });
     void handle
       .close()
-      .then(() => {
-        process.exit(0);
-      })
-      .catch((error: unknown) => {
-        logError("shutdown_failed", { message: sanitizeErrorForTelemetry(error).message });
-        process.exit(1);
+      .then(
+        () => 0,
+        (error: unknown) => {
+          logError("shutdown_failed", { message: sanitizeErrorForTelemetry(error).message });
+          return 1;
+        },
+      )
+      .then(async (exitCode) => {
+        await flushShippedLogs();
+        process.exit(exitCode);
       });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 }
 
-void boot().catch((error: unknown) => {
+void boot().catch(async (error: unknown) => {
   process.stderr.write(`${sanitizeErrorForTelemetry(error).message}\n`);
+  await flushShippedLogs();
   process.exit(1);
 });

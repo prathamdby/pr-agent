@@ -13,6 +13,7 @@ import {
   releasePrActorLease,
 } from "../../src/agentWork/prActorLease.ts";
 import { acquireAndClaimWorkItem } from "../../src/agentWork/leasedExecution.ts";
+import { openAgentWorkWorkerResources } from "../../src/agentWork/runtime.ts";
 import {
   beginWorkAttempt,
   claimWorkForExecution,
@@ -23,6 +24,7 @@ import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import {
+  CI_PROJECTION_QUEUE,
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_QUEUE_DELETE_AFTER_SECONDS,
   DEFAULT_QUEUE_EXPIRE_IN_SECONDS,
@@ -1008,6 +1010,95 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
         REVIEW_QUEUE,
         caseId,
       ]);
+    }
+  });
+
+  it("lets a handler enqueue follow-up work after the shutdown drain expires", async () => {
+    const caseId = randomUUID();
+    const resources = await openAgentWorkWorkerResources(
+      makeTestConfig({
+        runtime: { databaseUrl: DATABASE_URL, role: "worker" },
+        queue: { ...queueConfig.queue, shutdownDrainTimeoutSeconds: 1 },
+      }),
+      { settleTimeoutMs: 5_000 },
+    );
+    let started: () => void = () => undefined;
+    const handlerStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let followUp: Promise<string | null> | undefined;
+    const bossErrors: string[] = [];
+    resources.boss.on("error", (error) => bossErrors.push(error.message));
+    try {
+      await resources.boss.work(CI_PROJECTION_QUEUE, { pollingIntervalSeconds: 0.5 }, async () =>
+        resources.executions.track(async () => {
+          const stopped = new Promise<void>((resolve) => {
+            resources.boss.once("stopped", () => resolve());
+          });
+          started();
+          await stopped;
+          followUp = resources.boss.send(CI_PROJECTION_QUEUE, { caseId, kind: "follow-up" });
+          await followUp.catch(() => undefined);
+        }),
+      );
+      await resources.boss.send(CI_PROJECTION_QUEUE, { caseId, kind: "first" });
+      await handlerStarted;
+      await resources.close();
+
+      expect(bossErrors).toEqual([]);
+      await expect(followUp).resolves.toEqual(expect.any(String));
+      const { rows } = await pool.query<{ state: string }>(
+        `SELECT state::text AS state FROM pgboss.job
+          WHERE name = $1 AND data->>'caseId' = $2 AND data->>'kind' = 'follow-up'`,
+        [CI_PROJECTION_QUEUE, caseId],
+      );
+      expect(rows).toEqual([{ state: "created" }]);
+      await expect(resources.boss.send(CI_PROJECTION_QUEUE, { caseId })).rejects.toThrow(
+        "not opened",
+      );
+    } finally {
+      await pool.query(`DELETE FROM pgboss.job WHERE data->>'caseId' = $1`, [caseId]);
+    }
+  });
+
+  it("does not repeat the drain wait when a handler outlives shutdown", async () => {
+    const caseId = randomUUID();
+    const drainSeconds = 3;
+    const resources = await openAgentWorkWorkerResources(
+      makeTestConfig({
+        runtime: { databaseUrl: DATABASE_URL, role: "worker" },
+        queue: { ...queueConfig.queue, shutdownDrainTimeoutSeconds: drainSeconds },
+      }),
+      { settleTimeoutMs: 100 },
+    );
+    resources.boss.on("error", () => undefined);
+    let started: () => void = () => undefined;
+    const handlerStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await resources.boss.work(CI_PROJECTION_QUEUE, { pollingIntervalSeconds: 0.5 }, async () =>
+        resources.executions.track(async () => {
+          started();
+          await released;
+        }),
+      );
+      await resources.boss.send(CI_PROJECTION_QUEUE, { caseId });
+      await handlerStarted;
+
+      const closingAt = performance.now();
+      await resources.close();
+      const closeSeconds = (performance.now() - closingAt) / 1_000;
+
+      expect(closeSeconds).toBeGreaterThanOrEqual(drainSeconds - 0.1);
+      expect(closeSeconds).toBeLessThan(drainSeconds + 2);
+    } finally {
+      release();
+      await pool.query(`DELETE FROM pgboss.job WHERE data->>'caseId' = $1`, [caseId]);
     }
   });
 

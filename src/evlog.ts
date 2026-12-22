@@ -1,6 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequestLogger, initLogger, log as globalLog, type RequestLogger } from "evlog";
 import { captureException, isAnalyticsEnabled } from "./analytics/index.ts";
+import {
+  createLogShipper,
+  type LogShipper,
+  type LogShipperOptions,
+} from "./analytics/logShipper.ts";
 import { errorAnalyticsFields, sanitizeErrorForTelemetry } from "./errors/appError.ts";
 import {
   LOG_MAX_WIDE_EVENTS,
@@ -24,6 +29,7 @@ let minLevel: WideEventLevel = "info";
 let maxWideEvents = LOG_MAX_WIDE_EVENTS;
 let redactPii = false;
 let redactEpoch = 1;
+let logShipper: LogShipper | undefined;
 
 const sanitizedEventEpochs = new WeakMap<Record<string, unknown>, number>();
 const preparedLoggers = new WeakSet<RequestLogger>();
@@ -236,6 +242,7 @@ export function initEvlog(
     maxWideEvents?: number;
     pretty?: boolean;
     redact?: boolean;
+    shipTo?: LogShipperOptions;
   },
 ) {
   minLevel = logLevel;
@@ -247,6 +254,7 @@ export function initEvlog(
     redactEpoch += 1;
   }
   setDefaultPiiRedaction(nextRedact);
+  logShipper = options?.shipTo?.projectToken.trim() ? createLogShipper(options.shipTo) : undefined;
   initLogger({
     env: {
       service: "pr-agent",
@@ -258,7 +266,12 @@ export function initEvlog(
     redact: false,
     silent: options?.silent ?? false,
     _suppressDrainWarning: options?.suppressDrainWarning ?? false,
+    ...(logShipper ? { drain: logShipper.push } : {}),
   });
+}
+
+export async function flushShippedLogs() {
+  await logShipper?.flush();
 }
 
 function sanitizeLoggerContext(logger: RequestLogger, includePii: boolean, ensureEvents: boolean) {

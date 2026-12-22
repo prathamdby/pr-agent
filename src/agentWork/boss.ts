@@ -703,6 +703,10 @@ export async function retireCodeIndexBuildQueue(boss: RetiredQueueBoss) {
   }
 }
 
+export async function drainBoss(boss: PgBoss, drainTimeoutMs: number) {
+  await boss.stop({ close: false, graceful: true, timeout: drainTimeoutMs });
+}
+
 export async function stopBoss(boss: PgBoss, drainTimeoutMs: number) {
   await boss.stop({ close: true, graceful: true, timeout: drainTimeoutMs });
 }

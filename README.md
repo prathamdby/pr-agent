@@ -90,13 +90,13 @@ Create the GitHub App and paste a real private key before you start Compose. The
 | --------------- | ------------ | ------------------------------------------------------------------------------- |
 | Issues          | Read & write | PR conversation comments and reactions                                          |
 | Pull requests   | Read & write | Reviews, inline threads, PR body for `/describe`                                |
-| Contents        | Read         | Read code. Add write only for `/triage` pushes.                                 |
+| Contents        | Read         | Read code. Add write to resolve finding threads and for `/triage` pushes.       |
 | Metadata        | Read         | Required by GitHub for apps                                                     |
 | Checks          | Read & write | Review check run + CI summary inputs                                            |
 | Actions         | Read         | Required to subscribe to `workflow_run`. Condensed job logs when CI fails.      |
 | Commit statuses | Read         | Legacy `status` events and CI facts. Add write if `FEATURE_COMMIT_STATUS=true`. |
 
-Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write.
+Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write. GitHub does require it before an App can resolve or reopen a finding thread. After you add it, accept the updated permissions on each installation.
 
 A timeout or a rate limit is reported as an unavailable access check, not a missing permission. An already-published review can finish from saved receipts. What the review comment says about CI is in [docs/operations.md](docs/operations.md#the-review-comment).
 
@@ -431,16 +431,18 @@ Coalesced CI deliveries keep their identities on your retained projection job. W
 
 If a replacement review owns the progress comment, late specialist ticks from the earlier run are skipped or rejected with an ownership warning.
 
-Structured logs use [evlog](https://www.evlog.dev) on your hosts. Every structured JSON event includes `service: "pr-agent"` and the packaged application `version` from the root `package.json`, without overwriting event-specific `version` fields such as migration filenames. Both web and worker also log `appVersion` on their `boot` event so the installed version stays visible in pretty logs. `LOG_REDACT` defaults to true and gates PII pattern redaction (emails, phone numbers, credit cards, non-loopback IPv4 addresses, and IBANs) across `evlog`, PostHog events and exceptions, and PostHog AI traces, while secret-shaped strings are always scrubbed. `agent_events` stays metadata-only via explicit field allowlisting and `sanitizeLogMessage` on reason text. AppError messages, contexts, raw values, causes, arrays, objects, and circular references are recursively sanitized at log and analytics boundaries; safe codes and identifiers remain available. See [the telemetry redaction policy](docs/operations.md#security).
+Structured logs use [evlog](https://www.evlog.dev) on your hosts. A configured PostHog project also receives a copy. Every structured JSON event includes `service: "pr-agent"` and the packaged application `version` from the root `package.json`, without overwriting event-specific `version` fields such as migration filenames. Both web and worker also log `appVersion` on their `boot` event so the installed version stays visible in pretty logs. `LOG_REDACT` defaults to true and gates PII pattern redaction (emails, phone numbers, credit cards, non-loopback IPv4 addresses, and IBANs) across `evlog`, PostHog events, exceptions, and logs, and PostHog AI traces, while secret-shaped strings are always scrubbed. `agent_events` stays metadata-only via explicit field allowlisting and `sanitizeLogMessage` on reason text. AppError messages, contexts, raw values, causes, arrays, objects, and circular references are recursively sanitized at log and analytics boundaries; safe codes and identifiers remain available. See [the telemetry redaction policy](docs/operations.md#security).
 
 </details>
 
 <details>
 <summary>PostHog</summary>
 
-PR Agent can send work and webhook events to [PostHog](https://posthog.com). Set `POSTHOG_PROJECT_TOKEN` in `.env`. Leave it empty and nothing is sent, including AI traces. Use `POSTHOG_HOST` only if your project is not on the default host.
+PR Agent can send work and webhook events, AI traces, and its own logs to [PostHog](https://posthog.com). Set `POSTHOG_PROJECT_TOKEN` in `.env`. Leave it empty and nothing is sent. Use `POSTHOG_HOST` only if your project is not on the default host.
 
 A configured project also receives one AI trace per worker execution. That trace includes credential-redacted prompts, reasoning, and tool arguments and results. Text is bounded, and a cut is marked. Tool spans include a hash of the redacted input, and execute includes a hash of the script. A cancelled or failed session also includes its last turns, the last tool input and output, partial findings, and why it stopped. Repository text can still be sensitive. Removing the token is the opt-out. Ordinary work and webhook events stay metadata. They do not include prompts or tool payloads. Work events can include how the pull request checkout was fetched, with Git exit codes but no Git output. Classified failures can include sanitized, bounded error messages. Raw error payloads are not sent.
+
+The web and worker logs go to [PostHog Logs](https://posthog.com/docs/logs). PostHog receives the lines your hosts print, after the same redaction, with `processRole` set to `web` or `worker`. Those lines hold no prompts, but they can hold error messages, causes, and Git output that the events leave out. `LOG_LEVEL` sets what is printed and what is sent. PostHog bills logs by volume. If PostHog is slow or down, reviews continue and the lines stay on your hosts.
 
 The work item is the session. The execution is the trace. Query `posthog.ai_events` for content. PostHog keeps that content for 30 days. Model, tokens, latency, and IDs remain after the content drop. AI events are billed. Set a billing limit. They do not update person profiles.
 

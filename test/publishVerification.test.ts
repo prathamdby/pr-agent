@@ -455,6 +455,27 @@ describe("publishVerification", () => {
     expect(recordPublishStep).toHaveBeenCalled();
   });
 
+  it("degrades instead of retrying when GitHub denies reopening a thread", async () => {
+    const params = baseParams({
+      inventory: [thread],
+      resolutionByRootCommentId: new Map([[1, { threadNodeId: "PRRT_1", isResolved: true }]]),
+      payload: {
+        verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" }],
+      },
+    });
+    vi.spyOn(params.prSurface, "unresolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(controls.replies).toHaveLength(1);
+  });
+
   it("publishes remaining threads before rethrowing a transient unresolve error for retry", async () => {
     const params = baseParams({
       inventory: [thread, secondThread],

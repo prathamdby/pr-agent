@@ -62,7 +62,7 @@ Concurrent attempts to finish a review keep the first verdict. A later cancellat
 
 `FEATURE_REVIEW_LABELS=off` stops size and security labels only. Category labels still sync. A missing label grant also stops category labels, even when the setting is `off`.
 
-Each new review checks the App's current grants for that repository. Missing code or pull request reads, or missing permission to publish the review or the conversation, stops the run before checkout and before a model call. Checks, statuses, Actions logs, labels, and reactions degrade on their own. They do not change feature settings or other work types. Contents write is for triage pushes, not for reviews. An unknown access check retries and does not spend a model attempt. Finishing from an exact saved receipt does not need a new publication grant.
+Each new review checks the App's current grants for that repository. Missing code or pull request reads, or missing permission to publish the review or the conversation, stops the run before checkout and before a model call. Checks, statuses, Actions logs, labels, and reactions degrade on their own. They do not change feature settings or other work types. Contents write is for triage pushes and for resolving or reopening finding threads, not for reviews. An unknown access check retries and does not spend a model attempt. Finishing from an exact saved receipt does not need a new publication grant.
 
 If a check, label, or reaction never went out because a grant was missing, restore the grant and run `/review` again. A post that already landed, or that might have landed, is retried on that new review. A check that already failed stays failed until that new review finishes. Restoring a grant does not clear it.
 
@@ -74,7 +74,7 @@ A finding thread is treated as closed by verification only when it carries a PR 
 
 After it acts on threads, including the shortcut when every thread already has a PR Agent receipt, verification refreshes all verdict surfaces together under the pull request's thread lock: the standing GitHub review (`CHANGES_REQUESTED` ↔ `APPROVE`), the `PR Agent Review` check run on the head SHA, the optional `pr-agent/review` commit status, and the review summary banner. An active full review takes precedence. If the lock times out, the update is skipped and the run still succeeds. An app approval may not satisfy a required-review branch rule.
 
-If GitHub denies `resolveReviewThread` (`github.review_thread_resolution_denied`), verification records the PR Agent resolution receipt first, logs `thread_resolution_denied` degradation, and still refreshes the verdict surfaces instead of failing the run.
+GitHub requires Contents write before an App can resolve or reopen a review thread. Pull requests write is not enough. If GitHub denies either change (`github.review_thread_resolution_denied`), verification records the PR Agent resolution receipt first, logs `thread_resolution_denied` degradation, and still refreshes the verdict surfaces instead of failing the run.
 
 ## Findings
 

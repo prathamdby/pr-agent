@@ -595,7 +595,7 @@ function createRecording(
 }
 
 function toolFailure(result: unknown, isError: boolean) {
-  let error = isError ? (plainError(result) ?? "tool_error") : undefined;
+  let error = isError ? plainError(result) : undefined;
   if (
     error == null &&
     isPlainObject(result) &&
@@ -609,8 +609,18 @@ function toolFailure(result: unknown, isError: boolean) {
   for (const part of parts) {
     error = toolResultRejection(part) ?? error;
   }
+  if (error == null && isError) error = firstText(parts) ?? "tool_error";
   const status: TraceStatus = error != null ? "error" : "ok";
   return error != null ? { status, error } : { status };
+}
+
+function firstText(parts: readonly unknown[]) {
+  for (const part of parts) {
+    if (isPlainObject(part) && typeof part.text === "string" && part.text.trim().length > 0) {
+      return part.text;
+    }
+  }
+  return undefined;
 }
 
 function toolResultRejection(part: unknown) {

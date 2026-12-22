@@ -125,8 +125,10 @@ describe("collectQueueDiagnostics", () => {
         .fn()
         .mockResolvedValueOnce({ rows: [{ age_ms: "45000" }] })
         .mockResolvedValueOnce({ rows: [] })
-        .mockResolvedValueOnce({ rows: [] }),
+        .mockResolvedValueOnce({ rows: [] })
+        .mockRejectedValueOnce(new Error("causes unavailable")),
     } as unknown as Pick<import("pg").Pool, "query">;
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
 
     const report = await collectQueueDiagnostics({
       boss: { getQueueStats },
@@ -146,7 +148,18 @@ describe("collectQueueDiagnostics", () => {
         failed: 0,
       },
     ]);
-    expect(report.deadLetters).toEqual([{ queue: "agent-work-review-dead", queued: 2, total: 5 }]);
+    expect(report.deadLetters).toEqual([
+      { queue: "agent-work-review-dead", queued: 2, total: 5, newestAt: null, causes: [] },
+    ]);
+    expect(logWarn).toHaveBeenCalledWith("agent_dead_letter_causes_failed", {
+      message: "causes unavailable",
+    });
+    const reported = new Map<string, string>();
+    logQueueDiagnosticsReport(report, reported);
+    logQueueDiagnosticsReport(report, reported);
+    expect(
+      logWarn.mock.calls.filter(([event]) => event === "agent_dead_letter_non_empty"),
+    ).toHaveLength(1);
     expect(report.oldestRunningWorkItemAgeMs).toBe(45_000);
     expect(report.staleQueuedWorkItems).toEqual([]);
     expect(report.lostRunningWorkItems).toEqual([]);
@@ -313,7 +326,9 @@ describe("collectQueueDiagnostics", () => {
     logQueueDiagnosticsReport({
       at: "2026-07-26T12:00:00.000Z",
       queues: [{ queue: REVIEW_QUEUE, queued: 0, active: 0, total: 0, deferred: 0, failed: 0 }],
-      deadLetters: [{ queue: "agent-work-review-dead", queued: 0, total: 0 }],
+      deadLetters: [
+        { queue: "agent-work-review-dead", queued: 0, total: 0, newestAt: null, causes: [] },
+      ],
       oldestRunningWorkItemAgeMs: null,
       staleQueuedWorkItems: [],
       lostRunningWorkItems: [],
@@ -323,7 +338,9 @@ describe("collectQueueDiagnostics", () => {
     logQueueDiagnosticsReport({
       at: "2026-07-26T12:00:00.000Z",
       queues: [{ queue: REVIEW_QUEUE, queued: 12, active: 2, total: 25, deferred: 10, failed: 1 }],
-      deadLetters: [{ queue: "agent-work-review-dead", queued: 3, total: 3 }],
+      deadLetters: [
+        { queue: "agent-work-review-dead", queued: 3, total: 3, newestAt: null, causes: [] },
+      ],
       oldestRunningWorkItemAgeMs: 400_000,
       staleQueuedWorkItems: [],
       lostRunningWorkItems: [],

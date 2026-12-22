@@ -489,6 +489,42 @@ describe("createPiSession seam", () => {
     expect(retryOnly.beforeToolCall("publish_thread")).toBeUndefined();
   });
 
+  it("spends a reserved attempt on a blocked call and still accepts the terminal tool", () => {
+    const turn = (toolName: string, isError: boolean) => [{ toolName, isError }];
+    const finish = (
+      budget: ReturnType<typeof createTurnToolBudget>,
+      results: ReturnType<typeof turn>,
+    ) => {
+      const decision = budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: results,
+      } as never);
+      budget.observeTurn(results);
+      return decision;
+    };
+    const budget = createTurnToolBudget({
+      maxToolRounds: 1,
+      reservedTerminalTool: "publish_thread",
+      reservedTerminalAttempts: 3,
+    });
+    expect(finish(budget, turn("codemode", false))).toBeUndefined();
+    expect(budget.beforeToolCall("codemode")?.block).toBe(true);
+    expect(finish(budget, turn("codemode", true))).toBeUndefined();
+    expect(budget.stopped).toBe(false);
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(finish(budget, turn("publish_thread", false))).toEqual({ action: "end" });
+    expect(budget.stopped).toBe(false);
+
+    const stray = createTurnToolBudget({
+      maxToolRounds: 0,
+      reservedTerminalTool: "publish_thread",
+    });
+    expect(finish(stray, turn("codemode", true))).toBeUndefined();
+    expect(finish(stray, turn("codemode", true))).toEqual({ action: "end" });
+    expect(stray.stopped).toBe(true);
+    expect(stray.beforeToolCall("publish_thread")?.block).toBe(true);
+  });
+
   it("ends at budget with no reserved terminal tool", async () => {
     const finishEnds: boolean[] = [];
     const beforeBlocked: boolean[] = [];
@@ -1540,6 +1576,22 @@ describe("native Pi codemode runtime", () => {
         "codemode_nested_calls_limit_exceeded",
         expect.objectContaining({ nestedCallCount: 65, maxNestedCalls: 64 }),
       );
+      expect(handle!.piTool.description).toContain("at most 64 tools.* calls");
+
+      warn.mockClear();
+      const fanOut = await handle!.agentTool.execute("c-fan-out", {
+        code: `
+          const settled = await Promise.allSettled(
+            Array.from({ length: 80 }, () => tools.listChangedFiles({})),
+          );
+          return settled.filter((entry) => entry.status === "rejected").length;
+        `,
+      });
+      const fanOutText = fanOut.content[0];
+      expect(fanOutText?.type === "text" ? fanOutText.text : "").toContain("16");
+      expect(
+        warn.mock.calls.filter(([event]) => event === "codemode_nested_calls_limit_exceeded"),
+      ).toHaveLength(1);
 
       const big = await handle!.agentTool.execute("c-big", {
         code: `text("a".repeat(40_000));`,

@@ -10,6 +10,7 @@ import {
   type Model,
   type Models,
   type SimpleStreamOptions,
+  type Tool,
   type ToolCall,
   type Usage,
 } from "@earendil-works/pi-ai";
@@ -35,6 +36,12 @@ const EMPTY_USAGE: Usage = {
   cacheWrite: 0,
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const TEXT_ONLY_PLACEHOLDER_TOOL: Tool = {
+  name: "text_reply_only",
+  description: "Unavailable. Never call this tool. Answer with plain text.",
+  parameters: { type: "object", properties: {}, additionalProperties: false },
 };
 
 type ToolCallArgumentRunaway = {
@@ -255,6 +262,19 @@ function requestSystemText(context: Context): string {
   return "";
 }
 
+function declareAtLeastOneTool(context: Context): Context {
+  const { messages } = normalizeContext(context);
+  if (getCurrentTools(messages).length > 0) return context;
+  const [first, ...rest] = messages;
+  if (first?.role !== "system") return { messages, tools: [TEXT_ONLY_PLACEHOLDER_TOOL] };
+  return {
+    messages: [
+      { ...first, toolsAdded: [...(first.toolsAdded ?? []), TEXT_ONLY_PLACEHOLDER_TOOL] },
+      ...rest,
+    ],
+  };
+}
+
 export function createSessionStreamFn(
   models: Models,
   defaults: SessionStreamDefaults,
@@ -356,10 +376,11 @@ export function createSessionStreamFn(
       : runawayStop.signal;
     lastOptions = merged;
     try {
+      const request = declareAtLeastOneTool(context);
       return guardToolCallArguments({
-        stream: models.streamSimple(model, context, merged),
+        stream: models.streamSimple(model, request, merged),
         toolNames: new Set(
-          getCurrentTools(normalizeContext(context).messages).map((tool) => tool.name),
+          getCurrentTools(normalizeContext(request).messages).map((tool) => tool.name),
         ),
         stop: (error) => {
           runawayStop.abort(error);

@@ -13,6 +13,7 @@ import {
   DESCRIPTION_QUEUE,
   HEALTH_DB_PING_TIMEOUT_MS,
   isAnyReviewLens,
+  QUEUE_DIAGNOSTICS_DEAD_LETTER_CAUSE_LIMIT,
   QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD,
   QUEUE_DIAGNOSTICS_OLDEST_RUNNING_WARN_MS,
   QUEUE_DIAGNOSTICS_QUEUED_WARN_THRESHOLD,
@@ -188,6 +189,8 @@ export type DeadLetterDiagnostic = {
   readonly queue: string;
   readonly queued: number;
   readonly total: number;
+  readonly newestAt: string | null;
+  readonly causes: readonly { readonly cause: string | null; readonly jobs: number }[];
 };
 
 export type StaleQueuedWorkItem = {
@@ -234,6 +237,57 @@ async function laneStats(boss: DiagnosticsBoss, queue: string): Promise<QueueLan
   };
 }
 
+async function withDeadLetterCauses(
+  pool: Pick<Pool, "query">,
+  lanes: readonly QueueLaneDiagnostic[],
+): Promise<DeadLetterDiagnostic[]> {
+  const occupied = lanes.filter((lane) => lane.queued > 0).map((lane) => lane.queue);
+  const rows: { queue: string; cause: string | null; jobs: number; newest_at: Date }[] = [];
+  if (occupied.length > 0) {
+    try {
+      const result = await pool.query<(typeof rows)[number]>(
+        `SELECT queue, cause, jobs, newest_at
+           FROM (
+             SELECT j.name AS queue,
+                    f.cause,
+                    count(*)::int AS jobs,
+                    max(j.created_on) AS newest_at,
+                    row_number() OVER (PARTITION BY j.name ORDER BY max(j.created_on) DESC) AS rank
+               FROM pgboss.job j
+              CROSS JOIN LATERAL (SELECT COALESCE(j.source_output, j.output) AS output) o
+              CROSS JOIN LATERAL (
+                SELECT left(COALESCE(
+                  o.output->>'message', o.output->'value'->>'message', o.output->>'value'
+                ), 300) AS cause
+              ) f
+              WHERE j.name = ANY($1::text[]) AND j.state < 'active'
+              GROUP BY j.name, f.cause
+           ) ranked
+          WHERE rank <= $2::int
+          ORDER BY queue, rank`,
+        [occupied, QUEUE_DIAGNOSTICS_DEAD_LETTER_CAUSE_LIMIT],
+      );
+      rows.push(...result.rows);
+    } catch (error) {
+      const code = errorCode(error);
+      logWarn("agent_dead_letter_causes_failed", {
+        message: errorMessage(error),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    }
+  }
+  return lanes.map(({ queue, queued, total }) => {
+    const causes = rows.filter((row) => row.queue === queue);
+    return {
+      queue,
+      queued,
+      total,
+      newestAt: causes[0]?.newest_at.toISOString() ?? null,
+      causes: causes.map(({ cause, jobs }) => ({ cause, jobs })),
+    };
+  });
+}
+
 export async function collectQueueDiagnostics(params: {
   readonly boss: DiagnosticsBoss;
   readonly pool: Pick<Pool, "query">;
@@ -252,11 +306,8 @@ export async function collectQueueDiagnostics(params: {
 
   const [queues, deadLetters, dbStats] = await Promise.all([
     Promise.all(diagnosticQueues.map((queue) => laneStats(params.boss, queue))),
-    Promise.all(
-      dlqQueues.map(async (queue) => {
-        const lane = await laneStats(params.boss, queue);
-        return { queue, queued: lane.queued, total: lane.total };
-      }),
+    Promise.all(dlqQueues.map((queue) => laneStats(params.boss, queue))).then((lanes) =>
+      withDeadLetterCauses(params.pool, lanes),
     ),
     (async () => {
       try {
@@ -373,7 +424,10 @@ export async function collectQueueDiagnostics(params: {
   };
 }
 
-export function logQueueDiagnosticsReport(report: QueueDiagnosticsReport) {
+export function logQueueDiagnosticsReport(
+  report: QueueDiagnosticsReport,
+  reportedDeadLetters = new Map<string, string>(),
+) {
   if (report.dbError != null) {
     logWarn("agent_queue_diagnostics_degraded", {
       message: report.dbError.message,
@@ -424,11 +478,16 @@ export function logQueueDiagnosticsReport(report: QueueDiagnosticsReport) {
       total: dlq.total,
       at: report.at,
     });
-    if (dlq.queued > 0) {
+    const newestAt = dlq.newestAt ?? "";
+    const reportedAt = reportedDeadLetters.get(dlq.queue);
+    if (dlq.queued > 0 && (reportedAt === undefined || newestAt > reportedAt)) {
+      reportedDeadLetters.set(dlq.queue, newestAt);
       logWarn("agent_dead_letter_non_empty", {
         queue: dlq.queue,
         queued: dlq.queued,
         total: dlq.total,
+        newestAt: dlq.newestAt,
+        causes: dlq.causes,
         at: report.at,
       });
     }

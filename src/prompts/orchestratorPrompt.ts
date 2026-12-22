@@ -335,14 +335,17 @@ function renderInventoryGuidance(inventory: JudgmentInventory): string[] {
   ];
 }
 
-export function renderJudgmentRelationRetry(
-  specialist: SpecialistId,
-  overlapError: string,
-): string {
+export function renderJudgmentRetry(specialist: SpecialistId, overlapError: string | null): string {
   return [
     `Finish judging the ${specialist} specialist report by calling \`publish_thread\` now.`,
-    overlapError,
-    "Update each listed finding's `relation` (`continues`, `distinct_from`, or `uncertain`) and resubmit the full batch with `publish_thread`. Do not call workspace read tools.",
+    ...(overlapError == null
+      ? [
+          "That report has no accepted `publish_thread` call yet, so none of its findings can publish. Give every awaiting `candidateId` a disposition from the evidence already gathered, and reject a candidate as `unconfirmed_trigger` when that evidence does not confirm it. Do not call workspace read tools.",
+        ]
+      : [
+          overlapError,
+          "Update each listed finding's `relation` (`continues`, `distinct_from`, or `uncertain`) and resubmit the full batch with `publish_thread`. Do not call workspace read tools.",
+        ]),
   ].join("\n\n");
 }
 

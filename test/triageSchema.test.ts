@@ -133,7 +133,7 @@ describe("verification schema", () => {
         pushedShas: ["abcdef1"],
       }),
     ).toEqual([
-      "fixed verdict for 1 references an unknown commit",
+      "fixed verdict for 1 references an unknown commit; cite a pushed commit from the request, or use already-resolved",
       "dismissed verdict for 3 requires an authorized maintainer decision",
       "threadRootCommentId 2 is missing a verdict",
     ]);

@@ -500,8 +500,7 @@ export function workspaceGitFailureKind(error: unknown): WorkspaceGitFailureKind
     : "git";
 }
 
-function parseGitGrepOutput(stdout: string): GitGrepWorkspaceMatch[] {
-  const matches: GitGrepWorkspaceMatch[] = [];
+function appendGitGrepMatches(matches: GitGrepWorkspaceMatch[], stdout: string): void {
   let offset = 0;
   while (offset < stdout.length) {
     const pathEnd = stdout.indexOf("\0", offset);
@@ -516,7 +515,6 @@ function parseGitGrepOutput(stdout: string): GitGrepWorkspaceMatch[] {
     }
     offset = textEnd < 0 ? stdout.length : textEnd + 1;
   }
-  return matches;
 }
 
 export type ConcurrencyLimiter = <T>(run: () => Promise<T>) => Promise<T>;
@@ -608,7 +606,7 @@ export async function gitGrepWorkspace(
     );
     let chunkTruncated = false;
     if (isCleanExit(result)) {
-      matches.push(...parseGitGrepOutput(result.stdout.toString("utf8")));
+      appendGitGrepMatches(matches, result.stdout.toString("utf8"));
       outputBytes += result.stdout.length;
     } else if (
       result.exitCode === 1 &&
@@ -628,7 +626,7 @@ export async function gitGrepWorkspace(
       result.cleanup !== "failed" &&
       !result.stderrLimited
     ) {
-      matches.push(...parseGitGrepOutput(result.stdout.toString("utf8")));
+      appendGitGrepMatches(matches, result.stdout.toString("utf8"));
       outputBytes += result.stdout.length;
       chunkTruncated = true;
     } else {

@@ -21,6 +21,7 @@ vi.mock("../src/evlog.ts", () => ({
 import {
   listReviewThreadResolution,
   resolveReviewThread,
+  unresolveReviewThread,
   warnReviewThreadResolutionDegraded,
 } from "../src/github/reviewThreadResolution.ts";
 import { MAX_REVIEW_THREAD_PAGES } from "../src/settings/index.ts";
@@ -191,6 +192,26 @@ describe("review thread resolution", () => {
           Object.assign(new Error("Denied"), response, { status: 200 }),
         );
       await expect(resolveReviewThread("tok", "node-1")).rejects.toMatchObject({
+        code: "github.review_thread_resolution_denied",
+        context: { mutationAccepted: false, threadNodeId: "node-1" },
+        message: expect.stringMatching(/Contents write.*accept the updated permissions/),
+      });
+    },
+  );
+
+  it.each(["returned", "thrown"])(
+    "rejects structured HTTP-200 unresolution denial (%s)",
+    async (mode) => {
+      const response = {
+        data: { unresolveReviewThread: null },
+        errors: [{ type: "FORBIDDEN", path: ["unresolveReviewThread"], message: "Denied" }],
+      };
+      if (mode === "returned") mocks.graphql.mockResolvedValue(response);
+      else
+        mocks.graphql.mockRejectedValue(
+          Object.assign(new Error("Denied"), response, { status: 200 }),
+        );
+      await expect(unresolveReviewThread("tok", "node-1")).rejects.toMatchObject({
         code: "github.review_thread_resolution_denied",
         context: { mutationAccepted: false, threadNodeId: "node-1" },
       });
