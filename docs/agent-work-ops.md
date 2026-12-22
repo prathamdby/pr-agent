@@ -164,6 +164,24 @@ PostHog side. Those properties live on `posthog.ai_events`, not on the slim
 `events` properties. A generation whose choices have no `role` and `content`
 also renders as an empty conversation.
 
+## PostHog Logs
+
+A non-empty `POSTHOG_PROJECT_TOKEN` also sends the structured log lines of web
+and worker to PostHog Logs. The message is the same JSON line the host prints,
+plus `processRole` (`web` or `worker`), and each top-level field is a filterable
+attribute. `service.name` is `pr-agent`.
+
+A webhook or a job is one line, and what happened inside it is in `events`. The
+severity of the line does not reflect a warning or an error inside `events`, so
+search the message for the event name, for example `agent_work_failed`, instead
+of filtering by severity alone.
+
+Logs are missing when the token is empty, when `LOG_LEVEL` filters them, or
+during an outage. `log_shipping_dropped` on the host gives the reason: an HTTP
+error, a full buffer, or one line too large for a request.
+`log_shipping_recovered` carries `droppedEvents`, the number of lines PostHog
+does not have. Read those lines from the host log.
+
 Folded provider retries are one generation, not model latency. Unknown catalog
 prices are omitted, not sent as zero. `raw_stop_reason` of `refusal` means the
 provider's safety classifier declined the request. The session raises

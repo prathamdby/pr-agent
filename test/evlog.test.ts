@@ -2,10 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
 import { sanitizePostHogEvent, sanitizeTelemetryRecord } from "../src/security/redact.ts";
+import {
+  LOG_SHIPPING_MAX_REQUEST_BYTES,
+  LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS,
+} from "../src/settings/index.ts";
 import { APP_VERSION, readAppVersion } from "../src/version.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
@@ -526,5 +530,215 @@ describe("application version metadata", () => {
       properties: { detail: "ip 10.20.30.40" },
     });
     expect((rawEvent?.properties as Record<string, unknown>)?.detail).toBe("ip 10.20.30.40");
+  });
+});
+
+describe("PostHog log shipping", () => {
+  type LogRecord = {
+    readonly severityText: string;
+    readonly body: { readonly stringValue: string };
+  };
+  type LogsRequest = {
+    readonly resourceLogs: ReadonlyArray<{
+      readonly scopeLogs: ReadonlyArray<{ readonly logRecords: readonly LogRecord[] }>;
+    }>;
+  };
+  const shipTo = {
+    projectToken: "phc_test",
+    host: "https://posthog.example/",
+    processRole: "worker",
+  } as const;
+
+  const start = (options?: { readonly projectToken?: string }) => {
+    evlog.initEvlog("info", {
+      silent: false,
+      pretty: false,
+      redact: true,
+      shipTo: { ...shipTo, ...options },
+    });
+  };
+  const stubFetch = (respond: (request: { readonly attempt: number }) => Promise<Response>) => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      respond({ attempt: fetchMock.mock.calls.length }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  };
+  const bodyOf = (init: RequestInit) => (typeof init.body === "string" ? init.body : "");
+  const recordsIn = (init: RequestInit) =>
+    (JSON.parse(bodyOf(init)) as LogsRequest).resourceLogs
+      .flatMap((resource) => resource.scopeLogs)
+      .flatMap((scope) => scope.logRecords)
+      .map((record) => ({
+        severity: record.severityText,
+        line: JSON.parse(record.body.stringValue) as Record<string, unknown>,
+      }));
+  const localLines = (spy: { readonly mock: { readonly calls: unknown[][] } }) =>
+    spy.mock.calls.map((call) => JSON.parse(String(call[0])) as Record<string, unknown>);
+
+  let info: ReturnType<typeof vi.spyOn>;
+  let warn: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    evlog.initEvlog("error", { silent: true, suppressDrainWarning: true });
+  });
+
+  it("ships redacted global lines and operation events, and nothing without a token", async () => {
+    const fetchMock = stubFetch(async () => new Response("{}"));
+    start();
+
+    evlog.logWarn("queue_failed", { password: "opaque-password", contact: "dev@example.com" });
+    await expect(
+      evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
+        evlog.logInfo("review_started", { workItemId: "work-1" });
+        throw new Error(`push failed with Bearer ${TOKEN}`);
+      }),
+    ).rejects.toThrow("push failed");
+    await evlog.flushShippedLogs();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("https://posthog.example/i/v1/logs");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer phc_test" });
+    expect(bodyOf(init)).not.toMatch(/opaque-password|dev@example\.com|ghp_/);
+    expect(recordsIn(init)).toMatchObject([
+      {
+        severity: "WARN",
+        line: { event: "queue_failed", processRole: "worker", service: "pr-agent" },
+      },
+      {
+        severity: "ERROR",
+        line: {
+          method: "JOB",
+          path: "/review",
+          processRole: "worker",
+          events: [{ event: "review_started", workItemId: "work-1" }],
+        },
+      },
+    ]);
+
+    fetchMock.mockClear();
+    start({ projectToken: "  " });
+    evlog.logWarn("queue_failed");
+    await evlog.flushShippedLogs();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("splits batches by size and reports a line too large to send", async () => {
+    const fetchMock = stubFetch(async () => new Response("{}"));
+    start();
+    const quoted = '"'.repeat(LOG_SHIPPING_MAX_REQUEST_BYTES / 20);
+
+    for (const id of [1, 2, 3, 4]) evlog.logInfo("large", { id, quoted });
+    evlog.logInfo("oversized", { text: "x".repeat(LOG_SHIPPING_MAX_REQUEST_BYTES) });
+    evlog.logInfo("after", { id: 5 });
+    await evlog.flushShippedLogs();
+    await evlog.flushShippedLogs();
+
+    const requests = fetchMock.mock.calls.map(([, init]) => init);
+    expect(requests.length).toBeGreaterThan(1);
+    for (const init of requests) {
+      expect(Buffer.byteLength(bodyOf(init))).toBeLessThanOrEqual(LOG_SHIPPING_MAX_REQUEST_BYTES);
+    }
+    const shipped = requests.flatMap(recordsIn).map(({ line }) => line);
+    expect(shipped.flatMap((line) => (typeof line.id === "number" ? [line.id] : []))).toEqual([
+      1, 2, 3, 4, 5,
+    ]);
+    expect(shipped).toContainEqual(
+      expect.objectContaining({ event: "log_shipping_recovered", droppedEvents: 1 }),
+    );
+    expect(localLines(warn)).toMatchObject([
+      { event: "log_shipping_dropped", message: "log line exceeds the request size limit" },
+    ]);
+  });
+
+  it("retries only what a partly delivered batch still owes", async () => {
+    vi.useFakeTimers();
+    const fetchMock = stubFetch(async ({ attempt }) =>
+      attempt === 2 ? new Response("busy", { status: 503 }) : new Response("{}"),
+    );
+    start();
+    const quoted = '"'.repeat(LOG_SHIPPING_MAX_REQUEST_BYTES / 10);
+
+    for (const id of [1, 2, 3]) evlog.logInfo("large", { id, quoted });
+    const flushed = evlog.flushShippedLogs();
+    await vi.advanceTimersByTimeAsync(LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS);
+    await flushed;
+
+    expect(
+      fetchMock.mock.calls.map(([, init]) => recordsIn(init).map(({ line }) => line.id)),
+    ).toEqual([[1], [2], [2], [3]]);
+    expect(localLines(warn)).toEqual([]);
+  });
+
+  it("warns once per outage, then ships the number of lines it lost", async () => {
+    vi.useFakeTimers();
+    let online = false;
+    const fetchMock = stubFetch(async () =>
+      online ? new Response("{}") : new Response(`denied ${TOKEN}`, { status: 503 }),
+    );
+    start();
+
+    for (const id of [1, 2, 3]) evlog.logInfo("lost", { id });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(localLines(warn)).toHaveLength(1);
+    expect(localLines(warn)[0]).toMatchObject({ event: "log_shipping_dropped" });
+    expect(String(localLines(warn)[0]?.message)).toContain("503");
+    expect(JSON.stringify(localLines(warn))).not.toContain(TOKEN);
+    const callsWhileOffline = fetchMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetchMock).toHaveBeenCalledTimes(callsWhileOffline);
+
+    online = true;
+    evlog.logInfo("back", { id: 4 });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const shipped = fetchMock.mock.calls
+      .slice(callsWhileOffline)
+      .flatMap(([, init]) => recordsIn(init))
+      .map(({ line }) => line);
+    expect(shipped).toMatchObject([
+      { event: "back", id: 4 },
+      { event: "log_shipping_recovered", droppedEvents: 4 },
+    ]);
+    expect(localLines(info).map((line) => line.event)).toEqual([
+      "lost",
+      "lost",
+      "lost",
+      "back",
+      "log_shipping_recovered",
+    ]);
+  });
+
+  it("stops waiting for a hung endpoint at the shutdown limit", async () => {
+    vi.useFakeTimers();
+    stubFetch(() => new Promise<Response>(() => {}));
+    start();
+
+    evlog.logInfo("shutdown");
+    evlog.logInfo("closed");
+    let settled = false;
+    const flushed = evlog.flushShippedLogs().then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(LOG_SHIPPING_SHUTDOWN_TIMEOUT_MS - 1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushed;
+
+    expect(localLines(warn)).toMatchObject([
+      { event: "log_shipping_shutdown_incomplete", unsentEvents: 2 },
+    ]);
   });
 });
