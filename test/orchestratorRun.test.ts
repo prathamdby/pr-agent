@@ -2824,6 +2824,21 @@ describe("runOrchestratedPrReview", () => {
     }
   });
 
+  it("keeps progress ticks when publication is only planned", async () => {
+    const run = runOrchestratedPrReview({
+      ...params(),
+      recordPublishStep: coordinatedRecordPublishStep(),
+      publicationMode: "plan",
+    });
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+
+    await run;
+
+    expect(testState.ticks.map((tick) => tick.progressRevision)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
   it("records the lane that never publishes as unjudged while the other lane publishes", async () => {
     testState.holdJudgments = true;
     testState.judgmentSkipSources.add("security");

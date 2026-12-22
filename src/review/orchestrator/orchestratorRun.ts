@@ -745,24 +745,23 @@ export async function runOrchestratedPrReview(
     };
   };
   const coordination = params.recordPublishStep?.summaryCommentCoordination;
-  const tickBase: ProgressTickBase | null =
-    !planOnly && coordination
-      ? {
-          pool: coordination.pool,
-          workItemId: coordination.workItemId,
-          resourceKey: coordination.resourceKey,
-          owner: params.owner,
-          repo: params.repo,
-          prNumber: params.prNumber,
-          mode: reviewMode,
-          headSha: params.headSha,
-          source: params.reviewSource ?? "auto",
-          prSurface: setup.prSurface,
-          hintCommentId: params.progressCommentIdHint,
-          installationId: params.sessionContext?.installationId,
-          boss: params.boss,
-        }
-      : null;
+  const tickBase: ProgressTickBase | null = coordination
+    ? {
+        pool: coordination.pool,
+        workItemId: coordination.workItemId,
+        resourceKey: coordination.resourceKey,
+        owner: params.owner,
+        repo: params.repo,
+        prNumber: params.prNumber,
+        mode: reviewMode,
+        headSha: params.headSha,
+        source: params.reviewSource ?? "auto",
+        prSurface: setup.prSurface,
+        hintCommentId: params.progressCommentIdHint,
+        installationId: params.sessionContext?.installationId,
+        boss: params.boss,
+      }
+    : null;
   const tickQueue = createProgressTickQueue(tickBase);
   const resolveProgressCommentUrl = async (): Promise<string | undefined> => {
     await tickQueue.drain();
