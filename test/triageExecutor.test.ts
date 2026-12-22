@@ -95,6 +95,14 @@ const mocks = vi.hoisted(() => ({
   shouldSkipWork: vi.fn(),
 }));
 
+vi.mock("../src/db/postgres.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/db/postgres.ts")>()),
+  inTransaction: async (
+    client: import("pg").PoolClient,
+    fn: (client: import("pg").PoolClient) => Promise<unknown>,
+  ): Promise<unknown> => fn(client),
+}));
+
 vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/github/appAuth.ts")>()),
   getAppBotIdentity: mocks.getAppBotIdentity,

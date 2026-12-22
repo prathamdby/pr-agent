@@ -1,7 +1,7 @@
 import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
 import { createPublishContext, operationIntentMarker } from "../publishOnce.ts";
-import type { Pool, PoolClient } from "pg";
+import type { Pool } from "pg";
 import * as v from "valibot";
 
 import {
@@ -711,11 +711,6 @@ async function runPhasedTriage(params: {
     inventory: params.inventory,
   });
   const fence = fenceForEpoch(params.leaseEpoch);
-  const transact =
-    typeof params.pool.connect === "function"
-      ? undefined
-      : async <R>(fn: (client: PoolClient) => Promise<R>) =>
-          fn(params.pool as unknown as PoolClient);
   const preview = params.mode === "preview";
 
   const openCheckoutContext = async () => {
@@ -741,7 +736,6 @@ async function runPhasedTriage(params: {
     fence,
     maxPublicationAttempts: maxAttempts(params.cfg),
     redact: sanitizeTriageCanonicalOutput,
-    ...(transact != null ? { transact } : {}),
     decode: (raw) => decodeTriageCanonicalOutput(raw, params.mode, params.inventory),
     checkFreshness: async () => {
       await ensureTriageNotCancelled(params.env);
