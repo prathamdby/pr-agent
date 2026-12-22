@@ -345,7 +345,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run check:code`                                          | `typecheck` + `lint` + `fmt:check`                                                                                                   |
 | `npm run check:prod-deps`                                     | Clean installed backend production graph guard                                                                                       |
 | `npm run check`                                               | `check:prod-deps`, `check:code`, `check:guards`, `check:site`, `fuzz:ci`, `test`, and `build`                                        |
-| `npm run check:guards`                                        | Guard ledger, static baseline, domain guards, agent context, and `check:spock`                                                       |
+| `npm run check:guards`                                        | Guard ledger, static baseline, domain guards, agent context, `check:spock`, and `gen-surfaces.mjs --check`                           |
 | `npm run fuzz:ci`                                             | Deterministic Tear + Spock fuzzing (`--runs 20 --seed 2026`)                                                                         |
 | `npm run check:commit-messages`                               | Lint PR commits against /commit conventional rules (`--base`, `--head`)                                                              |
 | `npm run test`                                                | Vitest unit suite (`test/**/*.test.ts` except `test/integration/**`)                                                                 |
@@ -357,6 +357,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run check:site`                                          | Site check, lint, format check, production build, Bun tests, and design guard                                                        |
 | `npm run check:site-design`                                   | Landing site design-system check against `scripts/baselines/site-design-baseline.json`                                               |
 | `npm run site:generate-og`                                    | Generate landing OG assets                                                                                                           |
+| `npm run gen:surfaces`                                        | Regenerate `.env.example`, `docs/configuration.md` tables, and `docs/features.md` table from `scripts/surfaceRegistry.ts`            |
 | `npm run gen:migration`                                       | Mint `migrations/NNN_<slug>.sql`. Refuses gaps, collisions, and duplicate slugs                                                      |
 | `npm run release:dry-run`                                     | Preview the next automated release version and changelog locally without modifying files                                             |
 
