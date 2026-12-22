@@ -131,7 +131,7 @@ const invalidBriefs = [
   ],
   [
     "oversized risk reason",
-    { ...validBrief(), riskAreas: [{ ...validRiskArea(), reason: "x".repeat(501) }] },
+    { ...validBrief(), riskAreas: [{ ...validRiskArea(), reason: "x".repeat(1001) }] },
   ],
   ["oversized fileMap", { ...validBrief(), fileMap: "x".repeat(6001) }],
   [
@@ -165,6 +165,14 @@ const invalidBriefs = [
 ] satisfies readonly (readonly [string, ReturnType<typeof validBrief>])[];
 
 describe("specialistBriefSchema", () => {
+  it("states each text limit in the parameters the model reads", () => {
+    const { piTool } = buildSpecialistBriefTool(createOrchestratorPhaseRef("recon"));
+    const parameters = JSON.stringify(piTool.parameters);
+    for (const cap of [200, 300, 1000, 1500, 2000, 6000]) {
+      expect(parameters).toContain(`At most ${cap} characters.`);
+    }
+  });
+
   it.each(invalidBriefs)("rejects %s", (_name, input) => {
     expect(v.safeParse(specialistBriefSchema, input).success).toBe(false);
   });
@@ -250,7 +258,7 @@ describe("specialistBriefSchema", () => {
     const cappedRisk = {
       area: "x".repeat(200),
       files: Array.from({ length: 20 }, (_, index) => `src/file-${index}.ts`),
-      reason: "x".repeat(500),
+      reason: "x".repeat(1000),
     };
 
     expect(

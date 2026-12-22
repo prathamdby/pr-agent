@@ -17,7 +17,9 @@ const evidenceField = v.pipe(
   v.string(),
   v.minLength(1),
   v.maxLength(TRIAGE_VERDICT_EVIDENCE_MAX_CHARS),
-  v.description("What in the current code supports this verdict, with file and line."),
+  v.description(
+    `What in the current code supports this verdict, with file and line. At most ${TRIAGE_VERDICT_EVIDENCE_MAX_CHARS} characters.`,
+  ),
 );
 
 const TriageVerdictSchema = v.variant("verdict", [
@@ -52,7 +54,9 @@ const TriageVerdictSchema = v.variant("verdict", [
       v.string(),
       v.minLength(1),
       v.maxLength(TRIAGE_SKIP_REASON_MAX_CHARS),
-      v.description("Why the finding was left open."),
+      v.description(
+        `Why the finding was left open. At most ${TRIAGE_SKIP_REASON_MAX_CHARS} characters.`,
+      ),
     ),
   }),
   v.object({
@@ -174,7 +178,9 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
       verdict.verdict === "fixed" &&
       !pushed.some((full) => full.startsWith(verdict.commitSha.toLowerCase()))
     ) {
-      issues.push(`fixed verdict for ${verdict.threadRootCommentId} references an unknown commit`);
+      issues.push(
+        `fixed verdict for ${verdict.threadRootCommentId} references an unknown commit; cite a pushed commit from the request, or use already-resolved`,
+      );
     }
     if (verdict.verdict === "dismissed" && !item.hasAuthorizedMaintainerDecision) {
       issues.push(

@@ -62,21 +62,23 @@ export const reviewFindingEntries = {
     v.string(),
     v.minLength(1),
     v.maxLength(REVIEW_FINDING_TITLE_MAX_CHARS),
-    v.description("One-line statement of the defect."),
+    v.description(
+      `One-line statement of the defect. At most ${REVIEW_FINDING_TITLE_MAX_CHARS} characters.`,
+    ),
   ),
   detail: v.pipe(
     v.string(),
     v.minLength(1),
     v.maxLength(REVIEW_FINDING_DETAIL_MAX_CHARS),
     v.description(
-      "Two or three short sentences stating the trigger, the observable consequence, the proving line, the broken rule or invariant, and any unconfirmed step, without restating the diff or fixPrompt.",
+      `Two or three short sentences stating the trigger, the observable consequence, the proving line, the broken rule or invariant, and any unconfirmed step, without restating the diff or fixPrompt. At most ${REVIEW_FINDING_DETAIL_MAX_CHARS} characters.`,
     ),
   ),
   fixPrompt: v.pipe(
     v.string(),
     v.maxLength(REVIEW_FINDING_FIX_PROMPT_MAX_CHARS),
     v.description(
-      "One or two standalone sentences naming the defect and the fix direction, without a file or line header.",
+      `One or two standalone sentences naming the defect and the fix direction, without a file or line header. At most ${REVIEW_FINDING_FIX_PROMPT_MAX_CHARS} characters.`,
     ),
   ),
   suggestedCode: v.optional(
@@ -84,7 +86,7 @@ export const reviewFindingEntries = {
       v.string(),
       v.maxLength(REVIEW_FINDING_SUGGESTED_CODE_MAX_CHARS),
       v.description(
-        "Exact replacement for startLine..endLine. Omit when the fix touches other lines.",
+        `Exact replacement for startLine..endLine. Omit when the fix touches other lines. At most ${REVIEW_FINDING_SUGGESTED_CODE_MAX_CHARS} characters.`,
       ),
     ),
   ),
