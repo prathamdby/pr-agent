@@ -824,7 +824,6 @@ export async function reconcileLostRunningWork(params: {
     logWarn("lost_running_work_open_check_list_failed", {
       message: errorMessage(error),
     });
-    return;
   }
 
   for (const item of extra) {

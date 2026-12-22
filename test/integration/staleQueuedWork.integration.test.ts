@@ -347,6 +347,39 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     },
   );
 
+  it("sweeps stranded verdicts when the open-check listing fails", async () => {
+    const { id, resourceKey } = await insertAgedQueuedWork();
+    await pool.query(
+      "UPDATE agent_work_items SET status = 'failed', completed_at = now() WHERE id = $1",
+      [id],
+    );
+    await pool.query(
+      `INSERT INTO verdict_projections (
+         work_item_id, projection_kind, resource_key, review_lens, head_sha, payload_hash, payload
+       ) VALUES ($1, 'review_verdict', $2, 'review', 'h', $3, '{}'::jsonb)`,
+      [id, resourceKey, "a".repeat(64)],
+    );
+    const query = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(pool, "query")
+      .mockImplementation((...args: unknown[]) =>
+        String(args[0]).includes("CROSS JOIN LATERAL")
+          ? Promise.reject(new Error("open check listing failed"))
+          : query(...args),
+      );
+
+    await reconcileLostRunningWork({ cfg: makeTestConfig(), pool, items: [] });
+
+    spy.mockRestore();
+    expect(
+      (
+        await pool.query("SELECT verdict_status FROM verdict_projections WHERE work_item_id = $1", [
+          id,
+        ])
+      ).rows,
+    ).toEqual([{ verdict_status: "superseded" }]);
+  });
+
   it("does not flag a queued review that still has an intake job waiting", async () => {
     const { id } = await insertAgedQueuedWork();
     const jobId = await boss.send(
