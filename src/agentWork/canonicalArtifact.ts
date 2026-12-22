@@ -88,20 +88,31 @@ export type DecodeCanonicalArtifactFailureReason =
   | "decode_failed";
 
 export type DecodeCanonicalArtifactResult<TOutput extends Record<string, unknown>> =
-  | { readonly ok: true; readonly output: TOutput; readonly row: WorkOutputArtifactRow }
+  | {
+      readonly ok: true;
+      readonly output: TOutput;
+      readonly row: WorkOutputArtifactRow;
+      readonly legacyFingerprintMatched: boolean;
+    }
   | { readonly ok: false; readonly reason: DecodeCanonicalArtifactFailureReason };
 
 export function decodeCanonicalArtifact<TOutput extends Record<string, unknown>>(params: {
   readonly row: WorkOutputArtifactRow;
   readonly expectedHeadSha: string;
   readonly expectedInputFingerprint: string;
+  readonly compatibleInputFingerprints?: readonly string[];
   readonly decode: (raw: unknown) => TOutput | null;
 }): DecodeCanonicalArtifactResult<TOutput> {
-  const { row, expectedHeadSha, expectedInputFingerprint, decode } = params;
+  const { row, expectedHeadSha, expectedInputFingerprint, compatibleInputFingerprints, decode } =
+    params;
   if (row.headSha !== expectedHeadSha) {
     return { ok: false, reason: "stale_head" };
   }
-  if (row.inputFingerprint !== expectedInputFingerprint) {
+  const exactFingerprintMatch = row.inputFingerprint === expectedInputFingerprint;
+  const legacyFingerprintMatched =
+    !exactFingerprintMatch &&
+    (compatibleInputFingerprints?.includes(row.inputFingerprint) ?? false);
+  if (!exactFingerprintMatch && !legacyFingerprintMatched) {
     return { ok: false, reason: "fingerprint_mismatch" };
   }
   if (sha256Hex(row.envelope) !== row.payloadHash) {
@@ -125,7 +136,7 @@ export function decodeCanonicalArtifact<TOutput extends Record<string, unknown>>
   try {
     const decoded = decode(parsed);
     if (decoded == null) return { ok: false, reason: "decode_failed" };
-    return { ok: true, output: decoded, row };
+    return { ok: true, output: decoded, row, legacyFingerprintMatched };
   } catch (error) {
     logWarn("work_output_artifact_decode_failed", {
       workItemId: row.workItemId,

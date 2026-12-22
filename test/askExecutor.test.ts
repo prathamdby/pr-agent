@@ -99,6 +99,7 @@ vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOrigina
     saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
     getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
     deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+    incrementWorkOutputArtifactAttempt: vi.fn().mockResolvedValue(1),
   };
 });
 vi.mock("../src/agentWork/askQuota.ts", async (importOriginal) => ({
@@ -109,6 +110,11 @@ vi.mock("../src/agentWork/askQuota.ts", async (importOriginal) => ({
 
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
+import * as artifactRepo from "../src/agentWork/workOutputArtifactRepository.ts";
+import {
+  canonicalInputFingerprint,
+  encodeCanonicalArtifact,
+} from "../src/agentWork/canonicalArtifact.ts";
 
 let runExecution: () => Promise<unknown>;
 function configureExecution(
@@ -122,7 +128,31 @@ function configureExecution(
 }
 
 const cfg = makeTestConfig({ models: { model: "test" } });
-const pool = {} as Pool;
+const heldAdvisoryLocks = new Set<string>();
+const pool = {
+  options: { max: 10 },
+  query: async (sql: string) =>
+    sql.includes("FROM agent_work_items")
+      ? { rows: [{ status: "running", cancel_requested_at: null }], rowCount: 1 }
+      : { rows: [], rowCount: 0 },
+  connect: async () => ({
+    query: async (sql: string, params?: readonly unknown[]) => {
+      if (sql.includes("pg_try_advisory_lock")) {
+        const key = typeof params?.[0] === "string" ? params[0] : "";
+        if (heldAdvisoryLocks.has(key)) return { rows: [{ locked: false }], rowCount: 1 };
+        heldAdvisoryLocks.add(key);
+        return { rows: [{ locked: true }], rowCount: 1 };
+      }
+      if (sql.includes("pg_advisory_unlock")) {
+        const key = typeof params?.[0] === "string" ? params[0] : "";
+        const had = heldAdvisoryLocks.delete(key);
+        return { rows: [{ unlocked: had }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => undefined,
+  }),
+} as unknown as Pool;
 const boss = {} as PgBoss;
 
 function askItem() {
@@ -863,5 +893,319 @@ describe("ask work definition", () => {
     expect(listConversationComments).not.toHaveBeenCalled();
     expect(mocks.withPrRepositoryView).not.toHaveBeenCalled();
     expect(mocks.runAskRun).not.toHaveBeenCalled();
+  });
+
+  it("replays a recovered canonical ask artifact without consuming beginAttempt", async () => {
+    const item = askItem();
+    const savedEncoded = encodeCanonicalArtifact({
+      payload: { answer: "Recovered answer from durable artifact.", executionGeneration: "gen-1" },
+    });
+    if (!savedEncoded.ok) throw new Error("expected ask artifact encoding to succeed");
+    const fp = canonicalInputFingerprint({
+      workItemId: item.id,
+      headSha: "head",
+      commentId: item.payload.commentId,
+      replyTarget: item.payload.replyTarget,
+    });
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "ask_reply",
+      headSha: "head",
+      inputFingerprint: fp,
+      envelope: savedEncoded.envelope,
+      payloadHash: savedEncoded.payloadHash,
+      encodedBytes: savedEncoded.encodedBytes,
+      leaseEpoch: null,
+      attemptCount: 1,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockResolvedValueOnce(2);
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+
+    const result = await createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).ask.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: fakeDurablePrSurface(),
+        headSha: "head",
+        leaseEpoch: null,
+        job: makeDurableJobMetadata(),
+        beginAttempt,
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "ask", outcome: "published" },
+    });
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(mocks.runAskRun).not.toHaveBeenCalled();
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+    const operationKey = askReplyOperationKey(item.resourceKey, item.payload.commentId);
+    const intent = await publishStoreState.store.getOperationIntent(pool, item.id, operationKey);
+    expect(intent?.detail.executionGeneration).toBe("gen-1");
+  });
+
+  it("serializes concurrent ask publications so only one reply is posted", async () => {
+    const item = askItem();
+    const baseSurface = fakeDurablePrSurface();
+    let releaseFirstReply: (() => void) | undefined;
+    const firstReplyEntered = new Promise<void>((resolve) => {
+      releaseFirstReply = resolve;
+    });
+    let allowFirstReplyFinish: (() => void) | undefined;
+    const firstReplyGate = new Promise<void>((resolve) => {
+      allowFirstReplyFinish = resolve;
+    });
+    let replyCalls = 0;
+    const slowSurface = {
+      ...baseSurface,
+      replyAt: async (target: Parameters<typeof baseSurface.replyAt>[0], body: string) => {
+        replyCalls += 1;
+        if (replyCalls === 1) {
+          releaseFirstReply?.();
+          await firstReplyGate;
+        }
+        return baseSurface.replyAt(target, body);
+      },
+    };
+    let completedWritten = false;
+    mocks.completed.mockImplementation(async () => (completedWritten ? { commentId: 101 } : null));
+    mocks.write.mockImplementation(async () => {
+      completedWritten = true;
+    });
+
+    const spec = createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).ask;
+
+    const first = spec.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: slowSurface,
+        headSha: "head",
+        leaseEpoch: null,
+        executionId: "gen-first",
+        job: makeDurableJobMetadata(),
+        beginAttempt: async () => mockWorkClaim(),
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    await firstReplyEntered;
+
+    const second = spec.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: slowSurface,
+        headSha: "head",
+        leaseEpoch: null,
+        executionId: "gen-second",
+        job: makeDurableJobMetadata(),
+        beginAttempt: async () => mockWorkClaim(),
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    allowFirstReplyFinish?.();
+    await Promise.all([first, second]);
+
+    expect(replyCalls).toBe(1);
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+  });
+
+  it("replays a legacy pre-upgrade ask artifact without rerunning the model", async () => {
+    const item = askItem();
+    const legacyEnvelope = JSON.stringify({ answer: "Legacy saved answer." });
+    const inputParts = {
+      workItemId: item.id,
+      headSha: "head",
+      commentId: item.payload.commentId,
+      replyTarget: item.payload.replyTarget,
+    };
+    const legacyFp = artifactRepo.workOutputInputFingerprint(inputParts);
+    const canonicalFp = canonicalInputFingerprint(inputParts);
+    expect(legacyFp).not.toBe(canonicalFp);
+
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "ask_reply",
+      headSha: "head",
+      inputFingerprint: legacyFp,
+      envelope: legacyEnvelope,
+      payloadHash: artifactRepo.sha256Hex(legacyEnvelope),
+      encodedBytes: Buffer.byteLength(legacyEnvelope, "utf8"),
+      leaseEpoch: null,
+      attemptCount: cfg.queue.retryLimit + 1,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockResolvedValueOnce(1);
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+
+    const result = await createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).ask.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: fakeDurablePrSurface(),
+        headSha: "head",
+        leaseEpoch: null,
+        job: makeDurableJobMetadata(),
+        beginAttempt,
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "ask", outcome: "published" },
+    });
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(mocks.runAskRun).not.toHaveBeenCalled();
+    expect(artifactRepo.saveWorkOutputArtifact).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        workItemId: item.id,
+        artifactKind: "ask_reply",
+        inputFingerprint: canonicalFp,
+        attemptCount: 0,
+      }),
+    );
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+  });
+
+  it("aborts ask artifact replay before charging publication attempts when signal is aborted", async () => {
+    const item = askItem();
+    const savedEncoded = encodeCanonicalArtifact({
+      payload: { answer: "Recovered answer.", executionGeneration: "gen-abort" },
+    });
+    if (!savedEncoded.ok) throw new Error("expected ask artifact encoding to succeed");
+    const fp = canonicalInputFingerprint({
+      workItemId: item.id,
+      headSha: "head",
+      commentId: item.payload.commentId,
+      replyTarget: item.payload.replyTarget,
+    });
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "ask_reply",
+      headSha: "head",
+      inputFingerprint: fp,
+      envelope: savedEncoded.envelope,
+      payloadHash: savedEncoded.payloadHash,
+      encodedBytes: savedEncoded.encodedBytes,
+      leaseEpoch: null,
+      attemptCount: 1,
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      createWorkDefinitions({
+        cfg,
+        pool,
+        boss,
+        installationSurface: openInstallationSurface(),
+      }).ask.execute(
+        item,
+        createDurableExecutionContext({
+          pool,
+          item,
+          prSurface: fakeDurablePrSurface(),
+          headSha: "head",
+          leaseEpoch: null,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: controller.signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "agent_work.execution_aborted" });
+
+    expect(artifactRepo.incrementWorkOutputArtifactAttempt).not.toHaveBeenCalled();
+    expect(artifactRepo.deleteWorkOutputArtifact).not.toHaveBeenCalled();
+    expect(durablePrSurfaceControls().replies).toHaveLength(0);
+  });
+
+  it("aborts ask artifact replay after acquiring the publication lock when signal aborts during wait", async () => {
+    const item = askItem();
+    const savedEncoded = encodeCanonicalArtifact({
+      payload: { answer: "Recovered answer.", executionGeneration: "gen-wait-abort" },
+    });
+    if (!savedEncoded.ok) throw new Error("expected ask artifact encoding to succeed");
+    const fp = canonicalInputFingerprint({
+      workItemId: item.id,
+      headSha: "head",
+      commentId: item.payload.commentId,
+      replyTarget: item.payload.replyTarget,
+    });
+    const controller = new AbortController();
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "ask_reply",
+      headSha: "head",
+      inputFingerprint: fp,
+      envelope: savedEncoded.envelope,
+      payloadHash: savedEncoded.payloadHash,
+      encodedBytes: savedEncoded.encodedBytes,
+      leaseEpoch: null,
+      attemptCount: 0,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockImplementationOnce(async () => {
+      controller.abort();
+      return 1;
+    });
+
+    await expect(
+      createWorkDefinitions({
+        cfg,
+        pool,
+        boss,
+        installationSurface: openInstallationSurface(),
+      }).ask.execute(
+        item,
+        createDurableExecutionContext({
+          pool,
+          item,
+          prSurface: fakeDurablePrSurface(),
+          headSha: "head",
+          leaseEpoch: null,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: controller.signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "agent_work.execution_aborted" });
+
+    expect(artifactRepo.deleteWorkOutputArtifact).not.toHaveBeenCalled();
+    expect(durablePrSurfaceControls().replies).toHaveLength(0);
   });
 });

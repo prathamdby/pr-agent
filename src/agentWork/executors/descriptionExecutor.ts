@@ -37,7 +37,10 @@ import { recoverMarkedConversationReply } from "../../github/prSurfaceMutation.t
 import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
 import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../settings/index.ts";
-import { runSaveThenPublish, workOutputInputFingerprint } from "../saveThenPublish.ts";
+import { canonicalInputFingerprint } from "../canonicalArtifact.ts";
+import { runPhasedExecutor } from "../executorKernel.ts";
+import { maxAttempts } from "../retryPolicy.ts";
+import { workOutputInputFingerprint } from "../saveThenPublish.ts";
 import { fenceForEpoch } from "../writeFence.ts";
 
 const descriptionArtifactSchema = v.strictObject({
@@ -117,12 +120,14 @@ export function createDescriptionWorkExecution({
       const publication = publicationFor(item, env.leaseEpoch);
       const fence = fenceForEpoch(env.leaseEpoch);
 
-      const inputFingerprint = workOutputInputFingerprint({
+      const inputFingerprintParts = {
         workItemId: item.id,
         headSha,
         source: payload.source,
         userSupplement: payload.userSupplement ?? null,
-      });
+      };
+      const inputFingerprint = canonicalInputFingerprint(inputFingerprintParts);
+      const legacyInputFingerprint = workOutputInputFingerprint(inputFingerprintParts);
 
       const recordPublishStep = (detail?: Record<string, unknown>) =>
         publication.record({ step: "pr_body", ...(detail === undefined ? {} : { detail }) });
@@ -133,14 +138,15 @@ export function createDescriptionWorkExecution({
         leaseEpoch: env.leaseEpoch,
       };
 
-      return runSaveThenPublish<SavedDescriptionArtifact, DurableExecutionResult>({
-        client: pool,
+      return runPhasedExecutor<SavedDescriptionArtifact, DurableExecutionResult>({
+        pool,
         workItemId: item.id,
         artifactKind: "description_payload",
         headSha,
         inputFingerprint,
+        compatibleInputFingerprints: [legacyInputFingerprint],
         fence,
-        attemptCount: env.claim?.attemptCount ?? item.attemptCount,
+        maxPublicationAttempts: maxAttempts(cfg),
         decode: (raw) => {
           const parsed = v.safeParse(descriptionArtifactSchema, raw);
           if (!parsed.success) return null;
@@ -295,8 +301,7 @@ export function createDescriptionWorkExecution({
               return { kind: "short_circuit" as const, result: { kind: "completed" } };
             },
           ),
-        publish: async (artifact, meta) => {
-          if (meta.fromArtifact) await env.beginAttempt();
+        project: async (artifact) => {
           await publishDescriptionPayload({
             cfg,
             prSurface,

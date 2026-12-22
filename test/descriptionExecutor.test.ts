@@ -99,6 +99,7 @@ vi.mock("../src/agentWork/workOutputArtifactRepository.ts", async (importOrigina
     saveWorkOutputArtifact: vi.fn().mockResolvedValue(null),
     getWorkOutputArtifact: vi.fn().mockResolvedValue(null),
     deleteWorkOutputArtifact: vi.fn().mockResolvedValue(false),
+    incrementWorkOutputArtifactAttempt: vi.fn().mockResolvedValue(1),
   };
 });
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
@@ -107,6 +108,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
     ...actual,
     isPrActorLeaseHeld: vi.fn().mockResolvedValue(true),
     assertPrActorLeaseHeld: vi.fn().mockResolvedValue(undefined),
+    lockPrActorLeaseForUpdate: vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -122,6 +124,11 @@ vi.mock("../src/github/appAuth.ts", () => ({
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import * as prActorLease from "../src/agentWork/prActorLease.ts";
+import * as artifactRepo from "../src/agentWork/workOutputArtifactRepository.ts";
+import {
+  canonicalInputFingerprint,
+  encodeCanonicalArtifact,
+} from "../src/agentWork/canonicalArtifact.ts";
 import { AppError } from "../src/errors/appError.ts";
 
 let runExecution: () => Promise<unknown>;
@@ -136,7 +143,13 @@ function configureExecution(
 }
 
 const cfg = makeTestConfig({ models: { model: "test" } });
-const pool = {} as Pool;
+const pool = {
+  options: { max: 10 },
+  connect: async () => ({
+    query: async () => ({ rows: [], rowCount: 0 }),
+    release: () => undefined,
+  }),
+} as unknown as Pool;
 const boss = {} as PgBoss;
 
 function descriptionItem(source: "slash" | "auto" = "slash") {
@@ -181,7 +194,9 @@ describe("description work definition", () => {
     vi.clearAllMocks();
     publishStoreState.store = createFakePublishStore();
     publicationWrites.completed.mockResolvedValue(null);
+    publicationWrites.write.mockResolvedValue(undefined);
     vi.mocked(prActorLease.isPrActorLeaseHeld).mockResolvedValue(true);
+    vi.mocked(prActorLease.assertPrActorLeaseHeld).mockResolvedValue(undefined);
     resetDurablePrSurface();
     vi.spyOn(prSurfaceModule, "createPrSurface").mockImplementation(() => fakeDurablePrSurface());
     setupDefaultDurableRepositoryMocks();
@@ -476,5 +491,199 @@ describe("description work definition", () => {
     await expect(runExecution()).rejects.toMatchObject({
       code: "agent_work.pr_actor_lease_lost",
     });
+  });
+
+  it("replays a recovered canonical description artifact without consuming beginAttempt", async () => {
+    const item = descriptionItem("slash");
+    const validPayload = {
+      title: "Add phased description publication",
+      type: ["Enhancement"] as const,
+      description: "- Cuts over description executor to runPhasedExecutor.",
+    };
+    const savedEncoded = encodeCanonicalArtifact({ payload: { payload: validPayload } });
+    if (!savedEncoded.ok) throw new Error("expected artifact envelope encoding to succeed");
+    const fp = canonicalInputFingerprint({
+      workItemId: item.id,
+      headSha: "head",
+      source: item.payload.source,
+      userSupplement: item.payload.userSupplement ?? null,
+    });
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "description_payload",
+      headSha: "head",
+      inputFingerprint: fp,
+      envelope: savedEncoded.envelope,
+      payloadHash: savedEncoded.payloadHash,
+      encodedBytes: savedEncoded.encodedBytes,
+      leaseEpoch: 1,
+      attemptCount: 1,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockResolvedValueOnce(2);
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+    const prSurface = fakeDurablePrSurface();
+    const spec = createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).description;
+
+    const result = await spec.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface,
+        headSha: "head",
+        leaseEpoch: 1,
+        job: makeDurableJobMetadata(),
+        beginAttempt,
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "description", outcome: "published", source: "slash" },
+    });
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(mocks.runDescriptionRun).not.toHaveBeenCalled();
+    expect(artifactRepo.incrementWorkOutputArtifactAttempt).toHaveBeenCalledWith(pool, {
+      workItemId: item.id,
+      artifactKind: "description_payload",
+      fence: { kind: "lease", epoch: 1 },
+    });
+  });
+
+  it("throws publication_attempts_exhausted when description replay exceeds publication budget", async () => {
+    const item = descriptionItem("slash");
+    const validPayload = {
+      title: "Add phased description publication",
+      type: ["Enhancement"] as const,
+      description: "- Cuts over description executor to runPhasedExecutor.",
+    };
+    const savedEncoded = encodeCanonicalArtifact({ payload: { payload: validPayload } });
+    if (!savedEncoded.ok) throw new Error("expected artifact envelope encoding to succeed");
+    const fp = canonicalInputFingerprint({
+      workItemId: item.id,
+      headSha: "head",
+      source: item.payload.source,
+      userSupplement: item.payload.userSupplement ?? null,
+    });
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "description_payload",
+      headSha: "head",
+      inputFingerprint: fp,
+      envelope: savedEncoded.envelope,
+      payloadHash: savedEncoded.payloadHash,
+      encodedBytes: savedEncoded.encodedBytes,
+      leaseEpoch: 1,
+      attemptCount: cfg.queue.retryLimit + 1,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockResolvedValueOnce(
+      cfg.queue.retryLimit + 2,
+    );
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+    const spec = createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).description;
+
+    await expect(
+      spec.execute(
+        item,
+        createDurableExecutionContext({
+          pool,
+          item,
+          prSurface: fakeDurablePrSurface(),
+          headSha: "head",
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt,
+          signal: new AbortController().signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "agent_work.publication_attempts_exhausted" });
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(mocks.runDescriptionRun).not.toHaveBeenCalled();
+  });
+
+  it("replays a legacy pre-upgrade description artifact and resets model attempt count", async () => {
+    const item = descriptionItem("slash");
+    const validPayload = {
+      title: "Add phased description publication",
+      type: ["Enhancement"] as const,
+      description: "- Cuts over description executor to runPhasedExecutor.",
+    };
+    const legacyEnvelope = JSON.stringify({ payload: validPayload });
+    const inputParts = {
+      workItemId: item.id,
+      headSha: "head",
+      source: item.payload.source,
+      userSupplement: item.payload.userSupplement ?? null,
+    };
+    const legacyFp = artifactRepo.workOutputInputFingerprint(inputParts);
+    const canonicalFp = canonicalInputFingerprint(inputParts);
+    expect(legacyFp).not.toBe(canonicalFp);
+
+    vi.mocked(artifactRepo.getWorkOutputArtifact).mockResolvedValueOnce({
+      workItemId: item.id,
+      artifactKind: "description_payload",
+      headSha: "head",
+      inputFingerprint: legacyFp,
+      envelope: legacyEnvelope,
+      payloadHash: artifactRepo.sha256Hex(legacyEnvelope),
+      encodedBytes: Buffer.byteLength(legacyEnvelope, "utf8"),
+      leaseEpoch: 1,
+      attemptCount: cfg.queue.retryLimit + 1,
+    });
+    vi.mocked(artifactRepo.incrementWorkOutputArtifactAttempt).mockResolvedValueOnce(1);
+    const beginAttempt = vi.fn(async () => mockWorkClaim());
+    const spec = createWorkDefinitions({
+      cfg,
+      pool,
+      boss,
+      installationSurface: openInstallationSurface(),
+    }).description;
+
+    const result = await spec.execute(
+      item,
+      createDurableExecutionContext({
+        pool,
+        item,
+        prSurface: fakeDurablePrSurface(),
+        headSha: "head",
+        leaseEpoch: 1,
+        job: makeDurableJobMetadata(),
+        beginAttempt,
+        signal: new AbortController().signal,
+        getClaim: () => undefined,
+        getEscalation: () => undefined,
+      }),
+    );
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "description", outcome: "published", source: "slash" },
+    });
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(mocks.runDescriptionRun).not.toHaveBeenCalled();
+    expect(artifactRepo.saveWorkOutputArtifact).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        workItemId: item.id,
+        artifactKind: "description_payload",
+        inputFingerprint: canonicalFp,
+        attemptCount: 0,
+      }),
+    );
   });
 });
