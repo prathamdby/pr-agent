@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import * as stylex from "@stylexjs/stylex";
 import { Check, Copy } from "@/components/icons";
 import { shared } from "@/styles/shared";
@@ -56,12 +56,7 @@ const styles = stylex.create({
   labelGrid: {
     display: "grid",
   },
-  hiddenLabel: {
-    visibility: "hidden",
-    gridColumnStart: "1",
-    gridRowStart: "1",
-  },
-  visibleLabel: {
+  stackLabel: {
     gridColumnStart: "1",
     gridRowStart: "1",
   },
@@ -75,24 +70,6 @@ export function CopyButton({
   prefix,
   target,
 }: CopyButtonProps) {
-  const [copiedAt, setCopiedAt] = useState<number | null>(null);
-  const copied = copiedAt !== null;
-
-  useEffect(() => {
-    if (copiedAt === null) {
-      return undefined;
-    }
-    const timer = setTimeout(() => setCopiedAt(null), 1600);
-    return () => clearTimeout(timer);
-  }, [copiedAt]);
-
-  const copy = () => {
-    navigator.clipboard
-      .writeText(text)
-      .then(() => setCopiedAt(Date.now()))
-      .catch(() => {});
-  };
-
   const chassis = {
     primary: cx("btn btn-primary btn-leading", sx(styles.primary)),
     secondary: prefix
@@ -103,14 +80,14 @@ export function CopyButton({
 
   const icon = (
     <span className={cx("swap", sx(styles.iconSwap))} aria-hidden="true">
-      <span data-shown={!copied} className={sx(shared.gridCenter)}>
+      <span data-copy-icon="idle" data-shown="true" className={sx(shared.gridCenter)}>
         <Copy
           className={
             iconAfter ? sx(styles.iconAfterBase, styles.iconAfterIdle) : sx(styles.iconInlineBase)
           }
         />
       </span>
-      <span data-shown={copied} className={sx(shared.gridCenter)}>
+      <span data-copy-icon="done" data-shown="false" className={sx(shared.gridCenter)}>
         <Check
           className={
             iconAfter ? sx(styles.iconAfterBase, styles.iconAfterDone) : sx(styles.iconInlineDone)
@@ -124,24 +101,22 @@ export function CopyButton({
 
   return (
     <>
-      <button type="button" onClick={copy} data-copied={copied} className={chassis}>
+      <button type="button" data-copy-text={text} data-copied="false" className={chassis}>
         {prefix}
         {iconAfter ? null : icon}
         <span className={sx(styles.labelGrid)}>
-          <span className={sx(copied ? styles.hiddenLabel : styles.visibleLabel)}>
+          <span className={cx("copy-label-idle", sx(styles.stackLabel))}>
             {label}
             {targetText}
           </span>
-          <span className={sx(copied ? styles.visibleLabel : styles.hiddenLabel)}>
+          <span className={cx("copy-label-done", sx(styles.stackLabel))}>
             Copied
             {targetText}
           </span>
         </span>
         {iconAfter ? icon : null}
       </button>
-      <span role="status" className={sx(shared.srOnly)}>
-        {copied ? "Copied to clipboard" : ""}
-      </span>
+      <span role="status" className={sx(shared.srOnly)} />
     </>
   );
 }

@@ -4,7 +4,7 @@
 
 The repository docs are written for the person who installs and runs PR Agent. This file is the same facts for an agent.
 The human landing page is sparse by design. This file is the full offering layer.
-The landing page ships prerendered static HTML for every public route. The header, hero, footer, and scroll bar hydrate on load; sections below the fold stay static HTML and load their client chunks when they approach the viewport or receive an interaction, replaying interactions made before a chunk arrives. Client navigation preloads routes on hover, focus, or touch. The insights script starts after the window load event, and sampled web-vitals analytics waits for an interaction or 2.5 seconds after load.
+The landing page ships prerendered static HTML for every public route. The header, hero, footer, and scroll bar hydrate on load; sections below the fold stay static HTML islands powered by native controls and document-delegated progressive enhancements, so the landing page downloads no section chunk. Another route fetches section chunks only when a visitor hovers, focuses, or touches a link to the landing page. Client navigation preloads routes on hover, focus, or touch. The insights script starts after the window load event, and sampled web-vitals analytics waits for an interaction or 2.5 seconds after load.
 Read `When to use PR Agent` first if you are deciding whether to bring PR Agent up at all.
 Queryable knowledge: GET /llms?query=your_question (plain text) or GET /llms/json?query=your_question (JSON).
 Broad queries such as all or everything return this whole file. Specific queries return matching sections.
@@ -232,7 +232,7 @@ A: On a VPS you control, then put HTTPS in front of the web process. A panel suc
 ## Data privacy
 
 Self-hosted. Postgres, pg-boss, webhook bodies, and work-item state stay on your infrastructure.
-Coalesced CI attribution stays in retained pg-boss job JSON, independently of AGENT_EVENTS_ENABLED. QUEUE_RETENTION_SECONDS defaults to 14 days; QUEUE_DELETE_AFTER_SECONDS defaults to seven days after completion. Job deletion removes this evidence.
+Coalesced CI attribution stays in retained pg-boss job JSON, independently of AGENT_EVENTS_ENABLED. QUEUE_RETENTION_SECONDS defaults to 14 days; QUEUE_DELETE_AFTER_SECONDS defaults to 7 days after completion. Job deletion removes this evidence.
 Duplicate evidence stays local: incoming delivery ID, body fingerprint, and dedupe guard reason, not another body copy. These patterns do not prove malicious intent. WEBHOOK_EVENTS_RETENTION_SECONDS expires it by its own arrival age (30 days by default), independently of accepted events and replay reservations. RETENTION_ENABLED=false leaves it unpurged.
 You own the GitHub App credentials.
 Review, description, ask, triage, verification, and CI-summary text leave your network only when the worker calls your configured provider.

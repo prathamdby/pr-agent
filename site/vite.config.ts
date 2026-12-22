@@ -12,6 +12,8 @@ import {
   llmsTxtServePlugin,
   llmsClientNudgePlugin,
 } from "./lib/llmsTxtPlugins.ts";
+import { routeManifestVitePlugin } from "./lib/routeManifestVitePlugin.ts";
+import { readPreparedRevisionDates, resolveRevisionDates } from "./scripts/revisionDates.ts";
 
 const DEFERRED_SECTION =
   /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.tsx?$/;
@@ -64,7 +66,11 @@ const siteDir = fileURLToPath(new URL(".", import.meta.url));
 const renderer = process.env.SITE_RENDERER === "react-dom" ? "react-dom" : "redact";
 const outDir = process.env.SITE_OUT_DIR ?? "dist";
 
-export default defineConfig(({ isSsrBuild }) => {
+export default defineConfig(({ command, isSsrBuild, isPreview }) => {
+  const revisionDates =
+    command === "build"
+      ? readPreparedRevisionDates({ siteDir })
+      : resolveRevisionDates({ siteDir });
   const plugins: PluginOption[] = [
     collapseClientSharedChunks(),
     tanstackRouter({
@@ -88,10 +94,11 @@ export default defineConfig(({ isSsrBuild }) => {
       llmsTxtBuildPlugin(),
       llmsTxtServePlugin(),
       contentRevisionBuildPlugin(),
+      routeManifestVitePlugin({ revisionDates }),
     );
   }
   return {
-    appType: "spa",
+    appType: command === "serve" && !isPreview ? "custom" : "spa",
     ssr: { noExternal: true },
     resolve: {
       alias: { "@": resolve(siteDir) },
@@ -107,6 +114,7 @@ export default defineConfig(({ isSsrBuild }) => {
     },
     define: {
       __SITE_RENDERER__: JSON.stringify(renderer),
+      LANDING_REVISED_AT: JSON.stringify(revisionDates.landing),
       "import.meta.env.VITE_SITE_RELEASE": JSON.stringify(
         process.env.VERCEL_GIT_COMMIT_SHA ?? process.env.SITE_RELEASE ?? "dev",
       ),

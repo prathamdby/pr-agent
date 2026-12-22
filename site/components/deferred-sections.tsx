@@ -6,6 +6,8 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import { attachProgressiveEnhancements } from "@/lib/progressive-enhancements";
+import { cleanupScrollAreasIn } from "@/lib/scroll-bar-manager";
 import {
   isLandingHref,
   isSectionId,
@@ -36,43 +38,36 @@ const loaded = import.meta.env.SSR
 
 type SectionComponent = ComponentType<{ continuesSky?: boolean }>;
 
-const CONTROL = "button, summary, [role='tab'], input, select, textarea";
-
-type PendingAction = {
-  readonly path: readonly number[];
+type NativeControlSnapshot = {
+  readonly checkedRadioValue: string | null;
+  readonly openDetails: readonly boolean[];
 };
 
-function pathWithin(root: Element, target: Element) {
-  const path: number[] = [];
-  let node: Element | null = target;
-  while (node !== null && node !== root) {
-    const parent: Element | null = node.parentElement;
-    if (parent === null) {
-      return null;
-    }
-    path.unshift(Array.prototype.indexOf.call(parent.children, node));
-    node = parent;
-  }
-  return node === root ? path : null;
+function snapshotNativeControls(root: Element): NativeControlSnapshot {
+  const checkedRadio = root.querySelector<HTMLInputElement>("input[type='radio']:checked");
+  const openDetails = [...root.querySelectorAll("details")].map((detail) => detail.open);
+  return {
+    checkedRadioValue: checkedRadio?.value ?? null,
+    openDetails,
+  };
 }
 
-function elementAt(root: Element, path: readonly number[]) {
-  let node: Element = root;
-  for (const index of path) {
-    const next = node.children.item(index);
-    if (next === null) {
-      return null;
+function restoreNativeControls(root: Element, snapshot: NativeControlSnapshot) {
+  if (snapshot.checkedRadioValue !== null) {
+    const target = [...root.querySelectorAll<HTMLInputElement>("input[type='radio']")].find(
+      (radio) => radio.value === snapshot.checkedRadioValue,
+    );
+    if (target !== undefined) {
+      target.checked = true;
     }
-    node = next;
   }
-  return node;
-}
-
-function controlFrom(target: Element) {
-  if (target.closest("a[href]") !== null) {
-    return null;
-  }
-  return target.closest(CONTROL);
+  const details = [...root.querySelectorAll("details")];
+  snapshot.openDetails.forEach((isOpen, index) => {
+    const detail = details[index];
+    if (detail !== undefined) {
+      detail.open = isOpen;
+    }
+  });
 }
 
 function ClientIsland({
@@ -86,101 +81,61 @@ function ClientIsland({
 }) {
   const [html] = useState(() => document.getElementById(id)?.innerHTML ?? "");
   const [Comp, setComp] = useState<SectionComponent | null>(null);
-  const pending = useRef<PendingAction | null>(null);
-  const replaying = useRef(false);
-  const giveUp = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const snapshotRef = useRef<NativeControlSnapshot | null>(null);
 
   useLayoutEffect(() => {
-    const action = pending.current;
     const root = rootRef.current;
-    if (Comp === null || action === null || root === null) {
+    const snapshot = snapshotRef.current;
+    if (Comp === null || root === null || snapshot === null) {
       return;
     }
-    pending.current = null;
-    const node = elementAt(root, action.path);
-    if (!(node instanceof HTMLElement)) {
-      return;
-    }
-    node.focus();
-    replaying.current = true;
-    node.click();
-    replaying.current = false;
+    snapshotRef.current = null;
+    restoreNativeControls(root, snapshot);
   }, [Comp]);
 
   useEffect(() => {
+    if (Comp !== null) {
+      return undefined;
+    }
+    // Prerendered islands in production already carry native controls and document-delegated
+    // enhancements; keep their live DOM intact instead of remounting over user state.
+    if (html !== "" && !import.meta.env.DEV) {
+      return undefined;
+    }
     let alive = true;
-    const mount = () => {
-      void sectionLoaders[sectionId]()
+    const mount = (force = false) => {
+      void prefetchSection(sectionId, force ? { force: true } : undefined)
         .then((mod) => {
           if (!alive) {
             return;
           }
           const next = componentFrom(sectionId, mod);
-          if (next !== null) {
-            setComp(() => next);
+          if (next === null) {
+            return;
           }
+          const root = rootRef.current;
+          if (root !== null) {
+            snapshotRef.current = snapshotNativeControls(root);
+            cleanupScrollAreasIn(root);
+          }
+          setComp(() => next);
         })
-        .catch(() => {
-          giveUp.current = true;
-          pending.current = null;
-        });
+        .catch(() => {});
     };
-    if (isSectionOpen(sectionId)) {
-      mount();
+    if (html === "" || isSectionOpen(sectionId)) {
+      mount(html === "");
     }
     const unsubscribe = onSectionPrefetch((opened) => {
       if (opened === sectionId) {
-        mount();
+        mount(false);
       }
     });
-    const root = rootRef.current;
-    if (root !== null) {
-      const hold = (event: Event) => {
-        if (giveUp.current || replaying.current || (alive && Comp !== null)) {
-          return;
-        }
-        if (event instanceof KeyboardEvent && event.key !== "Enter" && event.key !== " ") {
-          return;
-        }
-        const target = event.target;
-        if (!(target instanceof Element) || !root.contains(target)) {
-          return;
-        }
-        const control = controlFrom(target);
-        if (control === null) {
-          return;
-        }
-        const path = pathWithin(root, control);
-        if (path === null) {
-          return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        pending.current = { path };
-        void prefetchSection(sectionId);
-      };
-      root.addEventListener("click", hold, true);
-      root.addEventListener("keydown", hold, true);
-      const warmup = () => {
-        void prefetchSection(sectionId);
-      };
-      root.addEventListener("pointerdown", warmup, true);
-      root.addEventListener("focusin", warmup);
-      return () => {
-        alive = false;
-        unsubscribe();
-        root.removeEventListener("click", hold, true);
-        root.removeEventListener("keydown", hold, true);
-        root.removeEventListener("pointerdown", warmup, true);
-        root.removeEventListener("focusin", warmup);
-      };
-    }
     return () => {
       alive = false;
       unsubscribe();
     };
-  }, [sectionId, Comp]);
+  }, [sectionId, Comp, html]);
 
   if (Comp !== null) {
     return (
@@ -200,20 +155,28 @@ function ClientIsland({
   );
 }
 
-function componentFrom(
-  id: SectionId,
-  mod: Awaited<ReturnType<(typeof sectionLoaders)[SectionId]>>,
-): SectionComponent | null {
-  if (id === "providers" && "Providers" in mod) return mod.Providers;
-  if (id === "features" && "Features" in mod) return mod.Features;
-  if (id === "examples" && "UseCases" in mod) return mod.UseCases;
-  if (id === "capabilities" && "Capabilities" in mod) return mod.Capabilities;
-  if (id === "pricing" && "Pricing" in mod) return mod.Pricing;
-  if (id === "alternatives" && "Alternatives" in mod) return mod.Alternatives;
-  if (id === "faq" && "Faq" in mod) return mod.Faq;
-  if (id === "usage" && "Quickstart" in mod) return mod.Quickstart;
-  if (id === "cta" && "CtaBanner" in mod) return mod.CtaBanner;
-  return null;
+const SECTION_EXPORT: Record<SectionId, string> = {
+  providers: "Providers",
+  features: "Features",
+  examples: "UseCases",
+  capabilities: "Capabilities",
+  pricing: "Pricing",
+  alternatives: "Alternatives",
+  faq: "Faq",
+  usage: "Quickstart",
+  cta: "CtaBanner",
+};
+
+function isSectionComponent(value: unknown): value is SectionComponent {
+  return typeof value === "function";
+}
+
+function componentFrom(id: SectionId, mod: unknown): SectionComponent | null {
+  if (typeof mod !== "object" || mod === null) {
+    return null;
+  }
+  const candidate: unknown = Reflect.get(mod, SECTION_EXPORT[id]);
+  return isSectionComponent(candidate) ? candidate : null;
 }
 
 function Island({
@@ -250,9 +213,56 @@ const OBSERVE: ReadonlyArray<readonly [string, SectionId]> = [
   ["#cta-heading", "cta"],
 ];
 
+function prefetchNearViewport() {
+  let observer: IntersectionObserver | undefined;
+  const watchViewport = () => {
+    const hashed = sectionIdFromHref(window.location.hash);
+    if (hashed !== undefined) {
+      void prefetchSection(hashed).catch(() => {});
+    }
+    observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) {
+            continue;
+          }
+          const id = entry.target.getAttribute("data-section-chunk");
+          if (id !== null && isSectionId(id)) {
+            observer?.unobserve(entry.target);
+            void prefetchSection(id).catch(() => {});
+          }
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    for (const [selector, id] of OBSERVE) {
+      const node = document.querySelector(selector);
+      if (node !== null) {
+        node.setAttribute("data-section-chunk", id);
+        observer.observe(node);
+      }
+    }
+  };
+  if (document.readyState === "complete") {
+    watchViewport();
+  } else {
+    window.addEventListener("load", watchViewport, { once: true });
+  }
+  return () => {
+    window.removeEventListener("load", watchViewport);
+    observer?.disconnect();
+  };
+}
+
 export function SectionPrefetch() {
   useEffect(() => {
+    const cleanupEnhancements = attachProgressiveEnhancements(document);
     const onIntent = (event: Event) => {
+      // Production "/" keeps its prerendered markup and never mounts an island, so a chunk is
+      // only worth fetching on another route that can navigate there.
+      if (!import.meta.env.DEV && window.location.pathname === "/") {
+        return;
+      }
       const target = event.target;
       if (!(target instanceof Element)) {
         return;
@@ -267,7 +277,7 @@ export function SectionPrefetch() {
       }
       const id = sectionIdFromHref(href);
       if (id !== undefined) {
-        void prefetchSection(id);
+        void prefetchSection(id).catch(() => {});
         return;
       }
       if (isLandingHref(href) && window.location.pathname !== "/") {
@@ -278,71 +288,14 @@ export function SectionPrefetch() {
     document.addEventListener("focusin", onIntent);
     document.addEventListener("touchstart", onIntent, { passive: true });
 
-    let observer: IntersectionObserver | undefined;
-    const targets: Array<{ readonly node: Element; readonly id: SectionId }> = [];
-    const onScroll = () => {
-      for (const target of targets) {
-        if (target.node.getAttribute("data-section-retried") === "true") {
-          continue;
-        }
-        const rect = target.node.getBoundingClientRect();
-        if (rect.bottom > -1200 && rect.top < window.innerHeight + 1200) {
-          void prefetchSection(target.id).catch(() => {
-            target.node.setAttribute("data-section-retried", "true");
-          });
-        }
-      }
-    };
-    const watchViewport = () => {
-      const hashed = sectionIdFromHref(window.location.hash);
-      if (hashed !== undefined) {
-        void prefetchSection(hashed);
-      }
-      observer = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) {
-              continue;
-            }
-            const id = entry.target.getAttribute("data-section-chunk");
-            if (id !== null && isSectionId(id)) {
-              void prefetchSection(id).then(
-                () => {
-                  observer?.unobserve(entry.target);
-                },
-                () => {
-                  entry.target.setAttribute("data-section-retried", "true");
-                  observer?.unobserve(entry.target);
-                },
-              );
-            }
-          }
-        },
-        { rootMargin: "400px 0px" },
-      );
-      for (const [selector, id] of OBSERVE) {
-        const node = document.querySelector(selector);
-        if (node !== null) {
-          node.setAttribute("data-section-chunk", id);
-          observer.observe(node);
-          targets.push({ node, id });
-        }
-      }
-      window.addEventListener("scroll", onScroll, { passive: true });
-    };
-    if (document.readyState === "complete") {
-      watchViewport();
-    } else {
-      window.addEventListener("load", watchViewport, { once: true });
-    }
+    const stopViewportPrefetch = import.meta.env.DEV ? prefetchNearViewport() : undefined;
 
     return () => {
+      cleanupEnhancements();
       document.removeEventListener("mouseover", onIntent);
       document.removeEventListener("focusin", onIntent);
       document.removeEventListener("touchstart", onIntent);
-      window.removeEventListener("load", watchViewport);
-      window.removeEventListener("scroll", onScroll);
-      observer?.disconnect();
+      stopViewportPrefetch?.();
     };
   }, []);
   return null;

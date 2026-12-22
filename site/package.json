@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "bun run build:client && bun run build:ssr && bun run prerender && bun run emit:static && bun run check:budgets",
+    "build": "bun run check:vercel && bun run prepare:revisions && bun run build:client && bun run build:ssr && bun run prerender && bun run emit:static && bun run emit:revisions && bun run check:budgets",
+    "emit:vercel": "bun scripts/generate-vercel-config.mjs",
+    "check:vercel": "bun scripts/generate-vercel-config.mjs --check",
+    "prepare:revisions": "bun scripts/emit-content-revisions.mjs --prepare",
+    "emit:revisions": "bun scripts/emit-content-revisions.mjs --finalize",
     "build:client": "vite build",
     "build:ssr": "vite build --ssr app/entry-server.tsx --outDir .ssr",
     "build:compare": "node scripts/build-compare.mjs",
