@@ -111,6 +111,7 @@ import {
 } from "../src/agent/runtime/piSession.ts";
 import * as coreToolsModule from "../src/agent/runtime/piSession.ts";
 import { createSessionStreamFn } from "../src/agent/runtime/sessionStream.ts";
+import { createBoundPolicyJudge } from "../src/review/publish/reviewPublish.ts";
 import * as evlog from "../src/evlog.ts";
 import type { ThinkingPolicy } from "../src/agent/runtime/types.ts";
 import {
@@ -2087,6 +2088,55 @@ describe("Pi 1.0 compatibility", () => {
       provider: { promptTimeoutMs: 30_000, retryMax: 0, maxRetryDelayMs: 1 },
     });
   }
+
+  it("answers a text-only turn through a gateway that serves the model only with tools", async () => {
+    const declaredTools = (request: InspectedRequest) => {
+      const body: unknown = JSON.parse(request.rawBody);
+      return isRecord(body) && Array.isArray(body.tools) ? body.tools : [];
+    };
+    const loop = await startLoopback((request, response, index) => {
+      if (declaredTools(request).length === 0) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({ error: { message: "model does not exist: lab-model-1214" } }),
+        );
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(
+        index === 0
+          ? openAiTools([{ id: "call_1", name: "text_reply_only", arguments: "{}" }])
+          : openAiText('{"yes":["p0"]}'),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: "lab-key",
+        models: [{ id: "lab-model" }],
+      });
+      const yes = await createBoundPolicyJudge(labConfig(path))([
+        {
+          id: "p0",
+          file: "src/a.ts",
+          startLine: 1,
+          endLine: 1,
+          severity: "P1",
+          title: "Swallowed error",
+          detail: "The catch block drops the error.",
+          relativePath: ".pr-agent/errors.mdc",
+          body: "Never swallow errors.",
+        },
+      ]);
+
+      expect(yes).toEqual(["p0"]);
+      expect(loop.requests).toHaveLength(2);
+      expect(loop.requests.map((request) => declaredTools(request).length)).toEqual([1, 1]);
+    } finally {
+      await loop.close();
+    }
+  });
 
   it("resolves built-in and custom chat models without a type field", async () => {
     const builtin = await createPiRunnerSession({

@@ -581,7 +581,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `SPECIALIST_REPEAT_NUDGE_AT`                 | 3 identical tool-call results in a specialist session. The next specialist request carries one nudge                                                            |
 | `SPECIALIST_REPEAT_STOP_AT`                  | 6 identical tool-call results in a specialist session. That specialist's turn ends and a submitted report is kept. Other specialists continue                   |
 | `VALIDATION_REPAIR_ROUNDS`                   | 3                                                                                                                                                               |
-| `SUBMIT_ONLY_MAX_TOOL_ROUNDS`                | 2 per submit-only turn (repair, synthesis, summary recovery); not scaled by escalation                                                                          |
+| `SUBMIT_ONLY_MAX_TOOL_ROUNDS`                | 2 per submit-only turn (repair, synthesis, summary recovery, CI summary, policy judge); not scaled by escalation                                                |
 | `PUBLISH_RECOVERY_ROUNDS`                    | 2 summary recovery sends                                                                                                                                        |
 | `ReviewValidationFailureKind`                | Validation failure metric categories                                                                                                                            |
 | `ReviewPhase`                                | Review metric categories                                                                                                                                        |

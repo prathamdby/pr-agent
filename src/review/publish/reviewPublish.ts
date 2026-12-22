@@ -65,6 +65,7 @@ import type { CachedPrDiffIndex } from "../../prWorkspace/reviewDiffIndex.ts";
 import {
   POSTGRES_LOCK_TIMEOUT_MS,
   REVIEW_PUBLISH_TRANSIENT_RETRY_DELAYS_MS,
+  SUBMIT_ONLY_MAX_TOOL_ROUNDS,
   type AnyReviewLens,
   type Config,
 } from "../../settings/index.ts";
@@ -974,7 +975,7 @@ export function createBoundPolicyJudge(cfg: Config): BoundPolicyJudge {
     });
     try {
       const turn = await session.send(buildBoundPolicyJudgeUserMessage(pairs), {
-        maxToolRounds: 0,
+        maxToolRounds: SUBMIT_ONLY_MAX_TOOL_ROUNDS,
         phase: "ci_summary",
         checkpointId: "bound_policy:judge",
         deadlineMs: BOUND_POLICY_JUDGE_TIMEOUT_MS,
