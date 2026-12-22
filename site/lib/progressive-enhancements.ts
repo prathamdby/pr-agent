@@ -75,9 +75,12 @@ function onTabsPointerDown(event: PointerEvent) {
   if (!(target instanceof Element)) {
     return;
   }
-  const tab = target.closest(".tabs-tab");
-  const shell = tab?.closest<HTMLElement>(".tabs-shell");
-  if (shell !== null && shell !== undefined) {
+  const tab = target.closest<HTMLLabelElement>("label.tabs-tab");
+  if (tab === null || (tab.control instanceof HTMLInputElement && tab.control.checked)) {
+    return;
+  }
+  const shell = tab.closest<HTMLElement>(".tabs-shell");
+  if (shell !== null) {
     shell.dataset.panelMotion = "pointer";
   }
 }

@@ -244,7 +244,7 @@ export function UseCases() {
         description="The same summary, description, ask, and triage formats PR Agent posts on a real pull request. Pick a command to see what lands."
       />
 
-      <div className={cx("tabs-shell", sx(styles.shell))}>
+      <div role="group" aria-label="Output examples" className={cx("tabs-shell", sx(styles.shell))}>
         {CASES.map((item) => (
           <input
             key={`radio-${item.kind}`}
@@ -258,11 +258,7 @@ export function UseCases() {
           />
         ))}
 
-        <div
-          role="group"
-          aria-label="Output examples"
-          className={cx("tabs-strip", sx(styles.tablist))}
-        >
+        <div className={cx("tabs-strip", sx(styles.tablist))}>
           {CASES.map((item) => (
             <label
               key={item.kind}

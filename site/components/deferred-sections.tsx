@@ -213,10 +213,56 @@ const OBSERVE: ReadonlyArray<readonly [string, SectionId]> = [
   ["#cta-heading", "cta"],
 ];
 
+function prefetchNearViewport() {
+  let observer: IntersectionObserver | undefined;
+  const watchViewport = () => {
+    const hashed = sectionIdFromHref(window.location.hash);
+    if (hashed !== undefined) {
+      void prefetchSection(hashed).catch(() => {});
+    }
+    observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) {
+            continue;
+          }
+          const id = entry.target.getAttribute("data-section-chunk");
+          if (id !== null && isSectionId(id)) {
+            observer?.unobserve(entry.target);
+            void prefetchSection(id).catch(() => {});
+          }
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    for (const [selector, id] of OBSERVE) {
+      const node = document.querySelector(selector);
+      if (node !== null) {
+        node.setAttribute("data-section-chunk", id);
+        observer.observe(node);
+      }
+    }
+  };
+  if (document.readyState === "complete") {
+    watchViewport();
+  } else {
+    window.addEventListener("load", watchViewport, { once: true });
+  }
+  return () => {
+    window.removeEventListener("load", watchViewport);
+    observer?.disconnect();
+  };
+}
+
 export function SectionPrefetch() {
   useEffect(() => {
     const cleanupEnhancements = attachProgressiveEnhancements(document);
     const onIntent = (event: Event) => {
+      // Production "/" keeps its prerendered markup and never mounts an island, so a chunk is
+      // only worth fetching on another route that can navigate there.
+      if (!import.meta.env.DEV && window.location.pathname === "/") {
+        return;
+      }
       const target = event.target;
       if (!(target instanceof Element)) {
         return;
@@ -242,48 +288,14 @@ export function SectionPrefetch() {
     document.addEventListener("focusin", onIntent);
     document.addEventListener("touchstart", onIntent, { passive: true });
 
-    let observer: IntersectionObserver | undefined;
-    const watchViewport = () => {
-      const hashed = sectionIdFromHref(window.location.hash);
-      if (hashed !== undefined) {
-        void prefetchSection(hashed).catch(() => {});
-      }
-      observer = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) {
-              continue;
-            }
-            const id = entry.target.getAttribute("data-section-chunk");
-            if (id !== null && isSectionId(id)) {
-              observer?.unobserve(entry.target);
-              void prefetchSection(id).catch(() => {});
-            }
-          }
-        },
-        { rootMargin: "400px 0px" },
-      );
-      for (const [selector, id] of OBSERVE) {
-        const node = document.querySelector(selector);
-        if (node !== null) {
-          node.setAttribute("data-section-chunk", id);
-          observer.observe(node);
-        }
-      }
-    };
-    if (document.readyState === "complete") {
-      watchViewport();
-    } else {
-      window.addEventListener("load", watchViewport, { once: true });
-    }
+    const stopViewportPrefetch = import.meta.env.DEV ? prefetchNearViewport() : undefined;
 
     return () => {
       cleanupEnhancements();
       document.removeEventListener("mouseover", onIntent);
       document.removeEventListener("focusin", onIntent);
       document.removeEventListener("touchstart", onIntent);
-      window.removeEventListener("load", watchViewport);
-      observer?.disconnect();
+      stopViewportPrefetch?.();
     };
   }, []);
   return null;

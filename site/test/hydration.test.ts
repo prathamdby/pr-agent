@@ -77,6 +77,9 @@ async function startStaticServer(): Promise<{ server: http.Server; origin: strin
   return { server, origin: `http://127.0.0.1:${serverPort(server)}` };
 }
 
+const SECTION_CHUNK =
+  /\/assets\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner)-[^/]+\.js$/;
+
 async function setTheme(page: Page, expected: "dark" | "light"): Promise<void> {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
@@ -222,6 +225,9 @@ describe("prerendered hydration", () => {
       });
       const page = await context.newPage();
       await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      expect(
+        await page.getByRole("group", { name: "Output examples" }).getByRole("radio").count(),
+      ).toBe(4);
       await page.locator('label[for="use-cases-radio-describe"]').click();
       const tabState = await page.evaluate(() => ({
         checked: document.querySelector<HTMLInputElement>("#use-cases-radio-describe")?.checked,
@@ -271,7 +277,7 @@ describe("prerendered hydration", () => {
       const page = await context.newPage();
       const errors: string[] = [];
       const analyticsRequests: string[] = [];
-      const exampleChunkRequests: string[] = [];
+      const sectionChunkRequests: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
       page.on("console", (message) => {
         if (message.type() === "error") errors.push(message.text());
@@ -279,7 +285,7 @@ describe("prerendered hydration", () => {
       page.on("request", (request) => {
         const url = request.url();
         if (/\/assets\/analytics-[^/]+\.js$/.test(url)) analyticsRequests.push(url);
-        if (/\/assets\/use-cases-[^/]+\.js$/.test(url)) exampleChunkRequests.push(url);
+        if (SECTION_CHUNK.test(url)) sectionChunkRequests.push(url);
       });
       await page.route("**/_vercel/insights/**", (route) => {
         if (route.request().url().endsWith("/script.js")) {
@@ -291,11 +297,6 @@ describe("prerendered hydration", () => {
         }
         return route.fulfill({ status: 204, body: "" });
       });
-      await page.route("**/assets/use-cases-*.js", async (route) => {
-        await new Promise((resolve) => setTimeout(resolve, 800));
-        await route.continue();
-      });
-
       await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
       await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
       expect(analyticsRequests).toHaveLength(0);
@@ -308,12 +309,6 @@ describe("prerendered hydration", () => {
       });
       await analyticsRequest;
       await setTheme(page, "dark");
-      expect(exampleChunkRequests).toHaveLength(0);
-
-      const chunkResponse = page.waitForResponse(
-        (response) => /\/assets\/use-cases-[^/]+\.js$/.test(response.url()),
-        { timeout: 10_000 },
-      );
       const immediate = await page.evaluate(async () => {
         const label = document.querySelector<HTMLLabelElement>(
           'label[for="use-cases-radio-triage"]',
@@ -335,16 +330,15 @@ describe("prerendered hydration", () => {
       });
       expect(immediate).toEqual({ checked: true, display: "grid" });
 
-      await chunkResponse;
-      await page.waitForTimeout(100);
-      const afterMount = await page.evaluate(() => ({
-        checked:
-          document.querySelector<HTMLInputElement>("#use-cases-radio-triage")?.checked ?? false,
-        display: getComputedStyle(document.querySelector<HTMLElement>("#use-cases-panel-triage")!)
-          .display,
-      }));
-      expect(afterMount).toEqual({ checked: true, display: "grid" });
-      expect(exampleChunkRequests).toHaveLength(1);
+      const sectionLinks = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('a[href*="#"]')];
+        for (const link of links) {
+          link.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+          link.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+        }
+        return links.length;
+      });
+      expect(sectionLinks).toBeGreaterThan(0);
 
       await page.locator('label[for="use-cases-radio-describe"]').click();
       const pointerMotion = await page.evaluate(
@@ -386,6 +380,13 @@ describe("prerendered hydration", () => {
         reviewChecked: true,
         reviewDisplay: "grid",
       });
+
+      await page.locator('label[for="use-cases-radio-review"]').click();
+      expect(
+        await page.evaluate(
+          () => document.querySelector<HTMLElement>(".tabs-shell")?.dataset.panelMotion ?? null,
+        ),
+      ).toBeNull();
 
       const truncatedResult = await page.evaluate(() => {
         const nodes = [...document.querySelectorAll<HTMLElement>("[data-truncated-text]")];
@@ -499,6 +500,7 @@ describe("prerendered hydration", () => {
         doneShown: "false",
         statusText: "",
       });
+      expect(sectionChunkRequests).toHaveLength(0);
       expect(errors).toHaveLength(0);
       await context.close();
     } finally {
@@ -507,7 +509,7 @@ describe("prerendered hydration", () => {
     }
   }, 60_000);
 
-  it("caps automatic section chunk retries after a failed import while native controls keep working", async () => {
+  it("caps automatic section chunk retries after a failed import", async () => {
     const { server, origin } = await startStaticServer();
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
@@ -539,28 +541,21 @@ describe("prerendered hydration", () => {
         return route.fulfill({ status: 204, body: "" });
       });
       await page.route("**/assets/use-cases-*.js", (route) => route.abort());
-      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
+      await page.goto(`${origin}/missing-route`, { waitUntil: "load", timeout: 30_000 });
       await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
+      const homeLink = page.getByRole("link", { name: /PR Agent home/i });
+      const failedPrefetch = page.waitForEvent("requestfailed", (request) =>
+        SECTION_CHUNK.test(request.url()),
+      );
+      await homeLink.hover();
+      await failedPrefetch;
       for (let index = 0; index < 4; index += 1) {
-        await page.evaluate(async (step) => {
-          document.querySelector("#examples")?.scrollIntoView({ block: "center" });
-          window.scrollBy(0, step % 2 === 0 ? -80 : 80);
-          await new Promise((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
-          );
-        }, index);
+        await page.mouse.move(700, 450);
+        await homeLink.hover();
+        await homeLink.focus();
         await page.waitForTimeout(150);
       }
-      await page.waitForTimeout(500);
       expect(exampleChunkRequests).toHaveLength(1);
-
-      await page.locator('label[for="use-cases-radio-ask"]').click();
-      const askVisible = await page.evaluate(() => ({
-        checked: document.querySelector<HTMLInputElement>("#use-cases-radio-ask")?.checked ?? false,
-        display: getComputedStyle(document.querySelector<HTMLElement>("#use-cases-panel-ask")!)
-          .display,
-      }));
-      expect(askVisible).toEqual({ checked: true, display: "grid" });
       await context.close();
     } finally {
       await browser?.close();
