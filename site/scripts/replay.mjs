@@ -236,35 +236,35 @@ async function runRenderer(baseUrl, browser) {
       await document.fonts.ready;
     });
 
-    result.tabs = await page.evaluate(async () => {
-      const tabs = [...document.querySelectorAll("button[role=tab]")];
-      const first = tabs[0];
-      first.focus();
-      const start = performance.now();
-      first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const arrowMs = performance.now() - start;
-      const afterArrow = {
-        selected: tabs.map((tab) => tab.getAttribute("aria-selected")),
-        visible: [...document.querySelectorAll("[role=tabpanel]")]
-          .filter((panel) => !panel.hidden)
+    const readTabsState = () =>
+      page.evaluate(() => ({
+        selected: [...document.querySelectorAll("input.tabs-radio")].map((radio) =>
+          String(radio.checked),
+        ),
+        visible: [...document.querySelectorAll(".tabs-panel")]
+          .filter((panel) => getComputedStyle(panel).display !== "none")
           .map((panel) => panel.id),
-      };
-      const startEnd = performance.now();
-      tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return {
-        arrowMs,
-        endMs: performance.now() - startEnd,
-        afterArrow,
-        afterEnd: {
-          selected: tabs.map((tab) => tab.getAttribute("aria-selected")),
-          visible: [...document.querySelectorAll("[role=tabpanel]")]
-            .filter((panel) => !panel.hidden)
-            .map((panel) => panel.id),
-        },
-      };
+      }));
+    await page.evaluate(() => {
+      const first = document.querySelector("input.tabs-radio");
+      first?.scrollIntoView({ block: "center" });
+      first?.focus();
     });
+    const arrowStart = performance.now();
+    await page.keyboard.press("ArrowRight");
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    const arrowMs = performance.now() - arrowStart;
+    const afterArrow = await readTabsState();
+    const endStart = performance.now();
+    await page.keyboard.press("End");
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    const endMs = performance.now() - endStart;
+    const afterEnd = await readTabsState();
+    result.tabs = { arrowMs, endMs, afterArrow, afterEnd };
 
     result.faq = await page.evaluate(async () => {
       const details = [...document.querySelectorAll("details.disclosure")].filter((item) =>
@@ -304,9 +304,13 @@ async function runRenderer(baseUrl, browser) {
     });
 
     const copyStart = Date.now();
-    await page.getByRole("button", { name: /Copy prompt/ }).click();
-    await page.waitForFunction(() => document.body.textContent?.includes("Copied"));
+    const copyButton = page.getByRole("button", { name: /Copy prompt/ });
+    await copyButton.click();
+    await page.waitForFunction(
+      () => document.querySelector('button[data-copy-text][data-copied="true"]') !== null,
+    );
     result.copy = await page.evaluate(async () => ({
+      copied: document.querySelector('button[data-copy-text][data-copied="true"]') !== null,
       clip: (await navigator.clipboard.readText()).slice(0, 80),
       labels: [...document.querySelectorAll("button")]
         .map((button) => button.textContent.trim())
@@ -420,7 +424,7 @@ function checks(result) {
       result.tabs.afterEnd.selected[3] === "true",
     faq: result.faq.open === true && result.faq.name === "faq",
     theme: result.theme.mid === "dark" && result.theme.after === "light",
-    copy: result.copy.labels.some((label) => label.includes("Copied")),
+    copy: result.copy.copied === true && result.copy.clip.length > 0,
     mobile:
       result.mobileOpen.open === "true" &&
       result.mobileOpen.expanded === "true" &&

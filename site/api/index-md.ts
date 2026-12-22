@@ -1,12 +1,15 @@
-import { conditionalHeaders, headResponse, homeMarkdownDocumentResponse } from "../lib/siteHttp.ts";
+import { dispatchFixedPath } from "../lib/vercelAdapter.ts";
 
-export function GET(request: Request) {
-  return homeMarkdownDocumentResponse(
-    request.headers.get("Accept-Language"),
-    conditionalHeaders(request),
-  );
+function handle(request: Request) {
+  return dispatchFixedPath(request, "/index.md");
 }
 
-export function HEAD(request: Request) {
-  return headResponse(request, GET);
-}
+export {
+  handle as GET,
+  handle as HEAD,
+  handle as POST,
+  handle as PUT,
+  handle as PATCH,
+  handle as DELETE,
+  handle as OPTIONS,
+};

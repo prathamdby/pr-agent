@@ -1646,6 +1646,71 @@ export function runSql(pool: { query: (sql: string) => unknown }, schema: string
   });
 });
 
+describe("site drift domain guard", () => {
+  const domainGuardsUrl = pathToFileURL(
+    join(process.cwd(), "scripts", "check-domain-guards.mjs"),
+  ).href;
+
+  it("reports missing, malformed, and key-drifted generatedRegistry.json and llms.txt without throwing on load", async () => {
+    const { checkSiteDrift } = (await import(domainGuardsUrl)) as {
+      checkSiteDrift: (opts: {
+        registryText: string | null;
+        llmsText: string | null;
+        expectedFeatureKeys?: readonly string[];
+      }) => string[];
+    };
+
+    const realRegistry = readFileSync(
+      join(process.cwd(), "site", "lib", "generatedRegistry.json"),
+      "utf8",
+    );
+    const realLlms = readFileSync(join(process.cwd(), "site", "public", "llms.txt"), "utf8");
+    expect(checkSiteDrift({ registryText: realRegistry, llmsText: realLlms })).toEqual([]);
+
+    expect(checkSiteDrift({ registryText: null, llmsText: realLlms })).toEqual([
+      "site drift: site/lib/generatedRegistry.json is missing; run npm run gen:surfaces",
+    ]);
+
+    expect(checkSiteDrift({ registryText: "<<<<<<< HEAD\n{bad", llmsText: realLlms })).toEqual([
+      "site drift: site/lib/generatedRegistry.json is malformed JSON; run npm run gen:surfaces",
+    ]);
+
+    const parsed = JSON.parse(realRegistry) as {
+      features: Array<{ key: string }>;
+    };
+    const missingFeatureRegistry = JSON.stringify({
+      ...parsed,
+      features: parsed.features.filter((entry) => entry.key !== "FEATURE_REVIEW"),
+    });
+    expect(checkSiteDrift({ registryText: missingFeatureRegistry, llmsText: realLlms })).toEqual([
+      "site drift: FEATURE_REVIEW missing from site/lib/generatedRegistry.json",
+    ]);
+
+    const duplicateAndUnknown = JSON.stringify({
+      ...parsed,
+      features: [
+        ...parsed.features,
+        parsed.features[0],
+        { key: "FEATURE_UNKNOWN", label: "Unknown", values: ["off"], defaultValue: "off" },
+      ],
+    });
+    const dupFailures = checkSiteDrift({
+      registryText: duplicateAndUnknown,
+      llmsText: realLlms,
+    });
+    expect(dupFailures).toContain(
+      "site drift: site/lib/generatedRegistry.json contains duplicate feature keys",
+    );
+    expect(dupFailures).toContain(
+      "site drift: unknown feature FEATURE_UNKNOWN in site/lib/generatedRegistry.json",
+    );
+
+    expect(checkSiteDrift({ registryText: realRegistry, llmsText: null })).toEqual([
+      "site drift: site/public/llms.txt is missing; run npm run gen:surfaces",
+    ]);
+  });
+});
+
 const DESIGN_SITE = join(process.cwd(), "site");
 const DESIGN_SCRIPT = join(process.cwd(), "scripts", "check-site-design.mjs");
 const DESIGN_BASELINE = join(process.cwd(), "scripts", "baselines", "site-design-baseline.json");
@@ -1740,6 +1805,18 @@ export const styles = stylex.create({
       expect(result.status).toBe(1);
       expect(result.stdout).toContain("FAIL shadow-var");
       expect(result.stdout).toContain("var(--shadow-button)");
+    });
+  });
+
+  it("flags html-lang when lang=en is removed from site/lib/htmlDocument.ts", () => {
+    withDesignFixture((root) => {
+      const docPath = join(root, "site", "lib", "htmlDocument.ts");
+      const original = readFileSync(docPath, "utf8");
+      writeFileSync(docPath, original.replace('<html lang="en"', "<html"));
+      const result = runDesignCheck(root);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain("FAIL html-lang");
+      expect(result.stdout).toContain("site/lib/htmlDocument.ts");
     });
   });
 

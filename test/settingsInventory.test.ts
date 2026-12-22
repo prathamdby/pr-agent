@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { parse as parseYaml } from "yaml";
@@ -63,16 +65,151 @@ describe("settings inventory", () => {
     }
   });
 
-  it("docs/configuration.md documents every ENV and EXTERNAL_ENV key", () => {
+  it("docs/configuration.md tables cover every ENV and EXTERNAL_ENV key", () => {
     const configurationDoc = fs.readFileSync(
       path.join(process.cwd(), "docs", "configuration.md"),
       "utf8",
     );
+    const tableRows = configurationDoc
+      .split("\n")
+      .filter((line) => line.startsWith("|"))
+      .join("\n");
     for (const key of [...Object.values(ENV), ...Object.values(EXTERNAL_ENV)]) {
       expect(
-        new RegExp(`(?<![A-Z0-9_])${key}(?![A-Z0-9_])`).test(configurationDoc),
-        `missing ${key} in docs/configuration.md; add a row for every env key`,
+        new RegExp(`(?<![A-Z0-9_])${key}(?![A-Z0-9_])`).test(tableRows),
+        `missing ${key} in docs/configuration.md tables; update scripts/surfaceRegistry.ts and run npm run gen:surfaces`,
       ).toBe(true);
+    }
+  });
+
+  it("keeps site/lib/generatedRegistry.json narrow and aligned with ENV and EXTERNAL_ENV", () => {
+    const projection = JSON.parse(
+      fs.readFileSync(path.join(process.cwd(), "site", "lib", "generatedRegistry.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(projection).not.toHaveProperty("softwareVersion");
+    expect(projection).not.toHaveProperty("version");
+    const projectedFeatureKeys = (projection.features as Array<{ key: string }>).map(
+      (entry) => entry.key,
+    );
+    expect(projectedFeatureKeys).toEqual(
+      Object.values(ENV).filter((key) => key.startsWith("FEATURE_")),
+    );
+    expect(projection.externalProviderKeys).toEqual(Object.values(EXTERNAL_ENV));
+  });
+
+  it("validates generated region markers, key sets, and atomic writes in gen-surfaces", async () => {
+    const genSurfacesUrl = pathToFileURL(
+      path.join(process.cwd(), "scripts", "gen-surfaces.mjs"),
+    ).href;
+    const { assertExactSet, buildExpectedSurfaces, syncGeneratedSurfaces } = (await import(
+      genSurfacesUrl
+    )) as {
+      assertExactSet: (
+        label: string,
+        actual: readonly string[],
+        expected: readonly string[],
+      ) => void;
+      buildExpectedSurfaces: (
+        rootDir?: string,
+      ) => Array<{ relPath: string; absPath: string; content: string }>;
+      syncGeneratedSurfaces: (
+        rootDir?: string,
+        opts?: { checkOnly?: boolean },
+      ) => { expected: Array<{ relPath: string }>; drifted: string[] };
+    };
+    expect(() => assertExactSet("sample", ["A", "A"], ["A"])).toThrow(/duplicate key: A/);
+    expect(() => assertExactSet("sample", ["A"], ["A", "B"])).toThrow(/missing=\[B\]/);
+    expect(() => assertExactSet("sample", ["A", "C"], ["A"])).toThrow(/extra=\[C\]/);
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-surfaces-"));
+    try {
+      const docsDir = path.join(tempRoot, "docs");
+      const siteLibDir = path.join(tempRoot, "site", "lib");
+      const sitePublicDir = path.join(tempRoot, "site", "public");
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.mkdirSync(siteLibDir, { recursive: true });
+      fs.mkdirSync(sitePublicDir, { recursive: true });
+      for (const rel of ["package.json", ".node-version", ".npmrc", "site/package.json"]) {
+        fs.copyFileSync(path.join(process.cwd(), rel), path.join(tempRoot, rel));
+      }
+
+      const configPath = path.join(docsDir, "configuration.md");
+      const featuresPath = path.join(docsDir, "features.md");
+
+      fs.writeFileSync(configPath, "no markers\n", "utf8");
+      fs.writeFileSync(featuresPath, "", "utf8");
+      expect(() => buildExpectedSurfaces(tempRoot)).toThrow(/missing start marker/);
+
+      fs.writeFileSync(
+        configPath,
+        [
+          "<!-- GENERATED:configuration-features:start -->",
+          "<!-- GENERATED:configuration-features:start -->",
+          "<!-- GENERATED:configuration-features:end -->",
+        ].join("\n"),
+        "utf8",
+      );
+      expect(() => buildExpectedSurfaces(tempRoot)).toThrow(/duplicate start marker/);
+
+      fs.writeFileSync(
+        configPath,
+        [
+          "<!-- GENERATED:configuration-features:end -->",
+          "<!-- GENERATED:configuration-features:start -->",
+        ].join("\n"),
+        "utf8",
+      );
+      expect(() => buildExpectedSurfaces(tempRoot)).toThrow(/end marker before start marker/);
+
+      fs.writeFileSync(
+        configPath,
+        [
+          "<!-- GENERATED:configuration-features:start -->",
+          "<!-- GENERATED:configuration-features:end -->",
+          "<!-- GENERATED:configuration-required:start -->",
+          "<!-- GENERATED:configuration-required:end -->",
+          "<!-- GENERATED:configuration-tuning:start -->",
+          "<!-- GENERATED:configuration-tuning:end -->",
+          "<!-- GENERATED:configuration-external-secrets:start -->",
+          "<!-- GENERATED:configuration-external-secrets:end -->",
+        ].join("\n"),
+        "utf8",
+      );
+      fs.writeFileSync(
+        featuresPath,
+        ["<!-- GENERATED:features-table:start -->", "<!-- GENERATED:features-table:end -->"].join(
+          "\n",
+        ),
+        "utf8",
+      );
+
+      const first = syncGeneratedSurfaces(tempRoot, { checkOnly: false });
+      expect(first.drifted).toEqual([
+        ".env.example",
+        "docs/configuration.md",
+        "docs/features.md",
+        "site/lib/generatedRegistry.json",
+        "site/public/llms.txt",
+      ]);
+      expect(fs.existsSync(path.join(tempRoot, ".env.example"))).toBe(true);
+      expect(fs.existsSync(path.join(siteLibDir, "generatedRegistry.json"))).toBe(true);
+      expect(fs.existsSync(path.join(sitePublicDir, "llms.txt"))).toBe(true);
+      expect(fs.readdirSync(tempRoot).some((entry) => entry.includes(".tmp-"))).toBe(false);
+      expect(fs.readdirSync(docsDir).some((entry) => entry.includes(".tmp-"))).toBe(false);
+
+      const second = syncGeneratedSurfaces(tempRoot, { checkOnly: true });
+      expect(second.drifted).toEqual([]);
+
+      fs.writeFileSync(
+        path.join(siteLibDir, "generatedRegistry.json"),
+        "<<<<<<< HEAD\n{bad",
+        "utf8",
+      );
+      const recovered = syncGeneratedSurfaces(tempRoot, { checkOnly: false });
+      expect(recovered.drifted).toEqual(["site/lib/generatedRegistry.json"]);
+      expect(syncGeneratedSurfaces(tempRoot, { checkOnly: true }).drifted).toEqual([]);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 

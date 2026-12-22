@@ -8,7 +8,8 @@
     "test/**/*.ts",
     "fuzz/**/*.ts",
     "vitest*.config.ts",
-    "scripts/dump-prompt.ts"
+    "scripts/dump-prompt.ts",
+    "scripts/surfaceRegistry.ts"
   ],
   "exclude": ["dist", "node_modules"]
 }

@@ -16,9 +16,12 @@ declare module "bun:test" {
     toBeUndefined(): void;
     toBeDefined(): void;
     toMatch(expected: RegExp | string): void;
+    toThrow(expected?: RegExp | string): void;
   }
   export function describe(name: string, fn: Fn): void;
   export function it(name: string, fn: Fn, timeout?: number): void;
+  export function beforeEach(fn: Fn): void;
+  export function afterEach(fn: Fn): void;
   export function afterAll(fn: Fn): void;
   export function expect<T>(value: T): Matchers<T>;
   export const mock: {
