@@ -1,0 +1,204 @@
+// Formal model of the phase-separated executor kernel and verdict projection outbox
+// (src/agentWork/executorKernel.ts, src/agentWork/verdictProjectionRepository.ts,
+// src/agentWork/verdictProjector.ts).
+
+type Head =
+    | H1
+    | H2
+
+type VerdictStatus =
+    | VNone
+    | VPending
+    | VProjected
+    | VSuperseded
+
+const ALLOW_STALE_EPOCH_COMMIT: Bool;
+const ALLOW_SPLIT_COMMIT: Bool;
+const ALLOW_PROJECT_WITHOUT_COMMIT: Bool;
+
+struct State {
+    current_head: Head,
+    live_epoch: 1..=2,
+    artifact_present: Bool,
+    artifact_head: Head,
+    artifact_epoch: 0..=2,
+    verdict_status: VerdictStatus,
+    produce_runs_on_current_head: 0..=2,
+    model_attempts: 0..=2,
+    publication_attempts: 0..=4,
+    published: Bool,
+    stale_epoch_committed: Bool,
+    projected_without_commit: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            current_head: H1,
+            live_epoch: 1,
+            artifact_present: false,
+            artifact_head: H1,
+            artifact_epoch: 0,
+            verdict_status: VNone,
+            produce_runs_on_current_head: 0,
+            model_attempts: 0,
+            publication_attempts: 0,
+            published: false,
+            stale_epoch_committed: false,
+            projected_without_commit: false,
+        }
+    }
+
+    // Worker produces canonical output and commits artifact + pending verdict projection atomically under live lease lock.
+    action produce_and_commit(self, worker_epoch: 1..=2) -> State {
+        require !self.published;
+        require worker_epoch == self.live_epoch || ALLOW_STALE_EPOCH_COMMIT;
+        require !self.artifact_present || self.artifact_head != self.current_head;
+        require self.model_attempts < 2;
+        let stale = worker_epoch != self.live_epoch;
+        let next_verdict = if ALLOW_SPLIT_COMMIT { VNone } else { VPending };
+        Self {
+            ..self,
+            artifact_present: true,
+            artifact_head: self.current_head,
+            artifact_epoch: worker_epoch,
+            verdict_status: next_verdict,
+            produce_runs_on_current_head: 1,
+            model_attempts: self.model_attempts + 1,
+            publication_attempts: 0,
+            stale_epoch_committed: self.stale_epoch_committed || stale,
+        }
+    }
+
+    // Recovery skips Produce and retries Project from committed artifact; only publication_attempts increments.
+    action project_transient_fail(self, worker_epoch: 1..=2) -> State {
+        require !self.published;
+        require worker_epoch == self.live_epoch;
+        require self.artifact_present;
+        require self.artifact_head == self.current_head;
+        require self.publication_attempts < 4;
+        Self {
+            ..self,
+            publication_attempts: self.publication_attempts + 1,
+        }
+    }
+
+    // Active worker projects committed artifact + verdict outbox and cleans up artifact.
+    action project_and_cleanup(self, worker_epoch: 1..=2) -> State {
+        require !self.published;
+        require worker_epoch == self.live_epoch;
+        require self.artifact_present || ALLOW_PROJECT_WITHOUT_COMMIT;
+        require !self.artifact_present || self.artifact_head == self.current_head;
+        require self.publication_attempts < 4;
+        let missing_commit = !self.artifact_present;
+        Self {
+            ..self,
+            published: true,
+            artifact_present: false,
+            verdict_status: VProjected,
+            publication_attempts: self.publication_attempts + 1,
+            projected_without_commit: self.projected_without_commit || missing_commit,
+        }
+    }
+
+    // Diagnostics sweep recovers a stranded pending verdict projection without rerunning Produce.
+    action recover_stranded_verdict(self) -> State {
+        require self.verdict_status == VPending;
+        Self {
+            ..self,
+            verdict_status: VProjected,
+        }
+    }
+
+    // PR head advances from H1 to H2, invalidating H1 artifact for future Produce runs.
+    action advance_head(self) -> State {
+        require !self.published;
+        require self.current_head == H1;
+        Self {
+            ..self,
+            current_head: H2,
+            produce_runs_on_current_head: 0,
+        }
+    }
+
+    // Lease expires and replacement worker takes over at epoch 2.
+    action lease_takeover(self) -> State {
+        require !self.published;
+        require self.live_epoch == 1;
+        Self {
+            ..self,
+            live_epoch: 2,
+        }
+    }
+
+    fn no_stale_epoch_commit(self) -> Bool {
+        !self.stale_epoch_committed
+    }
+
+    fn no_split_commit(self) -> Bool {
+        !self.artifact_present || self.verdict_status != VNone
+    }
+
+    fn no_project_without_commit(self) -> Bool {
+        !self.projected_without_commit
+    }
+
+    fn at_most_one_produce_per_head(self) -> Bool {
+        self.produce_runs_on_current_head <= 1
+    }
+
+    fn cleanup_on_publish(self) -> Bool {
+        !self.published || !self.artifact_present
+    }
+
+    action next(self) -> State {
+        any {
+            self.produce_and_commit(1),
+            self.produce_and_commit(2),
+            self.project_transient_fail(1),
+            self.project_transient_fail(2),
+            self.project_and_cleanup(1),
+            self.project_and_cleanup(2),
+            self.recover_stranded_verdict(),
+            self.advance_head(),
+            self.lease_takeover(),
+        }
+    }
+}
+
+model safe {
+    const ALLOW_STALE_EPOCH_COMMIT = false;
+    const ALLOW_SPLIT_COMMIT = false;
+    const ALLOW_PROJECT_WITHOUT_COMMIT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_stale_epoch_commit,
+        State::no_split_commit,
+        State::no_project_without_commit,
+        State::at_most_one_produce_per_head,
+        State::cleanup_on_publish,
+    ];
+    deadlock = false;
+}
+
+model bug_stale_epoch_commit {
+    ..safe;
+    const ALLOW_STALE_EPOCH_COMMIT = true;
+    invariants = [State::no_stale_epoch_commit];
+    expect = invariant(State::no_stale_epoch_commit);
+}
+
+model bug_split_commit {
+    ..safe;
+    const ALLOW_SPLIT_COMMIT = true;
+    invariants = [State::no_split_commit];
+    expect = invariant(State::no_split_commit);
+}
+
+model bug_project_without_commit {
+    ..safe;
+    const ALLOW_PROJECT_WITHOUT_COMMIT = true;
+    invariants = [State::no_project_without_commit];
+    expect = invariant(State::no_project_without_commit);
+}

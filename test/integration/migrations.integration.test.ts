@@ -78,6 +78,7 @@ const EXPECTED_MIGRATIONS = [
   "046_relight_unknown_ci_rollup.sql",
   "047_ci_state_checks_trigger_scope.sql",
   "048_work_output_artifacts.sql",
+  "049_verdict_projections.sql",
 ].toSorted();
 
 function migrationFilesOnDisk(): string[] {
@@ -995,13 +996,13 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         }
         await runMigrations(dbPool, { migrationsDir: partialDir });
         expect(
-          (await dbPool.query("SELECT to_regclass('work_output_artifacts') AS rel")).rows[0]?.rel,
+          (await dbPool.query("SELECT to_regclass('verdict_projections') AS rel")).rows[0]?.rel,
         ).toBeNull();
 
         await runMigrations(dbPool);
         expect(
-          (await dbPool.query("SELECT to_regclass('work_output_artifacts') AS rel")).rows[0]?.rel,
-        ).toBe("work_output_artifacts");
+          (await dbPool.query("SELECT to_regclass('verdict_projections') AS rel")).rows[0]?.rel,
+        ).toBe("verdict_projections");
         const count = await dbPool.query<{ n: number }>(
           "SELECT count(*)::int AS n FROM schema_migrations",
         );

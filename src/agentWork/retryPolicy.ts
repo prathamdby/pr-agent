@@ -23,7 +23,13 @@ const DETERMINISTIC_FAILURE_CODES: ReadonlySet<AppErrorCode> = new Set([
 export function retryDispositionFor(error: unknown): RetryDisposition {
   if (isStaleHeadReplacementExhausted(error)) return "terminal";
   if (isCancelAbortError(error)) return "terminal";
-  if (isAppError(error) && error.code === "agent_work.attempts_exhausted") return "terminal";
+  if (
+    isAppError(error) &&
+    (error.code === "agent_work.attempts_exhausted" ||
+      error.code === "agent_work.publication_attempts_exhausted")
+  ) {
+    return "terminal";
+  }
   if (
     isAppError(error) &&
     (error.code === "github.essential_access_denied" || error.code === "github.preflight_exhausted")

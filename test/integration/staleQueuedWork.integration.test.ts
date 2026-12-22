@@ -287,6 +287,99 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     expect(capture.mock.calls.filter(([event]) => event.event === "work completed")).toEqual([]);
   });
 
+  it.each(["a lost worker", "a cancel request"] as const)(
+    "supersedes a pending verdict projection before closing the check after %s",
+    async (cause) => {
+      const cfg = makeTestConfig();
+      const ageSeconds = cfg.queue.prActorLeaseTtlSeconds + STALE_QUEUED_WORK_GRACE_SECONDS + 60;
+      const { id, resourceKey } = await insertAgedQueuedWork({ ageSeconds });
+      await pool.query(
+        `UPDATE agent_work_items
+            SET status = 'running', started_at = created_at, cancel_requested_at = $2
+          WHERE id = $1`,
+        [id, cause === "a cancel request" ? new Date() : null],
+      );
+      await pool.query(
+        `INSERT INTO verdict_projections (
+           work_item_id, projection_kind, resource_key, review_lens, head_sha, payload_hash, payload
+         ) VALUES ($1, 'review_verdict', $2, 'review', 'h', $3, '{}'::jsonb)`,
+        [id, resourceKey, "a".repeat(64)],
+      );
+      const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
+      vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
+        token: "synthetic-integration-token",
+        expiresAtTs: Date.now() + 60_000,
+        ttlMs: 60_000,
+      });
+      vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
+      const check = await fake.surface.startReviewCheck("h", id, "Running");
+      await recordReviewCheckRun(pool, {
+        workItemId: id,
+        resourceKey,
+        reviewLens: "review",
+        githubId: check.id,
+        detail: { status: "in_progress" },
+      });
+      const statusNow = async () =>
+        (
+          await pool.query<{ verdict_status: string }>(
+            "SELECT verdict_status FROM verdict_projections WHERE work_item_id = $1",
+            [id],
+          )
+        ).rows[0]?.verdict_status;
+      const statusAtCheckClose: (string | undefined)[] = [];
+      const finish = fake.surface.finishReviewCheck.bind(fake.surface);
+      vi.spyOn(fake.surface, "finishReviewCheck").mockImplementation(async (...args) => {
+        statusAtCheckClose.push(await statusNow());
+        return finish(...args);
+      });
+
+      await reconcileLostRunningWork({
+        cfg,
+        pool,
+        items:
+          cause === "a lost worker"
+            ? [{ workItemId: id, resourceKey, workType: "review", ageSeconds }]
+            : [],
+      });
+
+      expect(statusAtCheckClose).toEqual(["superseded"]);
+    },
+  );
+
+  it("sweeps stranded verdicts when the open-check listing fails", async () => {
+    const { id, resourceKey } = await insertAgedQueuedWork();
+    await pool.query(
+      "UPDATE agent_work_items SET status = 'failed', completed_at = now() WHERE id = $1",
+      [id],
+    );
+    await pool.query(
+      `INSERT INTO verdict_projections (
+         work_item_id, projection_kind, resource_key, review_lens, head_sha, payload_hash, payload
+       ) VALUES ($1, 'review_verdict', $2, 'review', 'h', $3, '{}'::jsonb)`,
+      [id, resourceKey, "a".repeat(64)],
+    );
+    const query = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>;
+    const spy = vi
+      .spyOn(pool, "query")
+      .mockImplementation((...args: unknown[]) =>
+        String(args[0]).includes("CROSS JOIN LATERAL")
+          ? Promise.reject(new Error("open check listing failed"))
+          : query(...args),
+      );
+
+    await reconcileLostRunningWork({ cfg: makeTestConfig(), pool, items: [] });
+
+    spy.mockRestore();
+    expect(
+      (
+        await pool.query("SELECT verdict_status FROM verdict_projections WHERE work_item_id = $1", [
+          id,
+        ])
+      ).rows,
+    ).toEqual([{ verdict_status: "superseded" }]);
+  });
+
   it("does not flag a queued review that still has an intake job waiting", async () => {
     const { id } = await insertAgedQueuedWork();
     const jobId = await boss.send(

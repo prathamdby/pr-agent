@@ -63,6 +63,9 @@ import {
   transitionCancelRequestedLostRunning,
   transitionCancelRequestedStaleQueued,
 } from "./workItemStateRepository.ts";
+import { isRecord } from "../util/typeGuards.ts";
+import { supersedePendingVerdictProjectionsForWorkItem } from "./verdictProjectionRepository.ts";
+import { recoverStrandedVerdictProjections } from "./verdictProjector.ts";
 import type { WorkType } from "./types.ts";
 
 export const WORKER_CONSUMER_QUEUES = [
@@ -751,6 +754,7 @@ async function finishCancelRequestedRunningWork(pool: Pool) {
   );
   for (const row of rows.rows) {
     if (!(await transitionCancelRequestedLostRunning(pool, row))) continue;
+    await supersedePendingVerdictProjectionsForWorkItem(pool, row.id);
     const core = await getWorkItemCore(pool, row.id);
     if (core == null) continue;
     await recordLostRunningTerminal(
@@ -781,6 +785,7 @@ export async function reconcileLostRunningWork(params: {
         params.cfg.queue.prActorLeaseTtlSeconds + STALE_QUEUED_WORK_GRACE_SECONDS,
       );
       if (!marked) continue;
+      await supersedePendingVerdictProjectionsForWorkItem(params.pool, item.workItemId);
       await recordLostRunningTerminal(params.pool, core, {
         kind: "failure",
         failure: {
@@ -819,7 +824,6 @@ export async function reconcileLostRunningWork(params: {
     logWarn("lost_running_work_open_check_list_failed", {
       message: errorMessage(error),
     });
-    return;
   }
 
   for (const item of extra) {
@@ -839,6 +843,86 @@ export async function reconcileLostRunningWork(params: {
       });
     }
   }
+
+  try {
+    await reconcileStrandedVerdictProjections({
+      cfg: params.cfg,
+      pool: params.pool,
+    });
+  } catch (error) {
+    logWarn("stranded_verdict_projections_sweep_failed", {
+      message: errorMessage(error),
+    });
+  }
+}
+
+export async function reconcileStrandedVerdictProjections(params: {
+  readonly cfg: Config;
+  readonly pool: Pool;
+  readonly limit?: number;
+  readonly minAgeSeconds?: number;
+}) {
+  return recoverStrandedVerdictProjections({
+    cfg: params.cfg,
+    pool: params.pool,
+    limit: params.limit,
+    minAgeSeconds: params.minAgeSeconds,
+    createPrSurface: async (core, row) => {
+      const saved = await loadGithubCapabilityObservation(params.pool, core);
+      const available = availableInstallationCapabilities({
+        appId: params.cfg.github.appId,
+        installationId: core.installationId,
+        owner: core.owner,
+        repo: core.repo,
+      });
+      const unknown = unknownInstallationCapabilities(
+        available.scope,
+        String(saved?.generation ?? 0),
+      );
+      const capabilities = createReviewCapabilityPolicy(
+        saved == null
+          ? available
+          : {
+              ...available,
+              generation: String(saved.generation),
+              availability: { ...unknown.availability, ...saved.capabilities },
+            },
+        saved == null
+          ? undefined
+          : async (operation) => {
+              await recordGithubCapabilityDenial(params.pool, {
+                installationId: core.installationId,
+                owner: core.owner,
+                repo: core.repo,
+                generation: saved.generation,
+                operation,
+              });
+            },
+      );
+      const hasReviewEvent = isRecord(row.payload) && row.payload.reviewEvent != null;
+      if (
+        capabilities.access("checksWrite") !== "available" &&
+        capabilities.access("statusesWrite") !== "available" &&
+        !(hasReviewEvent && capabilities.access("reviewWrite") === "available")
+      ) {
+        return null;
+      }
+      const installation = await productionInstallationSurface.token(
+        params.cfg,
+        core.installationId,
+      );
+      return productionInstallationSurface.create({
+        cfg: params.cfg,
+        installationId: core.installationId,
+        owner: core.owner,
+        repo: core.repo,
+        prNumber: core.prNumber,
+        installation,
+        capabilities,
+        mutationBoundary: unfencedSurface(),
+      });
+    },
+  });
 }
 
 async function finishCancelRequestedQueuedWork(pool: Pool) {

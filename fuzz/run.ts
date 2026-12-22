@@ -5,6 +5,7 @@ import { askQuotaTarget } from "./targets/askQuota.ts";
 import { ciRollupTarget } from "./targets/ciRollup.ts";
 import { diffIndexTarget } from "./targets/diffIndex.ts";
 import { evidenceLedgerTarget } from "./targets/evidenceLedger.ts";
+import { executorKernelTarget } from "./targets/executorKernel.ts";
 import { findingLifecycleTarget } from "./targets/findingLifecycle.ts";
 import { operationIntentTarget } from "./targets/operationIntent.ts";
 import { prActorLeaseTarget } from "./targets/prActorLease.ts";
@@ -27,6 +28,7 @@ const ALL_TARGETS: readonly FuzzTarget[] = [
   findingLifecycleTarget,
   operationIntentTarget,
   saveThenPublishTarget,
+  executorKernelTarget,
   viewCacheTarget,
   reviewVerdictTarget,
   prActorLeaseTarget,
