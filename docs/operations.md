@@ -451,8 +451,8 @@ validated, secret-redacted publication output in `work_output_artifacts`
 (migration 048) bound to work item, head SHA, input fingerprint, and lease
 epoch so pre-acceptance delivery retries resend without rerunning the model.
 Migration 049 adds `verdict_projections` as the durable verdict projection
-outbox for the phased executor kernel (`runPhasedExecutor`), ready for
-executors as they cut over to phased execution.
+outbox for the phased executor kernel (`runPhasedExecutor`). `review` and
+`verification` use it to project their verdicts.
 Rows are deleted after publication completes and cascade with
 `agent_work_items` retention. A configured PostHog project still keeps
 credential-redacted prompts and tool arguments. An empty
