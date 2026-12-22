@@ -12,7 +12,7 @@ import { shutdownAnalytics } from "../analytics/index.ts";
 import { initTraces } from "../traces/recorder.ts";
 import { errorCode, errorMessage } from "../errors/appError.ts";
 import { logWarn, type RequestLogger } from "../evlog.ts";
-import { createStartedBoss, ensureAgentQueues, stopBoss } from "./boss.ts";
+import { createStartedBoss, drainBoss, ensureAgentQueues, stopBoss } from "./boss.ts";
 import { createExecutionTracker, type ExecutionTracker } from "./executionTracker.ts";
 import { runDelivery, type IntakeCommand } from "./intake/delivery.ts";
 import type { AskQuotaConfig } from "./askQuota.ts";
@@ -64,6 +64,7 @@ export type AgentWorkPoolHandle = {
 
 export type AgentWorkBossHandle = {
   readonly boss: PgBoss;
+  readonly drain: () => Promise<void>;
   readonly close: () => Promise<void>;
 };
 
@@ -105,24 +106,24 @@ export async function openAgentWorkBoss(
   options?: { readonly shutdownAnalytics?: boolean },
 ): Promise<AgentWorkBossHandle> {
   const boss = await retryTransientConnect(() => createStartedBoss(cfg));
+  const drainTimeoutMs = cfg.queue.shutdownDrainTimeoutSeconds * 1000;
   try {
     await ensureAgentQueues(boss, cfg, pool);
   } catch (error) {
-    await stopBoss(boss, cfg.queue.shutdownDrainTimeoutSeconds * 1000).catch(
-      (closeError: unknown) => {
-        const code = errorCode(closeError);
-        logWarn("agent_work_boss_stop_failed", {
-          message: errorMessage(closeError),
-          ...(code != null ? { errorCode: code } : {}),
-        });
-      },
-    );
+    await stopBoss(boss, drainTimeoutMs).catch((closeError: unknown) => {
+      const code = errorCode(closeError);
+      logWarn("agent_work_boss_stop_failed", {
+        message: errorMessage(closeError),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    });
     throw error;
   }
   return {
     boss,
+    drain: () => drainBoss(boss, drainTimeoutMs),
     close: async () => {
-      await stopBoss(boss, cfg.queue.shutdownDrainTimeoutSeconds * 1000);
+      await stopBoss(boss, drainTimeoutMs);
       if (options?.shutdownAnalytics !== false) await shutdownAnalytics();
     },
   };
@@ -185,7 +186,7 @@ export async function openAgentWorkWorkerResources(
     executions,
     close: async () => {
       const outcomes: PromiseSettledResult<unknown>[] = [];
-      outcomes.push(...(await Promise.allSettled([bossHandle.close()])));
+      outcomes.push(...(await Promise.allSettled([bossHandle.drain()])));
       outcomes.push(...(await Promise.allSettled([executions.settle(settleTimeoutMs)])));
       outcomes.push(
         ...(await Promise.allSettled([
@@ -202,6 +203,7 @@ export async function openAgentWorkWorkerResources(
           settleTimeoutMs,
         });
       }
+      outcomes.push(...(await Promise.allSettled([bossHandle.close()])));
       outcomes.push(...(await Promise.allSettled([poolHandle.close()])));
       for (const outcome of outcomes) {
         if (outcome.status === "rejected") throw outcome.reason;

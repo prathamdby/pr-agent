@@ -3264,6 +3264,9 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         controlledBoss as unknown as PgBoss,
       );
       vi.spyOn(bossModule, "ensureAgentQueues").mockResolvedValue(undefined);
+      vi.spyOn(bossModule, "drainBoss").mockImplementation(async () => {
+        events.push("boss.drain");
+      });
       vi.spyOn(bossModule, "stopBoss").mockImplementation(async () => {
         events.push("boss.stop");
       });
@@ -3473,6 +3476,9 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       expect(scenario.markError).toBeUndefined();
       expect(scenario.dispatchError).toBeUndefined();
       expect(markBeforePoolEnd).toBe(true);
+      expect(scenario.events.indexOf("boss.stop")).toBeGreaterThan(
+        scenario.events.indexOf("mark.completed"),
+      );
       expect(scenario.warnings).not.toContain("agent_worker_shutdown_incomplete");
       expect(row?.status).toBe("completed");
       expect(terminal.rows[0]?.completed_at).not.toBeNull();
