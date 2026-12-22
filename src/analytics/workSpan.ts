@@ -59,6 +59,7 @@ export type SpecialistWorkSpan = WorkSpanBase & {
   readonly classification?: string;
   readonly attempts?: number;
   readonly deadlineHit?: boolean;
+  readonly errorMessage?: string;
 };
 
 export type WorkSpan = LlmWorkSpan | PublishWorkSpan | CheckpointWorkSpan | SpecialistWorkSpan;

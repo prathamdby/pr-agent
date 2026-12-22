@@ -329,6 +329,24 @@ describe("runSpecialist", () => {
     });
   });
 
+  it("records the provider error behind a failed specialist run", async () => {
+    runnerMocks.behaviors.push(
+      { kind: "error", error: new Error("Stream ended without finish_reason") },
+      { kind: "error", error: new Error("Stream ended without finish_reason") },
+    );
+    const outcome = await runSpecialist(specialistArgs({ agentEvents: agentEventsContext }));
+    expect(outcome.kind).toBe("error");
+    const spans = runnerMocks.recordExecutionSpan.mock.calls.map(([span]) => span);
+    expect(spans.at(-1)).toMatchObject({
+      spanName: "specialist:correctness:run",
+      isError: true,
+      error: {
+        code: "review.specialist_failed",
+        message: expect.stringContaining("Stream ended without finish_reason"),
+      },
+    });
+  });
+
   it("raises the tool-round budget and attempts the fallback model on an escalated run", async () => {
     const cfg = makeTestConfig({
       models: { fallbackProvider: "anthropic", fallbackModel: "claude-sonnet-4" },
