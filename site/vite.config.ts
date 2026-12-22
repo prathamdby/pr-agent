@@ -66,7 +66,7 @@ const siteDir = fileURLToPath(new URL(".", import.meta.url));
 const renderer = process.env.SITE_RENDERER === "react-dom" ? "react-dom" : "redact";
 const outDir = process.env.SITE_OUT_DIR ?? "dist";
 
-export default defineConfig(({ command, isSsrBuild }) => {
+export default defineConfig(({ command, isSsrBuild, isPreview }) => {
   const revisionDates =
     command === "build"
       ? readPreparedRevisionDates({ siteDir })
@@ -98,7 +98,7 @@ export default defineConfig(({ command, isSsrBuild }) => {
     );
   }
   return {
-    appType: command === "serve" ? "custom" : "spa",
+    appType: command === "serve" && !isPreview ? "custom" : "spa",
     ssr: { noExternal: true },
     resolve: {
       alias: { "@": resolve(siteDir) },

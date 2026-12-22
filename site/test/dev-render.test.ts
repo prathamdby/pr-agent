@@ -71,6 +71,33 @@ function stopProcess(pid: number | undefined): void {
   }
 }
 
+describe("site preview server", () => {
+  it("serves the built landing page at /", async () => {
+    const port = await freePort();
+    const preview = spawn(
+      process.execPath,
+      ["run", "preview", "--", "--port", String(port), "--strictPort"],
+      { cwd: siteDir, stdio: "ignore", detached: true },
+    );
+    try {
+      const deadline = Date.now() + 60_000;
+      let response: Response | undefined;
+      while (response === undefined && Date.now() < deadline) {
+        response = await fetch(`http://127.0.0.1:${port}/`, {
+          signal: AbortSignal.timeout(2_000),
+        }).catch(() => undefined);
+        if (response === undefined) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+      expect(response?.status).toBe(200);
+      expect(await response?.text()).toContain("<h1");
+    } finally {
+      stopProcess(preview.pid);
+    }
+  }, 90_000);
+});
+
 describe("site dev server", () => {
   it("renders SSR HTML, hydrates cleanly, and matches production route parity", async () => {
     const port = await freePort();
