@@ -98,8 +98,10 @@ import {
   DEFAULT_QUEUE_RETRY_LIMIT,
   DEFAULT_RETENTION_CRON,
   DEFAULT_RETENTION_ENABLED,
+  DEFAULT_REVIEW_CHECK_FAIL_SEVERITY,
   DEFAULT_REVIEW_CONCURRENCY,
   DEFAULT_REVIEW_SPECIALIST_TIMEOUT_MS,
+  DEFAULT_REVIEW_TESTS_EVIDENCE,
   DEFAULT_ROLE,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
   DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
@@ -110,15 +112,18 @@ import {
   ENV,
   EXTERNAL_ENV,
   GITHUB_AUTHOR_ASSOCIATIONS,
+  LOG_LEVELS,
+  PI_THINKING_CEILINGS,
   REVIEW_CADENCE_MODES,
+  REVIEW_CHECK_FAIL_SEVERITIES,
   REVIEW_FEATURE_MODES,
   REVIEW_LABELS_MODES,
+  ROLE_VALUES,
   VERIFICATION_FEATURE_MODES,
   type Features,
+  type ReviewCheckFailSeverity,
 } from "./envKeys.ts";
 import { MAX_INLINE_REVIEW_COMMENTS, MAX_THREAD_PUBLISH_CALLS } from "./reviewConstants.ts";
-
-const PI_THINKING_CEILINGS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const ALLOWED_ASSOCIATIONS = new Set<string>(GITHUB_AUTHOR_ASSOCIATIONS);
 
 export type Config = {
@@ -169,7 +174,7 @@ export type Config = {
   readonly review: {
     readonly specialistTimeoutMs: number;
     readonly testsEvidence: boolean;
-    readonly checkFailSeverity: "P0" | "P1" | "P2" | "P3";
+    readonly checkFailSeverity: ReviewCheckFailSeverity;
     readonly maxInlineComments: number;
     readonly maxThreadPublishCalls: number;
   };
@@ -441,7 +446,7 @@ async function readModels(role: "web" | "worker"): Promise<Config["models"]> {
 }
 
 export async function loadConfig(): Promise<Config> {
-  const role = readEnum(ENV.ROLE, ["web", "worker"] as const, DEFAULT_ROLE);
+  const role = readEnum(ENV.ROLE, ROLE_VALUES, DEFAULT_ROLE);
   const runtime = {
     port: posNum(ENV.PORT, DEFAULT_PORT),
     databaseUrl: requireEnv(ENV.DATABASE_URL),
@@ -594,11 +599,11 @@ export async function loadConfig(): Promise<Config> {
       ),
     },
     review: {
-      testsEvidence: readBool(ENV.REVIEW_TESTS_EVIDENCE, false),
+      testsEvidence: readBool(ENV.REVIEW_TESTS_EVIDENCE, DEFAULT_REVIEW_TESTS_EVIDENCE),
       checkFailSeverity: readEnum(
         ENV.REVIEW_CHECK_FAIL_SEVERITY,
-        ["P0", "P1", "P2", "P3"] as const,
-        "P2",
+        REVIEW_CHECK_FAIL_SEVERITIES,
+        DEFAULT_REVIEW_CHECK_FAIL_SEVERITY,
       ),
       specialistTimeoutMs: posNum(
         ENV.REVIEW_SPECIALIST_TIMEOUT_MS,
@@ -700,11 +705,7 @@ export async function loadConfig(): Promise<Config> {
       host: optionalEnv(ENV.POSTHOG_HOST, DEFAULT_POSTHOG_HOST).trim(),
     },
     logging: {
-      level: readEnum(
-        ENV.LOG_LEVEL,
-        ["debug", "info", "warn", "error"] as const,
-        DEFAULT_LOG_LEVEL,
-      ),
+      level: readEnum(ENV.LOG_LEVEL, LOG_LEVELS, DEFAULT_LOG_LEVEL),
       pretty: readBool(ENV.LOG_PRETTY, process.env.NODE_ENV !== "production"),
       redact: readBool(ENV.LOG_REDACT, DEFAULT_LOG_REDACT),
     },

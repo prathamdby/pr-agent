@@ -1,7 +1,11 @@
 ---
 globs:
   - "src/**/*.ts"
+  - "scripts/surfaceRegistry.ts"
+  - "scripts/gen-surfaces.mjs"
   - ".env.example"
   - "docs/configuration.md"
+  - "site/lib/generatedRegistry.json"
+  - "site/public/llms.txt"
 ---
-Every tunable has one home, catalogued in `docs/configuration.md`. Env-backed knob: name in `ENV` (`src/settings/envKeys.ts`), default and slice parse in `loadConfig` (`src/settings/config.ts`), a line in `.env.example`, a row in `docs/configuration.md`; `test/settingsInventory.test.ts` fails when `.env.example` and `ENV` drift. Code constant: `src/settings/constants.ts` or `src/settings/reviewConstants.ts`. Import through `../settings/index.ts`. Take `Config` only at runtime entry points (`src/index.ts`, `src/worker.ts`) and pass values down; a module needing one slice takes `Config["slice"]` or `Pick<Config, "slice">`, and tests build slices with `makeTestConfig`. Flag a timeout, cap, count, queue name, marker, or user-facing sentence in a feature module; compare `TRIAGE_*` and `VERIFICATION_STUB_MARKER` as settings constants, not feature literals.
+Every env-backed knob has one name and default in `src/settings/envKeys.ts` (or `src/settings/constants.ts`), one parser in `loadConfig` (`src/settings/config.ts`), and one typed entry in `scripts/surfaceRegistry.ts`. Run `npm run gen:surfaces` to regenerate `.env.example`, `docs/configuration.md` tables, `docs/features.md` table, `site/lib/generatedRegistry.json`, and `site/public/llms.txt`; never hand-edit generated regions. Guards: `scripts/gen-surfaces.mjs` (`--check` in `check:guards`) and `test/settingsInventory.test.ts`. Compiled constants live in `src/settings/constants.ts` or `src/settings/reviewConstants.ts` and import through `src/settings/index.ts`. Take `Config` only at `src/index.ts` and `src/worker.ts`; pass slices down. Flag timeouts, caps, queue names, markers, or user-facing literals inside feature modules.

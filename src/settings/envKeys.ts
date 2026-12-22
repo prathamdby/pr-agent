@@ -85,6 +85,19 @@ export const DESCRIBE_FEATURE_MODES = ["off", "manual", "auto"] as const;
 export const VERIFICATION_FEATURE_MODES = ["off", "manual", "auto"] as const;
 export const COMMAND_FEATURE_MODES = ["off", "manual"] as const;
 export const REVIEW_LABELS_MODES = ["off", "size", "size+security"] as const;
+export const ROLE_VALUES = ["web", "worker"] as const;
+export const PI_THINKING_CEILINGS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export const REVIEW_CHECK_FAIL_SEVERITIES = ["P0", "P1", "P2", "P3"] as const;
+export type ReviewCheckFailSeverity = (typeof REVIEW_CHECK_FAIL_SEVERITIES)[number];
+export const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 
 export type Features = {
   readonly review: (typeof REVIEW_FEATURE_MODES)[number];
@@ -122,6 +135,8 @@ export const DEFAULT_PI_PROVIDER_MAX_RETRY_DELAY_MS = 60_000;
 export const DEFAULT_AGENT_EVENTS_ENABLED = true;
 export const DEFAULT_PROVIDER_PROMPT_TIMEOUT_MS = 300_000;
 export const DEFAULT_REVIEW_SPECIALIST_TIMEOUT_MS = 900_000;
+export const DEFAULT_REVIEW_TESTS_EVIDENCE = false;
+export const DEFAULT_REVIEW_CHECK_FAIL_SEVERITY: ReviewCheckFailSeverity = "P2";
 
 export const DEFAULT_REVIEW_CONCURRENCY = 2;
 export const DEFAULT_ASK_CONCURRENCY = 1;

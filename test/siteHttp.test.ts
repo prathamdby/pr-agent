@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
 import {
@@ -20,15 +20,20 @@ import {
 } from "../site/lib/agentResources.ts";
 import {
   conditionalResponse,
+  entityTag,
   httpDate,
-  revisionFor,
   type ConditionalHeaders,
+  type ContentRevisionManifest,
 } from "../site/lib/contentRevision.ts";
+import {
+  resetContentRevisionStore,
+  revisionFor,
+  setContentRevisionManifestForTest,
+} from "../site/lib/contentRevisionStore.ts";
 import {
   DOCUMENT_CACHE_CONTROL,
   agentInstructionsResponse,
   decorateHtmlResponse,
-  withoutModulePreload,
   homeMarkdownDocumentResponse,
   homeMarkdownResponse,
   landingHtmlConditional,
@@ -37,7 +42,6 @@ import {
   notAcceptableResponse,
   notFoundResponse,
   openApiResponse,
-  restateAcceptAsHtml,
   sitemapResponse,
   varyOn,
   varyOnAccept,
@@ -47,6 +51,41 @@ const DISCOVERY_LINK = `<${API_CATALOG.path}>; rel="api-catalog"; type="${API_CA
 const HTML_LINK = `<${LANDING_PAGE_MARKDOWN.path}>; rel="alternate"; type="${LANDING_PAGE_MARKDOWN.mediaType}", <${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const MARKDOWN_LINK = `<${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const LANDING_MARKDOWN_LINK = `</>; rel="canonical", ${MARKDOWN_LINK}`;
+
+const TEST_MANIFEST: ContentRevisionManifest = {
+  landing: {
+    hash: "1".repeat(64),
+    revisedAt: "2026-12-13T00:11:58.401Z",
+  },
+  landingHtml: {
+    hash: "2".repeat(64),
+    revisedAt: "2026-12-13T00:11:58.401Z",
+  },
+  llms: {
+    hash: "3".repeat(64),
+    revisedAt: "2026-12-20T18:26:43.366Z",
+  },
+  agents: {
+    hash: "4".repeat(64),
+    revisedAt: "2026-12-07T15:58:03.626Z",
+  },
+  openapi: {
+    hash: "5".repeat(64),
+    revisedAt: "2026-11-25T05:37:50.000Z",
+  },
+  sitemap: {
+    hash: "6".repeat(64),
+    revisedAt: "2026-12-20T18:26:43.366Z",
+  },
+};
+
+beforeEach(() => {
+  setContentRevisionManifestForTest(TEST_MANIFEST);
+});
+
+afterEach(() => {
+  resetContentRevisionStore();
+});
 
 function rendered(status: number): Response {
   return new Response('<!DOCTYPE html><html lang="en"><body>page</body></html>', {
@@ -170,16 +209,6 @@ describe("decorateHtmlResponse", () => {
 
   it("keeps the body the router produced", async () => {
     expect(await decorateHtmlResponse(rendered(200)).text()).toContain("<body>page</body>");
-  });
-
-  it("drops modulepreload links so they do not compete with first paint", async () => {
-    const response = new Response(
-      '<link rel="modulepreload" href="/assets/app.js"/><body>page</body>',
-      { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
-    );
-    const html = await (await withoutModulePreload(response)).text();
-    expect(html).not.toContain("modulepreload");
-    expect(html).toContain("<body>page</body>");
   });
 
   it("does not overwrite a Cache-Control the route already set", () => {
@@ -342,34 +371,6 @@ describe("agent identity queries", () => {
   });
 });
 
-describe("restateAcceptAsHtml", () => {
-  it("rewrites a header the renderer would refuse", () => {
-    const headers = new Headers({ Accept: "text/*" });
-    restateAcceptAsHtml(headers);
-    expect(headers.get("Accept")).toBe("text/html");
-  });
-
-  it("rewrites a markdown request so the renderer can still produce the 404", () => {
-    const headers = new Headers({ Accept: "text/markdown" });
-    restateAcceptAsHtml(headers);
-    expect(headers.get("Accept")).toBe("text/html");
-  });
-
-  it("leaves a header the renderer already accepts", () => {
-    for (const accept of ["text/html", "*/*", "text/html,application/xhtml+xml", "text/*, */*"]) {
-      const headers = new Headers({ Accept: accept });
-      restateAcceptAsHtml(headers);
-      expect(headers.get("Accept")).toBe(accept);
-    }
-  });
-
-  it("leaves a missing header alone, since the renderer defaults it to the catch-all", () => {
-    const headers = new Headers();
-    restateAcceptAsHtml(headers);
-    expect(headers.get("Accept")).toBeNull();
-  });
-});
-
 describe("notAcceptableResponse", () => {
   it("lists the representations in the order the caller produces them", async () => {
     expect(await notAcceptableResponse(["text/markdown"]).text()).toBe(
@@ -412,10 +413,17 @@ async function expectFresh304(
 }
 
 describe("content revision validators", () => {
-  it("puts the landing date on the HTML page", () => {
-    const response = decorateHtmlResponse(rendered(200));
-    expect(response.headers.get("Last-Modified")).toMatch(/GMT$/);
-    expect(response.headers.get("ETag")).toMatch(/^"[0-9a-f]+"$/);
+  it("puts the HTML validator on the HTML page independently from Markdown", () => {
+    const html = decorateHtmlResponse(rendered(200));
+    const markdown = negotiateHomeRequest("text/markdown", null);
+    expect(html.headers.get("Last-Modified")).toBe(httpDate(TEST_MANIFEST.landingHtml.revisedAt));
+    expect(html.headers.get("ETag")).toBe(entityTag(TEST_MANIFEST.landingHtml.hash));
+    expect(markdown?.headers.get("ETag")).toBe(entityTag(TEST_MANIFEST.landing.hash, "typescript"));
+    expect(html.headers.get("ETag")).not.toBe(markdown?.headers.get("ETag"));
+    expect(landingHtmlConditional(entityTag(TEST_MANIFEST.landing.hash), null)).toBeNull();
+    expect(landingHtmlConditional(entityTag(TEST_MANIFEST.landingHtml.hash), null)?.status).toBe(
+      304,
+    );
   });
 
   it("returns 304 for a fresh HTML revalidation and 200 for a garbage date", async () => {
@@ -476,7 +484,7 @@ describe("content revision validators", () => {
     expect(etag).toMatch(/^"[0-9a-f]+"$/);
     const direct = conditionalResponse(
       { ifNoneMatch: "*", ifModifiedSince: null },
-      revisionFor("landing"),
+      revisionFor("landingHtml"),
       { honorModifiedSince: true },
     );
     expect(direct?.status).toBe(304);
@@ -587,7 +595,8 @@ describe("content revision validators", () => {
   });
 
   it("builds every JSON-LD URL and id from the site origin", () => {
-    const graphs = jsonLdGraphs();
+    const graphs = jsonLdGraphs(TEST_MANIFEST.landing.revisedAt);
+    expect(graphs[1]).toMatchObject({ dateModified: TEST_MANIFEST.landing.revisedAt });
     const ids = ["software", "website", "organization", "faq", "alternatives"].map(
       (fragment) => `${SITE_ORIGIN}/#${fragment}`,
     );

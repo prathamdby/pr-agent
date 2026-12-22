@@ -1,4 +1,3 @@
-import contentRevision from "../content-revision.json" with { type: "json" };
 import {
   AI_CATALOG,
   API_CATALOG,
@@ -311,7 +310,16 @@ function itemListJsonLd() {
   };
 }
 
-export function jsonLdGraphs() {
+declare const LANDING_REVISED_AT: string | undefined;
+
+function buildLandingRevisedAt() {
+  return typeof LANDING_REVISED_AT === "string" && LANDING_REVISED_AT.length > 0
+    ? LANDING_REVISED_AT
+    : undefined;
+}
+
+export function jsonLdGraphs(landingRevisedAt?: string) {
+  const dateModified = landingRevisedAt ?? buildLandingRevisedAt();
   return [
     softwareApplicationJsonLd(),
     {
@@ -323,7 +331,7 @@ export function jsonLdGraphs() {
       description: SEO_DESCRIPTION,
       url: SITE_ORIGIN,
       inLanguage: "en",
-      dateModified: contentRevision.landing.revisedAt,
+      ...(dateModified !== undefined ? { dateModified } : {}),
       about: { "@id": SOFTWARE_ID },
       publisher: { "@id": ORGANIZATION_ID },
       sameAs: [REPO_URL],
