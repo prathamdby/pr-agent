@@ -133,15 +133,27 @@ function safeToolArgsKey(args: unknown): string {
   }
 }
 
-function createRepeatToolGuard(opts: {
-  readonly enforce: boolean;
-  readonly onEvent: (event: RepeatToolEvent) => void;
-}) {
-  const streaks = new Map<
-    string,
-    { result: string; count: number; nudged: boolean; warned: boolean }
-  >();
-  let pendingKeys: string[] = [];
+type RepeatToolStreak = {
+  readonly result: string;
+  readonly count: number;
+  readonly nudged: boolean;
+  readonly warned: boolean;
+};
+
+type RepeatToolSnapshot = {
+  readonly streaks: ReadonlyMap<string, RepeatToolStreak>;
+  readonly pendingKeys: readonly string[];
+};
+
+function createRepeatToolGuard(
+  opts: {
+    readonly enforce: boolean;
+    readonly onEvent: (event: RepeatToolEvent) => void;
+  },
+  initial?: RepeatToolSnapshot,
+) {
+  const streaks = new Map<string, RepeatToolStreak>(initial?.streaks);
+  let pendingKeys: string[] = initial ? [...initial.pendingKeys] : [];
 
   return {
     observe(
@@ -212,6 +224,12 @@ function createRepeatToolGuard(opts: {
         if (streak) streaks.set(key, { ...streak, nudged: true });
       }
       return keys.length > 0 ? [SPECIALIST_REPEATED_EXECUTE_NUDGE] : [];
+    },
+    snapshot(): RepeatToolSnapshot {
+      return {
+        streaks: new Map(streaks),
+        pendingKeys: [...pendingKeys],
+      };
     },
   };
 }
@@ -667,13 +685,23 @@ async function runSessionTurn(
     readonly activity: ReturnType<typeof createSendActivity>;
     readonly compaction: ReturnType<typeof createSessionCompaction>;
     readonly shouldContinue: () => boolean;
+    readonly isActive: () => boolean;
+    readonly consumeWindowCompactedMessages: () => AgentMessage[] | undefined;
     readonly onRetry: (event: ProviderRetryEvent) => void;
   },
 ): Promise<{ loopError: unknown }> {
   const messages = rt.context.messages;
   const transcriptStart = messages.length;
-  const preTurnSnapshot = messages.slice();
   const userMessage: AgentMessage = { role: "user", content: prompt, timestamp: Date.now() };
+  const syncWorkingTranscript = (produced: readonly AgentMessage[], start: number) => {
+    if (!rt.isActive()) return;
+    const compactedMessages = rt.consumeWindowCompactedMessages();
+    if (compactedMessages !== undefined) {
+      messages.splice(0, messages.length, ...compactedMessages);
+      return;
+    }
+    absorbProducedMessages(messages, produced, userMessage, start);
+  };
   const continueLoop = async () => {
     const start = messages.length;
     const produced = await runAgentLoopContinue(
@@ -683,7 +711,7 @@ async function runSessionTurn(
       rt.signal,
       rt.streamFn,
     );
-    absorbProducedMessages(messages, produced, userMessage, start);
+    syncWorkingTranscript(produced, start);
   };
   let loopError: unknown;
   let turnRetries = 0;
@@ -698,7 +726,7 @@ async function runSessionTurn(
           rt.signal,
           rt.streamFn,
         );
-        absorbProducedMessages(messages, produced, userMessage, transcriptStart);
+        syncWorkingTranscript(produced, transcriptStart);
       })(),
     );
   } catch (error) {
@@ -745,11 +773,6 @@ async function runSessionTurn(
       loopError = error;
       break;
     }
-  }
-  if (loopError !== undefined) {
-    messages.splice(0, messages.length, ...preTurnSnapshot);
-  } else {
-    dropTrailingErrorAssistant(messages);
   }
   return { loopError };
 }
@@ -828,7 +851,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     });
   const emitSession = emitForGeneration();
   const sessionAbort = new AbortController();
-  const sessionMessages: AgentMessage[] = [
+  let committedMessages: AgentMessage[] = [
     { role: "system", content: params.systemPrompt, timestamp: Date.now() },
   ];
   const isSpecialist = params.role === "specialist";
@@ -858,9 +881,9 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     });
   }
 
-  const repeatGuard = createRepeatToolGuard({
+  const repeatGuardOptions = {
     enforce: isSpecialist,
-    onEvent: (event) => {
+    onEvent: (event: RepeatToolEvent) => {
       const eventName =
         event.kind === "nudge"
           ? "agent_repeat_tool_call_nudge"
@@ -878,7 +901,9 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         model: model.id,
       });
     },
-  });
+  };
+  let committedRepeatState: RepeatToolSnapshot =
+    createRepeatToolGuard(repeatGuardOptions).snapshot();
 
   let activeRetryHandler: ((event: ProviderRetryEvent) => void) | undefined;
   const { streamFn, getAttempts } = createSessionStreamFn(models, {
@@ -933,13 +958,26 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     return abortPromise;
   };
   let disposed = false;
+  let sendInFlight = false;
 
   return {
     role: params.role,
     primary: params.primary,
     async send(prompt, opts) {
-      traceSpanId = undefined;
-      trace.beginSend(opts);
+      if (disposed) {
+        throw new AppError({
+          domain: "runtime",
+          kind: "session_disposed",
+          message: "Agent runner session disposed",
+        });
+      }
+      if (sendInFlight) {
+        throw new AppError({
+          domain: "runtime",
+          kind: "session_send_in_progress",
+          message: "Agent runner session already has a send in progress",
+        });
+      }
       if (abortPromise) {
         throw new AppError({
           domain: "agent",
@@ -947,6 +985,10 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           message: "Agent runner session aborted",
         });
       }
+      sendInFlight = true;
+      let sendSettled = false;
+      traceSpanId = undefined;
+      trace.beginSend(opts);
       const emit = emitForGeneration(randomUUID());
       const sendAbort = new AbortController();
       const loopSignal = combineAbortSignals([
@@ -957,7 +999,12 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
       const phaseRef = { current: opts.phase };
       const turnFlags = { protocolInvalid: false, refused: false, repeatStopped: false };
       const isSessionAborted = () => abortPromise != null;
+      const isDisposed = () => disposed;
       const budget = createTurnToolBudget(opts);
+      const workingMessages = committedMessages.slice();
+      const workingRepeatGuard = createRepeatToolGuard(repeatGuardOptions, committedRepeatState);
+      let windowCompacted = false;
+      let lastCompactedTurnMessages: AgentMessage[] | undefined;
       let finalText = "";
       let terminalProviderError: AppError | undefined;
       let aggregatedUsage: ReturnType<typeof exactUsageFromProviderUsage> | undefined;
@@ -973,7 +1020,10 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           checkpointId: opts.checkpointId,
         },
       );
+      const isActive = () =>
+        !sendSettled && !activity.rejected && !isDisposed() && !isSessionAborted();
       const emitRetryEvent = (event: ProviderRetryEvent) => {
+        if (!isActive()) return;
         emit({
           kind: "retry",
           role: params.role,
@@ -990,10 +1040,12 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         streamFn,
         signal: loopSignal,
         thinkingCeiling: params.thinkingPolicy.ceiling,
+        isActive,
         onCompactionProgress: () => {
           activity.markActivity();
         },
         onCompaction: (reason) => {
+          if (reason === "window") windowCompacted = true;
           emit({
             kind: "compaction",
             role: params.role,
@@ -1018,7 +1070,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           ? tools
           : tools.filter((tool) => tool.name === opts.reservedTerminalTool);
       const context: AgentContext = {
-        messages: sessionMessages,
+        messages: workingMessages,
         get tools() {
           return budget.terminalOnly ? reservedTools : tools;
         },
@@ -1053,6 +1105,10 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         maxRetryDelayMs: params.cfg.provider.maxRetryDelayMs,
         ...(thinking === "off" ? {} : { reasoning: thinking }),
         finishTurn: async (turn) => {
+          if (!isActive()) return { action: "end" };
+          if (windowCompacted) {
+            lastCompactedTurnMessages = turn.context.messages.slice();
+          }
           const budgetDecision = await budget.finishTurn(turn);
           const calls = turn.message.content.flatMap((part) =>
             part.type === "toolCall"
@@ -1063,7 +1119,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             toolCallId: result.toolCallId,
             text: contentText(result.content),
           }));
-          const action = repeatGuard.observe(
+          const action = workingRepeatGuard.observe(
             turn.message.rawStopReason === "refusal",
             calls,
             results,
@@ -1079,14 +1135,16 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
               prepareNextTurn: async (
                 turn: Parameters<NonNullable<AgentLoopConfig["prepareNextTurn"]>>[0],
               ) => {
+                if (!isActive()) return undefined;
                 const prepared = await compaction.prepareNextTurn?.(turn);
+                if (!isActive()) return undefined;
                 const nextContext = prepared?.context ?? turn.context;
                 const nextTools = context.tools;
                 const next =
                   nextContext.tools === nextTools
                     ? prepared
                     : { ...prepared, context: { ...nextContext, tools: nextTools } };
-                const nudges = isSpecialist ? repeatGuard.takeNudges() : [];
+                const nudges = isSpecialist ? workingRepeatGuard.takeNudges() : [];
                 if (nudges.length === 0) return next;
                 const messages: AgentMessage[] = nudges.map((content) => ({
                   role: "user",
@@ -1101,6 +1159,13 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             }
           : {}),
         beforeToolCall: async ({ assistantMessage, toolCall }) => {
+          if (!isActive()) {
+            return {
+              block: true,
+              reason: "Session send is no longer active.",
+              terminate: true,
+            };
+          }
           const calls = assistantMessage.content.filter((part) => part.type === "toolCall");
           const ids = calls.map((call) => call.id);
           if (new Set(ids).size !== ids.length) {
@@ -1120,6 +1185,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
       };
 
       const handleEvent = (event: AgentEvent) => {
+        if (!isActive()) return;
         trace.event(event);
         if (
           event.type === "message_start" ||
@@ -1146,7 +1212,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         if (event.type !== "turn_end") return;
         if (event.message.role === "assistant") {
           const assistant = event.message;
-          if (!sessionMessages.includes(assistant)) sessionMessages.push(assistant);
+          if (!workingMessages.includes(assistant)) workingMessages.push(assistant);
           if (isProviderRefusal(assistant)) turnFlags.refused = true;
           if (assistant.stopReason === "error" && assistant.errorMessage?.trim()) {
             terminalProviderError =
@@ -1205,13 +1271,18 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           handleEvent,
           activity,
           compaction,
+          isActive,
+          consumeWindowCompactedMessages: () => {
+            if (!windowCompacted) return undefined;
+            const snapshot = lastCompactedTurnMessages;
+            windowCompacted = false;
+            lastCompactedTurnMessages = undefined;
+            return snapshot;
+          },
           shouldContinue: () =>
-            !isSessionAborted() &&
-            !activity.rejected &&
-            !turnFlags.protocolInvalid &&
-            !budget.stopped &&
-            !turnFlags.repeatStopped,
+            isActive() && !turnFlags.protocolInvalid && !budget.stopped && !turnFlags.repeatStopped,
           onRetry: (event) => {
+            if (!isActive()) return;
             logWarn("pi_session_provider_retry", {
               layer: "turn",
               role: params.role,
@@ -1234,6 +1305,13 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
             domain: "agent",
             kind: "session_aborted",
             message: "Agent runner session aborted",
+          });
+        }
+        if (isDisposed()) {
+          throw new AppError({
+            domain: "runtime",
+            kind: "session_disposed",
+            message: "Agent runner session disposed",
           });
         }
         activity.assertNotTimedOut();
@@ -1264,11 +1342,14 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         if (loopError !== undefined && !budget.stopped) {
           throw toAppError(loopError, { domain: "provider", kind: "request_failed" });
         }
+        dropTrailingErrorAssistant(workingMessages);
+        committedMessages = workingMessages;
+        committedRepeatState = workingRepeatGuard.snapshot();
         const promptMeta = promptMetadataFromText(prompt);
         const durationMs = Date.now() - sendStartedAt;
         let end: TurnEnd = "completed";
         if (budget.stopped || turnFlags.repeatStopped) end = "tool_budget";
-        else if (lastAssistant(sessionMessages)?.stopReason === "length") end = "output_limit";
+        else if (lastAssistant(committedMessages)?.stopReason === "length") end = "output_limit";
         traceSpanId = trace.endSend(end);
         emit({
           kind: "completion",
@@ -1322,7 +1403,9 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
         });
         throw error;
       } finally {
-        activeRetryHandler = undefined;
+        sendSettled = true;
+        sendInFlight = false;
+        if (activeRetryHandler === emitRetryEvent) activeRetryHandler = undefined;
         safeRecordMetric({ kind: "session_send_span", sendMs: Date.now() - sendStartedAt });
         activity.dispose();
       }

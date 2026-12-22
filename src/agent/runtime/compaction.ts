@@ -349,11 +349,13 @@ export function createSessionCompaction(
     readonly thinkingCeiling: ThinkingLevel;
     readonly onCompaction: (reason: "window" | "overflow") => void;
     readonly onCompactionProgress?: () => void;
+    readonly isActive?: () => boolean;
     readonly trace?: SessionTrace;
   },
 ) {
   let overflowCompacts = 0;
   let saturationWarned = false;
+  const active = () => (rt.isActive ? rt.isActive() : true);
   const compactOpts = (messages: readonly AgentMessage[]) => ({
     messages,
     model: rt.model,
@@ -361,13 +363,20 @@ export function createSessionCompaction(
     signal: rt.signal,
     thinkingCeiling: rt.thinkingCeiling,
     trace: rt.trace,
-    ...(rt.onCompactionProgress ? { onStreamEvent: rt.onCompactionProgress } : {}),
+    ...(rt.onCompactionProgress
+      ? {
+          onStreamEvent: () => {
+            if (active()) rt.onCompactionProgress?.();
+          },
+        }
+      : {}),
   });
   const prepareNextTurn: NonNullable<AgentLoopConfig["prepareNextTurn"]> = async ({ context }) => {
+    if (!active()) return undefined;
     const compacted = await compactIfNeeded({
       ...compactOpts(context.messages),
       onSaturationHigh: (info) => {
-        if (saturationWarned) return;
+        if (saturationWarned || !active()) return;
         saturationWarned = true;
         logWarn("session_context_saturation_high", {
           provider: rt.model.provider,
@@ -376,17 +385,17 @@ export function createSessionCompaction(
         });
       },
     });
-    if (!compacted) return undefined;
+    if (!compacted || !active()) return undefined;
     saturationWarned = false;
     rt.onCompaction("window");
-    context.messages.length = 0;
-    context.messages.push(...compacted);
-    rt.trace?.compacted(compacted);
-    return { context };
+    const nextMessages = compacted.slice();
+    rt.trace?.compacted(nextMessages);
+    return { context: { ...context, messages: nextMessages } };
   };
   return {
     prepareNextTurn: policy.enabled ? prepareNextTurn : undefined,
     async recoverOverflow(messages: AgentMessage[]): Promise<boolean> {
+      if (!active()) return false;
       if (overflowCompacts >= SESSION_OVERFLOW_COMPACT_MAX) {
         logWarn("session_overflow_recovery_exhausted", {
           provider: rt.model.provider,
@@ -396,14 +405,14 @@ export function createSessionCompaction(
         });
         return false;
       }
-      dropTrailingErrorAssistant(messages);
-      const compacted = await compactAgentMessages(compactOpts(messages));
-      if (!compacted) return false;
+      const candidate = messages.slice();
+      dropTrailingErrorAssistant(candidate);
+      const compacted = await compactAgentMessages(compactOpts(candidate));
+      if (!compacted || !active()) return false;
       overflowCompacts += 1;
       saturationWarned = false;
       rt.onCompaction("overflow");
-      messages.length = 0;
-      messages.push(...compacted);
+      messages.splice(0, messages.length, ...compacted);
       rt.trace?.compacted(compacted);
       return true;
     },

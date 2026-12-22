@@ -947,6 +947,7 @@ export async function runOrchestratedPrReview(
           bootstrapPending: false,
         };
   let primaryBootstrapDelivered = primaryLane == null || !primaryLane.bootstrapPending;
+  let primaryTranscriptStarted = false;
   let markPrimaryBootstrapDelivered = () => {
     primaryBootstrapDelivered = true;
   };
@@ -1080,16 +1081,21 @@ export async function runOrchestratedPrReview(
   ): Promise<SendResult> => {
     if (target?.kind === "dedicated" && !primaryBootstrapDelivered) await primaryBootstrapped;
     if (target) target.phaseRef.current = phase;
-    const turnPrompt = target?.bootstrapPending
-      ? renderOrchestratorRecoveryBootstrap({
-          userContent: seededOrchestratorUserContent,
-          briefSerialized: JSON.stringify(briefTool.getBrief() ?? fallbackBrief(params)),
-          reportsSerialized: [],
-          ledgerSerialized: JSON.stringify(publishThread.getLedger().accepted),
-          prompt,
-        })
-      : prompt;
-    if (target?.bootstrapPending) target.bootstrapPending = false;
+    const contextLost =
+      target?.kind === "primary" &&
+      !primaryTranscriptStarted &&
+      !prompt.startsWith(seededOrchestratorUserContent);
+    let turnPrompt = contextLost ? [seededOrchestratorUserContent, prompt].join("\n\n") : prompt;
+    if (target?.bootstrapPending) {
+      turnPrompt = renderOrchestratorRecoveryBootstrap({
+        userContent: seededOrchestratorUserContent,
+        briefSerialized: JSON.stringify(briefTool.getBrief() ?? fallbackBrief(params)),
+        reportsSerialized: [],
+        ledgerSerialized: JSON.stringify(publishThread.getLedger().accepted),
+        prompt,
+      });
+      target.bootstrapPending = false;
+    }
 
     let firstError: AppError | null = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -1175,6 +1181,7 @@ export async function runOrchestratedPrReview(
           };
         }
         if (send.kind === "rejected") throw send.error;
+        if (target.kind === "primary") primaryTranscriptStarted = true;
         recordAgentTurnMetrics(send.value);
         return { kind: "sent", text: send.value.text, end: send.value.end };
       } catch (error) {

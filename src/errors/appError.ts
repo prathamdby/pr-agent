@@ -156,7 +156,7 @@ export const APP_ERROR_KINDS = {
     "tool_wrong_phase",
     "work_item_id_required",
   ],
-  runtime: ["session_disposed", "session_send_failed"],
+  runtime: ["session_disposed", "session_send_failed", "session_send_in_progress"],
   settings: [
     "models_json_load_error",
     "models_json_model_not_found",

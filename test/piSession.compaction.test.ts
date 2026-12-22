@@ -486,4 +486,64 @@ describe("compactAgentMessages overflow", () => {
       warn.mockRestore();
     }
   });
+
+  it("returns compacted context without mutating frozen input arrays and skips inactive sends", async () => {
+    const frozenInput = Object.freeze([
+      Object.freeze(systemMessage("sys")),
+      Object.freeze(userMessage("a".repeat(30_000))),
+      Object.freeze(userMessage("b".repeat(30_000))),
+      Object.freeze(userMessage("c".repeat(30_000))),
+      Object.freeze(
+        assistantMessage([{ type: "text", text: "old" }], "stop", reportedUsage(190_000)),
+      ),
+      Object.freeze(userMessage("recent")),
+    ]) as unknown as AgentMessage[];
+    let active = true;
+    const onCompaction = vi.fn();
+    const sc = createSessionCompaction(
+      { enabled: true },
+      {
+        model: openAiModel(200_000),
+        streamFn: summaryStream("FROZEN-SUMMARY").streamFn,
+        signal: new AbortController().signal,
+        thinkingCeiling: "off",
+        isActive: () => active,
+        onCompaction,
+      },
+    );
+
+    const prepared = await sc.prepareNextTurn?.({
+      message: assistantMessage([{ type: "text", text: "old" }], "stop"),
+      toolResults: [],
+      context: { messages: frozenInput, tools: [] },
+      newMessages: [],
+    });
+    expect(prepared?.context?.messages).toBeDefined();
+    expect(prepared?.context?.messages).not.toBe(frozenInput);
+    expect(onCompaction).toHaveBeenCalledWith("window");
+
+    const errorTail = [
+      ...messages,
+      assistantMessage([{ type: "text", text: "" }], "error", reportedUsage(0)),
+    ];
+    const snapshot = errorTail.slice();
+    const failing = createSessionCompaction(
+      { enabled: true },
+      {
+        model: openAiModel(200_000),
+        streamFn: summaryStream("ERR", "error").streamFn,
+        signal: new AbortController().signal,
+        thinkingCeiling: "off",
+        onCompaction: () => undefined,
+      },
+    );
+    expect(await failing.recoverOverflow(errorTail)).toBe(false);
+    expect(errorTail).toEqual(snapshot);
+
+    active = false;
+    onCompaction.mockClear();
+    expect(await sc.recoverOverflow(errorTail)).toBe(false);
+    expect(errorTail).toEqual(snapshot);
+    expect(onCompaction).not.toHaveBeenCalled();
+  });
 });
