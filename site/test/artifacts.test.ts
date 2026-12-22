@@ -11,7 +11,14 @@ import { GET as llmsJsonGet, HEAD as llmsJsonHead } from "../api/llms-json.ts";
 import { GET as mcpGet, HEAD as mcpHead, POST as mcpPost } from "../api/mcp.ts";
 import { GET as notFoundGet, HEAD as notFoundHead } from "../api/not-found.ts";
 import { renderLlmsTxt } from "../lib/llmsKnowledge.ts";
-import { revisionHashes, stableDocumentBodies } from "../lib/contentRevisionCheck.ts";
+import {
+  entityTag,
+  lastmodForSitemapPath,
+  readRevisionManifest,
+  REVISION_IDS,
+} from "../lib/contentRevision.ts";
+import { revisionHashes, sha256, stableDocumentBodies } from "../lib/contentRevisionCheck.ts";
+import { renderSitemapXml } from "../lib/discovery.ts";
 import { renderSiteHealth } from "../lib/agentDiscovery.ts";
 import { SITE_ORIGIN } from "../lib/site.ts";
 
@@ -130,14 +137,50 @@ describe("prerendered site artifacts", () => {
     expect(read("index.md")).toContain("PR Agent");
   });
 
-  it("keeps content-revision hashes in sync with the rendered documents", () => {
-    const stamp = parseJson(fs.readFileSync(path.join(siteDir, "content-revision.json"), "utf8"));
-    if (!isRecord(stamp)) throw new Error("Invalid content revision");
-    const hashes = revisionHashes(stableDocumentBodies());
-    for (const id of ["landing", "llms", "agents", "openapi", "sitemap"] as const) {
-      const entry = stamp[id];
-      if (!isRecord(entry)) throw new Error(`Missing ${id} revision`);
-      expect(entry.hash).toBe(hashes[id]);
+  it("emits a valid build-time revision manifest aligned with HTML and static bytes", () => {
+    expect(fs.existsSync(path.join(siteDir, "content-revision.json"))).toBe(false);
+    expect(fs.existsSync(path.join(distDir, ".generated"))).toBe(false);
+    expect(fs.existsSync(path.join(siteDir, "public", ".generated"))).toBe(false);
+    const manifest = readRevisionManifest(
+      parseJson(fs.readFileSync(path.join(siteDir, ".generated", "content-revision.json"), "utf8")),
+    );
+    const dates = {
+      landing: manifest.landing.revisedAt,
+      llms: manifest.llms.revisedAt,
+      agents: manifest.agents.revisedAt,
+      openapi: manifest.openapi.revisedAt,
+      sitemap: manifest.sitemap.revisedAt,
+    };
+    const hashes = revisionHashes(stableDocumentBodies(dates));
+    for (const id of REVISION_IDS) {
+      expect(manifest[id].hash).toBe(hashes[id]);
+    }
+    const htmlBytes = fs.readFileSync(path.join(distDir, "index.html"));
+    expect(manifest.landingHtml.hash).toBe(sha256(htmlBytes));
+    expect(manifest.landingHtml.revisedAt).toBe(manifest.landing.revisedAt);
+    expect(read("sitemap.xml")).toBe(
+      renderSitemapXml((pathname) => lastmodForSitemapPath(pathname, manifest)),
+    );
+    const website = jsonLd(htmlBytes.toString("utf8")).graph.find(
+      (node) => isRecord(node) && node["@type"] === "WebSite",
+    );
+    expect(isRecord(website) && website.dateModified).toBe(manifest.landing.revisedAt);
+    const homeHtml = homeGet(
+      new Request("https://example.test/", { headers: { Accept: "text/html" } }),
+    );
+    expect(homeHtml.headers.get("etag")).toBe(entityTag(manifest.landingHtml.hash));
+    const homeMd = homeGet(
+      new Request("https://example.test/", { headers: { Accept: "text/markdown" } }),
+    );
+    expect(homeMd.headers.get("etag")).toBe(entityTag(manifest.landing.hash, "typescript"));
+    for (const file of fs
+      .readdirSync(path.join(distDir, "assets"))
+      .filter((name) => name.endsWith(".js"))) {
+      const code = fs.readFileSync(path.join(distDir, "assets", file), "utf8");
+      expect(code).not.toContain("node:fs");
+      expect(code).not.toContain("node:crypto");
+      expect(code).not.toContain("node:child_process");
+      expect(code).not.toContain("node:path");
     }
   });
 
@@ -521,7 +564,17 @@ describe("Vercel API handlers", () => {
     }
     if (!isRecord(config.functions)) throw new Error("Missing Vercel functions config");
     const homeFunction = config.functions["api/home.ts"];
-    expect(isRecord(homeFunction) && homeFunction.includeFiles).toBe("dist/index.html");
+    expect(isRecord(homeFunction) && homeFunction.includeFiles).toBe(
+      "{dist/index.html,.generated/content-revision.json}",
+    );
+    const documentFunction = config.functions["api/document.ts"];
+    expect(isRecord(documentFunction) && documentFunction.includeFiles).toBe(
+      ".generated/content-revision.json",
+    );
+    const indexMdFunction = config.functions["api/index-md.ts"];
+    expect(isRecord(indexMdFunction) && indexMdFunction.includeFiles).toBe(
+      ".generated/content-revision.json",
+    );
     const notFoundFunction = config.functions["api/not-found.ts"];
     expect(isRecord(notFoundFunction) && notFoundFunction.includeFiles).toBe("dist/404.html");
   });

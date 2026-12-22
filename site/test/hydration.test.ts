@@ -8,6 +8,24 @@ import { chromiumPath } from "./chromium.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
 const distDir = path.join(siteDir, "dist");
+
+function extractWebsiteDateModified(rawJson: string): string | null {
+  const parsed: unknown = JSON.parse(rawJson);
+  if (typeof parsed !== "object" || parsed === null || !("@graph" in parsed)) {
+    return null;
+  }
+  const graph: unknown = Reflect.get(parsed, "@graph");
+  if (!Array.isArray(graph)) {
+    return null;
+  }
+  for (const node of graph) {
+    if (typeof node === "object" && node !== null && Reflect.get(node, "@type") === "WebSite") {
+      const value: unknown = Reflect.get(node, "dateModified");
+      return typeof value === "string" ? value : null;
+    }
+  }
+  return null;
+}
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -126,12 +144,26 @@ describe("prerendered hydration", () => {
         return route.fulfill({ status: 204, body: "" });
       });
 
+      const prerenderedHtml = fs.readFileSync(path.join(distDir, "index.html"), "utf8");
+      const prerenderedLd = /<script type="application\/ld\+json">([\s\S]*?)<\/script>/.exec(
+        prerenderedHtml,
+      );
+      const prerenderedDateModified = extractWebsiteDateModified(prerenderedLd?.[1] ?? "{}");
+      expect(prerenderedDateModified).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      const readClientDateModified = async () => {
+        const raw = await page.evaluate(
+          () => document.querySelector('script[type="application/ld+json"]')?.textContent ?? "{}",
+        );
+        return extractWebsiteDateModified(raw);
+      };
+
       await page.goto(`${origin}/`, { waitUntil: "load", timeout: 30_000 });
       await page.waitForSelector("h1", { state: "visible", timeout: 30_000 });
       const homeCanonical = await page.evaluate(
         () => document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
       );
       expect(homeCanonical).toBeTruthy();
+      expect(await readClientDateModified()).toBe(prerenderedDateModified);
       await setTheme(page, "dark");
       expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("dark");
       await setTheme(page, "light");
@@ -163,6 +195,7 @@ describe("prerendered hydration", () => {
         () => document.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? null,
       );
       expect(restoredCanonical).toBe(homeCanonical);
+      expect(await readClientDateModified()).toBe(prerenderedDateModified);
       expect(pageErrors).toHaveLength(0);
       expect(consoleErrors).toHaveLength(0);
       await context.close();

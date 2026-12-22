@@ -48,7 +48,7 @@ The canonical site origin is `https://pr-agent-prathamdby.vercel.app`, exported 
 
 The landing page's Markdown representations at `/index.md` and `/` both send an HTTP canonical link to `/`. Keep `/index.md` discoverable in `Link` headers and `robots.txt`, but out of the sitemap.
 
-`site/content-revision.json` records hashes and dates for rendered documents. Compute hashes with `revisionHashes()` in `site/lib/contentRevisionCheck.ts` and update only changed entries. Update the sitemap entry after the other entries: the sitemap hash covers its URL list and the document dates it publishes.
+`site/scripts/emit-content-revisions.mjs` resolves revision dates before the Vite builds and emits the ignored server-only manifest after prerendering and static output. Logical document hashes cover Markdown and machine files; HTML `/` uses a separate hash of the prerendered `index.html`.
 
 ## Runtime topology diagram
 

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
 import {
@@ -20,10 +20,16 @@ import {
 } from "../site/lib/agentResources.ts";
 import {
   conditionalResponse,
+  entityTag,
   httpDate,
-  revisionFor,
   type ConditionalHeaders,
+  type ContentRevisionManifest,
 } from "../site/lib/contentRevision.ts";
+import {
+  resetContentRevisionStore,
+  revisionFor,
+  setContentRevisionManifestForTest,
+} from "../site/lib/contentRevisionStore.ts";
 import {
   DOCUMENT_CACHE_CONTROL,
   agentInstructionsResponse,
@@ -47,6 +53,41 @@ const DISCOVERY_LINK = `<${API_CATALOG.path}>; rel="api-catalog"; type="${API_CA
 const HTML_LINK = `<${LANDING_PAGE_MARKDOWN.path}>; rel="alternate"; type="${LANDING_PAGE_MARKDOWN.mediaType}", <${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const MARKDOWN_LINK = `<${LLMS_TXT_PROFILE.path}>; rel="describedby", ${DISCOVERY_LINK}`;
 const LANDING_MARKDOWN_LINK = `</>; rel="canonical", ${MARKDOWN_LINK}`;
+
+const TEST_MANIFEST: ContentRevisionManifest = {
+  landing: {
+    hash: "1".repeat(64),
+    revisedAt: "2026-12-13T00:11:58.401Z",
+  },
+  landingHtml: {
+    hash: "2".repeat(64),
+    revisedAt: "2026-12-13T00:11:58.401Z",
+  },
+  llms: {
+    hash: "3".repeat(64),
+    revisedAt: "2026-12-20T18:26:43.366Z",
+  },
+  agents: {
+    hash: "4".repeat(64),
+    revisedAt: "2026-12-07T15:58:03.626Z",
+  },
+  openapi: {
+    hash: "5".repeat(64),
+    revisedAt: "2026-11-25T05:37:50.000Z",
+  },
+  sitemap: {
+    hash: "6".repeat(64),
+    revisedAt: "2026-12-20T18:26:43.366Z",
+  },
+};
+
+beforeEach(() => {
+  setContentRevisionManifestForTest(TEST_MANIFEST);
+});
+
+afterEach(() => {
+  resetContentRevisionStore();
+});
 
 function rendered(status: number): Response {
   return new Response('<!DOCTYPE html><html lang="en"><body>page</body></html>', {
@@ -412,10 +453,17 @@ async function expectFresh304(
 }
 
 describe("content revision validators", () => {
-  it("puts the landing date on the HTML page", () => {
-    const response = decorateHtmlResponse(rendered(200));
-    expect(response.headers.get("Last-Modified")).toMatch(/GMT$/);
-    expect(response.headers.get("ETag")).toMatch(/^"[0-9a-f]+"$/);
+  it("puts the HTML validator on the HTML page independently from Markdown", () => {
+    const html = decorateHtmlResponse(rendered(200));
+    const markdown = negotiateHomeRequest("text/markdown", null);
+    expect(html.headers.get("Last-Modified")).toBe(httpDate(TEST_MANIFEST.landingHtml.revisedAt));
+    expect(html.headers.get("ETag")).toBe(entityTag(TEST_MANIFEST.landingHtml.hash));
+    expect(markdown?.headers.get("ETag")).toBe(entityTag(TEST_MANIFEST.landing.hash, "typescript"));
+    expect(html.headers.get("ETag")).not.toBe(markdown?.headers.get("ETag"));
+    expect(landingHtmlConditional(entityTag(TEST_MANIFEST.landing.hash), null)).toBeNull();
+    expect(landingHtmlConditional(entityTag(TEST_MANIFEST.landingHtml.hash), null)?.status).toBe(
+      304,
+    );
   });
 
   it("returns 304 for a fresh HTML revalidation and 200 for a garbage date", async () => {
@@ -476,7 +524,7 @@ describe("content revision validators", () => {
     expect(etag).toMatch(/^"[0-9a-f]+"$/);
     const direct = conditionalResponse(
       { ifNoneMatch: "*", ifModifiedSince: null },
-      revisionFor("landing"),
+      revisionFor("landingHtml"),
       { honorModifiedSince: true },
     );
     expect(direct?.status).toBe(304);
@@ -587,7 +635,8 @@ describe("content revision validators", () => {
   });
 
   it("builds every JSON-LD URL and id from the site origin", () => {
-    const graphs = jsonLdGraphs();
+    const graphs = jsonLdGraphs(TEST_MANIFEST.landing.revisedAt);
+    expect(graphs[1]).toMatchObject({ dateModified: TEST_MANIFEST.landing.revisedAt });
     const ids = ["software", "website", "organization", "faq", "alternatives"].map(
       (fragment) => `${SITE_ORIGIN}/#${fragment}`,
     );

@@ -12,9 +12,9 @@ import {
   applyRevisionHeaders,
   conditionalResponse,
   lastmodForSitemapPath,
-  revisionFor,
   type ConditionalHeaders,
 } from "./contentRevision.ts";
+import { getContentRevisionManifest, revisionFor } from "./contentRevisionStore.ts";
 import { renderSitemapXml } from "./discovery.ts";
 import { renderLlmsTxt } from "./llmsKnowledge.ts";
 import { renderOpenApiDocument } from "./openapi.ts";
@@ -229,15 +229,19 @@ export function sitemapResponse(
   conditional: ConditionalHeaders = NO_VALIDATORS,
   origin: string = SITE_ORIGIN,
 ) {
-  const revision = revisionFor("sitemap");
+  const manifest = getContentRevisionManifest();
+  const revision = manifest.sitemap;
   const cached = conditionalResponse(conditional, revision, { honorModifiedSince: true });
   if (cached !== null) {
     cached.headers.set("Content-Type", "application/xml; charset=utf-8");
     return ((pinnedReturn: Response) => pinnedReturn)(cached);
   }
-  const response = new Response(renderSitemapXml(lastmodForSitemapPath, origin), {
-    headers: { "Content-Type": "application/xml; charset=utf-8" },
-  });
+  const response = new Response(
+    renderSitemapXml((pathname) => lastmodForSitemapPath(pathname, manifest), origin),
+    {
+      headers: { "Content-Type": "application/xml; charset=utf-8" },
+    },
+  );
   applyRevisionHeaders(response.headers, revision);
   return ((pinnedReturn: Response) => pinnedReturn)(response);
 }
@@ -260,8 +264,13 @@ export function negotiateHomeRequest(
 }
 
 export function landingHtmlConditional(ifNoneMatch: string | null, ifModifiedSince: string | null) {
+  const hasNoneMatch = ifNoneMatch !== null && ifNoneMatch.trim() !== "";
+  const hasModifiedSince = ifModifiedSince !== null && ifModifiedSince.trim() !== "";
+  if (!hasNoneMatch && !hasModifiedSince) {
+    return ((pinnedReturn: Response | null) => pinnedReturn)(null);
+  }
   return ((pinnedReturn: Response | null) => pinnedReturn)(
-    conditionalResponse({ ifNoneMatch, ifModifiedSince }, revisionFor("landing"), {
+    conditionalResponse({ ifNoneMatch, ifModifiedSince }, revisionFor("landingHtml"), {
       honorModifiedSince: true,
       cacheControl: PAGE_CACHE_CONTROL,
       vary: "Accept",
@@ -325,7 +334,7 @@ export function decorateHtmlResponse(response: Response) {
         headers.set("Cache-Control", PAGE_CACHE_CONTROL);
       }
       if (response.status === 200) {
-        applyRevisionHeaders(headers, revisionFor("landing"));
+        applyRevisionHeaders(headers, revisionFor("landingHtml"));
       }
     }),
   );

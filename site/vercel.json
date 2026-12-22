@@ -222,7 +222,13 @@
   ],
   "functions": {
     "api/home.ts": {
-      "includeFiles": "dist/index.html"
+      "includeFiles": "{dist/index.html,.generated/content-revision.json}"
+    },
+    "api/document.ts": {
+      "includeFiles": ".generated/content-revision.json"
+    },
+    "api/index-md.ts": {
+      "includeFiles": ".generated/content-revision.json"
     },
     "api/not-found.ts": {
       "includeFiles": "dist/404.html"

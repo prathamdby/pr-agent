@@ -8,10 +8,18 @@ const siteDir = fileURLToPath(new URL("..", import.meta.url));
 const bun = process.env.BUN_BIN ?? "bun";
 const compareDir = path.join(siteDir, "node_modules", ".cache", "site-compare");
 const reactDomOut = "node_modules/.cache/site-compare/react-dom";
+const reactDomGenerated = "node_modules/.cache/site-compare/react-dom-generated";
 const summaryPath = path.join(compareDir, "summary.json");
+const sharedBuildNowIso = process.env.SITE_BUILD_NOW_ISO ?? new Date().toISOString();
 
-function build(renderer, outDir) {
-  const env = { ...process.env, SITE_RENDERER: renderer, SITE_OUT_DIR: outDir };
+function build(renderer, outDir, generatedDir) {
+  const env = {
+    ...process.env,
+    SITE_RENDERER: renderer,
+    SITE_OUT_DIR: outDir,
+    SITE_GENERATED_DIR: generatedDir,
+    SITE_BUILD_NOW_ISO: sharedBuildNowIso,
+  };
   delete env.SITE_BUDGET_PLANT;
   const result = spawnSync(bun, ["run", "build"], { cwd: siteDir, env, stdio: "inherit" });
   if (result.status !== 0) {
@@ -47,9 +55,9 @@ function summaryFor(renderer, outDir) {
 }
 
 fs.mkdirSync(compareDir, { recursive: true });
-build("redact", "dist");
+build("redact", "dist", ".generated");
 const redact = summaryFor("redact", "dist");
-build("react-dom", reactDomOut);
+build("react-dom", reactDomOut, reactDomGenerated);
 const reactDom = summaryFor("react-dom", reactDomOut);
 
 const summary = {
