@@ -950,6 +950,7 @@ async function resolveThreadOrDegrade(params: {
         resourceKey: params.resourceKey,
         rootCommentId: params.rootCommentId,
         threadNodeId: params.threadNodeId,
+        action: error.message,
       });
       return true;
     }
@@ -1178,6 +1179,7 @@ export async function publishVerification(
                   resourceKey: params.resourceKey,
                   rootCommentId: verdict.threadRootCommentId,
                   threadNodeId: resolution.threadNodeId,
+                  action: error.message,
                 });
               } else {
                 unresolveError = error;

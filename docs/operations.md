@@ -84,7 +84,7 @@ Triage does not push on a fork. On a same-repo pull request it commits in an iso
 
 Fix commits use the person who posted `/triage` as the git author, with a `Co-authored-by` trailer for the GitHub App. A bot or an unresolvable issuer keeps App authorship. The push uses the installation token and triggers a normal verification run.
 
-The App needs Contents write for this command. Contents read is enough for review.
+The App needs Contents write for this command. Contents read is enough for review, but GitHub also requires write before the App can resolve or reopen a finding thread.
 
 ## Ask
 
@@ -464,6 +464,6 @@ accepted intents. A lost lease epoch stops writes and publication. Leftover
 `review_run_artifacts` rows are not recovery authority. Publish records and
 operation intents remain the live recovery path.
 
-Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` cancels queued verification when a worker picks it up so the job does not run. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Pull requests: write.
+Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` cancels queued verification when a worker picks it up so the job does not run. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Contents: write accepted on that installation.
 
 For a permission-check rollback, stop the workers, restore the previous image, and keep the tables, the saved verdicts, and the publish receipts. The previous image does not keep the new safeguards. The two-second limit applies only to the permission check before a review, not to ordinary pull request reads.

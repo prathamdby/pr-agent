@@ -175,7 +175,8 @@ Each new review observes fresh grants for its App installation and repository,
 not account-wide state. Authentication and real head/identity reads precede exact
 receipt recovery. Only new work requires essential read/publication access.
 Optional reads and writes use an explicit run policy, not shared feature flags.
-Contents write is not required for reviews.
+Contents write is not required for reviews. Resolving or reopening a finding
+thread does require it.
 
 Inspect scoped metadata and counters with bound identifiers:
 
@@ -528,10 +529,11 @@ and rollback by the previous release:
 ### Review-thread resolution denial
 
 `github.review_thread_resolution_denied` is a typed terminal verification
-denial. Only a structured forbidden response scoped to `resolveReviewThread`
-with no accepted mutation result proves that child's nonacceptance. Mixed,
-rate-limited, incomplete, or ambiguous responses retain normal unknown/retry
-handling. Wrapper text alone does not prove permission failure.
+denial. Only a structured forbidden response scoped to `resolveReviewThread` or
+`unresolveReviewThread` with no accepted mutation result proves that child's
+nonacceptance. Mixed, rate-limited, incomplete, or ambiguous responses retain
+normal unknown/retry handling. Wrapper text alone does not prove permission
+failure.
 
 An accepted stub reply before the resolution denial remains accepted. The
 parent workflow cannot claim nonacceptance from that child's denial. Completion
@@ -540,10 +542,12 @@ operation key, head, verdict, and required stub/resolution outcomes. Resource
 history, another work item's completion, or an old terminal boolean is not proof.
 Unknown parents stay fail-closed; do not remutate an accepted child.
 
-Check App Pull requests write permission and installation access before a new
-`/verify`. This PR's local denial proof does not establish a live permission
-cause. Pause both active and queued verification execution before downgrade;
-setting the feature off alone cannot block retained queued work.
+GitHub requires App Contents write for both mutations. Pull requests write is
+not enough. Grant it, accept the updated permissions on the installation, then
+run a new `/verify`. The warning's `action` field repeats these steps.
+
+Pause both active and queued verification execution before downgrade; setting
+the feature off alone cannot block retained queued work.
 
 ### Review admission after close
 

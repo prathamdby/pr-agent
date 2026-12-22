@@ -90,13 +90,13 @@ Create the GitHub App and paste a real private key before you start Compose. The
 | --------------- | ------------ | ------------------------------------------------------------------------------- |
 | Issues          | Read & write | PR conversation comments and reactions                                          |
 | Pull requests   | Read & write | Reviews, inline threads, PR body for `/describe`                                |
-| Contents        | Read         | Read code. Add write only for `/triage` pushes.                                 |
+| Contents        | Read         | Read code. Add write to resolve finding threads and for `/triage` pushes.       |
 | Metadata        | Read         | Required by GitHub for apps                                                     |
 | Checks          | Read & write | Review check run + CI summary inputs                                            |
 | Actions         | Read         | Required to subscribe to `workflow_run`. Condensed job logs when CI fails.      |
 | Commit statuses | Read         | Legacy `status` events and CI facts. Add write if `FEATURE_COMMIT_STATUS=true`. |
 
-Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write.
+Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write. GitHub does require it before an App can resolve or reopen a finding thread. After you add it, accept the updated permissions on each installation.
 
 A timeout or a rate limit is reported as an unavailable access check, not a missing permission. An already-published review can finish from saved receipts. What the review comment says about CI is in [docs/operations.md](docs/operations.md#the-review-comment).
 
