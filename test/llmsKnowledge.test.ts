@@ -518,7 +518,8 @@ describe("content revision build", () => {
       });
 
       const fullDates = resolveRevisionDates({ siteDir: origin, env: {}, now: () => fixedNow });
-      expect(fullDates.landing).toBe("2026-01-10T10:00:00.000Z");
+      expect(fullDates.llms).toBe("2026-01-10T10:00:00.000Z");
+      expect(fullDates.landing).toBe("2026-02-20T12:00:00.000Z");
       expect(fullDates.openapi).toBe("2026-02-20T12:00:00.000Z");
       expect(Date.parse(fullDates.sitemap)).toBeGreaterThanOrEqual(Date.parse(fullDates.openapi));
 
@@ -558,6 +559,48 @@ describe("content revision build", () => {
       const dirtyDates = resolveRevisionDates({ siteDir: origin, env: {}, now: () => fixedNow });
       expect(dirtyDates.landing).toBe(fixedNow.toISOString());
       expect(dirtyDates.sitemap).toBe(fixedNow.toISOString());
+    });
+  });
+
+  it("moves the landing date when any landing build input changes", () => {
+    withTempDir((dir) => {
+      let day = 1;
+      const git = (args: string[]) => {
+        const date = `2026-04-${String(day).padStart(2, "0")}T00:00:00.000Z`;
+        execFileSync("git", args, {
+          cwd: dir,
+          env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+          stdio: "pipe",
+        });
+        return date;
+      };
+      git(["init", "-q"]);
+      git(["config", "user.name", "Test"]);
+      git(["config", "user.email", "test@example.com"]);
+      const commitFile = (file: string) => {
+        day += 1;
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        fs.writeFileSync(path.join(dir, file), `${day}\n`);
+        git(["add", "."]);
+        return git(["commit", "-q", "-m", file]);
+      };
+      const moveHeadPastInput = () => commitFile("notes.md");
+
+      for (const input of [
+        "lib/ui.ts",
+        "lib/analytics.ts",
+        "routeTree.gen.ts",
+        "vite.config.ts",
+        "package.json",
+        "bun.lock",
+      ]) {
+        const changed = commitFile(input);
+        moveHeadPastInput();
+        expect([input, resolveRevisionDates({ siteDir: dir, env: {} }).landing]).toEqual([
+          input,
+          changed,
+        ]);
+      }
     });
   });
 
