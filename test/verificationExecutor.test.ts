@@ -2,7 +2,7 @@ import { createDurableExecutionContext } from "../src/agentWork/durableJob.ts";
 import { isRecord } from "../src/util/typeGuards.ts";
 import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
 import type { PgBoss } from "pg-boss";
 import * as evlog from "../src/evlog.ts";
@@ -53,6 +53,14 @@ vi.mock("../src/agent/verification/publishVerification.ts", async (importOrigina
 vi.mock("../src/review/repoPolicy.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/review/repoPolicy.ts")>()),
   loadRepoPolicy: mocks.loadRepoPolicy,
+}));
+
+vi.mock("../src/db/postgres.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/db/postgres.ts")>()),
+  inTransaction: async (
+    client: PoolClient,
+    fn: (client: PoolClient) => Promise<unknown>,
+  ): Promise<unknown> => fn(client),
 }));
 
 vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {

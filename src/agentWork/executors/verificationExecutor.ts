@@ -19,7 +19,6 @@ import {
   VerificationPayloadSchema,
   type VerificationPayload,
 } from "../../review/triageSchema.ts";
-import type { PoolClient } from "pg";
 import { canonicalInputFingerprint, decodeCanonicalArtifact } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
 import { workOutputInputFingerprint } from "../saveThenPublish.ts";
@@ -553,11 +552,6 @@ export function createVerificationWorkExecution({
         degradation: baselineDegradation,
       };
 
-      const transact =
-        typeof pool.connect === "function"
-          ? undefined
-          : async <R>(fn: (client: PoolClient) => Promise<R>) => fn(pool as unknown as PoolClient);
-
       return runPhasedExecutor<SavedVerificationArtifact, DurableExecutionResult>({
         pool,
         workItemId: item.id,
@@ -568,7 +562,6 @@ export function createVerificationWorkExecution({
         compatibleInputFingerprints: [activeLegacyFingerprint],
         fence,
         maxPublicationAttempts: maxAttempts(cfg),
-        ...(transact != null ? { transact } : {}),
         decode: decodeForInventory(inventory),
         checkFreshness: async () => {
           const terminal = await checkCompletionGate();
