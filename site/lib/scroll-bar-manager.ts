@@ -560,3 +560,43 @@ export function registerScrollArea(reg: ScrollAreaRegistration): () => void {
     maybeTeardownGlobalListeners();
   };
 }
+
+const elementCleanups = new WeakMap<HTMLElement, () => void>();
+
+export function registerScrollAreaElement(container: HTMLElement): () => void {
+  if (elementCleanups.has(container)) {
+    return () => {};
+  }
+  const viewport = container.querySelector<HTMLElement>(".scroll-area-viewport");
+  const barEl = container.querySelector<HTMLElement>(".scroll-bar");
+  const thumbEl = container.querySelector<HTMLElement>(".scroll-bar-thumb");
+  if (viewport === null || barEl === null || thumbEl === null) {
+    return () => {};
+  }
+  const axis: ScrollAxis = container.dataset.scrollArea === "y" ? "y" : "x";
+  const teardown = registerScrollArea({ axis, target: viewport, barEl, thumbEl });
+  const cleanup = () => {
+    elementCleanups.delete(container);
+    teardown();
+  };
+  elementCleanups.set(container, cleanup);
+  return cleanup;
+}
+
+export function cleanupScrollAreasIn(root: ParentNode) {
+  for (const container of root.querySelectorAll<HTMLElement>("[data-scroll-area]")) {
+    elementCleanups.get(container)?.();
+  }
+}
+
+export function enhanceScrollAreas(root: ParentNode = document): () => void {
+  const cleanups: Array<() => void> = [];
+  for (const container of root.querySelectorAll<HTMLElement>("[data-scroll-area]")) {
+    cleanups.push(registerScrollAreaElement(container));
+  }
+  return () => {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  };
+}

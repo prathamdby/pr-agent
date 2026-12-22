@@ -1,10 +1,15 @@
-import { llmsQueryResponse } from "../lib/llmsHttp.ts";
-import { headResponse } from "../lib/siteHttp.ts";
+import { dispatchFixedPath } from "../lib/vercelAdapter.ts";
 
-export function GET(request: Request) {
-  return llmsQueryResponse(request, "json");
+function handle(request: Request) {
+  return dispatchFixedPath(request, "/llms/json");
 }
 
-export function HEAD(request: Request) {
-  return headResponse(request, GET);
-}
+export {
+  handle as GET,
+  handle as HEAD,
+  handle as POST,
+  handle as PUT,
+  handle as PATCH,
+  handle as DELETE,
+  handle as OPTIONS,
+};

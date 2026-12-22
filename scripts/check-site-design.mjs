@@ -15,7 +15,7 @@ const DOC_PATH = path.join(SITE, "DESIGN.md");
 const SECTION_PATH = path.join(SITE, "components", "section.tsx");
 const STYLEX_SHADOWS_PATH = path.join(SITE, "styles", "shadows.stylex.ts");
 const SHARED_STYLE_PATH = path.join(SITE, "styles", "shared.ts");
-const PRERENDER_PATH = path.join(SITE, "scripts", "prerender.mjs");
+const HTML_DOCUMENT_PATH = path.join(SITE, "lib", "htmlDocument.ts");
 const INDEX_HTML_PATH = path.join(SITE, "index.html");
 const VITE_CONFIG_PATH = path.join(SITE, "vite.config.ts");
 const SITE_PACKAGE_PATH = path.join(SITE, "package.json");
@@ -861,7 +861,7 @@ function collect() {
   ]
     .filter(([, present]) => !present)
     .map(([label]) => ({ file: cssFile, line: 0, match: `${label} is missing` }));
-  const htmlLang = [PRERENDER_PATH, INDEX_HTML_PATH].flatMap((filePath) => {
+  const htmlLang = [HTML_DOCUMENT_PATH, INDEX_HTML_PATH].flatMap((filePath) => {
     const text = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
     if (/<html\b[^>]*\blang="en"/.test(text)) return [];
     return [
@@ -985,7 +985,7 @@ const HINTS = {
   "numeric-stability":
     "Keep tabular-nums and geometricPrecision on table cells and the .tabular utility.",
   "zh-rules": "Keep the :lang(zh) Chinese typography rules in site/app/globals.css.",
-  "html-lang": 'Keep lang="en" on the prerender template and index.html.',
+  "html-lang": 'Keep lang="en" on site/lib/htmlDocument.ts and site/index.html.',
   "stack-pins":
     "Keep the pinned Redact stack versions in site/package.json (Bun 1.5.0, no Tailwind).",
   "renderer-build":

@@ -18,15 +18,15 @@ If a repository rule conflicts with the task, say so and wait before you break i
 
 ## Add a setting
 
-`test/settingsInventory.test.ts` checks that env keys reach `.env.example`, `docs/configuration.md`, and `docs/features.md`. It does not check the code wiring:
+`scripts/surfaceRegistry.ts` generates `.env.example`, `docs/configuration.md`, `docs/features.md`, `site/lib/generatedRegistry.json`, and `site/public/llms.txt`. Run `npm run gen:surfaces`; `check:guards` fails on drift.
 
-| Change                       | Also update                                                        |
-| ---------------------------- | ------------------------------------------------------------------ |
-| New or changed feature       | `envKeys.ts`, `config.ts`, `index.ts`                              |
-| New or renamed env var       | `envKeys.ts`, `config.ts`, `index.ts`                              |
-| New or changed code constant | `constants.ts` (or `reviewConstants.ts`), rows in configuration.md |
+| Change                 | Also update                                                     |
+| ---------------------- | --------------------------------------------------------------- |
+| New or changed feature | `envKeys.ts`, `config.ts`, `scripts/surfaceRegistry.ts`         |
+| New or renamed env var | `envKeys.ts`, `config.ts`, `scripts/surfaceRegistry.ts`         |
+| New/changed constant   | `constants.ts` or `reviewConstants.ts`, `docs/configuration.md` |
 
-Keep one copy of each default in `src/settings/config.ts`. A named constant with one production owner stays private to that module.
+Keep one default per key in `src/settings/envKeys.ts` or `constants.ts`. Single-owner constants stay private.
 
 ## New external service
 
@@ -42,13 +42,13 @@ Author or refresh the `.pr-agent/*.mdc` rules with [`skills/authoring-pr-agent-r
 
 ## Landing site
 
-The marketing site (`site/`, package `pr-agent-landing`) is a standalone Bun package, not an npm workspace, and is not required to run the bot. Read [`site/DESIGN.md`](../site/DESIGN.md) before changing its look, and [`site/AGENTS.md`](../site/AGENTS.md) for the agent rules. Install with `bun ci --cwd site` (Bun `1.5.0`) and run `bun run --cwd site build`, `bun run --cwd site test`, `npm run site:dev`, or `npm run check:site-design`. The site uses Vite 8 + Rolldown, React/React DOM 19.3.1, React Compiler 1.0.0, strict TypeScript 7.1.2, TanStack Router, StyleX extracted CSS, and TanStack Redact 0.3.1 by default; `SITE_RENDERER=react-dom bun run --cwd site build:compare` builds the React DOM comparison, and `bun run --cwd site replay` drives cold entry, warm navigation, and interactions with Playwright. The build prerenders static HTML for `/` and `404.html`, emits the machine files, and enforces failing Brotli budgets (150 kB cold entry, 50 kB route startup, 20 kB first-view CSS). Below-the-fold sections stay static HTML and load their client chunks near the viewport or on interaction; the critical entry chunk groups the shell, and the prerenderer preloads the route chunk while loading the entry script asynchronously at low priority. Web-vitals analytics waits for interaction or 2.5 seconds after load. Bun 1.5's built-in linter evaluates the `typeAware` rules in `site/oxlint.json` natively, so the site package does not install `oxlint-tsgolint`. Agent-facing copy lives in [`site/lib/llmsKnowledge.ts`](../site/lib/llmsKnowledge.ts); update it and regenerate `site/public/llms.txt` with relevant README and docs changes. Human-page wording is gated by [Public documentation](public-voice.md#public-documentation).
+The marketing site (`site/`, package `pr-agent-landing`) is a standalone Bun package, not an npm workspace, and is not required to run the bot. Read [`site/DESIGN.md`](../site/DESIGN.md) before changing its look, and [`site/AGENTS.md`](../site/AGENTS.md) for the agent rules. Install with `bun ci --cwd site` (Bun `1.5.0`) and run `bun run --cwd site build`, `bun run --cwd site test`, `npm run site:dev`, or `npm run check:site-design`. The site uses Vite 8 + Rolldown, React/React DOM 19.3.1, React Compiler 1.0.0, strict TypeScript 7.1.2, TanStack Router, StyleX extracted CSS, and TanStack Redact 0.3.1 by default; `SITE_RENDERER=react-dom bun run --cwd site build:compare` builds the React DOM comparison, and `bun run --cwd site replay` drives cold entry, warm navigation, and interactions with Playwright. The build prerenders static HTML for `/` and `404.html`, emits the machine files, and enforces failing Brotli budgets (150 kB cold entry, 50 kB route startup, 20 kB first-view CSS). Below-the-fold sections stay static HTML islands with native controls, delegated enhancements, and no chunk load on `/`; the critical entry chunk groups the shell, and the prerenderer preloads the route chunk while loading the entry script asynchronously at low priority. Web-vitals analytics waits for interaction or 2.5 seconds after load. Bun 1.5's built-in linter evaluates the `typeAware` rules in `site/oxlint.json` natively, so the site package does not install `oxlint-tsgolint`. Agent-facing copy lives in [`site/lib/llmsKnowledge.ts`](../site/lib/llmsKnowledge.ts); update it and regenerate `site/public/llms.txt` with relevant README and docs changes. Human-page wording is gated by [Public documentation](public-voice.md#public-documentation).
 
-The canonical site origin is `https://pr-agent-prathamdby.vercel.app`, exported once as `SITE_ORIGIN` in [`site/lib/site.ts`](../site/lib/site.ts). Canonical links, Open Graph and Twitter tags, JSON-LD, `robots.txt`, `sitemap.xml`, and agent document links derive from that constant. A request host never changes those URLs. Favicons and `apple-touch-icon.png` live in [`site/public/`](../site/public); `/site.webmanifest` is emitted by `site/scripts/generate-static.mjs` and the Vercel API functions live in `site/api/`. Site functions export `HEAD` with `GET` status and headers and no body, and prerendered HTML puts `<meta charset>` first.
+The canonical origin `SITE_ORIGIN` (`https://pr-agent-prathamdby.vercel.app`) lives in [`site/lib/site.ts`](../site/lib/site.ts); request hosts never change generated links. [`site/lib/routeManifest.ts`](../site/lib/routeManifest.ts) and [`site/lib/routeDispatcher.ts`](../site/lib/routeDispatcher.ts) own the 18 public routes, method checks, negotiation, validators, and empty-body `HEAD` responses. `generate-static.mjs` emits static files, `generate-vercel-config.mjs` generates `site/vercel.json`, `site/api/` wraps the dispatcher, and `routeManifestVitePlugin.ts` + `htmlDocument.ts` give `vite dev` SSR and route parity (`no-store` HTML, 404s, `/mcp`).
 
 The landing page's Markdown representations at `/index.md` and `/` both send an HTTP canonical link to `/`. Keep `/index.md` discoverable in `Link` headers and `robots.txt`, but out of the sitemap.
 
-`site/content-revision.json` records hashes and dates for rendered documents. Compute hashes with `revisionHashes()` in `site/lib/contentRevisionCheck.ts` and update only changed entries. Update the sitemap entry after the other entries: the sitemap hash covers its URL list and the document dates it publishes.
+`site/scripts/emit-content-revisions.mjs` resolves revision dates before the Vite builds and emits the ignored server-only manifest after prerendering and static output. Logical document hashes cover Markdown and machine files; HTML `/` uses a separate hash of the prerendered `index.html`.
 
 ## Runtime topology diagram
 

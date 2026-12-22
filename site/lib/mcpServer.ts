@@ -76,7 +76,7 @@ function parseRpc(raw: string) {
   });
 }
 
-function jsonResponse(status: number, body: unknown, extra?: HeadersInit) {
+function jsonResponse(status: number, body: unknown, extra?: Record<string, string>) {
   const headers = new Headers(JSON_HEADERS);
   if (extra !== undefined) {
     const more = new Headers(extra);
