@@ -1919,6 +1919,35 @@ describe("runOrchestratedPrReview", () => {
     ).toBe(true);
   });
 
+  it("resends the pull request context after both recon sends fail", async () => {
+    const createDefault = runner.createSession.getMockImplementation();
+    if (!createDefault) throw new Error("Missing session mock");
+    let failures = 2;
+    runner.createSession.mockImplementation(async (sessionParams) => {
+      const session = await createDefault(sessionParams);
+      return {
+        ...session,
+        send: vi.fn(async (prompt, opts) => {
+          if (failures > 0) {
+            failures -= 1;
+            testState.sentPrompts.push(prompt);
+            throw new Error("provider request failed");
+          }
+          return session.send(prompt, opts);
+        }),
+      };
+    });
+    const run = runOrchestratedPrReview({ ...params(), trustedContext: "seeded-pr-context" });
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+
+    await run;
+    const repair = testState.sentPrompts[2];
+    expect(repair).toContain("call submit_specialist_brief now");
+    expect(repair).toContain("seeded-pr-context");
+  });
+
   it("fences fallback pull request metadata before specialist dispatch", async () => {
     testState.reconSubmitsBrief = false;
     const run = runOrchestratedPrReview({
