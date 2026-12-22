@@ -3,6 +3,7 @@ import { queryOne } from "../db/postgres.ts";
 import {
   DEFERRED_HEAD_SHA,
   VERDICT_PROJECTION_SWEEP_BATCH_SIZE,
+  VERDICT_PROJECTION_SWEEP_MAX_BACKOFF_SECONDS,
   VERDICT_PROJECTION_SWEEP_MIN_AGE_SECONDS,
 } from "../settings/index.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
@@ -126,6 +127,11 @@ export async function upsertVerdictProjection(
                    THEN 'projected'
                    ELSE 'pending'
                  END,
+                 publication_attempts = CASE
+                   WHEN verdict_projections.payload_hash = EXCLUDED.payload_hash
+                   THEN verdict_projections.publication_attempts
+                   ELSE 0
+                 END,
                  payload_hash = EXCLUDED.payload_hash,
                  payload = EXCLUDED.payload,
                  lease_epoch = EXCLUDED.lease_epoch,
@@ -183,6 +189,11 @@ export async function upsertVerdictProjection(
                   AND verdict_projections.verdict_status = 'projected'
                  THEN 'projected'
                  ELSE 'pending'
+               END,
+               publication_attempts = CASE
+                 WHEN verdict_projections.payload_hash = EXCLUDED.payload_hash
+                 THEN verdict_projections.publication_attempts
+                 ELSE 0
                END,
                payload_hash = EXCLUDED.payload_hash,
                payload = EXCLUDED.payload,
@@ -542,7 +553,10 @@ export async function listStrandedPendingVerdictProjections(
             w.status = 'completed'
             AND (
               vp.publication_attempts = 0
-              OR vp.updated_at < now() - ($2 * interval '1 second')
+              OR vp.updated_at < now() - (
+                LEAST($2::int * power(2, LEAST(vp.publication_attempts - 1, 30)), $3::int)
+                * interval '1 second'
+              )
             )
             AND (
               g.installation_id IS NULL
@@ -554,7 +568,7 @@ export async function listStrandedPendingVerdictProjections(
         )
       ORDER BY vp.updated_at ASC
       LIMIT $1::int`,
-    [limit, minAgeSeconds],
+    [limit, minAgeSeconds, VERDICT_PROJECTION_SWEEP_MAX_BACKOFF_SECONDS],
   );
   return result.rows.map(mapRow);
 }

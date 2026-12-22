@@ -740,6 +740,7 @@ function isTerminalWorkStatus(status: WorkStatus): boolean {
 
 export type CloseOwnVerdictResult = {
   readonly applied: boolean;
+  readonly claimed?: boolean;
   readonly reason?: string;
 };
 
@@ -828,6 +829,7 @@ async function closeReviewVerdict(
       }
       return {
         applied: false,
+        claimed: true,
         reason: !checkResolved
           ? `check_${finalRecord?.checkState ?? "unresolved"}`
           : `status_${finalRecord.statusState}`,

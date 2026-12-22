@@ -28,6 +28,7 @@ export const STALE_QUEUED_WORK_GRACE_SECONDS = 300;
 export const STALE_QUEUED_WORK_BATCH_SIZE = 10;
 export const VERDICT_PROJECTION_SWEEP_BATCH_SIZE = 50;
 export const VERDICT_PROJECTION_SWEEP_MIN_AGE_SECONDS = 60;
+export const VERDICT_PROJECTION_SWEEP_MAX_BACKOFF_SECONDS = 3600;
 
 export const IGNORED_BOT_SLASH_COMMAND = "ignored_bot_slash_command";
 export const IGNORED_UNAUTHORIZED_SLASH = "ignored_unauthorized_slash";

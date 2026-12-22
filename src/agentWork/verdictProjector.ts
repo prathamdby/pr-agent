@@ -200,8 +200,10 @@ export async function projectVerdictOutboxRow(params: {
       });
     }
 
-    if (!closeResult.applied) {
-      const reason = closeResult.reason ?? "verdict_surface_unresolved";
+    const unresolved = closeResult.applied
+      ? null
+      : (closeResult.reason ?? "verdict_surface_unresolved");
+    const deferUnresolved = async (reason: string) => {
       await store
         .recordVerdictProjectionAttempt(params.pool, {
           workItemId: row.workItemId,
@@ -210,8 +212,10 @@ export async function projectVerdictOutboxRow(params: {
           error: reason,
         })
         .catch(() => undefined);
-      return { kind: "deferred", reason };
-    }
+      return { kind: "deferred", reason } as const;
+    };
+    if (unresolved != null && closeResult.claimed !== true)
+      return await deferUnresolved(unresolved);
 
     if (payload.reviewEvent) {
       if (params.publishReviewEvent) {
@@ -240,6 +244,7 @@ export async function projectVerdictOutboxRow(params: {
         });
       }
     }
+    if (unresolved != null) return await deferUnresolved(unresolved);
   } catch (error) {
     await store
       .recordVerdictProjectionAttempt(params.pool, {
@@ -333,16 +338,23 @@ export async function recoverStrandedVerdictProjections(params: {
           }
         }
 
-        const prSurface = await params.createPrSurface(core, latestRow);
-        if (prSurface == null) {
-          await store
+        const recordSurfaceFailure = (error: string) =>
+          store
             .recordVerdictProjectionAttempt(params.pool, {
               workItemId: latestRow.workItemId,
               projectionKind: latestRow.projectionKind,
               fence: fenceForEpoch(null),
-              error: "surface_unavailable",
+              error,
             })
             .catch(() => undefined);
+        const prSurface = await params
+          .createPrSurface(core, latestRow)
+          .catch(async (error: unknown) => {
+            await recordSurfaceFailure(errorMessage(error));
+            throw error;
+          });
+        if (prSurface == null) {
+          await recordSurfaceFailure("surface_unavailable");
           return null;
         }
         return projectVerdictOutboxRow({

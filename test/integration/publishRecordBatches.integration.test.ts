@@ -27,6 +27,7 @@ import { runPhasedExecutor } from "../../src/agentWork/executorKernel.ts";
 import {
   getVerdictProjectionForRecovery,
   listStrandedPendingVerdictProjections,
+  postgresVerdictProjectionStore,
 } from "../../src/agentWork/verdictProjectionRepository.ts";
 import { recoverStrandedVerdictProjections } from "../../src/agentWork/verdictProjector.ts";
 import {
@@ -5132,6 +5133,76 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       }
     } finally {
       await cleanupWorkItem(idRetry, rkRetry);
+    }
+  });
+
+  it("submits the review verdict while the commit status write fails, then backs off", async () => {
+    const headSha = "a".repeat(40);
+    const workItemId = randomUUID();
+    const resourceKey = `kernel/status-${workItemId.slice(0, 8)}#104`;
+    const identity = { workItemId, projectionKind: "review_verdict" } as const;
+    await insertWorkItem({ id: workItemId, type: "review", resourceKey, headSha });
+    try {
+      await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [
+        workItemId,
+      ]);
+      await postgresVerdictProjectionStore.upsertVerdictProjection(pool, {
+        ...identity,
+        resourceKey,
+        reviewLens: "review",
+        headSha,
+        payload: {
+          schemaVersion: 1,
+          kind: "review_verdict",
+          headSha,
+          reviewLens: "review",
+          outcome: { kind: "published", conclusion: "success", blockingCount: 0 },
+          commitStatusEnabled: true,
+          reviewEvent: { event: "APPROVE", commitId: headSha, blockingCount: 0 },
+        },
+        fence: fenceForEpoch(null),
+      });
+      const { surface, controls } = createFakePrSurface(
+        { owner: "o", repo: "r", prNumber: 104 },
+        { headSha },
+      );
+      vi.spyOn(surface, "setReviewCommitStatus").mockRejectedValue(new Error("status refused"));
+      let surfaceError: Error | null = null;
+      const sweep = () =>
+        recoverStrandedVerdictProjections({
+          cfg,
+          pool,
+          createPrSurface: async () => {
+            if (surfaceError) throw surfaceError;
+            return surface;
+          },
+        });
+      const attemptsAfter = async (ageSeconds: number) => {
+        await pool.query(
+          "UPDATE verdict_projections SET updated_at = now() - ($2 * interval '1 second') WHERE work_item_id = $1",
+          [workItemId, ageSeconds],
+        );
+        await sweep();
+        return (await getVerdictProjectionForRecovery(pool, identity))?.publicationAttempts;
+      };
+      const reviewsSubmitted = () =>
+        controls.events.filter((event) => event.kind === "publishThreadBatch").length;
+
+      await sweep();
+      expect(reviewsSubmitted()).toBe(1);
+      expect(await getVerdictProjectionForRecovery(pool, identity)).toMatchObject({
+        verdictStatus: "pending",
+        publicationAttempts: 1,
+      });
+      expect(await attemptsAfter(90)).toBe(2);
+      expect(await attemptsAfter(90)).toBe(2);
+      expect(await attemptsAfter(130)).toBe(3);
+      expect(reviewsSubmitted()).toBe(1);
+
+      surfaceError = new Error("token mint failed");
+      expect(await attemptsAfter(600)).toBe(4);
+    } finally {
+      await cleanupWorkItem(workItemId, resourceKey);
     }
   });
 });
