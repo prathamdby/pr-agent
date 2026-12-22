@@ -2,11 +2,13 @@
 
 Change a setting in `.env`, then recreate the web and worker containers so they read it. The nine `FEATURE_*` switches are listed below, and what they do is in [features.md](features.md). What the running app does is in [operations.md](operations.md).
 
-A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Defaults for environment variables live in `src/settings/config.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`.
+A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Environment variable defaults live in `src/settings/envKeys.ts` and `src/settings/constants.ts`, read by `src/settings/config.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`. The env-var tables below are generated from `scripts/surfaceRegistry.ts` by `npm run gen:surfaces`.
 
 The files to edit when you add a setting are in [Development](development.md#add-a-setting).
 
 ## Feature switches
+
+<!-- GENERATED:configuration-features:start -->
 
 | Name           | Env var                  | Default    | Values                         |
 | -------------- | ------------------------ | ---------- | ------------------------------ |
@@ -20,7 +22,11 @@ The files to edit when you add a setting are in [Development](development.md#add
 | Commit status  | `FEATURE_COMMIT_STATUS`  | `false`    | `false`, `true`                |
 | Title rewrite  | `FEATURE_TITLE_REWRITE`  | `true`     | `false`, `true`                |
 
+<!-- GENERATED:configuration-features:end -->
+
 ## Required settings
+
+<!-- GENERATED:configuration-required:start -->
 
 | Name                       | Env var                          | Default                  | Notes                                                                                                                                                                                                                                                                                                                                                             |
 | -------------------------- | -------------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -44,6 +50,8 @@ The files to edit when you add a setting are in [Development](development.md#add
 | Models catalog path        | `MODELS_JSON_PATH`               | empty                    | optional absolute/relative path to Pi `models.json`; when empty, looks for `models.json` at `process.cwd()` (Docker: `/app/models.json`)                                                                                                                                                                                                                          |
 | PostHog token              | `POSTHOG_PROJECT_TOKEN`          | empty                    | optional analytics and worker AI traces; empty token sends nothing and opens no trace client. Product events stay metadata. AI traces include credential-redacted repository text. Failed sink construction restores a no-op sink. OSS installs need no PostHog setup.                                                                                            |
 | PostHog host               | `POSTHOG_HOST`                   | empty                    | optional host override when token is set; empty uses posthog-node default                                                                                                                                                                                                                                                                                         |
+
+<!-- GENERATED:configuration-required:end -->
 
 ## Tuning
 
@@ -73,10 +81,14 @@ Migration 040 drops the old trace tables. That drop locks `agent_work_items`
 and fails after 3 seconds if the lock is busy. Retry when the lock clears.
 Upgrade web and worker together.
 
+<!-- GENERATED:configuration-tuning:start -->
+
 | Name                          | Env var                                   | Default                     | Notes                                                                                                                                                                                                                                                                                                                                                        |
 | ----------------------------- | ----------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Provider prompt timeout       | `PROVIDER_PROMPT_TIMEOUT_MS`              | `300000`                    | inactivity cap: abort if no provider activity this long                                                                                                                                                                                                                                                                                                      |
 | Specialist timeout            | `REVIEW_SPECIALIST_TIMEOUT_MS`            | `900000`                    | total wall-clock budget for one specialist, including jitter, retries, and validation repair                                                                                                                                                                                                                                                                 |
+| Tests evidence gate           | `REVIEW_TESTS_EVIDENCE`                   | `false`                     | When `true`, a tests coverage gap must name paths that specialist opened in this run's evidence ledger. Accepts only `true`/`false` (empty → default); legacy `1`/`yes`/`TRUE` fail startup. Not a `FEATURE_*` mode.                                                                                                                                         |
+| Review check fail severity    | `REVIEW_CHECK_FAIL_SEVERITY`              | `P2`                        | Open findings at this severity or stricter fail the `PR Agent Review` check (`P0`, `P1`, `P2`, `P3`). `P3` fails only when set to `P3`. Empty fails startup with `config.invalid_enum`. Not a `FEATURE_*` mode.                                                                                                                                              |
 | Slash command allowlist       | `SLASH_ALLOWED_ASSOCIATIONS`              | `OWNER,MEMBER,COLLABORATOR` | comma-separated GitHub comment author associations allowed to run slash commands; valid values: `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, `NONE`, `MANNEQUIN`; set `*` to allow all                                                                                                                         |
 | Maintainer decision allowlist | `MAINTAINER_DECISION_ASSOCIATIONS`        | `OWNER,MEMBER,COLLABORATOR` | comma-separated GitHub author associations whose non-bot inline replies may support a dismissal; missing user or association metadata fails closed; `*` is not allowed                                                                                                                                                                                       |
 | Review worker concurrency     | `REVIEW_CONCURRENCY`                      | `2`                         | pg-boss review queue workers                                                                                                                                                                                                                                                                                                                                 |
@@ -117,6 +129,8 @@ Upgrade web and worker together.
 | Pretty logs                   | `LOG_PRETTY`                              | dev `true`, prod `false`    | Accepts only `true`/`false` (empty → default); legacy `1`/`yes`/`TRUE` fail startup.                                                                                                                                                                                                                                                                         |
 | Redact logs                   | `LOG_REDACT`                              | `true`                      | gate PII pattern redaction (emails, phone numbers, credit cards, non-loopback IPv4 addresses, and IBANs) across `evlog`, PostHog events and exceptions, and PostHog AI traces; secret-shaped substrings are always scrubbed and `agent_events` uses field allowlisting. Accepts only `true`/`false` (empty → default); legacy `1`/`yes`/`TRUE` fail startup. |
 
+<!-- GENERATED:configuration-tuning:end -->
+
 Former env tuning knobs (tool-round caps, byte limits, timeouts, anchor-menu
 caps, CI-summary waits, workspace limits) are now code constants in
 `src/settings/constants.ts` and `src/settings/reviewConstants.ts`. See the tables below.
@@ -151,11 +165,15 @@ Inspection and rollout:
 
 Loaded by `loadConfig()` into a redaction-safe map and never logged. Set the secret(s) for your `PI_PROVIDER`.
 
+<!-- GENERATED:configuration-external-secrets:start -->
+
 | Env var                        | Purpose                                                                                                       |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------- |
 | `OPENAI_API_KEY`               | OpenAI provider                                                                                               |
 | `ANTHROPIC_API_KEY`            | Anthropic provider                                                                                            |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Google provider. If empty, pi-ai also reads `GEMINI_API_KEY` from the process environment. Either name works. |
+
+<!-- GENERATED:configuration-external-secrets:end -->
 
 ### Custom model providers
 
@@ -317,7 +335,7 @@ An unconfirmed publish stops that run even when retries remain. A failed evidenc
 
 ## Compiled values
 
-These values are compiled into the program. You do not set them in `.env`. They live in `src/settings/*Constants.ts` and are re-exported through `constants.ts`.
+These values are compiled into the program. You do not set them in `.env`. They live in `src/settings/constants.ts` and `src/settings/reviewConstants.ts` and are re-exported through `src/settings/index.ts`.
 
 ### Agent work (queues)
 
