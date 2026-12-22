@@ -1656,6 +1656,7 @@ describe("publishTriage push outcomes", () => {
           {
             threadRootCommentId: 1,
             subject: "fix: guard user",
+            body: ["Return early when the user is missing"],
             diff: "diff --git a/src/app.ts b/src/app.ts\n+ok\n",
           },
         ],
@@ -1668,6 +1669,7 @@ describe("publishTriage push outcomes", () => {
         {
           threadRootCommentId: 1,
           subject: "fix: guard user",
+          body: ["Return early when the user is missing"],
           diff: "diff --git a/src/app.ts b/src/app.ts\n+ok\n",
         },
       ],

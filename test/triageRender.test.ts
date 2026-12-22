@@ -10,6 +10,7 @@ import { pathsFromUnifiedDiff } from "../src/agent/triage/triagePolicy.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 import {
   TRIAGE_PREVIEW_SENTINEL,
+  TRIAGE_SECRET_SKIP_REASON,
   TRIAGE_STALE_HEAD_NOTICE,
   TRIAGE_THREAD_RESOLUTION_NOTICE,
 } from "../src/settings/index.ts";
@@ -166,6 +167,23 @@ describe("renderTriagePreview", () => {
     expect(result).toContain("`/triage all`");
     expect(result).toContain("exclude <thread ids>");
     expect(result).toContain("Nothing was committed or pushed");
+  });
+});
+
+describe("renderTriagePreview withheld patches", () => {
+  it("tells the reader why a finding has no diff", () => {
+    const result = renderTriagePreview({
+      headSha: "a".repeat(40),
+      inventory: [thread(11)],
+      hunks: [],
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 11, reason: TRIAGE_SECRET_SKIP_REASON },
+        ],
+      },
+    });
+
+    expect(result).toContain(`Skipped: ${TRIAGE_SECRET_SKIP_REASON}`);
   });
 });
 

@@ -79,6 +79,8 @@ const EXPECTED_MIGRATIONS = [
   "047_ci_state_checks_trigger_scope.sql",
   "048_work_output_artifacts.sql",
   "049_verdict_projections.sql",
+  "050_triage_artifact_kind.sql",
+  "051_validate_triage_artifact_kind.sql",
 ].toSorted();
 
 function migrationFilesOnDisk(): string[] {
@@ -996,13 +998,21 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         }
         await runMigrations(dbPool, { migrationsDir: partialDir });
         expect(
-          (await dbPool.query("SELECT to_regclass('verdict_projections') AS rel")).rows[0]?.rel,
-        ).toBeNull();
+          (
+            await dbPool.query<{ convalidated: boolean }>(
+              "SELECT convalidated FROM pg_constraint WHERE conname = 'work_output_artifacts_artifact_kind_v2_check'",
+            )
+          ).rows[0]?.convalidated,
+        ).toBe(false);
 
         await runMigrations(dbPool);
         expect(
-          (await dbPool.query("SELECT to_regclass('verdict_projections') AS rel")).rows[0]?.rel,
-        ).toBe("verdict_projections");
+          (
+            await dbPool.query<{ convalidated: boolean }>(
+              "SELECT convalidated FROM pg_constraint WHERE conname = 'work_output_artifacts_artifact_kind_v2_check'",
+            )
+          ).rows[0]?.convalidated,
+        ).toBe(true);
         const count = await dbPool.query<{ n: number }>(
           "SELECT count(*)::int AS n FROM schema_migrations",
         );

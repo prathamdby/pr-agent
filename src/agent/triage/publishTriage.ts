@@ -1,5 +1,5 @@
 import { decodeProgressComment } from "../../github/prSurfaceMutation.ts";
-import { isRecord } from "../../util/typeGuards.ts";
+import { isRecord, isStringArray } from "../../util/typeGuards.ts";
 import { isDeepStrictEqual } from "node:util";
 import { assertPrActorLeaseHeld } from "../../agentWork/prActorLease.ts";
 import { AppError } from "../../errors/appError.ts";
@@ -162,13 +162,15 @@ export function parseStoredTriagePreviewDetail(detail: unknown): StoredTriagePre
       !Number.isInteger(hunk.threadRootCommentId) ||
       hunk.threadRootCommentId <= 0 ||
       typeof hunk.subject !== "string" ||
-      typeof hunk.diff !== "string"
+      typeof hunk.diff !== "string" ||
+      (hunk.body !== undefined && !isStringArray(hunk.body))
     ) {
       return null;
     }
     hunks.push({
       threadRootCommentId: hunk.threadRootCommentId,
       subject: hunk.subject,
+      ...(isStringArray(hunk.body) ? { body: hunk.body } : {}),
       diff: hunk.diff,
     });
   }
@@ -401,6 +403,7 @@ export async function publishTriagePreview(params: PublishTriagePreviewParams) {
     headSha: params.headSha,
     inventory: params.inventory,
     hunks: params.hunks,
+    payload: params.payload,
     scope: params.scope,
     threadRootCommentId: params.threadRootCommentId,
   });

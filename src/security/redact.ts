@@ -28,6 +28,65 @@ const OUTBOUND_SECRET_PRECHECK_RE = new RegExp(
   OUTBOUND_SECRET_PATTERNS.map((pattern) => `(?:${pattern.source})`).join("|"),
   "i",
 );
+const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
+  /\bghp_[A-Za-z0-9]{20,}\b/,
+  /\bghs_(?:[A-Za-z0-9._-]*\.[A-Za-z0-9._-]+|[A-Za-z0-9]{20,}\b)/,
+  /\bgh[oru]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bsk-[A-Za-z0-9_-]{10,}\b/,
+  /\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bxox(?:[a-z]-|e\.)[A-Za-z0-9.-]+/i,
+  /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/i,
+  /\bAuthorization["']?\s*:\s*(?:["'`]?\s*(?:Basic|Bearer|Token|Digest)\s+[A-Za-z0-9._~+/=-]{8,}|["'`][A-Za-z0-9._~+/=-]{12,}["'`])/i,
+  /\b(?:verification|one[- ]time|2fa|mfa|security|auth(?:entication)?)\s+code\s*(?:[:=]|is)\s*\d{4,8}\b/i,
+  /\b(?:otp|passcode)\s*(?:[:=]|is)\s*\d{4,8}\b/i,
+];
+
+const CREDENTIAL_ASSIGNMENT_PATTERNS: readonly RegExp[] = [
+  /\b(?:DATABASE_URL|(?:OPENAI|ANTHROPIC|GOOGLE_GENERATIVE_AI|CURSOR)_API_KEY|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?(?<value>[A-Za-z0-9_./:@+-]{12,})/gi,
+  /\bBearer\s+(?<value>[A-Za-z0-9._~+/=-]{16,})/gi,
+  /\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["'`](?<value>[^"'`\s${}]{6,})["'`]/gi,
+  /\b[A-Za-z0-9_-]*(?:secret|private)[_-]?key["']?\s*[=:]\s*["'`](?<value>(?=[^"'`]*\d)[^"'`\s${}]{8,})["'`]/gi,
+];
+const UNQUOTED_CREDENTIAL_PATTERNS: readonly RegExp[] = [
+  /^[+ -]?[ \t]*(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|TOKEN|API_?KEY)[ \t]*=[ \t]*(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
+  /^[+ -]?[ \t]*(?:-[ \t]+)?(?:[a-z0-9]+[_-])*(?:password|passwd|client[_-]secret|secret[_-]key|api[_-]key):[ \t]+(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
+];
+const PLACEHOLDER_VALUE_RE =
+  /^(?:<[^<>]*>|\[redacted\]|[x*.]+|(?:(?:test|fake|mock|dummy|example|sample|placeholder|your|my|change[_-]?me|redacted|here|token|password|passwd|secret|api|key|client|access|refresh|auth|value)[_-]?)+)$/i;
+const ENV_REFERENCE_RE =
+  /^(?:[A-Z]+(?:_[A-Z0-9]+)+|(?:process\.env|import\.meta\.env|os\.environ|env|config|cfg|settings)\.[\w.]+)$/;
+const IDENTIFIER_VALUE_RE = /^[A-Za-z]+(?:[_-][A-Za-z0-9]+)+$/;
+
+function isLiteralCredential(value: string): boolean {
+  return !PLACEHOLDER_VALUE_RE.test(value) && !ENV_REFERENCE_RE.test(value);
+}
+
+function isUnquotedLiteralCredential(value: string): boolean {
+  return (
+    /[a-z]/.test(value) &&
+    /\d/.test(value) &&
+    !IDENTIFIER_VALUE_RE.test(value) &&
+    isLiteralCredential(value)
+  );
+}
+
+function matchesCredential(
+  text: string,
+  pattern: RegExp,
+  isSecretValue: (value: string) => boolean,
+): boolean {
+  for (const match of text.matchAll(pattern)) {
+    if (isSecretValue(match.groups?.value ?? "")) return true;
+  }
+  return false;
+}
 
 let defaultRedactPii = false;
 
@@ -134,6 +193,19 @@ export function redactOutboundSecrets(text: string): string {
     out = out.replace(pattern, "[redacted]");
   }
   return out;
+}
+
+export function containsHighConfidenceSecret(text: string): boolean {
+  if (text.length < MIN_SECRET_MATCH_LEN) return false;
+  return (
+    HIGH_CONFIDENCE_SECRET_PATTERNS.some((pattern) => pattern.test(text)) ||
+    CREDENTIAL_ASSIGNMENT_PATTERNS.some((pattern) =>
+      matchesCredential(text, pattern, isLiteralCredential),
+    ) ||
+    UNQUOTED_CREDENTIAL_PATTERNS.some((pattern) =>
+      matchesCredential(text, pattern, isUnquotedLiteralCredential),
+    )
+  );
 }
 
 export function redactPii(text: string): string {

@@ -186,6 +186,7 @@ export const APP_ERROR_KINDS = {
     "path_exists",
     "path_not_implicated",
     "preview_push_blocked",
+    "produce_push_blocked",
     "sensitive_path_blocked",
     "stale_head_push",
     "symlink_escape_blocked",

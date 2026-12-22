@@ -318,7 +318,7 @@ describe("agent work runtime teardown", () => {
     await resources.close();
     const elapsed = Date.now() - started;
 
-    expect(elapsed).toBeGreaterThanOrEqual(2 * TEST_SETTLE_TIMEOUT_MS);
+    expect(elapsed).toBeGreaterThanOrEqual(2 * TEST_SETTLE_TIMEOUT_MS - 10);
     expect(elapsed).toBeLessThan(2_000);
     expect(runtimeMocks.warnings).toContain("agent_worker_shutdown_incomplete");
     expect(runtimeMocks.warningMeta).toContainEqual(

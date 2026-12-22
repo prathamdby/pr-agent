@@ -45,6 +45,8 @@ import {
   formatCoAuthoredByTrailer,
   gitPersonFromGithubUser,
   githubNoreplyEmail,
+  TriageCancelledError,
+  TriageClosedPullRequestError,
 } from "../src/agent/triage/triagePolicy.ts";
 import { spillTextToSessionFile } from "../src/agent/tools/readWorkspaceTextFile.ts";
 import { replayPreviewHunks } from "../src/agent/triage/triageRender.ts";
@@ -1095,5 +1097,93 @@ describe("writable PR checkout", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("replays a binary change with its commit body onto a fresh checkout", async () => {
+    const { root, remote, headSha } = await makeRemote();
+    const bytes = Buffer.from('\0\x01password = "hunter2hunter2"\n\0\xff', "latin1");
+    const params = {
+      owner: "owner",
+      repo: "repo",
+      headRef: "main",
+      headSha,
+      installationToken: "unused",
+      botIdentity: { userId: 123, login: "pr-agent[bot]" },
+      remoteUrlOverride: remote,
+    };
+    try {
+      const details = await withWritablePrCheckout(params, async (checkout) => {
+        await writeFile(join(checkout.dir, "asset.bin"), bytes);
+        await checkout.commit({
+          files: ["asset.bin"],
+          subject: "fix: add binary asset",
+          body: ["- Add the binary asset"],
+        });
+        return checkout.listCommittedDetails();
+      });
+      const [detail] = details;
+      if (detail == null) throw new Error("missing committed detail");
+      expect(detail.diff).not.toContain("hunter2");
+      expect(detail.binaryContainsSecret).toBe(true);
+
+      await withWritablePrCheckout(params, async (checkout) => {
+        const replay = await replayPreviewHunks({
+          checkout,
+          hunks: [
+            {
+              threadRootCommentId: 7,
+              subject: detail.subject,
+              body: detail.body,
+              diff: detail.diff,
+            },
+          ],
+        });
+        expect(replay.commitErrors).toEqual([]);
+        expect(await readFile(join(checkout.dir, "asset.bin"))).toEqual(bytes);
+        expect(await git(checkout.dir, ["log", "-1", "--format=%B"])).toContain(
+          "- Add the binary asset",
+        );
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rethrows cancellation and closed-PR errors from replayPreviewHunks instead of collecting commitErrors", async () => {
+    const hunk = {
+      threadRootCommentId: 7,
+      subject: "fix: apply hunk",
+      diff: "diff --git a/src.txt b/src.txt\n--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-one\n+two\n",
+    };
+    const fakeCheckout = (error: Error) =>
+      ({
+        dir: "/tmp/unused",
+        headRef: "main",
+        baseSha: "a".repeat(40),
+        commit: vi.fn(async () => {
+          throw error;
+        }),
+        push: vi.fn(),
+        listCommittedShas: () => [],
+        listCommittedDetails: () => [],
+      }) as unknown as Parameters<typeof replayPreviewHunks>[0]["checkout"];
+
+    await expect(
+      replayPreviewHunks({
+        checkout: fakeCheckout(new TriageCancelledError()),
+        hunks: [hunk],
+        applyDiff: async () => undefined,
+        resetUncommitted: async () => undefined,
+      }),
+    ).rejects.toBeInstanceOf(TriageCancelledError);
+
+    await expect(
+      replayPreviewHunks({
+        checkout: fakeCheckout(new TriageClosedPullRequestError()),
+        hunks: [hunk],
+        applyDiff: async () => undefined,
+        resetUncommitted: async () => undefined,
+      }),
+    ).rejects.toBeInstanceOf(TriageClosedPullRequestError);
   });
 });
