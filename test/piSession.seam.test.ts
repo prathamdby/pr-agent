@@ -489,6 +489,42 @@ describe("createPiSession seam", () => {
     expect(retryOnly.beforeToolCall("publish_thread")).toBeUndefined();
   });
 
+  it("spends a reserved attempt on a blocked call and still accepts the terminal tool", () => {
+    const turn = (toolName: string, isError: boolean) => [{ toolName, isError }];
+    const finish = (
+      budget: ReturnType<typeof createTurnToolBudget>,
+      results: ReturnType<typeof turn>,
+    ) => {
+      const decision = budget.finishTurn({
+        message: {} as AssistantMessage,
+        toolResults: results,
+      } as never);
+      budget.observeTurn(results);
+      return decision;
+    };
+    const budget = createTurnToolBudget({
+      maxToolRounds: 1,
+      reservedTerminalTool: "publish_thread",
+      reservedTerminalAttempts: 3,
+    });
+    expect(finish(budget, turn("codemode", false))).toBeUndefined();
+    expect(budget.beforeToolCall("codemode")?.block).toBe(true);
+    expect(finish(budget, turn("codemode", true))).toBeUndefined();
+    expect(budget.stopped).toBe(false);
+    expect(budget.beforeToolCall("publish_thread")).toBeUndefined();
+    expect(finish(budget, turn("publish_thread", false))).toEqual({ action: "end" });
+    expect(budget.stopped).toBe(false);
+
+    const stray = createTurnToolBudget({
+      maxToolRounds: 0,
+      reservedTerminalTool: "publish_thread",
+    });
+    expect(finish(stray, turn("codemode", true))).toBeUndefined();
+    expect(finish(stray, turn("codemode", true))).toEqual({ action: "end" });
+    expect(stray.stopped).toBe(true);
+    expect(stray.beforeToolCall("publish_thread")?.block).toBe(true);
+  });
+
   it("ends at budget with no reserved terminal tool", async () => {
     const finishEnds: boolean[] = [];
     const beforeBlocked: boolean[] = [];

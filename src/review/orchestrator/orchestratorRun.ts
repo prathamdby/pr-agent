@@ -45,7 +45,7 @@ import {
   ORCHESTRATOR_RECOVER_SUMMARY_INSTRUCTION,
   orchestratorSystemPrompt,
   renderBriefMessage,
-  renderJudgmentRelationRetry,
+  renderJudgmentRetry,
   renderJudgmentTurn,
   renderOrchestratorBriefRepair,
   renderOrchestratorReconTurn,
@@ -1533,15 +1533,12 @@ export async function runOrchestratedPrReview(
         lastText = judgment.text;
         let judgmentEnd = judgment.end;
         if (await applyPublishStop()) return;
-        const pendingOverlapError = lane.publishThread.getLastOverlapError();
-        if (
-          outcome.report.findings.length > 0 &&
-          lane.publishThread.getCallCount() === callsBefore &&
-          pendingOverlapError != null
-        ) {
+        const unpublished = () =>
+          outcome.report.findings.length > 0 && lane.publishThread.getCallCount() === callsBefore;
+        if (unpublished()) {
           const retry = await sendWithRetry(
             "judgment",
-            renderJudgmentRelationRetry(outcome.specialist, pendingOverlapError),
+            renderJudgmentRetry(outcome.specialist, lane.publishThread.getLastOverlapError()),
             {
               maxToolRounds: 0,
               reservedTerminalTool: "publish_thread",
@@ -1556,10 +1553,7 @@ export async function runOrchestratedPrReview(
           judgmentEnd = retry.end;
           if (await applyPublishStop()) return;
         }
-        if (
-          outcome.report.findings.length > 0 &&
-          lane.publishThread.getCallCount() === callsBefore
-        ) {
+        if (unpublished()) {
           logWarn("review_judgment_unpublished", {
             owner: params.owner,
             repo: params.repo,

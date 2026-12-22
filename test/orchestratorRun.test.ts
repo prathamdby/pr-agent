@@ -920,6 +920,13 @@ describe("runOrchestratedPrReview", () => {
               retried === "tests"
                 ? retried
                 : undefined;
+            if (retriedSpecialist != null && testState.judgmentSkipSources.has(retriedSpecialist)) {
+              return { text: "", end: "tool_budget" as const };
+            }
+            if (testState.judgmentSkipsPublishRemaining > 0) {
+              testState.judgmentSkipsPublishRemaining -= 1;
+              return { text: "", end: "tool_budget" as const };
+            }
             const findings = retriedSpecialist
               ? (testState.judgmentBySource.get(retriedSpecialist) ?? [])
               : [];
@@ -1636,7 +1643,7 @@ describe("runOrchestratedPrReview", () => {
   });
 
   it("leaves an unjudged correctness finding unpublished", async () => {
-    testState.judgmentSkipsPublishRemaining = 1;
+    testState.judgmentSkipsPublishRemaining = 2;
     const run = runOrchestratedPrReview({
       ...params(),
       recordPublishStep: coordinatedRecordPublishStep(),
@@ -1662,8 +1669,31 @@ describe("runOrchestratedPrReview", () => {
     ).toBe(true);
   });
 
-  it("leaves an unjudged tests finding unpublished", async () => {
+  it("publishes a report whose judgment turn spent its budget before publish_thread", async () => {
     testState.judgmentSkipsPublishRemaining = 1;
+    testState.judgmentBySource.set("security", [finding("security")]);
+    const run = runOrchestratedPrReview(params());
+    testState.outcomes.get("security")?.resolve(report("security"));
+    for (const specialist of ["correctness", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(empty(specialist));
+    }
+
+    await expect(run).resolves.toMatchObject({ published: true, coverage: { kind: "full" } });
+    expect(testState.publishOrder).toEqual(["security", "summary"]);
+    expect(testState.ledger?.accepted.map((item) => item.source)).toEqual(["security"]);
+    const retryIndex = testState.sentPrompts.findIndex((prompt) =>
+      prompt.includes("Finish judging the security specialist"),
+    );
+    expect(testState.sentPrompts[retryIndex]).toContain("unconfirmed_trigger");
+    expect(testState.sentPrompts[retryIndex]).not.toContain("overlapQuestions");
+    expect(testState.sentSendOptions[retryIndex]).toMatchObject({
+      maxToolRounds: 0,
+      reservedTerminalTool: "publish_thread",
+    });
+  });
+
+  it("leaves an unjudged tests finding unpublished", async () => {
+    testState.judgmentSkipsPublishRemaining = 2;
     const run = runOrchestratedPrReview(params());
     testState.outcomes.get("tests")?.resolve({
       kind: "report",
@@ -2049,8 +2079,8 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.deterministicSummaries).toHaveLength(0);
   });
 
-  it("publishes a report directly when the judgment turn ends without publish_thread", async () => {
-    testState.judgmentSkipsPublishRemaining = 1;
+  it("leaves a report unjudged when the follow-up turn also ends without publish_thread", async () => {
+    testState.judgmentSkipsPublishRemaining = 2;
     testState.judgmentBySource.set("security", [finding("security")]);
     testState.synthesisPublishesSummary = false;
     const run = runOrchestratedPrReview({
