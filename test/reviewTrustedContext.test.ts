@@ -5,9 +5,12 @@ import { buildAskSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { descriptionSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { triageSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { buildTrustedReviewContextForReview } from "../src/prompts/orchestratorPrompt.ts";
-import { fetchPriorInlineFeedbackBlockForReview } from "../src/review/run/reviewPriorFeedback.ts";
+import {
+  fetchPriorInlineFeedback,
+  fetchPriorInlineFeedbackBlockForReview,
+} from "../src/review/run/reviewPriorFeedback.ts";
 import { renderRepoPolicyBlock } from "../src/review/repoPolicy.ts";
-import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
+import { createFakePrSurface, type FakePrSurfaceEvent } from "./helpers/fakePrSurface.ts";
 import { REVIEW_POINTER_BODY } from "../src/settings/index.ts";
 import { LEGACY_REVIEW_POINTER_BODIES } from "../src/settings/index.ts";
 import type { CheckoutCoverage } from "../src/prWorkspace/repositoryReader.ts";
@@ -229,7 +232,18 @@ describe("fetchPriorInlineFeedbackBlockForReview", () => {
 
   it("fails soft when the GitHub read throws", async () => {
     const errors: unknown[] = [];
-    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    controls.setPullRequestReviews([
+      {
+        id: 100,
+        userId: 99,
+        authorLogin: null,
+        body: REVIEW_POINTER_BODY,
+        commitId: null,
+        htmlUrl: "",
+        state: "COMMENTED",
+      },
+    ]);
     surface.listReviewComments = async () => {
       throw new Error("github unavailable");
     };
@@ -246,4 +260,80 @@ describe("fetchPriorInlineFeedbackBlockForReview", () => {
     expect(block).toBeUndefined();
     expect(errors).toEqual([expect.objectContaining({ message: "github unavailable" })]);
   });
+
+  it("fails soft when the review listing throws", async () => {
+    const errors: unknown[] = [];
+    const { surface } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    surface.listPullRequestReviews = async () => {
+      throw new Error("reviews unavailable");
+    };
+
+    const block = await fetchPriorInlineFeedbackBlockForReview({
+      prSurface: surface,
+      botUserId: 99,
+      reviewLens: "review",
+      onPriorFeedbackError: (error) => {
+        errors.push(error);
+      },
+    });
+
+    expect(block).toBeUndefined();
+    expect(errors).toEqual([expect.objectContaining({ message: "reviews unavailable" })]);
+  });
+
+  it("lists only reviews when no prior bot review carries a lens", async () => {
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+
+    const threads = await fetchPriorInlineFeedback(surface, {
+      botUserId: 99,
+      currentLens: "review",
+    });
+
+    expect(threads).toEqual([]);
+    expect(controls.events).toEqual([{ kind: "listPullRequestReviews" }]);
+    expect(eventCounts(controls.events)).toEqual({
+      listPullRequestReviews: 1,
+      listReviewComments: 0,
+      listInlineReviewThreads: 0,
+      listConversationComments: 0,
+    });
+  });
+
+  it("keeps review comments and inventory reads when a prior bot review carries a lens", async () => {
+    const { surface, controls } = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+    seedThread(controls, REVIEW_POINTER_BODY, "src/a.ts");
+
+    const threads = await fetchPriorInlineFeedback(surface, {
+      botUserId: 99,
+      currentLens: "review",
+      maintainerDecisionAssociations: new Set(["OWNER", "MEMBER", "COLLABORATOR"]),
+    });
+
+    expect(threads).toEqual([
+      expect.objectContaining({
+        path: "src/a.ts",
+        humanReplies: ["False positive", "ordinary commenter text"],
+      }),
+    ]);
+    expect(controls.events[0]).toEqual({ kind: "listPullRequestReviews" });
+    expect(eventCounts(controls.events)).toEqual({
+      listPullRequestReviews: 1,
+      listReviewComments: 1,
+      listInlineReviewThreads: 1,
+      listConversationComments: 1,
+    });
+  });
 });
+
+function eventCounts(events: readonly FakePrSurfaceEvent[]) {
+  const counts = {
+    listPullRequestReviews: 0,
+    listReviewComments: 0,
+    listInlineReviewThreads: 0,
+    listConversationComments: 0,
+  };
+  for (const event of events) {
+    if (event.kind in counts) counts[event.kind as keyof typeof counts] += 1;
+  }
+  return counts;
+}

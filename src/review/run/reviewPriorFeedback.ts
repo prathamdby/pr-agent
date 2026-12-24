@@ -10,7 +10,7 @@ import {
   type AnyReviewLens,
 } from "../../settings/index.ts";
 import { formatPriorInlineFeedbackBlock } from "../../prompts/orchestratorPrompt.ts";
-import type { PrSurface } from "../../github/prSurface.ts";
+import type { PrReview, PrSurface } from "../../github/prSurface.ts";
 import type { FindingId } from "../findingMarker.ts";
 import { commentCarriesObjectionAnswer, isBotAuthor } from "../findingMarker.ts";
 import {
@@ -472,6 +472,26 @@ export function mapAssembledThreadsToBotFindings(
     .toSorted((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
 }
 
+function reviewLensesFromBotReviews(
+  reviews: readonly PrReview[],
+  params: {
+    readonly botUserId: number;
+    readonly publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>;
+  },
+): Map<number, AnyReviewLens> {
+  const reviewLenses = new Map<number, AnyReviewLens>();
+  for (const review of reviews) {
+    if (review.userId !== params.botUserId) continue;
+    const lens = resolveReviewLensFromPointerOrRecords(
+      review.body ?? "",
+      review.id,
+      params.publishRecordLenses,
+    );
+    if (lens && isAnyReviewLens(lens)) reviewLenses.set(review.id, lens);
+  }
+  return reviewLenses;
+}
+
 async function assembleBotThreadsForPullRequest(
   prSurface: PrSurface,
   params: {
@@ -488,16 +508,7 @@ async function assembleBotThreadsForPullRequest(
     prSurface.listPullRequestReviews(),
     prSurface.listReviewComments(),
   ]);
-  const reviewLenses = new Map<number, AnyReviewLens>();
-  for (const review of reviews) {
-    if (review.userId !== params.botUserId) continue;
-    const lens = resolveReviewLensFromPointerOrRecords(
-      review.body ?? "",
-      review.id,
-      params.publishRecordLenses,
-    );
-    if (lens && isAnyReviewLens(lens)) reviewLenses.set(review.id, lens);
-  }
+  const reviewLenses = reviewLensesFromBotReviews(reviews, params);
   if (reviewLenses.size === 0) {
     return { threads: [], reviewCommentsTruncated: listed.truncated };
   }
@@ -545,20 +556,25 @@ export async function fetchPriorInlineFeedback(
     readonly maintainerDecisionAssociations?: ReadonlySet<string>;
   },
 ): Promise<PriorInlineFeedbackThread[]> {
+  const reviews = await prSurface.listPullRequestReviews();
+  const reviewLenses = reviewLensesFromBotReviews(reviews, { botUserId: params.botUserId });
+  if (reviewLenses.size === 0) return [];
   const emptyContext = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
-  const [assembled, inventory] = await Promise.all([
-    assembleBotThreadsForPullRequest(prSurface, {
-      botUserId: params.botUserId,
-      allowedLenses: priorFeedbackLensesForSelection(params.currentLens),
-      maintainerDecisionAssociations:
-        params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
-    }),
+  const [listed, inventory] = await Promise.all([
+    prSurface.listReviewComments(),
     loadFindingInventory(prSurface, emptyContext).catch(() =>
       unavailableFindingInventory(emptyContext),
     ),
   ]);
+  const assembled = assembleBotReviewThreads(listed.comments, {
+    botUserId: params.botUserId,
+    reviewLenses,
+    allowedLenses: priorFeedbackLensesForSelection(params.currentLens),
+    maintainerDecisionAssociations:
+      params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
+  });
   return mapAssembledThreadsToPriorInlineFeedback(
-    selectInventoryFindingThreads(assembled.threads, inventory),
+    selectInventoryFindingThreads(assembled, inventory),
   );
 }
 
