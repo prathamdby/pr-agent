@@ -988,6 +988,24 @@ export async function executeCiProjectionJob(
   if (discovered.length > 0 && (row == null || discovered.some((n) => !storedSet.has(n)))) {
     await storePrNumbersForHead(pool, data.owner, data.repo, data.headSha, discovered);
   }
+  if (prNumbers.length === 0 && row?.seededAt == null) {
+    logDebug("ci_projection_no_prs", {
+      owner: data.owner,
+      repo: data.repo,
+      headSha: data.headSha,
+      version: row?.version ?? null,
+    });
+    if (row?.projectionRepairPending) {
+      logWarn("ci_projection_repair_unreachable", {
+        owner: data.owner,
+        repo: data.repo,
+        headSha: data.headSha,
+        reason: "no_prs",
+      });
+      await clearProjectionRepairPending(pool, data.owner, data.repo, data.headSha);
+    }
+    return;
+  }
   if (observation != null) {
     scopedAvailability = await loadGithubCiSourceAvailability(pool, data);
     row = await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);

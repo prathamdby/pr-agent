@@ -4276,6 +4276,119 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
   });
 
+  it("skips CI listing and authoring for a head with no PR and clears projection_repair_pending", async () => {
+    const headSha = "b8".repeat(20);
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO };
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: availableInstallationCapabilities({ appId: cfg.github.appId, ...scope }, "1"),
+    });
+    await applyCiStateIntake(
+      boss,
+      pool,
+      headers("check_run", `ci-state-no-pr-${randomUUID().slice(0, 8)}`),
+      {
+        ...scope,
+        headSha,
+        fact: ciStateFact({
+          observed_at: "2026-09-13T00:00:20.000Z",
+        }),
+      },
+      intakeLog(),
+    );
+    await deleteQueueJobs(boss, CI_PROJECTION_QUEUE);
+    await pool.query(
+      `UPDATE pr_head_ci_state SET projection_repair_pending = true
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+      [OWNER, REPO, headSha],
+    );
+
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 0 });
+    fake.controls.setPullsForHead(headSha, []);
+    fake.controls.setCiStatus(headSha, {
+      checkRuns: [checkRunSnapshot({ id: 77, name: "lint", conclusion: "failure" })],
+      legacyStatuses: [],
+      checkRunsComplete: true,
+    });
+    fake.controls.setJobLogs(77, "Error: oxfmt failed");
+
+    const authored: unknown[] = [];
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      { kind: "ci_projection", ...scope, headSha },
+      { createSurface: async () => fake.surface, author: stubCiAuthor(authored) },
+    );
+
+    const eventCount = (kind: string) =>
+      fake.controls.events.filter((event) => event.kind === kind).length;
+    expect(eventCount("listPullsForHead")).toBe(1);
+    expect(eventCount("getCiStatus")).toBe(0);
+    expect(eventCount("downloadActionsJobLogs")).toBe(0);
+    expect(eventCount("listFailingActionsJobs")).toBe(0);
+    expect(authored).toHaveLength(0);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(row?.seededAt).toBeNull();
+    expect(parseCiAuthoredCache(row?.authored)).toBeNull();
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
+  it("still refreshes a seeded no-PR head and clears projection_repair_pending after listing", async () => {
+    const headSha = "b9".repeat(20);
+    const pending = ciStateFact({
+      name: "lint",
+      status: "in_progress",
+      conclusion: null,
+      check_run_id: 78,
+      observed_at: "2026-09-13T00:00:02.000Z",
+    });
+    await insertSeededHead(headSha, { lint: pending }, "pending", 1);
+    await pool.query(
+      `UPDATE pr_head_ci_state
+          SET pr_numbers = '[]'::jsonb, projection_repair_pending = true
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
+      [OWNER, REPO, headSha],
+    );
+
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: 0 });
+    fake.controls.setPullsForHead(headSha, []);
+    fake.controls.setCiStatus(headSha, {
+      checkRuns: [checkRunSnapshot({ id: 78, name: "lint", conclusion: "success" })],
+      legacyStatuses: [],
+      checkRunsComplete: true,
+    });
+
+    const authored: unknown[] = [];
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      { createSurface: async () => fake.surface, author: stubCiAuthor(authored) },
+    );
+
+    const eventCount = (kind: string) =>
+      fake.controls.events.filter((event) => event.kind === kind).length;
+    expect(eventCount("listPullsForHead")).toBe(1);
+    expect(eventCount("getCiStatus")).toBe(1);
+    expect(eventCount("downloadActionsJobLogs")).toBe(0);
+    expect(eventCount("listFailingActionsJobs")).toBe(0);
+    expect(authored).toHaveLength(0);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(row?.rollup).toBe("passing");
+    expect(row?.version).toBe(2);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
   it("skips deleted comments on editComment 404 without pruning the PR or scheduling a retry", async () => {
     const headSha = "a7".repeat(20);
     const workItemId = await insertReviewWorkItem(headSha);
