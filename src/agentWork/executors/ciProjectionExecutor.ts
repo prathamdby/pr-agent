@@ -713,6 +713,33 @@ function retryDelaySeconds(nextAttempt: number): number {
   );
 }
 
+async function finishNoPrHead(params: {
+  readonly pool: Pool;
+  readonly data: CiProjectionJobData;
+  readonly row: PrHeadCiStateRow | null;
+}): Promise<void> {
+  logDebug("ci_projection_no_prs", {
+    owner: params.data.owner,
+    repo: params.data.repo,
+    headSha: params.data.headSha,
+    version: params.row?.version ?? null,
+  });
+  if (params.row?.projectionRepairPending) {
+    logWarn("ci_projection_repair_unreachable", {
+      owner: params.data.owner,
+      repo: params.data.repo,
+      headSha: params.data.headSha,
+      reason: "no_prs",
+    });
+    await clearProjectionRepairPending(
+      params.pool,
+      params.data.owner,
+      params.data.repo,
+      params.data.headSha,
+    );
+  }
+}
+
 async function scheduleCiProjectionRetry(params: {
   readonly pool: Pool;
   readonly boss: PgBoss;
@@ -988,6 +1015,10 @@ export async function executeCiProjectionJob(
   if (discovered.length > 0 && (row == null || discovered.some((n) => !storedSet.has(n)))) {
     await storePrNumbersForHead(pool, data.owner, data.repo, data.headSha, discovered);
   }
+  if (prNumbers.length === 0 && row?.seededAt == null) {
+    await finishNoPrHead({ pool, data, row });
+    return;
+  }
   if (observation != null) {
     scopedAvailability = await loadGithubCiSourceAvailability(pool, data);
     row = await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);
@@ -1063,21 +1094,7 @@ export async function executeCiProjectionJob(
       });
       return;
     }
-    logDebug("ci_projection_no_prs", {
-      owner: data.owner,
-      repo: data.repo,
-      headSha: data.headSha,
-      version: row.version,
-    });
-    if (row.projectionRepairPending) {
-      logWarn("ci_projection_repair_unreachable", {
-        owner: data.owner,
-        repo: data.repo,
-        headSha: data.headSha,
-        reason: "no_prs",
-      });
-      await clearProjectionRepairPending(pool, data.owner, data.repo, data.headSha);
-    }
+    await finishNoPrHead({ pool, data, row });
     return;
   }
 
