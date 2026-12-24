@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { validateToolArguments, type Tool as PiTool, type ToolCall } from "@earendil-works/pi-ai";
 import { toCoreTools } from "../src/agent/runtime/piSession.ts";
+import * as evlog from "../src/evlog.ts";
 import { AppError } from "../src/errors/appError.ts";
 import {
   SPECIALIST_IDS,
@@ -198,5 +199,23 @@ describe("toCoreTools prepareArguments", () => {
   it("returns valid arguments untouched", () => {
     const args = { status: "findings", findings: [finding] };
     expect(prepare(reportTool, args)).toBe(args);
+  });
+
+  it("records prepare-stage repairs with their tool and repair kinds", () => {
+    const logInfo = vi.spyOn(evlog, "logInfo").mockImplementation(() => undefined);
+    try {
+      prepare(reportTool, { status: "findings", findings: JSON.stringify([finding]) });
+      expect(logInfo).toHaveBeenCalledWith("tool_input_repaired", {
+        tool: "submit_findings_report",
+        repairs: ["stringified_json_array"],
+      });
+      prepare(briefTool, { ...brief, specialistFocus: JSON.stringify(brief.specialistFocus) });
+      expect(logInfo).toHaveBeenCalledWith("tool_input_repaired", {
+        tool: "submit_specialist_brief",
+        repairs: ["stringified_json_object"],
+      });
+    } finally {
+      logInfo.mockRestore();
+    }
   });
 });

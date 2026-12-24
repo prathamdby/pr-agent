@@ -80,6 +80,7 @@ export function createIdleSubmitState<T>(): IdleSubmitState<T> {
 export type ToolInputRepairKind =
   | "null_optional_dropped"
   | "stringified_json_array"
+  | "stringified_json_object"
   | "object_wrapped_as_array"
   | "string_wrapped_as_array";
 
