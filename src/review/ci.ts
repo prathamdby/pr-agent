@@ -777,6 +777,14 @@ export type ApplyCiProjectionBodyResult = {
   readonly kind: "updated" | "current";
 };
 
+function stripCiSummaryVersion(body: string): string {
+  return body.replace(CI_SUMMARY_CELL_RE, (cell) =>
+    cell.replace(/^(<!--\s*pr-agent:ci-summary(?:\s+\w+=[^\s]+)*)/, (open) =>
+      open.replace(/\s+v=[^\s]+/, ""),
+    ),
+  );
+}
+
 export function applyCiProjectionBodyUpdate(
   body: string,
   nextCell: string,
@@ -792,7 +800,11 @@ export function applyCiProjectionBodyUpdate(
   if (options?.actionPhrase != null && options.actionPhrase.length > 0) {
     next = replaceActionPhrase(next, options.actionPhrase);
   }
-  return next === body ? { body, kind: "current" } : { body: next, kind: "updated" };
+  if (next === body) return { body, kind: "current" };
+  if (stripCiSummaryVersion(next) === stripCiSummaryVersion(body)) {
+    return { body, kind: "current" };
+  }
+  return { body: next, kind: "updated" };
 }
 
 export function formatReviewActionLineCiStatus(summary: CiSummary | null | undefined): string {

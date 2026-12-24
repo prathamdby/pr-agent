@@ -357,6 +357,67 @@ describe("renderCiSummary", () => {
     expect(patched?.body).not.toContain(">No findings, ready to merge. CI is pending.");
   });
 
+  it("skips a pending cell rewrite when only the marker version changes", () => {
+    const head = "j".repeat(40);
+    const pending: CiSummary = {
+      status: "pending",
+      headline: "⏳ CI still running",
+      failures: [],
+    };
+    const body = [
+      "## PR Agent Review",
+      "",
+      `| CI | ${renderCiSummaryCell(pending, head, 2)} |`,
+    ].join("\n");
+    const next = renderCiSummaryCell(pending, head, 3);
+    expect(applyCiProjectionBodyUpdate(body, next, head, 3)).toEqual({ body, kind: "current" });
+  });
+
+  it("updates a pending cell when its visible summary changes", () => {
+    const head = "k".repeat(40);
+    const body = `| CI | ${renderCiSummaryCell(
+      { status: "pending", headline: "⏳ CI still running", failures: [] },
+      head,
+      2,
+    )} |`;
+    const next = renderCiSummaryCell(
+      { status: "passing", headline: "✅ All CI is passing", failures: [] },
+      head,
+      3,
+    );
+    const patched = applyCiProjectionBodyUpdate(body, next, head, 3);
+    expect(patched?.kind).toBe("updated");
+    expect(patched?.body).toContain("All CI is passing");
+    expect(patched?.body).toContain("v=3");
+  });
+
+  it("updates when only the action phrase changes despite an equal cell", () => {
+    const head = "m".repeat(40);
+    const cell = renderCiSummaryCell(
+      { status: "pending", headline: "⏳ CI still running", failures: [] },
+      head,
+      2,
+    );
+    const body = [
+      "## PR Agent Review",
+      "",
+      `> [!NOTE]`,
+      `> No findings, ready to merge. ${renderCiActionPhrase("CI is pending")}. All specialists ran with full coverage.`,
+      "",
+      `| CI | ${cell} |`,
+    ].join("\n");
+    const next = renderCiSummaryCell(
+      { status: "pending", headline: "⏳ CI still running", failures: [] },
+      head,
+      3,
+    );
+    const patched = applyCiProjectionBodyUpdate(body, next, head, 3, {
+      actionPhrase: "CI is passing",
+    });
+    expect(patched?.kind).toBe("updated");
+    expect(patched?.body).toContain(renderCiActionPhrase("CI is passing"));
+  });
+
   it("returns null when CI cell markers are missing", () => {
     const body = "## PR Agent Review\n\nNo CI cell here.\n";
     expect(parseCiSummaryMarker(body)).toBeNull();

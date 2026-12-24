@@ -98,7 +98,7 @@ Create the GitHub App and paste a real private key before you start Compose. The
 
 Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write. GitHub does require it before an App can resolve or reopen a finding thread. After you add it, accept the updated permissions on each installation.
 
-A timeout or a rate limit is reported as an unavailable access check, not a missing permission. An already-published review can finish from saved receipts. What the review comment says about CI is in [docs/operations.md](docs/operations.md#the-review-comment).
+A timeout or a rate limit is reported as an unavailable access check, not a missing permission. An already-published review can finish from saved receipts. A CI row refresh skips the GitHub comment write when the visible row and action line stay the same and only the hidden projection revision changes. What the review comment says about CI is in [docs/operations.md](docs/operations.md#the-review-comment).
 
 ### 2. Create the environment file
 
