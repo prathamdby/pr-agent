@@ -194,7 +194,7 @@ GitHub must reach `POST /webhooks` on the web service over HTTPS. Localhost is t
 
 LLM calls run on the **worker** only.
 
-The worker stops a model request if a tool call's arguments exceed its size limit. It logs `tool_call_arguments_exceeded` and retries the turn if its retry budget remains. Before schema validation, a top-level tool argument whose schema declares an array or object is parsed from a JSON string when parsing yields that type. Malformed or mismatched strings still fail validation. See [tool call limits](docs/configuration.md#tool-call-argument-limits).
+The worker stops a model request if a tool call's arguments exceed its size limit. It logs `tool_call_arguments_exceeded` and retries the turn if its retry budget remains. Before schema validation, a top-level tool argument whose schema declares an array or object is parsed from a JSON string when parsing yields that type. Malformed JSON and mismatched values are left unchanged for existing validation to handle. See [tool call limits](docs/configuration.md#tool-call-argument-limits).
 
 | What                    | Env vars                                            | Used for                                                               |
 | ----------------------- | --------------------------------------------------- | ---------------------------------------------------------------------- |
