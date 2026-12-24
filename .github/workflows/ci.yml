@@ -123,20 +123,10 @@ jobs:
         run: echo "$RUNNER_TEMP/pr-agent-npm/bin" >> "$GITHUB_PATH"
       - name: Install Z3 for unbounded Spock proofs
         run: sudo apt-get update && sudo apt-get install -y z3
-      - name: Install Bun 1.5.0
-        working-directory: ${{ runner.temp }}
-        run: |
-          npm install --global --prefix "$RUNNER_TEMP/pr-agent-bun" --ignore-scripts --engine-strict --min-release-age=7 --min-release-age-exclude=bun --min-release-age-exclude=@oven/bun-linux-x64 bun@1.5.0
-          ln -sf "$RUNNER_TEMP/pr-agent-bun/lib/node_modules/bun/node_modules/@oven/bun-linux-x64/bin/bun" "$RUNNER_TEMP/pr-agent-bun/bin/bun"
-          echo "$RUNNER_TEMP/pr-agent-bun/bin" >> "$GITHUB_PATH"
-      - name: Install site dependencies
-        working-directory: site
-        run: bun ci
       - run: npm ci
       - run: npm run check:prod-deps
       - run: npm run check:code
       - run: npm run check:guards
-      - run: npm run check:site
       - run: npm run fuzz:ci
       - run: npm run test
       - run: npm run build

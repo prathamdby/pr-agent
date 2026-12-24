@@ -218,9 +218,14 @@ describe("settings inventory", () => {
       scripts?: Record<string, string>;
     };
     const checkScript = pkg.scripts?.["check"];
+    const backendScript = pkg.scripts?.["check:backend"];
     expect(typeof checkScript, "package.json must define the check script").toBe("string");
+    expect(typeof backendScript, "package.json must define the check:backend script").toBe(
+      "string",
+    );
+    expect(checkScript).toBe("npm run check:backend && npm run check:site");
     const workflow = parseYaml(fs.readFileSync(CI_PATH, "utf8")) as {
-      jobs?: { check?: { steps?: { run?: string }[] } };
+      jobs?: { check?: { steps?: { run?: string }[] }; site?: { steps?: { run?: string }[] } };
     };
     const runSteps = (workflow.jobs?.check?.steps ?? [])
       .map((step) => step.run)
@@ -229,8 +234,22 @@ describe("settings inventory", () => {
     expect(installIndex, "the CI check job must run npm ci").toBeGreaterThanOrEqual(0);
     expect(
       runSteps.slice(installIndex + 1),
-      "CI check job and npm run check must list the same steps in the same order; edit both",
-    ).toEqual((checkScript ?? "").split(" && "));
+      "CI check job and npm run check:backend must list the same steps in the same order; edit both",
+    ).toEqual((backendScript ?? "").split(" && "));
+    expect(runSteps).not.toContain("npm run check:site");
+    const siteSteps = (workflow.jobs?.site?.steps ?? [])
+      .map((step) => step.run)
+      .filter((run): run is string => typeof run === "string");
+    for (const step of [
+      "bun run check",
+      "bun run lint",
+      "bun run fmt:check",
+      "bun run build",
+      "bun run test",
+      "node scripts/check-site-design.mjs",
+    ]) {
+      expect(siteSteps, "the site job must run the site checks from check:site").toContain(step);
+    }
   });
 
   it(".env.example documents every loadConfig env key", () => {
