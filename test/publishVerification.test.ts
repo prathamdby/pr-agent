@@ -476,6 +476,180 @@ describe("publishVerification", () => {
     expect(controls.replies).toHaveLength(1);
   });
 
+  it("stops calling resolve after GitHub denies thread resolution for the job", async () => {
+    const manyThreads = Array.from({ length: 10 }, (_, index) => ({
+      ...thread,
+      rootCommentId: index + 1,
+      findingId: legacyFindingId(`PRRT_${index + 1}`),
+      line: index + 1,
+    }));
+    const params = baseParams({
+      inventory: manyThreads,
+      resolutionByRootCommentId: resolutionMap(
+        manyThreads.map((entry) => [
+          entry.rootCommentId,
+          { threadNodeId: `PRRT_${entry.rootCommentId}`, isResolved: false },
+        ]),
+      ),
+      payload: {
+        verdicts: manyThreads.map((entry) => ({
+          verdict: "fixed" as const,
+          threadRootCommentId: entry.rootCommentId,
+          commitSha: "abcdef1",
+          evidence: "fixed",
+        })),
+      },
+    });
+    const resolve = vi.spyOn(params.prSurface, "resolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(resolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
+    expect(controls.events.filter((event) => event.kind === "getReviewThread")).toHaveLength(10);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toEqual(
+      manyThreads.map((entry) => entry.rootCommentId),
+    );
+    expect(recordPublishStep).toHaveBeenCalled();
+  });
+
+  it("resolves every thread when GitHub accepts thread resolution", async () => {
+    const manyThreads = Array.from({ length: 10 }, (_, index) => ({
+      ...thread,
+      rootCommentId: index + 1,
+      findingId: legacyFindingId(`PRRT_${index + 1}`),
+      line: index + 1,
+    }));
+    const params = baseParams({
+      inventory: manyThreads,
+      resolutionByRootCommentId: resolutionMap(
+        manyThreads.map((entry) => [
+          entry.rootCommentId,
+          { threadNodeId: `PRRT_${entry.rootCommentId}`, isResolved: false },
+        ]),
+      ),
+      payload: {
+        verdicts: manyThreads.map((entry) => ({
+          verdict: "fixed" as const,
+          threadRootCommentId: entry.rootCommentId,
+          commitSha: "abcdef1",
+          evidence: "fixed",
+        })),
+      },
+    });
+    const result = await publishVerification(params);
+    expect(resolveThreadIds(controls)).toEqual(
+      manyThreads.map((entry) => `PRRT_${entry.rootCommentId}`),
+    );
+    expect(result.degradation).not.toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toBeUndefined();
+  });
+
+  it("skips later unresolves after a denial without blocking resolve", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread, thirdThread],
+      resolutionByRootCommentId: resolutionMap([
+        [1, { threadNodeId: "PRRT_1", isResolved: true }],
+        [2, { threadNodeId: "PRRT_2", isResolved: true }],
+        [3, { threadNodeId: "PRRT_3", isResolved: false }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" },
+          { verdict: "skipped", threadRootCommentId: 2, reason: "still reproduces" },
+          { verdict: "fixed", threadRootCommentId: 3, commitSha: "abcdef1", evidence: "fixed" },
+        ],
+      },
+      changedFilePaths: ["src/app.ts", "src/other.ts"],
+    });
+    const unresolve = vi.spyOn(params.prSurface, "unresolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(unresolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
+    expect(resolveThreadIds(controls)).toEqual(["PRRT_3"]);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toBeUndefined();
+  });
+
+  it("skips later resolves after a denial without blocking unresolve", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread, thirdThread],
+      resolutionByRootCommentId: resolutionMap([
+        [1, { threadNodeId: "PRRT_1", isResolved: false }],
+        [2, { threadNodeId: "PRRT_2", isResolved: false }],
+        [3, { threadNodeId: "PRRT_3", isResolved: true }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "fixed", threadRootCommentId: 1, commitSha: "abcdef1", evidence: "fixed" },
+          { verdict: "fixed", threadRootCommentId: 2, commitSha: "abcdef1", evidence: "fixed" },
+          { verdict: "skipped", threadRootCommentId: 3, reason: "still reproduces" },
+        ],
+      },
+      changedFilePaths: ["src/app.ts", "src/other.ts"],
+    });
+    const resolve = vi.spyOn(params.prSurface, "resolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(resolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
+    expect(
+      controls.events.flatMap((event) =>
+        event.kind === "unresolveInlineReviewThread" ? [event.threadId] : [],
+      ),
+    ).toEqual(["PRRT_3"]);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toEqual([1, 2]);
+  });
+
+  it("defers a transient unresolve error while skipping later unresolves after a denial", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread, thirdThread],
+      resolutionByRootCommentId: resolutionMap([
+        [1, { threadNodeId: "PRRT_1", isResolved: true }],
+        [2, { threadNodeId: "PRRT_2", isResolved: true }],
+        [3, { threadNodeId: "PRRT_3", isResolved: true }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" },
+          { verdict: "skipped", threadRootCommentId: 2, reason: "still reproduces" },
+          { verdict: "skipped", threadRootCommentId: 3, reason: "still reproduces" },
+        ],
+      },
+    });
+    const transientError = new Error("GitHub 502 during unresolve");
+    const denial = new AppError({
+      domain: "github",
+      kind: "review_thread_resolution_denied",
+      message: "Denied",
+      context: { threadNodeId: "PRRT_2", mutationAccepted: false },
+    });
+    const unresolve = vi
+      .spyOn(params.prSurface, "unresolveInlineReviewThread")
+      .mockRejectedValueOnce(transientError)
+      .mockRejectedValueOnce(denial);
+    await expect(publishVerification(params)).rejects.toBe(transientError);
+    expect(unresolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1", "PRRT_2"]);
+    expect(recordPublishStep).toHaveBeenCalled();
+  });
+
   it("publishes remaining threads before rethrowing a transient unresolve error for retry", async () => {
     const params = baseParams({
       inventory: [thread, secondThread],

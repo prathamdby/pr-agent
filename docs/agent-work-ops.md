@@ -564,6 +564,12 @@ GitHub requires App Contents write for both mutations. Pull requests write is
 not enough. Grant it, accept the updated permissions on the installation, then
 run a new `/verify`. The warning's `action` field repeats these steps.
 
+After the first `github.review_thread_resolution_denied` in one verification
+job, further resolve calls or further unresolve calls are skipped for the rest
+of that job. Resolve and unresolve denial state stays separate. Each skipped
+thread still records its degradation, per-root denied trust, and warning log
+with `skippedAfterDenial: true`.
+
 Pause both active and queued verification execution before downgrade; setting
 the feature off alone cannot block retained queued work.
 

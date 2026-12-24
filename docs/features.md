@@ -74,7 +74,7 @@ A finding thread is treated as closed by verification only when it carries a PR 
 
 After it acts on threads, including the shortcut when every thread already has a PR Agent receipt, verification refreshes all verdict surfaces together under the pull request's thread lock: the standing GitHub review (`CHANGES_REQUESTED` ↔ `APPROVE`), the `PR Agent Review` check run on the head SHA, the optional `pr-agent/review` commit status, and the review summary banner. An active full review takes precedence. If the lock times out, the update is skipped and the run still succeeds. An app approval may not satisfy a required-review branch rule.
 
-GitHub requires Contents write before an App can resolve or reopen a review thread. Pull requests write is not enough. If GitHub denies either change (`github.review_thread_resolution_denied`), verification records the PR Agent resolution receipt first, logs `thread_resolution_denied` degradation, and still refreshes the verdict surfaces instead of failing the run.
+GitHub requires Contents write before an App can resolve or reopen a review thread. Pull requests write is not enough. If GitHub denies either change (`github.review_thread_resolution_denied`), verification records the PR Agent resolution receipt first, logs `thread_resolution_denied` degradation, and still refreshes the verdict surfaces instead of failing the run. After the first denial in one verification job, verification skips further resolve or unresolve calls of that kind and records the same per-thread degradation for each skipped thread.
 
 ## Findings
 
