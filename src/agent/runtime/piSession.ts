@@ -243,6 +243,32 @@ function asToolArgs(args: unknown): Record<string, unknown> {
   return isRecord(args) ? args : {};
 }
 
+function parseStringifiedJsonForSchema(schema: unknown, value: unknown): unknown {
+  if (typeof value !== "string" || !isRecord(schema)) return value;
+  if (schema.type !== "array" && schema.type !== "object") return value;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (schema.type === "array" && Array.isArray(parsed)) return parsed;
+    if (schema.type === "object" && isRecord(parsed)) return parsed;
+  } catch {}
+  return value;
+}
+
+function prepareToolArgs(parameters: unknown, args: unknown): Record<string, unknown> {
+  const record = asToolArgs(args);
+  if (!isRecord(parameters) || !isRecord(parameters.properties)) return record;
+  let repaired: Record<string, unknown> | undefined;
+  for (const [name, schema] of Object.entries(parameters.properties)) {
+    if (!Object.hasOwn(record, name)) continue;
+    const value = record[name];
+    const parsed = parseStringifiedJsonForSchema(schema, value);
+    if (parsed === value) continue;
+    repaired ??= { ...record };
+    repaired[name] = parsed;
+  }
+  return repaired ?? record;
+}
+
 function safeRecordMetric(event: Parameters<typeof recordReviewMetric>[0]) {
   try {
     recordReviewMetric(event);
@@ -268,7 +294,7 @@ export function toCoreTools(
       label: tool.name,
       description: tool.description,
       parameters: tool.parameters,
-      prepareArguments: asToolArgs,
+      prepareArguments: (args) => prepareToolArgs(tool.parameters, args),
       ...(executionMode ? { executionMode } : {}),
       execute: async (toolCallId, params, loopSignal) => {
         const startedAt = Date.now();

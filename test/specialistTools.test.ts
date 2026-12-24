@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { Tool as PiTool } from "@earendil-works/pi-ai";
+import { validateToolArguments, type Tool as PiTool, type ToolCall } from "@earendil-works/pi-ai";
+import { toCoreTools } from "../src/agent/runtime/piSession.ts";
 import { AppError } from "../src/errors/appError.ts";
-import { SPECIALIST_IDS } from "../src/review/orchestrator/orchestratorTypes.ts";
+import {
+  SPECIALIST_IDS,
+  createOrchestratorPhaseRef,
+} from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
   SUBMIT_FINDINGS_REPORT_NAME,
+  buildSpecialistBriefTool,
   buildSpecialistSessionTools,
   buildSubmitFindingsReportPiTool,
 } from "../src/review/orchestrator/orchestratorTools.ts";
@@ -91,5 +96,107 @@ describe("specialistTools", () => {
         context: { expected: SUBMIT_FINDINGS_REPORT_NAME, got: "wrong_tool" },
       });
     }
+  });
+});
+
+const finding = {
+  suggestedSeverity: "P2",
+  file: "src/example.ts",
+  startLine: 7,
+  endLine: 7,
+  title: "Handle the missing value",
+  detail:
+    "When input.value is missing, the changed branch dereferences it and throws instead of returning null.",
+  fixPrompt: "Guard the missing value before dereferencing it.",
+};
+
+const brief = {
+  prIntent: "Route reviews through one orchestrator.",
+  architectureNotes: "The orchestrator owns recon and synthesis.",
+  riskAreas: [
+    {
+      area: "Incremental publishing",
+      files: ["src/review/orchestrator/orchestratorRun.ts"],
+      reason: "Published thread batches must survive retries.",
+    },
+  ],
+  fileMap: "src/review/orchestrator: orchestration and specialist handoff",
+  specialistFocus: {
+    correctness: "Trace state transitions and failure paths.",
+    security: "Inspect trust boundaries and credential handling.",
+    quality: "Check module ownership and reader load.",
+    tests: "Find missing regression and integration coverage.",
+  },
+};
+
+function prepare(tool: PiTool, args: Record<string, unknown>): ToolCall["arguments"] {
+  const [coreTool] = toCoreTools(
+    [tool],
+    { [tool.name]: async () => ({ accepted: true }) },
+    undefined,
+  );
+  return coreTool!.prepareArguments!(args) as ToolCall["arguments"];
+}
+
+function validate(tool: PiTool, args: ToolCall["arguments"]) {
+  return validateToolArguments(tool, {
+    type: "toolCall",
+    id: "call-1",
+    name: tool.name,
+    arguments: args,
+  });
+}
+
+describe("toCoreTools prepareArguments", () => {
+  const reportTool = buildSubmitFindingsReportPiTool();
+  const briefTool = buildSpecialistBriefTool(createOrchestratorPhaseRef("recon")).piTool;
+
+  it("accepts a stringified findings array on submit_findings_report", () => {
+    const args = { status: "findings", findings: JSON.stringify([finding]) };
+    const validated = validate(reportTool, prepare(reportTool, args));
+    expect(validated).toEqual({ status: "findings", findings: [finding] });
+  });
+
+  it("still rejects a malformed findings string", () => {
+    const args = { status: "findings", findings: '[{"file":' };
+    const prepared = prepare(reportTool, args);
+    expect(prepared).toBe(args);
+    expect(() => validate(reportTool, prepared)).toThrow(/findings/);
+  });
+
+  it("leaves a stringified object unchanged where an array is declared", () => {
+    const args = { status: "findings", findings: JSON.stringify(finding) };
+    const prepared = prepare(reportTool, args);
+    expect(prepared).toBe(args);
+    expect(() => validate(reportTool, prepared)).toThrow(/findings/);
+  });
+
+  it("accepts stringified riskAreas and specialistFocus on submit_specialist_brief", () => {
+    const args = {
+      ...brief,
+      riskAreas: JSON.stringify(brief.riskAreas),
+      specialistFocus: JSON.stringify(brief.specialistFocus),
+    };
+    const validated = validate(briefTool, prepare(briefTool, args));
+    expect(validated).toEqual(brief);
+  });
+
+  it("still rejects malformed riskAreas and specialistFocus strings", () => {
+    const badAreas = { ...brief, riskAreas: "not json" };
+    expect(() => validate(briefTool, prepare(briefTool, badAreas))).toThrow(/riskAreas/);
+    const badFocus = { ...brief, specialistFocus: "[]" };
+    expect(() => validate(briefTool, prepare(briefTool, badFocus))).toThrow(/specialistFocus/);
+  });
+
+  it("does not parse strings for parameters declared as strings", () => {
+    const args = { status: "findings", findings: [finding], notes: '{"keep":"string"}' };
+    const prepared = prepare(reportTool, args);
+    expect(prepared).toBe(args);
+    expect(validate(reportTool, prepared).notes).toBe('{"keep":"string"}');
+  });
+
+  it("returns valid arguments untouched", () => {
+    const args = { status: "findings", findings: [finding] };
+    expect(prepare(reportTool, args)).toBe(args);
   });
 });
