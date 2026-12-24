@@ -525,6 +525,123 @@ describe("createPiSession seam", () => {
     expect(stray.beforeToolCall("publish_thread")?.block).toBe(true);
   });
 
+  it("keeps the declared tool list byte-identical when the tool budget becomes terminal", async () => {
+    const real = realAgentLoop.current;
+    expect(real).toBeTypeOf("function");
+    const contextToolSnapshots: string[] = [];
+    const declaredToolSnapshots: string[] = [];
+    const blockedReasons: string[] = [];
+    let turn = 0;
+    const tools: readonly PiTool[] = [
+      {
+        name: "inspect_context",
+        description: "Read the pull request context around one path.",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" } },
+        },
+      },
+      {
+        name: "read_more",
+        description: "Read a second slice of pull request context.",
+        parameters: {
+          type: "object",
+          properties: { cursor: { type: "string" } },
+        },
+      },
+      {
+        name: "publish_thread",
+        description: "Publish accepted findings for this judgment turn.",
+        parameters: {
+          type: "object",
+          properties: { findings: { type: "array", items: { type: "object" } } },
+        },
+      },
+    ];
+
+    runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) => {
+      const observe: Parameters<NonNullable<typeof realAgentLoop.current>>[3] = async (event) => {
+        if (event.type === "turn_end") {
+          for (const result of event.toolResults) {
+            if (result.isError) blockedReasons.push(contentText(result.content));
+          }
+        }
+        await emit(event);
+      };
+      return real!(prompts, context, config, observe, signal, async (_model, llmContext) => {
+        turn += 1;
+        contextToolSnapshots.push(JSON.stringify(context.tools));
+        declaredToolSnapshots.push(JSON.stringify(getCurrentTools(llmContext.messages)));
+        const message: AssistantMessage = {
+          role: "assistant",
+          api: "openai-completions",
+          provider: "openai",
+          model: "gpt-4o-mini",
+          stopReason: "toolUse",
+          timestamp: 1,
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          content: [
+            {
+              type: "toolCall",
+              id: `call-${turn}`,
+              name: turn <= 3 ? "inspect_context" : "publish_thread",
+              arguments: {},
+            },
+          ],
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.end(message);
+        return stream;
+      });
+    });
+
+    const session = await createPiSession({
+      role: "orchestrator",
+      primary: { provider: "openai", model: "gpt-4o-mini" },
+      thinkingPolicy: DEFAULT_THINKING_POLICY,
+      compactionPolicy: compactionPolicyForRole("orchestrator"),
+      promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
+      toolPolicy: DEFAULT_TOOL_POLICY,
+      systemPrompt: "orchestrator",
+      eventSink: () => undefined,
+      cfg: makeTestConfig({ models: { providerKeys: { openai: "k" } } }),
+      tools: [...tools],
+      executors: {
+        inspect_context: async () => "ok",
+        read_more: async () => "ok",
+        publish_thread: async () => ({ accepted: true }),
+      },
+    });
+
+    try {
+      const result = await session.send("judge", {
+        phase: "judgment",
+        checkpointId: "cp-constant-tools",
+        maxToolRounds: 2,
+        reservedTerminalTool: "publish_thread",
+      });
+      expect(result.end).toBe("completed");
+      expect(contextToolSnapshots).toHaveLength(4);
+      expect(new Set(contextToolSnapshots).size).toBe(1);
+      expect(declaredToolSnapshots).toHaveLength(4);
+      expect(new Set(declaredToolSnapshots).size).toBe(1);
+      const declaredNames = (
+        JSON.parse(declaredToolSnapshots[0] ?? "[]") as Array<{ name: string }>
+      ).map((tool) => tool.name);
+      expect(declaredNames).toEqual(["inspect_context", "read_more", "publish_thread"]);
+      expect(blockedReasons).toEqual(["Tool budget exhausted: only publish_thread is allowed."]);
+    } finally {
+      await session.dispose();
+    }
+  });
+
   it("ends at budget with no reserved terminal tool", async () => {
     const finishEnds: boolean[] = [];
     const beforeBlocked: boolean[] = [];
@@ -1165,7 +1282,10 @@ describe("description run tool budget", () => {
     const noArguments: ToolCall["arguments"] = {};
     let sends = 0;
     runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) => {
-      const skipSubmit = ++sends === 1 && scenario === "a later nudge";
+      sends += 1;
+      const skipSubmit = sends === 1 && scenario === "a later nudge";
+      const maxRounds = sends === 1 ? MAX_TOOL_ROUNDS_DESCRIBE : SUBMIT_ONLY_MAX_TOOL_ROUNDS;
+      let rounds = 0;
       const observe: LoopEventSink = async (event) => {
         if (event.type === "turn_end") {
           for (const result of event.toolResults) {
@@ -1182,20 +1302,29 @@ describe("description run tool budget", () => {
         observe,
         signal,
         async (_model, llmContext) => {
+          rounds += 1;
           const toolNames = getCurrentTools(llmContext.messages).map((tool) => tool.name);
-          const canRead = toolNames.includes("listChangedFiles");
-          const textOnly = !canRead && skipSubmit;
-          if (!canRead) expect(toolNames).toEqual([submit]);
-          const batch = canRead ? ["listChangedFiles"] : textOnly ? ["text"] : [submit];
-          if (
-            canRead &&
-            scenario === "a mixed final evidence round" &&
-            actions.length === MAX_TOOL_ROUNDS_DESCRIBE - 1
-          ) {
-            batch.push(rejectedSubmit);
-          } else if (!canRead && actions.length === MAX_TOOL_ROUNDS_DESCRIBE) {
-            if (scenario === "a stale read in the reserve") batch.unshift(staleRead);
-            if (scenario === "a rejected submission in the reserve") batch[0] = rejectedSubmit;
+          expect(toolNames).toContain("listChangedFiles");
+          expect(toolNames).toContain(submit);
+          const budgetSpent = rounds > maxRounds;
+          const textOnly = budgetSpent && skipSubmit;
+          let batch: string[];
+          if (!budgetSpent) {
+            batch = ["listChangedFiles"];
+            if (
+              scenario === "a mixed final evidence round" &&
+              rounds === MAX_TOOL_ROUNDS_DESCRIBE
+            ) {
+              batch.push(rejectedSubmit);
+            }
+          } else if (textOnly) {
+            batch = ["text"];
+          } else if (rounds === maxRounds + 1) {
+            if (scenario === "a stale read in the reserve") batch = [staleRead];
+            else if (scenario === "a rejected submission in the reserve") batch = [rejectedSubmit];
+            else batch = [submit];
+          } else {
+            batch = [submit];
           }
           actions.push(...batch);
           const message: AssistantMessage = {
@@ -1265,7 +1394,12 @@ describe("description run tool budget", () => {
       expected.includes(rejectedSubmit)
         ? [{ tool: submit, text: expect.stringContaining("visuals validation failed:") }]
         : expected.includes(staleRead)
-          ? [{ tool: "listChangedFiles", text: "Tool listChangedFiles not found" }]
+          ? [
+              {
+                tool: "listChangedFiles",
+                text: "Tool budget exhausted: only submitDescription is allowed.",
+              },
+            ]
           : [],
     );
   });

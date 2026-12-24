@@ -1065,14 +1065,10 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           ? { holdAcrossPhases: ORCHESTRATOR_SESSION_PHASES }
           : {}),
       });
-      const reservedTools =
-        opts.reservedTerminalTool == null
-          ? tools
-          : tools.filter((tool) => tool.name === opts.reservedTerminalTool);
       const context: AgentContext = {
         messages: workingMessages,
         get tools() {
-          return budget.terminalOnly ? reservedTools : tools;
+          return tools;
         },
       };
       const config: AgentLoopConfig = {
@@ -1130,7 +1126,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           }
           return budgetDecision ?? undefined;
         },
-        ...(compaction.prepareNextTurn || isSpecialist || reservedTools !== tools
+        ...(compaction.prepareNextTurn || isSpecialist || opts.reservedTerminalTool != null
           ? {
               prepareNextTurn: async (
                 turn: Parameters<NonNullable<AgentLoopConfig["prepareNextTurn"]>>[0],
