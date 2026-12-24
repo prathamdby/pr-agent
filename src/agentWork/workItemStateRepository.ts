@@ -187,6 +187,47 @@ export async function getActiveReviewWorkItem(
   return result.rows[0] ?? null;
 }
 
+export type QueuedLeaseWaiter = {
+  readonly id: string;
+  readonly installationId: number;
+  readonly webhookEventId: string | null;
+};
+
+export async function findQueuedLeaseWaiter(
+  db: Pool | PoolClient,
+  params: {
+    readonly resourceKey: string;
+    readonly workType: WorkType;
+    readonly excludeWorkItemId: string;
+  },
+): Promise<QueuedLeaseWaiter | null> {
+  const row = await queryOne<{
+    id: string;
+    installation_id: string;
+    webhook_event_id: string | null;
+  }>(
+    db,
+    `SELECT id, installation_id, webhook_event_id
+       FROM agent_work_items
+      WHERE resource_key = $1
+        AND type = $2
+        AND status = 'queued'
+        AND attempt_count = 0
+        AND cancel_requested_at IS NULL
+        AND last_error IS NULL
+        AND id <> $3
+      ORDER BY created_at ASC, id ASC
+      LIMIT 1`,
+    [params.resourceKey, params.workType, params.excludeWorkItemId],
+  );
+  if (!row) return null;
+  return {
+    id: row.id,
+    installationId: Number(row.installation_id),
+    webhookEventId: row.webhook_event_id,
+  };
+}
+
 export type ReviewQueuePosition = {
   readonly position: number;
   readonly total: number;

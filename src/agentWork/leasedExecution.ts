@@ -8,7 +8,7 @@ import {
   REVIEW_CANCEL_POLL_INTERVAL_MS,
 } from "../settings/index.ts";
 import { AppError, isAppError } from "../errors/appError.ts";
-import { logInfo, logWarn } from "../evlog.ts";
+import { logDebug, logInfo, logWarn } from "../evlog.ts";
 import { isKnownNoAcceptanceMutationError } from "../github/githubErrors.ts";
 import type { PrSurfaceMutation, PrSurfaceMutationBoundary } from "../github/prSurface.ts";
 import { inTransaction } from "../db/postgres.ts";
@@ -22,10 +22,16 @@ import {
   type PrActorLeaseKey,
 } from "./prActorLease.ts";
 import { publishOnce } from "./publishOnce.ts";
-import { installationGroupId, type AgentWorkItemCore, type WorkType } from "./types.ts";
+import {
+  installationGroupId,
+  WORK_QUEUES,
+  type AgentWorkItemCore,
+  type WorkType,
+} from "./types.ts";
 import {
   beginWorkAttempt,
   claimWorkForExecution,
+  findQueuedLeaseWaiter,
   forceMarkRescheduledParentCompleted,
   markWorkCancelled,
   markWorkCompleted,
@@ -231,6 +237,39 @@ export async function acquireAndClaimWorkItem(params: {
   } catch (error) {
     if (isPostgresDeadlockError(error)) return attempt();
     throw error;
+  }
+}
+
+async function wakeNextQueuedLeaseWaiter(params: {
+  readonly pool: Pool;
+  readonly boss: PgBoss;
+  readonly key: PrActorLeaseKey;
+  readonly releasedWorkItemId: string;
+}): Promise<void> {
+  try {
+    const waiter = await findQueuedLeaseWaiter(params.pool, {
+      resourceKey: params.key.resourceKey,
+      workType: params.key.workType,
+      excludeWorkItemId: params.releasedWorkItemId,
+    });
+    if (waiter == null) return;
+    await params.boss.send(
+      WORK_QUEUES[params.key.workType],
+      {
+        kind: params.key.workType,
+        workItemId: waiter.id,
+        ...(waiter.webhookEventId != null ? { webhookEventId: waiter.webhookEventId } : {}),
+      },
+      { group: { id: installationGroupId(waiter.installationId) } },
+    );
+  } catch (error) {
+    logDebug("pr_actor_lease_waiter_wake_failed", {
+      type: params.key.workType,
+      workItemId: params.releasedWorkItemId,
+      resourceKey: params.key.resourceKey,
+      queue: WORK_QUEUES[params.key.workType],
+      message: errorMessage(error),
+    });
   }
 }
 
@@ -528,7 +567,14 @@ export async function openLeasedExecution(
           leaseEpoch: epoch,
           message: errorMessage(error),
         });
+        return;
       }
+      await wakeNextQueuedLeaseWaiter({
+        pool,
+        boss,
+        key,
+        releasedWorkItemId: job.data.workItemId,
+      });
     },
   };
 }
