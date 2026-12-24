@@ -123,6 +123,7 @@ import {
   type ReviewRunResult,
 } from "../run/reviewRunSetup.ts";
 import {
+  awaitingRelationTargets,
   buildDeclareDuplicateTool,
   buildPublishSummaryTool,
   buildPublishThreadTool,
@@ -1508,13 +1509,26 @@ export async function runOrchestratedPrReview(
           read: readEvidence,
           headSha: params.headSha,
         });
+        const promptInventory = judgmentInventory(
+          findingInventory,
+          outcome.report.findings,
+          ledgerBefore.accepted,
+        );
+        const relationTargets = awaitingRelationTargets({
+          specialist: outcome.specialist,
+          report: outcome.report,
+          ledger: ledgerBefore,
+          inventory: findingInventory,
+          shownFindingIds: promptInventory.shownFindingIds,
+        });
         const judgment = await sendWithRetry(
           "judgment",
           renderJudgmentTurn(
             outcome,
             slimAcceptedFindings(outcome, ledgerBefore),
-            judgmentInventory(findingInventory, outcome.report.findings, ledgerBefore.accepted),
+            promptInventory,
             citedExcerpts,
+            relationTargets,
           ),
           {
             maxToolRounds: escalatedToolRounds(

@@ -43,6 +43,7 @@ import {
 import {
   MAX_OVERLAP_ROUNDS,
   reconcileObservation,
+  retrievalCandidateIds,
   type AcceptedThisRun,
   type DuplicateCleanupRefusal,
   type FindingCheck,
@@ -410,6 +411,39 @@ export function awaitingCandidates(
     });
   }
   return awaiting;
+}
+
+function acceptedFromLedger(ledger: FindingLedger): AcceptedThisRun[] {
+  return ledger.accepted.map((entry) => {
+    const detail = capFindingDetail(entry.placement.finding.detail);
+    return {
+      id: entry.findingId,
+      path: entry.placement.finding.file,
+      startLine: entry.placement.finding.startLine,
+      endLine: entry.placement.finding.endLine,
+      title: entry.placement.finding.title,
+      ...(detail != null ? { detail } : {}),
+      url: entry.placement.inlineCommentUrl ?? "",
+    };
+  });
+}
+
+export function awaitingRelationTargets(params: {
+  readonly specialist: SpecialistId;
+  readonly report: SpecialistReport | null;
+  readonly ledger: FindingLedger;
+  readonly inventory: FindingInventory;
+  readonly shownFindingIds?: ReadonlySet<string>;
+}): ReadonlyMap<string, readonly FindingId[]> {
+  const accepted = acceptedFromLedger(params.ledger);
+  const targets = new Map<string, readonly FindingId[]>();
+  for (const candidate of awaitingCandidates(params.specialist, params.report, params.ledger)) {
+    const ids = retrievalCandidateIds(candidate, params.inventory, accepted).filter(
+      (id) => params.shownFindingIds == null || params.shownFindingIds.has(id),
+    );
+    if (ids.length > 0) targets.set(candidate.candidateId, ids);
+  }
+  return targets;
 }
 
 export function hydrateAcceptedCandidates(params: {
@@ -1482,6 +1516,7 @@ export type JudgmentInventory = {
   readonly json: string;
   readonly count: number;
   readonly omitted: number;
+  readonly shownFindingIds: ReadonlySet<string>;
 };
 
 type PromptInventoryEntry = {
@@ -1565,6 +1600,7 @@ export function judgmentInventory(
     json: JSON.stringify(shown, null, 2),
     count: shown.length,
     omitted: listed.length - shown.length,
+    shownFindingIds: new Set(shown.map((entry) => entry.findingId)),
   };
 }
 
@@ -2025,18 +2061,7 @@ export function buildPublishThreadTool(params: {
       overlapRoundsLeft: number,
       batchSource: SpecialistId,
     ): Map<string, ReconcileOutcome> => {
-      const accepted: AcceptedThisRun[] = ledger.accepted.map((entry) => {
-        const detail = capFindingDetail(entry.placement.finding.detail);
-        return {
-          id: entry.findingId,
-          path: entry.placement.finding.file,
-          startLine: entry.placement.finding.startLine,
-          endLine: entry.placement.finding.endLine,
-          title: entry.placement.finding.title,
-          ...(detail != null ? { detail } : {}),
-          url: entry.placement.inlineCommentUrl ?? "",
-        };
-      });
+      const accepted = acceptedFromLedger(ledger);
       const scope = findingIdScope(session, batchSource);
       const occurrences = new Map<string, number>();
       const threadBudgetSpent =
