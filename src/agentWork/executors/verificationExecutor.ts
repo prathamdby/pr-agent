@@ -236,6 +236,9 @@ export function createVerificationWorkExecution({
         botLogin: botIdentity.login,
         renames: new Map(),
         deletedPaths: new Set(),
+        ...(discussion.conversation.loaded
+          ? { conversationComments: discussion.conversation.comments }
+          : {}),
       });
       const listedThreads = await fetchBotFindingThreads(prSurface, {
         botUserId: botIdentity.userId,
