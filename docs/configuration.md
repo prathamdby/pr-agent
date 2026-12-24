@@ -537,7 +537,7 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | Symbol                                       | Default / role                                                                                                                                                  |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MAX_TOOL_ROUNDS`                            | 2000 for orchestrator reconnaissance and specialist investigation. The specialist timeout and the review deadline stop the run first.                           |
-| `ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS`      | 4 evidence rounds per specialist judgment turn. The next model request then offers only `publish_thread`, with three attempts. A blocked call uses one attempt. |
+| `ORCHESTRATOR_JUDGMENT_MAX_TOOL_ROUNDS`      | 4 judgment evidence rounds. Non-reserved calls return `Tool budget exhausted: only publish_thread is allowed.` Three attempts, and a blocked call consumes one. |
 | `REVIEW_SEED_MAX_LINES_PER_FILE`             | 400. Lines opened per changed file in a risk-ordered context seed.                                                                                              |
 | `REVIEW_SEED_MAX_TOTAL_BYTES`                | 256000. Upper bound on total bytes of changed-file excerpts in one seed, scaled down for smaller model context windows. 0 disables seed excerpts and diffs.     |
 | `REVIEW_SEED_MAX_DIFF_BYTES`                 | 256000. Upper bound on total bytes of unified diffs in one seed across risk-prioritized changed files, scaled down for smaller model context windows.           |
@@ -599,7 +599,7 @@ Writing policy is computed once per description run from workspace size stats (`
 
 | Symbol                                    | Default / role                                                                                     |
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `MAX_TOOL_ROUNDS_DESCRIBE`                | 16 evidence rounds, followed by a request that offers only `submitDescription`                     |
+| `MAX_TOOL_ROUNDS_DESCRIBE`                | 16 evidence rounds, then blocked workspace calls with `submitDescription`                          |
 | `DESCRIPTION_MAP_OMIT_MAX_FILES`          | 5. S body scale + omit map when at or under this file count (and line-change bound, not truncated) |
 | `DESCRIPTION_MAP_OMIT_MAX_LINE_CHANGES`   | 300. S body scale + omit map when under this total line changes                                    |
 | `DESCRIPTION_MAP_MAX_ENTRIES`             | 5. publish cap for review-map `prFiles`                                                            |
@@ -616,7 +616,7 @@ Writing policy is computed once per description run from workspace size stats (`
 | `DESCRIPTION_AGENT_HEADER`                | `## PR Agent Description`                                                                          |
 | `DESCRIPTION_REVIEW_MAP_HEADING`          | `### Review map`                                                                                   |
 
-When a description turn uses all its evidence rounds, the next model request offers only `submitDescription`. The worker also blocks workspace calls at that point. Each nudge or validation repair starts a new turn with `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same handoff. The model gets two submission attempts within the turn, and a blocked workspace call uses one.
+When a description turn uses all its evidence rounds, the worker blocks workspace calls with `Tool budget exhausted: only submitDescription is allowed.` and keeps the full tool list declared. Each nudge or validation repair starts a new turn with `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same handoff. The model gets two submission attempts within the turn, and a blocked workspace call uses one.
 
 ### Triage
 

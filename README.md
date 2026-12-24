@@ -48,7 +48,7 @@ This repository (`prathamdby/pr-agent`) is separate from the community-maintaine
 
 Defaults match [`.env.example`](.env.example) and [docs/features.md](docs/features.md). `FEATURE_REVIEW` accepts `manual`, `auto`, or `approval`. `off` crashes startup. `FEATURE_ASK` and `FEATURE_TRIAGE` accept only `off` or `manual`. `auto` aborts startup. `FEATURE_REVIEW_CADENCE` accepts `once` or `every_push`. `every_push` together with `FEATURE_REVIEW=manual` crashes startup.
 
-If a PR description uses all its workspace reads, the next model request offers only the tool that submits the description. This applies both on open and to `/describe`.
+If a PR description uses all its workspace reads, the worker blocks workspace calls with `Tool budget exhausted: only submitDescription is allowed.` while the full tool list stays declared. This applies both on open and to `/describe`.
 
 If PR Agent finishes without writing a description, it tries to leave a comment on the pull request. An automatic run stays quiet if the PR already has an agent description. A retry does not report failure if that run already published or might have published.
 
