@@ -45,9 +45,10 @@ import {
   priorFeedbackLensesForSelection,
   type ReviewThreadComment,
 } from "../src/review/run/reviewPriorFeedback.ts";
-import { createPrSurface } from "../src/github/prSurface.ts";
+import { createPrSurface, type PrReviewComment } from "../src/github/prSurface.ts";
 import { unavailableFindingInventory } from "../src/review/findingMarker.ts";
 import { makeTestConfig } from "./helpers/config.ts";
+import { createFakePrSurface, type FakePrSurfaceEvent } from "./helpers/fakePrSurface.ts";
 import { MAX_PRIOR_INLINE_REPLY_CHARS } from "../src/settings/index.ts";
 import { unfencedSurface } from "../src/agentWork/writeFence.ts";
 
@@ -563,5 +564,164 @@ describe("fetchBotFindingThreads", () => {
     ]);
     expect(securityOnly[0]?.humanReplies[0]).toHaveLength(MAX_PRIOR_INLINE_REPLY_CHARS);
     expect(securityOnly.some((thread) => thread.lens === "review-quality")).toBe(false);
+  });
+});
+
+const BOT_USER_ID = 99;
+const BOT_LOGIN = "pr-agent[bot]";
+const FIXED_TIME = "2026-01-01T12:00:00Z";
+
+function reviewComment(
+  partial: Partial<PrReviewComment> & Pick<PrReviewComment, "id" | "body">,
+): PrReviewComment {
+  return {
+    inReplyToId: null,
+    pullRequestReviewId: 10,
+    userId: BOT_USER_ID,
+    authorLogin: BOT_LOGIN,
+    authorAssociation: "NONE",
+    authorType: "Bot",
+    createdAt: FIXED_TIME,
+    updatedAt: FIXED_TIME,
+    path: "src/app.ts",
+    line: 5,
+    originalLine: 5,
+    htmlUrl: `https://github.test/r${partial.id}`,
+    ...partial,
+  };
+}
+
+function eventCount(events: readonly FakePrSurfaceEvent[], kind: FakePrSurfaceEvent["kind"]) {
+  return events.filter((event) => event.kind === kind).length;
+}
+
+function restThreadsFixture() {
+  const surface = createFakePrSurface({ owner: "o", repo: "r", prNumber: 1 });
+  surface.controls.setPullRequestReviews([
+    {
+      id: 10,
+      userId: BOT_USER_ID,
+      authorLogin: BOT_LOGIN,
+      body: REVIEW_POINTER_BODY,
+      commitId: "head",
+      htmlUrl: "https://github.test/review10",
+      state: "COMMENTED",
+    },
+  ]);
+  surface.controls.setReviewComments([
+    reviewComment({
+      id: 100,
+      body: "**P1** · **Missing guard**",
+    }),
+    reviewComment({
+      id: 101,
+      inReplyToId: 100,
+      userId: 7,
+      authorLogin: "alice",
+      authorAssociation: "OWNER",
+      authorType: "User",
+      body: "Already guarded on this branch",
+      path: null,
+      line: null,
+      originalLine: null,
+    }),
+  ]);
+  return surface;
+}
+
+function inventory() {
+  return unavailableFindingInventory({ renames: new Map(), deletedPaths: new Set() });
+}
+
+describe("verification prior feedback REST list reuse", () => {
+  it("skips listPullRequestReviews when publish records cover bot root reviews", async () => {
+    const surface = restThreadsFixture();
+    const listed = await fetchBotFindingThreadsFromSurface(surface.surface, {
+      botUserId: BOT_USER_ID,
+      botLogin: BOT_LOGIN,
+      inventory: inventory(),
+      publishRecordLenses: new Map([[10, "review"]]),
+    });
+
+    expect(listed.threads).toEqual([
+      expect.objectContaining({
+        rootCommentId: 100,
+        lens: "review",
+        path: "src/app.ts",
+        line: 5,
+        severity: "P1",
+        humanReplies: ["Already guarded on this branch"],
+        authorizedReplies: ["Already guarded on this branch"],
+      }),
+    ]);
+    expect(eventCount(surface.controls.events, "listReviewComments")).toBe(1);
+    expect(eventCount(surface.controls.events, "listPullRequestReviews")).toBe(0);
+  });
+
+  it("falls back to listPullRequestReviews when a bot root review has no publish record", async () => {
+    const surface = restThreadsFixture();
+    const listed = await fetchBotFindingThreadsFromSurface(surface.surface, {
+      botUserId: BOT_USER_ID,
+      botLogin: BOT_LOGIN,
+      inventory: inventory(),
+      publishRecordLenses: new Map(),
+    });
+
+    expect(listed.threads).toHaveLength(1);
+    expect(listed.threads[0]?.lens).toBe("review");
+    expect(eventCount(surface.controls.events, "listReviewComments")).toBe(1);
+    expect(eventCount(surface.controls.events, "listPullRequestReviews")).toBe(1);
+  });
+
+  it("falls back when records cover only some bot root reviews", async () => {
+    const surface = restThreadsFixture();
+    surface.controls.setPullRequestReviews([
+      ...(await surface.surface.listPullRequestReviews()),
+      {
+        id: 11,
+        userId: BOT_USER_ID,
+        authorLogin: BOT_LOGIN,
+        body: REVIEW_POINTER_BODY,
+        commitId: "head",
+        htmlUrl: "https://github.test/review11",
+        state: "COMMENTED",
+      },
+    ]);
+    surface.controls.setReviewComments([
+      ...(await surface.surface.listReviewComments()).comments,
+      reviewComment({
+        id: 200,
+        pullRequestReviewId: 11,
+        body: "**P2** · **Second finding**",
+        path: "src/other.ts",
+        line: 9,
+        originalLine: 9,
+      }),
+    ]);
+    surface.controls.events.length = 0;
+    const listed = await fetchBotFindingThreadsFromSurface(surface.surface, {
+      botUserId: BOT_USER_ID,
+      botLogin: BOT_LOGIN,
+      inventory: inventory(),
+      publishRecordLenses: new Map([[10, "review"]]),
+    });
+
+    expect(listed.threads).toHaveLength(2);
+    expect(eventCount(surface.controls.events, "listReviewComments")).toBe(1);
+    expect(eventCount(surface.controls.events, "listPullRequestReviews")).toBe(1);
+  });
+
+  it("keeps parallel listing for review prior feedback without publish records", async () => {
+    const surface = restThreadsFixture();
+    surface.controls.events.length = 0;
+    const listed = await fetchBotFindingThreadsFromSurface(surface.surface, {
+      botUserId: BOT_USER_ID,
+      botLogin: BOT_LOGIN,
+      inventory: inventory(),
+    });
+
+    expect(listed.threads).toHaveLength(1);
+    expect(eventCount(surface.controls.events, "listReviewComments")).toBe(1);
+    expect(eventCount(surface.controls.events, "listPullRequestReviews")).toBe(1);
   });
 });

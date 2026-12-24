@@ -472,24 +472,94 @@ export function mapAssembledThreadsToBotFindings(
     .toSorted((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
 }
 
-function reviewLensesFromBotReviews(
+function reviewLensesFromReviews(
   reviews: readonly PrReview[],
+  botUserId: number,
+  publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>,
+): Map<number, AnyReviewLens> {
+  const reviewLenses = new Map<number, AnyReviewLens>();
+  for (const review of reviews) {
+    if (review.userId !== botUserId) continue;
+    const lens = resolveReviewLensFromPointerOrRecords(
+      review.body ?? "",
+      review.id,
+      publishRecordLenses,
+    );
+    if (lens) reviewLenses.set(review.id, lens);
+  }
+  return reviewLenses;
+}
+
+function botRootReviewIds(
+  comments: readonly ReviewThreadComment[],
+  botUserId: number,
+): Set<number> {
+  const reviewIds = new Set<number>();
+  for (const group of groupCommentsByThreadRoot(comments)) {
+    const root = group.root;
+    if (root.userId !== botUserId || root.pullRequestReviewId == null) continue;
+    reviewIds.add(root.pullRequestReviewId);
+  }
+  return reviewIds;
+}
+
+function reviewLensesFromRecords(
+  reviewIds: ReadonlySet<number>,
+  publishRecordLenses: ReadonlyMap<number, AnyReviewLens>,
+): Map<number, AnyReviewLens> {
+  const reviewLenses = new Map<number, AnyReviewLens>();
+  for (const reviewId of reviewIds) {
+    const lens = publishRecordLenses.get(reviewId);
+    if (lens) reviewLenses.set(reviewId, lens);
+  }
+  return reviewLenses;
+}
+
+function assembleListedBotThreads(
+  listed: { readonly comments: readonly ReviewThreadComment[]; readonly truncated: boolean },
+  reviewLenses: ReadonlyMap<number, AnyReviewLens>,
+  params: {
+    readonly botUserId: number;
+    readonly allowedLenses: ReadonlySet<AnyReviewLens>;
+    readonly maintainerDecisionAssociations: ReadonlySet<string>;
+  },
+): {
+  readonly threads: AssembledBotReviewThread[];
+  readonly reviewCommentsTruncated: boolean;
+} {
+  if (reviewLenses.size === 0) {
+    return { threads: [], reviewCommentsTruncated: listed.truncated };
+  }
+  return {
+    threads: assembleBotReviewThreads(listed.comments, {
+      botUserId: params.botUserId,
+      reviewLenses,
+      allowedLenses: params.allowedLenses,
+      maintainerDecisionAssociations: params.maintainerDecisionAssociations,
+    }),
+    reviewCommentsTruncated: listed.truncated,
+  };
+}
+
+async function reviewLensesForBotRoots(
+  prSurface: PrSurface,
+  comments: readonly ReviewThreadComment[],
   params: {
     readonly botUserId: number;
     readonly publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>;
   },
-): Map<number, AnyReviewLens> {
-  const reviewLenses = new Map<number, AnyReviewLens>();
-  for (const review of reviews) {
-    if (review.userId !== params.botUserId) continue;
-    const lens = resolveReviewLensFromPointerOrRecords(
-      review.body ?? "",
-      review.id,
-      params.publishRecordLenses,
-    );
-    if (lens && isAnyReviewLens(lens)) reviewLenses.set(review.id, lens);
-  }
-  return reviewLenses;
+): Promise<Map<number, AnyReviewLens>> {
+  const rootReviewIds = botRootReviewIds(comments, params.botUserId);
+  const recordLenses =
+    params.publishRecordLenses == null
+      ? new Map<number, AnyReviewLens>()
+      : reviewLensesFromRecords(rootReviewIds, params.publishRecordLenses);
+  if (recordLenses.size === rootReviewIds.size) return recordLenses;
+  return reviewLensesFromReviews(
+    await prSurface.listPullRequestReviews(),
+    params.botUserId,
+    params.publishRecordLenses,
+  );
 }
 
 async function assembleBotThreadsForPullRequest(
@@ -504,23 +574,23 @@ async function assembleBotThreadsForPullRequest(
   readonly threads: AssembledBotReviewThread[];
   readonly reviewCommentsTruncated: boolean;
 }> {
-  const [reviews, listed] = await Promise.all([
-    prSurface.listPullRequestReviews(),
-    prSurface.listReviewComments(),
-  ]);
-  const reviewLenses = reviewLensesFromBotReviews(reviews, params);
-  if (reviewLenses.size === 0) {
-    return { threads: [], reviewCommentsTruncated: listed.truncated };
+  if (params.publishRecordLenses == null) {
+    const [reviews, listed] = await Promise.all([
+      prSurface.listPullRequestReviews(),
+      prSurface.listReviewComments(),
+    ]);
+    return assembleListedBotThreads(
+      listed,
+      reviewLensesFromReviews(reviews, params.botUserId),
+      params,
+    );
   }
-  return {
-    threads: assembleBotReviewThreads(listed.comments, {
-      botUserId: params.botUserId,
-      reviewLenses,
-      allowedLenses: params.allowedLenses,
-      maintainerDecisionAssociations: params.maintainerDecisionAssociations,
-    }),
-    reviewCommentsTruncated: listed.truncated,
-  };
+  const listed = await prSurface.listReviewComments();
+  return assembleListedBotThreads(
+    listed,
+    await reviewLensesForBotRoots(prSurface, listed.comments, params),
+    params,
+  );
 }
 
 function selectInventoryFindingThreads(
@@ -557,7 +627,7 @@ export async function fetchPriorInlineFeedback(
   },
 ): Promise<PriorInlineFeedbackThread[]> {
   const reviews = await prSurface.listPullRequestReviews();
-  const reviewLenses = reviewLensesFromBotReviews(reviews, { botUserId: params.botUserId });
+  const reviewLenses = reviewLensesFromReviews(reviews, params.botUserId);
   if (reviewLenses.size === 0) return [];
   const emptyContext = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
   const [listed, inventory] = await Promise.all([
@@ -566,15 +636,14 @@ export async function fetchPriorInlineFeedback(
       unavailableFindingInventory(emptyContext),
     ),
   ]);
-  const assembled = assembleBotReviewThreads(listed.comments, {
+  const assembled = assembleListedBotThreads(listed, reviewLenses, {
     botUserId: params.botUserId,
-    reviewLenses,
     allowedLenses: priorFeedbackLensesForSelection(params.currentLens),
     maintainerDecisionAssociations:
       params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
   });
   return mapAssembledThreadsToPriorInlineFeedback(
-    selectInventoryFindingThreads(assembled, inventory),
+    selectInventoryFindingThreads(assembled.threads, inventory),
   );
 }
 
