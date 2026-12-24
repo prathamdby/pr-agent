@@ -246,6 +246,7 @@ export function createVerificationWorkExecution({
         inventory: findingInventory,
         publishRecordLenses: eligibleReviews,
         maintainerDecisionAssociations: cfg.associations.maintainerDecision,
+        reviewThreadSnapshots: resolutionResult,
       });
       const threads = listedThreads.threads;
       const reviewCommentsTruncated = listedThreads.reviewCommentsTruncated;

@@ -3146,9 +3146,9 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         .mockRejectedValue(new Error("Unexpected empty verification agent"));
       const log = vi.spyOn(evlog, "logInfo").mockImplementation(() => {});
       if (scenario === "race" || scenario === "cancel") {
-        const listReviews = fake.surface.listPullRequestReviews.bind(fake.surface);
-        vi.spyOn(fake.surface, "listPullRequestReviews").mockImplementationOnce(async () => {
-          const threads = await listReviews();
+        const listComments = fake.surface.listConversationComments.bind(fake.surface);
+        vi.spyOn(fake.surface, "listConversationComments").mockImplementationOnce(async () => {
+          const listed = await listComments();
           fake.controls.setHeadSha(latestHeadSha);
           if (scenario === "cancel") {
             await pool.query(
@@ -3156,7 +3156,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
               [item.id],
             );
           }
-          return threads;
+          return listed;
         });
       }
       if (scenario === "head-error") {

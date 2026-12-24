@@ -302,6 +302,20 @@ export function createFakePrSurface(
     const snapshotComment = (comment: PrReviewComment) => ({
       databaseId: comment.id,
       authorLogin: comment.authorLogin,
+      ...(comment.authorAssociation !== undefined
+        ? { authorAssociation: comment.authorAssociation }
+        : {}),
+      ...(comment.authorType !== undefined ? { authorType: comment.authorType } : {}),
+      ...(typeof comment.userId === "number" ? { authorUserId: comment.userId } : {}),
+      pullRequestReviewId: comment.pullRequestReviewId,
+      metadataComplete:
+        typeof comment.userId === "number" &&
+        typeof comment.authorAssociation === "string" &&
+        typeof comment.authorType === "string" &&
+        typeof comment.createdAt === "string" &&
+        comment.createdAt.length > 0 &&
+        typeof comment.updatedAt === "string" &&
+        comment.updatedAt.length > 0,
       body: reviewCommentBodies.get(comment.id) ?? comment.body,
       createdAt: comment.createdAt ?? "",
       updatedAt: comment.updatedAt ?? "",

@@ -827,6 +827,42 @@ describe("verification work definition", () => {
     ]);
   });
 
+  it("builds finding threads from the loaded snapshot without REST review lists", async () => {
+    seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    const metadataAt = "2026-01-01T12:00:00Z";
+    controls.setReviewComments(
+      (await surface.listReviewComments()).comments.map((comment) => ({
+        ...comment,
+        authorAssociation: comment.authorAssociation ?? "NONE",
+        authorType: comment.authorType ?? (comment.userId === 999 ? "Bot" : "User"),
+        createdAt: comment.createdAt ?? metadataAt,
+        updatedAt: comment.updatedAt ?? metadataAt,
+      })),
+    );
+    mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map([[10001, "review"]]));
+    let priorListCalls: string[] = [];
+    mocks.runVerification.mockImplementationOnce(async () => {
+      priorListCalls = controls.events
+        .filter(
+          (event) => event.kind === "listReviewComments" || event.kind === "listPullRequestReviews",
+        )
+        .map((event) => event.kind);
+      return { submitted: true, payload: { verdicts: [] } };
+    });
+    controls.events.length = 0;
+
+    await runExecution();
+
+    expect(priorListCalls).toEqual([]);
+    expect(mocks.runVerification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inventory: [expect.objectContaining({ rootCommentId: 1, lens: "review" })],
+      }),
+    );
+  });
+
   it("short-circuits quietly when there are no open findings", async () => {
     seedBotFindingThreads([]);
 
