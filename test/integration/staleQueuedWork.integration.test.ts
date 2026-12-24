@@ -87,9 +87,17 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
     );
     await ensureAgentQueues(boss, queueConfig, pool);
+    await clearProjectionQueues();
   });
 
+  async function clearProjectionQueues() {
+    await pool.query(`DELETE FROM pgboss.job WHERE name = ANY($1::text[])`, [
+      [CI_PROJECTION_QUEUE, CI_PROJECTION_DEAD_LETTER_QUEUE],
+    ]);
+  }
+
   afterAll(async () => {
+    await clearProjectionQueues();
     await stopBoss(boss, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS * 1000);
     await pool.end();
   });
