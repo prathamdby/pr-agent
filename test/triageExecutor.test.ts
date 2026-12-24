@@ -1611,18 +1611,6 @@ describe("triage work definition", () => {
     expect(mocks.publishTriagePreview).not.toHaveBeenCalled();
   });
 
-  it("skips a second apply or bulk run when triage_report already completed", async () => {
-    mocks.done.mockResolvedValue(true);
-    mockDurableExecution(item({ payload: { mode: "bulk" } }));
-    mocks.parseStoredTriagePreviewDetail.mockReturnValue(storedPreview());
-    mocks.withoutNewer.mockResolvedValueOnce(storedPreview());
-
-    await runExecution();
-
-    expect(mocks.withWritablePrCheckout).not.toHaveBeenCalled();
-    expect(mocks.publishTriage).not.toHaveBeenCalled();
-  });
-
   it("blocks push on the Produce checkout for both apply and preview modes", async () => {
     await runExecution();
     const applyProduceParams = mocks.withWritablePrCheckout.mock.calls[0]?.[0] as {

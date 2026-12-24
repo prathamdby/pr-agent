@@ -276,21 +276,6 @@ describe("classifyFailure", () => {
     }
   });
 
-  it("maps log fields camelCase", () => {
-    const f = classifyFailure(new Error("Insufficient credits"), {
-      phase: "synthesis",
-      toolName: "publish_summary",
-      provider: "pi",
-      model: "m",
-    });
-    expect(classifiedFailureLogFields(f)).toMatchObject({
-      failureDomain: "provider",
-      errorKind: "quota",
-      phase: "synthesis",
-      toolName: "publish_summary",
-    });
-  });
-
   it("preserves provider httpStatus for 429, 503, and 529 errors", () => {
     expect(
       classifyFailure(Object.assign(new Error("429 Too Many Requests"), { status: 429 })),

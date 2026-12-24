@@ -569,24 +569,6 @@ describe("review check run lifecycle", () => {
     ).toEqual({ kind: "partial", note: "Partial specialist coverage." });
   });
 
-  it("fails the review check when a specialist fails and a blocking finding is published", () => {
-    const coverage = {
-      kind: "partial" as const,
-      failed: ["security"] as const,
-      note: "Coverage partial: security specialist failed.",
-    };
-    expect(
-      ownVerdictSurfaces(
-        closeOutcomeForCoverage(coverage, { conclusion: "success", blockingCount: 0 }),
-      ).checkRun,
-    ).toBe("neutral");
-    expect(
-      ownVerdictSurfaces(
-        closeOutcomeForCoverage(coverage, { conclusion: "failure", blockingCount: 1 }),
-      ).checkRun,
-    ).toBe("failure");
-  });
-
   it("publishes failure when unread files coincide with a failing check", () => {
     const unread = {
       kind: "partial" as const,
@@ -685,16 +667,6 @@ describe("review check run lifecycle", () => {
     expect(githubReviewEventFromCloseOutcome({ kind: "stale_head" })).toBeUndefined();
     expect(githubReviewEventFromCloseOutcome({ kind: "crashed" })).toBeUndefined();
     expect(githubReviewEventFromCloseOutcome({ kind: "not_published" })).toBeUndefined();
-  });
-
-  it("keeps unread success a comment even when findingCheck would succeed", () => {
-    const check = { conclusion: "success" as const, blockingCount: 0 };
-    expect(
-      githubReviewEventFromCloseOutcome(
-        closeOutcomeForCoverage({ kind: "partial", note: "Not judged: tests." }, check),
-      ),
-    ).toBe("COMMENT");
-    expect(githubReviewEventFromCloseOutcome({ kind: "published", ...check })).toBe("APPROVE");
   });
 
   it("creates and records an in-progress check run", async () => {

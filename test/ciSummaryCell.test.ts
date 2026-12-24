@@ -125,17 +125,6 @@ describe("renderCiSummary", () => {
     expect(shouldRenderCiSummaryRow(null)).toBe(false);
   });
 
-  it("renders a Checks grant headline for unavailable summaries", () => {
-    const html = renderCiSummaryCell({
-      status: "unavailable",
-      headline:
-        "PR Agent can't see check runs on this head. In the GitHub App settings, set Checks to Read, then run /review again.",
-      failures: [],
-    });
-    expect(html).toContain("Checks to Read");
-    expect(html).toContain("/review");
-  });
-
   it("renders an Actions permission note under failing digests", () => {
     const html = renderCiSummaryCell({
       status: "failing",

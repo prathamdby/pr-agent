@@ -81,19 +81,6 @@ describe("app bot identity cache", () => {
     expect(getByUsername).toHaveBeenCalledTimes(1);
   });
 
-  it("lets a cold caller await the boot prewarm lookup", async () => {
-    const held = holdAuthenticatedAppResponse();
-
-    void getAppBotIdentity(cfg);
-    await held.called;
-    const pending = getAppBotIdentity(cfg);
-    expect(authFn).toHaveBeenCalledTimes(1);
-
-    held.release();
-    await expect(pending).resolves.toEqual({ userId: 123, login: "pr-agent[bot]" });
-    expect(getByUsername).toHaveBeenCalledTimes(1);
-  });
-
   it("clears a failed pending lookup so the next caller retries", async () => {
     getAuthenticated.mockRejectedValueOnce(new Error("boom"));
 

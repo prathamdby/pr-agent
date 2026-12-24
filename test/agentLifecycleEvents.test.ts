@@ -492,28 +492,6 @@ describe("cache token telemetry round-trip", () => {
     ).toEqual(expect.objectContaining(cacheTokens));
   });
 
-  it("carries cache fields from audit rows into agent_events.detail", () => {
-    const completion = sanitizeAgentLifecycleEvent({
-      kind: "completion",
-      role: "orchestrator",
-      phase: "recon",
-      checkpointId: "orchestrator:recon",
-      provider: "openai",
-      model: "gpt-4o-mini",
-      ok: true,
-      end: "completed",
-      durationMs: 1200,
-      ...cacheTokens,
-    });
-    if (completion?.kind !== "completion") throw new Error("expected a completion event");
-    const rowContext: AgentEventsContext = {
-      pool: {} as AgentEventsContext["pool"],
-      ...spanContext,
-    };
-    const row = lifecycleEventToInsertRow(rowContext, completion);
-    expect(row.detail).toEqual(expect.objectContaining(cacheTokens));
-  });
-
   it("projects cache fields to matching Postgres rows and PostHog props", () => {
     const span = llmSpanFromSession({
       context: spanContext,

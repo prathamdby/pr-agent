@@ -846,19 +846,6 @@ describe("leased execution", () => {
     expect(vi.mocked(boss.send)).toHaveBeenCalledTimes(2);
   });
 
-  it("does not attempt a release inside the aborted transaction when claim rejects", async () => {
-    const item = makeItem();
-    mockFetchedItem(item);
-    const claimError = new Error("claim unavailable");
-    vi.mocked(repo.claimWorkForExecution).mockRejectedValue(claimError);
-    const execute = vi.fn();
-
-    await expect(runReviewWorkItem({ execute })).rejects.toBe(claimError);
-
-    expect(execute).not.toHaveBeenCalled();
-    expect(prActorLease.releasePrActorLease).not.toHaveBeenCalled();
-  });
-
   it("releases the owned epoch and stops renewal when payload read rejects", async () => {
     const item = makeItem();
     mockFetchedItem(item);

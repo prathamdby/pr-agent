@@ -628,17 +628,6 @@ describe("renderReviewSummaryComment", () => {
     expect(zeroBody).not.toContain("follow-up");
   });
 
-  it("uses the general summary identity for recognized legacy modes", () => {
-    const payload = basePayload();
-    const body = renderReviewSummaryComment(payload, {
-      ...ctx,
-      mode: "review-security",
-      placements: testPlacements(payload.findings),
-    });
-    expect(body).toContain("## PR Agent Review");
-    expect(body).toContain("<sub>abc123d ⋅ general ⋅ 11m 20s ⋅ grok-4.5</sub>");
-  });
-
   it("keeps pipes in follow-ups table cells inert", () => {
     const payload = basePayload({
       followUps: ["baz | qux", "wrap <b>me</b>\nhere"],

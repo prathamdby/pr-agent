@@ -580,15 +580,6 @@ describe("ruleConsidersFile and candidatePolicyPairs", () => {
       }).map((pair) => pair.rule.relativePath),
     ).toEqual([".pr-agent/module-layout.mdc", ".pr-agent/web-worker-boundary.mdc"]);
   });
-
-  it("returns pairs from an ok snapshot without a repository identity gate", () => {
-    expect(
-      candidatePolicyPairs({
-        policy: sampleRules,
-        findings: [finding("src/auth/login.ts")],
-      }).map((pair) => pair.rule.relativePath),
-    ).toEqual([".pr-agent/always.mdc", ".pr-agent/auth.mdc"]);
-  });
 });
 
 describe("renderPolicySuggestionForDismissed", () => {

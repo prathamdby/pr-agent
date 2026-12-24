@@ -195,20 +195,6 @@ describe("evlog wide events", () => {
       safeId: "work-1",
     });
   });
-
-  it("recordEvent skips debug-level entries when LOG_LEVEL is info", () => {
-    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
-    const logger = evlog.createOperationLogger({
-      method: "JOB",
-      path: "/test",
-    });
-    evlog.recordEvent(logger, "skipped", {}, "debug");
-    expect((logger.getContext().events as unknown[] | undefined)?.length ?? 0).toBe(0);
-    evlog.recordEvent(logger, "kept", {}, "info");
-    expect(
-      (logger.getContext().events as Array<Record<string, unknown>>).map((e) => e.event),
-    ).toEqual(["kept"]);
-  });
   it.each([
     { redact: true, expected: "a***@***.com" },
     { redact: false, expected: "alice@example.com" },

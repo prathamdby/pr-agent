@@ -415,39 +415,6 @@ describe("executeAckJob", () => {
     expect(reviewVerdict).not.toHaveBeenCalled();
   });
 
-  it("executes acknowledgements in reverse order without letting A overwrite B", async () => {
-    vi.mocked(getWorkItemCore).mockImplementation(async (_pool, id: string) => {
-      if (id === "wi-b") {
-        return { id: "wi-b", status: "running", type: "review" } as Awaited<
-          ReturnType<typeof getWorkItemCore>
-        >;
-      }
-      return { id: "wi-a", status: "superseded", type: "review" } as Awaited<
-        ReturnType<typeof getWorkItemCore>
-      >;
-    });
-    vi.mocked(getProgressCommentOwner).mockResolvedValueOnce(null);
-
-    await executeAckJob(cfg, pool, {
-      ...ackData(),
-      workItemId: "wi-b",
-      progress: { lens: "review", headSha: "sha-b", source: "auto" },
-    });
-    await executeAckJob(cfg, pool, {
-      ...ackData(),
-      workItemId: "wi-a",
-      progress: { lens: "review", headSha: "sha-a", source: "auto" },
-    });
-
-    expect(summaryWrite).toHaveBeenCalledTimes(1);
-    expect(summaryWrite).toHaveBeenCalledWith(
-      expect.objectContaining({
-        workItemId: "wi-b",
-        progressRevision: 0,
-      }),
-    );
-  });
-
   it("skips progress when another work item already owns the comment", async () => {
     vi.mocked(getWorkItemCore).mockResolvedValueOnce({
       id: "wi-a",

@@ -1662,11 +1662,6 @@ describe("verification work definition", () => {
       files: Array.from({ length: 300 }, (_, i) => `src/f${i}.ts`),
       truncated: true,
     },
-    {
-      label: "more than 300 files signaled",
-      files: Array.from({ length: 300 }, (_, i) => `src/f${i}.ts`),
-      truncated: true,
-    },
   ] as const)("propagates compare truncation for $label pushes", async ({ files, truncated }) => {
     const beforeSha = "c".repeat(40);
     mockDurableExecution(

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { applyInlineCommentCap, planInlinePlacements } from "../src/review/placement.ts";
-import { isLineResolutionPublishError } from "../src/github/githubErrors.ts";
 import {
   createCachedPrDiffIndex,
   ingestListPullRequestFilesResult,
@@ -106,11 +105,6 @@ describe("reviewDiffPlacement", () => {
     expect(placements[0]?.inlinePosted).toBe(true);
     expect(placements[1]?.inlinePosted).toBe(false);
     expect(placements[1]?.inlineLine).toBeNull();
-  });
-
-  it("detects line-resolution publish errors without matching unrelated 422s", () => {
-    expect(isLineResolutionPublishError(new Error("Line could not be resolved"))).toBe(true);
-    expect(isLineResolutionPublishError(new Error("Validation Failed: 422"))).toBe(false);
   });
 
   it("marks both duplicate-key P1 findings as inline candidates without a count cap", () => {

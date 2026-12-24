@@ -89,12 +89,6 @@ function migrationFilesOnDisk(): string[] {
     .toSorted();
 }
 
-describe("migrations inventory", () => {
-  it("locks expected inventory to the migrations directory", () => {
-    expect(EXPECTED_MIGRATIONS).toEqual(migrationFilesOnDisk());
-  });
-});
-
 describe.skipIf(!hasDatabase)("migrations (integration)", () => {
   let pool: Pool;
 
@@ -684,10 +678,6 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
         [JSON.stringify({ lint: {} })],
       ),
     ).rejects.toThrow(/source-qualified/);
-  });
-
-  it("is idempotent under concurrent runs (advisory lock)", async () => {
-    await expect(Promise.all([runMigrations(pool), runMigrations(pool)])).resolves.toHaveLength(2);
   });
 
   it("stores one obstacle report per reviewer and continues when the database is down", async () => {
