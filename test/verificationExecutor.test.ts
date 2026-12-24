@@ -157,11 +157,14 @@ vi.mock("../src/agentWork/verificationThreadLedger.ts", async (importOriginal) =
 
 import {
   legacyFindingId,
+  loadFindingInventoryFromThreads,
   mintFindingId,
   parseOwnedFindingMarker,
   renderFindingMarker,
+  renderFindingRowMarker,
   renderReceipt,
 } from "../src/review/findingMarker.ts";
+import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
@@ -1838,6 +1841,77 @@ describe("verification work definition", () => {
     expect(mocks.publishVerification).toHaveBeenCalled();
     expect(mocks.publishVerificationFailure).not.toHaveBeenCalled();
     expect(mocks.clearVerificationFailureSignal).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads conversation comments once before the stale-head exit in verification", async () => {
+    seedBotFindingThreads([]);
+    const controls = durablePrSurfaceControls();
+    controls.setHeadSha("f".repeat(40));
+
+    const result = await runExecution();
+
+    expect(result).toEqual(STALE_VERIFICATION_RESULT);
+    expect(
+      controls.events.filter((event) => event.kind === "listConversationComments"),
+    ).toHaveLength(1);
+  });
+
+  it("falls back to listing conversation comments when discussion load fails", async () => {
+    seedBotFindingThreads([]);
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    controls.setHeadSha("f".repeat(40));
+    const listConversationComments = surface.listConversationComments;
+    const spy = vi
+      .spyOn(surface, "listConversationComments")
+      .mockRejectedValueOnce(new Error("conversation load failed"))
+      .mockImplementation(() => listConversationComments.call(surface));
+
+    const result = await runExecution();
+
+    expect(result).toEqual(STALE_VERIFICATION_RESULT);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(
+      controls.events.filter((event) => event.kind === "listConversationComments"),
+    ).toHaveLength(1);
+    expect(mocks.publishVerificationFailure).not.toHaveBeenCalled();
+  });
+
+  it("reads the finding summary from loaded conversation comments without relisting", async () => {
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    const summaryId = mintFindingId();
+    const conversationComments = [
+      {
+        id: 77,
+        inReplyToId: null,
+        authorLogin: "pr-agent[bot]",
+        body: `${REVIEW_SUMMARY_SENTINEL}\n${renderFindingRowMarker({
+          id: summaryId,
+          lens: "review",
+          severity: "P2",
+          path: "src/app.ts",
+          line: 12,
+          title: "Summary finding",
+        })}`,
+      },
+    ];
+
+    const inventory = await loadFindingInventoryFromThreads(surface, {
+      threads: { status: "ok", threads: [] },
+      botLogin: "pr-agent[bot]",
+      renames: new Map(),
+      deletedPaths: new Set(),
+      conversationComments,
+    });
+
+    expect(inventory.findings.get(summaryId)).toMatchObject({
+      source: "summary",
+      line: 12,
+      title: "Summary finding",
+    });
+    expect(inventory.summaryUrl).toBe("https://github.com/o/r/pull/1#issuecomment-77");
+    expect(controls.events.some((event) => event.kind === "listConversationComments")).toBe(false);
   });
 
   it("publishes one failure signal from the terminal failure hook", async () => {

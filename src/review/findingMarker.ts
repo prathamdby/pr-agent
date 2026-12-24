@@ -3,7 +3,7 @@ import type { Pool } from "pg";
 import { withSessionLock } from "../db/sessionLock.ts";
 import { AppError, errorMessage } from "../errors/appError.ts";
 import { logWarn } from "../evlog.ts";
-import type { PrSurface } from "../github/prSurface.ts";
+import type { PrConversationComment, PrSurface } from "../github/prSurface.ts";
 import type {
   ListReviewThreadResolutionResult,
   ReviewThreadSnapshot,
@@ -637,26 +637,34 @@ export function buildFindingInventory(
   };
 }
 
+export function readSummaryCommentFromComments(
+  surface: Pick<PrSurface, "owner" | "repo" | "prNumber">,
+  comments: readonly PrConversationComment[],
+  botLogin: string,
+): { readonly summary: InventorySummaryComment | null; readonly complete: boolean } {
+  const summary = comments.findLast(
+    (comment) =>
+      comment.body.startsWith(REVIEW_SUMMARY_SENTINEL) &&
+      isBotAuthor(comment.authorLogin, botLogin),
+  );
+  if (summary == null) return { summary: null, complete: true };
+  return {
+    summary: {
+      body: summary.body,
+      authorLogin: summary.authorLogin,
+      url: `https://github.com/${surface.owner}/${surface.repo}/pull/${surface.prNumber}#issuecomment-${summary.id}`,
+    },
+    complete: true,
+  };
+}
+
 async function readSummaryComment(
   surface: PrSurface,
   botLogin: string,
 ): Promise<{ readonly summary: InventorySummaryComment | null; readonly complete: boolean }> {
   try {
     const comments = (await surface.listConversationComments()).comments;
-    const summary = comments.findLast(
-      (comment) =>
-        comment.body.startsWith(REVIEW_SUMMARY_SENTINEL) &&
-        isBotAuthor(comment.authorLogin, botLogin),
-    );
-    if (summary == null) return { summary: null, complete: true };
-    return {
-      summary: {
-        body: summary.body,
-        authorLogin: summary.authorLogin,
-        url: `https://github.com/${surface.owner}/${surface.repo}/pull/${surface.prNumber}#issuecomment-${summary.id}`,
-      },
-      complete: true,
-    };
+    return readSummaryCommentFromComments(surface, comments, botLogin);
   } catch {
     return { summary: null, complete: false };
   }
@@ -667,9 +675,13 @@ export async function loadFindingInventoryFromThreads(
   input: InventoryPathContext & {
     readonly threads: Pick<ListReviewThreadResolutionResult, "status" | "threads">;
     readonly botLogin: string;
+    readonly conversationComments?: readonly PrConversationComment[];
   },
 ): Promise<FindingInventory> {
-  const summary = await readSummaryComment(surface, input.botLogin);
+  const summary =
+    input.conversationComments == null
+      ? await readSummaryComment(surface, input.botLogin)
+      : readSummaryCommentFromComments(surface, input.conversationComments, input.botLogin);
   return buildFindingInventory({
     threads: input.threads,
     summary: summary.summary,
