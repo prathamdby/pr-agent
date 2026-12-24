@@ -400,7 +400,7 @@ The rest of this section is what gets redacted, and which log fields you can que
 
 ## Agent session upgrade
 
-Session behavior, migration 036, and the Pi 1.8.0 pin are in [If a run is interrupted](#if-a-run-is-interrupted). Snapshot env keys are ignored. A capped submit repair keeps its last validation error. Compaction framing and token estimates stay in the process. The pin has no migration. Roll back by draining the workers and restoring the previous image. An in-flight session is in memory and does not need a data repair.
+Session behavior, migration 036, and the Pi 1.8.0 pin are in [If a run is interrupted](#if-a-run-is-interrupted). Before schema validation, a top-level tool argument whose schema declares an array or object is parsed from a JSON string when parsing yields that type; malformed JSON and mismatched values are left unchanged for existing validation to handle. Snapshot env keys are ignored. A capped submit repair keeps its last validation error. Compaction framing and token estimates stay in the process. The pin has no migration. Roll back by draining the workers and restoring the previous image. An in-flight session is in memory and does not need a data repair.
 
 ## Review reliability rollout
 
