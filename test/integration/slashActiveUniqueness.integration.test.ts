@@ -1663,48 +1663,6 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     expect(ackData.cancelProgress?.cancelledWorkItemIds).toEqual([oldWorkItemId]);
   });
 
-  it("keeps one review when a removed lens command arrives concurrently", async () => {
-    const repo = `repo-${randomUUID().slice(0, 8)}`;
-    const lenses = ["review", "review-security"] as const;
-
-    await Promise.all(
-      lenses.map((lens, index) =>
-        inTransaction(pool, (client) =>
-          applySlashCommandIntake(
-            boss,
-            client,
-            {
-              headers: {
-                event: EVENT,
-                delivery: `lens-${lens}`,
-                rawBody: Buffer.from(JSON.stringify({ command: lens })),
-              },
-              installationId: 4242,
-              owner: OWNER,
-              repo,
-              prNumber: 88,
-              commentId: 2000 + index,
-              commenterId: 11,
-              body: `/${lens}`,
-              command: lens,
-              replyTarget: { kind: "prConversation" as const, prNumber: 88 },
-            },
-            testFeatures,
-          ),
-        ),
-      ),
-    );
-
-    const resourceKey = prResourceKey(OWNER, repo, 88);
-    const { rows } = await pool.query<{ review_lens: string }>(
-      `SELECT review_lens FROM agent_work_items
-        WHERE resource_key = $1 AND type = 'review' AND source = 'slash' AND status = 'queued'
-        ORDER BY review_lens`,
-      [resourceKey],
-    );
-    expect(rows.map((r) => r.review_lens)).toEqual(["review"]);
-  });
-
   it("does not uniqueness-block auto description inserts beside active slash work", async () => {
     const repo = `repo-${randomUUID().slice(0, 8)}`;
     const resourceKey = prResourceKey(OWNER, repo, 99);

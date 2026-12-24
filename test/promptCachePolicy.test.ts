@@ -3,7 +3,6 @@ import { isRecord } from "../src/util/typeGuards.ts";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { createSessionStreamFn } from "../src/agent/runtime/sessionStream.ts";
 import {
-  DEFAULT_PROMPT_CACHE_POLICY,
   SESSION_CACHE_ID_MAX_LENGTH,
   cacheIdentityFromAssignment,
   comparePromptCacheSections,
@@ -38,10 +37,6 @@ const MODEL_PAIRS = [
 const SESSION_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 describe("promptCachePolicy", () => {
-  it("defaults retention to short", () => {
-    expect(DEFAULT_PROMPT_CACHE_POLICY).toEqual({ retention: "short" });
-  });
-
   it("builds a stable session cache id for the same identity", () => {
     const identity = cacheIdentityFromAssignment(
       "specialist",

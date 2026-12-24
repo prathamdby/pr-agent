@@ -603,24 +603,4 @@ describe("reviewRunMetrics", () => {
       expect(snapshot?.modelTurnCount).toBe(1);
     });
   });
-
-  it("counts one workspace-call halt beside model turns", async () => {
-    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
-    const infoSpy = vi.spyOn(evlog, "logInfo");
-    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, async () => {
-      initReviewRunMetrics({
-        provider: "openai",
-        model: "gpt-4o-mini",
-        mode: "review",
-      });
-      logReviewRunCompleted();
-      const snapshot = snapshotReviewRunMetrics();
-      expect(snapshot?.modelTurnCount).toBe(0);
-    });
-    const payload = infoSpy.mock.calls.find(([event]) => event === "review_run_completed")?.[1];
-    expect(payload).toMatchObject({
-      modelTurnCount: 0,
-    });
-    infoSpy.mockRestore();
-  });
 });

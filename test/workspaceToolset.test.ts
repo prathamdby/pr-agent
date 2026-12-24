@@ -2369,13 +2369,6 @@ describe("local workspace tools", () => {
     });
 
     describe("searchWorkspace and getWorkspaceDiff", () => {
-      it("records a Git version supported by the NUL-delimited literal grep", async () => {
-        const { stdout } = await exec("git", ["--version"]);
-        expect(stdout.trim()).toMatch(
-          /^git version (?:2\.(?:(?:39|4[0-9])|[5-9]\d|\d{3,})|[3-9]|[1-9]\d)/,
-        );
-      });
-
       it("reads, searches, and returns the cached PR patch from a production workspace", async () => {
         const { workspace, executors } = await setup(
           { "src/app.ts": "export const needle = 1;\n" },

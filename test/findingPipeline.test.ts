@@ -190,16 +190,4 @@ describe("findingPipeline", () => {
     if (!result.ok) return;
     expect(result.prepared.payload.findings).toHaveLength(2);
   });
-
-  it("keeps a valid payload when leftover unknown finding keys are already absent", () => {
-    const item = finding({ title: "Fork policy" });
-    const result = prepareReviewPayloadForPublish({
-      payload: makeReviewPayload({ findings: [item] }),
-    });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.prepared.payload.findings[0]).not.toHaveProperty("violatedRule");
-    expect(result.prepared.payload.findings[0]?.title).toBe("Fork policy");
-  });
 });

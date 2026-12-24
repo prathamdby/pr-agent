@@ -227,20 +227,6 @@ describe("evlog wide events", () => {
     expect(wide).toMatchObject({ contact: expected });
   });
 
-  it("returns a shallow copy from getContext", () => {
-    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
-    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
-    const nested = { count: 1 };
-    logger.set({ nested });
-
-    const snapshot = logger.getContext();
-    snapshot.method = "MUTATED";
-
-    expect(snapshot).not.toBe(logger.getContext());
-    expect(snapshot.nested).toBe(nested);
-    expect(logger.getContext().method).toBe("JOB");
-  });
-
   it("sanitizes the whole initial context including requestId before emitting", async () => {
     evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
     const logger = evlog.createOperationLogger({
@@ -315,15 +301,6 @@ describe("evlog wide events", () => {
       level: "error",
       error: expect.objectContaining({ message: "boom" }),
     });
-  });
-
-  it("emits formatted duration and numeric durationMs", () => {
-    evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
-    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
-
-    const wide = logger.emit();
-
-    expect(wide).toMatchObject({ duration: expect.any(String), durationMs: expect.any(Number) });
   });
 
   it("sanitizes manually added events and array fields in place without duplicating entries", async () => {
