@@ -433,11 +433,14 @@ export function awaitingRelationTargets(params: {
   readonly report: SpecialistReport | null;
   readonly ledger: FindingLedger;
   readonly inventory: FindingInventory;
+  readonly shownFindingIds?: ReadonlySet<string>;
 }): ReadonlyMap<string, readonly FindingId[]> {
   const accepted = acceptedFromLedger(params.ledger);
   const targets = new Map<string, readonly FindingId[]>();
   for (const candidate of awaitingCandidates(params.specialist, params.report, params.ledger)) {
-    const ids = retrievalCandidateIds(candidate, params.inventory, accepted);
+    const ids = retrievalCandidateIds(candidate, params.inventory, accepted).filter(
+      (id) => params.shownFindingIds == null || params.shownFindingIds.has(id),
+    );
     if (ids.length > 0) targets.set(candidate.candidateId, ids);
   }
   return targets;
@@ -1513,6 +1516,7 @@ export type JudgmentInventory = {
   readonly json: string;
   readonly count: number;
   readonly omitted: number;
+  readonly shownFindingIds: ReadonlySet<string>;
 };
 
 type PromptInventoryEntry = {
@@ -1596,6 +1600,7 @@ export function judgmentInventory(
     json: JSON.stringify(shown, null, 2),
     count: shown.length,
     omitted: listed.length - shown.length,
+    shownFindingIds: new Set(shown.map((entry) => entry.findingId)),
   };
 }
 

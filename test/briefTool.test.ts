@@ -1100,11 +1100,13 @@ describe("orchestrator prompts", () => {
       },
     } satisfies Extract<SpecialistOutcome, { readonly kind: "report" }>;
     const ledger = createFindingLedger();
+    const promptInventory = judgmentInventory(inventory, outcome.report.findings);
     const targets = awaitingRelationTargets({
       specialist: "correctness",
       report: outcome.report,
       ledger,
       inventory,
+      shownFindingIds: promptInventory.shownFindingIds,
     });
     const candidateId = candidateFindingId({
       specialist: "correctness",
@@ -1117,7 +1119,7 @@ describe("orchestrator prompts", () => {
     const prompt = renderJudgmentTurn(
       outcome,
       slimAcceptedFindings(outcome, ledger),
-      judgmentInventory(inventory, outcome.report.findings),
+      promptInventory,
       [],
       targets,
     );
@@ -1125,6 +1127,97 @@ describe("orchestrator prompts", () => {
       `- ${candidateId} src/example.ts L4-L4 Handle the missing value; needs relation to: ${nearbyId} (answer with continues, distinct_from, or uncertain)`,
     );
     expect(prompt).not.toContain(`needs relation to: ${otherFileId}`);
+  });
+
+  it("omits relation targets that the judgment inventory caps out of view", () => {
+    const makeThread = (nodeId: string, path: string, line: number, rootCommentId: number) => {
+      const findingId = legacyFindingId(nodeId);
+      return {
+        threadNodeId: nodeId,
+        isResolved: false,
+        rootCommentId,
+        path,
+        line,
+        startLine: null,
+        originalLine: line,
+        originalStartLine: null,
+        isOutdated: false,
+        diffSide: "RIGHT" as const,
+        commentsComplete: true,
+        comments: [
+          {
+            databaseId: rootCommentId,
+            authorLogin: "pr-agent",
+            body: `**P1** · **Title ${findingId}**\n\ndetail\n\n${renderFindingMarker({ id: findingId, lens: "correctness", severity: "P1" })}`,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            url: `https://github.com/o/r/pull/1#discussion_r${rootCommentId}`,
+          },
+        ],
+      };
+    };
+    const crowded = Array.from({ length: 151 }, (_, index) =>
+      makeThread(`PRRT_near_${index}`, "src/zzz.ts", index + 1, 600 + index),
+    );
+    const targetId = legacyFindingId("PRRT_target");
+    const inventory = buildFindingInventory({
+      threads: {
+        status: "ok",
+        threads: [...crowded, makeThread("PRRT_target", "src/zzz.ts", 160, 900)],
+      },
+      summary: null,
+      summaryComplete: true,
+      botLogin: "pr-agent[bot]",
+      renames: new Map(),
+      deletedPaths: new Set(),
+    });
+    const outcome = {
+      kind: "report",
+      specialist: "correctness",
+      durationMs: 1,
+      report: {
+        status: "findings",
+        findings: [
+          {
+            suggestedSeverity: "P2",
+            file: "src/zzz.ts",
+            startLine: 170,
+            endLine: 170,
+            title: "Candidate defect",
+            detail: "The changed path dereferences an absent value.",
+            fixPrompt: "Guard the missing value.",
+          },
+        ],
+      },
+    } satisfies Extract<SpecialistOutcome, { readonly kind: "report" }>;
+    const ledger = createFindingLedger();
+    const promptInventory = judgmentInventory(inventory, outcome.report.findings);
+    expect(promptInventory.omitted).toBeGreaterThan(0);
+    expect(promptInventory.shownFindingIds.has(targetId)).toBe(false);
+    const candidateId = candidateFindingId({
+      specialist: "correctness",
+      file: "src/zzz.ts",
+      startLine: 170,
+      endLine: 170,
+      title: "Candidate defect",
+    });
+    const unfiltered = awaitingRelationTargets({
+      specialist: "correctness",
+      report: outcome.report,
+      ledger,
+      inventory,
+    });
+    expect(unfiltered.get(candidateId)).toContain(targetId);
+    const filtered = awaitingRelationTargets({
+      specialist: "correctness",
+      report: outcome.report,
+      ledger,
+      inventory,
+      shownFindingIds: promptInventory.shownFindingIds,
+    });
+    const shownTargets = filtered.get(candidateId) ?? [];
+    expect(shownTargets).not.toContain(targetId);
+    expect(shownTargets.every((id) => promptInventory.shownFindingIds.has(id))).toBe(true);
   });
 
   it("requires one duplicate-aware publish_thread judgment call and permits zero findings", () => {
