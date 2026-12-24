@@ -46,6 +46,7 @@ vi.mock("../src/agentWork/workItemStateRepository.ts", async (importOriginal) =>
   getWorkItem: vi.fn(),
   getWorkItemCore: vi.fn(),
   getWorkItemPayload: vi.fn(),
+  findQueuedLeaseWaiter: vi.fn(),
   observeWorkCancelAndLease: vi.fn(),
   shouldSkipWork: vi.fn(),
   markWorkCancelled: vi.fn(),
@@ -135,6 +136,7 @@ vi.mock("../src/evlog.ts", async (importOriginal) => ({
   logInfo: vi.fn(),
   logWarn: vi.fn(),
   logError: vi.fn(),
+  logDebug: vi.fn(),
 }));
 
 import * as repo from "../src/agentWork/workItemStateRepository.ts";
@@ -238,6 +240,8 @@ function defaultMocks() {
   vi.mocked(prActorLease.isPrActorLeaseHeld).mockResolvedValue(true);
   vi.mocked(prActorLease.releasePrActorLease).mockResolvedValue(undefined);
   vi.mocked(prActorLease.renewPrActorLease).mockResolvedValue(true);
+  vi.mocked(repo.findQueuedLeaseWaiter).mockReset();
+  vi.mocked(repo.findQueuedLeaseWaiter).mockResolvedValue(null);
   vi.mocked(boss.send).mockClear();
   vi.mocked(boss.findJobs).mockReset();
   vi.mocked(boss.findJobs).mockResolvedValue([]);
@@ -336,6 +340,98 @@ describe("leased execution", () => {
     expect(completeOrder).toBeDefined();
     expect(releaseOrder).toBeDefined();
     expect(completeOrder).toBeLessThan(releaseOrder ?? 0);
+  });
+
+  it("wakes the next queued never-attempted waiter immediately after release", async () => {
+    const item = makeItem();
+    mockFetchedItem(item);
+    vi.mocked(repo.findQueuedLeaseWaiter).mockResolvedValue({
+      id: "wi-2",
+      installationId: 42,
+      webhookEventId: "ev-2",
+    });
+    const execute = vi.fn().mockResolvedValue(completedResult());
+
+    await runReviewWorkItem({ execute });
+
+    expect(repo.findQueuedLeaseWaiter).toHaveBeenCalledWith(pool, {
+      resourceKey: item.resourceKey,
+      workType: "review",
+      excludeWorkItemId: "wi-1",
+    });
+    expect(boss.send).toHaveBeenCalledWith(
+      "agent-work-review",
+      { kind: "review", workItemId: "wi-2", webhookEventId: "ev-2" },
+      { group: { id: "42" } },
+    );
+    const releaseOrder = vi.mocked(prActorLease.releasePrActorLease).mock.invocationCallOrder[0];
+    const findOrder = vi.mocked(repo.findQueuedLeaseWaiter).mock.invocationCallOrder[0];
+    expect(releaseOrder).toBeDefined();
+    expect(findOrder).toBeDefined();
+    expect(releaseOrder).toBeLessThan(findOrder ?? 0);
+  });
+
+  it("does not wake a waiter when lease release fails", async () => {
+    const item = makeItem();
+    mockFetchedItem(item);
+    vi.mocked(prActorLease.releasePrActorLease).mockRejectedValue(new Error("release failed"));
+    vi.mocked(repo.findQueuedLeaseWaiter).mockResolvedValue({
+      id: "wi-2",
+      installationId: 42,
+      webhookEventId: null,
+    });
+    const execute = vi.fn().mockResolvedValue(completedResult());
+
+    await runReviewWorkItem({ execute });
+
+    expect(prActorLease.releasePrActorLease).toHaveBeenCalledTimes(1);
+    expect(repo.findQueuedLeaseWaiter).not.toHaveBeenCalled();
+  });
+
+  it("ignores a waiter wake send failure and logs it at debug", async () => {
+    const item = makeItem();
+    mockFetchedItem(item);
+    vi.mocked(repo.findQueuedLeaseWaiter).mockResolvedValue({
+      id: "wi-2",
+      installationId: 42,
+      webhookEventId: null,
+    });
+    vi.mocked(boss.send)
+      .mockResolvedValueOnce("seed-hop")
+      .mockRejectedValueOnce(new Error("wake send failed"));
+    const execute = vi.fn().mockResolvedValue(completedResult());
+
+    await runReviewWorkItem({ execute });
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(evlog.logDebug).toHaveBeenCalledWith(
+      "pr_actor_lease_waiter_wake_failed",
+      expect.objectContaining({
+        type: "review",
+        workItemId: "wi-1",
+        resourceKey: item.resourceKey,
+        queue: "agent-work-review",
+        message: expect.stringMatching(/wake send failed/),
+      }),
+    );
+  });
+
+  it("ignores a waiter lookup failure during release and logs it at debug", async () => {
+    const item = makeItem();
+    mockFetchedItem(item);
+    vi.mocked(repo.findQueuedLeaseWaiter).mockRejectedValue(new Error("lookup failed"));
+    const execute = vi.fn().mockResolvedValue(completedResult());
+
+    await runReviewWorkItem({ execute });
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(evlog.logDebug).toHaveBeenCalledWith(
+      "pr_actor_lease_waiter_wake_failed",
+      expect.objectContaining({
+        workItemId: "wi-1",
+        message: expect.stringMatching(/lookup failed/),
+      }),
+    );
   });
 
   it("defers a redelivery without claiming when another work item holds the lease", async () => {

@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
-import type { PgBoss } from "pg-boss";
+import type { PgBoss, WorkOptions } from "pg-boss";
 import { createStartedBoss, ensureAgentQueues, stopBoss } from "../../src/agentWork/boss.ts";
 import {
   acquirePrActorLease,
@@ -12,15 +12,21 @@ import {
   PR_ACTOR_LEASE_DEFER_SECONDS,
   releasePrActorLease,
 } from "../../src/agentWork/prActorLease.ts";
-import { acquireAndClaimWorkItem } from "../../src/agentWork/leasedExecution.ts";
+import {
+  acquireAndClaimWorkItem,
+  openLeasedExecution,
+} from "../../src/agentWork/leasedExecution.ts";
+import { createDurableRuntime } from "../../src/agentWork/durableJob.ts";
 import { openAgentWorkWorkerResources } from "../../src/agentWork/runtime.ts";
 import {
   beginWorkAttempt,
   claimWorkForExecution,
   getWorkItem,
+  getWorkItemCore,
   markWorkCompleted,
 } from "../../src/agentWork/workItemStateRepository.ts";
 import { createFakePrSurface } from "../helpers/fakePrSurface.ts";
+import { makeDurableJobMetadata } from "../helpers/executorDurableHarness.ts";
 import { inTransaction } from "../../src/db/postgres.ts";
 import { runMigrations } from "../../src/db/migrations.ts";
 import {
@@ -74,6 +80,8 @@ type DeferredRow = {
   readonly priority: number;
 };
 
+type MetadataWorkOptions = WorkOptions & { includeMetadata: true };
+
 async function deferredRows(
   pool: Pool,
   singletonKey: string,
@@ -106,6 +114,269 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
   afterAll(async () => {
     await stopBoss(boss, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS * 1000);
     await pool.end();
+  });
+
+  async function insertLeaseWorkItem(params: {
+    readonly id: string;
+    readonly resourceKey: string;
+    readonly type?: "review" | "description";
+    readonly status?: "queued" | "cancelled";
+    readonly attemptCount?: number;
+    readonly cancelRequested?: boolean;
+    readonly lastError?: string | null;
+    readonly ageSeconds?: number;
+  }) {
+    const type = params.type ?? "review";
+    const lens = type === "review" ? "review" : null;
+    const payload = type === "review" ? '{"mode":"review","source":"auto"}' : '{"source":"auto"}';
+    await pool.query(
+      `INSERT INTO agent_work_items (
+         id, type, source, status, owner, repo, pr_number, installation_id,
+         head_sha, review_lens, resource_key, priority, attempt_count,
+         cancel_requested_at, last_error, payload, created_at
+       ) VALUES (
+         $1, $2, 'auto', $3, 'lease-it', 'r', 1, 42, 'h', $4, $5, 0, $6,
+         CASE WHEN $7::boolean THEN now() ELSE NULL END, $8, $9::jsonb,
+         now() - ($10::int * interval '1 second')
+       )`,
+      [
+        params.id,
+        type,
+        params.status ?? "queued",
+        lens,
+        params.resourceKey,
+        params.attemptCount ?? 0,
+        params.cancelRequested ?? false,
+        params.lastError ?? null,
+        payload,
+        params.ageSeconds ?? 0,
+      ],
+    );
+  }
+
+  it("wakes the next queued never-attempted waiter immediately on lease release", async () => {
+    const resourceKey = `lease-it/wake-${randomUUID().slice(0, 8)}#1`;
+    const holderId = randomUUID();
+    const waiterId = randomUUID();
+    const cfg = makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "worker" } });
+    const workerBoss = await createStartedBoss(cfg);
+    let resolveWaiter: (claimedAt: number) => void = () => undefined;
+    const waiterClaimed = new Promise<number>((resolve) => {
+      resolveWaiter = resolve;
+    });
+    try {
+      await ensureAgentQueues(workerBoss, queueConfig, pool);
+      await insertLeaseWorkItem({ id: holderId, resourceKey });
+      await insertLeaseWorkItem({ id: waiterId, resourceKey });
+      const holderCore = await getWorkItemCore(pool, holderId);
+      if (holderCore == null) throw new Error("missing holder core");
+      const held = await openLeasedExecution({
+        cfg,
+        pool,
+        boss: workerBoss,
+        job: makeDurableJobMetadata(holderId),
+        type: "review",
+        core: holderCore,
+        prActorLease: { queue: REVIEW_QUEUE },
+        runtime: createDurableRuntime({ transaction: inTransaction }),
+      });
+      if (held == null) throw new Error("expected holder lease");
+      const workOptions = {
+        includeMetadata: true,
+        pollingIntervalSeconds: 0.5,
+        notifyPollingIntervalSeconds: 0.5,
+      } satisfies MetadataWorkOptions;
+      await workerBoss.work<{ kind?: string; workItemId: string }, void, MetadataWorkOptions>(
+        REVIEW_QUEUE,
+        workOptions,
+        async ([job]) => {
+          if (!job || job.data.workItemId !== waiterId) return;
+          const waiterCore = await getWorkItemCore(pool, waiterId);
+          if (waiterCore == null) return;
+          const opened = await openLeasedExecution({
+            cfg,
+            pool,
+            boss: workerBoss,
+            job,
+            type: "review",
+            core: waiterCore,
+            prActorLease: { queue: REVIEW_QUEUE },
+            runtime: createDurableRuntime({ transaction: inTransaction }),
+          });
+          if (opened == null) return;
+          const claimedAt = performance.now();
+          await opened.release();
+          resolveWaiter(claimedAt);
+        },
+      );
+      await workerBoss.send(
+        REVIEW_QUEUE,
+        { kind: "review", workItemId: waiterId },
+        { group: { id: installationGroupId(42) } },
+      );
+      await vi.waitFor(
+        async () => {
+          const rows = await deferredRows(pool, waiterId, REVIEW_QUEUE);
+          expect(rows.some((row) => row.state === "created")).toBe(true);
+        },
+        { timeout: 5_000, interval: 50 },
+      );
+      const queued = await pool.query<{ status: string; attempt_count: number }>(
+        `SELECT status, attempt_count FROM agent_work_items WHERE id = $1`,
+        [waiterId],
+      );
+      expect(queued.rows[0]).toEqual({ status: "queued", attempt_count: 0 });
+
+      const releasedAt = performance.now();
+      await held.release();
+      const claimedAt = await Promise.race([
+        waiterClaimed,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("waiter was not claimed within 2s")), 2_000);
+        }),
+      ]);
+      const elapsedMs = claimedAt - releasedAt;
+      expect(elapsedMs).toBeLessThan(2_000);
+      const claimed = await pool.query<{ status: string; attempt_count: number }>(
+        `SELECT status, attempt_count FROM agent_work_items WHERE id = $1`,
+        [waiterId],
+      );
+      expect(claimed.rows[0]).toEqual({ status: "running", attempt_count: 0 });
+      console.info("lease-wake-evidence", JSON.stringify({ elapsedMs: Math.round(elapsedMs) }));
+    } finally {
+      await workerBoss.offWork(REVIEW_QUEUE, { wait: false }).catch(() => undefined);
+      await stopBoss(workerBoss, 5_000).catch(() => undefined);
+      await pool.query(`DELETE FROM pgboss.job WHERE data->>'workItemId' = ANY($1::text[])`, [
+        [holderId, waiterId],
+      ]);
+      await pool.query(`DELETE FROM pr_actor_leases WHERE resource_key = $1`, [resourceKey]);
+      await pool.query(`DELETE FROM agent_work_items WHERE id = ANY($1::uuid[])`, [
+        [holderId, waiterId],
+      ]);
+    }
+  });
+
+  it("release wakes only the oldest never-attempted queued waiter for the same resource and work type", async () => {
+    const prefix = `lease-it/wake-filter-${randomUUID().slice(0, 8)}`;
+    const resourceKey = `${prefix}#1`;
+    const otherResourceKey = `${prefix}#2`;
+    const holderId = randomUUID();
+    const retryId = randomUUID();
+    const cancelledId = randomUUID();
+    const deferredId = randomUUID();
+    const cancelRequestedId = randomUUID();
+    const otherWorkTypeId = randomUUID();
+    const otherResourceId = randomUUID();
+    const freshQueuedId = randomUUID();
+    const retryingDeliveryId = randomUUID();
+    const waiterId = randomUUID();
+    const newerWaiterId = randomUUID();
+    const ids = [
+      holderId,
+      retryId,
+      cancelledId,
+      deferredId,
+      cancelRequestedId,
+      otherWorkTypeId,
+      otherResourceId,
+      freshQueuedId,
+      retryingDeliveryId,
+      waiterId,
+      newerWaiterId,
+    ];
+    const cfg = makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "worker" } });
+    try {
+      await insertLeaseWorkItem({ id: holderId, resourceKey, ageSeconds: 70 });
+      await insertLeaseWorkItem({ id: retryId, resourceKey, attemptCount: 1, ageSeconds: 60 });
+      await insertLeaseWorkItem({
+        id: cancelledId,
+        resourceKey,
+        status: "cancelled",
+        ageSeconds: 50,
+      });
+      await insertLeaseWorkItem({
+        id: deferredId,
+        resourceKey,
+        lastError: "deferred",
+        ageSeconds: 40,
+      });
+      await insertLeaseWorkItem({
+        id: cancelRequestedId,
+        resourceKey,
+        cancelRequested: true,
+        ageSeconds: 30,
+      });
+      await insertLeaseWorkItem({
+        id: otherWorkTypeId,
+        resourceKey,
+        type: "description",
+        ageSeconds: 20,
+      });
+      await insertLeaseWorkItem({
+        id: otherResourceId,
+        resourceKey: otherResourceKey,
+        ageSeconds: 15,
+      });
+      await insertLeaseWorkItem({ id: freshQueuedId, resourceKey, ageSeconds: 12 });
+      await insertLeaseWorkItem({ id: retryingDeliveryId, resourceKey, ageSeconds: 11 });
+      await insertLeaseWorkItem({ id: waiterId, resourceKey, ageSeconds: 10 });
+      await insertLeaseWorkItem({ id: newerWaiterId, resourceKey, ageSeconds: 5 });
+      for (const workItemId of [retryingDeliveryId, waiterId, newerWaiterId]) {
+        await armLeaseWatchdogHop(boss, {
+          queue: REVIEW_QUEUE,
+          data: { workItemId },
+          singletonKey: workItemId,
+          groupId: installationGroupId(42),
+          workItemId,
+          onSendFailure: "throw",
+        });
+      }
+      await pool.query(
+        `INSERT INTO pgboss.job (id, name, state, data)
+         VALUES (gen_random_uuid(), $1, 'retry'::pgboss.job_state,
+                 jsonb_build_object('workItemId', $2::text))`,
+        [REVIEW_QUEUE, retryingDeliveryId],
+      );
+      const holderCore = await getWorkItemCore(pool, holderId);
+      if (holderCore == null) throw new Error("missing holder core");
+      const held = await openLeasedExecution({
+        cfg,
+        pool,
+        boss,
+        job: makeDurableJobMetadata(holderId),
+        type: "review",
+        core: holderCore,
+        prActorLease: { queue: REVIEW_QUEUE },
+        runtime: createDurableRuntime({ transaction: inTransaction }),
+      });
+      if (held == null) throw new Error("expected holder lease");
+      await held.release();
+      const immediate = await pool.query<{
+        name: string;
+        data: { workItemId?: string; kind?: string };
+        group_id: string | null;
+      }>(
+        `SELECT name, data, group_id
+           FROM pgboss.job
+          WHERE data->>'workItemId' = ANY($1::text[])
+            AND state = 'created'
+            AND start_after <= now() + interval '1 second'`,
+        [ids],
+      );
+      expect(immediate.rows).toEqual([
+        {
+          name: REVIEW_QUEUE,
+          data: { kind: "review", workItemId: waiterId },
+          group_id: installationGroupId(42),
+        },
+      ]);
+    } finally {
+      await pool.query(`DELETE FROM pgboss.job WHERE data->>'workItemId' = ANY($1::text[])`, [ids]);
+      await pool.query(`DELETE FROM pr_actor_leases WHERE resource_key = ANY($1::text[])`, [
+        [resourceKey, otherResourceKey],
+      ]);
+      await pool.query(`DELETE FROM agent_work_items WHERE id = ANY($1::uuid[])`, [ids]);
+    }
   });
 
   it("arms a future-dated throttled copy with the runner's exact send options", async () => {

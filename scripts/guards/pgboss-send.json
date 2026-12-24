@@ -7,7 +7,8 @@
     "src/agentWork/prHeadCiState.ts",
     "src/agentWork/intake/workItemRepository.ts",
     "src/agentWork/prActorLease.ts",
-    "src/agentWork/reviewReschedule.ts"
+    "src/agentWork/reviewReschedule.ts",
+    "src/agentWork/leasedExecution.ts"
   ],
   "mustCatch": ["await boss.send(queue, data);"]
 }

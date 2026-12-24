@@ -19,18 +19,19 @@ import {
 } from "../settings/index.ts";
 import type { WorkSource } from "../review/reviewSchema.ts";
 import { isRecord, nonEmptyString } from "../util/typeGuards.ts";
-import type {
-  AgentWorkItem,
-  AgentWorkItemCore,
-  AskWorkPayload,
-  DescriptionWorkPayload,
-  ReviewWorkPayload,
-  StaleHeadReplacement,
-  StaleHeadReplacementState,
-  TriageWorkPayload,
-  VerificationWorkPayload,
-  WorkStatus,
-  WorkType,
+import {
+  WORK_QUEUES,
+  type AgentWorkItem,
+  type AgentWorkItemCore,
+  type AskWorkPayload,
+  type DescriptionWorkPayload,
+  type ReviewWorkPayload,
+  type StaleHeadReplacement,
+  type StaleHeadReplacementState,
+  type TriageWorkPayload,
+  type VerificationWorkPayload,
+  type WorkStatus,
+  type WorkType,
 } from "./types.ts";
 import { lockPrActorLeaseForUpdate } from "./prActorLease.ts";
 
@@ -185,6 +186,62 @@ export async function getActiveReviewWorkItem(
     [resourceKey],
   );
   return result.rows[0] ?? null;
+}
+
+export type QueuedLeaseWaiter = {
+  readonly id: string;
+  readonly installationId: number;
+  readonly webhookEventId: string | null;
+};
+
+export async function findQueuedLeaseWaiter(
+  db: Pool | PoolClient,
+  params: {
+    readonly resourceKey: string;
+    readonly workType: WorkType;
+    readonly excludeWorkItemId: string;
+  },
+): Promise<QueuedLeaseWaiter | null> {
+  const row = await queryOne<{
+    id: string;
+    installation_id: string;
+    webhook_event_id: string | null;
+  }>(
+    db,
+    `SELECT w.id, w.installation_id, w.webhook_event_id
+       FROM agent_work_items w
+      WHERE w.resource_key = $1
+        AND w.type = $2
+        AND w.status = 'queued'
+        AND w.attempt_count = 0
+        AND w.cancel_requested_at IS NULL
+        AND w.last_error IS NULL
+        AND w.id <> $3
+        AND EXISTS (
+          SELECT 1
+            FROM pgboss.job j
+           WHERE j.name = $4
+             AND j.singleton_key = w.id::text
+             AND j.state IN ('created', 'retry')
+        )
+        AND NOT EXISTS (
+          SELECT 1
+            FROM pgboss.job j
+           WHERE j.name = $4
+             AND j.singleton_key IS NULL
+             AND j.data->>'workItemId' = w.id::text
+             AND j.state IN ('created', 'retry')
+        )
+      ORDER BY w.created_at ASC, w.id ASC
+      LIMIT 1`,
+    [params.resourceKey, params.workType, params.excludeWorkItemId, WORK_QUEUES[params.workType]],
+  );
+  if (!row) return null;
+  return {
+    id: row.id,
+    installationId: Number(row.installation_id),
+    webhookEventId: row.webhook_event_id,
+  };
 }
 
 export type ReviewQueuePosition = {
