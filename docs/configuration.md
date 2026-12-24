@@ -380,7 +380,7 @@ These values are compiled into the program. You do not set them in `.env`. They 
 | `ESCALATED_TOOL_ROUNDS_MULTIPLIER`           | 2, factor applied to a base structured-loop tool-round budget on an escalated attempt (attempt 2 and later)                                                                                                                                                                |
 | `ESCALATED_TOOL_ROUNDS_CAP`                  | 4000, ceiling on any escalated tool-round budget                                                                                                                                                                                                                           |
 
-A successful worker-side lease release wakes one queued never-attempted waiter for the same resource and work type with an immediate unthrottled job. `PR_ACTOR_LEASE_DEFER_SECONDS` remains the delay for blocked deliveries without a release wake, watchdog retries, and crash recovery.
+A successful worker-side lease release wakes the oldest queued never-attempted waiter that has a pending watchdog hop and no pending retry delivery for the same resource and work type with an immediate unthrottled job. `PR_ACTOR_LEASE_DEFER_SECONDS` remains the delay for blocked deliveries without a release wake, watchdog retries, and crash recovery.
 
 ### Review output
 

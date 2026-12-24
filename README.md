@@ -127,6 +127,7 @@ Paste the GitHub App private key as one line with `\n` for newlines, or as base6
 - Default HTTP port is `7224` (Compose and `.env.example`). Maintainer-local Compose also publishes worker `7225`. Bare `node --env-file-if-exists=.env src/index.ts` without `PORT` falls back to `3000`.
 - `.env.example` sets `LOG_PRETTY=true` for a laptop. On a public host, set `LOG_PRETTY=false` or drop the line so production defaults apply. Change the default Postgres password if the host is reachable.
 - On shutdown the worker stops taking jobs, waits briefly for in-flight work to record its outcome, and exits. Work that outlives that window is recovered by a later worker. Details: [docs/operations.md](docs/operations.md).
+- The worker holds one PR actor lease per pull request and work type. A blocked delivery retries through a 15-second watchdog hop until the lease frees. A successful lease release wakes the oldest queued never-attempted waiter that has a pending watchdog hop and no pending retry delivery immediately, while the watchdog hop stays as a crash backstop. Details: [docs/agent-work-ops.md](docs/agent-work-ops.md).
 - Full env catalog: [docs/configuration.md](docs/configuration.md). Feature switches: [docs/features.md](docs/features.md).
 
 </details>

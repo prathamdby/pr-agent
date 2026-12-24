@@ -267,6 +267,8 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
     const cancelRequestedId = randomUUID();
     const otherWorkTypeId = randomUUID();
     const otherResourceId = randomUUID();
+    const freshQueuedId = randomUUID();
+    const retryingDeliveryId = randomUUID();
     const waiterId = randomUUID();
     const newerWaiterId = randomUUID();
     const ids = [
@@ -277,6 +279,8 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
       cancelRequestedId,
       otherWorkTypeId,
       otherResourceId,
+      freshQueuedId,
+      retryingDeliveryId,
       waiterId,
       newerWaiterId,
     ];
@@ -313,8 +317,26 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
         resourceKey: otherResourceKey,
         ageSeconds: 15,
       });
+      await insertLeaseWorkItem({ id: freshQueuedId, resourceKey, ageSeconds: 12 });
+      await insertLeaseWorkItem({ id: retryingDeliveryId, resourceKey, ageSeconds: 11 });
       await insertLeaseWorkItem({ id: waiterId, resourceKey, ageSeconds: 10 });
       await insertLeaseWorkItem({ id: newerWaiterId, resourceKey, ageSeconds: 5 });
+      for (const workItemId of [retryingDeliveryId, waiterId, newerWaiterId]) {
+        await armLeaseWatchdogHop(boss, {
+          queue: REVIEW_QUEUE,
+          data: { workItemId },
+          singletonKey: workItemId,
+          groupId: installationGroupId(42),
+          workItemId,
+          onSendFailure: "throw",
+        });
+      }
+      await pool.query(
+        `INSERT INTO pgboss.job (id, name, state, data)
+         VALUES (gen_random_uuid(), $1, 'retry'::pgboss.job_state,
+                 jsonb_build_object('workItemId', $2::text))`,
+        [REVIEW_QUEUE, retryingDeliveryId],
+      );
       const holderCore = await getWorkItemCore(pool, holderId);
       if (holderCore == null) throw new Error("missing holder core");
       const held = await openLeasedExecution({
