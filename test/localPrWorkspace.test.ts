@@ -1,6 +1,13 @@
 import { ChildProcess, execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import {
   chmod,
   lstat,
@@ -153,6 +160,78 @@ function watchWorkspaceObjectStores(objectsDirForRoot: (rootDir: string) => stri
     },
   };
 }
+
+let throttledUploadPackExecPath: string | null = null;
+
+function getThrottledUploadPackExecPath(): string {
+  if (throttledUploadPackExecPath != null) return throttledUploadPackExecPath;
+  const realExecPath = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
+  const dir = mkdtempSync(join(tmpdir(), "workspace-git-exec-"));
+  for (const entry of readdirSync(realExecPath)) {
+    if (entry === "git-upload-pack") continue;
+    symlinkSync(join(realExecPath, entry), join(dir, entry));
+  }
+  const uploadPack = join(realExecPath, "git-upload-pack");
+  const script = `#!${process.execPath}
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const child = spawn(${JSON.stringify(uploadPack)}, process.argv.slice(2), {
+  stdio: ["inherit", "pipe", "inherit"],
+});
+const bytesPerSecond = 16 * 1024 * 1024;
+let start = 0;
+let sent = 0;
+const stop = () => {
+  child.kill("SIGTERM");
+  process.exit(0);
+};
+process.stdout.on("error", (error) => {
+  if (error.code === "EPIPE") stop();
+});
+child.on("error", (error) => {
+  console.error(error);
+  process.exit(1);
+});
+child.on("exit", (code, signal) => {
+  process.exitCode = code ?? (signal ? 1 : 0);
+});
+(async () => {
+  for await (const chunk of child.stdout) {
+    if (start === 0) start = performance.now();
+    sent += chunk.length;
+    const wait = start + (sent / bytesPerSecond) * 1000 - performance.now();
+    if (wait > 1) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (!process.stdout.write(chunk)) await once(process.stdout, "drain");
+  }
+})().catch((error) => {
+  if (error.code !== "EPIPE") {
+    console.error(error);
+    process.exitCode = 1;
+  }
+});
+`;
+  writeFileSync(join(dir, "git-upload-pack"), script, { mode: 0o755 });
+  throttledUploadPackExecPath = dir;
+  return dir;
+}
+
+async function withThrottledGitUploadPack<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.GIT_EXEC_PATH;
+  process.env.GIT_EXEC_PATH = getThrottledUploadPackExecPath();
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.GIT_EXEC_PATH;
+    else process.env.GIT_EXEC_PATH = previous;
+  }
+}
+
+afterAll(() => {
+  if (throttledUploadPackExecPath != null) {
+    rmSync(throttledUploadPackExecPath, { recursive: true, force: true });
+    throttledUploadPackExecPath = null;
+  }
+});
 
 async function makeLargeBlobPrFixture(
   root: string,
@@ -485,16 +564,18 @@ describe("local PR workspace", () => {
       try {
         error = appErrorOf(
           await rejectionOf(
-            prepareLocalPrWorkspace({
-              owner: "owner",
-              repo: "repo",
-              prNumber: 1,
-              headSha: fixture.headSha,
-              installationToken: "unused",
-              prFiles: fixture.prFiles,
-              remoteUrlOverride: fixture.remote,
-              maxFetchBytes: capBytes,
-            }),
+            withThrottledGitUploadPack(() =>
+              prepareLocalPrWorkspace({
+                owner: "owner",
+                repo: "repo",
+                prNumber: 1,
+                headSha: fixture.headSha,
+                installationToken: "unused",
+                prFiles: fixture.prFiles,
+                remoteUrlOverride: fixture.remote,
+                maxFetchBytes: capBytes,
+              }),
+            ),
           ),
         );
       } finally {
@@ -897,17 +978,19 @@ describe("local PR workspace", () => {
       try {
         error = appErrorOf(
           await rejectionOf(
-            prepareLocalPrWorkspace({
-              owner: "owner",
-              repo: "repo",
-              prNumber: 1,
-              headSha: fixture.headSha,
-              installationToken: "unused",
-              prFiles: fixture.prFiles,
-              repositorySizeKb: LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB + 1,
-              remoteUrlOverride: fixture.remote,
-              maxFetchBytes: capBytes,
-            }),
+            withThrottledGitUploadPack(() =>
+              prepareLocalPrWorkspace({
+                owner: "owner",
+                repo: "repo",
+                prNumber: 1,
+                headSha: fixture.headSha,
+                installationToken: "unused",
+                prFiles: fixture.prFiles,
+                repositorySizeKb: LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB + 1,
+                remoteUrlOverride: fixture.remote,
+                maxFetchBytes: capBytes,
+              }),
+            ),
           ),
         );
       } finally {
@@ -1784,6 +1867,9 @@ function serveGitHttpBackend(projectRoot: string, req: IncomingMessage, res: Ser
     res.writeHead(status, headers);
     res.write(pending.subarray(end + 4));
   });
+  res.on("close", () => {
+    if (!res.writableEnded) cgi.kill("SIGKILL");
+  });
   cgi.stdout.on("end", () => res.end());
   cgi.on("error", () => res.destroy());
 }
@@ -1912,14 +1998,24 @@ describe("workspace git fetch over HTTP", () => {
   it("falls back to sparse in the same attempt after a silent full fetch times out", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-silent-fetch-"));
     const { headSha, prFiles } = await makeHttpPrRemote(root);
-    const server = await startGitHttpServer(root, (index) => (index === 0 ? "hold" : "serve"));
+    let holdNextFullFetch = false;
+    const server = await startGitHttpServer(root, () => {
+      if (holdNextFullFetch) {
+        holdNextFullFetch = false;
+        return "hold";
+      }
+      return "serve";
+    });
     try {
+      await execFile("git", ["ls-remote", server.url]);
+      const heldIndex = server.requests.length;
+      holdNextFullFetch = true;
       const workspace = await prepareLocalPrWorkspace({
         owner: "owner",
         repo: "repo",
         prNumber: 1,
         headSha,
-        installationToken: "ghs_SYNTHETICSILENTFETCHTOKEN0000000000",
+        installationToken: "SYNTHETICSILENTFETCHTOKEN0123456789",
         prFiles,
         remoteUrlOverride: server.url,
         fetchTimeoutMs: 1_500,
@@ -1951,9 +2047,9 @@ describe("workspace git fetch over HTTP", () => {
           timeoutSource: null,
         });
 
-        const held = server.requests[0];
+        const held = server.requests[heldIndex];
         const firstSparseRequest = server.requests.find(
-          (request) => request.index > 0 && request.method === "GET",
+          (request) => request.index > heldIndex && request.method === "GET",
         );
         expect(held?.closedAt).not.toBeNull();
         expect(firstSparseRequest).toBeDefined();
@@ -2016,6 +2112,7 @@ describe("workspace git fetch over HTTP", () => {
           async () => annotateExecution({ extra: properties }),
         );
         await drain();
+        expect(JSON.stringify(spans)).not.toContain("SYNTHETICSILENTFETCHTOKEN");
         const executionSpan = spans.find((span) => span.$ai_span_name === "execution");
         expect(executionSpan).toMatchObject({ status: "ok", ...properties });
         expect(executionSpan).not.toHaveProperty("$ai_error");
@@ -2058,16 +2155,18 @@ describe("workspace git fetch over HTTP", () => {
       try {
         error = appErrorOf(
           await rejectionOf(
-            prepareLocalPrWorkspace({
-              owner: "owner",
-              repo: "repo",
-              prNumber: 1,
-              headSha: fixture.headSha,
-              installationToken: "unused-token",
-              prFiles: fixture.prFiles,
-              remoteUrlOverride: server.url,
-              maxFetchBytes: capBytes,
-            }),
+            withThrottledGitUploadPack(() =>
+              prepareLocalPrWorkspace({
+                owner: "owner",
+                repo: "repo",
+                prNumber: 1,
+                headSha: fixture.headSha,
+                installationToken: "unused-token",
+                prFiles: fixture.prFiles,
+                remoteUrlOverride: server.url,
+                maxFetchBytes: capBytes,
+              }),
+            ),
           ),
         );
       } finally {
