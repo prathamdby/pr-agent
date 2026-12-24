@@ -123,6 +123,7 @@ import {
   type ReviewRunResult,
 } from "../run/reviewRunSetup.ts";
 import {
+  awaitingRelationTargets,
   buildDeclareDuplicateTool,
   buildPublishSummaryTool,
   buildPublishThreadTool,
@@ -1515,6 +1516,12 @@ export async function runOrchestratedPrReview(
             slimAcceptedFindings(outcome, ledgerBefore),
             judgmentInventory(findingInventory, outcome.report.findings, ledgerBefore.accepted),
             citedExcerpts,
+            awaitingRelationTargets({
+              specialist: outcome.specialist,
+              report: outcome.report,
+              ledger: ledgerBefore,
+              inventory: findingInventory,
+            }),
           ),
           {
             maxToolRounds: escalatedToolRounds(

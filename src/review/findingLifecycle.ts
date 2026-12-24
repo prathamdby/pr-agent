@@ -205,6 +205,16 @@ function retrievalCandidates(
   ];
 }
 
+export function retrievalCandidateIds(
+  observation: Pick<ReconcileObservation, "file" | "startLine" | "endLine">,
+  inventory: FindingInventory,
+  acceptedThisRun: readonly AcceptedThisRun[],
+): readonly FindingId[] {
+  return retrievalCandidates(observation, inventory, acceptedThisRun).map(
+    (candidate) => candidate.findingId,
+  );
+}
+
 function answeredIds(relation: ObservationRelation): ReadonlySet<FindingId> {
   switch (relation.kind) {
     case "new":

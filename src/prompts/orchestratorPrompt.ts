@@ -302,14 +302,19 @@ function renderAwaitingCandidates(
     readonly endLine: number;
     readonly title: string;
   }[],
+  relationTargets: ReadonlyMap<string, readonly string[]> = new Map(),
 ): string[] {
   if (awaiting.length === 0) return ["Awaiting judgment: none."];
   return [
     "Awaiting judgment. Use these candidateId values in dispositions:",
-    ...awaiting.map(
-      (candidate) =>
-        `- ${candidate.candidateId} ${candidate.file} L${candidate.startLine}-L${candidate.endLine} ${candidate.title}`,
-    ),
+    ...awaiting.map((candidate) => {
+      const targets = relationTargets.get(candidate.candidateId) ?? [];
+      const hint =
+        targets.length > 0
+          ? `; needs relation to: ${targets.join(", ")} (answer with continues, distinct_from, or uncertain)`
+          : "";
+      return `- ${candidate.candidateId} ${candidate.file} L${candidate.startLine}-L${candidate.endLine} ${candidate.title}${hint}`;
+    }),
   ];
 }
 
@@ -364,6 +369,7 @@ export function renderJudgmentTurn(
   },
   inventory: JudgmentInventory,
   excerpts: readonly CitedExcerpt[] = [],
+  relationTargets: ReadonlyMap<string, readonly string[]> = new Map(),
 ): string {
   return [
     `Judge the ${outcome.specialist} specialist report below.`,
@@ -380,7 +386,7 @@ export function renderJudgmentTurn(
         ]
       : []),
     "Finish with one `publish_thread` call (zero accepted findings is valid). The summary belongs to the synthesis turn.",
-    ...renderAwaitingCandidates(slimmed.awaiting),
+    ...renderAwaitingCandidates(slimmed.awaiting, relationTargets),
     "",
     "<finding_inventory>",
     wrapUntrustedEvidence("finding_inventory", inventory.json),
