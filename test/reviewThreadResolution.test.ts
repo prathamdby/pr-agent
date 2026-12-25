@@ -434,4 +434,86 @@ describe("review thread resolution", () => {
       "GitHub did not confirm review-thread resolution",
     );
   });
+  it("parses prior-feedback actor metadata and review links", async () => {
+    mocks.graphql.mockResolvedValueOnce(
+      page({
+        nodes: [
+          {
+            id: "node-meta",
+            isResolved: false,
+            path: "src/app.ts",
+            line: 5,
+            originalLine: 5,
+            comments: {
+              totalCount: 1,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  fullDatabaseId: 100,
+                  authorAssociation: "NONE",
+                  body: "**P1** · **Missing guard**",
+                  createdAt: "2026-01-01T12:00:00Z",
+                  updatedAt: "2026-01-01T12:00:00Z",
+                  url: "https://github.test/r100",
+                  author: { __typename: "Bot", login: "pr-agent", databaseId: 230910855 },
+                  pullRequestReview: { databaseId: 10 },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+
+    const result = await listReviewThreadResolution("tok", "o", "r", 1);
+
+    expect(result.status).toBe("ok");
+    expect(result.threads[0]?.commentsComplete).toBe(true);
+    expect(result.threads[0]?.comments[0]).toMatchObject({
+      databaseId: 100,
+      authorLogin: "pr-agent",
+      authorAssociation: "NONE",
+      authorType: "Bot",
+      authorUserId: 230910855,
+      pullRequestReviewId: 10,
+      metadataComplete: true,
+    });
+  });
+
+  it("marks comment metadata incomplete when actor fields are missing", async () => {
+    mocks.graphql.mockResolvedValueOnce(
+      page({
+        nodes: [
+          {
+            id: "node-missing-meta",
+            isResolved: false,
+            path: "src/app.ts",
+            line: 5,
+            comments: {
+              totalCount: 1,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  fullDatabaseId: 101,
+                  body: "**P1** · **Missing metadata**",
+                  createdAt: "2026-01-01T12:00:00Z",
+                  updatedAt: "2026-01-01T12:00:00Z",
+                  url: "https://github.test/r101",
+                  author: { login: "alice" },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+
+    const result = await listReviewThreadResolution("tok", "o", "r", 1);
+
+    expect(result.status).toBe("ok");
+    expect(result.threads[0]?.comments[0]?.metadataComplete).toBe(false);
+    expect(result.threads[0]?.comments[0]?.authorType).toBeUndefined();
+    expect(result.threads[0]?.comments[0]?.authorUserId).toBeUndefined();
+    expect(result.threads[0]?.comments[0]?.pullRequestReviewId).toBeUndefined();
+  });
 });

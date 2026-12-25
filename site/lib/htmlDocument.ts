@@ -17,6 +17,7 @@ export type RenderHtmlDocumentOptions = {
   readonly css: readonly string[];
   readonly includeAnalytics?: boolean;
   readonly moduleAsync?: boolean;
+  readonly jsonLd?: string;
 };
 
 function escapeHtml(value: string): string {
@@ -74,6 +75,7 @@ export function renderHtmlDocument({
   css,
   includeAnalytics = true,
   moduleAsync = true,
+  jsonLd,
 }: RenderHtmlDocumentOptions): string {
   const head = seoHead(notFound, css[0] ?? "");
   const stylesheetLinks = css
@@ -94,5 +96,5 @@ export function renderHtmlDocument({
   const entryTag = moduleAsync
     ? `<script type="module" crossorigin async fetchpriority="low" src="${escapeHtml(entryScript)}"></script>`
     : `<script type="module" src="${escapeHtml(entryScript)}"></script>`;
-  return `<!doctype html><html lang="en" class="scroll-root"><head>${metaTags}${stylesheetLinks}${linkTags}${monoPreload}<script>${renderThemeScript()}</script>${analyticsTag}</head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script>${preloadLinks}${entryTag}</body></html>`;
+  return `<!doctype html><html lang="en" class="scroll-root"><head>${metaTags}${stylesheetLinks}${linkTags}${monoPreload}<script>${renderThemeScript()}</script>${analyticsTag}${jsonLd ?? ""}</head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script>${preloadLinks}${entryTag}</body></html>`;
 }

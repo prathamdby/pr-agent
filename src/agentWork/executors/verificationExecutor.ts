@@ -246,6 +246,7 @@ export function createVerificationWorkExecution({
         inventory: findingInventory,
         publishRecordLenses: eligibleReviews,
         maintainerDecisionAssociations: cfg.associations.maintainerDecision,
+        reviewThreadSnapshots: resolutionResult,
       });
       const threads = listedThreads.threads;
       const reviewCommentsTruncated = listedThreads.reviewCommentsTruncated;
@@ -334,6 +335,7 @@ export function createVerificationWorkExecution({
       const refreshReviewVerdict = (
         degradation: readonly VerificationDegradationReason[],
         resolutionDeniedRootCommentIds?: readonly number[],
+        canPublish?: () => Promise<boolean>,
       ) =>
         refreshReviewVerdictAfterVerification({
           cfg,
@@ -343,33 +345,55 @@ export function createVerificationWorkExecution({
           resourceKey: item.resourceKey,
           headSha,
           leaseEpoch: env.leaseEpoch,
-          canPublish: async () => (await checkCompletionGate()) == null,
+          canPublish: canPublish ?? (async () => (await checkCompletionGate()) == null),
           degradation,
           ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
         });
 
       if (orderedThreads.length === 0) {
-        const terminal = await checkCompletionGate();
-        if (terminal) return terminal;
+        throwIfExecutionAborted(env.signal, { workItemId: item.id });
+        const clearTerminal = await clearVerificationFailureSignal(
+          {
+            pool,
+            workItemId: item.id,
+            resourceKey: item.resourceKey,
+            prSurface,
+            headSha,
+            leaseEpoch: env.leaseEpoch,
+            boss,
+            installationId: item.installationId,
+          },
+          checkCompletionGate,
+        );
+        if (clearTerminal) return clearTerminal;
+        throwIfExecutionAborted(env.signal, { workItemId: item.id });
+        let firstCanPublish = true;
+        let firstBlockedTerminal: DurableExecutionResult | undefined;
+        const refreshOutcome = await refreshReviewVerdict(
+          reviewCommentsTruncated ? ["objection_detection_incomplete"] : [],
+          undefined,
+          async () => {
+            const terminal = await checkCompletionGate();
+            if (firstCanPublish) {
+              firstCanPublish = false;
+              firstBlockedTerminal = terminal;
+            }
+            return terminal == null;
+          },
+        );
+        if (
+          refreshOutcome.kind === "skipped" &&
+          refreshOutcome.reason === "cannot_publish" &&
+          firstBlockedTerminal != null
+        ) {
+          return firstBlockedTerminal;
+        }
         logInfo("verification_short_circuit_no_open_findings", {
           type: "verification",
           workItemId: item.id,
           resourceKey: item.resourceKey,
           threadCount: threads.length,
         });
-        await clearVerificationFailureSignal({
-          pool,
-          workItemId: item.id,
-          resourceKey: item.resourceKey,
-          prSurface,
-          headSha,
-          leaseEpoch: env.leaseEpoch,
-          boss,
-          installationId: item.installationId,
-        });
-        await refreshReviewVerdict(
-          reviewCommentsTruncated ? ["objection_detection_incomplete"] : [],
-        );
         return {
           kind: "completed",
           completion: {

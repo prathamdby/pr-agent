@@ -183,6 +183,7 @@ export type ReviewRunTiming = {
 
 export type ReviewRunGate = {
   readonly check: () => Promise<ReviewRunGateResult>;
+  readonly checkCancellation?: () => Promise<ReviewRunGateResult>;
 };
 
 export type SpecialistRunPhase =

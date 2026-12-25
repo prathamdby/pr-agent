@@ -1487,7 +1487,11 @@ export async function runOrchestratedPrReview(
 
   const handleSpecialistOutcome = async (outcome: SpecialistOutcome) => {
     try {
-      if (await stopFromGateResult(await params.gate.check())) return;
+      const gate =
+        outcome.kind === "report" && params.gate.checkCancellation != null
+          ? await params.gate.checkCancellation()
+          : await params.gate.check();
+      if (await stopFromGateResult(gate)) return;
       await recordOutcome(outcome);
       if (outcome.kind !== "report") return;
       const lane = await judgmentPool.acquire();

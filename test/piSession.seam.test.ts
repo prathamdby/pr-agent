@@ -1164,7 +1164,9 @@ describe("description run tool budget", () => {
     const errors: Array<{ tool: string; text: string }> = [];
     const noArguments: ToolCall["arguments"] = {};
     let sends = 0;
+    const userPrompts: string[] = [];
     runAgentLoop.mockImplementation(async (prompts, context, config, emit, signal) => {
+      userPrompts.push(String(prompts[0]?.content ?? ""));
       const skipSubmit = ++sends === 1 && scenario === "a later nudge";
       const observe: LoopEventSink = async (event) => {
         if (event.type === "turn_end") {
@@ -1254,10 +1256,17 @@ describe("description run tool budget", () => {
       repo: "r",
       prNumber: 1,
       headSha: "a".repeat(40),
-      workspace: mockLocalPrWorkspace(),
+      workspace: mockLocalPrWorkspace("/tmp/pr-agent", {
+        changedFiles: [{ path: "src/widget.ts", status: "modified" }],
+        stats: { truncated: false, totalChanges: 4, fileCount: 1 },
+      }),
     });
 
     expect(result.published).toBe(true);
+    expect(userPrompts[0]).toContain("Source: changed_files\nmodified src/widget.ts");
+    expect(userPrompts[0]).toContain(
+      "- Changed-file seed: complete (1 listed). Do not call `listChangedFiles`.",
+    );
     expect(controls.events.filter((event) => event.kind === "updatePullRequest")).toHaveLength(1);
     expect(actions).toEqual(expected);
     expect(sends).toBe(scenario === "a later nudge" ? 2 : 1);

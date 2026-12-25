@@ -10,6 +10,7 @@ import type {
   AcceptedPlacement,
   FindingLedger,
   ReviewCoverage,
+  ReviewRunGateResult,
   SpecialistId,
   SpecialistOutcome,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
@@ -2444,6 +2445,113 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.publishOrder).toEqual(["summary"]);
     expect(testState.ledger?.accepted ?? []).toEqual([]);
     expect([...testState.signals.values()].every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it("uses the cancellation gate for report outcomes but keeps the full send gate", async () => {
+    let checkCalls = 0;
+    let cancellationCalls = 0;
+    const gate = {
+      check: async (): Promise<ReviewRunGateResult> => {
+        checkCalls += 1;
+        return { kind: "continue" };
+      },
+      checkCancellation: async (): Promise<ReviewRunGateResult> => {
+        cancellationCalls += 1;
+        return { kind: "continue" };
+      },
+    };
+    const run = runOrchestratedPrReview({ ...params(), gate });
+    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
+      testState.outcomes.get(specialist)?.resolve(report(specialist));
+    }
+
+    await expect(run).resolves.toMatchObject({ published: true });
+    expect(checkCalls).toBe(6);
+    expect(cancellationCalls).toBe(4);
+  });
+
+  it("keeps the full gate for empty and error outcomes", async () => {
+    let checkCalls = 0;
+    let cancellationCalls = 0;
+    const gate = {
+      check: async (): Promise<ReviewRunGateResult> => {
+        checkCalls += 1;
+        return { kind: "continue" };
+      },
+      checkCancellation: async (): Promise<ReviewRunGateResult> => {
+        cancellationCalls += 1;
+        return { kind: "continue" };
+      },
+    };
+    const run = runOrchestratedPrReview({ ...params(), gate });
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(failed("security"));
+    testState.outcomes.get("quality")?.resolve(empty("quality"));
+    testState.outcomes.get("tests")?.resolve(empty("tests"));
+
+    await expect(run).resolves.toMatchObject({ published: true });
+    expect(checkCalls).toBe(6);
+    expect(cancellationCalls).toBe(1);
+  });
+
+  it("checks cancellation once when a report outcome has no judgment lane", async () => {
+    testState.createError = new Error("provider unavailable");
+    let checkCalls = 0;
+    let cancellationCalls = 0;
+    const gate = {
+      check: async (): Promise<ReviewRunGateResult> => {
+        checkCalls += 1;
+        return { kind: "continue" };
+      },
+      checkCancellation: async (): Promise<ReviewRunGateResult> => {
+        cancellationCalls += 1;
+        return { kind: "continue" };
+      },
+    };
+    const run = runOrchestratedPrReview({ ...params(), gate });
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    testState.outcomes.get("security")?.resolve(empty("security"));
+    testState.outcomes.get("quality")?.resolve(empty("quality"));
+    testState.outcomes.get("tests")?.resolve(empty("tests"));
+
+    await expect(run).resolves.toMatchObject({
+      published: true,
+      coverage: { kind: "partial", unjudged: ["correctness"] },
+    });
+    expect(checkCalls).toBe(3);
+    expect(cancellationCalls).toBe(1);
+  });
+
+  it("stops a report at the send gate when the head goes stale", async () => {
+    let checkCalls = 0;
+    let cancellationCalls = 0;
+    const gate = {
+      check: async (): Promise<ReviewRunGateResult> => {
+        checkCalls += 1;
+        return checkCalls === 1 ? { kind: "continue" } : { kind: "stop", reason: "stale_head" };
+      },
+      checkCancellation: async (): Promise<ReviewRunGateResult> => {
+        cancellationCalls += 1;
+        return { kind: "continue" };
+      },
+    };
+    const run = runOrchestratedPrReview({ ...params(), gate });
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    await vi.waitFor(() => expect(testState.sessionAborts).toBe(1));
+    testState.outcomes.get("security")?.resolve(empty("security"));
+    testState.outcomes.get("quality")?.resolve(empty("quality"));
+    testState.outcomes.get("tests")?.resolve(empty("tests"));
+
+    await expect(run).resolves.toMatchObject({
+      published: false,
+      publishSuperseded: true,
+      stopReason: "stale_head",
+    });
+    expect(cancellationCalls).toBe(1);
+    expect(checkCalls).toBe(2);
+    expect(testState.judgmentPrompts).toEqual([]);
+    expect(testState.sentPrompts.some((prompt) => prompt.startsWith("Judge the "))).toBe(false);
+    expect(testState.publishOrder).toEqual([]);
   });
 
   it("registers the full orchestrator tool set once at session create", async () => {

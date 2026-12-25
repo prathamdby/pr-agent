@@ -173,6 +173,7 @@ import {
   verificationHeadFreshness,
 } from "../src/agentWork/verificationThreadLedger.ts";
 import { makeVerificationWorkItem } from "./helpers/agentWorkItems.ts";
+import { isPrActorLeaseHeld } from "../src/agentWork/prActorLease.ts";
 
 let runExecution: () => Promise<unknown>;
 function configureExecution(
@@ -345,6 +346,19 @@ function configureDefaultPrFiles() {
   durablePrSurfaceControls().setPushedCommits([
     { sha: "b".repeat(40), subject: "fix: guard user" },
   ]);
+}
+
+function completionGateCounts() {
+  return {
+    getHeadSha: durablePrSurfaceControls().events.filter((event) => event.kind === "getHeadSha")
+      .length,
+    shouldSkipWork: mocks.shouldSkipWork.mock.calls.length,
+    isPrActorLeaseHeld: vi.mocked(isPrActorLeaseHeld).mock.calls.length,
+  };
+}
+
+function logEvents(spy: { mock: { calls: readonly unknown[][] } }, name: string) {
+  return spy.mock.calls.filter((call) => call[0] === name);
 }
 
 describe("verificationHeadFreshness", () => {
@@ -823,6 +837,42 @@ describe("verification work definition", () => {
     ]);
   });
 
+  it("builds finding threads from the loaded snapshot without REST review lists", async () => {
+    seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    const metadataAt = "2026-01-01T12:00:00Z";
+    controls.setReviewComments(
+      (await surface.listReviewComments()).comments.map((comment) => ({
+        ...comment,
+        authorAssociation: comment.authorAssociation ?? "NONE",
+        authorType: comment.authorType ?? (comment.userId === 999 ? "Bot" : "User"),
+        createdAt: comment.createdAt ?? metadataAt,
+        updatedAt: comment.updatedAt ?? metadataAt,
+      })),
+    );
+    mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map([[10001, "review"]]));
+    let priorListCalls: string[] = [];
+    mocks.runVerification.mockImplementationOnce(async () => {
+      priorListCalls = controls.events
+        .filter(
+          (event) => event.kind === "listReviewComments" || event.kind === "listPullRequestReviews",
+        )
+        .map((event) => event.kind);
+      return { submitted: true, payload: { verdicts: [] } };
+    });
+    controls.events.length = 0;
+
+    await runExecution();
+
+    expect(priorListCalls).toEqual([]);
+    expect(mocks.runVerification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inventory: [expect.objectContaining({ rootCommentId: 1, lens: "review" })],
+      }),
+    );
+  });
+
   it("short-circuits quietly when there are no open findings", async () => {
     seedBotFindingThreads([]);
 
@@ -833,6 +883,33 @@ describe("verification work definition", () => {
     expect(mocks.publishVerification).not.toHaveBeenCalled();
     expect(mocks.publishVerificationFailure).not.toHaveBeenCalled();
     expect(mocks.clearVerificationFailureSignal).toHaveBeenCalledTimes(1);
+  });
+
+  it("short-circuits fresh without invoking the verification clear guard", async () => {
+    seedBotFindingThreads([]);
+    const infoSpy = vi.spyOn(evlog, "logInfo");
+    mocks.clearVerificationFailureSignal.mockImplementationOnce(
+      async (_params: unknown, beforeWrite?: () => Promise<unknown>) => {
+        expect(typeof beforeWrite).toBe("function");
+        return undefined;
+      },
+    );
+
+    const result = await runExecution();
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "verification", outcome: "published", inventoryNarrowed: false },
+    });
+    expect(mocks.clearVerificationFailureSignal).toHaveBeenCalledTimes(1);
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 2,
+      shouldSkipWork: 2,
+      isPrActorLeaseHeld: 2,
+    });
+    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_publish_skipped")).toHaveLength(0);
+    infoSpy.mockRestore();
   });
 
   it("short-circuits when all findings are already resolved with own receipts", async () => {
@@ -1866,6 +1943,196 @@ describe("verification work definition", () => {
       controls.events.filter((event) => event.kind === "listConversationComments"),
     ).toHaveLength(1);
     expect(mocks.publishVerificationFailure).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stale short-circuit terminal without invoking the clear guard", async () => {
+    seedBotFindingThreads([]);
+    const controls = durablePrSurfaceControls();
+    controls.setHeadSha("f".repeat(40));
+    const infoSpy = vi.spyOn(evlog, "logInfo");
+    mocks.clearVerificationFailureSignal.mockImplementationOnce(
+      async (_params: unknown, beforeWrite?: () => Promise<unknown>) => {
+        expect(typeof beforeWrite).toBe("function");
+        return undefined;
+      },
+    );
+
+    const result = await runExecution();
+
+    expect(result).toEqual(STALE_VERIFICATION_RESULT);
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 1,
+      shouldSkipWork: 1,
+      isPrActorLeaseHeld: 1,
+    });
+    expect(
+      controls.events.filter((event) => event.kind === "listConversationComments"),
+    ).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_publish_skipped")).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_publish_skipped")[0]?.[1]).toEqual(
+      expect.objectContaining({
+        reason: "stale_head",
+        boundHeadSha: "a".repeat(40),
+        latestHeadSha: "f".repeat(40),
+      }),
+    );
+    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(0);
+    infoSpy.mockRestore();
+  });
+
+  it("returns the stale terminal from an active clear guard without refreshing the verdict", async () => {
+    seedBotFindingThreads([]);
+    durablePrSurfaceControls().setHeadSha("f".repeat(40));
+    const infoSpy = vi.spyOn(evlog, "logInfo");
+    mocks.clearVerificationFailureSignal.mockImplementationOnce(
+      async (_params: unknown, beforeWrite?: () => Promise<unknown>) =>
+        (await beforeWrite?.()) ?? undefined,
+    );
+
+    const result = await runExecution();
+
+    expect(result).toEqual(STALE_VERIFICATION_RESULT);
+    expect(mocks.clearVerificationFailureSignal).toHaveBeenCalledTimes(1);
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 1,
+      shouldSkipWork: 1,
+      isPrActorLeaseHeld: 1,
+    });
+    expect(mocks.getActiveReviewWorkItem).not.toHaveBeenCalled();
+    expect(logEvents(infoSpy, "verification_publish_skipped")).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_publish_skipped")[0]?.[1]).toEqual(
+      expect.objectContaining({ reason: "stale_head" }),
+    );
+    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(0);
+    infoSpy.mockRestore();
+  });
+
+  it("returns completed without a completion when cancel skips the refreshed verdict", async () => {
+    seedBotFindingThreads([]);
+    mocks.shouldSkipWork.mockResolvedValue(true);
+    const infoSpy = vi.spyOn(evlog, "logInfo");
+
+    const result = await runExecution();
+
+    expect(result).toEqual({ kind: "completed" });
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 0,
+      shouldSkipWork: 1,
+      isPrActorLeaseHeld: 0,
+    });
+    expect(logEvents(infoSpy, "verification_publish_skipped")).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_publish_skipped")[0]?.[1]).toEqual(
+      expect.objectContaining({ reason: "cancel_or_superseded" }),
+    );
+    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(0);
+    infoSpy.mockRestore();
+  });
+
+  it("keeps the published short-circuit completion when only refresh's second gate sees a stale head", async () => {
+    seedBotFindingThreads([]);
+    const surface = fakeDurablePrSurface();
+    const controls = durablePrSurfaceControls();
+    const listThreads = surface.listInlineReviewThreads.bind(surface);
+    vi.spyOn(surface, "listInlineReviewThreads").mockImplementation(async () => {
+      const result = await listThreads();
+      if (controls.events.filter((entry) => entry.kind === "listInlineReviewThreads").length > 1) {
+        controls.setHeadSha("f".repeat(40));
+      }
+      return result;
+    });
+    const infoSpy = vi.spyOn(evlog, "logInfo");
+
+    const result = await runExecution();
+
+    expect(result).toMatchObject({
+      kind: "completed",
+      completion: { kind: "verification", outcome: "published", inventoryNarrowed: false },
+    });
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 2,
+      shouldSkipWork: 2,
+      isPrActorLeaseHeld: 2,
+    });
+    expect(logEvents(infoSpy, "verification_publish_skipped")).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_publish_skipped")[0]?.[1]).toEqual(
+      expect.objectContaining({ reason: "stale_head" }),
+    );
+    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(1);
+    infoSpy.mockRestore();
+  });
+
+  it("throws when verification is aborted before the short-circuit branch", async () => {
+    seedBotFindingThreads([]);
+    const controller = new AbortController();
+    controller.abort();
+    const workItem = item();
+    configureExecution(async (spec) =>
+      spec.execute(
+        workItem,
+        createDurableExecutionContext({
+          pool,
+          item: workItem,
+          prSurface: fakeDurablePrSurface(),
+          headSha: "a".repeat(40),
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: controller.signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    );
+
+    await expect(runExecution()).rejects.toMatchObject({
+      code: "agent_work.execution_aborted",
+    });
+    expect(mocks.clearVerificationFailureSignal).not.toHaveBeenCalled();
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 0,
+      shouldSkipWork: 0,
+      isPrActorLeaseHeld: 0,
+    });
+  });
+
+  it("throws when verification is aborted after the active clear guard passes", async () => {
+    seedBotFindingThreads([]);
+    const controller = new AbortController();
+    mocks.clearVerificationFailureSignal.mockImplementationOnce(
+      async (_params: unknown, beforeWrite?: () => Promise<unknown>) => {
+        await beforeWrite?.();
+        controller.abort();
+        return undefined;
+      },
+    );
+    const workItem = item();
+    configureExecution(async (spec) =>
+      spec.execute(
+        workItem,
+        createDurableExecutionContext({
+          pool,
+          item: workItem,
+          prSurface: fakeDurablePrSurface(),
+          headSha: "a".repeat(40),
+          leaseEpoch: 1,
+          job: makeDurableJobMetadata(),
+          beginAttempt: async () => mockWorkClaim(),
+          signal: controller.signal,
+          getClaim: () => undefined,
+          getEscalation: () => undefined,
+        }),
+      ),
+    );
+
+    await expect(runExecution()).rejects.toMatchObject({
+      code: "agent_work.execution_aborted",
+    });
+    expect(completionGateCounts()).toEqual({
+      getHeadSha: 1,
+      shouldSkipWork: 1,
+      isPrActorLeaseHeld: 1,
+    });
+    expect(mocks.getActiveReviewWorkItem).not.toHaveBeenCalled();
   });
 
   it("reads the finding summary from loaded conversation comments without relisting", async () => {

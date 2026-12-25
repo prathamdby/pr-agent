@@ -70,6 +70,7 @@ import {
 import {
   advancePrHeadCiRevisionForVerificationSignal,
   isEffectiveVerificationSignalTransition,
+  requestHeadCiProjection,
 } from "../src/agentWork/prHeadCiState.ts";
 import {
   operationIntentMarker,
@@ -218,6 +219,37 @@ function pool(detail?: unknown): Pool {
     query: vi.fn(async () => ({ rows: detail === undefined ? [] : [{ detail }] })),
     connect: vi.fn(async () => client),
   } as unknown as Pool;
+}
+
+function queryAwarePool(details: {
+  readonly threads?: unknown;
+  readonly verificationFailure?: unknown;
+}): Pool & { readonly queries: string[] } {
+  const queries: string[] = [];
+  const client = {
+    query: vi.fn(async (sql: string) => {
+      queries.push(sql);
+      return { rows: [] };
+    }),
+    release: vi.fn(),
+  };
+  const pool = {
+    query: vi.fn(async (sql: string, values?: unknown[]) => {
+      queries.push(sql);
+      if (sql.includes("FROM publish_records")) {
+        const detail =
+          values?.[2] === "verification_failure"
+            ? details.verificationFailure
+            : values?.[2] === "verification_thread_actions"
+              ? details.threads
+              : undefined;
+        return { rows: detail === undefined ? [] : [{ detail }] };
+      }
+      return { rows: [] };
+    }),
+    connect: vi.fn(async () => client),
+  };
+  return Object.assign(pool, { queries }) as unknown as Pool & { readonly queries: string[] };
 }
 
 function resolutionMap(
@@ -474,6 +506,180 @@ describe("publishVerification", () => {
     const result = await publishVerification(params);
     expect(result.degradation).toContain("thread_resolution_denied");
     expect(controls.replies).toHaveLength(1);
+  });
+
+  it("stops calling resolve after GitHub denies thread resolution for the job", async () => {
+    const manyThreads = Array.from({ length: 10 }, (_, index) => ({
+      ...thread,
+      rootCommentId: index + 1,
+      findingId: legacyFindingId(`PRRT_${index + 1}`),
+      line: index + 1,
+    }));
+    const params = baseParams({
+      inventory: manyThreads,
+      resolutionByRootCommentId: resolutionMap(
+        manyThreads.map((entry) => [
+          entry.rootCommentId,
+          { threadNodeId: `PRRT_${entry.rootCommentId}`, isResolved: false },
+        ]),
+      ),
+      payload: {
+        verdicts: manyThreads.map((entry) => ({
+          verdict: "fixed" as const,
+          threadRootCommentId: entry.rootCommentId,
+          commitSha: "abcdef1",
+          evidence: "fixed",
+        })),
+      },
+    });
+    const resolve = vi.spyOn(params.prSurface, "resolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(resolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
+    expect(controls.events.filter((event) => event.kind === "getReviewThread")).toHaveLength(10);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toEqual(
+      manyThreads.map((entry) => entry.rootCommentId),
+    );
+    expect(recordPublishStep).toHaveBeenCalled();
+  });
+
+  it("resolves every thread when GitHub accepts thread resolution", async () => {
+    const manyThreads = Array.from({ length: 10 }, (_, index) => ({
+      ...thread,
+      rootCommentId: index + 1,
+      findingId: legacyFindingId(`PRRT_${index + 1}`),
+      line: index + 1,
+    }));
+    const params = baseParams({
+      inventory: manyThreads,
+      resolutionByRootCommentId: resolutionMap(
+        manyThreads.map((entry) => [
+          entry.rootCommentId,
+          { threadNodeId: `PRRT_${entry.rootCommentId}`, isResolved: false },
+        ]),
+      ),
+      payload: {
+        verdicts: manyThreads.map((entry) => ({
+          verdict: "fixed" as const,
+          threadRootCommentId: entry.rootCommentId,
+          commitSha: "abcdef1",
+          evidence: "fixed",
+        })),
+      },
+    });
+    const result = await publishVerification(params);
+    expect(resolveThreadIds(controls)).toEqual(
+      manyThreads.map((entry) => `PRRT_${entry.rootCommentId}`),
+    );
+    expect(result.degradation).not.toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toBeUndefined();
+  });
+
+  it("skips later unresolves after a denial without blocking resolve", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread, thirdThread],
+      resolutionByRootCommentId: resolutionMap([
+        [1, { threadNodeId: "PRRT_1", isResolved: true }],
+        [2, { threadNodeId: "PRRT_2", isResolved: true }],
+        [3, { threadNodeId: "PRRT_3", isResolved: false }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" },
+          { verdict: "skipped", threadRootCommentId: 2, reason: "still reproduces" },
+          { verdict: "fixed", threadRootCommentId: 3, commitSha: "abcdef1", evidence: "fixed" },
+        ],
+      },
+      changedFilePaths: ["src/app.ts", "src/other.ts"],
+    });
+    const unresolve = vi.spyOn(params.prSurface, "unresolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(unresolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
+    expect(resolveThreadIds(controls)).toEqual(["PRRT_3"]);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toBeUndefined();
+  });
+
+  it("skips later resolves after a denial without blocking unresolve", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread, thirdThread],
+      resolutionByRootCommentId: resolutionMap([
+        [1, { threadNodeId: "PRRT_1", isResolved: false }],
+        [2, { threadNodeId: "PRRT_2", isResolved: false }],
+        [3, { threadNodeId: "PRRT_3", isResolved: true }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "fixed", threadRootCommentId: 1, commitSha: "abcdef1", evidence: "fixed" },
+          { verdict: "fixed", threadRootCommentId: 2, commitSha: "abcdef1", evidence: "fixed" },
+          { verdict: "skipped", threadRootCommentId: 3, reason: "still reproduces" },
+        ],
+      },
+      changedFilePaths: ["src/app.ts", "src/other.ts"],
+    });
+    const resolve = vi.spyOn(params.prSurface, "resolveInlineReviewThread").mockRejectedValue(
+      new AppError({
+        domain: "github",
+        kind: "review_thread_resolution_denied",
+        message: "Denied",
+        context: { threadNodeId: "PRRT_1", mutationAccepted: false },
+      }),
+    );
+    const result = await publishVerification(params);
+    expect(resolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
+    expect(
+      controls.events.flatMap((event) =>
+        event.kind === "unresolveInlineReviewThread" ? [event.threadId] : [],
+      ),
+    ).toEqual(["PRRT_3"]);
+    expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toEqual([1, 2]);
+  });
+
+  it("defers a transient unresolve error while skipping later unresolves after a denial", async () => {
+    const params = baseParams({
+      inventory: [thread, secondThread, thirdThread],
+      resolutionByRootCommentId: resolutionMap([
+        [1, { threadNodeId: "PRRT_1", isResolved: true }],
+        [2, { threadNodeId: "PRRT_2", isResolved: true }],
+        [3, { threadNodeId: "PRRT_3", isResolved: true }],
+      ]),
+      payload: {
+        verdicts: [
+          { verdict: "skipped", threadRootCommentId: 1, reason: "still reproduces" },
+          { verdict: "skipped", threadRootCommentId: 2, reason: "still reproduces" },
+          { verdict: "skipped", threadRootCommentId: 3, reason: "still reproduces" },
+        ],
+      },
+    });
+    const transientError = new Error("GitHub 502 during unresolve");
+    const denial = new AppError({
+      domain: "github",
+      kind: "review_thread_resolution_denied",
+      message: "Denied",
+      context: { threadNodeId: "PRRT_2", mutationAccepted: false },
+    });
+    const unresolve = vi
+      .spyOn(params.prSurface, "unresolveInlineReviewThread")
+      .mockRejectedValueOnce(transientError)
+      .mockRejectedValueOnce(denial);
+    await expect(publishVerification(params)).rejects.toBe(transientError);
+    expect(unresolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1", "PRRT_2"]);
+    expect(recordPublishStep).toHaveBeenCalled();
   });
 
   it("publishes remaining threads before rethrowing a transient unresolve error for retry", async () => {
@@ -1827,6 +2033,264 @@ describe("publishVerificationFailure", () => {
         detail: { threads: {} },
       }),
     );
+  });
+
+  it("skips the clear write when no ledger signal and no prior detail exist", async () => {
+    const nextHead = "e".repeat(40);
+    const db = queryAwarePool({});
+    const guard = vi.fn(async () => undefined);
+    const params = baseParams({ inventory: [thread], payload: { verdicts: [] } });
+
+    await clearVerificationFailureSignal(
+      {
+        pool: db,
+        workItemId: params.workItemId,
+        resourceKey: params.resourceKey,
+        prSurface: params.prSurface,
+        headSha: nextHead,
+        leaseEpoch: 1,
+        boss: {} as import("pg-boss").PgBoss,
+        installationId: 1,
+      },
+      guard,
+    );
+
+    expect(guard).not.toHaveBeenCalled();
+    expect(db.queries).toHaveLength(2);
+    expect(db.queries.every((sql) => sql.includes("FROM publish_records"))).toBe(true);
+    expect(db.connect).not.toHaveBeenCalled();
+    expect(recordPublishStep).not.toHaveBeenCalled();
+    expect(advancePrHeadCiRevisionForVerificationSignal).not.toHaveBeenCalled();
+    expect(requestHeadCiProjection).not.toHaveBeenCalled();
+    expect(conversationEdits()).toHaveLength(0);
+  });
+
+  it("clears when a ledger failure signal exists even if the prior detail is inactive", async () => {
+    const nextHead = "f".repeat(40);
+    const params = baseParams({
+      inventory: [thread],
+      payload: { verdicts: [] },
+      pool: queryAwarePool({
+        threads: { failureSignal: { headSha: HEAD_SHA, commentId: 88, surface: "ci_cell" } },
+        verificationFailure: { headSha: HEAD_SHA, active: false },
+      }),
+    });
+    controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      injectVerificationFailureIntoCiCell(
+        reviewSummaryBody({ withCiCell: true }),
+        renderVerificationFailureBlock(),
+      ),
+      88,
+    );
+
+    await clearVerificationFailureSignal({
+      pool: params.pool,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+    expect(advancePrHeadCiRevisionForVerificationSignal).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ headSha: nextHead, effective: false }),
+    );
+    expect(requestHeadCiProjection).toHaveBeenCalled();
+    expect(conversationEdits()).toHaveLength(1);
+    expect(conversationEdits()[0]?.body).not.toContain(VERIFICATION_FAILURE_TEXT);
+  });
+
+  it("clears when the prior detail is active without a ledger signal", async () => {
+    const nextHead = "1".repeat(40);
+    const params = baseParams({
+      inventory: [thread],
+      payload: { verdicts: [] },
+      pool: queryAwarePool({
+        verificationFailure: { headSha: nextHead, active: true },
+      }),
+    });
+
+    await clearVerificationFailureSignal({
+      pool: params.pool,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+    expect(advancePrHeadCiRevisionForVerificationSignal).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ headSha: nextHead, effective: false }),
+    );
+    expect(requestHeadCiProjection).toHaveBeenCalled();
+    expect(conversationEdits()).toHaveLength(0);
+  });
+
+  it("clears when the prior detail is active on another head", async () => {
+    const nextHead = "3".repeat(40);
+    const activeHead = "4".repeat(40);
+    const params = baseParams({
+      inventory: [thread],
+      payload: { verdicts: [] },
+      pool: queryAwarePool({
+        verificationFailure: { headSha: activeHead, active: true },
+      }),
+    });
+
+    await clearVerificationFailureSignal({
+      pool: params.pool,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+  });
+
+  it.each([
+    {
+      label: "a ledger failure signal",
+      headSha: "5".repeat(40),
+      details: {
+        threads: { failureSignal: { headSha: HEAD_SHA, commentId: 88, surface: "ci_cell" } },
+        verificationFailure: { headSha: HEAD_SHA, active: false },
+      },
+      seedFailureBlock: true,
+      expectedQueries: 1,
+    },
+    {
+      label: "an active prior detail on the current head",
+      headSha: "6".repeat(40),
+      details: { verificationFailure: { headSha: "6".repeat(40), active: true } },
+      seedFailureBlock: false,
+      expectedQueries: 2,
+    },
+    {
+      label: "an active prior detail on another head",
+      headSha: "7".repeat(40),
+      details: { verificationFailure: { headSha: "8".repeat(40), active: true } },
+      seedFailureBlock: false,
+      expectedQueries: 2,
+    },
+  ] as const)(
+    "returns the beforeWrite terminal without clearing for $label",
+    async ({ headSha, details, seedFailureBlock, expectedQueries }) => {
+      const terminal = { kind: "completed" as const };
+      const guard = vi.fn(async () => terminal);
+      const db = queryAwarePool(details);
+      const params = baseParams({ inventory: [thread], payload: { verdicts: [] }, pool: db });
+      if (seedFailureBlock) {
+        controls.setProgressComment(
+          REVIEW_SUMMARY_SENTINEL,
+          injectVerificationFailureIntoCiCell(
+            reviewSummaryBody({ withCiCell: true }),
+            renderVerificationFailureBlock(),
+          ),
+          88,
+        );
+      }
+
+      const result = await clearVerificationFailureSignal(
+        {
+          pool: db,
+          workItemId: params.workItemId,
+          resourceKey: params.resourceKey,
+          prSurface: params.prSurface,
+          headSha,
+          leaseEpoch: 1,
+          boss: {} as import("pg-boss").PgBoss,
+          installationId: 1,
+        },
+        guard,
+      );
+
+      expect(result).toBe(terminal);
+      expect(guard).toHaveBeenCalledTimes(1);
+      expect(db.queries).toHaveLength(expectedQueries);
+      expect(db.queries.every((sql) => sql.includes("FROM publish_records"))).toBe(true);
+      expect(db.connect).not.toHaveBeenCalled();
+      expect(recordPublishStep).not.toHaveBeenCalled();
+      expect(advancePrHeadCiRevisionForVerificationSignal).not.toHaveBeenCalled();
+      expect(requestHeadCiProjection).not.toHaveBeenCalled();
+      expect(conversationEdits()).toHaveLength(0);
+      if (seedFailureBlock) {
+        expect(controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body).toContain(
+          VERIFICATION_FAILURE_TEXT,
+        );
+      }
+    },
+  );
+
+  it("clears after the beforeWrite guard passes for an active prior detail", async () => {
+    const nextHead = "9".repeat(40);
+    const activeHead = "a".repeat(40);
+    const db = queryAwarePool({
+      verificationFailure: { headSha: activeHead, active: true },
+    });
+    const params = baseParams({ inventory: [thread], payload: { verdicts: [] }, pool: db });
+    let writesAtGuard = -1;
+    const guard = vi.fn(async () => {
+      writesAtGuard = recordPublishStep.mock.calls.length;
+      return undefined;
+    });
+
+    const result = await clearVerificationFailureSignal(
+      {
+        pool: db,
+        workItemId: params.workItemId,
+        resourceKey: params.resourceKey,
+        prSurface: params.prSurface,
+        headSha: nextHead,
+        leaseEpoch: 1,
+        boss: {} as import("pg-boss").PgBoss,
+        installationId: 1,
+      },
+      guard,
+    );
+
+    expect(result).toBeUndefined();
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(writesAtGuard).toBe(0);
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+    expect(advancePrHeadCiRevisionForVerificationSignal).toHaveBeenCalled();
+    expect(requestHeadCiProjection).toHaveBeenCalled();
   });
 
   it("records again on a second failure and still does not edit", async () => {

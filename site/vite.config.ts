@@ -17,6 +17,8 @@ import { readPreparedRevisionDates, resolveRevisionDates } from "./scripts/revis
 
 const DEFERRED_SECTION =
   /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.tsx?$/;
+const DEFERRED_SECTION_DEPENDENCY =
+  /\/(components\/(brand-logos|code-block|github-output\/(triage-report|description-block|ask-reply)|provider-logos-deferred)|lib\/content)\.tsx?$/;
 
 function collapseClientSharedChunks(): PluginOption {
   return {
@@ -39,7 +41,8 @@ function collapseClientSharedChunks(): PluginOption {
           !/\.css($|\?)/.test(id) &&
           !id.includes("entry-client") &&
           !id.includes("lib/analytics") &&
-          !DEFERRED_SECTION.test(id),
+          !DEFERRED_SECTION.test(id) &&
+          !DEFERRED_SECTION_DEPENDENCY.test(id),
       };
       const applySplit = (item: Exclude<typeof output, readonly unknown[] | undefined>) => {
         const splitting = item.codeSplitting;

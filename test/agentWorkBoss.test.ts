@@ -166,6 +166,12 @@ describe("bossConstructorOptions", () => {
       schedule: true,
       supervise: true,
       max: 8,
+      flowIntervalSeconds: 3600,
+      bamIntervalSeconds: 600,
+      queueCacheIntervalSeconds: 300,
+      cronWorkerIntervalSeconds: 45,
+      cronMonitorIntervalSeconds: 45,
+      notifyHeartbeatIntervalMs: 60_000,
     });
   });
 
@@ -178,6 +184,12 @@ describe("bossConstructorOptions", () => {
       schedule: false,
       supervise: false,
       max: 4,
+      flowIntervalSeconds: 3600,
+      bamIntervalSeconds: 600,
+      queueCacheIntervalSeconds: 300,
+      cronWorkerIntervalSeconds: 45,
+      cronMonitorIntervalSeconds: 45,
+      notifyHeartbeatIntervalMs: 60_000,
     });
   });
 });

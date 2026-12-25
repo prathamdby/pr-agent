@@ -79,6 +79,7 @@ import {
 import { AppError, isAppError } from "../../errors/appError.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import type { VerificationDegradationReason } from "../../agentWork/verificationThreadLedger.ts";
+import type { DurableExecutionResult } from "../../agentWork/durableJob.ts";
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
 
 type PublishVerificationParams = {
@@ -933,18 +934,37 @@ async function postObjectionAnswers(params: {
   };
 }
 
+type ThreadMutationDenialState = {
+  denied: boolean;
+  message?: string;
+};
+
 async function resolveThreadOrDegrade(params: {
   readonly prSurface: PrSurface;
   readonly workItemId: string;
   readonly resourceKey: string;
   readonly rootCommentId: number;
   readonly threadNodeId: string;
+  readonly jobDenial: ThreadMutationDenialState;
 }): Promise<boolean> {
+  if (params.jobDenial.denied) {
+    logWarn("verification_thread_resolution_denied_degraded", {
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      rootCommentId: params.rootCommentId,
+      threadNodeId: params.threadNodeId,
+      action: params.jobDenial.message,
+      skippedAfterDenial: true,
+    });
+    return true;
+  }
   try {
     await params.prSurface.resolveInlineReviewThread(params.threadNodeId);
     return false;
   } catch (error) {
     if (isAppError(error) && error.code === "github.review_thread_resolution_denied") {
+      params.jobDenial.denied = true;
+      params.jobDenial.message = error.message;
       logWarn("verification_thread_resolution_denied_degraded", {
         workItemId: params.workItemId,
         resourceKey: params.resourceKey,
@@ -963,6 +983,8 @@ export async function publishVerification(
 ): Promise<VerificationPublishResult> {
   const degradation = new Set<VerificationDegradationReason>();
   const resolutionDeniedRootCommentIds = new Set<number>();
+  const resolveJobDenial: ThreadMutationDenialState = { denied: false };
+  const unresolveJobDenial: ThreadMutationDenialState = { denied: false };
   let deferredRetryError: unknown = undefined;
   if (params.changedFilePathsTruncated === true) degradation.add("compare_files_truncated");
   let ledger = await loadVerificationThreadLedger(params.pool, {
@@ -1033,6 +1055,7 @@ export async function publishVerification(
               resourceKey: params.resourceKey,
               rootCommentId: verdict.threadRootCommentId,
               threadNodeId: resolution.threadNodeId,
+              jobDenial: resolveJobDenial,
             }))
           ) {
             resolutionState.denied = true;
@@ -1169,20 +1192,34 @@ export async function publishVerification(
           );
           let unresolveError: unknown = undefined;
           if (externallyResolved) {
-            try {
-              await params.prSurface.unresolveInlineReviewThread(resolution.threadNodeId);
-            } catch (error) {
-              if (isAppError(error) && error.code === "github.review_thread_resolution_denied") {
-                unresolveState.denied = true;
-                logWarn("verification_thread_unresolve_denied_degraded", {
-                  workItemId: params.workItemId,
-                  resourceKey: params.resourceKey,
-                  rootCommentId: verdict.threadRootCommentId,
-                  threadNodeId: resolution.threadNodeId,
-                  action: error.message,
-                });
-              } else {
-                unresolveError = error;
+            if (unresolveJobDenial.denied) {
+              unresolveState.denied = true;
+              logWarn("verification_thread_unresolve_denied_degraded", {
+                workItemId: params.workItemId,
+                resourceKey: params.resourceKey,
+                rootCommentId: verdict.threadRootCommentId,
+                threadNodeId: resolution.threadNodeId,
+                action: unresolveJobDenial.message,
+                skippedAfterDenial: true,
+              });
+            } else {
+              try {
+                await params.prSurface.unresolveInlineReviewThread(resolution.threadNodeId);
+              } catch (error) {
+                if (isAppError(error) && error.code === "github.review_thread_resolution_denied") {
+                  unresolveState.denied = true;
+                  unresolveJobDenial.denied = true;
+                  unresolveJobDenial.message = error.message;
+                  logWarn("verification_thread_unresolve_denied_degraded", {
+                    workItemId: params.workItemId,
+                    resourceKey: params.resourceKey,
+                    rootCommentId: verdict.threadRootCommentId,
+                    threadNodeId: resolution.threadNodeId,
+                    action: error.message,
+                  });
+                } else {
+                  unresolveError = error;
+                }
               }
             }
           }
@@ -1288,6 +1325,7 @@ export async function publishVerification(
                   resourceKey: params.resourceKey,
                   rootCommentId: verdict.threadRootCommentId,
                   threadNodeId: resolution.threadNodeId,
+                  jobDenial: resolveJobDenial,
                 }))
               ) {
                 dismissedResolutionState.denied = true;
@@ -1415,10 +1453,14 @@ function priorFromDetail(detail: Record<string, unknown> | null): VerificationSi
   };
 }
 
-async function writeVerificationSignal(params: PublishVerificationFailureParams, active: boolean) {
+function assertPositiveInstallationId(params: PublishVerificationFailureParams) {
   if (params.installationId <= 0) {
     throw new Error("verification failure projection requires a positive installationId");
   }
+}
+
+async function writeVerificationSignal(params: PublishVerificationFailureParams, active: boolean) {
+  assertPositiveInstallationId(params);
   const client = await params.pool.connect();
   try {
     await client.query("BEGIN");
@@ -1515,12 +1557,28 @@ async function stripStoredVerificationFailure(
   }
 }
 
-export async function clearVerificationFailureSignal(params: PublishVerificationFailureParams) {
-  await writeVerificationSignal(params, false);
+export async function clearVerificationFailureSignal(
+  params: PublishVerificationFailureParams,
+  beforeWrite?: () => Promise<DurableExecutionResult | undefined>,
+): Promise<DurableExecutionResult | undefined> {
+  assertPositiveInstallationId(params);
   const ledger = await loadVerificationThreadLedger(params.pool, {
     resourceKey: params.resourceKey,
   });
-  if (ledger.failureSignal == null) return;
+  if (ledger.failureSignal == null) {
+    const priorDetail = await createPublishContext(params.pool, {
+      resourceKey: params.resourceKey,
+      reviewLens: VERIFICATION_PUBLISH_LENS,
+    }).latest("verification_failure");
+    if (priorFromDetail(priorDetail)?.active !== true) return undefined;
+  }
+  if (beforeWrite != null) {
+    const terminal = await beforeWrite();
+    if (terminal != null) return terminal;
+  }
+  await writeVerificationSignal(params, false);
+  if (ledger.failureSignal == null) return undefined;
   await stripStoredVerificationFailure(params, ledger.failureSignal.commentId);
   await persistLedger(params, clearVerificationFailureSignalFromLedger(ledger));
+  return undefined;
 }

@@ -83,11 +83,12 @@ import { errorMessage } from "../../errors/appError.ts";
 import {
   loadGithubCapabilityObservation,
   loadGithubCiSourceAvailability,
-  recordGithubCiSourceRead,
+  recordGithubCiSourceReads,
   recordGithubCapabilityDenial,
   saveGithubCapabilityObservation,
   nextGithubCapabilityObservationGeneration,
   type GithubCiSourceAvailability,
+  type GithubCiSourceRead,
 } from "../installationSurface.ts";
 import {
   capabilityObservationUnconfirmed,
@@ -713,6 +714,33 @@ function retryDelaySeconds(nextAttempt: number): number {
   );
 }
 
+async function finishNoPrHead(params: {
+  readonly pool: Pool;
+  readonly data: CiProjectionJobData;
+  readonly row: PrHeadCiStateRow | null;
+}): Promise<void> {
+  logDebug("ci_projection_no_prs", {
+    owner: params.data.owner,
+    repo: params.data.repo,
+    headSha: params.data.headSha,
+    version: params.row?.version ?? null,
+  });
+  if (params.row?.projectionRepairPending) {
+    logWarn("ci_projection_repair_unreachable", {
+      owner: params.data.owner,
+      repo: params.data.repo,
+      headSha: params.data.headSha,
+      reason: "no_prs",
+    });
+    await clearProjectionRepairPending(
+      params.pool,
+      params.data.owner,
+      params.data.repo,
+      params.data.headSha,
+    );
+  }
+}
+
 async function scheduleCiProjectionRetry(params: {
   readonly pool: Pool;
   readonly boss: PgBoss;
@@ -831,20 +859,32 @@ async function applyGithubCiListingIfNeeded(params: {
     listedRow = refreshed.row;
   }
   if (params.availability == null) return { row: listedRow, retryNeeded: false };
+  const reads: GithubCiSourceRead[] = [];
   for (const source of ["checks", "statuses"] as const) {
     const detail = snapshot.sources?.[source];
-    await recordGithubCiSourceRead(params.pool, {
+    const access =
+      detail?.access ?? (params.availability[source].access === "denied" ? "denied" : "available");
+    const complete =
+      detail?.complete ??
+      (source === "checks"
+        ? snapshot.checkRunsComplete !== false
+        : snapshot.legacyStatusesComplete !== false);
+    const listingRequired = !(access === "available" && complete);
+    const state = params.availability[source];
+    if (
+      access === "unknown" ||
+      (access === "available" && !complete) ||
+      state.access !== access ||
+      state.listingRequired !== listingRequired
+    ) {
+      reads.push({ source, access, complete });
+    }
+  }
+  if (reads.length > 0) {
+    await recordGithubCiSourceReads(params.pool, {
       ...params.data,
-      source,
       generation: params.availability.generation,
-      access:
-        detail?.access ??
-        (params.availability[source].access === "denied" ? "denied" : "available"),
-      complete:
-        detail?.complete ??
-        (source === "checks"
-          ? snapshot.checkRunsComplete !== false
-          : snapshot.legacyStatusesComplete !== false),
+      reads,
     });
   }
   const availability = await loadGithubCiSourceAvailability(params.pool, params.data);
@@ -988,6 +1028,10 @@ export async function executeCiProjectionJob(
   if (discovered.length > 0 && (row == null || discovered.some((n) => !storedSet.has(n)))) {
     await storePrNumbersForHead(pool, data.owner, data.repo, data.headSha, discovered);
   }
+  if (prNumbers.length === 0 && row?.seededAt == null) {
+    await finishNoPrHead({ pool, data, row });
+    return;
+  }
   if (observation != null) {
     scopedAvailability = await loadGithubCiSourceAvailability(pool, data);
     row = await loadPrHeadCiState(pool, data.owner, data.repo, data.headSha);
@@ -1063,21 +1107,7 @@ export async function executeCiProjectionJob(
       });
       return;
     }
-    logDebug("ci_projection_no_prs", {
-      owner: data.owner,
-      repo: data.repo,
-      headSha: data.headSha,
-      version: row.version,
-    });
-    if (row.projectionRepairPending) {
-      logWarn("ci_projection_repair_unreachable", {
-        owner: data.owner,
-        repo: data.repo,
-        headSha: data.headSha,
-        reason: "no_prs",
-      });
-      await clearProjectionRepairPending(pool, data.owner, data.repo, data.headSha);
-    }
+    await finishNoPrHead({ pool, data, row });
     return;
   }
 

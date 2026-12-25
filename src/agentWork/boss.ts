@@ -137,6 +137,12 @@ export function bossConstructorOptions(cfg: BossConfig): ConstructorOptions {
     schedule: workerOwnsMaintenance,
     supervise: workerOwnsMaintenance,
     useListenNotify: workerOwnsMaintenance,
+    flowIntervalSeconds: 3600,
+    bamIntervalSeconds: 600,
+    queueCacheIntervalSeconds: 300,
+    cronWorkerIntervalSeconds: 45,
+    cronMonitorIntervalSeconds: 45,
+    notifyHeartbeatIntervalMs: 60_000,
   };
 }
 

@@ -1,3 +1,4 @@
+import type { QueueResult } from "pg-boss";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   collectQueueDiagnostics,
@@ -9,6 +10,28 @@ import {
 } from "../src/agentWork/workerHealth.ts";
 import { REVIEW_QUEUE } from "../src/settings/index.ts";
 import * as evlog from "../src/evlog.ts";
+
+function queueRow(queue: string, counts: Partial<QueueResult> = {}): QueueResult {
+  return {
+    name: queue,
+    deferredCount: 0,
+    queuedCount: 0,
+    readyCount: 0,
+    activeCount: 0,
+    failedCount: 0,
+    totalCount: 0,
+    completedDelta: 0,
+    failedDelta: 0,
+    createdDelta: 0,
+    deltaSeconds: null,
+    deltaOn: null,
+    table: "job_common",
+    createdOn: new Date(0),
+    updatedOn: new Date(0),
+    singletonsActive: null,
+    ...counts,
+  };
+}
 
 describe("evaluateWorkerReadiness", () => {
   it("is ready when consumers are registered and dependencies respond", () => {
@@ -103,26 +126,23 @@ describe("collectQueueDiagnostics", () => {
 
   it("reports depth, DLQ totals, and oldest running work item", async () => {
     const now = new Date("2026-07-26T12:00:00.000Z");
-    const getQueueStats = vi.fn(async (queue: string) => [
-      {
-        name: queue,
-        deferredCount: 1,
-        queuedCount: 2,
-        readyCount: 2,
-        activeCount: 3,
-        failedCount: 0,
-        totalCount: 5,
-        completedDelta: null,
-        failedDelta: null,
-        createdDelta: null,
-        deltaSeconds: null,
-        deltaOn: null,
-        capturedOn: now,
-      },
-    ]);
+    const getQueueStats = vi.fn(async () => []);
+    const getQueues = vi.fn(async (queues: string[] = []) =>
+      queues.map((queue) =>
+        queueRow(queue, {
+          deferredCount: 1,
+          queuedCount: 2,
+          readyCount: 2,
+          activeCount: 3,
+          failedCount: 0,
+          totalCount: 5,
+        }),
+      ),
+    );
     const pool = {
       query: vi
         .fn()
+        .mockResolvedValueOnce({ rows: [] })
         .mockResolvedValueOnce({ rows: [{ age_ms: "45000" }] })
         .mockResolvedValueOnce({ rows: [] })
         .mockResolvedValueOnce({ rows: [] })
@@ -131,13 +151,16 @@ describe("collectQueueDiagnostics", () => {
     const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
 
     const report = await collectQueueDiagnostics({
-      boss: { getQueueStats },
+      boss: { getQueueStats, getQueues },
       pool,
       now,
       diagnosticQueues: [REVIEW_QUEUE],
       dlqQueues: ["agent-work-review-dead"],
     });
 
+    expect(getQueues).toHaveBeenCalledTimes(1);
+    expect(getQueues).toHaveBeenCalledWith([REVIEW_QUEUE, "agent-work-review-dead"]);
+    expect(getQueueStats).not.toHaveBeenCalled();
     expect(report.queues).toEqual([
       {
         queue: REVIEW_QUEUE,
@@ -166,6 +189,162 @@ describe("collectQueueDiagnostics", () => {
     expect(report.at).toBe(now.toISOString());
   });
 
+  it("batches diagnostic and dead-letter lanes without duplicating shared names", async () => {
+    const now = new Date("2026-07-26T12:00:00.000Z");
+    const getQueueStats = vi.fn(async () => []);
+    const getQueues = vi.fn(async () => [
+      queueRow("agent-work-ack-dead", { queuedCount: 4, totalCount: 6 }),
+      queueRow(REVIEW_QUEUE, { deferredCount: 2, queuedCount: 5, activeCount: 1, totalCount: 8 }),
+      queueRow("agent-work-ask-dead", { queuedCount: 0, totalCount: 1 }),
+    ]);
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+    } as unknown as Pick<import("pg").Pool, "query">;
+
+    const report = await collectQueueDiagnostics({
+      boss: { getQueueStats, getQueues },
+      pool,
+      now,
+      diagnosticQueues: [REVIEW_QUEUE, "agent-work-ack-dead"],
+      dlqQueues: ["agent-work-ack-dead", "agent-work-ask-dead"],
+    });
+
+    expect(getQueues).toHaveBeenCalledTimes(1);
+    expect(getQueues).toHaveBeenCalledWith([
+      REVIEW_QUEUE,
+      "agent-work-ack-dead",
+      "agent-work-ask-dead",
+    ]);
+    expect(getQueueStats).not.toHaveBeenCalled();
+    expect(report.queues).toEqual([
+      { queue: REVIEW_QUEUE, queued: 5, active: 1, total: 8, deferred: 2, failed: 0 },
+      { queue: "agent-work-ack-dead", queued: 4, active: 0, total: 6, deferred: 0, failed: 0 },
+    ]);
+    expect(report.deadLetters).toEqual([
+      { queue: "agent-work-ack-dead", queued: 4, total: 6, newestAt: null, causes: [] },
+      { queue: "agent-work-ask-dead", queued: 0, total: 1, newestAt: null, causes: [] },
+    ]);
+  });
+
+  it("refreshes unmonitored non-empty queues through getQueueStats", async () => {
+    const now = new Date("2026-07-26T12:00:00.000Z");
+    const getQueues = vi.fn(async () => [queueRow(REVIEW_QUEUE)]);
+    const getQueueStats = vi.fn(async (queue: string) => [
+      {
+        name: queue,
+        deferredCount: 0,
+        queuedCount: 3,
+        readyCount: 3,
+        activeCount: 0,
+        failedCount: 0,
+        totalCount: 3,
+        completedDelta: null,
+        failedDelta: null,
+        createdDelta: null,
+        deltaSeconds: null,
+        deltaOn: null,
+        capturedOn: now,
+      },
+    ]);
+    const pool = {
+      query: vi.fn(async (sql: string) =>
+        sql.includes("monitor_on") ? { rows: [{ name: REVIEW_QUEUE }] } : { rows: [] },
+      ),
+    } as unknown as Pick<import("pg").Pool, "query">;
+
+    const report = await collectQueueDiagnostics({
+      boss: { getQueueStats, getQueues },
+      pool,
+      now,
+      diagnosticQueues: [REVIEW_QUEUE],
+      dlqQueues: [],
+    });
+
+    expect(getQueues).toHaveBeenCalledTimes(1);
+    expect(getQueueStats).toHaveBeenCalledTimes(1);
+    expect(getQueueStats).toHaveBeenCalledWith(REVIEW_QUEUE);
+    expect(report.queues).toEqual([
+      { queue: REVIEW_QUEUE, queued: 3, active: 0, total: 3, deferred: 0, failed: 0 },
+    ]);
+  });
+
+  it("rejects when a requested queue is missing from the batched rows", async () => {
+    const now = new Date("2026-07-26T12:00:00.000Z");
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+    } as unknown as Pick<import("pg").Pool, "query">;
+
+    await expect(
+      collectQueueDiagnostics({
+        boss: {
+          getQueueStats: vi.fn(async () => []),
+          getQueues: vi.fn(async () => [queueRow(REVIEW_QUEUE)]),
+        },
+        pool,
+        now,
+        diagnosticQueues: [REVIEW_QUEUE],
+        dlqQueues: ["agent-work-review-dead"],
+      }),
+    ).rejects.toThrow("Queue agent-work-review-dead does not exist");
+  });
+
+  it("falls back to per-queue stats when getQueues is unavailable", async () => {
+    const now = new Date("2026-07-26T12:00:00.000Z");
+    const getQueueStats = vi.fn(async (queue: string) => [
+      {
+        name: queue,
+        deferredCount: 1,
+        queuedCount: 2,
+        readyCount: 2,
+        activeCount: 3,
+        failedCount: 0,
+        totalCount: 4,
+        completedDelta: null,
+        failedDelta: null,
+        createdDelta: null,
+        deltaSeconds: null,
+        deltaOn: null,
+        capturedOn: now,
+      },
+    ]);
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+    } as unknown as Pick<import("pg").Pool, "query">;
+
+    const report = await collectQueueDiagnostics({
+      boss: { getQueueStats },
+      pool,
+      now,
+      diagnosticQueues: [REVIEW_QUEUE],
+      dlqQueues: [],
+    });
+
+    expect(getQueueStats).toHaveBeenCalledTimes(1);
+    expect(report.queues).toEqual([
+      { queue: REVIEW_QUEUE, queued: 2, active: 3, total: 4, deferred: 1, failed: 0 },
+    ]);
+  });
+
+  it("skips getQueues when no queues are requested", async () => {
+    const now = new Date("2026-07-26T12:00:00.000Z");
+    const getQueues = vi.fn(async () => [queueRow(REVIEW_QUEUE)]);
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+    } as unknown as Pick<import("pg").Pool, "query">;
+
+    const report = await collectQueueDiagnostics({
+      boss: { getQueueStats: vi.fn(async () => []), getQueues },
+      pool,
+      now,
+      diagnosticQueues: [],
+      dlqQueues: [],
+    });
+
+    expect(getQueues).not.toHaveBeenCalled();
+    expect(report.queues).toEqual([]);
+    expect(report.deadLetters).toEqual([]);
+  });
+
   it("warns on queued leased work whose resource has no live lease", async () => {
     const now = new Date("2026-07-26T12:00:00.000Z");
     const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
@@ -187,7 +366,7 @@ describe("collectQueueDiagnostics", () => {
     } as unknown as Pick<import("pg").Pool, "query">;
 
     const report = await collectQueueDiagnostics({
-      boss: { getQueueStats: vi.fn(async () => []) },
+      boss: { getQueues: vi.fn(async () => []), getQueueStats: vi.fn(async () => []) },
       pool,
       now,
       diagnosticQueues: [],

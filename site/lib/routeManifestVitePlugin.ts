@@ -4,6 +4,7 @@ import { buildRevisionManifest, stableDocumentBodies } from "./contentRevisionCh
 import type { RevisionDateMap } from "./contentRevision.ts";
 import { setRuntimeContentRevisionManifest } from "./contentRevisionStore.ts";
 import { renderHtmlDocument } from "./htmlDocument.ts";
+import { renderJsonLdScript } from "./jsonLd.ts";
 import { handleNotFoundRequest, handleSiteRequest } from "./routeDispatcher.ts";
 import { SITE_ROUTES_BY_PATH, type HtmlDocuments } from "./routeManifest.ts";
 
@@ -111,6 +112,7 @@ async function renderDevHtml(
   server: ViteDevServer,
   requestUrl: string,
   notFound: boolean,
+  revisionDates: RevisionDateMap,
 ): Promise<string> {
   const loaded = (await server.ssrLoadModule("/app/entry-server.tsx")) as RenderAppModule;
   if (typeof loaded.renderApp !== "function") {
@@ -125,14 +127,19 @@ async function renderDevHtml(
     css: [],
     includeAnalytics: false,
     moduleAsync: false,
+    jsonLd: notFound ? undefined : renderJsonLdScript(revisionDates.landing),
   });
   return await server.transformIndexHtml(requestUrl, documentHtml);
 }
 
-function devHtmlDocuments(server: ViteDevServer, requestUrl: string): HtmlDocuments {
+function devHtmlDocuments(
+  server: ViteDevServer,
+  requestUrl: string,
+  revisionDates: RevisionDateMap,
+): HtmlDocuments {
   return {
-    index: () => renderDevHtml(server, requestUrl, false),
-    notFound: () => renderDevHtml(server, requestUrl, true),
+    index: () => renderDevHtml(server, requestUrl, false, revisionDates),
+    notFound: () => renderDevHtml(server, requestUrl, true, revisionDates),
   };
 }
 
@@ -159,7 +166,7 @@ export function routeManifestVitePlugin(options: RouteManifestVitePluginOptions)
         void (async () => {
           try {
             const webRequest = await toWebRequest(req, rawUrl);
-            const documents = devHtmlDocuments(server, rawUrl);
+            const documents = devHtmlDocuments(server, rawUrl, options.revisionDates);
             const response = DIRECT_API_PATTERN.test(pathname)
               ? await handleNotFoundRequest(webRequest, pathname, documents)
               : await handleSiteRequest(webRequest, documents, { skipHtmlConditional: true });
@@ -180,7 +187,7 @@ export function routeManifestVitePlugin(options: RouteManifestVitePluginOptions)
           void (async () => {
             try {
               const webRequest = await toWebRequest(req, rawUrl);
-              const documents = devHtmlDocuments(server, rawUrl);
+              const documents = devHtmlDocuments(server, rawUrl, options.revisionDates);
               const response = await handleNotFoundRequest(webRequest, pathname, documents);
               await sendWebResponse(res, applyDevHtmlHeaders(response));
             } catch (error) {

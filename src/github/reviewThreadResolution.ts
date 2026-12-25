@@ -19,6 +19,11 @@ export type ReviewThreadResolution = {
 export type ReviewThreadSnapshotComment = {
   readonly databaseId: number;
   readonly authorLogin: string | null;
+  readonly authorAssociation?: string | null;
+  readonly authorType?: string | null;
+  readonly authorUserId?: number | null;
+  readonly pullRequestReviewId?: number | null;
+  readonly metadataComplete?: boolean;
   readonly body: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -67,6 +72,8 @@ type ReviewThreadNode = {
     readonly nodes?: readonly {
       readonly fullDatabaseId?: unknown;
       readonly author?: unknown;
+      readonly authorAssociation?: unknown;
+      readonly pullRequestReview?: unknown;
       readonly body?: unknown;
       readonly createdAt?: unknown;
       readonly updatedAt?: unknown;
@@ -91,6 +98,22 @@ type ReviewThreadsPage = {
 
 const REVIEW_THREAD_COMMENT_PAGE = 100;
 
+const REVIEW_THREAD_COMMENT_FIELDS = `
+  fullDatabaseId
+  authorAssociation
+  createdAt
+  updatedAt
+  url
+  body
+  author {
+    __typename
+    login
+    ... on User { databaseId }
+    ... on Bot { databaseId }
+  }
+  pullRequestReview { databaseId }
+`;
+
 const REVIEW_THREAD_FIELDS = `
   id
   isResolved
@@ -104,7 +127,7 @@ const REVIEW_THREAD_FIELDS = `
   comments(first: ${REVIEW_THREAD_COMMENT_PAGE}) {
     totalCount
     pageInfo { hasNextPage endCursor }
-    nodes { fullDatabaseId author { login } body createdAt updatedAt url }
+    nodes { ${REVIEW_THREAD_COMMENT_FIELDS} }
   }
 `;
 
@@ -115,7 +138,7 @@ query($threadId: ID!, $cursor: String) {
       comments(first: ${REVIEW_THREAD_COMMENT_PAGE}, after: $cursor) {
         totalCount
         pageInfo { hasNextPage endCursor }
-        nodes { fullDatabaseId author { login } body createdAt updatedAt url }
+        nodes { ${REVIEW_THREAD_COMMENT_FIELDS} }
       }
     }
   }
@@ -201,15 +224,49 @@ function parseCommentNodes(
       sawMalformedComment = true;
       continue;
     }
-    const author = node.author;
-    const login = isRecord(author) ? author.login : undefined;
+    const author = isRecord(node.author) ? node.author : null;
+    const login = author == null ? undefined : author.login;
+    const authorLogin = typeof login === "string" ? login : null;
+    const authorAssociation =
+      typeof node.authorAssociation === "string" ? node.authorAssociation : undefined;
+    const rawAuthorType = author == null ? undefined : author["__typename"];
+    const authorType = typeof rawAuthorType === "string" ? rawAuthorType : undefined;
+    const authorUserId = author == null ? null : fullDatabaseId(author.databaseId);
+    let pullRequestReviewId: number | null | undefined;
+    if (node.pullRequestReview === undefined) {
+      pullRequestReviewId = undefined;
+    } else if (node.pullRequestReview === null) {
+      pullRequestReviewId = null;
+    } else if (isRecord(node.pullRequestReview)) {
+      pullRequestReviewId = fullDatabaseId(node.pullRequestReview.databaseId) ?? undefined;
+    }
+    const body = typeof node.body === "string" ? node.body : undefined;
+    const createdAt = typeof node.createdAt === "string" ? node.createdAt : undefined;
+    const updatedAt = typeof node.updatedAt === "string" ? node.updatedAt : undefined;
+    const url = typeof node.url === "string" ? node.url : undefined;
+    const metadataComplete =
+      typeof authorLogin === "string" &&
+      authorType != null &&
+      authorType.length > 0 &&
+      typeof authorUserId === "number" &&
+      typeof authorAssociation === "string" &&
+      pullRequestReviewId !== undefined &&
+      body !== undefined &&
+      createdAt !== undefined &&
+      updatedAt !== undefined &&
+      url !== undefined;
     comments.push({
       databaseId,
-      authorLogin: typeof login === "string" ? login : null,
-      body: typeof node.body === "string" ? node.body : "",
-      createdAt: typeof node.createdAt === "string" ? node.createdAt : "",
-      updatedAt: typeof node.updatedAt === "string" ? node.updatedAt : "",
-      url: typeof node.url === "string" ? node.url : "",
+      authorLogin,
+      ...(authorAssociation !== undefined ? { authorAssociation } : {}),
+      ...(authorType !== undefined ? { authorType } : {}),
+      ...(authorUserId != null ? { authorUserId } : {}),
+      ...(pullRequestReviewId !== undefined ? { pullRequestReviewId } : {}),
+      metadataComplete,
+      body: body ?? "",
+      createdAt: createdAt ?? "",
+      updatedAt: updatedAt ?? "",
+      url: url ?? "",
     });
   }
   return { droppedRoot: false, sawMalformedComment };

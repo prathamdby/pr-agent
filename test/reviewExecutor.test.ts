@@ -57,6 +57,7 @@ import { makeTestConfig } from "./helpers/config.ts";
 import { createFakePrSurface, type FakePrSurfaceEvent } from "./helpers/fakePrSurface.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
+import type { ReviewRunGateResult } from "../src/review/orchestrator/orchestratorTypes.ts";
 
 let durableSurfaceBundle = createFakePrSurface(
   { owner: "o", repo: "r", prNumber: 1 },
@@ -281,6 +282,28 @@ function mockAutoPrFiles(surface = durableSurfaceBundle.surface) {
 type CapturedDurableExecution = {
   result?: DurableExecutionResult;
 };
+
+type CapturedOrchestratorParams = {
+  timing: {
+    returnByMs: number;
+    modelStopAtMs: number;
+    remainingModelMs: (now?: number) => number;
+    remainingTotalMs: (now?: number) => number;
+  };
+  gate: {
+    check: () => Promise<ReviewRunGateResult>;
+    checkCancellation?: () => Promise<ReviewRunGateResult>;
+  };
+  publishAbortState?: { readonly staleHead?: boolean };
+  prTitle: string;
+  prBody: string | null;
+};
+
+function getHeadShaEventCount() {
+  return durableSurfaceBundle.controls.events.filter(
+    (event: FakePrSurfaceEvent) => event.kind === "getHeadSha",
+  ).length;
+}
 
 function mockDurableExecution(
   source: "auto" | "slash" = "slash",
@@ -846,6 +869,135 @@ describe("review work definition", () => {
     await expect(params.gate.check()).resolves.toEqual({ kind: "continue" });
     expect(params.prTitle).toBe("");
     expect(params.prBody).toBeNull();
+  });
+
+  it("checks report cancellation without fetching the pull request head", async () => {
+    let captured: CapturedOrchestratorParams | undefined;
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async (params) => {
+      captured = params as CapturedOrchestratorParams;
+      return { published: true, publishAttempts: 1, publishStepCount: 1, publishSuperseded: false };
+    });
+
+    await runExecution();
+
+    if (!captured?.gate.checkCancellation) throw new Error("missing cancellation gate");
+    const eventsBefore = getHeadShaEventCount();
+    mocks.shouldSkipWork.mockClear();
+    mocks.getWorkItem.mockClear();
+
+    await expect(captured.gate.checkCancellation()).resolves.toEqual({ kind: "continue" });
+
+    expect(mocks.shouldSkipWork).toHaveBeenCalledTimes(1);
+    expect(mocks.getWorkItem).not.toHaveBeenCalled();
+    expect(getHeadShaEventCount()).toBe(eventsBefore);
+  });
+
+  it("returns superseded and cancelled stops from the cancellation gate", async () => {
+    let captured: CapturedOrchestratorParams | undefined;
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async (params) => {
+      captured = params as CapturedOrchestratorParams;
+      return { published: false, publishAttempts: 0, publishStepCount: 0, publishSuperseded: true };
+    });
+
+    await runExecution();
+
+    if (!captured?.gate.checkCancellation) throw new Error("missing cancellation gate");
+    const eventsBefore = getHeadShaEventCount();
+    mocks.shouldSkipWork.mockClear();
+    mocks.shouldSkipWork.mockResolvedValue(true);
+    mocks.getWorkItem.mockClear();
+    mocks.getWorkItem
+      .mockResolvedValueOnce(
+        makeReviewWorkItem({
+          id: "00000000-0000-4000-8000-000000000001",
+          source: "auto",
+          status: "running",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeReviewWorkItem({
+          id: "00000000-0000-4000-8000-000000000001",
+          source: "slash",
+          status: "running",
+          payload: {
+            mode: "review",
+            source: "slash",
+            cancelAttribution: { kind: "user", login: "alice" },
+          },
+        }),
+      );
+
+    await expect(captured.gate.checkCancellation()).resolves.toEqual({
+      kind: "stop",
+      reason: "superseded",
+    });
+    await expect(captured.gate.checkCancellation()).resolves.toEqual({
+      kind: "stop",
+      reason: "cancelled",
+      attribution: { kind: "user", login: "alice" },
+    });
+
+    expect(mocks.shouldSkipWork).toHaveBeenCalledTimes(2);
+    expect(mocks.getWorkItem).toHaveBeenCalledTimes(2);
+    expect(getHeadShaEventCount()).toBe(eventsBefore);
+  });
+
+  it("finalizes the cancellation gate at the model deadline", async () => {
+    let captured: CapturedOrchestratorParams | undefined;
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async (params) => {
+      captured = params as CapturedOrchestratorParams;
+      return { published: true, publishAttempts: 1, publishStepCount: 1, publishSuperseded: false };
+    });
+
+    await runExecution();
+
+    if (!captured?.gate.checkCancellation) throw new Error("missing cancellation gate");
+    const eventsBefore = getHeadShaEventCount();
+    mocks.shouldSkipWork.mockClear();
+    const now = vi.spyOn(Date, "now").mockReturnValue(captured.timing.returnByMs);
+    try {
+      await expect(captured.gate.checkCancellation()).resolves.toEqual({
+        kind: "finalize",
+        reason: "deadline",
+      });
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(mocks.shouldSkipWork).not.toHaveBeenCalled();
+    expect(getHeadShaEventCount()).toBe(eventsBefore);
+  });
+
+  it("keeps the full check fetching the head and marking stale-head state", async () => {
+    let captured: CapturedOrchestratorParams | undefined;
+    const headEventsDuringCheck: number[] = [];
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async (params) => {
+      captured = params as CapturedOrchestratorParams;
+      const gate = captured.gate;
+      headEventsDuringCheck.push(getHeadShaEventCount());
+      await expect(gate.check()).resolves.toEqual({ kind: "continue" });
+      headEventsDuringCheck.push(getHeadShaEventCount());
+      expect(captured.publishAbortState?.staleHead).not.toBe(true);
+      durableSurfaceBundle.controls.setHeadSha("new-head");
+      await expect(gate.check()).resolves.toEqual({ kind: "stop", reason: "stale_head" });
+      headEventsDuringCheck.push(getHeadShaEventCount());
+      expect(captured.publishAbortState?.staleHead).toBe(true);
+      return { published: false, publishAttempts: 0, publishStepCount: 0, publishSuperseded: true };
+    });
+    mocks.buildStaleReschedule.mockReturnValue({
+      kind: "rescheduled",
+      replacementWorkItemId: "replacement-wi",
+      afterComplete: vi.fn(),
+      onRescheduleAbort: vi.fn(),
+    });
+
+    await runExecution();
+
+    const [beforeCheck, afterFresh, afterStale] = headEventsDuringCheck;
+    expect(beforeCheck).toBeDefined();
+    expect(afterFresh).toBe((beforeCheck ?? 0) + 1);
+    expect(afterStale).toBe((beforeCheck ?? 0) + 2);
+    expect(mocks.buildStaleReschedule).toHaveBeenCalled();
   });
 
   it("routes a stale-head gate stop through the existing slash reschedule path", async () => {

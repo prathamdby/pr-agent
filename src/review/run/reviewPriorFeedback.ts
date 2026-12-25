@@ -1,4 +1,6 @@
 import {
+  COMMENTS_PAGE_SIZE,
+  COMMENT_PAGINATION_MAX_PAGES,
   DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
   MAX_PRIOR_INLINE_FEEDBACK_THREADS,
   MAX_PRIOR_INLINE_REPLY_CHARS,
@@ -10,7 +12,8 @@ import {
   type AnyReviewLens,
 } from "../../settings/index.ts";
 import { formatPriorInlineFeedbackBlock } from "../../prompts/orchestratorPrompt.ts";
-import type { PrSurface } from "../../github/prSurface.ts";
+import type { PrReview, PrSurface } from "../../github/prSurface.ts";
+import type { ListReviewThreadResolutionResult } from "../../github/reviewThreadResolution.ts";
 import type { FindingId } from "../findingMarker.ts";
 import { commentCarriesObjectionAnswer, isBotAuthor } from "../findingMarker.ts";
 import {
@@ -472,32 +475,61 @@ export function mapAssembledThreadsToBotFindings(
     .toSorted((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
 }
 
-async function assembleBotThreadsForPullRequest(
-  prSurface: PrSurface,
-  params: {
-    readonly botUserId: number;
-    readonly allowedLenses: ReadonlySet<AnyReviewLens>;
-    readonly publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>;
-    readonly maintainerDecisionAssociations: ReadonlySet<string>;
-  },
-): Promise<{
-  readonly threads: AssembledBotReviewThread[];
-  readonly reviewCommentsTruncated: boolean;
-}> {
-  const [reviews, listed] = await Promise.all([
-    prSurface.listPullRequestReviews(),
-    prSurface.listReviewComments(),
-  ]);
+function reviewLensesFromReviews(
+  reviews: readonly PrReview[],
+  botUserId: number,
+  publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>,
+): Map<number, AnyReviewLens> {
   const reviewLenses = new Map<number, AnyReviewLens>();
   for (const review of reviews) {
-    if (review.userId !== params.botUserId) continue;
+    if (review.userId !== botUserId) continue;
     const lens = resolveReviewLensFromPointerOrRecords(
       review.body ?? "",
       review.id,
-      params.publishRecordLenses,
+      publishRecordLenses,
     );
-    if (lens && isAnyReviewLens(lens)) reviewLenses.set(review.id, lens);
+    if (lens) reviewLenses.set(review.id, lens);
   }
+  return reviewLenses;
+}
+
+function botRootReviewIds(
+  comments: readonly ReviewThreadComment[],
+  botUserId: number,
+): Set<number> {
+  const reviewIds = new Set<number>();
+  for (const group of groupCommentsByThreadRoot(comments)) {
+    const root = group.root;
+    if (root.userId !== botUserId || root.pullRequestReviewId == null) continue;
+    reviewIds.add(root.pullRequestReviewId);
+  }
+  return reviewIds;
+}
+
+function reviewLensesFromRecords(
+  reviewIds: ReadonlySet<number>,
+  publishRecordLenses: ReadonlyMap<number, AnyReviewLens>,
+): Map<number, AnyReviewLens> {
+  const reviewLenses = new Map<number, AnyReviewLens>();
+  for (const reviewId of reviewIds) {
+    const lens = publishRecordLenses.get(reviewId);
+    if (lens) reviewLenses.set(reviewId, lens);
+  }
+  return reviewLenses;
+}
+
+function assembleListedBotThreads(
+  listed: { readonly comments: readonly ReviewThreadComment[]; readonly truncated: boolean },
+  reviewLenses: ReadonlyMap<number, AnyReviewLens>,
+  params: {
+    readonly botUserId: number;
+    readonly allowedLenses: ReadonlySet<AnyReviewLens>;
+    readonly maintainerDecisionAssociations: ReadonlySet<string>;
+  },
+): {
+  readonly threads: AssembledBotReviewThread[];
+  readonly reviewCommentsTruncated: boolean;
+} {
   if (reviewLenses.size === 0) {
     return { threads: [], reviewCommentsTruncated: listed.truncated };
   }
@@ -510,6 +542,106 @@ async function assembleBotThreadsForPullRequest(
     }),
     reviewCommentsTruncated: listed.truncated,
   };
+}
+
+const MAX_REST_REVIEW_COMMENTS = COMMENTS_PAGE_SIZE * COMMENT_PAGINATION_MAX_PAGES;
+
+function reviewThreadCommentsFromSnapshots(
+  snapshots: Pick<ListReviewThreadResolutionResult, "status" | "threads" | "truncated">,
+): readonly ReviewThreadComment[] | null {
+  if (snapshots.status !== "ok" || snapshots.truncated === true) return null;
+  let totalComments = 0;
+  const comments: ReviewThreadComment[] = [];
+  for (const thread of snapshots.threads) {
+    if (!thread.commentsComplete) return null;
+    if (thread.path == null) return null;
+    const [root] = thread.comments;
+    if (root == null) return null;
+    totalComments += thread.comments.length;
+    if (totalComments >= MAX_REST_REVIEW_COMMENTS) return null;
+    for (const [index, comment] of thread.comments.entries()) {
+      if (comment.metadataComplete !== true) return null;
+      if (
+        typeof comment.authorAssociation !== "string" ||
+        typeof comment.authorType !== "string" ||
+        typeof comment.authorUserId !== "number" ||
+        typeof comment.authorLogin !== "string" ||
+        comment.pullRequestReviewId === undefined
+      ) {
+        return null;
+      }
+      if (index === 0 && comment.pullRequestReviewId == null) return null;
+      comments.push({
+        id: comment.databaseId,
+        inReplyToId: index === 0 ? null : root.databaseId,
+        pullRequestReviewId: comment.pullRequestReviewId,
+        userId: comment.authorUserId,
+        authorLogin: comment.authorLogin,
+        authorAssociation: comment.authorAssociation,
+        authorType: comment.authorType,
+        createdAt: comment.createdAt,
+        updatedAt: comment.updatedAt,
+        body: comment.body,
+        path: thread.path,
+        line: thread.line,
+        originalLine: thread.originalLine,
+        htmlUrl: comment.url,
+      });
+    }
+  }
+  return comments.toSorted((a, b) => a.id - b.id);
+}
+
+async function reviewLensesForBotRoots(
+  prSurface: PrSurface,
+  comments: readonly ReviewThreadComment[],
+  params: {
+    readonly botUserId: number;
+    readonly publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>;
+  },
+): Promise<Map<number, AnyReviewLens>> {
+  const rootReviewIds = botRootReviewIds(comments, params.botUserId);
+  const recordLenses =
+    params.publishRecordLenses == null
+      ? new Map<number, AnyReviewLens>()
+      : reviewLensesFromRecords(rootReviewIds, params.publishRecordLenses);
+  if (recordLenses.size === rootReviewIds.size) return recordLenses;
+  return reviewLensesFromReviews(
+    await prSurface.listPullRequestReviews(),
+    params.botUserId,
+    params.publishRecordLenses,
+  );
+}
+
+async function assembleBotThreadsForPullRequest(
+  prSurface: PrSurface,
+  params: {
+    readonly botUserId: number;
+    readonly allowedLenses: ReadonlySet<AnyReviewLens>;
+    readonly publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>;
+    readonly maintainerDecisionAssociations: ReadonlySet<string>;
+  },
+): Promise<{
+  readonly threads: AssembledBotReviewThread[];
+  readonly reviewCommentsTruncated: boolean;
+}> {
+  if (params.publishRecordLenses == null) {
+    const [reviews, listed] = await Promise.all([
+      prSurface.listPullRequestReviews(),
+      prSurface.listReviewComments(),
+    ]);
+    return assembleListedBotThreads(
+      listed,
+      reviewLensesFromReviews(reviews, params.botUserId),
+      params,
+    );
+  }
+  const listed = await prSurface.listReviewComments();
+  return assembleListedBotThreads(
+    listed,
+    await reviewLensesForBotRoots(prSurface, listed.comments, params),
+    params,
+  );
 }
 
 function selectInventoryFindingThreads(
@@ -545,18 +677,22 @@ export async function fetchPriorInlineFeedback(
     readonly maintainerDecisionAssociations?: ReadonlySet<string>;
   },
 ): Promise<PriorInlineFeedbackThread[]> {
+  const reviews = await prSurface.listPullRequestReviews();
+  const reviewLenses = reviewLensesFromReviews(reviews, params.botUserId);
+  if (reviewLenses.size === 0) return [];
   const emptyContext = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
-  const [assembled, inventory] = await Promise.all([
-    assembleBotThreadsForPullRequest(prSurface, {
-      botUserId: params.botUserId,
-      allowedLenses: priorFeedbackLensesForSelection(params.currentLens),
-      maintainerDecisionAssociations:
-        params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
-    }),
+  const [listed, inventory] = await Promise.all([
+    prSurface.listReviewComments(),
     loadFindingInventory(prSurface, emptyContext).catch(() =>
       unavailableFindingInventory(emptyContext),
     ),
   ]);
+  const assembled = assembleListedBotThreads(listed, reviewLenses, {
+    botUserId: params.botUserId,
+    allowedLenses: priorFeedbackLensesForSelection(params.currentLens),
+    maintainerDecisionAssociations:
+      params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET,
+  });
   return mapAssembledThreadsToPriorInlineFeedback(
     selectInventoryFindingThreads(assembled.threads, inventory),
   );
@@ -570,6 +706,10 @@ export async function fetchBotFindingThreads(
     readonly inventory: FindingInventory;
     readonly publishRecordLenses?: ReadonlyMap<number, AnyReviewLens>;
     readonly maintainerDecisionAssociations?: ReadonlySet<string>;
+    readonly reviewThreadSnapshots?: Pick<
+      ListReviewThreadResolutionResult,
+      "status" | "threads" | "truncated"
+    >;
   },
 ): Promise<{
   readonly threads: BotFindingThread[];
@@ -577,12 +717,33 @@ export async function fetchBotFindingThreads(
 }> {
   const maintainerDecisionAssociations =
     params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET;
-  const assembled = await assembleBotThreadsForPullRequest(prSurface, {
-    botUserId: params.botUserId,
-    allowedLenses: priorFeedbackLensesForSelection("review"),
-    publishRecordLenses: params.publishRecordLenses,
-    maintainerDecisionAssociations,
-  });
+  const allowedLenses = priorFeedbackLensesForSelection("review");
+  const snapshotComments =
+    params.reviewThreadSnapshots == null
+      ? null
+      : reviewThreadCommentsFromSnapshots(params.reviewThreadSnapshots);
+  let assembled: {
+    readonly threads: AssembledBotReviewThread[];
+    readonly reviewCommentsTruncated: boolean;
+  };
+  if (snapshotComments != null) {
+    assembled = assembleListedBotThreads(
+      { comments: snapshotComments, truncated: false },
+      await reviewLensesForBotRoots(prSurface, snapshotComments, params),
+      {
+        botUserId: params.botUserId,
+        allowedLenses,
+        maintainerDecisionAssociations,
+      },
+    );
+  } else {
+    assembled = await assembleBotThreadsForPullRequest(prSurface, {
+      botUserId: params.botUserId,
+      allowedLenses,
+      publishRecordLenses: params.publishRecordLenses,
+      maintainerDecisionAssociations,
+    });
+  }
   return {
     threads: mapAssembledThreadsToBotFindings(
       selectInventoryFindingThreads(assembled.threads, params.inventory),

@@ -15,10 +15,12 @@ export {
   nextGithubCapabilityObservationGeneration,
   recordGithubCapabilityDenial,
   recordGithubCiSourceRead,
+  recordGithubCiSourceReads,
   saveGithubCapabilityObservation,
   type GithubCapabilities,
   type GithubCapabilityObservation,
   type GithubCiSourceAvailability,
+  type GithubCiSourceRead,
   type GithubHeadScope,
   type GithubRepositoryScope,
 } from "./githubCapabilitiesRepository.ts";

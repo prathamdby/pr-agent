@@ -31,7 +31,7 @@ import {
   type AppErrorCode,
 } from "../../errors/appError.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
-import { logWarn } from "../../evlog.ts";
+import { logInfo, logWarn } from "../../evlog.ts";
 import { SPECIALIST_REPEATED_EXECUTE_NUDGE } from "../../prompts/shared.ts";
 import {
   assertPhaseToolAllowed,
@@ -243,6 +243,48 @@ function asToolArgs(args: unknown): Record<string, unknown> {
   return isRecord(args) ? args : {};
 }
 
+function parseStringifiedJsonForSchema(
+  schema: unknown,
+  value: unknown,
+): { readonly value: unknown; readonly repair?: string } {
+  if (typeof value !== "string" || !isRecord(schema)) return { value };
+  if (schema.type !== "array" && schema.type !== "object") return { value };
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (schema.type === "array" && Array.isArray(parsed)) {
+      return { value: parsed, repair: "stringified_json_array" };
+    }
+    if (schema.type === "object" && isRecord(parsed)) {
+      return { value: parsed, repair: "stringified_json_object" };
+    }
+  } catch {}
+  return { value };
+}
+
+function prepareToolArgs(
+  toolName: string,
+  parameters: unknown,
+  args: unknown,
+): Record<string, unknown> {
+  const record = asToolArgs(args);
+  if (!isRecord(parameters) || !isRecord(parameters.properties)) return record;
+  let repaired: Record<string, unknown> | undefined;
+  const repairs: string[] = [];
+  for (const [name, schema] of Object.entries(parameters.properties)) {
+    if (!Object.hasOwn(record, name)) continue;
+    const value = record[name];
+    const parsed = parseStringifiedJsonForSchema(schema, value);
+    if (parsed.repair === undefined) continue;
+    repaired ??= { ...record };
+    repaired[name] = parsed.value;
+    repairs.push(parsed.repair);
+  }
+  if (repaired === undefined) return record;
+  logInfo("tool_input_repaired", { tool: toolName, repairs });
+  safeRecordMetric({ kind: "tool_input_repaired", tool: toolName, repairs });
+  return repaired;
+}
+
 function safeRecordMetric(event: Parameters<typeof recordReviewMetric>[0]) {
   try {
     recordReviewMetric(event);
@@ -268,7 +310,7 @@ export function toCoreTools(
       label: tool.name,
       description: tool.description,
       parameters: tool.parameters,
-      prepareArguments: asToolArgs,
+      prepareArguments: (args) => prepareToolArgs(tool.name, tool.parameters, args),
       ...(executionMode ? { executionMode } : {}),
       execute: async (toolCallId, params, loopSignal) => {
         const startedAt = Date.now();

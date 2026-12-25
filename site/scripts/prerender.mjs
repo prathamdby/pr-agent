@@ -2,8 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderHtmlDocument } from "../lib/htmlDocument.ts";
+import { renderJsonLdScript } from "../lib/jsonLd.ts";
+import { readPreparedRevisionDates } from "./revisionDates.ts";
 
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
+const landingRevisedAt = readPreparedRevisionDates({ siteDir }).landing;
 const distDir = path.resolve(siteDir, process.env.SITE_OUT_DIR ?? "dist");
 
 function manifestEntryAssets(notFound) {
@@ -45,6 +48,7 @@ fs.writeFileSync(
   renderHtmlDocument({
     appHtml: home.appHtml,
     notFound: false,
+    jsonLd: renderJsonLdScript(landingRevisedAt),
     ...manifestEntryAssets(false),
   }),
 );

@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { Pool } from "pg";
-import type { PgBoss } from "pg-boss";
+import type { PgBoss, QueueStats } from "pg-boss";
 import { logDebug, logError, logWarn } from "../evlog.ts";
 import { errorCode, errorMessage } from "../errors/appError.ts";
 import {
@@ -223,10 +223,14 @@ export type QueueDiagnosticsReport = {
   readonly dbError?: QueueDiagnosticsDbError;
 };
 
-type DiagnosticsBoss = Pick<PgBoss, "getQueueStats">;
+type DiagnosticsBoss = Pick<PgBoss, "getQueueStats"> & Partial<Pick<PgBoss, "getQueues">>;
 
-async function laneStats(boss: DiagnosticsBoss, queue: string): Promise<QueueLaneDiagnostic> {
-  const [stats] = await boss.getQueueStats(queue);
+type LaneCounts = Pick<
+  QueueStats,
+  "queuedCount" | "activeCount" | "totalCount" | "deferredCount" | "failedCount"
+>;
+
+function laneStats(queue: string, stats?: LaneCounts): QueueLaneDiagnostic {
   return {
     queue,
     queued: stats?.queuedCount ?? 0,
@@ -235,6 +239,52 @@ async function laneStats(boss: DiagnosticsBoss, queue: string): Promise<QueueLan
     deferred: stats?.deferredCount ?? 0,
     failed: stats?.failedCount ?? 0,
   };
+}
+
+async function staleQueueNames(
+  pool: Pick<Pool, "query">,
+  queues: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const result = await pool.query<{ name: string }>(
+    `SELECT q.name
+       FROM pgboss.queue q
+      WHERE q.name = ANY($1::text[])
+        AND (
+          (q.monitor_on IS NULL AND EXISTS (SELECT 1 FROM pgboss.job j WHERE j.name = q.name))
+          OR q.monitor_on < pgboss.job_now() - interval '1 hour'
+        )`,
+    [queues],
+  );
+  return new Set(result.rows.map((row) => row.name));
+}
+
+async function fetchLanes(
+  boss: DiagnosticsBoss,
+  pool: Pick<Pool, "query">,
+  queues: readonly string[],
+): Promise<ReadonlyMap<string, QueueLaneDiagnostic>> {
+  if (queues.length === 0) return new Map();
+  if (boss.getQueues == null) {
+    const lanes = await Promise.all(
+      queues.map(async (queue) => {
+        const [stats] = await boss.getQueueStats(queue);
+        return laneStats(queue, stats);
+      }),
+    );
+    return new Map(lanes.map((lane) => [lane.queue, lane]));
+  }
+  const [staleQueues, rows] = await Promise.all([
+    staleQueueNames(pool, queues),
+    boss.getQueues([...queues]),
+  ]);
+  const lanes = new Map(rows.map((row) => [row.name, laneStats(row.name, row)]));
+  await Promise.all(
+    [...staleQueues].map(async (queue) => {
+      const [stats] = await boss.getQueueStats(queue);
+      lanes.set(queue, laneStats(queue, stats));
+    }),
+  );
+  return lanes;
 }
 
 async function withDeadLetterCauses(
@@ -298,17 +348,25 @@ export async function collectQueueDiagnostics(params: {
 }): Promise<QueueDiagnosticsReport> {
   const diagnosticQueues = params.diagnosticQueues ?? WORKER_DIAGNOSTIC_QUEUES;
   const dlqQueues = params.dlqQueues ?? WORKER_DLQ_QUEUES;
+  const requestedQueues = [...new Set([...diagnosticQueues, ...dlqQueues])];
 
   const lostRunningMinAgeSeconds =
     params.lostRunningMinAgeSeconds ??
     DEFAULT_PR_ACTOR_LEASE_TTL_SECONDS + STALE_QUEUED_WORK_GRACE_SECONDS;
   const nowIso = params.now.toISOString();
+  const lanesPromise = fetchLanes(params.boss, params.pool, requestedQueues);
+  const lanesFor = async (names: readonly string[]) => {
+    const lanes = await lanesPromise;
+    return names.map((queue) => {
+      const lane = lanes.get(queue);
+      if (lane == null) throw new Error(`Queue ${queue} does not exist`);
+      return lane;
+    });
+  };
 
   const [queues, deadLetters, dbStats] = await Promise.all([
-    Promise.all(diagnosticQueues.map((queue) => laneStats(params.boss, queue))),
-    Promise.all(dlqQueues.map((queue) => laneStats(params.boss, queue))).then((lanes) =>
-      withDeadLetterCauses(params.pool, lanes),
-    ),
+    lanesFor(diagnosticQueues),
+    lanesFor(dlqQueues).then((lanes) => withDeadLetterCauses(params.pool, lanes)),
     (async () => {
       try {
         const oldestQuery = params.pool.query<{ age_ms: string | number | null }>(

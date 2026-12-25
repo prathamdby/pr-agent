@@ -112,6 +112,7 @@ import {
 import * as coreToolsModule from "../src/agent/runtime/piSession.ts";
 import { createSessionStreamFn } from "../src/agent/runtime/sessionStream.ts";
 import { createBoundPolicyJudge } from "../src/review/publish/reviewPublish.ts";
+import { buildSubmitFindingsReportPiTool } from "../src/review/orchestrator/orchestratorTools.ts";
 import * as evlog from "../src/evlog.ts";
 import type { ThinkingPolicy } from "../src/agent/runtime/types.ts";
 import {
@@ -2408,6 +2409,63 @@ describe("Pi 1.0 compatibility", () => {
       const result = await session.send("submit", ASK_SEND_OPTS);
       expect(attempts).toBe(2);
       expect(loop.requests).toHaveLength(2);
+      expect(result.end).toBe("completed");
+      await session.dispose();
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("repairs a stringified findings array before validation in a live loop", async () => {
+    const finding = {
+      suggestedSeverity: "P2",
+      file: "src/example.ts",
+      startLine: 7,
+      endLine: 7,
+      title: "Handle the missing value",
+      detail:
+        "When input.value is missing, the changed branch dereferences it instead of returning null.",
+      fixPrompt: "Guard the missing value before dereferencing it.",
+    };
+    let received: unknown;
+    const loop = await startLoopback((_request, response, index) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(
+        index === 0
+          ? openAiTools([
+              {
+                id: "call_findings",
+                name: "submit_findings_report",
+                arguments: JSON.stringify({
+                  status: "findings",
+                  findings: JSON.stringify([finding]),
+                }),
+              },
+            ])
+          : openAiText("done"),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [buildSubmitFindingsReportPiTool()],
+        executors: {
+          submit_findings_report: async (args) => {
+            received = args.findings;
+            return { accepted: true };
+          },
+        },
+      });
+      const result = await session.send("submit", ASK_SEND_OPTS);
+      expect(Array.isArray(received)).toBe(true);
+      expect(received).toEqual([finding]);
       expect(result.end).toBe("completed");
       await session.dispose();
     } finally {

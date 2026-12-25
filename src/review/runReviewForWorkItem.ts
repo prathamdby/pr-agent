@@ -87,6 +87,7 @@ import { runOrchestratedPrReview } from "./orchestrator/orchestratorRun.ts";
 import {
   ledgerFindings,
   type ReviewRunGate,
+  type ReviewRunGateResult,
   type ReviewRunTiming,
 } from "./orchestrator/orchestratorTypes.ts";
 import {
@@ -215,22 +216,32 @@ function reviewRunGate(
 ): ReviewRunGate {
   const deadlineReached = () =>
     Date.now() >= timing.modelStopAtMs || Date.now() >= timing.returnByMs;
+  const checkCancellationBase = async (): Promise<ReviewRunGateResult | undefined> => {
+    if (deadlineReached()) return { kind: "finalize", reason: "deadline" };
+    if (await shouldSkipWork(ctx.pool, ctx.item)) {
+      const fresh = await getWorkItem(ctx.pool, ctx.item.id);
+      const attribution = fresh?.type === "review" ? fresh.payload.cancelAttribution : undefined;
+      return attribution != null
+        ? { kind: "stop", reason: "cancelled", attribution }
+        : { kind: "stop", reason: "superseded" };
+    }
+    if (deadlineReached()) return { kind: "finalize", reason: "deadline" };
+    return undefined;
+  };
   return {
     check: async () => {
-      if (deadlineReached()) return { kind: "finalize", reason: "deadline" };
-      if (await shouldSkipWork(ctx.pool, ctx.item)) {
-        const fresh = await getWorkItem(ctx.pool, ctx.item.id);
-        const attribution = fresh?.type === "review" ? fresh.payload.cancelAttribution : undefined;
-        return attribution != null
-          ? { kind: "stop", reason: "cancelled", attribution }
-          : { kind: "stop", reason: "superseded" };
-      }
-      if (deadlineReached()) return { kind: "finalize", reason: "deadline" };
+      const cancelled = await checkCancellationBase();
+      if (cancelled) return cancelled;
       if ((await ctx.prSurface.getHeadSha()) !== ctx.headSha) {
         staleHeadAtPublish.value = true;
         publishAbortState.staleHead = true;
         return { kind: "stop", reason: "stale_head" };
       }
+      return deadlineReached() ? { kind: "finalize", reason: "deadline" } : { kind: "continue" };
+    },
+    checkCancellation: async () => {
+      const cancelled = await checkCancellationBase();
+      if (cancelled) return cancelled;
       return deadlineReached() ? { kind: "finalize", reason: "deadline" } : { kind: "continue" };
     },
   };
