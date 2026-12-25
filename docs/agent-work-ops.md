@@ -14,6 +14,8 @@ Run the queries against your Postgres. They are read-only unless a block says ot
 
 The worker wakes on Postgres notify for a job that is ready now. `QUEUE_POLLING_INTERVAL_SECONDS` is also the backup poll, so a deferred, retried, or backlogged job still has that bound. pg-boss holds a session for the listener. Transaction-mode PgBouncer cannot keep that subscription, and pg-boss warns and falls back to polling. Use a direct Postgres connection or session pooling when you want the notify wakeup.
 
+pg-boss internal timers are tuned for the app's workloads: flow resolution runs hourly, BAM commands every 10 minutes, the queue cache every 5 minutes, and the cron monitor and send-it workers every 45 seconds. The notify listener heartbeat runs every 60 seconds. The app defines no flows, and its only schedule is the daily retention cron, so a retention tick can start up to about 90 seconds after its scheduled minute. Supervision, queue monitoring, maintenance, reindex, and clock checks keep pg-boss defaults.
+
 The web process commits the accepted event, the dedupe row, the work item, any quota reservation, and the queue job before it returns success. A rollback sends no events. A second delivery of the same mention joins the existing ask and releases the extra reservation.
 
 Acknowledgement, CI projection, and retention are extra lanes. They do not spend a review's retries. CI projection for one head uses one job key, `owner/repo:headSha`, plus a deferred key. Intake and repair share that key.
