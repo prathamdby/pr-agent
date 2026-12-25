@@ -14,7 +14,7 @@ import type { Config } from "../../src/settings/index.ts";
 import type { RequestLogger } from "../../src/evlog.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type { PgBoss, SendOptions } from "pg-boss";
 import {
   loadRenderableHeadCi,
@@ -36,6 +36,7 @@ import {
   loadGithubCapabilityObservation,
   loadGithubCiSourceAvailability,
   recordGithubCiSourceRead,
+  recordGithubCiSourceReads,
   changeGithubPreflightFailureCount,
   recordGithubCapabilityDenial,
 } from "../../src/agentWork/installationSurface.ts";
@@ -235,6 +236,64 @@ function checkRunSnapshot(
 
 function getCiStatusCount(events: readonly { readonly kind: string }[]): number {
   return events.filter((event) => event.kind === "getCiStatus").length;
+}
+
+type QueryRecord = {
+  readonly text: string;
+  readonly values: readonly unknown[] | undefined;
+};
+
+function recordingPool(pool: Pool, statements: QueryRecord[]): Pool {
+  const record = (text: unknown, values?: unknown) => {
+    statements.push({
+      text: typeof text === "string" ? text : JSON.stringify(text),
+      values: Array.isArray(values) ? values : undefined,
+    });
+  };
+  const wrapClient = (client: PoolClient): PoolClient =>
+    new Proxy(client, {
+      get(target, property) {
+        if (property === "query") {
+          return (text: string, values?: unknown[]) => {
+            record(text, values);
+            return (
+              target.query as unknown as (text: string, values?: unknown[]) => Promise<unknown>
+            )(text, values);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  return new Proxy(pool, {
+    get(target, property) {
+      if (property === "query") {
+        return (text: string, values?: unknown[]) => {
+          record(text, values);
+          return (
+            target.query as unknown as (text: string, values?: unknown[]) => Promise<unknown>
+          )(text, values);
+        };
+      }
+      if (property === "connect") {
+        return async () => wrapClient(await target.connect());
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function sourceUpdateStatements(statements: readonly QueryRecord[]): QueryRecord[] {
+  return statements.filter((entry) =>
+    entry.text.includes("UPDATE github_head_ci_sources SET access = $6"),
+  );
+}
+
+function batchedVersionStatements(statements: readonly QueryRecord[]): QueryRecord[] {
+  return statements.filter((entry) =>
+    entry.text.includes("UPDATE pr_head_ci_state SET version = version + $4"),
+  );
 }
 
 describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)", () => {
@@ -737,6 +796,333 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body ?? "",
       ),
     ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("skips listing source-read writes when both sources are unchanged", async () => {
+    const headSha = "list-skip-noop";
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    const pending = ciStateFact({
+      name: "lint",
+      status: "in_progress",
+      conclusion: null,
+      check_run_id: 41,
+      observed_at: "2026-09-13T00:00:02.000Z",
+    });
+    await insertSeededHead(headSha, { lint: pending }, "pending", 1);
+    await insertReviewWorkItem(headSha);
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "available", statusesRead: "available" },
+      },
+    });
+    await loadGithubCiSourceAvailability(pool, scope);
+    await recordGithubCiSourceReads(pool, {
+      ...scope,
+      generation: 1,
+      reads: [
+        { source: "checks", access: "available", complete: true },
+        { source: "statuses", access: "available", complete: true },
+      ],
+    });
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setCiStatus(headSha, {
+      checkRuns: [
+        checkRunSnapshot({
+          id: 41,
+          name: "lint",
+          status: "in_progress",
+          conclusion: null,
+          startedAt: "2026-09-13T00:00:05.000Z",
+        }),
+      ],
+      checkRunsComplete: true,
+      legacyStatuses: [],
+    });
+    const before = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    const statements: QueryRecord[] = [];
+    await executeCiProjectionJob(
+      cfg,
+      recordingPool(pool, statements),
+      boss,
+      { ...scope, kind: "ci_projection" },
+      { createSurface: async () => fake.surface, author: stubCiAuthor([]) },
+    );
+    expect(getCiStatusCount(fake.controls.events)).toBe(1);
+    expect(sourceUpdateStatements(statements)).toHaveLength(0);
+    expect(batchedVersionStatements(statements)).toHaveLength(0);
+    const after = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(after?.version).toBe(before?.version);
+    const availability = await loadGithubCiSourceAvailability(pool, scope);
+    expect(availability.checks).toMatchObject({ access: "available", listingRequired: false });
+    expect(availability.statuses).toMatchObject({ access: "available", listingRequired: false });
+  });
+
+  it("batches both changed listing source reads into one version bump", async () => {
+    const headSha = "list-batch-both";
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    const pending = ciStateFact({
+      name: "lint",
+      status: "in_progress",
+      conclusion: null,
+      check_run_id: 42,
+      observed_at: "2026-09-13T00:00:02.000Z",
+    });
+    await insertSeededHead(headSha, { lint: pending }, "pending", 1);
+    await insertReviewWorkItem(headSha);
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "available", statusesRead: "available" },
+      },
+    });
+    const initial = await loadGithubCiSourceAvailability(pool, scope);
+    expect(initial.checks.listingRequired).toBe(true);
+    expect(initial.statuses.listingRequired).toBe(true);
+    const before = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setCiStatus(headSha, {
+      checkRuns: [
+        checkRunSnapshot({
+          id: 42,
+          name: "lint",
+          status: "in_progress",
+          conclusion: null,
+          startedAt: "2026-09-13T00:00:05.000Z",
+        }),
+      ],
+      checkRunsComplete: true,
+      legacyStatuses: [],
+    });
+    const statements: QueryRecord[] = [];
+    await executeCiProjectionJob(
+      cfg,
+      recordingPool(pool, statements),
+      boss,
+      { ...scope, kind: "ci_projection" },
+      { createSurface: async () => fake.surface, author: stubCiAuthor([]) },
+    );
+    expect(sourceUpdateStatements(statements)).toHaveLength(2);
+    const versionUpdates = batchedVersionStatements(statements);
+    expect(versionUpdates).toHaveLength(1);
+    expect(versionUpdates[0]?.values?.[3]).toBe(2);
+    const after = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(after?.version).toBe((before?.version ?? 0) + 2);
+    const availability = await loadGithubCiSourceAvailability(pool, scope);
+    expect(availability.checks).toMatchObject({ access: "available", listingRequired: false });
+    expect(availability.statuses).toMatchObject({ access: "available", listingRequired: false });
+  });
+
+  it("records cold batched source reads with one sync version bump", async () => {
+    const headSha = "list-batch-cold";
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    await insertSeededHead(headSha, {}, "none", 1);
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "available", statusesRead: "available" },
+      },
+    });
+    const statements: QueryRecord[] = [];
+    expect(
+      await recordGithubCiSourceReads(recordingPool(pool, statements), {
+        ...scope,
+        generation: 1,
+        reads: [
+          { source: "checks", access: "available", complete: true },
+          { source: "statuses", access: "available", complete: true },
+        ],
+      }),
+    ).toBe(true);
+    expect(statements.filter((entry) => entry.text === "BEGIN")).toHaveLength(1);
+    expect(statements.filter((entry) => entry.text === "COMMIT")).toHaveLength(1);
+    expect(sourceUpdateStatements(statements)).toHaveLength(2);
+    const versionUpdates = batchedVersionStatements(statements);
+    expect(versionUpdates).toHaveLength(1);
+    expect(versionUpdates[0]?.values?.[3]).toBe(2);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.version).toBe(4);
+    expect(row?.projectionRepairPending).toBe(true);
+    const availability = await loadGithubCiSourceAvailability(pool, scope);
+    expect(availability.checks).toMatchObject({ access: "available", listingRequired: false });
+    expect(availability.statuses).toMatchObject({ access: "available", listingRequired: false });
+  });
+
+  it("writes an unchanged unknown source read without bumping version", async () => {
+    const headSha = "list-unknown-no-bump";
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    await insertSeededHead(headSha, {}, "none", 1);
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "unknown", statusesRead: "available" },
+      },
+    });
+    await loadGithubCiSourceAvailability(pool, scope);
+    await recordGithubCiSourceRead(pool, {
+      ...scope,
+      source: "statuses",
+      generation: 1,
+      access: "available",
+      complete: true,
+    });
+    const before = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    const getCiStatus = vi.fn(async () => ({
+      checkRuns: [],
+      legacyStatuses: [],
+      checkRunsComplete: true,
+      legacyStatusesComplete: true,
+      sources: {
+        checks: { access: "unknown" as const, complete: false },
+        statuses: { access: "available" as const, complete: true },
+      },
+    }));
+    const statements: QueryRecord[] = [];
+    await executeCiProjectionJob(
+      cfg,
+      recordingPool(pool, statements),
+      boss,
+      { ...scope, kind: "ci_projection" },
+      {
+        createSurface: async () => ({ ...fake.surface, getCiStatus }),
+        author: stubCiAuthor([]),
+      },
+    );
+    expect(getCiStatus).toHaveBeenCalledTimes(1);
+    const updates = sourceUpdateStatements(statements);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.values?.[4]).toBe("checks");
+    expect(updates[0]?.values?.[5]).toBe("unknown");
+    expect(batchedVersionStatements(statements)).toHaveLength(0);
+    const after = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(after?.version).toBe(before?.version);
+    const availability = await loadGithubCiSourceAvailability(pool, scope);
+    expect(availability.checks).toMatchObject({
+      access: "unknown",
+      listingRequired: true,
+      unknownReadCount: 1,
+    });
+    expect(availability.statuses).toMatchObject({ access: "available", listingRequired: false });
+  });
+
+  it("still writes an incomplete available listing after a concurrent clear", async () => {
+    const headSha = "list-incomplete-rearm";
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    const pending = ciStateFact({
+      name: "lint",
+      status: "in_progress",
+      conclusion: null,
+      check_run_id: 51,
+      observed_at: "2026-09-13T00:00:02.000Z",
+    });
+    await insertSeededHead(headSha, { lint: pending }, "pending", 1);
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "available", statusesRead: "available" },
+      },
+    });
+    await loadGithubCiSourceAvailability(pool, scope);
+    await pool.query(
+      `UPDATE github_head_ci_sources SET listing_required = false
+        WHERE owner = $1 AND repo = $2 AND head_sha = $3 AND source = 'statuses'`,
+      [OWNER, REPO, headSha],
+    );
+    const before = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    const getCiStatus = vi.fn(async () => {
+      await pool.query(
+        `UPDATE github_head_ci_sources SET listing_required = false
+          WHERE owner = $1 AND repo = $2 AND head_sha = $3 AND source = 'checks'`,
+        [OWNER, REPO, headSha],
+      );
+      return {
+        checkRuns: [
+          checkRunSnapshot({
+            id: 51,
+            name: "lint",
+            status: "in_progress",
+            conclusion: null,
+            startedAt: "2026-09-13T00:00:05.000Z",
+          }),
+        ],
+        checkRunsComplete: false,
+        legacyStatuses: [],
+        legacyStatusesComplete: true,
+        sources: {
+          checks: { access: "available" as const, complete: false },
+          statuses: { access: "available" as const, complete: true },
+        },
+      };
+    });
+    const statements: QueryRecord[] = [];
+    await executeCiProjectionJob(
+      cfg,
+      recordingPool(pool, statements),
+      boss,
+      { ...scope, kind: "ci_projection" },
+      {
+        createSurface: async () => ({ ...fake.surface, getCiStatus }),
+        author: stubCiAuthor([]),
+      },
+    );
+    expect(getCiStatus).toHaveBeenCalledTimes(1);
+    const updates = sourceUpdateStatements(statements);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.values?.[4]).toBe("checks");
+    const versionUpdates = batchedVersionStatements(statements);
+    expect(versionUpdates).toHaveLength(1);
+    expect(versionUpdates[0]?.values?.[3]).toBe(1);
+    const after = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(after?.version).toBe((before?.version ?? 0) + 1);
+    const availability = await loadGithubCiSourceAvailability(pool, scope);
+    expect(availability.checks).toMatchObject({
+      access: "available",
+      listingRequired: true,
+    });
+    expect(availability.statuses).toMatchObject({ access: "available", listingRequired: false });
+  });
+
+  it("returns false for denied and generation-mismatched batched source reads", async () => {
+    const headSha = "list-batch-denied";
+    const scope = { installationId: 9001, owner: OWNER, repo: REPO, headSha };
+    await insertSeededHead(headSha, {}, "none", 1);
+    await saveGithubCapabilityObservation(pool, {
+      ...scope,
+      observation: {
+        generation: 1,
+        capabilities: { checksRead: "denied", statusesRead: "available" },
+      },
+    });
+    await loadGithubCiSourceAvailability(pool, scope);
+    const before = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(
+      await recordGithubCiSourceReads(pool, {
+        ...scope,
+        generation: 1,
+        reads: [{ source: "checks", access: "available", complete: true }],
+      }),
+    ).toBe(false);
+    expect(
+      await recordGithubCiSourceReads(pool, {
+        ...scope,
+        generation: 99,
+        reads: [{ source: "statuses", access: "available", complete: true }],
+      }),
+    ).toBe(false);
+    const after = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(after?.version).toBe(before?.version);
+    const availability = await loadGithubCiSourceAvailability(pool, scope);
+    expect(availability.checks).toMatchObject({ access: "denied", listingRequired: true });
+    expect(availability.statuses).toMatchObject({ access: "available", listingRequired: true });
   });
 
   function factIn(

@@ -83,11 +83,12 @@ import { errorMessage } from "../../errors/appError.ts";
 import {
   loadGithubCapabilityObservation,
   loadGithubCiSourceAvailability,
-  recordGithubCiSourceRead,
+  recordGithubCiSourceReads,
   recordGithubCapabilityDenial,
   saveGithubCapabilityObservation,
   nextGithubCapabilityObservationGeneration,
   type GithubCiSourceAvailability,
+  type GithubCiSourceRead,
 } from "../installationSurface.ts";
 import {
   capabilityObservationUnconfirmed,
@@ -858,20 +859,32 @@ async function applyGithubCiListingIfNeeded(params: {
     listedRow = refreshed.row;
   }
   if (params.availability == null) return { row: listedRow, retryNeeded: false };
+  const reads: GithubCiSourceRead[] = [];
   for (const source of ["checks", "statuses"] as const) {
     const detail = snapshot.sources?.[source];
-    await recordGithubCiSourceRead(params.pool, {
+    const access =
+      detail?.access ?? (params.availability[source].access === "denied" ? "denied" : "available");
+    const complete =
+      detail?.complete ??
+      (source === "checks"
+        ? snapshot.checkRunsComplete !== false
+        : snapshot.legacyStatusesComplete !== false);
+    const listingRequired = !(access === "available" && complete);
+    const state = params.availability[source];
+    if (
+      access === "unknown" ||
+      (access === "available" && !complete) ||
+      state.access !== access ||
+      state.listingRequired !== listingRequired
+    ) {
+      reads.push({ source, access, complete });
+    }
+  }
+  if (reads.length > 0) {
+    await recordGithubCiSourceReads(params.pool, {
       ...params.data,
-      source,
       generation: params.availability.generation,
-      access:
-        detail?.access ??
-        (params.availability[source].access === "denied" ? "denied" : "available"),
-      complete:
-        detail?.complete ??
-        (source === "checks"
-          ? snapshot.checkRunsComplete !== false
-          : snapshot.legacyStatusesComplete !== false),
+      reads,
     });
   }
   const availability = await loadGithubCiSourceAvailability(params.pool, params.data);

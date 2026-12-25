@@ -271,13 +271,17 @@ export async function loadGithubCiSourceAvailability(
   }
 }
 
-export async function recordGithubCiSourceRead(
+export type GithubCiSourceRead = {
+  readonly source: Source;
+  readonly access: CiSourceAccess;
+  readonly complete: boolean;
+};
+
+export async function recordGithubCiSourceReads(
   pool: Pool,
   input: GithubHeadScope & {
-    readonly source: Source;
     readonly generation: number;
-    readonly access: CiSourceAccess;
-    readonly complete: boolean;
+    readonly reads: readonly GithubCiSourceRead[];
   },
 ): Promise<boolean> {
   const client = await pool.connect();
@@ -289,47 +293,69 @@ export async function recordGithubCiSourceRead(
     );
     const observation = await loadGithubCapabilityObservation(client, input);
     await syncSources(client, input, observation);
-    const updated = await client.query<{ changed: boolean }>(
-      `WITH prior AS (
-        SELECT access, listing_required FROM github_head_ci_sources
+    let changedCount = 0;
+    for (const read of input.reads) {
+      const updated = await client.query<{ changed: boolean }>(
+        `WITH prior AS (
+          SELECT access, listing_required FROM github_head_ci_sources
+            WHERE installation_id = $1 AND owner = $2 AND repo = $3 AND head_sha = $4
+              AND source = $5 AND generation = $8
+        )
+        UPDATE github_head_ci_sources SET access = $6, listing_required = $7,
+            unknown_read_count = CASE WHEN $6 = 'unknown' THEN unknown_read_count + 1 ELSE 0 END,
+            updated_at = now()
           WHERE installation_id = $1 AND owner = $2 AND repo = $3 AND head_sha = $4
             AND source = $5 AND generation = $8
-      )
-      UPDATE github_head_ci_sources SET access = $6, listing_required = $7,
-          unknown_read_count = CASE WHEN $6 = 'unknown' THEN unknown_read_count + 1 ELSE 0 END,
-          updated_at = now()
-        WHERE installation_id = $1 AND owner = $2 AND repo = $3 AND head_sha = $4
-          AND source = $5 AND generation = $8
-          AND NOT (access = 'denied' AND $6 <> 'denied')
-          AND ((access, listing_required) IS DISTINCT FROM ($6::text, $7::boolean) OR $6 = 'unknown')
-        RETURNING (SELECT (access, listing_required) IS DISTINCT FROM ($6::text, $7::boolean) FROM prior) AS changed`,
-      [
-        input.installationId,
-        input.owner,
-        input.repo,
-        input.headSha,
-        input.source,
-        input.access,
-        !(input.access === "available" && input.complete),
-        input.generation,
-      ],
-    );
-    const changed = updated.rows.some((row) => row.changed);
-    if (changed) {
+            AND NOT (access = 'denied' AND $6 <> 'denied')
+            AND ((access, listing_required) IS DISTINCT FROM ($6::text, $7::boolean) OR $6 = 'unknown')
+          RETURNING (SELECT (access, listing_required) IS DISTINCT FROM ($6::text, $7::boolean) FROM prior) AS changed`,
+        [
+          input.installationId,
+          input.owner,
+          input.repo,
+          input.headSha,
+          read.source,
+          read.access,
+          !(read.access === "available" && read.complete),
+          input.generation,
+        ],
+      );
+      if (updated.rows.some((row) => row.changed)) changedCount += 1;
+    }
+    if (changedCount > 0) {
       await client.query(
-        `UPDATE pr_head_ci_state SET version = version + 1, updated_at = now()
+        `UPDATE pr_head_ci_state SET version = version + $4, updated_at = now()
           WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
-        [input.owner, input.repo, input.headSha],
+        [input.owner, input.repo, input.headSha, changedCount],
       );
     }
     await client.query("COMMIT");
-    return changed;
+    return changedCount > 0;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
   }
+}
+
+export async function recordGithubCiSourceRead(
+  pool: Pool,
+  input: GithubHeadScope & {
+    readonly source: Source;
+    readonly generation: number;
+    readonly access: CiSourceAccess;
+    readonly complete: boolean;
+  },
+): Promise<boolean> {
+  return recordGithubCiSourceReads(pool, {
+    installationId: input.installationId,
+    owner: input.owner,
+    repo: input.repo,
+    headSha: input.headSha,
+    generation: input.generation,
+    reads: [{ source: input.source, access: input.access, complete: input.complete }],
+  });
 }
 
 export async function changeGithubPreflightFailureCount(
