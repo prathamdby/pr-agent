@@ -70,6 +70,7 @@ import {
 import {
   advancePrHeadCiRevisionForVerificationSignal,
   isEffectiveVerificationSignalTransition,
+  requestHeadCiProjection,
 } from "../src/agentWork/prHeadCiState.ts";
 import {
   operationIntentMarker,
@@ -218,6 +219,37 @@ function pool(detail?: unknown): Pool {
     query: vi.fn(async () => ({ rows: detail === undefined ? [] : [{ detail }] })),
     connect: vi.fn(async () => client),
   } as unknown as Pool;
+}
+
+function queryAwarePool(details: {
+  readonly threads?: unknown;
+  readonly verificationFailure?: unknown;
+}): Pool & { readonly queries: string[] } {
+  const queries: string[] = [];
+  const client = {
+    query: vi.fn(async (sql: string) => {
+      queries.push(sql);
+      return { rows: [] };
+    }),
+    release: vi.fn(),
+  };
+  const pool = {
+    query: vi.fn(async (sql: string, values?: unknown[]) => {
+      queries.push(sql);
+      if (sql.includes("FROM publish_records")) {
+        const detail =
+          values?.[2] === "verification_failure"
+            ? details.verificationFailure
+            : values?.[2] === "verification_thread_actions"
+              ? details.threads
+              : undefined;
+        return { rows: detail === undefined ? [] : [{ detail }] };
+      }
+      return { rows: [] };
+    }),
+    connect: vi.fn(async () => client),
+  };
+  return Object.assign(pool, { queries }) as unknown as Pool & { readonly queries: string[] };
 }
 
 function resolutionMap(
@@ -1999,6 +2031,144 @@ describe("publishVerificationFailure", () => {
       expect.objectContaining({
         step: "verification_thread_actions",
         detail: { threads: {} },
+      }),
+    );
+  });
+
+  it("skips the clear write when no ledger signal and no prior detail exist", async () => {
+    const nextHead = "e".repeat(40);
+    const db = queryAwarePool({});
+    const params = baseParams({ inventory: [thread], payload: { verdicts: [] } });
+
+    await clearVerificationFailureSignal({
+      pool: db,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(db.queries).toHaveLength(2);
+    expect(db.queries.every((sql) => sql.includes("FROM publish_records"))).toBe(true);
+    expect(db.connect).not.toHaveBeenCalled();
+    expect(recordPublishStep).not.toHaveBeenCalled();
+    expect(advancePrHeadCiRevisionForVerificationSignal).not.toHaveBeenCalled();
+    expect(requestHeadCiProjection).not.toHaveBeenCalled();
+    expect(conversationEdits()).toHaveLength(0);
+  });
+
+  it("clears when a ledger failure signal exists even if the prior detail is inactive", async () => {
+    const nextHead = "f".repeat(40);
+    const params = baseParams({
+      inventory: [thread],
+      payload: { verdicts: [] },
+      pool: queryAwarePool({
+        threads: { failureSignal: { headSha: HEAD_SHA, commentId: 88, surface: "ci_cell" } },
+        verificationFailure: { headSha: HEAD_SHA, active: false },
+      }),
+    });
+    controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      injectVerificationFailureIntoCiCell(
+        reviewSummaryBody({ withCiCell: true }),
+        renderVerificationFailureBlock(),
+      ),
+      88,
+    );
+
+    await clearVerificationFailureSignal({
+      pool: params.pool,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+    expect(advancePrHeadCiRevisionForVerificationSignal).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ headSha: nextHead, effective: false }),
+    );
+    expect(requestHeadCiProjection).toHaveBeenCalled();
+    expect(conversationEdits()).toHaveLength(1);
+    expect(conversationEdits()[0]?.body).not.toContain(VERIFICATION_FAILURE_TEXT);
+  });
+
+  it("clears when the prior detail is active without a ledger signal", async () => {
+    const nextHead = "1".repeat(40);
+    const params = baseParams({
+      inventory: [thread],
+      payload: { verdicts: [] },
+      pool: queryAwarePool({
+        verificationFailure: { headSha: nextHead, active: true },
+      }),
+    });
+
+    await clearVerificationFailureSignal({
+      pool: params.pool,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+    expect(advancePrHeadCiRevisionForVerificationSignal).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ headSha: nextHead, effective: false }),
+    );
+    expect(requestHeadCiProjection).toHaveBeenCalled();
+    expect(conversationEdits()).toHaveLength(0);
+  });
+
+  it("clears when the prior detail is active on another head", async () => {
+    const nextHead = "3".repeat(40);
+    const activeHead = "4".repeat(40);
+    const params = baseParams({
+      inventory: [thread],
+      payload: { verdicts: [] },
+      pool: queryAwarePool({
+        verificationFailure: { headSha: activeHead, active: true },
+      }),
+    });
+
+    await clearVerificationFailureSignal({
+      pool: params.pool,
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      prSurface: params.prSurface,
+      headSha: nextHead,
+      leaseEpoch: 1,
+      boss: {} as import("pg-boss").PgBoss,
+      installationId: 1,
+    });
+
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
       }),
     );
   });

@@ -42,7 +42,10 @@ import {
 import { getWorkItem } from "../../src/agentWork/workItemStateRepository.ts";
 import { recordReviewCheckRun } from "../../src/agentWork/publishRecordRepository.ts";
 import { loadVerificationThreadLedger } from "../../src/agentWork/verificationThreadLedger.ts";
-import { publishVerificationFailure } from "../../src/agent/verification/publishVerification.ts";
+import {
+  clearVerificationFailureSignal,
+  publishVerificationFailure,
+} from "../../src/agent/verification/publishVerification.ts";
 import { legacyFindingId, renderReceipt } from "../../src/review/findingMarker.ts";
 import { availableInstallationCapabilities } from "../../src/github/installationCapabilities.ts";
 import * as appAuth from "../../src/github/appAuth.ts";
@@ -3328,6 +3331,97 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     );
     const cleared = fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL);
     expect(cleared?.body).not.toContain("Verification did not complete");
+  });
+
+  it("skips a no-op verification clear and clears an active failure once", async () => {
+    const headSha = "fa".repeat(20);
+    const workItemId = await insertReviewWorkItem(headSha);
+    const resourceKey = `${OWNER}/${REPO}#${PR_NUMBER}`;
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 1, workItemId),
+      601,
+    );
+    const clear = () =>
+      clearVerificationFailureSignal({
+        pool,
+        workItemId,
+        resourceKey,
+        prSurface: fake.surface,
+        headSha,
+        leaseEpoch: null,
+        boss,
+        installationId: 9001,
+      });
+    const failureRows = async () => {
+      const { rows } = await pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM publish_records
+          WHERE resource_key = $1 AND step = 'verification_failure'`,
+        [resourceKey],
+      );
+      return Number(rows[0]?.count);
+    };
+
+    await clear();
+    await clear();
+    expect(await failureRows()).toBe(0);
+    expect(await loadPrHeadCiState(pool, OWNER, REPO, headSha)).toBeNull();
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toHaveLength(0);
+
+    await publishVerificationFailure({
+      pool,
+      workItemId,
+      resourceKey,
+      prSurface: fake.surface,
+      headSha,
+      leaseEpoch: null,
+      boss,
+      installationId: 9001,
+    });
+    const afterActivate = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(afterActivate?.version).toBe(1);
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      { kind: "ci_projection", installationId: 9001, owner: OWNER, repo: REPO, headSha },
+      { createSurface: async () => fake.surface, author: stubCiAuthor([]) },
+    );
+    expect(fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body).toContain(
+      "Verification did not complete",
+    );
+
+    await deleteQueueJobs(boss, CI_PROJECTION_QUEUE);
+    const beforeClear = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    await clear();
+    const afterClear = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(afterClear?.version).toBe((beforeClear?.version ?? 0) + 1);
+    expect(fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body).not.toContain(
+      "Verification did not complete",
+    );
+    expect(await failureRows()).toBe(1);
+    expect((await boss.findJobs(CI_PROJECTION_QUEUE, {})).length).toBeGreaterThan(0);
+    const { rows: beforeSecond } = await pool.query<{ updated_at: string }>(
+      `SELECT updated_at::text AS updated_at FROM publish_records
+        WHERE resource_key = $1 AND step = 'verification_failure'`,
+      [resourceKey],
+    );
+
+    await deleteQueueJobs(boss, CI_PROJECTION_QUEUE);
+    await clear();
+    expect((await loadPrHeadCiState(pool, OWNER, REPO, headSha))?.version).toBe(
+      afterClear?.version,
+    );
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toHaveLength(0);
+    expect(await failureRows()).toBe(1);
+    const { rows: afterSecond } = await pool.query<{ updated_at: string }>(
+      `SELECT updated_at::text AS updated_at FROM publish_records
+        WHERE resource_key = $1 AND step = 'verification_failure'`,
+      [resourceKey],
+    );
+    expect(afterSecond).toEqual(beforeSecond);
   });
 
   it("keeps projection_repair_pending when a comment edit fails, then clears after success", async () => {

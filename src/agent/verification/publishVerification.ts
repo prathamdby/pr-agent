@@ -1452,10 +1452,14 @@ function priorFromDetail(detail: Record<string, unknown> | null): VerificationSi
   };
 }
 
-async function writeVerificationSignal(params: PublishVerificationFailureParams, active: boolean) {
+function assertPositiveInstallationId(params: PublishVerificationFailureParams) {
   if (params.installationId <= 0) {
     throw new Error("verification failure projection requires a positive installationId");
   }
+}
+
+async function writeVerificationSignal(params: PublishVerificationFailureParams, active: boolean) {
+  assertPositiveInstallationId(params);
   const client = await params.pool.connect();
   try {
     await client.query("BEGIN");
@@ -1553,10 +1557,18 @@ async function stripStoredVerificationFailure(
 }
 
 export async function clearVerificationFailureSignal(params: PublishVerificationFailureParams) {
-  await writeVerificationSignal(params, false);
+  assertPositiveInstallationId(params);
   const ledger = await loadVerificationThreadLedger(params.pool, {
     resourceKey: params.resourceKey,
   });
+  if (ledger.failureSignal == null) {
+    const priorDetail = await createPublishContext(params.pool, {
+      resourceKey: params.resourceKey,
+      reviewLens: VERIFICATION_PUBLISH_LENS,
+    }).latest("verification_failure");
+    if (priorFromDetail(priorDetail)?.active !== true) return;
+  }
+  await writeVerificationSignal(params, false);
   if (ledger.failureSignal == null) return;
   await stripStoredVerificationFailure(params, ledger.failureSignal.commentId);
   await persistLedger(params, clearVerificationFailureSignalFromLedger(ledger));
