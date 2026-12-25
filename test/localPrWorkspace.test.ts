@@ -1,6 +1,13 @@
 import { ChildProcess, execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import {
   chmod,
   lstat,
@@ -154,10 +161,114 @@ function watchWorkspaceObjectStores(objectsDirForRoot: (rootDir: string) => stri
   };
 }
 
+let throttledUploadPackExecPath: string | null = null;
+
+function getThrottledUploadPackExecPath(): string {
+  if (throttledUploadPackExecPath != null) return throttledUploadPackExecPath;
+  const realExecPath = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
+  const dir = mkdtempSync(join(tmpdir(), "workspace-git-exec-"));
+  for (const entry of readdirSync(realExecPath)) {
+    if (entry === "git-upload-pack") continue;
+    symlinkSync(join(realExecPath, entry), join(dir, entry));
+  }
+  const uploadPack = join(realExecPath, "git-upload-pack");
+  const script = `#!${process.execPath}
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const child = spawn(${JSON.stringify(uploadPack)}, process.argv.slice(2), {
+  stdio: ["inherit", "pipe", "inherit"],
+});
+const bytesPerSecond = 16 * 1024 * 1024;
+let start = 0;
+let sent = 0;
+const stop = () => {
+  child.kill("SIGTERM");
+  process.exit(0);
+};
+process.stdout.on("error", (error) => {
+  if (error.code === "EPIPE") stop();
+});
+child.on("error", (error) => {
+  console.error(error);
+  process.exit(1);
+});
+child.on("exit", (code, signal) => {
+  process.exitCode = code ?? (signal ? 1 : 0);
+});
+(async () => {
+  for await (const chunk of child.stdout) {
+    if (start === 0) start = performance.now();
+    sent += chunk.length;
+    const wait = start + (sent / bytesPerSecond) * 1000 - performance.now();
+    if (wait > 1) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (!process.stdout.write(chunk)) await once(process.stdout, "drain");
+  }
+})().catch((error) => {
+  if (error.code !== "EPIPE") {
+    console.error(error);
+    process.exitCode = 1;
+  }
+});
+`;
+  writeFileSync(join(dir, "git-upload-pack"), script, { mode: 0o755 });
+  throttledUploadPackExecPath = dir;
+  return dir;
+}
+
+async function withThrottledGitUploadPack<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.GIT_EXEC_PATH;
+  process.env.GIT_EXEC_PATH = getThrottledUploadPackExecPath();
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.GIT_EXEC_PATH;
+    else process.env.GIT_EXEC_PATH = previous;
+  }
+}
+
+const largeBlobFixtures = new Map<string, Promise<LargeBlobFixture>>();
+
+afterAll(async () => {
+  if (throttledUploadPackExecPath != null) {
+    rmSync(throttledUploadPackExecPath, { recursive: true, force: true });
+    throttledUploadPackExecPath = null;
+  }
+  await Promise.all(
+    [...largeBlobFixtures.values()].map(async (pending) => {
+      const fixture = await pending;
+      await rm(fixture.root, { recursive: true, force: true });
+    }),
+  );
+  largeBlobFixtures.clear();
+});
+
+type LargeBlobFixture = {
+  readonly root: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly prFiles: ListPullRequestFilesResult;
+};
+
+function getLargeBlobPrFixture(options: {
+  readonly payloadBytes: number;
+  readonly largeInBase: boolean;
+}): Promise<LargeBlobFixture> {
+  const key = `${options.payloadBytes}:${String(options.largeInBase)}`;
+  const existing = largeBlobFixtures.get(key);
+  if (existing) return existing;
+  const pending = mkdtemp(join(tmpdir(), "workspace-large-fixture-")).then((root) =>
+    makeLargeBlobPrFixture(root, options),
+  );
+  largeBlobFixtures.set(key, pending);
+  return pending;
+}
+
 async function makeLargeBlobPrFixture(
   root: string,
   options: { readonly payloadBytes: number; readonly largeInBase: boolean },
-) {
+): Promise<LargeBlobFixture> {
   const repo = join(root, "repo");
   const remote = join(root, "remote.git");
   await git(root, ["init", repo]);
@@ -185,6 +296,7 @@ async function makeLargeBlobPrFixture(
   await git(repo, ["push", "origin", "HEAD:refs/pull/1/head"]);
 
   return {
+    root,
     repo,
     remote,
     baseSha,
@@ -475,16 +587,15 @@ describe("local PR workspace", () => {
   });
 
   it("terminates oversized full fetches at the byte ceiling and cleans up the workspace", async () => {
-    const root = await mkdtemp(join(tmpdir(), "workspace-fetch-cap-"));
+    const payloadBytes = 16 * 1024 * 1024;
+    const capBytes = 1024 * 1024;
+    const fixture = await getLargeBlobPrFixture({ payloadBytes, largeInBase: false });
+    const watcher = watchWorkspaceObjectStores((rootDir) => join(rootDir, "private", "objects"));
+    let error: AppError;
     try {
-      const payloadBytes = 24 * 1024 * 1024;
-      const capBytes = 1024 * 1024;
-      const fixture = await makeLargeBlobPrFixture(root, { payloadBytes, largeInBase: false });
-      const watcher = watchWorkspaceObjectStores((rootDir) => join(rootDir, "private", "objects"));
-      let error: AppError;
-      try {
-        error = appErrorOf(
-          await rejectionOf(
+      error = appErrorOf(
+        await rejectionOf(
+          withThrottledGitUploadPack(() =>
             prepareLocalPrWorkspace({
               owner: "owner",
               repo: "repo",
@@ -496,130 +607,118 @@ describe("local PR workspace", () => {
               maxFetchBytes: capBytes,
             }),
           ),
-        );
-      } finally {
-        await watcher.stop();
-      }
+        ),
+      );
+    } finally {
+      await watcher.stop();
+    }
 
-      expect(error.code).toBe("pr_workspace.fetch_too_large");
-      expect(watcher.highWater()).toBeGreaterThan(0);
-      expect(watcher.highWater()).toBeLessThan(8 * 1024 * 1024);
-      expect(watcher.highWater()).toBeLessThan(payloadBytes / 2);
-      expect(workspaceCheckoutTelemetryFromError(error)).toMatchObject({
+    expect(error.code).toBe("pr_workspace.fetch_too_large");
+    expect(watcher.highWater()).toBeGreaterThan(0);
+    expect(watcher.highWater()).toBeLessThan(8 * 1024 * 1024);
+    expect(watcher.highWater()).toBeLessThan(payloadBytes / 2);
+    expect(workspaceCheckoutTelemetryFromError(error)).toMatchObject({
+      mode: "sparse_fallback",
+      fallbackReason: "fetch_too_large",
+      fetchAttempts: [
+        { checkoutMode: "full", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
+        { checkoutMode: "sparse", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
+      ],
+    });
+    expect(retryDispositionFor(error)).toBe("terminal");
+    fetchProof.fullFetchByteCap = {
+      transport: "local-path",
+      payloadBytes,
+      capBytes,
+      highWaterBytes: watcher.highWater(),
+      errorCode: error.code,
+      telemetry: workspaceCheckoutTelemetryFromError(error),
+    };
+    await expectAllocatedWorkspaceRootsRemoved();
+  });
+
+  it("uses sparse fallback when a full fetch crosses the byte ceiling for unselected blobs", async () => {
+    const fixture = await getLargeBlobPrFixture({
+      payloadBytes: 16 * 1024 * 1024,
+      largeInBase: true,
+    });
+    const workspace = await prepareLocalPrWorkspace({
+      owner: "owner",
+      repo: "repo",
+      prNumber: 1,
+      headSha: fixture.headSha,
+      installationToken: "unused",
+      prFiles: fixture.prFiles,
+      remoteUrlOverride: fixture.remote,
+      maxFetchBytes: 1024 * 1024,
+    });
+    try {
+      expect(workspace.checkoutTelemetry).toMatchObject({
         mode: "sparse_fallback",
         fallbackReason: "fetch_too_large",
         fetchAttempts: [
           { checkoutMode: "full", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
-          { checkoutMode: "sparse", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
+          { checkoutMode: "sparse", outcome: "succeeded" },
         ],
       });
-      expect(retryDispositionFor(error)).toBe("terminal");
-      fetchProof.fullFetchByteCap = {
-        transport: "local-path",
-        payloadBytes,
-        capBytes,
-        highWaterBytes: watcher.highWater(),
-        errorCode: error.code,
-        telemetry: workspaceCheckoutTelemetryFromError(error),
+      expect(workspace.reader.checkoutMode).toBe("sparse");
+      expect(await readFile(join(workspace.agentCwd, "src.txt"), "utf8")).toContain("two");
+      await expect(readFile(join(workspace.agentCwd, "huge.bin"))).rejects.toThrow();
+      expect(workspace.reader.checkoutPaths.has("huge.bin")).toBe(false);
+      fetchProof.fullCapSparseFallback = {
+        telemetry: workspace.checkoutTelemetry,
+        coverage: workspace.reader.getCoverage(),
       };
-      await expectAllocatedWorkspaceRootsRemoved();
     } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it("uses sparse fallback when a full fetch crosses the byte ceiling for unselected blobs", async () => {
-    const root = await mkdtemp(join(tmpdir(), "workspace-fetch-cap-fallback-"));
-    try {
-      const fixture = await makeLargeBlobPrFixture(root, {
-        payloadBytes: 24 * 1024 * 1024,
-        largeInBase: true,
-      });
-      const workspace = await prepareLocalPrWorkspace({
-        owner: "owner",
-        repo: "repo",
-        prNumber: 1,
-        headSha: fixture.headSha,
-        installationToken: "unused",
-        prFiles: fixture.prFiles,
-        remoteUrlOverride: fixture.remote,
-        maxFetchBytes: 1024 * 1024,
-      });
-      try {
-        expect(workspace.checkoutTelemetry).toMatchObject({
-          mode: "sparse_fallback",
-          fallbackReason: "fetch_too_large",
-          fetchAttempts: [
-            { checkoutMode: "full", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
-            { checkoutMode: "sparse", outcome: "succeeded" },
-          ],
-        });
-        expect(workspace.reader.checkoutMode).toBe("sparse");
-        expect(await readFile(join(workspace.agentCwd, "src.txt"), "utf8")).toContain("two");
-        await expect(readFile(join(workspace.agentCwd, "huge.bin"))).rejects.toThrow();
-        expect(workspace.reader.checkoutPaths.has("huge.bin")).toBe(false);
-        fetchProof.fullCapSparseFallback = {
-          telemetry: workspace.checkoutTelemetry,
-          coverage: workspace.reader.getCoverage(),
-        };
-      } finally {
-        await workspace.cleanup();
-      }
-    } finally {
-      await rm(root, { recursive: true, force: true });
+      await workspace.cleanup();
     }
   });
 
   it("refuses the sparse fallback when a changed path cannot be encoded", async () => {
-    const root = await mkdtemp(join(tmpdir(), "workspace-fallback-refused-"));
-    try {
-      const fixture = await makeLargeBlobPrFixture(root, {
-        payloadBytes: 24 * 1024 * 1024,
-        largeInBase: true,
-      });
-      const prFiles: ListPullRequestFilesResult = {
-        ...fixture.prFiles,
-        files: [
-          ...fixture.prFiles.files,
-          {
-            filename: "line\nbreak",
-            status: "added",
-            additions: 1,
-            deletions: 0,
-            changes: 1,
-          },
-        ],
-      };
-      const error = appErrorOf(
-        await rejectionOf(
-          prepareLocalPrWorkspace({
-            owner: "owner",
-            repo: "repo",
-            prNumber: 1,
-            headSha: fixture.headSha,
-            installationToken: "unused",
-            prFiles,
-            remoteUrlOverride: fixture.remote,
-            maxFetchBytes: 1024 * 1024,
-          }),
-        ),
-      );
-      expect(error.code).toBe("pr_workspace.fetch_too_large");
-      const telemetry = workspaceCheckoutTelemetryFromError(error);
-      expect(telemetry).toMatchObject({
-        mode: "full",
-        fallbackReason: null,
-        fetchAttempts: [{ checkoutMode: "full", outcome: "failed" }],
-      });
-      expect(telemetry?.fetchAttempts).toHaveLength(1);
-      fetchProof.unrepresentableSparseFallbackRefused = {
-        errorCode: error.code,
-        telemetry,
-      };
-      await expectAllocatedWorkspaceRootsRemoved();
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    const fixture = await getLargeBlobPrFixture({
+      payloadBytes: 16 * 1024 * 1024,
+      largeInBase: true,
+    });
+    const prFiles: ListPullRequestFilesResult = {
+      ...fixture.prFiles,
+      files: [
+        ...fixture.prFiles.files,
+        {
+          filename: "line\nbreak",
+          status: "added",
+          additions: 1,
+          deletions: 0,
+          changes: 1,
+        },
+      ],
+    };
+    const error = appErrorOf(
+      await rejectionOf(
+        prepareLocalPrWorkspace({
+          owner: "owner",
+          repo: "repo",
+          prNumber: 1,
+          headSha: fixture.headSha,
+          installationToken: "unused",
+          prFiles,
+          remoteUrlOverride: fixture.remote,
+          maxFetchBytes: 1024 * 1024,
+        }),
+      ),
+    );
+    expect(error.code).toBe("pr_workspace.fetch_too_large");
+    const telemetry = workspaceCheckoutTelemetryFromError(error);
+    expect(telemetry).toMatchObject({
+      mode: "full",
+      fallbackReason: null,
+      fetchAttempts: [{ checkoutMode: "full", outcome: "failed" }],
+    });
+    expect(telemetry?.fetchAttempts).toHaveLength(1);
+    fetchProof.unrepresentableSparseFallbackRefused = {
+      errorCode: error.code,
+      telemetry,
+    };
+    await expectAllocatedWorkspaceRootsRemoved();
   });
 
   it("materializes every encodable hostile filename byte-exact in a sparse checkout", async () => {
@@ -887,16 +986,15 @@ describe("local PR workspace", () => {
   });
 
   it("terminates sparse checkout blob backfill at the byte ceiling", async () => {
-    const root = await mkdtemp(join(tmpdir(), "workspace-sparse-fetch-cap-"));
+    const payloadBytes = 16 * 1024 * 1024;
+    const capBytes = 1024 * 1024;
+    const fixture = await getLargeBlobPrFixture({ payloadBytes, largeInBase: false });
+    const watcher = watchWorkspaceObjectStores((rootDir) => join(rootDir, "private", "objects"));
+    let error: AppError;
     try {
-      const payloadBytes = 24 * 1024 * 1024;
-      const capBytes = 1024 * 1024;
-      const fixture = await makeLargeBlobPrFixture(root, { payloadBytes, largeInBase: false });
-      const watcher = watchWorkspaceObjectStores((rootDir) => join(rootDir, "private", "objects"));
-      let error: AppError;
-      try {
-        error = appErrorOf(
-          await rejectionOf(
+      error = appErrorOf(
+        await rejectionOf(
+          withThrottledGitUploadPack(() =>
             prepareLocalPrWorkspace({
               owner: "owner",
               repo: "repo",
@@ -909,45 +1007,43 @@ describe("local PR workspace", () => {
               maxFetchBytes: capBytes,
             }),
           ),
-        );
-      } finally {
-        await watcher.stop();
-      }
-
-      expect(error.code).toBe("pr_workspace.fetch_too_large");
-      expect(error.context).toMatchObject({
-        operation: "checkout",
-        signal: "SIGTERM",
-        killed: true,
-      });
-      expect(watcher.highWater()).toBeGreaterThan(0);
-      expect(watcher.highWater()).toBeLessThan(8 * 1024 * 1024);
-      expect(watcher.highWater()).toBeLessThan(payloadBytes / 2);
-      expect(workspaceCheckoutTelemetryFromError(error)).toMatchObject({
-        mode: "sparse",
-        fallbackReason: null,
-        fetchAttempts: [
-          {
-            checkoutMode: "sparse",
-            outcome: "failed",
-            errorCode: "pr_workspace.fetch_too_large",
-            signal: "SIGTERM",
-            killed: true,
-          },
-        ],
-      });
-      fetchProof.sparseBackfillByteCap = {
-        transport: "local-path",
-        payloadBytes,
-        capBytes,
-        highWaterBytes: watcher.highWater(),
-        errorCode: error.code,
-        telemetry: workspaceCheckoutTelemetryFromError(error),
-      };
-      await expectAllocatedWorkspaceRootsRemoved();
+        ),
+      );
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await watcher.stop();
     }
+
+    expect(error.code).toBe("pr_workspace.fetch_too_large");
+    expect(error.context).toMatchObject({
+      operation: "checkout",
+      signal: "SIGTERM",
+      killed: true,
+    });
+    expect(watcher.highWater()).toBeGreaterThan(0);
+    expect(watcher.highWater()).toBeLessThan(8 * 1024 * 1024);
+    expect(watcher.highWater()).toBeLessThan(payloadBytes / 2);
+    expect(workspaceCheckoutTelemetryFromError(error)).toMatchObject({
+      mode: "sparse",
+      fallbackReason: null,
+      fetchAttempts: [
+        {
+          checkoutMode: "sparse",
+          outcome: "failed",
+          errorCode: "pr_workspace.fetch_too_large",
+          signal: "SIGTERM",
+          killed: true,
+        },
+      ],
+    });
+    fetchProof.sparseBackfillByteCap = {
+      transport: "local-path",
+      payloadBytes,
+      capBytes,
+      highWaterBytes: watcher.highWater(),
+      errorCode: error.code,
+      telemetry: workspaceCheckoutTelemetryFromError(error),
+    };
+    await expectAllocatedWorkspaceRootsRemoved();
   });
 
   it("builds a symbol index for checkout paths and tolerates index build failure", async () => {
@@ -1784,6 +1880,9 @@ function serveGitHttpBackend(projectRoot: string, req: IncomingMessage, res: Ser
     res.writeHead(status, headers);
     res.write(pending.subarray(end + 4));
   });
+  res.on("close", () => {
+    if (!res.writableEnded) cgi.kill("SIGKILL");
+  });
   cgi.stdout.on("end", () => res.end());
   cgi.on("error", () => res.destroy());
 }
@@ -1912,14 +2011,24 @@ describe("workspace git fetch over HTTP", () => {
   it("falls back to sparse in the same attempt after a silent full fetch times out", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-silent-fetch-"));
     const { headSha, prFiles } = await makeHttpPrRemote(root);
-    const server = await startGitHttpServer(root, (index) => (index === 0 ? "hold" : "serve"));
+    let holdNextFullFetch = false;
+    const server = await startGitHttpServer(root, () => {
+      if (holdNextFullFetch) {
+        holdNextFullFetch = false;
+        return "hold";
+      }
+      return "serve";
+    });
     try {
+      await execFile("git", ["ls-remote", server.url]);
+      const heldIndex = server.requests.length;
+      holdNextFullFetch = true;
       const workspace = await prepareLocalPrWorkspace({
         owner: "owner",
         repo: "repo",
         prNumber: 1,
         headSha,
-        installationToken: "ghs_SYNTHETICSILENTFETCHTOKEN0000000000",
+        installationToken: "SYNTHETICSILENTFETCHTOKEN0123456789",
         prFiles,
         remoteUrlOverride: server.url,
         fetchTimeoutMs: 1_500,
@@ -1951,9 +2060,9 @@ describe("workspace git fetch over HTTP", () => {
           timeoutSource: null,
         });
 
-        const held = server.requests[0];
+        const held = server.requests[heldIndex];
         const firstSparseRequest = server.requests.find(
-          (request) => request.index > 0 && request.method === "GET",
+          (request) => request.index > heldIndex && request.method === "GET",
         );
         expect(held?.closedAt).not.toBeNull();
         expect(firstSparseRequest).toBeDefined();
@@ -2016,6 +2125,7 @@ describe("workspace git fetch over HTTP", () => {
           async () => annotateExecution({ extra: properties }),
         );
         await drain();
+        expect(JSON.stringify(spans)).not.toContain("SYNTHETICSILENTFETCHTOKEN");
         const executionSpan = spans.find((span) => span.$ai_span_name === "execution");
         expect(executionSpan).toMatchObject({ status: "ok", ...properties });
         expect(executionSpan).not.toHaveProperty("$ai_error");
@@ -2047,17 +2157,16 @@ describe("workspace git fetch over HTTP", () => {
   });
 
   it("terminates an oversized smart-http fetch at the byte ceiling", async () => {
-    const root = await mkdtemp(join(tmpdir(), "workspace-http-fetch-cap-"));
+    const payloadBytes = 16 * 1024 * 1024;
+    const capBytes = 1024 * 1024;
+    const fixture = await getLargeBlobPrFixture({ payloadBytes, largeInBase: false });
+    const server = await startGitHttpServer(fixture.root, () => "serve");
+    const watcher = watchWorkspaceObjectStores((rootDir) => join(rootDir, "private", "objects"));
+    let error: AppError;
     try {
-      const payloadBytes = 24 * 1024 * 1024;
-      const capBytes = 1024 * 1024;
-      const fixture = await makeLargeBlobPrFixture(root, { payloadBytes, largeInBase: false });
-      const server = await startGitHttpServer(root, () => "serve");
-      const watcher = watchWorkspaceObjectStores((rootDir) => join(rootDir, "private", "objects"));
-      let error: AppError;
-      try {
-        error = appErrorOf(
-          await rejectionOf(
+      error = appErrorOf(
+        await rejectionOf(
+          withThrottledGitUploadPack(() =>
             prepareLocalPrWorkspace({
               owner: "owner",
               repo: "repo",
@@ -2069,43 +2178,41 @@ describe("workspace git fetch over HTTP", () => {
               maxFetchBytes: capBytes,
             }),
           ),
-        );
-      } finally {
-        await watcher.stop();
-        await server.close();
-      }
-
-      expect(error.code).toBe("pr_workspace.fetch_too_large");
-      expect(watcher.highWater()).toBeGreaterThan(0);
-      expect(watcher.highWater()).toBeLessThan(8 * 1024 * 1024);
-      expect(watcher.highWater()).toBeLessThan(payloadBytes / 2);
-      expect(workspaceCheckoutTelemetryFromError(error)).toMatchObject({
-        mode: "sparse_fallback",
-        fallbackReason: "fetch_too_large",
-        fetchAttempts: [
-          { checkoutMode: "full", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
-          { checkoutMode: "sparse", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
-        ],
-      });
-      const fetches = fetchInvocations();
-      expect(fetches).toHaveLength(2);
-      expect(fetches[0]).not.toContain("--filter=blob:none");
-      expect(fetches[1]).toContain("--filter=blob:none");
-      fetchProof.smartHttpByteCap = {
-        transport: "smart-http",
-        payloadBytes,
-        capBytes,
-        highWaterBytes: watcher.highWater(),
-        errorCode: error.code,
-        telemetry: workspaceCheckoutTelemetryFromError(error),
-        fetchInvocations: fetches.map((line) =>
-          line.includes("--filter=blob:none") ? "sparse" : "full",
         ),
-      };
-      await expectAllocatedWorkspaceRootsRemoved();
+      );
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await watcher.stop();
+      await server.close();
     }
+
+    expect(error.code).toBe("pr_workspace.fetch_too_large");
+    expect(watcher.highWater()).toBeGreaterThan(0);
+    expect(watcher.highWater()).toBeLessThan(8 * 1024 * 1024);
+    expect(watcher.highWater()).toBeLessThan(payloadBytes / 2);
+    expect(workspaceCheckoutTelemetryFromError(error)).toMatchObject({
+      mode: "sparse_fallback",
+      fallbackReason: "fetch_too_large",
+      fetchAttempts: [
+        { checkoutMode: "full", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
+        { checkoutMode: "sparse", outcome: "failed", errorCode: "pr_workspace.fetch_too_large" },
+      ],
+    });
+    const fetches = fetchInvocations();
+    expect(fetches).toHaveLength(2);
+    expect(fetches[0]).not.toContain("--filter=blob:none");
+    expect(fetches[1]).toContain("--filter=blob:none");
+    fetchProof.smartHttpByteCap = {
+      transport: "smart-http",
+      payloadBytes,
+      capBytes,
+      highWaterBytes: watcher.highWater(),
+      errorCode: error.code,
+      telemetry: workspaceCheckoutTelemetryFromError(error),
+      fetchInvocations: fetches.map((line) =>
+        line.includes("--filter=blob:none") ? "sparse" : "full",
+      ),
+    };
+    await expectAllocatedWorkspaceRootsRemoved();
   });
 
   it("falls back to sparse after a generic Git transport failure", async () => {

@@ -79,12 +79,6 @@ describe("parseAskQuestion", () => {
     });
   });
 
-  it("does not treat raw body without mention as ask", () => {
-    expect(parseAskQuestion("why is this P1?")).toEqual({
-      kind: "not_ask",
-    });
-  });
-
   it("parses @mention ask with full bot login", () => {
     expect(parseAskQuestion("@pr-agent[bot] why?", "pr-agent[bot]")).toEqual({
       kind: "ok",

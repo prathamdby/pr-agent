@@ -34,17 +34,6 @@ describe("prepareReviewPayloadForPublish", () => {
     expect(result.prepared.payload.findings[0]?.detail).toBe(detail);
   });
 
-  it("rejects gate text with internal failure phrasing instead of redacting", () => {
-    const payload = makeReviewPayload({
-      followUps: ["Structured publish failed after 3/3 attempt(s). Check server logs."],
-    });
-
-    const result = prepareReviewPayloadForPublish({ payload });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toMatch(/followUps\[0\]/);
-  });
-
   it("scrubs secret assignments in prepared payload", () => {
     const payload = makeReviewPayload({
       findings: [

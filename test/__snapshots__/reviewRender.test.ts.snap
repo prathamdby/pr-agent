@@ -46,32 +46,6 @@ Guard the map with a mutex or use Ref.modify.
 <!-- pr-agent:finding v=1 id=l_1RHN0T8AAC34BEHSKD7AX21ZXR lens=correctness sev=P0 -->"
 `;
 
-exports[`renderInlineThreadBody > P1 with fixPrompt accordion 1`] = `
-"**P1** · **Missing await**
-
-\`src/b.ts\` · line 1
-
-Promise not awaited in handler.
-
-<details>
-<summary>Prompt to fix</summary>
-
-\`\`\`
-Verify each finding against current code. Fix only still-valid issues, skip the rest with a brief reason, and keep changes minimal.
-
-Repository: acme/widgets
-Pull request: #42
-Head SHA: abc123def456
-
-[P1] @src/b.ts line 1
-Await the promise before returning.
-\`\`\`
-
-</details>
-
-<!-- pr-agent:finding v=1 id=l_1RHN0T8AAC34BEHSKD7AX21ZXR lens=correctness sev=P1 -->"
-`;
-
 exports[`renderReviewSummaryComment > drops finding rows from the tail when compact mode still exceeds the body budget 1`] = `
 "## PR Agent Review
 

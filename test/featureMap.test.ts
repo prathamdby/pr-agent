@@ -2,11 +2,19 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+
+const RELEASE_SCRIPT = path.join(process.cwd(), "scripts", "release.mjs");
+const releaseFns = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as unknown as Record<
+  string,
+  (...args: unknown[]) => unknown
+>;
 
 const GATE_BASE = {
   CHANGES_RESULT: "success",
   CHECK_RESULT: "success",
+  UNIT_RESULT: "success",
   COMMIT_MESSAGES_RESULT: "success",
   INTEGRATION_RESULT: "skipped",
   DOCKER_RESULT: "skipped",
@@ -230,6 +238,22 @@ describe("ci gate", () => {
     },
   );
 
+  it.each(["skipped", "cancelled", "failure"] as const)(
+    "rejects unit=%s when no downstream job is selected",
+    (unit) => {
+      expect(
+        gateExit({
+          UNIT_RESULT: unit,
+          BACKEND_SELECTED: "false",
+          SITE_SELECTED: "false",
+          INTEGRATION_RESULT: "skipped",
+          DOCKER_RESULT: "skipped",
+          SITE_RESULT: "skipped",
+        }),
+      ).toBe(1);
+    },
+  );
+
   it("accepts a successful check when unselected jobs are skipped", () => {
     expect(gateExit({})).toBe(0);
   });
@@ -272,7 +296,6 @@ type ReleaseFixtureRepo = {
   cleanup: () => void;
 };
 
-const RELEASE_SCRIPT = path.join(process.cwd(), "scripts", "release.mjs");
 const COMMIT_CHECKER_SCRIPT = path.join(process.cwd(), "scripts", "check-commit-messages.mjs");
 
 function runGit(cwd: string, args: string[]): string {
@@ -380,8 +403,6 @@ function createReleaseFixture(options?: {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-agent-release-"));
   const version = options?.version ?? "0.1.0";
   runGit(dir, ["init", "-b", "main"]);
-  runGit(dir, ["config", "user.name", "Test Maintainer"]);
-  runGit(dir, ["config", "user.email", "maintainer@example.com"]);
 
   const writeFiles = (files: Record<string, string | null>) => {
     for (const [rel, content] of Object.entries(files)) {
@@ -456,25 +477,13 @@ function callReleaseModule<T>(
   fnName: string,
   args: unknown[],
 ): { ok: true; value: T } | { ok: false; error: string } {
-  const code = `
-    import fs from "node:fs";
-    import * as release from ${JSON.stringify(RELEASE_SCRIPT)};
-    const payload = JSON.parse(fs.readFileSync(0, "utf8"));
-    try {
-      const result = await release[payload.fnName](...payload.args);
-      process.stdout.write(JSON.stringify({ ok: true, value: result }));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stdout.write(JSON.stringify({ ok: false, error: message }));
-    }
-  `;
-  const raw = execFileSync(process.execPath, ["--input-type=module", "-e", code], {
-    cwd: process.cwd(),
-    input: JSON.stringify({ fnName, args }),
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  return JSON.parse(raw) as { ok: true; value: T } | { ok: false; error: string };
+  try {
+    const fn = releaseFns[fnName];
+    if (fn === undefined) throw new Error(`Unknown release export: ${fnName}`);
+    return { ok: true, value: fn(...args) as T };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 function runReleaseCli(

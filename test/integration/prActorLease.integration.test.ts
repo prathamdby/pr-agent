@@ -3171,6 +3171,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     },
   );
   describe("worker shutdown terminal marks (#643)", () => {
+    const TEST_SETTLE_TIMEOUT_MS = 500;
     let diagnosticsBoss: PgBoss;
     let databaseUrl: string;
 
@@ -3244,7 +3245,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
               events.push("settle:durable");
               reserveStartedResolve();
             }
-            return tracker.settle(timeoutMs, settleOptions);
+            return tracker.settle(Math.min(timeoutMs, TEST_SETTLE_TIMEOUT_MS), settleOptions);
           },
         };
       });

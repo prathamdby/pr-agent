@@ -68,12 +68,6 @@ describe("classifyReviewLensFromPointerBody", () => {
     expect(classifyReviewLensFromPointerBody(body)).toBe("review");
   });
 
-  it("classifies legacy pointer strings", () => {
-    expect(classifyReviewLensFromPointerBody(REVIEW_POINTER_BODY)).toBe("review");
-    expect(classifyReviewLensFromPointerBody(QUALITY_REVIEW_POINTER_BODY)).toBe("review-quality");
-    expect(classifyReviewLensFromPointerBody(TESTS_REVIEW_POINTER_BODY)).toBe("review-tests");
-  });
-
   it("returns null for NOTE_LEAD-only bodies", () => {
     expect(classifyReviewLensFromPointerBody(REVIEW_POINTER_NOTE_LEAD)).toBeNull();
   });

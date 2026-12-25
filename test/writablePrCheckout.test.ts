@@ -180,7 +180,7 @@ describe("writable PR checkout", () => {
       await git(repo, ["config", "user.email", "test@example.com"]);
       await git(repo, ["config", "user.name", "Test"]);
       await writeFile(join(repo, "src.txt"), "one\n");
-      await writeFile(join(repo, "huge.bin"), randomBytes(24 * 1024 * 1024));
+      await writeFile(join(repo, "huge.bin"), randomBytes(16 * 1024 * 1024));
       await git(repo, ["add", "."]);
       await git(repo, ["commit", "-m", "oversized head"]);
       await git(root, ["init", "--bare", remote]);

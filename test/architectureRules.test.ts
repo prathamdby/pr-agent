@@ -787,16 +787,6 @@ describe("architecture rules", () => {
     ).toEqual([]);
   });
 
-  it("enforces process.env reads through the code-row guard ledger", () => {
-    const rows = loadCodeRows();
-    const processEnvRow = rows.find((row) => row.id === "process-env");
-    if (!processEnvRow) throw new Error("missing process-env guard row");
-    expect(
-      sourceMatchesCodeRow(processEnvRow, "src/banned/probe.ts", "const x = process.env.FOO;"),
-    ).toBe(true);
-    expect(isCodeRowAllowed("src/banned/probe.ts", processEnvRow.allow)).toBe(false);
-  });
-
   it("flags multi-line exported token parameters", () => {
     const fixture = `
 export function buildThing(

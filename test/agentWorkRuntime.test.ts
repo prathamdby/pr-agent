@@ -321,12 +321,21 @@ describe("agent work runtime teardown", () => {
     });
     void resources.executions.track(() => durable, { durable: true });
 
-    const started = Date.now();
-    await resources.close();
-    const elapsed = Date.now() - started;
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const closing = resources.close().then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(2 * TEST_SETTLE_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await closing;
+      expect(settled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
 
-    expect(elapsed).toBeGreaterThanOrEqual(2 * TEST_SETTLE_TIMEOUT_MS - 10);
-    expect(elapsed).toBeLessThan(2_000);
     expect(runtimeMocks.warnings).toContain("agent_worker_shutdown_incomplete");
     expect(runtimeMocks.warningMeta).toContainEqual(
       expect.objectContaining({ settleTimeoutMs: TEST_SETTLE_TIMEOUT_MS }),

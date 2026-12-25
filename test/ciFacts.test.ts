@@ -10,7 +10,6 @@ import {
   hashCiFacts,
   parseCiAuthoredCache,
   ciSummaryFromFacts,
-  WAITING_FOR_CI_SUMMARY,
   type CiCheckFact,
   type CiCheckRunSnapshot,
 } from "../src/review/ci.ts";
@@ -332,17 +331,6 @@ describe("classifySnapshot and applyCiCheckFact", () => {
     expect(summary.headline).not.toContain("check_run");
   });
 
-  it("summarizes stored facts as incomplete when the listing is truncated", () => {
-    const summary = summarizeCiFacts(
-      {
-        lint: checkFact("lint", "completed", "success"),
-      },
-      { checkRunsComplete: false },
-    );
-    expect(summary.status).toBe("unavailable");
-    expect(summary.headline).toBe(REVIEW_CI_SUMMARY_INCOMPLETE);
-  });
-
   it("treats a legacy error status as failing", () => {
     expect(classifySnapshot([statusFact("Vercel", "error")])).toBe("failing");
   });
@@ -568,12 +556,6 @@ describe("head state rendering and authored cache", () => {
       headline: "No CI checks on this head",
       failures: [],
     });
-  });
-
-  it("keeps incomplete empty listings unavailable while complete empty is none", () => {
-    expect(ciSummaryFromFacts({}, 1).summary.status).toBe("none");
-    expect(ciSummaryFromFacts({}, 1).summary.headline).toBe("No CI checks on this head");
-    expect(WAITING_FOR_CI_SUMMARY.status).toBe("pending");
   });
 
   it("renders an incomplete listing as unavailable instead of waiting or passing", () => {

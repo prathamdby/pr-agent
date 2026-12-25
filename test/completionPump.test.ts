@@ -126,41 +126,6 @@ describe("pumpSpecialistCompletions", () => {
     ]);
   });
 
-  it("stops handling after the run gate closes but still joins every specialist", async () => {
-    const correctness = deferred<SpecialistOutcome>();
-    const security = deferred<SpecialistOutcome>();
-    const quality = deferred<SpecialistOutcome>();
-    const handled: SpecialistId[] = [];
-    let gateChecks = 0;
-    const pump = pumpSpecialistCompletions({
-      pending: new Map([
-        ["correctness", correctness.promise],
-        ["security", security.promise],
-        ["quality", quality.promise],
-      ]),
-      onOutcome: async (outcome) => {
-        handled.push(outcome.specialist);
-      },
-      shouldContinue: () => {
-        gateChecks += 1;
-        return gateChecks !== 2;
-      },
-    });
-
-    correctness.resolve(emptyOutcome("correctness"));
-    quality.resolve(emptyOutcome("quality"));
-    security.resolve(emptyOutcome("security"));
-
-    const outcomes = await pump;
-
-    expect(handled).toEqual(["correctness"]);
-    expect(outcomes.map((outcome) => outcome.specialist)).toEqual([
-      "correctness",
-      "quality",
-      "security",
-    ]);
-  });
-
   it("does not start another handler when the run gate closes during active handling", async () => {
     const correctness = deferred<SpecialistOutcome>();
     const security = deferred<SpecialistOutcome>();

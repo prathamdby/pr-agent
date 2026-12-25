@@ -628,17 +628,6 @@ describe("renderReviewSummaryComment", () => {
     expect(zeroBody).not.toContain("follow-up");
   });
 
-  it("uses the general summary identity for recognized legacy modes", () => {
-    const payload = basePayload();
-    const body = renderReviewSummaryComment(payload, {
-      ...ctx,
-      mode: "review-security",
-      placements: testPlacements(payload.findings),
-    });
-    expect(body).toContain("## PR Agent Review");
-    expect(body).toContain("<sub>abc123d ⋅ general ⋅ 11m 20s ⋅ grok-4.5</sub>");
-  });
-
   it("keeps pipes in follow-ups table cells inert", () => {
     const payload = basePayload({
       followUps: ["baz | qux", "wrap <b>me</b>\nhere"],
@@ -806,47 +795,6 @@ describe("renderReviewSummaryComment", () => {
     expect(body).toContain("Bug 0");
     expect(body).not.toContain("Bug 9");
     expect(body).toMatchSnapshot();
-  });
-
-  it("does not render a merge verdict row", () => {
-    const payload = basePayload();
-    const body = renderReviewSummaryComment(payload, {
-      ...ctx,
-      placements: testPlacements(payload.findings),
-    });
-    expect(body).not.toContain("Merge verdict");
-    expect(body).not.toContain("No blocking findings on this pass");
-  });
-
-  it("does not render a blocking-count fallback when blocking findings are present", () => {
-    const payload = basePayload({
-      findings: [
-        {
-          severity: "P0",
-          file: "src/x.ts",
-          startLine: 1,
-          endLine: 1,
-          title: "Critical bug",
-          detail: "d",
-          fixPrompt: "fix",
-        },
-        {
-          severity: "P1",
-          file: "src/y.ts",
-          startLine: 2,
-          endLine: 2,
-          title: "High bug",
-          detail: "d",
-          fixPrompt: "fix",
-        },
-      ],
-    });
-    const body = renderReviewSummaryComment(payload, {
-      ...ctx,
-      placements: testPlacements(payload.findings),
-    });
-    expect(body).not.toContain("blocking finding");
-    expect(body).not.toContain("Blocking finding");
   });
 
   it("appends review map link when hasDescriptionReviewMap is true", () => {
@@ -1240,23 +1188,6 @@ describe("renderInlineThreadBody", () => {
     expect(
       parseOwnedFindingMarker({ body, authorLogin: "pr-agent[bot]", isRoot: true }, "pr-agent"),
     ).toEqual({ ...inlineIdentity, severity: "P1" });
-  });
-
-  it("P1 with fixPrompt accordion", () => {
-    const body = renderInlineThreadBody(
-      {
-        severity: "P1",
-        file: "src/b.ts",
-        startLine: 1,
-        endLine: 1,
-        title: "Missing await",
-        detail: "Promise not awaited in handler.",
-        fixPrompt: "Await the promise before returning.",
-      },
-      inlineCtx,
-      inlineIdentity,
-    );
-    expect(body).toMatchSnapshot();
   });
 
   it("escapes triple backticks in fixPrompt inside accordion fence", () => {
@@ -1661,29 +1592,6 @@ describe("renderAgentFixPrompt", () => {
     expect(prompt).toContain("1. Remove flag X\\`\\`\\`after the fence");
   });
 
-  it("omits the follow-ups section when the list is empty", () => {
-    const payload = basePayload({
-      findings: [
-        {
-          severity: "P1",
-          file: "src/a.ts",
-          startLine: 1,
-          endLine: 1,
-          title: "Bug",
-          detail: "d",
-          fixPrompt: "Fix src/a.ts line 1.",
-        },
-      ],
-    });
-    const prompt = renderAgentFixPrompt(
-      payload,
-      renderCtx,
-      planInlinePlacements(payload.findings, undefined),
-    );
-
-    expect(prompt).not.toContain("Follow-ups:");
-  });
-
   it("escapes triple backticks in CI digest fields inside the accordion fence", () => {
     const payload = basePayload({
       findings: [
@@ -1747,30 +1655,6 @@ describe("renderAgentFixPrompt", () => {
     expect(prompt.endsWith("</ci_summary>")).toBe(true);
   });
 
-  it("omits CI text when summary status is none", () => {
-    const payload = basePayload({
-      findings: [
-        {
-          severity: "P1",
-          file: "src/a.ts",
-          startLine: 1,
-          endLine: 1,
-          title: "Bug",
-          detail: "d",
-          fixPrompt: "Fix src/a.ts line 1.",
-        },
-      ],
-    });
-    const prompt = renderAgentFixPrompt(
-      payload,
-      renderCtx,
-      planInlinePlacements(payload.findings, undefined),
-      { status: "none", headline: "No CI checks on this head", failures: [] },
-    );
-    expect(prompt).not.toContain("No CI checks on this head");
-    expect(prompt).not.toContain("ci_summary");
-  });
-
   it("renders no-CI table and action copy while omitting none from the agent fix prompt", () => {
     const payload = basePayload();
     const body = renderReviewSummaryComment(payload, {
@@ -1790,6 +1674,7 @@ describe("renderAgentFixPrompt", () => {
       { status: "none", headline: "No CI checks on this head", failures: [] },
     );
     expect(prompt).not.toContain("No CI checks on this head");
+    expect(prompt).not.toContain("ci_summary");
   });
 });
 

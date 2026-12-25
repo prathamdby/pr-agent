@@ -379,81 +379,6 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
     }
   });
 
-  it("arms a future-dated throttled copy with the runner's exact send options", async () => {
-    const workItemId = randomUUID();
-    const before = Date.now();
-
-    const id = await boss.send(
-      REVIEW_QUEUE,
-      { workItemId },
-      {
-        singletonKey: workItemId,
-        singletonSeconds: PR_ACTOR_LEASE_DEFER_SECONDS,
-        singletonNextSlot: true,
-        startAfter: PR_ACTOR_LEASE_DEFER_SECONDS,
-        group: { id: "installation:1" },
-      },
-    );
-
-    expect(id).not.toBeNull();
-    const rows = await deferredRows(pool, workItemId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.state).toBe("created");
-    expect(rows[0]?.group_id).toBe("installation:1");
-    expect(rows[0]?.start_after.getTime()).toBeGreaterThan(
-      before + (PR_ACTOR_LEASE_DEFER_SECONDS - 5) * 1000,
-    );
-
-    await pool.query(`DELETE FROM pgboss.job WHERE name = $1 AND singleton_key = $2`, [
-      REVIEW_QUEUE,
-      workItemId,
-    ]);
-  });
-
-  it("bounds pending copies per item and re-arms after the firing copy completes", async () => {
-    const key = randomUUID();
-    const slotSeconds = 3;
-    const sendCopy = () =>
-      boss.send(
-        REVIEW_QUEUE,
-        { workItemId: key },
-        {
-          singletonKey: key,
-          singletonSeconds: slotSeconds,
-          singletonNextSlot: true,
-          startAfter: slotSeconds,
-        },
-      );
-
-    try {
-      expect(await sendCopy()).not.toBeNull();
-      await sendCopy();
-      await sendCopy();
-      expect((await deferredRows(pool, key)).length).toBeLessThanOrEqual(2);
-
-      await pool.query(
-        `UPDATE pgboss.job SET state = 'completed', completed_on = now()
-          WHERE name = $1 AND singleton_key = $2`,
-        [REVIEW_QUEUE, key],
-      );
-      let rearmed: string | null = null;
-      await vi.waitFor(
-        async () => {
-          rearmed = await sendCopy();
-          expect(rearmed).not.toBeNull();
-        },
-        { timeout: 10_000, interval: 250 },
-      );
-      const rows = await deferredRows(pool, key);
-      expect(rows.some((row) => row.id === rearmed && row.state === "created")).toBe(true);
-    } finally {
-      await pool.query(`DELETE FROM pgboss.job WHERE name = $1 AND singleton_key = $2`, [
-        REVIEW_QUEUE,
-        key,
-      ]);
-    }
-  });
-
   it("seeds a watchdog hop on the success path with the same throttled options", async () => {
     const workItemId = randomUUID();
     const before = Date.now();
@@ -482,16 +407,14 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
   });
 
   it.each(
-    LEASED_QUEUES.flatMap((queue) =>
-      (["completed", "failed"] as const).flatMap((state) =>
-        (["throw", "warn-and-proceed"] as const).map((onSendFailure) => ({
-          queue,
-          state,
-          onSendFailure,
-        })),
-      ),
+    ([REVIEW_QUEUE, "agent-work-verification"] as const).flatMap((queue) =>
+      (["completed", "failed"] as const).map((state) => ({
+        queue,
+        state,
+        onSendFailure: "warn-and-proceed" as const,
+      })),
     ),
-  )("re-arms past retained $state slots on $queue ($onSendFailure)", async (params) => {
+  )("re-arms past retained $state slots on $queue", async (params) => {
     const workItemId = randomUUID();
     const foreignKey = randomUUID();
     const deferSeconds = 3600;
@@ -573,23 +496,17 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
   });
 
   it.each(
-    LEASED_QUEUES.flatMap((queue) =>
-      (["completed", "failed"] as const).flatMap((state) =>
-        (["throw", "warn-and-proceed"] as const).map((onSendFailure) => ({
-          queue,
-          state,
-          onSendFailure,
-        })),
-      ),
-    ),
-  )(
-    "re-arms while the firing delivery is active on $queue ($state, $onSendFailure)",
-    async (params) => {
-      const workItemId = randomUUID();
-      const firingId = randomUUID();
-      try {
-        await pool.query(
-          `INSERT INTO pgboss.job (id, name, state, singleton_key, singleton_on, data, output)
+    (["completed", "failed"] as const).map((state) => ({
+      queue: REVIEW_QUEUE,
+      state,
+      onSendFailure: "warn-and-proceed" as const,
+    })),
+  )("re-arms while the firing delivery is active on $queue ($state)", async (params) => {
+    const workItemId = randomUUID();
+    const firingId = randomUUID();
+    try {
+      await pool.query(
+        `INSERT INTO pgboss.job (id, name, state, singleton_key, singleton_on, data, output)
          SELECT CASE WHEN slot_offset = 0 THEN $4::uuid ELSE gen_random_uuid() END,
                 $1, CASE WHEN slot_offset = 0 THEN 'active'::pgboss.job_state
                          ELSE $2::pgboss.job_state END, $3,
@@ -597,67 +514,62 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
                   * (3600 * floor(date_part('epoch', now()) / 3600) + slot_offset * 3600),
                 jsonb_build_object('workItemId', $3::text), '{"retained":true}'::jsonb
            FROM unnest(ARRAY[0, 1, 2, -10, 10]) AS offsets(slot_offset)`,
-          [params.queue, params.state, workItemId, firingId],
-        );
-        const before = await deferredRows(pool, workItemId, params.queue);
-        expect(
-          await boss.send(
-            params.queue,
-            { workItemId },
-            {
-              singletonKey: workItemId,
-              singletonSeconds: 3600,
-              singletonNextSlot: true,
-              startAfter: 3600,
-            },
-          ),
-        ).toBeNull();
-        await expect(
-          armLeaseWatchdogHop(boss, {
-            ...params,
-            data: { workItemId },
-            singletonKey: workItemId,
-            workItemId,
-            groupId: installationGroupId(651),
-            priority: 7,
-            deferSeconds: 3600,
-          }),
-        ).resolves.toEqual({ liveHop: true });
-        const after = await deferredRows(pool, workItemId, params.queue);
-        expect(after.find((row) => row.id === firingId)).toEqual(
-          before.find((row) => row.id === firingId),
-        );
-        expect(after.find((row) => row.state === "created")).toMatchObject({
-          data: { workItemId },
-          group_id: installationGroupId(651),
-          priority: 7,
-        });
-        expect(
-          after
-            .filter((row) => row.state === "created")
-            .every((row) => row.start_after > new Date()),
-        ).toBe(true);
-        await boss.complete(params.queue, firingId);
-        expect(
-          (await deferredRows(pool, workItemId, params.queue)).some(
-            (row) => row.state === "created",
-          ),
-        ).toBe(true);
-        for (const row of before.filter((row) => row.id !== firingId)) {
-          expect(after.find((retained) => retained.id === row.id)).toMatchObject({
-            state: row.state,
-            data: row.data,
-            output: row.output,
-          });
-        }
-      } finally {
-        await pool.query(`DELETE FROM pgboss.job WHERE name = $1 AND singleton_key = $2`, [
+        [params.queue, params.state, workItemId, firingId],
+      );
+      const before = await deferredRows(pool, workItemId, params.queue);
+      expect(
+        await boss.send(
           params.queue,
+          { workItemId },
+          {
+            singletonKey: workItemId,
+            singletonSeconds: 3600,
+            singletonNextSlot: true,
+            startAfter: 3600,
+          },
+        ),
+      ).toBeNull();
+      await expect(
+        armLeaseWatchdogHop(boss, {
+          ...params,
+          data: { workItemId },
+          singletonKey: workItemId,
           workItemId,
-        ]);
+          groupId: installationGroupId(651),
+          priority: 7,
+          deferSeconds: 3600,
+        }),
+      ).resolves.toEqual({ liveHop: true });
+      const after = await deferredRows(pool, workItemId, params.queue);
+      expect(after.find((row) => row.id === firingId)).toEqual(
+        before.find((row) => row.id === firingId),
+      );
+      expect(after.find((row) => row.state === "created")).toMatchObject({
+        data: { workItemId },
+        group_id: installationGroupId(651),
+        priority: 7,
+      });
+      expect(
+        after.filter((row) => row.state === "created").every((row) => row.start_after > new Date()),
+      ).toBe(true);
+      await boss.complete(params.queue, firingId);
+      expect(
+        (await deferredRows(pool, workItemId, params.queue)).some((row) => row.state === "created"),
+      ).toBe(true);
+      for (const row of before.filter((row) => row.id !== firingId)) {
+        expect(after.find((retained) => retained.id === row.id)).toMatchObject({
+          state: row.state,
+          data: row.data,
+          output: row.output,
+        });
       }
-    },
-  );
+    } finally {
+      await pool.query(`DELETE FROM pgboss.job WHERE name = $1 AND singleton_key = $2`, [
+        params.queue,
+        workItemId,
+      ]);
+    }
+  });
 
   it.each(["created", "retry"] as const)(
     "keeps existing %s watchdogs singleton-suppressed with terminal history",

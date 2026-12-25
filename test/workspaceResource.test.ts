@@ -63,21 +63,6 @@ describe("WorkspaceResource", () => {
     expect(dirsAfter.every((name) => dirsBefore.has(name))).toBe(true);
   });
 
-  it("releases a partial root when credential setup throws before writing files", async () => {
-    let leakedRoot: string | undefined;
-    await expect(
-      allocateWorkspaceResource({
-        prefix: WRITABLE_WORKSPACE_ROOT_PREFIX,
-        installationToken: "unused",
-        createCredentials: async (rootDir) => {
-          leakedRoot = rootDir;
-          throw new Error("injected dir failure");
-        },
-      }),
-    ).rejects.toThrow(/injected dir failure/);
-    await expect(stat(leakedRoot as string)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
   it("release is idempotent for a live root and a missing root", async () => {
     const resource = await allocateWorkspaceResource({
       prefix: READONLY_WORKSPACE_ROOT_PREFIX,

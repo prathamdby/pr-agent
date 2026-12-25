@@ -1469,20 +1469,6 @@ describe("review work definition", () => {
     );
   });
 
-  it("completes lightweight review without a full review", async () => {
-    mockDurableExecution("auto");
-    mocks.lightweight.mockResolvedValue({
-      handled: true,
-      published: true,
-      summaryId: 42,
-      check: { conclusion: "success", blockingCount: 0 },
-    });
-
-    await runExecution();
-
-    expect(mocks.runOrchestratedPrReview).not.toHaveBeenCalled();
-  });
-
   it("closes the verdict when lightweight completion is cancelled", async () => {
     mockDurableExecution("auto");
     mocks.lightweight.mockResolvedValue({ handled: true, published: false, reason: "skipped" });

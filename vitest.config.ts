@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { configDefaults, defineConfig } from "vitest/config";
 
 const setupFiles = ["test/setup/evlog.ts", "test/setup/ciStatus-mock.ts"];
@@ -13,6 +14,7 @@ const slowFiles = [
 
 export default defineConfig({
   test: {
+    maxWorkers: Math.max(1, availableParallelism()),
     projects: [
       {
         extends: true,

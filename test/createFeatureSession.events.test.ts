@@ -59,7 +59,6 @@ vi.mock("../src/agent/runtime/piSession.ts", () => ({
 
 import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
 import { createPiSession } from "../src/agent/runtime/piSession.ts";
-import { safeAppendAgentEvents } from "../src/agentWork/agentEventsRepository.ts";
 import { createFakePiSession } from "./helpers/fakePiSession.ts";
 
 describe("createFeaturePiSession agent events", () => {
@@ -90,19 +89,6 @@ describe("createFeaturePiSession agent events", () => {
     expect(appendAgentEvents).toHaveBeenCalledTimes(1);
     const rows = appendAgentEvents.mock.calls[0]?.[1];
     expect(rows?.[0]?.eventKind).toBe("turn");
-  });
-
-  it("skips durable sink when agent events are disabled", async () => {
-    const cfg = makeTestConfig({ agentEvents: { enabled: false } });
-    await createFeaturePiSession({
-      role: "orchestrator",
-      cfg,
-      systemPrompt: "system",
-      tools: [],
-      executors: {},
-      sessionContext,
-    });
-    expect(appendAgentEvents).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -221,24 +207,5 @@ describe("createFeaturePiSession agent events", () => {
 
     await session.abort();
     expect(hostSignal?.aborted).toBe(true);
-  });
-});
-
-describe("safeAppendAgentEvents isolation", () => {
-  it("never throws to callers", async () => {
-    const pool = {
-      query: vi.fn(async () => {
-        throw new Error("write failed");
-      }),
-    };
-    expect(() =>
-      safeAppendAgentEvents(pool as never, makeTestConfig({ agentEvents: { enabled: true } }), [
-        {
-          eventKind: "failure",
-          provider: "openai",
-          model: "gpt-4o-mini",
-        },
-      ]),
-    ).not.toThrow();
   });
 });

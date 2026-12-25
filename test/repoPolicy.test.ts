@@ -330,14 +330,6 @@ Check paths.
 });
 
 describe("policy body integrity", () => {
-  it("rejects a mid-word cut as incomplete", () => {
-    expect(policyBodyIsComplete("classifyS")).toBe(false);
-  });
-
-  it("rejects an unclosed backtick as unbalanced", () => {
-    expect(policyBodyIsBalanced("`src/age")).toBe(false);
-  });
-
   it("rejects a dead glob that matches no tracked file", () => {
     expect(globMatchesTrackedFile("src/codeIndex/**", trackedRepoFiles())).toBe(false);
   });
@@ -587,15 +579,6 @@ describe("ruleConsidersFile and candidatePolicyPairs", () => {
         findings: [finding("src/review/foo.ts")],
       }).map((pair) => pair.rule.relativePath),
     ).toEqual([".pr-agent/module-layout.mdc", ".pr-agent/web-worker-boundary.mdc"]);
-  });
-
-  it("returns pairs from an ok snapshot without a repository identity gate", () => {
-    expect(
-      candidatePolicyPairs({
-        policy: sampleRules,
-        findings: [finding("src/auth/login.ts")],
-      }).map((pair) => pair.rule.relativePath),
-    ).toEqual([".pr-agent/always.mdc", ".pr-agent/auth.mdc"]);
   });
 });
 

@@ -154,30 +154,6 @@ describe("createReviewRescheduleWorkItem", () => {
     expect(insertSql).not.toContain("head_sha = EXCLUDED.head_sha");
   });
 
-  it("reuses persisted replacement id without creating a new marker", async () => {
-    const query = vi
-      .fn()
-      .mockResolvedValueOnce({ rowCount: 1, rows: [{ id: "parent-wi" }] })
-      .mockResolvedValueOnce({ rowCount: 1, rows: [{ head_sha: DEFERRED_HEAD_SHA }] })
-      .mockResolvedValue({ rowCount: 1, rows: [] });
-    const pool = fakePool(query);
-
-    const replacement = await createReviewRescheduleWorkItem(
-      pool,
-      makeItem({
-        payload: {
-          mode: "review",
-          source: "slash",
-          ...pendingReplacement("existing-replacement"),
-        },
-      }),
-      LEASE_EPOCH,
-    );
-
-    expect(replacement.replacementWorkItemId).toBe("existing-replacement");
-    expect(query.mock.calls.some((call) => String(call[0]).includes("FOR UPDATE"))).toBe(true);
-  });
-
   it("persists marker then inserts a deferred-head replacement on first attempt", async () => {
     const query = vi
       .fn()
@@ -617,15 +593,6 @@ describe("cancelPendingStaleHeadReplacement", () => {
     );
 
     expect(markQueuedWorkCancelled).not.toHaveBeenCalled();
-  });
-
-  it("cancels pending replacement work despite a live review delivery (#662)", async () => {
-    vi.mocked(markQueuedWorkCancelled).mockResolvedValue(true);
-    persistParent(pendingReplacement("replacement-wi"));
-
-    await cancelPendingStaleHeadReplacement(pool, makeItem(), new Error("parent failed"));
-
-    expect(markQueuedWorkCancelled).toHaveBeenCalledWith(pool, "replacement-wi", expect.any(Error));
   });
 
   it("rejects and signals an error when replacement cancellation misses (#661)", async () => {

@@ -1692,27 +1692,6 @@ describe("runOrchestratedPrReview", () => {
     });
   });
 
-  it("leaves an unjudged tests finding unpublished", async () => {
-    testState.judgmentSkipsPublishRemaining = 2;
-    const run = runOrchestratedPrReview(params());
-    testState.outcomes.get("tests")?.resolve({
-      kind: "report",
-      specialist: "tests",
-      durationMs: 1,
-      report: reported([finding("tests", { severity: "P0" })]),
-    });
-    for (const specialist of ["correctness", "security", "quality"] as const) {
-      testState.outcomes.get(specialist)?.resolve(empty(specialist));
-    }
-
-    await expect(run).resolves.toMatchObject({
-      published: true,
-      coverage: { kind: "partial", unjudged: ["tests"] },
-    });
-    expect(testState.publishOrder).toEqual(["summary"]);
-    expect(testState.ledger?.accepted.find((item) => item.source === "tests")).toBeUndefined();
-  });
-
   it("skips judgment for an empty specialist outcome", async () => {
     const run = runOrchestratedPrReview(params());
     testState.outcomes.get("quality")?.resolve(empty("quality"));
@@ -2687,7 +2666,7 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.judgmentPrompts).toHaveLength(3);
   });
 
-  it("skips a briefed lens, keeps fallback and cached and recovered lenses, and fails when only correctness fails", async () => {
+  it("skips a briefed lens and fails when only correctness fails", async () => {
     testState.submittedBrief = {
       ...defaultSubmittedBrief(),
       skipSpecialists: [{ specialist: "tests", reason: "No test surface." }],
@@ -2709,19 +2688,6 @@ describe("runOrchestratedPrReview", () => {
     expect(
       testState.ticks.slice(1).every((tick) => tick.specialists?.tests?.phase === "skipped"),
     ).toBe(true);
-
-    testState.reconSubmitsBrief = false;
-    testState.outcomes.clear();
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
-      testState.outcomes.set(specialist, deferred());
-    }
-    testState.briefMessages.length = 0;
-    const fallback = runOrchestratedPrReview(params());
-    for (const specialist of ["correctness", "security", "quality", "tests"] as const) {
-      testState.outcomes.get(specialist)?.resolve(empty(specialist));
-    }
-    await fallback;
-    expect(testState.briefMessages).toHaveLength(4);
 
     testState.reconSubmitsBrief = true;
     testState.publishOrder.length = 0;

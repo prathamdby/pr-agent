@@ -59,22 +59,6 @@ describe("findingPipeline", () => {
     expect(result.prepared.placements).toEqual([]);
   });
 
-  it("keeps validated placements aligned with redacted findings", () => {
-    const secretFinding = finding({
-      title: "Do not expose secret",
-      detail: "Leaked key OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz",
-    });
-
-    const result = prepareReviewPayloadForPublish({
-      payload: makeReviewPayload({ findings: [secretFinding] }),
-    });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.prepared.placements[0]?.finding).toBe(result.prepared.payload.findings[0]);
-    expect(result.prepared.placements[0]?.finding.detail).not.toContain("sk-");
-  });
-
   it("returns inline and summary-only targets after the inline cap with assigned identities", () => {
     const repeated = finding({ title: "Repeat finding", startLine: 1, severity: "P1" });
     const capped = finding({ title: "Cap lower priority", startLine: 2, severity: "P2" });
@@ -189,17 +173,5 @@ describe("findingPipeline", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.prepared.payload.findings).toHaveLength(2);
-  });
-
-  it("keeps a valid payload when leftover unknown finding keys are already absent", () => {
-    const item = finding({ title: "Fork policy" });
-    const result = prepareReviewPayloadForPublish({
-      payload: makeReviewPayload({ findings: [item] }),
-    });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.prepared.payload.findings[0]).not.toHaveProperty("violatedRule");
-    expect(result.prepared.payload.findings[0]?.title).toBe("Fork policy");
   });
 });

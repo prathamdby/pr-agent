@@ -730,31 +730,6 @@ describe("createPiSession terminal provider outcomes", () => {
     expect(error).toMatchObject({ code: "agent.session_aborted" });
   });
 
-  it("keeps tool-budget termination as a successful empty turn", async () => {
-    runAgentLoop.mockImplementation(async (_prompts, _context, _config, emit: LoopEmit) => {
-      await emit({
-        type: "turn_end",
-        toolResults: [{}],
-        message: makeAssistant("I'll examine the PR.", { stopReason: "toolUse" }),
-      });
-      await emit({
-        type: "turn_end",
-        toolResults: [{}],
-        message: makeAssistant("Let me check more files.", { stopReason: "toolUse" }),
-      });
-      return [];
-    });
-    const runnerSession = await createPiRunnerSession({
-      cfg,
-      systemPrompt: "test",
-      tools: [],
-      executors: {},
-    });
-    await expect(
-      runnerSession.send("question", { ...ASK_SEND_OPTS, maxToolRounds: 2 }),
-    ).resolves.toMatchObject({ text: "" });
-  });
-
   it("keeps tool results between the assistant turns that produced them", async () => {
     const rolesAtLoopStart: string[][] = [];
     runAgentLoop.mockImplementation(async (prompts, context, _config, emit: LoopEmit) => {

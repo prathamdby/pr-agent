@@ -42,6 +42,20 @@ import { hasDatabase, integrationPool } from "./db.ts";
 const OWNER = "work-item-repo-it";
 const EVENT = "work-item-repo-it";
 
+function fastPublishRetryDelays() {
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: Parameters<typeof setTimeout>[0],
+    ms?: number,
+    ...args: unknown[]
+  ) =>
+    realSetTimeout(
+      callback,
+      ms === 1_000 || ms === 3_000 ? 5 : ms,
+      ...args,
+    )) as unknown as typeof setTimeout);
+}
+
 async function insertWebhookEvent(client: PoolClient, id: string) {
   await client.query(
     `INSERT INTO webhook_events (id, dedupe_key, event_name, body_sha256, processing_decision)
@@ -103,6 +117,7 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
   ])(
     "serializes concurrent progress ticks ($scenario)",
     async ({ older: first, newer: second, seeded }) => {
+      fastPublishRetryDelays();
       const repo = `repo-${randomUUID().slice(0, 8)}`;
       const ref = makeRef(repo, 19);
       const resourceKey = prResourceKey(OWNER, repo, 19);
@@ -240,6 +255,7 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
   ])(
     "publishes under shared-pool pressure with distinct keys=$distinct and unrelated checkout=$occupied",
     async ({ distinct, occupied }) => {
+      if (!occupied) fastPublishRetryDelays();
       const contexts = await Promise.all(
         Array.from({ length: distinct ? 4 : 1 }, async () => {
           const repo = `repo-${randomUUID().slice(0, 8)}`;
@@ -857,6 +873,7 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
   )(
     "surfaces a stale specialist tick after $transfer transfer at $checkpoint",
     async ({ transfer, checkpoint }) => {
+      fastPublishRetryDelays();
       const repo = `repo-${randomUUID().slice(0, 8)}`;
       const ref = makeRef(repo, 18);
       const resourceKey = prResourceKey(OWNER, repo, 18);

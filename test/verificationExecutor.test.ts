@@ -348,10 +348,6 @@ function configureDefaultPrFiles() {
 }
 
 describe("verificationHeadFreshness", () => {
-  it("is fresh when bound and live heads match", () => {
-    expect(verificationHeadFreshness("a".repeat(40), "a".repeat(40))).toEqual({ kind: "fresh" });
-  });
-
   it("is stale and keeps both SHAs when heads differ", () => {
     expect(verificationHeadFreshness("a".repeat(40), "f".repeat(40))).toEqual({
       kind: "stale",
@@ -1659,11 +1655,6 @@ describe("verification work definition", () => {
     },
     {
       label: "300 files",
-      files: Array.from({ length: 300 }, (_, i) => `src/f${i}.ts`),
-      truncated: true,
-    },
-    {
-      label: "more than 300 files signaled",
       files: Array.from({ length: 300 }, (_, i) => `src/f${i}.ts`),
       truncated: true,
     },

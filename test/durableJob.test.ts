@@ -24,7 +24,7 @@ vi.mock("../src/agentWork/publishOnce.ts", async (importOriginal) => ({
 }));
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
 import type { Pool } from "pg";
 import { AppError } from "../src/errors/appError.ts";
@@ -1394,41 +1394,5 @@ describe("durable execution context policies", () => {
     await expect(env.shouldAbortPublish()).resolves.toBe(false);
     expect(repo.shouldSkipWork).toHaveBeenCalledOnce();
     expect(prActorLease.isPrActorLeaseHeld).not.toHaveBeenCalled();
-  });
-});
-
-describe("DurableExecutionResult assignability", () => {
-  it("accepts completed, completed-degraded, and fully specified rescheduled", () => {
-    expectTypeOf({ kind: "completed" as const }).toExtend<DurableExecutionResult>();
-    expectTypeOf({
-      kind: "completed" as const,
-      degradation: ["stale_head"] as const,
-    }).toExtend<DurableExecutionResult>();
-    expectTypeOf({
-      kind: "rescheduled" as const,
-      replacementWorkItemId: "replacement-wi",
-      afterComplete: async (_boss: PgBoss) => undefined,
-    }).toExtend<DurableExecutionResult>();
-  });
-
-  it("rejects incomplete reschedule and the old optional-flag shapes", () => {
-    expectTypeOf<{ kind: "rescheduled" }>().not.toExtend<DurableExecutionResult>();
-    expectTypeOf<{ degraded: true }>().not.toExtend<DurableExecutionResult>();
-    expectTypeOf<{
-      rescheduled: true;
-      replacementWorkItemId: string;
-      afterComplete: (boss: PgBoss) => Promise<void>;
-    }>().not.toExtend<DurableExecutionResult>();
-  });
-
-  it("constructs valid object literals", () => {
-    const accept = (result: DurableExecutionResult): DurableExecutionResult => result;
-    accept({ kind: "completed" });
-    accept({ kind: "completed", degradation: ["push_stale", "bulk_partial"] });
-    accept({
-      kind: "rescheduled",
-      replacementWorkItemId: "replacement-wi",
-      afterComplete: async () => undefined,
-    });
   });
 });

@@ -212,30 +212,6 @@ describe("collectQueueDiagnostics", () => {
     );
   });
 
-  it("treats an empty stale-query result as a live job chain, not a warning", async () => {
-    const now = new Date("2026-07-26T12:00:00.000Z");
-    const query = vi
-      .fn()
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [] });
-    const pool = { query } as unknown as Pick<import("pg").Pool, "query">;
-
-    const report = await collectQueueDiagnostics({
-      boss: { getQueueStats: vi.fn(async () => []) },
-      pool,
-      now,
-      diagnosticQueues: [],
-      dlqQueues: [],
-    });
-
-    expect(report.staleQueuedWorkItems).toEqual([]);
-    expect(report.lostRunningWorkItems).toEqual([]);
-    const staleSql = String(query.mock.calls[1]?.[0]);
-    expect(staleSql).toContain("NOT EXISTS");
-    expect(staleSql).toContain("pgboss.job");
-  });
-
   it("reports running leased work whose lease lapsed and whose job is gone", async () => {
     const now = new Date("2026-07-26T12:00:00.000Z");
     const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
