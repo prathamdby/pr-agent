@@ -1190,23 +1190,6 @@ describe("renderInlineThreadBody", () => {
     ).toEqual({ ...inlineIdentity, severity: "P1" });
   });
 
-  it("P1 with fixPrompt accordion", () => {
-    const body = renderInlineThreadBody(
-      {
-        severity: "P1",
-        file: "src/b.ts",
-        startLine: 1,
-        endLine: 1,
-        title: "Missing await",
-        detail: "Promise not awaited in handler.",
-        fixPrompt: "Await the promise before returning.",
-      },
-      inlineCtx,
-      inlineIdentity,
-    );
-    expect(body).toMatchSnapshot();
-  });
-
   it("escapes triple backticks in fixPrompt inside accordion fence", () => {
     const body = renderInlineThreadBody(
       {

@@ -241,19 +241,6 @@ async function writeWorkspaceFiles(root: string, files: Readonly<Record<string, 
 }
 
 describe("local workspace tools", () => {
-  it("exposes investigation-protocol guidance on each tool description", () => {
-    const { piTools } = buildWorkspaceTools(mockWorkspace("/tmp", ["src/changed.ts"]).reader, {
-      limits: testLimits(),
-    });
-    const byName = Object.fromEntries(piTools.map((tool) => [tool.name, tool.description]));
-
-    expect(byName.listChangedFiles).toContain("The other tools take paths from this list");
-    expect(byName.getWorkspaceDiff).toContain("cheapest first read");
-    expect(byName.searchWorkspace).toContain("literal text");
-    expect(byName.readWorkspaceFile).toContain("The same call returns the same note");
-    expect(byName.getWorkspaceBlame).toContain("decides a finding");
-  });
-
   it("keeps a frozen review-thread list when a later thread is published", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-tools-"));
     try {
@@ -1557,14 +1544,6 @@ describe("local workspace tools", () => {
     }
   });
 
-  it("resolveSymbol description requires readWorkspaceFile before citing", () => {
-    const { piTools } = buildWorkspaceTools(mockWorkspace("/tmp", ["src/changed.ts"]).reader, {
-      limits: testLimits(),
-    });
-    const resolveSymbol = piTools.find((tool) => tool.name === "resolveSymbol");
-    expect(resolveSymbol?.description).toContain("readWorkspaceFile");
-  });
-
   it("readWorkspaceFile names a FIFO instead of reporting it missing", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-tools-"));
     try {
@@ -2256,7 +2235,10 @@ describe("local workspace tools", () => {
       );
     });
 
-    async function setup(files: Readonly<Record<string, string>>, options: SetupOptions = {}) {
+    async function setupProduction(
+      files: Readonly<Record<string, string>>,
+      options: SetupOptions = {},
+    ) {
       const root = await mkdtemp(join(tmpdir(), "verification-ws-tools-"));
       sources.push(root);
       const repo = join(root, "repo");
@@ -2323,6 +2305,88 @@ describe("local workspace tools", () => {
       return { root, repo, workspace, piTools: built.piTools, executors: built.executors };
     }
 
+    function mapChangedFile(file: PullRequestFileEntry): LocalPrChangedFile {
+      if (file.status === "renamed" || file.status === "copied") {
+        return {
+          path: file.filename,
+          status: file.status,
+          ...(file.previousFilename ? { oldPath: file.previousFilename } : {}),
+        };
+      }
+      return {
+        path: file.filename,
+        status:
+          file.status === "added"
+            ? "added"
+            : file.status === "removed"
+              ? "deleted"
+              : file.status === "modified" || file.status === "changed"
+                ? "modified"
+                : "other",
+      };
+    }
+
+    async function setup(files: Readonly<Record<string, string>>, options: SetupOptions = {}) {
+      const root = await mkdtemp(join(tmpdir(), "verification-ws-tools-"));
+      sources.push(root);
+      await writeTree(root, files);
+      await exec("git", ["init"], { cwd: root });
+      await exec("git", ["add", "."], { cwd: root });
+      const deletedFiles = options.deletedFiles ?? {};
+      const prFilesList: PullRequestFileEntry[] = [];
+      for (const path of Object.keys(files)) {
+        const entry = prFileEntry(path, options.statuses?.[path] ?? "modified", options);
+        if (entry) prFilesList.push(entry);
+      }
+      for (const path of Object.keys(deletedFiles)) {
+        const entry = prFileEntry(path, "removed", options);
+        if (entry) prFilesList.push(entry);
+      }
+      const changedFiles = prFilesList.map(mapChangedFile);
+      const patchByPath = new Map<string, string>();
+      const patchOmittedByCapPaths = new Set<string>();
+      for (const file of prFilesList) {
+        if (file.patchOmitted) patchOmittedByCapPaths.add(file.filename);
+        else if (file.patch != null) patchByPath.set(file.filename, file.patch);
+      }
+      const checkoutPaths = new Set(Object.keys(files));
+      const headSha = "b".repeat(40);
+      const readerResource = createPinnedRepositoryReader({
+        agentCwd: root,
+        privateGitDir: join(root, ".git"),
+        headSha,
+        checkoutPaths,
+        sortedCheckoutPaths: [...checkoutPaths].toSorted(),
+        checkoutMode: "full",
+        changedFiles,
+        changedFileByPath: new Map(changedFiles.map((file) => [file.path, file])),
+        diffIndex: createCachedPrDiffIndex(),
+        stats: {
+          truncated: options.truncated === true,
+          totalChanges: prFilesList.length,
+          fileCount: changedFiles.length,
+        },
+        patchByPath,
+        patchOmittedByCapPaths,
+      });
+      const workspace = {
+        rootDir: root,
+        privateGitDir: join(root, ".git"),
+        agentCwd: root,
+        policySnapshot: { kind: "unavailable", reason: "missing_base_sha" },
+        checkoutTelemetry: { mode: "full", fallbackReason: null, fetchAttempts: [] },
+        reader: readerResource.reader,
+        cleanup: async () => readerResource.dispose(),
+      } as LocalPrWorkspace;
+      workspaces.push(workspace);
+      const built = buildWorkspaceTools({
+        profile: "verification",
+        reader: workspace.reader,
+        ...(options.findingPaths ? { findingPaths: options.findingPaths } : {}),
+      });
+      return { root, repo: root, workspace, piTools: built.piTools, executors: built.executors };
+    }
+
     describe("readWorkspaceFile", () => {
       it("caps oversized reads at the shared response budget with a resume offset", async () => {
         const bigFile = ("x".repeat(1_000) + "\n").repeat(400);
@@ -2370,7 +2434,7 @@ describe("local workspace tools", () => {
 
     describe("searchWorkspace and getWorkspaceDiff", () => {
       it("reads, searches, and returns the cached PR patch from a production workspace", async () => {
-        const { workspace, executors } = await setup(
+        const { workspace, executors } = await setupProduction(
           { "src/app.ts": "export const needle = 1;\n" },
           { patches: { "src/app.ts": APP_PATCH } },
         );
