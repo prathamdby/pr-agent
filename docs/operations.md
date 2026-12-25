@@ -345,7 +345,7 @@ Web listens on `7224`. Worker listens on `7225`. Caddy site names are `web.local
 | `npm run check:code`                                          | `typecheck` + `lint` + `fmt:check`                                                                                                   |
 | `npm run check:prod-deps`                                     | Clean installed backend production graph guard                                                                                       |
 | `npm run check`                                               | `check:backend` then `check:site`                                                                                                    |
-| `npm run check:backend`                                       | `check:prod-deps`, `check:code`, `check:guards`, `fuzz:ci`, `test`, and `build`                                                      |
+| `npm run check:backend`                                       | `check:prod-deps`, `check:code`, `check:guards`, `fuzz:ci`, and `test` in parallel, then `build`                                     |
 | `npm run check:guards`                                        | Guard ledger, static baseline, domain guards, agent context, `check:spock`, and `gen-surfaces.mjs --check`                           |
 | `npm run fuzz:ci`                                             | Deterministic Tear + Spock fuzzing (`--runs 20 --seed 2026`)                                                                         |
 | `npm run check:commit-messages`                               | Lint PR commits against /commit conventional rules (`--base`, `--head`)                                                              |

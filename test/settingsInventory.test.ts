@@ -213,17 +213,29 @@ describe("settings inventory", () => {
     }
   });
 
-  it("keeps the CI check job and npm run check on one ordered step list", () => {
+  it("keeps the CI check job on npm run check:backend and preserves every check", () => {
     const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8")) as {
       scripts?: Record<string, string>;
     };
     const checkScript = pkg.scripts?.["check"];
     const backendScript = pkg.scripts?.["check:backend"];
     expect(typeof checkScript, "package.json must define the check script").toBe("string");
-    expect(typeof backendScript, "package.json must define the check:backend script").toBe(
-      "string",
-    );
+    expect(backendScript).toBe("node scripts/run-backend-checks.mjs");
     expect(checkScript).toBe("npm run check:backend && npm run check:site");
+    const runner = fs.readFileSync(
+      path.join(process.cwd(), "scripts/run-backend-checks.mjs"),
+      "utf8",
+    );
+    for (const step of [
+      "check:prod-deps",
+      "check:code",
+      "check:guards",
+      "fuzz:ci",
+      "test",
+      "build",
+    ]) {
+      expect(runner, `check:backend runner must run ${step}`).toContain(`"${step}"`);
+    }
     const workflow = parseYaml(fs.readFileSync(CI_PATH, "utf8")) as {
       jobs?: { check?: { steps?: { run?: string }[] }; site?: { steps?: { run?: string }[] } };
     };
@@ -232,10 +244,7 @@ describe("settings inventory", () => {
       .filter((run): run is string => typeof run === "string");
     const installIndex = runSteps.indexOf("npm ci");
     expect(installIndex, "the CI check job must run npm ci").toBeGreaterThanOrEqual(0);
-    expect(
-      runSteps.slice(installIndex + 1),
-      "CI check job and npm run check:backend must list the same steps in the same order; edit both",
-    ).toEqual((backendScript ?? "").split(" && "));
+    expect(runSteps.slice(installIndex + 1)).toEqual(["npm run check:backend"]);
     expect(runSteps).not.toContain("npm run check:site");
     const siteSteps = (workflow.jobs?.site?.steps ?? [])
       .map((step) => step.run)
