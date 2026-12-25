@@ -14,6 +14,7 @@ const releaseFns = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as unknown
 const GATE_BASE = {
   CHANGES_RESULT: "success",
   CHECK_RESULT: "success",
+  UNIT_RESULT: "success",
   COMMIT_MESSAGES_RESULT: "success",
   INTEGRATION_RESULT: "skipped",
   DOCKER_RESULT: "skipped",
@@ -227,6 +228,22 @@ describe("ci gate", () => {
       expect(
         gateExit({
           CHECK_RESULT: check,
+          BACKEND_SELECTED: "false",
+          SITE_SELECTED: "false",
+          INTEGRATION_RESULT: "skipped",
+          DOCKER_RESULT: "skipped",
+          SITE_RESULT: "skipped",
+        }),
+      ).toBe(1);
+    },
+  );
+
+  it.each(["skipped", "cancelled", "failure"] as const)(
+    "rejects unit=%s when no downstream job is selected",
+    (unit) => {
+      expect(
+        gateExit({
+          UNIT_RESULT: unit,
           BACKEND_SELECTED: "false",
           SITE_SELECTED: "false",
           INTEGRATION_RESULT: "skipped",

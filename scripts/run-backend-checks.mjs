@@ -46,8 +46,10 @@ if (failed.length > 0) {
   process.exit(1);
 }
 
-const test = await runStep("test");
-if (test.code !== 0) process.exit(test.code);
+if (process.env.CHECK_BACKEND_SKIP_TEST !== "1") {
+  const test = await runStep("test");
+  if (test.code !== 0) process.exit(test.code);
+}
 
 const build = await runStep("build");
 if (build.code !== 0) process.exit(build.code);

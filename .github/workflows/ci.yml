@@ -79,7 +79,7 @@ jobs:
   # them. `commit-messages` skips on a push to main. `changes` is in `needs`
   # so a paths-filter failure cannot silently green the gate.
   gate:
-    needs: [changes, check, commit-messages, integration, docker, site]
+    needs: [changes, check, unit, commit-messages, integration, docker, site]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -89,6 +89,7 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          UNIT_RESULT: ${{ needs.unit.result }}
           COMMIT_MESSAGES_RESULT: ${{ needs.commit-messages.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           DOCKER_RESULT: ${{ needs.docker.result }}
@@ -125,6 +126,36 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y z3
       - run: npm ci
       - run: npm run check:backend
+        env:
+          CHECK_BACKEND_SKIP_TEST: "1"
+
+  unit:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [pinned, "22.22.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          cache: npm
+          node-version-file: .node-version
+      - name: Prepare npm for the Node 22 unit test
+        if: matrix.node != 'pinned'
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --prefix "$RUNNER_TEMP/pr-agent-npm" --ignore-scripts --engine-strict --min-release-age=7 npm@11.19.1
+      - uses: actions/setup-node@v4
+        if: matrix.node != 'pinned'
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Select the prepared npm
+        if: matrix.node != 'pinned'
+        run: echo "$RUNNER_TEMP/pr-agent-npm/bin" >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: npm run test
 
   commit-messages:
     if: github.event_name == 'pull_request'

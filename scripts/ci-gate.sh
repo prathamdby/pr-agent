@@ -6,6 +6,7 @@ set -euo pipefail
 
 : "${CHANGES_RESULT:?}"
 : "${CHECK_RESULT:?}"
+: "${UNIT_RESULT:?}"
 : "${COMMIT_MESSAGES_RESULT:?}"
 : "${INTEGRATION_RESULT:?}"
 : "${DOCKER_RESULT:?}"
@@ -13,7 +14,7 @@ set -euo pipefail
 : "${BACKEND_SELECTED:?}"
 : "${SITE_SELECTED:?}"
 
-echo "changes=${CHANGES_RESULT} check=${CHECK_RESULT} commit-messages=${COMMIT_MESSAGES_RESULT} integration=${INTEGRATION_RESULT} docker=${DOCKER_RESULT} site=${SITE_RESULT} backend=${BACKEND_SELECTED} site_filter=${SITE_SELECTED}"
+echo "changes=${CHANGES_RESULT} check=${CHECK_RESULT} unit=${UNIT_RESULT} commit-messages=${COMMIT_MESSAGES_RESULT} integration=${INTEGRATION_RESULT} docker=${DOCKER_RESULT} site=${SITE_RESULT} backend=${BACKEND_SELECTED} site_filter=${SITE_SELECTED}"
 
 if [ "$CHANGES_RESULT" != "success" ]; then
   echo "gate: failing on changes=${CHANGES_RESULT}"
@@ -21,6 +22,10 @@ if [ "$CHANGES_RESULT" != "success" ]; then
 fi
 if [ "$CHECK_RESULT" != "success" ]; then
   echo "gate: check must succeed, got ${CHECK_RESULT}"
+  exit 1
+fi
+if [ "$UNIT_RESULT" != "success" ]; then
+  echo "gate: unit must succeed, got ${UNIT_RESULT}"
   exit 1
 fi
 case "$COMMIT_MESSAGES_RESULT" in
