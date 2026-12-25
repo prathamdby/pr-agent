@@ -137,7 +137,6 @@ import {
   summaryCommentVerdictMeta,
   REVIEW_CHECK_RUN_CANCELLED_SUMMARY,
   reviewVerdict,
-  reviewCheckRunName,
   waitForReviewCheckRunGithubId,
 } from "../src/agentWork/reviewVerdict.ts";
 
@@ -384,10 +383,6 @@ describe("review check run lifecycle", () => {
       pool,
       expect.objectContaining({ githubId: 123, leaseEpoch: 1 }),
     );
-  });
-
-  it("uses a fixed check run name", () => {
-    expect(reviewCheckRunName()).toBe("PR Agent Review");
   });
 
   it("maps a published finding check to its conclusion, status, and summary", () => {

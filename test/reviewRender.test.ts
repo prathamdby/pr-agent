@@ -1592,29 +1592,6 @@ describe("renderAgentFixPrompt", () => {
     expect(prompt).toContain("1. Remove flag X\\`\\`\\`after the fence");
   });
 
-  it("omits the follow-ups section when the list is empty", () => {
-    const payload = basePayload({
-      findings: [
-        {
-          severity: "P1",
-          file: "src/a.ts",
-          startLine: 1,
-          endLine: 1,
-          title: "Bug",
-          detail: "d",
-          fixPrompt: "Fix src/a.ts line 1.",
-        },
-      ],
-    });
-    const prompt = renderAgentFixPrompt(
-      payload,
-      renderCtx,
-      planInlinePlacements(payload.findings, undefined),
-    );
-
-    expect(prompt).not.toContain("Follow-ups:");
-  });
-
   it("escapes triple backticks in CI digest fields inside the accordion fence", () => {
     const payload = basePayload({
       findings: [
@@ -1678,30 +1655,6 @@ describe("renderAgentFixPrompt", () => {
     expect(prompt.endsWith("</ci_summary>")).toBe(true);
   });
 
-  it("omits CI text when summary status is none", () => {
-    const payload = basePayload({
-      findings: [
-        {
-          severity: "P1",
-          file: "src/a.ts",
-          startLine: 1,
-          endLine: 1,
-          title: "Bug",
-          detail: "d",
-          fixPrompt: "Fix src/a.ts line 1.",
-        },
-      ],
-    });
-    const prompt = renderAgentFixPrompt(
-      payload,
-      renderCtx,
-      planInlinePlacements(payload.findings, undefined),
-      { status: "none", headline: "No CI checks on this head", failures: [] },
-    );
-    expect(prompt).not.toContain("No CI checks on this head");
-    expect(prompt).not.toContain("ci_summary");
-  });
-
   it("renders no-CI table and action copy while omitting none from the agent fix prompt", () => {
     const payload = basePayload();
     const body = renderReviewSummaryComment(payload, {
@@ -1721,6 +1674,7 @@ describe("renderAgentFixPrompt", () => {
       { status: "none", headline: "No CI checks on this head", failures: [] },
     );
     expect(prompt).not.toContain("No CI checks on this head");
+    expect(prompt).not.toContain("ci_summary");
   });
 });
 

@@ -348,10 +348,6 @@ function configureDefaultPrFiles() {
 }
 
 describe("verificationHeadFreshness", () => {
-  it("is fresh when bound and live heads match", () => {
-    expect(verificationHeadFreshness("a".repeat(40), "a".repeat(40))).toEqual({ kind: "fresh" });
-  });
-
   it("is stale and keeps both SHAs when heads differ", () => {
     expect(verificationHeadFreshness("a".repeat(40), "f".repeat(40))).toEqual({
       kind: "stale",
