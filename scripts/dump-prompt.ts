@@ -588,8 +588,22 @@ function sampleDiscussion(): PullRequestDiscussion {
 }
 
 function dumpUsers() {
-  const descriptionLarge = { fileCount: 120, totalChanges: 9000, truncated: true };
-  const descriptionSmall = { fileCount: 1, totalChanges: 4, truncated: false };
+  const descriptionLarge = {
+    fileCount: 120,
+    totalChanges: 9000,
+    truncated: true,
+    changedFiles: Array.from({ length: 120 }, (_, index) => ({
+      path: `src/feature-${index + 1}.ts`,
+      status: index === 0 ? "renamed" : index % 5 === 0 ? "added" : "modified",
+      ...(index === 0 ? { oldPath: "src/legacy-feature.ts" } : {}),
+    })),
+  };
+  const descriptionSmall = {
+    fileCount: 1,
+    totalChanges: 4,
+    truncated: false,
+    changedFiles: [{ path: "src/widget.ts", status: "modified" }],
+  };
   return {
     triage: buildTriageUserContent({
       owner: "acme",

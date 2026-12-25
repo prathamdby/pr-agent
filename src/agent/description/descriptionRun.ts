@@ -257,6 +257,7 @@ export async function runFullPrDescription(params: {
         fileCount: workspace.reader.stats.fileCount,
         totalChanges: workspace.reader.stats.totalChanges,
         truncated: workspace.reader.stats.truncated,
+        changedFiles: workspace.reader.changedFiles,
         userSupplement: params.userSupplement,
       }),
       investigation: {
