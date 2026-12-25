@@ -1123,6 +1123,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
           attemptCount: meta.publicationAttempt,
         });
       }
+      const publishAttempts = Math.max(0, meta.publicationAttempt - 1);
 
       const staleHeadAtPublish = { value: false };
       const publishAbortState: { staleHead?: boolean } = {};
@@ -1214,7 +1215,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
             },
             published: false,
             publishSuperseded: true,
-            publishAttempts: meta.publicationAttempt,
+            publishAttempts,
             publishStepCount: stepsCompleted,
             coverage: saved.coverage,
           },
@@ -1322,7 +1323,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
           },
           published: true,
           publishSuperseded: false,
-          publishAttempts: meta.publicationAttempt,
+          publishAttempts,
           publishStepCount: completedSteps,
           coverage: saved.coverage,
           findingCheck: published.check,

@@ -205,12 +205,21 @@ import * as publishCloseOutcomeReview from "../src/review/publish/reviewPublish.
 import * as findingInventory from "../src/review/findingMarker.ts";
 import * as prSurfaceModule from "../src/github/prSurface.ts";
 import { createWorkDefinitions } from "../src/agentWork/worker.ts";
-import { deleteWorkOutputArtifact } from "../src/agentWork/workOutputArtifactRepository.ts";
+import {
+  deleteWorkOutputArtifact,
+  getWorkOutputArtifact,
+  incrementWorkOutputArtifactAttempt,
+  saveWorkOutputArtifact,
+  sha256Hex,
+  type WorkOutputArtifactRow,
+} from "../src/agentWork/workOutputArtifactRepository.ts";
 import {
   postgresVerdictProjectionStore,
   type VerdictProjectionRow,
 } from "../src/agentWork/verdictProjectionRepository.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
+import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
+import { reviewPayloadFromFindings } from "../src/review/reviewSchema.ts";
 
 let runExecution: () => Promise<unknown>;
 function configureExecution(
@@ -421,6 +430,10 @@ describe("review work definition", () => {
       publishStepCount: 5,
       publishSuperseded: false,
     });
+    vi.mocked(saveWorkOutputArtifact).mockResolvedValue(null);
+    vi.mocked(getWorkOutputArtifact).mockResolvedValue(null);
+    vi.mocked(incrementWorkOutputArtifactAttempt).mockResolvedValue(1);
+    vi.mocked(deleteWorkOutputArtifact).mockResolvedValue(false);
     mocks.buildTrustedContext.mockResolvedValue("trusted");
     mocks.fetchPriorFeedback.mockResolvedValue(undefined);
     mocks.getSummaryCommentGithubId.mockResolvedValue(1);
@@ -431,6 +444,74 @@ describe("review work definition", () => {
     mockRepositoryView();
     mockDurableExecution("slash");
   });
+
+  function useInMemoryArtifactStore() {
+    let stored: WorkOutputArtifactRow | null = null;
+    const emptyQuery = async () => ({ rows: [] as Record<string, unknown>[], rowCount: 0 });
+    const client = {
+      query: async (sql: string) =>
+        sql.includes("pr_actor_leases") ? { rows: [{ ok: 1 }], rowCount: 1 } : emptyQuery(),
+      release: () => undefined,
+    };
+    const fakePool = pool as unknown as {
+      connect: () => Promise<typeof client>;
+      query: typeof client.query;
+    };
+    fakePool.connect = async () => client;
+    fakePool.query = (sql: string) =>
+      sql.includes("pr_actor_leases")
+        ? Promise.resolve({ rows: [{ ok: 1 }], rowCount: 1 })
+        : emptyQuery();
+    const fakeBoss = boss as unknown as {
+      send: () => Promise<string>;
+      sendDebounced: () => Promise<string>;
+    };
+    fakeBoss.send = vi.fn(async () => "boss-job-id");
+    fakeBoss.sendDebounced = vi.fn(async () => "boss-job-id");
+    vi.mocked(saveWorkOutputArtifact).mockImplementation(async (_client, params) => {
+      const envelope = params.preEncodedEnvelope ?? JSON.stringify(params.payload);
+      stored = {
+        workItemId: params.workItemId,
+        artifactKind: params.artifactKind,
+        headSha: params.headSha,
+        inputFingerprint: params.inputFingerprint,
+        payloadHash: sha256Hex(envelope),
+        envelope,
+        encodedBytes: Buffer.byteLength(envelope, "utf8"),
+        leaseEpoch: params.fence.kind === "lease" ? params.fence.epoch : null,
+        attemptCount: params.attemptCount,
+      };
+      return stored;
+    });
+    vi.mocked(getWorkOutputArtifact).mockImplementation(async () => stored);
+    vi.mocked(incrementWorkOutputArtifactAttempt).mockImplementation(async () => {
+      if (stored == null) return null;
+      stored = { ...stored, attemptCount: stored.attemptCount + 1 };
+      return stored.attemptCount;
+    });
+    vi.mocked(deleteWorkOutputArtifact).mockImplementation(async () => {
+      const existed = stored != null;
+      stored = null;
+      return existed;
+    });
+    return () => stored;
+  }
+
+  function reviewPublicationPlan() {
+    return {
+      lastAssistant: {} as never,
+      published: true,
+      publishAttempts: 0,
+      publishStepCount: 1,
+      publishSuperseded: false,
+      coverage: { kind: "full" as const },
+      publicationPlan: {
+        payload: reviewPayloadFromFindings([]),
+        ledger: createFindingLedger(),
+        coverage: { kind: "full" as const },
+      },
+    };
+  }
 
   it("loads publish context in one batched db-read span", async () => {
     await runExecution();
@@ -1478,6 +1559,84 @@ describe("review work definition", () => {
     await runExecution();
 
     expect(publishClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("records a first-try review publish as published with zero publish attempts", async () => {
+    const getStored = useInMemoryArtifactStore();
+    mocks.runOrchestratedPrReview.mockResolvedValueOnce(reviewPublicationPlan());
+    const captured = mockDurableExecution("slash");
+
+    await runExecution();
+
+    expect(captured.result).toMatchObject({
+      kind: "completed",
+      completion: {
+        kind: "review-profile",
+        outcome: "published",
+        publish: { publishAttempts: 0, publishStepCount: 1 },
+      },
+    });
+    expect(getStored()).toBeNull();
+  });
+
+  it("records a resumed publish retry after a saved artifact as publish_retry", async () => {
+    const getStored = useInMemoryArtifactStore();
+    mocks.runOrchestratedPrReview.mockResolvedValueOnce(reviewPublicationPlan());
+    const captured = mockDurableExecution("slash");
+    let upsertCalls = 0;
+    const baseUpsert = durableSurfaceBundle.surface.upsertProgressComment.bind(
+      durableSurfaceBundle.surface,
+    );
+    durableSurfaceBundle.surface.upsertProgressComment = async (body, sentinel, hintId) => {
+      upsertCalls += 1;
+      if (upsertCalls === 1) {
+        throw Object.assign(new Error("400 transient publish"), { status: 400 });
+      }
+      return baseUpsert(body, sentinel, hintId);
+    };
+
+    await expect(runExecution()).rejects.toThrow("400 transient publish");
+    expect(getStored()?.attemptCount).toBe(1);
+    expect(mocks.runOrchestratedPrReview).toHaveBeenCalledTimes(1);
+
+    await runExecution();
+
+    expect(captured.result).toMatchObject({
+      kind: "completed",
+      completion: {
+        kind: "review-profile",
+        outcome: "degraded",
+        degradedReason: "publish_retry",
+        publish: { publishAttempts: 1, publishStepCount: 1 },
+      },
+    });
+    expect(mocks.runOrchestratedPrReview).toHaveBeenCalledTimes(1);
+    expect(getStored()).toBeNull();
+  });
+
+  it("records judgment_degraded instead of publish_retry on a clean first publish", async () => {
+    useInMemoryArtifactStore();
+    vi.mocked(reviewRunMetrics.initReviewRunMetrics).mockRestore();
+    vi.mocked(reviewRunMetrics.logReviewRunCompleted).mockRestore();
+    vi.mocked(reviewRunMetrics.setReviewRunMetricFields).mockRestore();
+    vi.mocked(reviewRunMetrics.recordReviewPhaseSpan).mockRestore();
+    mocks.runOrchestratedPrReview.mockImplementationOnce(async () => {
+      reviewRunMetrics.setReviewRunMetricFields({ judgmentDegraded: true });
+      return reviewPublicationPlan();
+    });
+    const captured = mockDurableExecution("slash");
+
+    await evlog.runWithOperationLogger({ method: "JOB", path: "/review" }, () => runExecution());
+
+    expect(captured.result).toMatchObject({
+      kind: "completed",
+      completion: {
+        kind: "review-profile",
+        outcome: "degraded",
+        degradedReason: "judgment_degraded",
+        publish: { publishAttempts: 0, publishStepCount: 1 },
+      },
+    });
   });
 
   it("retries a transient inventory failure for the post-clone orchestrator read", async () => {
