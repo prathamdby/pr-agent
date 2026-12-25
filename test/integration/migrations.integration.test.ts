@@ -922,7 +922,7 @@ async function withDisposableDatabase<T>(
   if (!baseUrl) throw new Error("DATABASE_URL is required");
   const token = randomUUID().replaceAll("-", "").slice(0, 10);
   const dbName = `pr_agent_mig_${suffix}_${token}`.slice(0, 60);
-  const adminPool = new Pool({ connectionString: baseUrl, max: 1 });
+  const adminPool = disposablePool(baseUrl);
   const quoted = quoteDatabaseIdent(dbName);
   try {
     await adminPool.query(`CREATE DATABASE ${quoted}`);
@@ -932,6 +932,12 @@ async function withDisposableDatabase<T>(
     await adminPool.query(`DROP DATABASE IF EXISTS ${quoted} WITH (FORCE)`).catch(() => undefined);
     await adminPool.end();
   }
+}
+
+function disposablePool(connectionString: string): Pool {
+  const pool = new Pool({ connectionString, max: 1 });
+  pool.on("error", () => undefined);
+  return pool;
 }
 
 function productionTimeoutPool(connectionString: string, max = 4): Pool {
@@ -1316,7 +1322,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         ].join("\n"),
       });
       const snapshotClient = await dbPool.connect();
-      const builderPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const builderPool = disposablePool(dbUrl);
       const writerPool = productionTimeoutPool(dbUrl, 1);
       let restrictedPool: Pool | undefined;
       let buildPromise: Promise<unknown> | undefined;
@@ -1428,7 +1434,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
 
   it("survives advisory lock contention past 10s without holding a blocking snapshot and serializes competing startups", async () => {
     await withDisposableDatabase("lock", async (dbUrl) => {
-      const holderPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const holderPool = disposablePool(dbUrl);
       const poolA = productionTimeoutPool(dbUrl, 2);
       const poolB = productionTimeoutPool(dbUrl, 2);
       const migDir = createFixtureDir({
@@ -1516,7 +1522,7 @@ describe.skipIf(!hasDatabase)("partition-aware pg-boss index reconciliation (int
   it("builds and attaches concurrent child indexes on real pg-boss partitions, uses fast path without advisory lock, and reconciles new partitions", async () => {
     await withDisposableDatabase("pgboss_part", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl, 4);
-      const lockHolderPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const lockHolderPool = disposablePool(dbUrl);
       const cfg = makeTestConfig({ runtime: { databaseUrl: dbUrl, role: "web" } });
       const boss = await createStartedBoss(cfg);
       const lockClient = await lockHolderPool.connect();
@@ -1682,7 +1688,7 @@ describe.skipIf(!hasDatabase)("partition-aware pg-boss index reconciliation (int
   it("supports ordinary non-partitioned pgboss.job tables and retries transient 55P03 contention on ATTACH PARTITION", async () => {
     await withDisposableDatabase("pgboss_ord_retry", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl, 4);
-      const blockerPool = new Pool({ connectionString: dbUrl, max: 1 });
+      const blockerPool = disposablePool(dbUrl);
       const blocker = await blockerPool.connect();
       let txOpen = false;
       try {
