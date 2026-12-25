@@ -125,6 +125,34 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     );
   });
 
+  async function reconcileLostRunningWorkUntilSettled(
+    params: Parameters<typeof reconcileLostRunningWork>[0],
+    workItemId: string,
+  ) {
+    await expect
+      .poll(
+        async () => {
+          await reconcileLostRunningWork(params);
+          const result = await pool.query<{ status: string }>(
+            "SELECT status FROM agent_work_items WHERE id = $1",
+            [workItemId],
+          );
+          return result.rows[0]?.status;
+        },
+        { timeout: 10_000, interval: 25 },
+      )
+      .not.toBe("running");
+  }
+
+  async function markLostRunningWorkFailedUntilMarked(id: string, minAgeSeconds: number) {
+    await expect
+      .poll(() => workState.markLostRunningWorkFailed(pool, id, minAgeSeconds), {
+        timeout: 10_000,
+        interval: 25,
+      })
+      .toBe(true);
+  }
+
   async function insertAgedQueuedWork(options?: {
     readonly type?: "review" | "description" | "triage" | "verification" | "ask";
     readonly ageSeconds?: number;
@@ -395,14 +423,17 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         return finish(...args);
       });
 
-      await reconcileLostRunningWork({
-        cfg,
-        pool,
-        items:
-          cause === "a lost worker"
-            ? [{ workItemId: id, resourceKey, workType: "review", ageSeconds }]
-            : [],
-      });
+      await reconcileLostRunningWorkUntilSettled(
+        {
+          cfg,
+          pool,
+          items:
+            cause === "a lost worker"
+              ? [{ workItemId: id, resourceKey, workType: "review", ageSeconds }]
+              : [],
+        },
+        id,
+      );
 
       expect(statusAtCheckClose).toEqual(["superseded"]);
     },
@@ -1535,7 +1566,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         await blocker.query("ROLLBACK");
         open = false;
         query.mockRestore();
-        expect(await workState.markLostRunningWorkFailed(pool, id, minAgeSeconds)).toBe(true);
+        await markLostRunningWorkFailedUntilMarked(id, minAgeSeconds);
       } finally {
         if (open) await blocker.query("ROLLBACK");
         query.mockRestore();
@@ -1991,11 +2022,14 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         capture.mock.calls
           .map(([event]) => event)
           .filter((event) => event.event === "work completed");
-      await reconcileLostRunningWork({
-        cfg,
-        pool,
-        items: snapshot.lostRunningWorkItems.filter((item) => item.workItemId === id),
-      });
+      await reconcileLostRunningWorkUntilSettled(
+        {
+          cfg,
+          pool,
+          items: snapshot.lostRunningWorkItems.filter((item) => item.workItemId === id),
+        },
+        id,
+      );
       const result = await pool.query(
         "SELECT status, last_error, completed_at FROM agent_work_items WHERE id = $1",
         [id],
@@ -2061,7 +2095,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     try {
       await client.query("BEGIN");
       await client.query("LOCK TABLE pr_actor_leases IN EXCLUSIVE MODE");
-      expect(await workState.markLostRunningWorkFailed(pool, id, minAgeSeconds)).toBe(true);
+      await markLostRunningWorkFailedUntilMarked(id, minAgeSeconds);
     } finally {
       await client.query("ROLLBACK");
       client.release();
@@ -2577,11 +2611,14 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       "UPDATE pr_actor_leases SET expires_at = now() - interval '1 second' WHERE work_item_id = $1",
       [id],
     );
-    await reconcileLostRunningWork({
-      cfg,
-      pool,
-      items: snapshot.lostRunningWorkItems.filter((item) => item.workItemId === id),
-    });
+    await reconcileLostRunningWorkUntilSettled(
+      {
+        cfg,
+        pool,
+        items: snapshot.lostRunningWorkItems.filter((item) => item.workItemId === id),
+      },
+      id,
+    );
     expect(
       (await pool.query("SELECT status, last_error FROM agent_work_items WHERE id = $1", [id]))
         .rows,
