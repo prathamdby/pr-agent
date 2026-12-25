@@ -29,6 +29,7 @@ export function llmsWatchedModules() {
       "agentResources.ts",
       "discovery.ts",
       "content.ts",
+      "heroContent.ts",
       "acceptLanguage.ts",
       "site.ts",
     ].map((name) => resolve(siteDir, "lib", name)),

@@ -3,9 +3,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
+import { jsonLdGraphs } from "../site/lib/jsonLd.ts";
 import {
   isNotFoundMatch,
-  jsonLdGraphs,
   seoHead,
   SEO_TITLE,
   siteManifest,

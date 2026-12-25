@@ -13,7 +13,6 @@ import {
 import { Footer } from "@/components/footer";
 import { Header } from "@/components/header";
 import { Hero } from "@/components/hero";
-import { JsonLd } from "@/components/json-ld";
 
 export const Route = createFileRoute("/")({
   component: Home,
@@ -22,7 +21,6 @@ export const Route = createFileRoute("/")({
 function Home() {
   return (
     <>
-      <JsonLd />
       <Header edgeBase="wash" />
       <main id="main-content">
         <Hero />

@@ -20,6 +20,7 @@ CONTROL_LIMIT = 0x20
 
 SCAN_FILES = (
     "lib/content.ts",
+    "lib/heroContent.ts",
     "lib/agentResources.ts",
     "lib/seo.ts",
     "lib/site.ts",

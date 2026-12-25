@@ -1,7 +1,17 @@
 import * as stylex from "@stylexjs/stylex";
-import { PROVIDER_MARKS } from "@/components/provider-logos";
+import { ClaudeMark, GeminiMark, OpenAiMark } from "@/components/provider-logos";
+import { DeepSeekMark, GrokMark, MoonshotMark } from "@/components/provider-logos-deferred";
 import { sx } from "@/lib/ui";
 import { shared } from "../styles/shared";
+
+const PROVIDER_MARKS = [
+  OpenAiMark,
+  ClaudeMark,
+  GeminiMark,
+  DeepSeekMark,
+  GrokMark,
+  MoonshotMark,
+] as const;
 
 const styles = stylex.create({
   band: {

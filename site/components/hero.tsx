@@ -5,7 +5,7 @@ import { ArrowUpRight, ChevronRight, Star } from "@/components/icons";
 import { PrWindow } from "@/components/pr-window";
 import { ClaudeMark, GeminiMark, OpenAiMark } from "@/components/provider-logos";
 import { renderSetupPrompt } from "@/lib/agentResources";
-import { HERO_CTA_NOTE, HERO_HEADING, HERO_HEADING_PILL, HERO_SUPPORT } from "@/lib/content";
+import { HERO_CTA_NOTE, HERO_HEADING, HERO_HEADING_PILL, HERO_SUPPORT } from "@/lib/heroContent";
 import { REPO_URL, SITE_ORIGIN } from "@/lib/site";
 import { shared } from "@/styles/shared";
 import { shadows } from "../styles/shadows.stylex";

@@ -18,7 +18,7 @@ import { readPreparedRevisionDates, resolveRevisionDates } from "./scripts/revis
 const DEFERRED_SECTION =
   /\/(providers|features|use-cases|capabilities|pricing|alternatives|faq|quickstart|cta-banner|icons-deferred)\.tsx?$/;
 const DEFERRED_SECTION_DEPENDENCY =
-  /\/components\/(brand-logos|code-block|github-output\/(triage-report|description-block|ask-reply))\.tsx?$/;
+  /\/(components\/(brand-logos|code-block|github-output\/(triage-report|description-block|ask-reply)|provider-logos-deferred)|lib\/content)\.tsx?$/;
 
 function collapseClientSharedChunks(): PluginOption {
   return {
