@@ -29,23 +29,25 @@ function runStep(step) {
       process.stderr.write(`[${step}] ${error.message}\n`);
       resolve({ step, code: 1 });
     });
-    child.on("exit", (code, signal) => resolve({ step, code: code ?? (signal ? 1 : 0) }));
+    child.on("close", (code, signal) => resolve({ step, code: code ?? (signal ? 1 : 0) }));
   });
 }
 
 const guards = runStep("check:guards");
-const results = await Promise.all([
+const preflight = await Promise.all([
   guards,
   guards.then(() => runStep("check:code")),
   runStep("check:prod-deps"),
   runStep("fuzz:ci"),
-  runStep("test"),
 ]);
-const failed = results.filter((result) => result.code !== 0);
+const failed = preflight.filter((result) => result.code !== 0);
 if (failed.length > 0) {
   for (const result of failed) process.stderr.write(`[${result.step}] exited ${result.code}\n`);
   process.exit(1);
 }
+
+const test = await runStep("test");
+if (test.code !== 0) process.exit(test.code);
 
 const build = await runStep("build");
 if (build.code !== 0) process.exit(build.code);
