@@ -14,7 +14,7 @@ import type { Config } from "../../src/settings/index.ts";
 import type { RequestLogger } from "../../src/evlog.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type { PgBoss, SendOptions } from "pg-boss";
 import {
   loadRenderableHeadCi,
@@ -117,6 +117,16 @@ import {
   seedBotFindingThreads,
 } from "../helpers/executorDurableHarness.ts";
 import { hasDatabase, integrationPool } from "./db.ts";
+
+async function alignToDebounceSlotStart(client: Pool | PoolClient, marginSeconds = 2) {
+  const { rows } = await client.query<{ remaining: number | string }>(
+    "SELECT 5 - mod(extract(epoch FROM clock_timestamp())::numeric, 5) AS remaining",
+  );
+  const remaining = Number(rows[0]?.remaining ?? 0);
+  if (remaining < marginSeconds) {
+    await client.query("SELECT pg_sleep($1)", [remaining + 0.05]);
+  }
+}
 
 const OWNER = "ci-projection-it";
 const REPO = "app";
@@ -1261,9 +1271,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     let second: Promise<void> | undefined;
     let workItemId: string | undefined;
     try {
-      await observer.query(
-        "SELECT pg_sleep(5 - mod(extract(epoch FROM clock_timestamp())::numeric, 5) + 0.05)",
-      );
+      await alignToDebounceSlotStart(observer);
       await requestHeadCiProjection(boss, data, { kind: "debounced" });
       const setup = await boss.findJobs<CiProjectionJobData>(CI_PROJECTION_QUEUE, {});
       expect(setup).toHaveLength(1);
@@ -1437,9 +1445,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     let b: Promise<void> | undefined;
     let c: Promise<void> | undefined;
     try {
-      await observer.query(
-        "SELECT pg_sleep(5 - mod(extract(epoch FROM clock_timestamp())::numeric, 5) + 0.05)",
-      );
+      await alignToDebounceSlotStart(observer);
       await requestHeadCiProjection(boss, data, { kind: "debounced" });
       await applyCompletedRunCiIntake(
         boss,
@@ -1584,9 +1590,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         );
       let committed = false;
       try {
-        await client.query(
-          "SELECT pg_sleep(5 - mod(extract(epoch FROM clock_timestamp())::numeric, 5) + 0.05)",
-        );
+        await alignToDebounceSlotStart(client);
         await client.query("BEGIN");
         const key = `${OWNER}/${REPO}:${headSha}`;
         ids.push(
@@ -1778,9 +1782,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
           },
         );
       try {
-        await client.query(
-          "SELECT pg_sleep(5 - mod(extract(epoch FROM clock_timestamp())::numeric, 5) + 0.05)",
-        );
+        await alignToDebounceSlotStart(client);
         await requestHeadCiProjection(boss, data, { kind: "debounced" });
         await applyCiStateIntake(
           boss,
