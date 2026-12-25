@@ -79,6 +79,7 @@ import {
 import { AppError, isAppError } from "../../errors/appError.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import type { VerificationDegradationReason } from "../../agentWork/verificationThreadLedger.ts";
+import type { DurableExecutionResult } from "../../agentWork/durableJob.ts";
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
 
 type PublishVerificationParams = {
@@ -1556,7 +1557,10 @@ async function stripStoredVerificationFailure(
   }
 }
 
-export async function clearVerificationFailureSignal(params: PublishVerificationFailureParams) {
+export async function clearVerificationFailureSignal(
+  params: PublishVerificationFailureParams,
+  beforeWrite?: () => Promise<DurableExecutionResult | undefined>,
+): Promise<DurableExecutionResult | undefined> {
   assertPositiveInstallationId(params);
   const ledger = await loadVerificationThreadLedger(params.pool, {
     resourceKey: params.resourceKey,
@@ -1566,10 +1570,15 @@ export async function clearVerificationFailureSignal(params: PublishVerification
       resourceKey: params.resourceKey,
       reviewLens: VERIFICATION_PUBLISH_LENS,
     }).latest("verification_failure");
-    if (priorFromDetail(priorDetail)?.active !== true) return;
+    if (priorFromDetail(priorDetail)?.active !== true) return undefined;
+  }
+  if (beforeWrite != null) {
+    const terminal = await beforeWrite();
+    if (terminal != null) return terminal;
   }
   await writeVerificationSignal(params, false);
-  if (ledger.failureSignal == null) return;
+  if (ledger.failureSignal == null) return undefined;
   await stripStoredVerificationFailure(params, ledger.failureSignal.commentId);
   await persistLedger(params, clearVerificationFailureSignalFromLedger(ledger));
+  return undefined;
 }

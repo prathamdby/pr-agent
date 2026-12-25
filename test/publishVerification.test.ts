@@ -2038,19 +2038,24 @@ describe("publishVerificationFailure", () => {
   it("skips the clear write when no ledger signal and no prior detail exist", async () => {
     const nextHead = "e".repeat(40);
     const db = queryAwarePool({});
+    const guard = vi.fn(async () => undefined);
     const params = baseParams({ inventory: [thread], payload: { verdicts: [] } });
 
-    await clearVerificationFailureSignal({
-      pool: db,
-      workItemId: params.workItemId,
-      resourceKey: params.resourceKey,
-      prSurface: params.prSurface,
-      headSha: nextHead,
-      leaseEpoch: 1,
-      boss: {} as import("pg-boss").PgBoss,
-      installationId: 1,
-    });
+    await clearVerificationFailureSignal(
+      {
+        pool: db,
+        workItemId: params.workItemId,
+        resourceKey: params.resourceKey,
+        prSurface: params.prSurface,
+        headSha: nextHead,
+        leaseEpoch: 1,
+        boss: {} as import("pg-boss").PgBoss,
+        installationId: 1,
+      },
+      guard,
+    );
 
+    expect(guard).not.toHaveBeenCalled();
     expect(db.queries).toHaveLength(2);
     expect(db.queries.every((sql) => sql.includes("FROM publish_records"))).toBe(true);
     expect(db.connect).not.toHaveBeenCalled();
@@ -2171,6 +2176,121 @@ describe("publishVerificationFailure", () => {
         detail: { headSha: nextHead, active: false },
       }),
     );
+  });
+
+  it.each([
+    {
+      label: "a ledger failure signal",
+      headSha: "5".repeat(40),
+      details: {
+        threads: { failureSignal: { headSha: HEAD_SHA, commentId: 88, surface: "ci_cell" } },
+        verificationFailure: { headSha: HEAD_SHA, active: false },
+      },
+      seedFailureBlock: true,
+      expectedQueries: 1,
+    },
+    {
+      label: "an active prior detail on the current head",
+      headSha: "6".repeat(40),
+      details: { verificationFailure: { headSha: "6".repeat(40), active: true } },
+      seedFailureBlock: false,
+      expectedQueries: 2,
+    },
+    {
+      label: "an active prior detail on another head",
+      headSha: "7".repeat(40),
+      details: { verificationFailure: { headSha: "8".repeat(40), active: true } },
+      seedFailureBlock: false,
+      expectedQueries: 2,
+    },
+  ] as const)(
+    "returns the beforeWrite terminal without clearing for $label",
+    async ({ headSha, details, seedFailureBlock, expectedQueries }) => {
+      const terminal = { kind: "completed" as const };
+      const guard = vi.fn(async () => terminal);
+      const db = queryAwarePool(details);
+      const params = baseParams({ inventory: [thread], payload: { verdicts: [] }, pool: db });
+      if (seedFailureBlock) {
+        controls.setProgressComment(
+          REVIEW_SUMMARY_SENTINEL,
+          injectVerificationFailureIntoCiCell(
+            reviewSummaryBody({ withCiCell: true }),
+            renderVerificationFailureBlock(),
+          ),
+          88,
+        );
+      }
+
+      const result = await clearVerificationFailureSignal(
+        {
+          pool: db,
+          workItemId: params.workItemId,
+          resourceKey: params.resourceKey,
+          prSurface: params.prSurface,
+          headSha,
+          leaseEpoch: 1,
+          boss: {} as import("pg-boss").PgBoss,
+          installationId: 1,
+        },
+        guard,
+      );
+
+      expect(result).toBe(terminal);
+      expect(guard).toHaveBeenCalledTimes(1);
+      expect(db.queries).toHaveLength(expectedQueries);
+      expect(db.queries.every((sql) => sql.includes("FROM publish_records"))).toBe(true);
+      expect(db.connect).not.toHaveBeenCalled();
+      expect(recordPublishStep).not.toHaveBeenCalled();
+      expect(advancePrHeadCiRevisionForVerificationSignal).not.toHaveBeenCalled();
+      expect(requestHeadCiProjection).not.toHaveBeenCalled();
+      expect(conversationEdits()).toHaveLength(0);
+      if (seedFailureBlock) {
+        expect(controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body).toContain(
+          VERIFICATION_FAILURE_TEXT,
+        );
+      }
+    },
+  );
+
+  it("clears after the beforeWrite guard passes for an active prior detail", async () => {
+    const nextHead = "9".repeat(40);
+    const activeHead = "a".repeat(40);
+    const db = queryAwarePool({
+      verificationFailure: { headSha: activeHead, active: true },
+    });
+    const params = baseParams({ inventory: [thread], payload: { verdicts: [] }, pool: db });
+    let writesAtGuard = -1;
+    const guard = vi.fn(async () => {
+      writesAtGuard = recordPublishStep.mock.calls.length;
+      return undefined;
+    });
+
+    const result = await clearVerificationFailureSignal(
+      {
+        pool: db,
+        workItemId: params.workItemId,
+        resourceKey: params.resourceKey,
+        prSurface: params.prSurface,
+        headSha: nextHead,
+        leaseEpoch: 1,
+        boss: {} as import("pg-boss").PgBoss,
+        installationId: 1,
+      },
+      guard,
+    );
+
+    expect(result).toBeUndefined();
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(writesAtGuard).toBe(0);
+    expect(recordPublishStep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        step: "verification_failure",
+        detail: { headSha: nextHead, active: false },
+      }),
+    );
+    expect(advancePrHeadCiRevisionForVerificationSignal).toHaveBeenCalled();
+    expect(requestHeadCiProjection).toHaveBeenCalled();
   });
 
   it("records again on a second failure and still does not edit", async () => {
