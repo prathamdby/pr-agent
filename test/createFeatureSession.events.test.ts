@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import type { AgentEventInsertRow } from "../src/agentWork/agentEventsRepository.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
@@ -57,6 +58,7 @@ vi.mock("../src/agent/runtime/piSession.ts", () => ({
   DEFAULT_TOOL_POLICY: {},
 }));
 
+import { REPORT_OBSTACLE_NAME } from "../src/agent/feedback/reportObstacle.ts";
 import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
 import { createPiSession } from "../src/agent/runtime/piSession.ts";
 import { createFakePiSession } from "./helpers/fakePiSession.ts";
@@ -190,6 +192,69 @@ describe("createFeaturePiSession agent events", () => {
     ).resolves.toBeDefined();
 
     expect(appendAgentEvents).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps report_obstacle as a no-op when agent events are disabled and live when enabled", async () => {
+    const dummy: PiTool = {
+      name: "execute",
+      description: "read",
+      parameters: { type: "object", properties: {} },
+    };
+    const report = {
+      intent: "Find callers of save().",
+      obstacle: "tool" as const,
+      subject: "searchWorkspace",
+      problem: "Search returned no hits.",
+      expected: "Matches for save( in src/.",
+      severity: "blocked" as const,
+    };
+
+    const disabledQuery = vi.fn(async () => ({ rows: [] }));
+    await createFeaturePiSession({
+      role: "specialist",
+      specialistId: "security",
+      cfg: makeTestConfig({ agentEvents: { enabled: false } }),
+      systemPrompt: "system",
+      tools: [dummy],
+      executors: { execute: async () => ({ ok: true }) },
+      sessionContext: {
+        ...sessionContext,
+        pool: { query: disabledQuery, release: vi.fn() } as never,
+      },
+    });
+    const disabled = vi.mocked(createPiSession).mock.calls.at(-1)?.[0];
+    expect(disabled?.tools.map((tool) => tool.name)).toContain(REPORT_OBSTACLE_NAME);
+    const disabledExecutor = disabled?.executors[REPORT_OBSTACLE_NAME];
+    if (!disabledExecutor) throw new Error("report_obstacle missing when disabled");
+    const disabledResult = await disabledExecutor(report, {
+      signal: AbortSignal.timeout(2_000),
+      toolCallId: "call-disabled",
+    });
+    expect(disabledResult).toEqual({ recorded: false });
+    expect(disabledQuery).not.toHaveBeenCalled();
+
+    const enabledQuery = vi.fn(async () => ({ rows: [] }));
+    await createFeaturePiSession({
+      role: "specialist",
+      specialistId: "security",
+      cfg: makeTestConfig({ agentEvents: { enabled: true } }),
+      systemPrompt: "system",
+      tools: [dummy],
+      executors: { execute: async () => ({ ok: true }) },
+      sessionContext: {
+        ...sessionContext,
+        pool: { query: enabledQuery, release: vi.fn() } as never,
+      },
+    });
+    const enabled = vi.mocked(createPiSession).mock.calls.at(-1)?.[0];
+    const enabledExecutor = enabled?.executors[REPORT_OBSTACLE_NAME];
+    if (!enabledExecutor) throw new Error("report_obstacle missing when enabled");
+    const enabledResult = await enabledExecutor(report, {
+      signal: AbortSignal.timeout(2_000),
+      toolCallId: "call-enabled",
+    });
+    expect(enabledResult).toEqual({ recorded: true });
+    expect(enabledQuery).toHaveBeenCalled();
   });
 
   it("wires hostSignal abort through session.abort", async () => {

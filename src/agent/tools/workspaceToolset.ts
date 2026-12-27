@@ -819,7 +819,9 @@ async function searchRankedTerms(
       path,
       terms: params.terms.filter((term) => file.terms.has(term)),
     })),
-    matches: matches.slice(0, params.maxResults),
+    matches: matches
+      .slice(0, params.maxResults)
+      .map((m) => ({ ...m, text: neutralizeToolText(m.text) })),
     truncated,
     pathsSearched: params.allowedPaths.length,
     filesScanned: byPath.size,
@@ -1198,7 +1200,7 @@ function buildInvestigationTools(
         };
       }
       const capped = capTextOutput(
-        redactPorcelainBlame(await workspace.getBlameForPath(normalized)),
+        neutralizeToolText(redactPorcelainBlame(await workspace.getBlameForPath(normalized))),
         limits.diffResponseBytes,
         "response byte budget exceeded",
       );

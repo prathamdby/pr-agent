@@ -3286,7 +3286,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       vi.spyOn(workerHealthModule, "startPeriodicQueueDiagnostics").mockReturnValue({
         stop: () => undefined,
       });
-      vi.spyOn(workerHealthModule, "startWorkerHealthServer").mockReturnValue({
+      vi.spyOn(workerHealthModule, "startWorkerHealthServer").mockResolvedValue({
         close: async () => undefined,
       } as never);
       const reconcileSpy = vi

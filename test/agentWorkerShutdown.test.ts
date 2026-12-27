@@ -63,7 +63,7 @@ vi.mock("../src/agentWork/workerHealth.ts", async (importOriginal) => {
     })),
     logQueueDiagnosticsReport: vi.fn(),
     startPeriodicQueueDiagnostics: vi.fn(() => ({ stop: () => undefined })),
-    startWorkerHealthServer: vi.fn(() => ({ close: async () => undefined })),
+    startWorkerHealthServer: vi.fn(async () => ({ close: async () => undefined })),
   };
 });
 
@@ -135,6 +135,42 @@ describe("worker startup diagnostics and queue polling", () => {
     expect(workerHealthModule.startWorkerHealthServer).not.toHaveBeenCalled();
   });
 
+  it("stops diagnostics and consumers when health server startup fails", async () => {
+    const events: string[] = [];
+    const stopDiagnostics = vi.fn(() => {
+      events.push("diagnostics.stop");
+    });
+    const offWork = vi.fn(async () => {
+      events.push("consumers.stop");
+    });
+    vi.mocked(workerHealthModule.startPeriodicQueueDiagnostics).mockReturnValueOnce({
+      stop: stopDiagnostics,
+    });
+    vi.mocked(workerHealthModule.startWorkerHealthServer).mockRejectedValueOnce(
+      new Error("health listen failed"),
+    );
+    const boss = {
+      work: vi.fn(async () => "worker-id"),
+      offWork,
+    } as unknown as PgBoss;
+
+    await expect(
+      startWorkerConsumers(
+        makeTestConfig({ runtime: { role: "worker" } }),
+        {} as never,
+        boss,
+        createExecutionTracker(),
+      ),
+    ).rejects.toThrow("health listen failed");
+
+    expect(stopDiagnostics).toHaveBeenCalledTimes(1);
+    expect(offWork).toHaveBeenCalledTimes(WORKER_CONSUMER_QUEUES.length);
+    expect(events).toEqual([
+      "diagnostics.stop",
+      ...Array.from({ length: WORKER_CONSUMER_QUEUES.length }, () => "consumers.stop"),
+    ]);
+  });
+
   it("holds health startup and consumer shutdown ordering behind a pending initial sweep", async () => {
     let releaseDiagnostics = () => undefined as void;
     const pending = new Promise<{
@@ -163,7 +199,7 @@ describe("worker startup diagnostics and queue polling", () => {
       return pending;
     });
     vi.mocked(workerHealthModule.startWorkerHealthServer).mockClear();
-    vi.mocked(workerHealthModule.startWorkerHealthServer).mockImplementationOnce(() => {
+    vi.mocked(workerHealthModule.startWorkerHealthServer).mockImplementationOnce(async () => {
       healthStarted.resolve();
       return { close: async () => undefined } as never;
     });

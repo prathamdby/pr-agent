@@ -49,6 +49,7 @@ import { redactWorkOutputArtifactPayload } from "../../agentWork/workOutputArtif
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
 import { redactOutboundSecrets } from "../../security/redact.ts";
 import { buildFindingView, findingCheck, type FindingCheck } from "../findingLifecycle.ts";
+import { isBotAuthor } from "../findingMarker.ts";
 import { redactReviewPayloadSecrets } from "../findingPipeline.ts";
 
 export type PublishSummaryOnlyResult =
@@ -166,7 +167,7 @@ export async function publishReviewSummaryOnly(
   const { owner, repo, prNumber, headSha } = session.ctx;
   const mode = session.mode;
   const summarySentinel = REVIEW_SUMMARY_SENTINEL;
-  const summaryPlacements = [
+  const summaryPlacements: PublishSummaryPlacement[] = [
     ...redactedLedger.accepted.map(summaryPlacement),
     ...carriedReaffirmedFindings(redactedLedger).map(reaffirmedSummaryPlacement),
   ];
@@ -176,8 +177,11 @@ export async function publishReviewSummaryOnly(
   let reviewComments: readonly PublishedReviewComment[] = [];
   if (placementsNeedingUrls) {
     try {
-      const listed = await session.prSurface.listReviewComments();
-      reviewComments = publishedReviewComments(listed.comments);
+      const [botLogin, listed] = await Promise.all([
+        session.prSurface.getBotLogin(),
+        session.prSurface.listReviewComments(),
+      ]);
+      reviewComments = publishedReviewComments(listed.comments, botLogin);
       if (listed.truncated) {
         logWarn("review_inline_comment_urls_truncated", {
           mode,
@@ -277,7 +281,7 @@ export async function publishReviewSummaryOnly(
   const summaryPromise =
     summaryCoordination == null
       ? runSummaryUpsert()
-      : publishOnce<{ readonly id: number; readonly updated: boolean }>({
+      : publishOnce<{ readonly id: number; readonly updated: boolean; readonly skipped?: true }>({
           decodeResult: decodeProgressComment,
           fence: fenceForEpoch(summaryCoordination.leaseEpoch),
           client: summaryCoordination.pool,
@@ -302,6 +306,9 @@ export async function publishReviewSummaryOnly(
           mutate: runSummaryUpsert,
         });
   const [summary, currentLabels] = await Promise.all([summaryPromise, labelsPromise]);
+  if (summary.skipped === true) {
+    return { kind: "stopped", reason: "superseded" };
+  }
   if (ciPool != null) {
     await requestHeadCiProjection(
       session.boss,
@@ -459,26 +466,47 @@ type PublishedReviewComment = {
   readonly line: number;
   readonly id: number;
   readonly url: string;
+  readonly pullRequestReviewId: number;
 };
 
 function publishedReviewComments(
-  comments: readonly Pick<PrReviewComment, "path" | "line" | "id" | "htmlUrl">[],
+  comments: readonly Pick<
+    PrReviewComment,
+    "path" | "line" | "id" | "htmlUrl" | "inReplyToId" | "authorLogin" | "pullRequestReviewId"
+  >[],
+  botLogin: string,
 ): PublishedReviewComment[] {
   return comments
     .flatMap((comment) =>
-      comment.path == null || comment.line == null
+      comment.inReplyToId != null ||
+      comment.pullRequestReviewId == null ||
+      !isBotAuthor(comment.authorLogin, botLogin) ||
+      comment.path == null ||
+      comment.line == null
         ? []
-        : [{ path: comment.path, line: comment.line, id: comment.id, url: comment.htmlUrl }],
+        : [
+            {
+              path: comment.path,
+              line: comment.line,
+              id: comment.id,
+              url: comment.htmlUrl,
+              pullRequestReviewId: comment.pullRequestReviewId,
+            },
+          ],
     )
     .toSorted((a, b) => a.id - b.id);
 }
 
-function reviewCommentAnchorKey(path: string, line: number): string {
-  return `${path}:${line}`;
+function reviewCommentAnchorKey(path: string, line: number, reviewId: number): string {
+  return `${path}:${line}:${reviewId}`;
 }
 
-function summaryPlacement(accepted: AcceptedPlacement): SummaryPlacement {
-  if (accepted.kind !== "summary_only") return accepted.placement;
+type PublishSummaryPlacement = SummaryPlacement & { readonly reviewId?: number };
+
+function summaryPlacement(accepted: AcceptedPlacement): PublishSummaryPlacement {
+  if (accepted.kind !== "summary_only") {
+    return { ...accepted.placement, reviewId: accepted.reviewId };
+  }
   const { finding } = accepted.placement;
   return {
     ...accepted.placement,
@@ -511,12 +539,12 @@ function reaffirmedSummaryPlacement(entry: ReaffirmedFinding): SummaryPlacement 
 }
 
 function enrichPlacementsWithInlineCommentUrls(
-  placements: readonly SummaryPlacement[],
+  placements: readonly PublishSummaryPlacement[],
   comments: readonly PublishedReviewComment[],
-): SummaryPlacement[] {
+): PublishSummaryPlacement[] {
   const commentsByAnchor = new Map<string, PublishedReviewComment[]>();
   for (const comment of comments) {
-    const key = reviewCommentAnchorKey(comment.path, comment.line);
+    const key = reviewCommentAnchorKey(comment.path, comment.line, comment.pullRequestReviewId);
     const bucket = commentsByAnchor.get(key) ?? [];
     bucket.push(comment);
     commentsByAnchor.set(key, bucket);
@@ -525,8 +553,19 @@ function enrichPlacementsWithInlineCommentUrls(
   const anchorUseIndex = new Map<string, number>();
 
   return placements.map((placement) => {
-    if (!placement.inlinePosted || placement.inlineLine == null) return placement;
-    const key = reviewCommentAnchorKey(placement.finding.file, placement.inlineLine);
+    if (
+      !placement.inlinePosted ||
+      placement.inlineLine == null ||
+      placement.inlineCommentUrl != null ||
+      placement.reviewId == null
+    ) {
+      return placement;
+    }
+    const key = reviewCommentAnchorKey(
+      placement.finding.file,
+      placement.inlineLine,
+      placement.reviewId,
+    );
     const bucket = commentsByAnchor.get(key);
     if (!bucket || bucket.length === 0) return placement;
     const index = anchorUseIndex.get(key) ?? 0;

@@ -619,7 +619,7 @@ async function applyPullRequest(
     );
   }
 
-  const authorTrust: ReviewAuthorTrust = opts?.authorTrust ?? "awaiting_approval";
+  const authorTrust: ReviewAuthorTrust = opts?.authorTrust ?? "awaiting_maintainer_approval";
   let reviewAdmission:
     | { readonly kind: "review" }
     | { readonly kind: "await"; readonly workflowStartAdmits: boolean }

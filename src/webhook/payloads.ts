@@ -92,7 +92,7 @@ export const issueCommentWebhookSchema = v.object({
   ),
   comment: v.object({
     id: safeId,
-    user,
+    user: v.object({ ...user.entries, type: v.optional(v.string()) }),
     author_association: v.nullish(v.string()),
     body: v.nullish(v.string()),
     in_reply_to_id: v.nullish(safeId),

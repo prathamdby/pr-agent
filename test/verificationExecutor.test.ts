@@ -429,6 +429,11 @@ describe("verification work definition", () => {
     { scenario: "stale during refresh", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "cancelled during refresh", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "reopened blocker", standing: "APPROVED", event: "REQUEST_CHANGES" },
+    {
+      scenario: "denied resolution request changes",
+      standing: "APPROVED",
+      event: "REQUEST_CHANGES",
+    },
     { scenario: "matching approval", standing: "APPROVED", event: undefined },
     { scenario: "no standing verdict", standing: "COMMENTED", event: undefined },
     { scenario: "active full review", standing: "CHANGES_REQUESTED", event: undefined },
@@ -580,6 +585,7 @@ describe("verification work definition", () => {
         if (
           scenario !== "skipped blocker" &&
           scenario !== "denied resolution" &&
+          scenario !== "denied resolution request changes" &&
           scenario !== "reopened blocker" &&
           scenario !== "nonblocking finding" &&
           scenario !== "degraded publisher" &&
@@ -599,14 +605,16 @@ describe("verification work definition", () => {
         if (scenario === "incomplete inventory" || scenario === "degraded resolution") {
           controls.setThreadResolutionStatus("partial");
         }
-        return {
-          degradation:
-            scenario === "degraded resolution"
-              ? ["thread_resolution_degraded"]
-              : scenario === "degraded publisher"
-                ? ["verdict_mapping_incomplete"]
-                : [],
-        };
+        if (scenario === "degraded resolution") {
+          return { degradation: ["thread_resolution_degraded"] };
+        }
+        if (scenario === "denied resolution request changes") {
+          return { degradation: ["thread_resolution_denied"] };
+        }
+        if (scenario === "degraded publisher") {
+          return { degradation: ["verdict_mapping_incomplete"] };
+        }
+        return { degradation: [] };
       });
       mocks.clearVerificationFailureSignal.mockImplementationOnce(async () => {
         if (scenario === "stale after clear") controls.setHeadSha("f".repeat(40));
@@ -2028,7 +2036,7 @@ describe("verification work definition", () => {
     infoSpy.mockRestore();
   });
 
-  it("keeps the published short-circuit completion when only refresh's second gate sees a stale head", async () => {
+  it("returns stale short-circuit completion when refresh's second gate sees a stale head", async () => {
     seedBotFindingThreads([]);
     const surface = fakeDurablePrSurface();
     const controls = durablePrSurfaceControls();
@@ -2044,10 +2052,7 @@ describe("verification work definition", () => {
 
     const result = await runExecution();
 
-    expect(result).toMatchObject({
-      kind: "completed",
-      completion: { kind: "verification", outcome: "published", inventoryNarrowed: false },
-    });
+    expect(result).toEqual(STALE_VERIFICATION_RESULT);
     expect(completionGateCounts()).toEqual({
       getHeadSha: 2,
       shouldSkipWork: 2,
@@ -2057,7 +2062,7 @@ describe("verification work definition", () => {
     expect(logEvents(infoSpy, "verification_publish_skipped")[0]?.[1]).toEqual(
       expect.objectContaining({ reason: "stale_head" }),
     );
-    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(1);
+    expect(logEvents(infoSpy, "verification_short_circuit_no_open_findings")).toHaveLength(0);
     infoSpy.mockRestore();
   });
 

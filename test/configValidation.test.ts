@@ -25,6 +25,7 @@ describe("loadConfig validation", () => {
     expect(cfg.queue.heartbeatSeconds).toBe(60);
     expect(cfg.queue.shutdownDrainTimeoutSeconds).toBe(25);
     expect(cfg.retention.enabled).toBe(true);
+    expect(cfg.retention.cron).toBe("17 3 * * *");
     expect(cfg.logging.redact).toBe(true);
     expect(cfg.runtime.role).toBe("web");
     expect(cfg.logging.level).toBe("info");
@@ -213,9 +214,83 @@ describe("loadConfig validation", () => {
     },
   );
 
+  it.each(["1", "7224", "65535"])("accepts valid PORT %s", async (value) => {
+    expect((await load({ PORT: value })).runtime.port).toBe(Number(value));
+  });
+
+  it("uses the default PORT when blank", async () => {
+    expect((await load({ PORT: "" })).runtime.port).toBe(3000);
+    expect((await load({ PORT: "   " })).runtime.port).toBe(3000);
+  });
+
+  it.each(["-1", "65536", "3000.5", "abc"])("rejects invalid PORT %j", async (value) => {
+    await expect(load({ PORT: value })).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("config.invalid_number");
+      expect((error as AppError).context).toMatchObject({ name: "PORT" });
+      return true;
+    });
+  });
+
+  it("rejects PORT 0", async () => {
+    await expect(load({ PORT: "0" })).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("config.invalid_number");
+      expect((error as AppError).context).toMatchObject({ name: "PORT" });
+      return true;
+    });
+  });
+
+  it.each(["17 3 * * *", "*/5 * * * *", "@daily", " 0 4 * * * "])(
+    "accepts valid RETENTION_CRON %j",
+    async (value) => {
+      expect((await load({ RETENTION_CRON: value })).retention.cron).toBe(value.trim());
+    },
+  );
+
+  it("uses the default RETENTION_CRON when blank", async () => {
+    expect((await load({ RETENTION_CRON: "" })).retention.cron).toBe("17 3 * * *");
+    expect((await load({ RETENTION_CRON: "   " })).retention.cron).toBe("17 3 * * *");
+  });
+
+  it.each(["not a cron", "* * * * * * *"])("rejects invalid RETENTION_CRON %j", async (value) => {
+    await expect(load({ RETENTION_CRON: value })).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("config.invalid_cron");
+      expect((error as AppError).context).toMatchObject({ name: "RETENTION_CRON" });
+      return true;
+    });
+  });
+
+  it.each(["debug", "info", "warn", "error"])("accepts LOG_LEVEL %s", async (value) => {
+    expect((await load({ LOG_LEVEL: value })).logging.level).toBe(value);
+  });
+
+  it.each(["trace", "INFO", "", "   "])("rejects invalid LOG_LEVEL %j", async (value) => {
+    await expect(load({ LOG_LEVEL: value })).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("config.invalid_enum");
+      expect((error as AppError).context).toMatchObject({ name: "LOG_LEVEL" });
+      return true;
+    });
+  });
+
   it("defaults verification concurrency to 3", async () => {
     const cfg = await load({});
     expect(cfg.concurrency.verification).toBe(3);
+  });
+
+  it("treats blank numeric env as the default", async () => {
+    const cfg = await load({
+      PORT: "",
+      QUEUE_RETRY_LIMIT: "",
+      AGENT_EVENTS_RETENTION_SECONDS: "",
+      RETENTION_CRON: "",
+    });
+    expect(cfg.runtime.port).toBe(3000);
+    expect(cfg.queue.retryLimit).toBe(3);
+    expect(cfg.agentEvents.retentionSeconds).toBe(2_592_000);
+    expect(cfg.retention.cron).toBe("17 3 * * *");
   });
 
   it("throws config.missing_env with the variable name in context", async () => {

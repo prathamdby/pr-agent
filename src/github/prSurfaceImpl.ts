@@ -133,6 +133,12 @@ async function listPushedCommitsForPr(
   }));
 }
 
+type ListedReviewCommentUser = {
+  readonly id?: number | null;
+  readonly login?: string | null;
+  readonly type?: string | null;
+};
+
 async function listReviewCommentsForPr(
   token: string,
   owner: string,
@@ -156,22 +162,28 @@ async function listReviewCommentsForPr(
   );
   const stoppedAtCap = reviewCommentPage.truncated;
   return {
-    comments: rows.map((comment) => ({
-      id: comment.id,
-      inReplyToId: comment.in_reply_to_id ?? null,
-      pullRequestReviewId: comment.pull_request_review_id ?? null,
-      userId: comment.user.id,
-      authorLogin: comment.user.login,
-      authorAssociation: comment.author_association,
-      ...(typeof comment.user.type === "string" ? { authorType: comment.user.type } : {}),
-      ...(typeof comment.created_at === "string" ? { createdAt: comment.created_at } : {}),
-      ...(typeof comment.updated_at === "string" ? { updatedAt: comment.updated_at } : {}),
-      body: comment.body,
-      path: comment.path,
-      line: comment.line ?? null,
-      originalLine: comment.original_line ?? null,
-      htmlUrl: comment.html_url,
-    })),
+    comments: rows.map(
+      (
+        comment: Omit<(typeof rows)[number], "user"> & {
+          readonly user: ListedReviewCommentUser | null;
+        },
+      ) => ({
+        id: comment.id,
+        inReplyToId: comment.in_reply_to_id ?? null,
+        pullRequestReviewId: comment.pull_request_review_id ?? null,
+        userId: comment.user?.id ?? null,
+        authorLogin: comment.user?.login ?? "unknown",
+        authorAssociation: comment.author_association,
+        ...(typeof comment.user?.type === "string" ? { authorType: comment.user.type } : {}),
+        ...(typeof comment.created_at === "string" ? { createdAt: comment.created_at } : {}),
+        ...(typeof comment.updated_at === "string" ? { updatedAt: comment.updated_at } : {}),
+        body: comment.body,
+        path: comment.path,
+        line: comment.line ?? null,
+        originalLine: comment.original_line ?? null,
+        htmlUrl: comment.html_url,
+      }),
+    ),
     truncated: stoppedAtCap,
   };
 }

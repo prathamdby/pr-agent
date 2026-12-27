@@ -32,6 +32,18 @@ describe("reviewAuthorTrust", () => {
       }),
     ).toBe("awaiting_maintainer_approval");
   });
+  it.each(["FUTURE_ROLE", "   "])(
+    "holds an unknown or whitespace %j association for maintainer approval",
+    (author_association) => {
+      expect(
+        reviewAuthorTrust({
+          author_association,
+          head: { repo: { id: 2 } },
+          base: { repo: { id: 1 } },
+        }),
+      ).toBe("awaiting_maintainer_approval");
+    },
+  );
   it.each(["NONE", "CONTRIBUTOR"])("trusts same-repo heads with %s", (author_association) => {
     expect(
       reviewAuthorTrust({
@@ -47,7 +59,7 @@ describe("reviewAuthorTrust", () => {
     { author_association: "", head: { repo: { id: 2 } }, base: { repo: { id: 1 } } },
     { author_association: "MANNEQUIN", head: { repo: { id: 2 } }, base: { repo: { id: 1 } } },
   ])("fails closed for untrusted/missing metadata: %j", (pr) => {
-    expect(reviewAuthorTrust(pr)).toBe("awaiting_approval");
+    expect(reviewAuthorTrust(pr)).toBe("awaiting_maintainer_approval");
   });
 });
 

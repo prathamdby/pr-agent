@@ -696,7 +696,7 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
       max: 1,
     });
     try {
-      const cfg = makeTestConfig({ agentEvents: { enabled: false } });
+      const cfg = makeTestConfig({ agentEvents: { enabled: true } });
       const sessionContext = {
         pool,
         workItemId: id,
@@ -906,6 +906,35 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
         [id],
       );
       expect(afterMissing.rows[0]?.n).toBe(2);
+      await createFeaturePiSession({
+        createSession,
+        role: "specialist",
+        specialistId: "disabled",
+        cfg: makeTestConfig({ agentEvents: { enabled: false } }),
+        systemPrompt: "system",
+        tools: [dummy],
+        executors: { execute: async () => ({ ok: true }) },
+        sessionContext,
+      });
+      const disabledExecutor = opened.get("disabled")?.executors[REPORT_OBSTACLE_NAME];
+      if (!disabledExecutor) throw new Error("report_obstacle missing when disabled");
+      const disabled = await disabledExecutor(
+        {
+          intent: "Read the changed test.",
+          obstacle: "instruction",
+          subject: "review contract",
+          problem: "Agent events are disabled.",
+          expected: "A stored report.",
+          severity: "noise",
+        },
+        { ...call, toolCallId: "call-disabled" },
+      );
+      expect(disabled).toEqual({ recorded: false });
+      const afterDisabled = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM agent_feedback WHERE work_item_id = $1",
+        [id],
+      );
+      expect(afterDisabled.rows[0]?.n).toBe(2);
     } finally {
       await dead.end();
       await pool.query("DELETE FROM agent_feedback WHERE work_item_id = $1", [id]);

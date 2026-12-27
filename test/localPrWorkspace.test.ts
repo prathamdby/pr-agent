@@ -21,7 +21,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -2908,6 +2908,8 @@ describe("workspace git process ownership", () => {
         timeoutMs: 5_000,
       });
       expect(result.stdout).toMatch(/^PATH=/m);
+      expect(result.stdout).toContain(`GIT_CONFIG_GLOBAL=${devNull}`);
+      expect(result.stdout).toContain("GIT_CONFIG_NOSYSTEM=1");
       expect(result.stdout).toContain("HTTPS_PROXY=https://proxy.test.example");
       expect(result.stdout).not.toContain("DATABASE_URL=");
       expect(result.stdout).not.toContain("GITHUB_APP_PRIVATE_KEY=");
@@ -2923,6 +2925,28 @@ describe("workspace git process ownership", () => {
         else process.env[name] = value;
       }
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores the user global git config from HOME", async () => {
+    const home = await mkdtemp(join(tmpdir(), "workspace-git-home-dir-"));
+    const previousHome = process.env.HOME;
+    try {
+      await writeFile(
+        join(home, ".gitconfig"),
+        "[alias]\n  fixture = !exit 7\n[diff]\n  external = /bin/false\n",
+      );
+      process.env.HOME = home;
+      const result = await runWorkspaceGit(["config", "--list"], {
+        cwd: home,
+        timeoutMs: 5_000,
+      });
+      expect(result.stdout).not.toContain("alias.fixture");
+      expect(result.stdout).not.toContain("diff.external");
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      await rm(home, { recursive: true, force: true });
     }
   });
 

@@ -61,7 +61,7 @@ function configuredSummarySurface() {
     ).map(([line, id]) => ({
       id,
       inReplyToId: null,
-      pullRequestReviewId: null,
+      pullRequestReviewId: id,
       userId: null,
       body: "",
       path: "src/a.ts",
@@ -119,6 +119,7 @@ vi.mock("../src/agentWork/prHeadCiState.ts", () => ({
 
 import * as verdictOwner from "../src/agentWork/reviewVerdict.ts";
 import { attachSummaryCommentCoordination } from "../src/review/publish/reviewPublish.ts";
+import { getProgressCommentOwner } from "../src/agentWork/publishRecordRepository.ts";
 import type { Pool, PoolClient } from "pg";
 import { publishReviewSummaryOnly } from "../src/review/publish/publishSummaryOnly.ts";
 import { publishCloseOutcomeReview } from "../src/review/publish/reviewPublish.ts";
@@ -307,6 +308,61 @@ describe("publishReviewSummaryOnly", () => {
 
     expect(result).toEqual({ kind: "stopped", reason: "stale_head" });
     expect(upsertProgressComment).not.toHaveBeenCalled();
+  });
+
+  it("stops without side effects when another work item owns the summary", async () => {
+    const client = {
+      query: vi.fn(async () => ({ rows: [{ locked: true }] })),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+    const pool = {
+      options: { max: 4 },
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+    const recordPublishStep = vi.fn(async () => undefined);
+    const coordinatedRecordPublishStep = attachSummaryCommentCoordination(recordPublishStep, {
+      pool,
+      workItemId: "wi-1",
+      resourceKey: "o/r#1",
+    });
+    const { surface, upsertProgressComment } = configuredSummarySurface();
+    const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
+    const close = vi.fn<(outcome: verdictOwner.OwnVerdictOutcome) => Promise<void>>(
+      async () => undefined,
+    );
+    const actualVerdict = verdictOwner.reviewVerdict;
+    vi.spyOn(verdictOwner, "reviewVerdict").mockImplementation((params) => {
+      const verdict = actualVerdict(params);
+      return { ...verdict, close };
+    });
+    vi.mocked(getProgressCommentOwner).mockResolvedValueOnce({
+      workItemId: "wi-other",
+      generation: 2,
+    });
+
+    const result = await publishSummaryForTest({
+      cfg: makeTestConfig({
+        features: { ...makeTestConfig().features, commitStatus: true, reviewLabels: "size" },
+      }),
+      ctx: {
+        owner: "o",
+        repo: "r",
+        prNumber: 1,
+        headSha: "sha",
+        hasDescriptionReviewMap: false,
+      },
+      prSurface: surface,
+      payload: makeReviewPayload({ findings: [finding(10)] }),
+      ledger: createFindingLedger(),
+      recordPublishStep: coordinatedRecordPublishStep,
+    });
+
+    expect(result).toEqual({ kind: "stopped", reason: "superseded" });
+    expect(upsertProgressComment).not.toHaveBeenCalled();
+    expect(recordPublishStep).not.toHaveBeenCalledWith("summary_comment", expect.anything());
+    expect(recordPublishStep).not.toHaveBeenCalledWith("labels", expect.anything());
+    expect(close).not.toHaveBeenCalled();
+    expect(publishThreadBatch).not.toHaveBeenCalled();
   });
 
   it("propagates abort-check failures so the durable job can retry", async () => {

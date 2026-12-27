@@ -1,3 +1,5 @@
+import type { Server } from "node:http";
+import type { Pool } from "pg";
 import type { QueueResult } from "pg-boss";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -6,6 +8,8 @@ import {
   logQueueDiagnosticsReport,
   probeWorkerDependencies,
   startPeriodicQueueDiagnostics,
+  startWorkerHealthServer,
+  type WorkerReadinessSnapshot,
   WORKER_CONSUMER_QUEUES,
 } from "../src/agentWork/workerHealth.ts";
 import { REVIEW_QUEUE } from "../src/settings/index.ts";
@@ -116,6 +120,146 @@ describe("probeWorkerDependencies", () => {
       "worker_readiness_pgboss_failed",
       expect.objectContaining({ message: "boss down" }),
     );
+  });
+
+  it("times out a hung pg-boss install probe", async () => {
+    const logWarn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const timers: Array<{ ms: number; cb: () => void }> = [];
+    const setTimeoutFn = ((cb: () => void, ms?: number) => {
+      timers.push({ ms: ms ?? 0, cb });
+      return timers.length as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const clearTimeoutFn = vi.fn() as unknown as typeof clearTimeout;
+
+    const pending = probeWorkerDependencies(
+      { query: async () => ({ rows: [] }) } as unknown as Pick<Pool, "query">,
+      { isInstalled: () => new Promise<boolean>(() => undefined) },
+      { pingTimeoutMs: 25, setTimeoutFn, clearTimeoutFn },
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(timers).toHaveLength(2);
+    expect(clearTimeoutFn).toHaveBeenCalledTimes(1);
+    expect(timers[1]?.ms).toBe(25);
+    timers[1]?.cb();
+    await expect(pending).resolves.toEqual({ postgresOk: true, pgBossInstalled: false });
+    expect(logWarn).toHaveBeenCalledWith("worker_readiness_pgboss_timeout", {
+      pingTimeoutMs: 25,
+    });
+    expect(clearTimeoutFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves a false pg-boss install probe result", async () => {
+    await expect(
+      probeWorkerDependencies(
+        { query: async () => ({ rows: [] }) } as unknown as Pick<Pool, "query">,
+        { isInstalled: async () => false },
+      ),
+    ).resolves.toEqual({ postgresOk: true, pgBossInstalled: false });
+  });
+});
+
+function serverBaseUrl(server: Server): string {
+  const address = server.address();
+  if (address == null || typeof address === "string") {
+    throw new Error("health server is not listening on a TCP port");
+  }
+  return `http://127.0.0.1:${address.port}`;
+}
+
+describe("startWorkerHealthServer", () => {
+  it("serves health, readiness, rejection, and not-found responses", async () => {
+    let getReadiness: () => Promise<WorkerReadinessSnapshot> = async () => ({
+      ready: true,
+      reasons: [],
+      missingQueues: [],
+    });
+    const health = await startWorkerHealthServer({
+      port: 0,
+      getReadiness: () => getReadiness(),
+    });
+    try {
+      const base = serverBaseUrl(health.server);
+
+      const healthResponse = await fetch(`${base}/health`);
+      expect(healthResponse.status).toBe(200);
+      expect(await healthResponse.text()).toBe("ok");
+
+      const readyResponse = await fetch(`${base}/ready`);
+      expect(readyResponse.status).toBe(200);
+      expect(await readyResponse.text()).toBe("ready");
+
+      getReadiness = async () => ({
+        ready: false,
+        reasons: ["postgres_unreachable", "consumers_not_registered"],
+        missingQueues: [],
+      });
+      const notReadyResponse = await fetch(`${base}/ready`);
+      expect(notReadyResponse.status).toBe(503);
+      expect(await notReadyResponse.text()).toBe(
+        "not ready: postgres_unreachable,consumers_not_registered",
+      );
+
+      getReadiness = async () => {
+        throw new Error("probe exploded");
+      };
+      const failedResponse = await fetch(`${base}/ready`);
+      expect(failedResponse.status).toBe(503);
+      expect(await failedResponse.text()).toBe("not ready: probe exploded");
+
+      const missingResponse = await fetch(`${base}/missing`);
+      expect(missingResponse.status).toBe(404);
+      expect(await missingResponse.text()).toBe("");
+    } finally {
+      await health.close();
+    }
+  });
+
+  it("rejects when the server emits a listen error", async () => {
+    let errorListener: ((error: Error) => void) | undefined;
+    const fakeServer = {
+      on: vi.fn(() => fakeServer),
+      once: vi.fn((event: string, listener: (error: Error) => void) => {
+        if (event === "error") errorListener = listener;
+        return fakeServer;
+      }),
+      off: vi.fn(() => fakeServer),
+      listen: vi.fn(() => {
+        queueMicrotask(() => {
+          errorListener?.(Object.assign(new Error("address in use"), { code: "EADDRINUSE" }));
+        });
+      }),
+    } as unknown as Server;
+
+    await expect(
+      startWorkerHealthServer({
+        port: 0,
+        getReadiness: async () => ({ ready: true, reasons: [], missingQueues: [] }),
+        serverFactory: () => fakeServer,
+      }),
+    ).rejects.toMatchObject({ code: "EADDRINUSE" });
+    expect(fakeServer.off).toHaveBeenCalledWith("listening", expect.any(Function));
+  });
+
+  it("closes within the timeout while a readiness request hangs", async () => {
+    let readyRequested: () => void = () => undefined;
+    const requested = new Promise<void>((resolve) => {
+      readyRequested = resolve;
+    });
+    const health = await startWorkerHealthServer({
+      port: 0,
+      closeTimeoutMs: 50,
+      getReadiness: () => {
+        readyRequested();
+        return new Promise<WorkerReadinessSnapshot>(() => undefined);
+      },
+    });
+    const pending = fetch(`${serverBaseUrl(health.server)}/ready`).catch(() => undefined);
+    await requested;
+    const startedAt = Date.now();
+    await health.close();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    await pending;
   });
 });
 

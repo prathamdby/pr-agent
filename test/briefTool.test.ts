@@ -1292,6 +1292,11 @@ describe("orchestrator prompts", () => {
     expect(verificationSystemPrompt).toContain("coverage-gap or library-behaviour");
     expect(MAX_TOOL_ROUNDS_VERIFICATION).toBe(8);
     expect(prompt).toContain("Keep P3 findings that identify a real, bounded defect");
+    expect(prompt).toContain("Set `sourceCandidateId` on each `findings` entry");
+    expect(prompt).toContain("multiple findings may share one `sourceCandidateId`");
+    expect(prompt).toContain(
+      "Do not set `severity`, `severityRationale`, or `relation` on a disposition covered by `findings`",
+    );
     expect(orchestratorSystemPrompt).toContain(
       "split a compound candidate and keep each part that meets this contract",
     );

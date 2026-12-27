@@ -1,4 +1,5 @@
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { devNull } from "node:os";
 import { relative, resolve, sep } from "node:path";
 import {
   readBudgetedWorkspaceTextFile,
@@ -435,6 +436,7 @@ function startWorkspaceGit(args: readonly string[], opts: WorkspaceGitOptions) {
     env: {
       ...env,
       GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: devNull,
       GIT_TERMINAL_PROMPT: "0",
       GIT_LFS_SKIP_SMUDGE: "1",
       LC_ALL: "C",
@@ -649,7 +651,7 @@ export async function readRepositorySource(
   path: string,
   maxFileBytes: number,
 ): Promise<string | null> {
-  const safePath = assertWorkspacePath(root, path);
+  const safePath = await assertContainedWorkspacePath(root, path);
   const info = await stat(safePath).catch(() => null);
   if (!info?.isFile() || info.size > maxFileBytes) return null;
   const buf = await readFile(safePath).catch(() => null);

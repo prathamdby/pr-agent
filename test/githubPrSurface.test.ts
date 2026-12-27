@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   createForPullRequestReviewComment: vi.fn(),
   listForPullRequestReviewComment: vi.fn(),
   deleteForPullRequestComment: vi.fn(),
+  listReviewComments: vi.fn(),
   updatePull: vi.fn(),
   createReplyForReviewComment: vi.fn(),
   listPullRequestsAssociatedWithCommit: vi.fn(),
@@ -29,6 +30,7 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
       pulls: {
         update: mocks.updatePull,
         createReplyForReviewComment: mocks.createReplyForReviewComment,
+        listReviewComments: mocks.listReviewComments,
       },
       repos: {
         listPullRequestsAssociatedWithCommit: mocks.listPullRequestsAssociatedWithCommit,
@@ -371,6 +373,70 @@ describe("PrSurface acknowledgement reactions", () => {
       gated.setAcknowledgementReaction([{ kind: "pr", prNumber: 7 }], GITHUB_REACTION_EYES),
     ).rejects.toMatchObject({ code: "github.essential_access_denied" });
     expect(deny).toHaveBeenCalledWith("reactionsWrite");
+  });
+});
+
+describe("PrSurface listReviewComments", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("maps a null user to null without authorType and keeps bot user fields", async () => {
+    mocks.listReviewComments.mockResolvedValue({
+      data: [
+        {
+          id: 10,
+          in_reply_to_id: null,
+          pull_request_review_id: 5,
+          user: null,
+          author_association: "NONE",
+          body: "ghost comment",
+          path: "src/x.ts",
+          line: 3,
+          original_line: 3,
+          html_url: "https://github.com/o/r/pull/7#discussion_r10",
+          created_at: "2026-05-16T06:33:46Z",
+          updated_at: "2026-05-16T06:33:46Z",
+        },
+        {
+          id: 11,
+          in_reply_to_id: 10,
+          pull_request_review_id: 5,
+          user: { id: 42, login: "dependabot[bot]", type: "Bot" },
+          author_association: "NONE",
+          body: "bot comment",
+          path: "src/x.ts",
+          line: 4,
+          original_line: 4,
+          html_url: "https://github.com/o/r/pull/7#discussion_r11",
+          created_at: "2026-05-16T06:34:00Z",
+          updated_at: "2026-05-16T06:34:00Z",
+        },
+      ],
+    });
+
+    const { comments } = await prSurface().listReviewComments();
+
+    expect(comments).toHaveLength(2);
+    const ghost = comments[0];
+    if (ghost == null) throw new Error("expected deleted-user review comment");
+    expect(ghost).toMatchObject({
+      id: 10,
+      userId: null,
+      authorLogin: "unknown",
+      authorAssociation: "NONE",
+      body: "ghost comment",
+    });
+    expect("authorType" in ghost).toBe(false);
+    expect(comments[1]).toMatchObject({
+      id: 11,
+      inReplyToId: 10,
+      userId: 42,
+      authorLogin: "dependabot[bot]",
+      authorType: "Bot",
+      authorAssociation: "NONE",
+      body: "bot comment",
+    });
   });
 });
 

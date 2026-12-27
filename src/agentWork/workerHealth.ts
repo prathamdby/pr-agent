@@ -162,17 +162,34 @@ export async function probeWorkerDependencies(
       });
   });
 
-  let pgBossInstalled = false;
-  try {
-    pgBossInstalled = await boss.isInstalled();
-  } catch (error) {
-    const code = errorCode(error);
-    logWarn("worker_readiness_pgboss_failed", {
-      message: errorMessage(error),
-      ...(code != null ? { errorCode: code } : {}),
-    });
-    pgBossInstalled = false;
-  }
+  const pgBossInstalled = await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const timer = setTimeoutFn(() => {
+      if (settled) return;
+      settled = true;
+      logWarn("worker_readiness_pgboss_timeout", { pingTimeoutMs });
+      resolve(false);
+    }, pingTimeoutMs);
+    void boss
+      .isInstalled()
+      .then((installed) => {
+        if (settled) return;
+        settled = true;
+        clearTimeoutFn(timer);
+        resolve(installed);
+      })
+      .catch((error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeoutFn(timer);
+        const code = errorCode(error);
+        logWarn("worker_readiness_pgboss_failed", {
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+        resolve(false);
+      });
+  });
   return { postgresOk, pgBossInstalled };
 }
 
@@ -638,11 +655,15 @@ export function startPeriodicQueueDiagnostics(params: {
   };
 }
 
-export function startWorkerHealthServer(params: {
+export async function startWorkerHealthServer(params: {
   readonly port: number;
   readonly getReadiness: () => Promise<WorkerReadinessSnapshot>;
-}): { readonly server: Server; readonly close: () => Promise<void> } {
-  const server = createServer((req, res) => {
+  readonly closeTimeoutMs?: number;
+  readonly serverFactory?: () => Server;
+}): Promise<{ readonly server: Server; readonly close: () => Promise<void> }> {
+  const serverFactory: () => Server = params.serverFactory ?? createServer;
+  const server = serverFactory();
+  server.on("request", (req, res) => {
     const path = req.url?.split("?")[0] ?? "/";
     if (req.method === "GET" && path === "/health") {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
@@ -653,12 +674,14 @@ export function startWorkerHealthServer(params: {
       void params
         .getReadiness()
         .then((snapshot) => {
+          if (res.destroyed || res.headersSent) return;
           res.writeHead(snapshot.ready ? 200 : 503, {
             "content-type": "text/plain; charset=utf-8",
           });
           res.end(snapshot.ready ? "ready" : `not ready: ${snapshot.reasons.join(",")}`);
         })
         .catch((error) => {
+          if (res.destroyed || res.headersSent) return;
           res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
           res.end(`not ready: ${errorMessage(error)}`);
         });
@@ -668,15 +691,37 @@ export function startWorkerHealthServer(params: {
     res.end("");
   });
 
-  server.listen(params.port);
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(params.port);
+  });
 
   return {
     server,
     close: () =>
-      new Promise((resolve, reject) => {
+      new Promise<void>((resolve, reject) => {
+        server.closeIdleConnections();
+        const timer = setTimeout(() => {
+          server.closeAllConnections();
+          resolve();
+        }, params.closeTimeoutMs ?? 5_000);
+        timer.unref();
         server.close((error) => {
-          if (error) reject(error);
-          else resolve();
+          clearTimeout(timer);
+          if (!error || errorCode(error) === "ERR_SERVER_NOT_RUNNING") {
+            resolve();
+          } else {
+            reject(error);
+          }
         });
       }),
   };

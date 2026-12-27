@@ -67,9 +67,11 @@ export async function createFeaturePiSession(params: {
 }): Promise<PiSession> {
   const policy = resolveModelPolicy(params.cfg);
   const primary = params.attemptModel ?? modelAssignmentForRole(policy, params.role);
-  const agentEventsContext = resolveAgentEventsContext(params.cfg, params.sessionContext);
-  const durableEventSink = agentEventsContext
-    ? createDurableLifecycleEventSink(agentEventsContext, params.cfg)
+  const auditContext = params.cfg.agentEvents.enabled
+    ? resolveAgentEventsContext(params.cfg, params.sessionContext)
+    : null;
+  const durableEventSink = auditContext
+    ? createDurableLifecycleEventSink(auditContext, params.cfg)
     : null;
   const eventSink = (event: AgentLifecycleEvent) => {
     try {
@@ -86,9 +88,9 @@ export async function createFeaturePiSession(params: {
   const sessionAbort = new AbortController();
   const attached = attachReportObstacle(
     { tools: params.tools, executors: { ...params.executors } },
-    agentEventsContext
+    auditContext
       ? {
-          ...agentEventsContext,
+          ...auditContext,
           sessionRole: params.role,
           ...(params.specialistId ? { specialistId: params.specialistId } : {}),
           provider: primary.provider,

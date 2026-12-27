@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { PgBoss, type ConstructorOptions, type QueueOptions } from "pg-boss";
+import {
+  PgBoss,
+  type ConstructorOptions,
+  type QueueOptions,
+  type QueueResult,
+  type UpdateQueueOptions,
+} from "pg-boss";
 import {
   type Config,
   ACK_DEAD_LETTER_QUEUE,
@@ -128,6 +134,56 @@ function queueDefaults(cfg: QueueConfig): QueueOptions {
   };
 }
 
+function queueOptionDiff(
+  current: QueueResult,
+  desired: UpdateQueueOptions,
+): UpdateQueueOptions | null {
+  const diff: UpdateQueueOptions = {};
+  if (desired.retryLimit !== undefined && current.retryLimit !== desired.retryLimit) {
+    diff.retryLimit = desired.retryLimit;
+  }
+  if (desired.retryDelay !== undefined && current.retryDelay !== desired.retryDelay) {
+    diff.retryDelay = desired.retryDelay;
+  }
+  if (desired.retryBackoff !== undefined && current.retryBackoff !== desired.retryBackoff) {
+    diff.retryBackoff = desired.retryBackoff;
+  }
+  if (desired.retryDelayMax !== undefined && current.retryDelayMax !== desired.retryDelayMax) {
+    diff.retryDelayMax = desired.retryDelayMax;
+  }
+  if (
+    desired.expireInSeconds !== undefined &&
+    current.expireInSeconds !== desired.expireInSeconds
+  ) {
+    diff.expireInSeconds = desired.expireInSeconds;
+  }
+  if (
+    desired.heartbeatSeconds !== undefined &&
+    current.heartbeatSeconds !== desired.heartbeatSeconds
+  ) {
+    diff.heartbeatSeconds = desired.heartbeatSeconds;
+  }
+  if (
+    desired.retentionSeconds !== undefined &&
+    current.retentionSeconds !== desired.retentionSeconds
+  ) {
+    diff.retentionSeconds = desired.retentionSeconds;
+  }
+  if (
+    desired.deleteAfterSeconds !== undefined &&
+    current.deleteAfterSeconds !== desired.deleteAfterSeconds
+  ) {
+    diff.deleteAfterSeconds = desired.deleteAfterSeconds;
+  }
+  if (desired.deadLetter !== undefined && current.deadLetter !== desired.deadLetter) {
+    diff.deadLetter = desired.deadLetter;
+  }
+  if (desired.notify !== undefined && current.notify !== desired.notify) {
+    diff.notify = desired.notify;
+  }
+  return Object.keys(diff).length === 0 ? null : diff;
+}
+
 export function bossConstructorOptions(cfg: BossConfig): ConstructorOptions {
   const workerOwnsMaintenance = cfg.runtime.role === "worker";
   return {
@@ -230,6 +286,14 @@ export async function ensureAgentQueues(boss: PgBoss, cfg: QueueConfig, pool: Po
     retentionSeconds: cfg.queue.retentionSeconds,
   };
   await Promise.all(AGENT_DEAD_LETTER_QUEUES.map((name) => boss.createQueue(name, dlq)));
+  await Promise.all(
+    AGENT_DEAD_LETTER_QUEUES.map(async (name) => {
+      const queue = await boss.getQueue(name);
+      if (queue == null) return;
+      const diff = queueOptionDiff(queue, dlq);
+      if (diff != null) await boss.updateQueue(name, diff);
+    }),
+  );
 
   const workQueues = [
     { name: ACK_QUEUE, deadLetter: ACK_DEAD_LETTER_QUEUE },
@@ -253,14 +317,14 @@ export async function ensureAgentQueues(boss: PgBoss, cfg: QueueConfig, pool: Po
 
   const leased = new Set<string>(leasedWorkQueues());
   await Promise.all(
-    workQueues.map(async ({ name }) => {
+    workQueues.map(async ({ name, deadLetter }) => {
       const queue = await boss.getQueue(name);
       if (leased.has(name) && queue?.policy !== "standard") {
         logError("agent_queue_policy_mismatch", { queue: name, policy: queue?.policy });
       }
-      if (queue != null && !queue.notify) {
-        await boss.updateQueue(name, { notify: true });
-      }
+      if (queue == null) return;
+      const diff = queueOptionDiff(queue, { ...defaults, deadLetter, notify: true });
+      if (diff != null) await boss.updateQueue(name, diff);
     }),
   );
 

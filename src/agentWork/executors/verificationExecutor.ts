@@ -367,26 +367,22 @@ export function createVerificationWorkExecution({
         );
         if (clearTerminal) return clearTerminal;
         throwIfExecutionAborted(env.signal, { workItemId: item.id });
-        let firstCanPublish = true;
-        let firstBlockedTerminal: DurableExecutionResult | undefined;
+        let blockedTerminal: DurableExecutionResult | undefined;
         const refreshOutcome = await refreshReviewVerdict(
           reviewCommentsTruncated ? ["objection_detection_incomplete"] : [],
           undefined,
           async () => {
             const terminal = await checkCompletionGate();
-            if (firstCanPublish) {
-              firstCanPublish = false;
-              firstBlockedTerminal = terminal;
-            }
+            if (terminal != null) blockedTerminal = terminal;
             return terminal == null;
           },
         );
         if (
           refreshOutcome.kind === "skipped" &&
           refreshOutcome.reason === "cannot_publish" &&
-          firstBlockedTerminal != null
+          blockedTerminal != null
         ) {
-          return firstBlockedTerminal;
+          return blockedTerminal;
         }
         logInfo("verification_short_circuit_no_open_findings", {
           type: "verification",

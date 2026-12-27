@@ -47,6 +47,28 @@ describe("pure intake commands", () => {
       ).toMatchObject({ kind: "ignored", decision: "ignored_bot_slash_command" });
     },
   );
+  it.each(["Bot", "bot"])(
+    "ignores bot-authored issue_comment slash and mention without resolved identity: %s",
+    (userType) => {
+      for (const body of ["/review", "@pr-agent[bot] why?"]) {
+        expect(
+          toIntakeCommand(
+            cfg,
+            headers,
+            commentEvent(body, false, undefined, "MEMBER", 7, userType),
+          ),
+        ).toMatchObject({ kind: "ignored", decision: "ignored_bot_slash_command" });
+      }
+    },
+  );
+  it.each(["Bot", "bot"])(
+    "ignores inline bot slash comments without resolved identity: %s",
+    (userType) => {
+      expect(
+        toIntakeCommand(cfg, headers, commentEvent("/review", true, 99, "MEMBER", 7, userType)),
+      ).toMatchObject({ kind: "ignored", decision: "ignored_bot_slash_command" });
+    },
+  );
   it.each(["NONE", "FIRST_TIME_CONTRIBUTOR", null])(
     "rejects disallowed and absent association: %s",
     (association) => {

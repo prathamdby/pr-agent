@@ -48,7 +48,7 @@ export function createPublishReviewTestHarness(options?: {
         {
           id: 99,
           inReplyToId: null,
-          pullRequestReviewId: null,
+          pullRequestReviewId: 1,
           userId: null,
           body: "",
           path: "src/x.ts",

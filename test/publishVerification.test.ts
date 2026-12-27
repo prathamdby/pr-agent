@@ -505,6 +505,7 @@ describe("publishVerification", () => {
     );
     const result = await publishVerification(params);
     expect(result.degradation).toContain("thread_resolution_denied");
+    expect(result.resolutionDeniedRootCommentIds).toEqual([1]);
     expect(controls.replies).toHaveLength(1);
   });
 
@@ -611,7 +612,7 @@ describe("publishVerification", () => {
     expect(unresolve.mock.calls.map(([threadId]) => threadId)).toEqual(["PRRT_1"]);
     expect(resolveThreadIds(controls)).toEqual(["PRRT_3"]);
     expect(result.degradation).toContain("thread_resolution_denied");
-    expect(result.resolutionDeniedRootCommentIds).toBeUndefined();
+    expect(result.resolutionDeniedRootCommentIds).toEqual([1, 2]);
   });
 
   it("skips later resolves after a denial without blocking unresolve", async () => {

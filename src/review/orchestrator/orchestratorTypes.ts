@@ -527,6 +527,13 @@ export function coverageGapCeiling(
   return finding.testEvidence.criticalPath == null ? "P1" : "P0";
 }
 
+export type CoverageGapReportAnchor = {
+  readonly file: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly title: string;
+};
+
 export function coverageGapCeilingForFinding(params: {
   readonly specialist: SpecialistId;
   readonly reportFindings: readonly (TestsEvidenceFinding & {
@@ -541,15 +548,20 @@ export function coverageGapCeilingForFinding(params: {
     readonly endLine: number;
     readonly title: string;
   };
+  readonly reportAnchors?: readonly CoverageGapReportAnchor[];
 }): "P0" | "P1" | undefined {
   if (params.specialist !== "tests") return undefined;
+  const anchors = params.reportAnchors ?? [params.finding];
   const gaps = params.reportFindings.filter(
     (row) =>
       row.testsClaim === "coverage_gap" &&
-      row.file === params.finding.file &&
-      row.startLine === params.finding.startLine &&
-      row.endLine === params.finding.endLine &&
-      row.title === params.finding.title,
+      anchors.some(
+        (anchor) =>
+          row.file === anchor.file &&
+          row.startLine === anchor.startLine &&
+          row.endLine === anchor.endLine &&
+          row.title === anchor.title,
+      ),
   );
   if (gaps.length === 0) return undefined;
   return gaps.every((gap) => coverageGapCeiling(gap) === "P0") ? "P0" : "P1";
@@ -570,6 +582,7 @@ export function coverageGapPublishError(params: {
     readonly endLine: number;
     readonly title: string;
   };
+  readonly reportAnchors?: readonly CoverageGapReportAnchor[];
 }): string | undefined {
   const ceiling = coverageGapCeilingForFinding(params);
   if (ceiling == null) return undefined;

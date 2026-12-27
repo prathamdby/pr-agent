@@ -726,7 +726,7 @@ describe("dispositions-only publish_thread", () => {
     const result = await tool.executor(accepted.payload);
 
     expect(tool.piTool.description).toBe(
-      "Publish the judged findings for the active specialist as one batch. Give a dispositions array covering every candidate still awaiting judgment. An accepted disposition with no matching findings entry publishes the specialist's finding as written, at its suggested severity unless the disposition sets severity with severityRationale, and with the disposition's relation. Use the findings array only for an accepted candidate whose text you change, each with its relation to existing findings. An empty findings array is valid. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
+      "Publish the judged findings for the active specialist as one batch. Give a dispositions array covering every candidate still awaiting judgment. An accepted disposition with no matching findings entry publishes the specialist's finding as written, at its suggested severity unless the disposition sets severity with severityRationale, and with the disposition's relation. Use the findings array only for an accepted candidate whose text you change, each with its relation to existing findings. When a findings entry differs from its awaiting candidate in file, lines, or title, including every part of a compound split, set sourceCandidateId to that awaiting candidateId; several split findings may share one sourceCandidateId. An empty findings array is valid. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
     );
     expect(result.kind).toBe("published");
     expect(tool.getCallCount()).toBe(1);
@@ -1035,6 +1035,172 @@ describe("dispositions-only publish_thread", () => {
     expect(tool.getLedger().reaffirmed).toEqual([
       expect.objectContaining({ id: posted.findingId, source: "security", heldBy: "run" }),
     ]);
+  });
+
+  it("publishes two split children from one accepted disposition without hydrating the parent", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("correctness");
+    const parent = finding(10);
+    const parentId = candidateFindingId({ specialist: "correctness", ...parent });
+    remember(tool, [parent]);
+    const first = {
+      ...finding(10),
+      title: "First split defect",
+      detail: "The first branch returns the wrong value.",
+      sourceCandidateId: parentId,
+    };
+    const second = {
+      ...finding(20),
+      title: "Second split defect",
+      detail: "The second branch returns the wrong value.",
+      sourceCandidateId: parentId,
+    };
+
+    const result = await tool.executor({
+      findings: [first, second],
+      dispositions: [{ candidateId: parentId, verdict: "accepted", reason: "confirmed" }],
+    });
+
+    expect(result.kind).toBe("published");
+    expect(publishThreadBatch.mock.calls[0]?.[0].comments).toHaveLength(2);
+    const titles = tool.getLedger().accepted.map((entry) => entry.placement.finding.title);
+    expect(titles.toSorted()).toEqual(["First split defect", "Second split defect"]);
+  });
+
+  it("hydrates another accepted candidate while skipping the split parent", async () => {
+    const { tool } = buildTool();
+    tool.setSource("correctness");
+    const parent = finding(10);
+    const other = finding(20);
+    const parentId = candidateFindingId({ specialist: "correctness", ...parent });
+    remember(tool, [parent, other]);
+    const split = {
+      ...finding(10),
+      title: "Split child defect",
+      sourceCandidateId: parentId,
+    };
+
+    const result = await tool.executor({
+      findings: [split],
+      dispositions: acceptedDispositions("correctness", [parent, other]),
+    });
+
+    expect(result.kind).toBe("published");
+    const titles = tool.getLedger().accepted.map((entry) => entry.placement.finding.title);
+    expect(titles.toSorted()).toEqual(["Bug at line 20", "Split child defect"]);
+  });
+
+  it("rejects a split child that omits sourceCandidateId for a changed identity", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("correctness");
+    const parent = finding(10);
+    const parentId = candidateFindingId({ specialist: "correctness", ...parent });
+    remember(tool, [parent]);
+
+    await expect(
+      tool.executor({
+        findings: [{ ...finding(20), title: "Split child defect" }],
+        dispositions: [{ candidateId: parentId, verdict: "accepted", reason: "confirmed" }],
+      }),
+    ).rejects.toThrow(/has no accepted disposition/);
+    expect(publishThreadBatch).not.toHaveBeenCalled();
+    expect(tool.getLedger().accepted).toEqual([]);
+  });
+
+  it("rejects a split child whose sourceCandidateId points to a rejected disposition", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("correctness");
+    const parent = finding(10);
+    const parentId = candidateFindingId({ specialist: "correctness", ...parent });
+    remember(tool, [parent]);
+
+    await expect(
+      tool.executor({
+        findings: [{ ...finding(20), title: "Split child defect", sourceCandidateId: parentId }],
+        dispositions: [{ candidateId: parentId, verdict: "rejected", reason: "guarded" }],
+      }),
+    ).rejects.toThrow(/has no accepted disposition/);
+    expect(publishThreadBatch).not.toHaveBeenCalled();
+    expect(tool.getLedger().accepted).toEqual([]);
+  });
+
+  it("rejects disposition hydration fields when a split child covers the candidate", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("correctness");
+    const parent = finding(10);
+    const parentId = candidateFindingId({ specialist: "correctness", ...parent });
+    remember(tool, [parent]);
+    const findings = [{ ...finding(10), title: "Split child defect", sourceCandidateId: parentId }];
+
+    await expect(
+      tool.executor({
+        findings,
+        dispositions: [
+          {
+            candidateId: parentId,
+            verdict: "accepted",
+            reason: "confirmed",
+            severity: "P2",
+            severityRationale: "The split child is lower severity.",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/cannot set severity, severityRationale, or relation/);
+    await expect(
+      tool.executor({
+        findings,
+        dispositions: [
+          {
+            candidateId: parentId,
+            verdict: "accepted",
+            reason: "confirmed",
+            relation: { kind: "new" },
+          },
+        ],
+      }),
+    ).rejects.toThrow(/cannot set severity, severityRationale, or relation/);
+    expect(publishThreadBatch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a coverage_gap parent split into a P0 child above its P1 ceiling", async () => {
+    const { tool, publishThreadBatch } = buildTool();
+    tool.setSource("tests");
+    const parent = finding(10);
+    const parentId = candidateFindingId({ specialist: "tests", ...parent });
+    tool.setReport({
+      status: "findings",
+      findings: [
+        {
+          suggestedSeverity: "P1",
+          file: parent.file,
+          startLine: parent.startLine,
+          endLine: parent.endLine,
+          title: parent.title,
+          detail: parent.detail,
+          fixPrompt: parent.fixPrompt,
+          testsClaim: "coverage_gap",
+          testEvidence: {
+            searched: ["payment total"],
+            read: [],
+            gap: NO_CANDIDATE_TEST_GAP,
+          },
+        },
+      ],
+    });
+    const child = {
+      ...finding(20),
+      severity: "P0" as const,
+      title: "Split coverage gap",
+      sourceCandidateId: parentId,
+    };
+
+    await expect(
+      tool.executor({
+        findings: [child],
+        dispositions: [{ candidateId: parentId, verdict: "accepted", reason: "confirmed" }],
+      }),
+    ).rejects.toThrow(/coverage gap severity P0 is above the P1 ceiling/);
+    expect(publishThreadBatch).not.toHaveBeenCalled();
   });
 });
 

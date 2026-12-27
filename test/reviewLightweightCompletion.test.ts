@@ -88,7 +88,7 @@ const summaryWrite = vi.hoisted(() =>
       readonly body: string;
       readonly hintCommentId?: number | null;
       readonly [key: string]: unknown;
-    }) =>
+    }): Promise<{ readonly id: number; readonly updated: boolean; readonly skipped?: true }> =>
       params.prSurface.upsertProgressComment(
         params.body,
         "## PR Agent Review",
@@ -188,6 +188,36 @@ describe("tryLightweightAutoReviewCompletion", () => {
     );
     expect(summaryWrite).not.toHaveBeenCalled();
     expect(recordPublishStep).not.toHaveBeenCalled();
+  });
+
+  it("stops before close-out when the summary write is skipped", async () => {
+    const { surface } = fakeSurface();
+    const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
+    vi.mocked(summaryWrite).mockResolvedValueOnce({
+      id: 0,
+      updated: false,
+      skipped: true,
+    });
+
+    const result = await tryLightweightAutoReviewCompletion(pool, {
+      item: autoReviewItem(),
+      reviewLens: "review",
+      prSurface: surface,
+      model: "grok-4.5",
+      leaseEpoch: null,
+      checkFailSeverity: "P2",
+      preflight: {
+        files: [{ filename: "README.md" }],
+        truncated: false,
+        fileCount: 1,
+        totalChanges: 1,
+      },
+    });
+
+    expect(result).toEqual({ handled: true, published: false, reason: "skipped" });
+    expect(recordPublishStep).not.toHaveBeenCalled();
+    expect(requestHeadCiProjection).not.toHaveBeenCalled();
+    expect(publishThreadBatch).not.toHaveBeenCalled();
   });
 
   it("publishes summary when trivial and work is not skipped", async () => {

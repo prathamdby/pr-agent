@@ -356,6 +356,125 @@ describe("ensureAgentQueues", () => {
     } as unknown as PgBoss;
   }
 
+  function matchingQueue(name: string) {
+    const cfg = makeTestConfig();
+    const dlq = name.endsWith("-dead");
+    if (dlq) {
+      return {
+        name,
+        policy: "standard",
+        retryLimit: 0,
+        retryDelay: 0,
+        retryBackoff: false,
+        deleteAfterSeconds: cfg.queue.deleteAfterSeconds,
+        retentionSeconds: cfg.queue.retentionSeconds,
+        notify: false,
+      };
+    }
+    return {
+      name,
+      policy: "standard",
+      retryLimit: cfg.queue.retryLimit,
+      retryDelay: cfg.queue.retryDelaySeconds,
+      retryBackoff: true,
+      retryDelayMax: cfg.queue.retryDelayMaxSeconds,
+      expireInSeconds: cfg.queue.expireInSeconds,
+      heartbeatSeconds: cfg.queue.heartbeatSeconds,
+      retentionSeconds: cfg.queue.retentionSeconds,
+      deleteAfterSeconds: cfg.queue.deleteAfterSeconds,
+      notify: true,
+    };
+  }
+
+  const deadLetterByQueue = new Map<string, string>([
+    [ACK_QUEUE, ACK_DEAD_LETTER_QUEUE],
+    [REVIEW_QUEUE, REVIEW_DEAD_LETTER_QUEUE],
+    [ASK_QUEUE, ASK_DEAD_LETTER_QUEUE],
+    [DESCRIPTION_QUEUE, DESCRIPTION_DEAD_LETTER_QUEUE],
+    [TRIAGE_QUEUE, TRIAGE_DEAD_LETTER_QUEUE],
+    [VERIFICATION_QUEUE, VERIFICATION_DEAD_LETTER_QUEUE],
+    [CI_PROJECTION_QUEUE, CI_PROJECTION_DEAD_LETTER_QUEUE],
+  ]);
+
+  it("skips updateQueue when all queue options already match", async () => {
+    const updateQueue = vi.fn(async () => undefined);
+    const getQueue = vi.fn(async (name: string) => {
+      const base = matchingQueue(name);
+      const deadLetter = deadLetterByQueue.get(name);
+      return deadLetter == null ? base : { ...base, deadLetter };
+    });
+    const boss = {
+      createQueue: vi.fn(async () => undefined),
+      updateQueue,
+      getQueue,
+      getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
+      deleteQueue: vi.fn(async () => undefined),
+    } as unknown as PgBoss;
+
+    await ensureAgentQueues(boss, makeTestConfig(), makeFastPathValidPool("p").pool);
+
+    expect(getQueue).toHaveBeenCalledWith(REVIEW_DEAD_LETTER_QUEUE);
+    expect(getQueue).toHaveBeenCalledWith(REVIEW_QUEUE);
+    expect(updateQueue).not.toHaveBeenCalled();
+  });
+
+  it("repairs only drifted queue and DLQ options without policy or partition", async () => {
+    const cfg = makeTestConfig();
+    const updateQueue = vi.fn(async () => undefined);
+    const getQueue = vi.fn(async (name: string) => {
+      const base = matchingQueue(name);
+      if (name === REVIEW_QUEUE) {
+        return {
+          ...base,
+          retryLimit: cfg.queue.retryLimit + 3,
+          expireInSeconds: cfg.queue.expireInSeconds + 30,
+          heartbeatSeconds: cfg.queue.heartbeatSeconds + 5,
+          deadLetter: "wrong-dead",
+          notify: false,
+        };
+      }
+      if (name === ASK_QUEUE) {
+        return {
+          ...base,
+          deadLetter: deadLetterByQueue.get(name),
+          notify: false,
+        };
+      }
+      if (name === REVIEW_DEAD_LETTER_QUEUE) {
+        return {
+          ...base,
+          retentionSeconds: cfg.queue.retentionSeconds + 60,
+          deleteAfterSeconds: cfg.queue.deleteAfterSeconds + 60,
+        };
+      }
+      const deadLetter = deadLetterByQueue.get(name);
+      return deadLetter == null ? base : { ...base, deadLetter };
+    });
+    const boss = {
+      createQueue: vi.fn(async () => undefined),
+      updateQueue,
+      getQueue,
+      getQueueStats: vi.fn(async () => [{ queuedCount: 0, activeCount: 0, deferredCount: 0 }]),
+      deleteQueue: vi.fn(async () => undefined),
+    } as unknown as PgBoss;
+
+    await ensureAgentQueues(boss, cfg, makeFastPathValidPool("p").pool);
+
+    expect(updateQueue).toHaveBeenCalledTimes(3);
+    expect(updateQueue).toHaveBeenCalledWith(REVIEW_QUEUE, {
+      retryLimit: cfg.queue.retryLimit,
+      expireInSeconds: cfg.queue.expireInSeconds,
+      heartbeatSeconds: cfg.queue.heartbeatSeconds,
+      deadLetter: REVIEW_DEAD_LETTER_QUEUE,
+      notify: true,
+    });
+    expect(updateQueue).toHaveBeenCalledWith(ASK_QUEUE, { notify: true });
+    expect(updateQueue).toHaveBeenCalledWith(REVIEW_DEAD_LETTER_QUEUE, {
+      retentionSeconds: cfg.queue.retentionSeconds,
+      deleteAfterSeconds: cfg.queue.deleteAfterSeconds,
+    });
+  });
+
   it("rejects queue startup when job index creation is denied", async () => {
     const denied = Object.assign(new Error("permission denied for schema pgboss"), {
       code: "42501",

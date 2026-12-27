@@ -357,8 +357,9 @@ function parseDiffGitBPath(rest: string): string | undefined {
 export function pathsFromUnifiedDiff(diff: string): readonly string[] {
   const paths: string[] = [];
   for (const line of diff.split("\n")) {
-    if (!line.startsWith("diff --git ")) continue;
-    const bPath = parseDiffGitBPath(line.slice("diff --git ".length));
+    const normalized = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (!normalized.startsWith("diff --git ")) continue;
+    const bPath = parseDiffGitBPath(normalized.slice("diff --git ".length));
     if (bPath) paths.push(bPath);
   }
   return [...new Set(paths)];

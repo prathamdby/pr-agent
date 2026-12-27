@@ -5041,10 +5041,17 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       (await postSigned(cfg, "pull_request", deliveryId(), openedPull(held, "CONTRIBUTOR", 2, 1)))
         .response.status,
     ).toBe(200);
-    expect(
-      (await postSigned(cfg, "pull_request", deliveryId(), openedPull(admitted, "MANNEQUIN", 2, 1)))
-        .response.status,
-    ).toBe(200);
+    await pool.query(
+      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state)
+       VALUES ($1, $2, $3, $4, $5, 'awaiting')`,
+      [
+        prResourceKey(admitted.owner, admitted.repo, admitted.prNumber),
+        admitted.owner,
+        admitted.repo,
+        admitted.prNumber,
+        admitted.headSha,
+      ],
+    );
     const before = await approvalRow(held);
     const workflowDelivery = deliveryId();
     const posted = await postSigned(cfg, "workflow_run", workflowDelivery, workflowStart(held));

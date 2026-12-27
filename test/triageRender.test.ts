@@ -400,5 +400,10 @@ describe("preview approval", () => {
   it("yields no path for malformed headers", () => {
     expect(pathsFromUnifiedDiff("diff --git\n+ok\n")).toEqual([]);
     expect(pathsFromUnifiedDiff("diff --git src/app.ts\n+ok\n")).toEqual([]);
+    expect(pathsFromUnifiedDiff("diff --git src/app.ts src/app.ts\n+ok\n")).toEqual([]);
+    expect(pathsFromUnifiedDiff("diff --git i/src/app.ts w/src/app.ts\n+ok\n")).toEqual([]);
+    expect(pathsFromUnifiedDiff("diff --git a/src/app.ts b/src/app.ts\r\n+ok\r\n")).toEqual([
+      "src/app.ts",
+    ]);
   });
 });
