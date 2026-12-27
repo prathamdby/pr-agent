@@ -127,4 +127,42 @@ describe("sanitizeLogMessage", () => {
     );
     expect(out).toBe("failed [redacted]");
   });
+
+  it("redacts an installation token straddling the scan cap after a NUL prefix", () => {
+    const token = "ghs_0123456789012345678901234567890123";
+    const out = sanitizeLogMessage(`${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 8)}${token}`);
+    expect(out).toBe("[redacted]");
+    expect(out).not.toContain("ghs_");
+  });
+
+  it("redacts a credential URL straddling the scan cap after a NUL prefix", () => {
+    const url = "mysql://alice:Secret1234567@db/app";
+    const out = sanitizeLogMessage(`${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 27)}${url}`);
+    expect(out).toBe("[redacted]");
+    expect(out).not.toContain("Secret1234567");
+  });
+
+  it("discards an incomplete trailing token when NUL padding exhausts lookahead", () => {
+    const out = sanitizeLogMessage(
+      `${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 30)}err mysql://alice:Secret1234567${"\0".repeat(MAX_LOG_MESSAGE_LEN + 64)}@db/app`,
+    );
+    expect(out).toBe("err ");
+    expect(out).not.toContain("Secret1234567");
+  });
+
+  it("masks an unterminated long credential URL cut past the lookahead limit", () => {
+    const password = "S".repeat(MAX_LOG_MESSAGE_LEN + 500);
+    const out = sanitizeLogMessage(
+      `${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 20)}https://alice:${password}@db.example.com/app`,
+    );
+    expect(out).toBe("[redacted]");
+    expect(out).not.toContain("SSSS");
+  });
+
+  it("preserves long non-secret URLs with ports when truncated past lookahead", () => {
+    const pathTail = "x".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 + MAX_LOG_MESSAGE_LEN + 100);
+    const out = sanitizeLogMessage(`https://example.com:8080/${pathTail}`);
+    expect(out.startsWith("https://example.com:8080/")).toBe(true);
+    expect(out).toHaveLength(MAX_LOG_MESSAGE_LEN);
+  });
 });
