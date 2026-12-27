@@ -643,10 +643,10 @@ function formatLineRange(startLine: number, endLine: number): string {
 }
 
 function renderFindingFixBlock(finding: ReviewFinding, opts: { inlinePosted: boolean }): string {
-  const location = `@${finding.file} ${formatLineRange(finding.startLine, finding.endLine)}`;
+  const location = `@${neutralizeControlMarkers(finding.file)} ${formatLineRange(finding.startLine, finding.endLine)}`;
   const lines = [
     `[${finding.severity}] ${location}`,
-    finding.fixPrompt ? escapeCodeFence(finding.fixPrompt) : "",
+    finding.fixPrompt ? neutralizeControlMarkers(escapeCodeFence(finding.fixPrompt)) : "",
     ...(!opts.inlinePosted ? ["[inline thread omitted — summary only]"] : []),
   ];
   return lines.join("\n");
@@ -674,7 +674,7 @@ function renderSummaryOnlyFixAccordion(
     `<summary>Prompt to fix — ${severity} · ${escapeTableHtml(title)}</summary>`,
     "",
     "```",
-    escapeCodeFence(fixPrompt),
+    neutralizeControlMarkers(escapeCodeFence(fixPrompt)),
     "```",
     "",
     "</details>",
@@ -829,13 +829,17 @@ export function renderAgentFixPrompt(
       "",
       "Follow-ups:",
       "",
-      payload.followUps.map((item, index) => `${index + 1}. ${escapeCodeFence(item)}`).join("\n"),
+      payload.followUps
+        .map((item, index) => `${index + 1}. ${neutralizeControlMarkers(escapeCodeFence(item))}`)
+        .join("\n"),
     );
   }
   if (shouldIncludeCiInAgentFixPrompt(ciSummary)) {
     lines.push(
       "",
-      escapeCodeFence(wrapUntrustedBlock("ci_summary", formatCiSummaryPlainText(ciSummary))),
+      neutralizeControlMarkers(
+        escapeCodeFence(wrapUntrustedBlock("ci_summary", formatCiSummaryPlainText(ciSummary))),
+      ),
     );
   }
   return lines.join("\n");

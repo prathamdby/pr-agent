@@ -1,7 +1,6 @@
 import {
   MAX_ASK_QUESTION_CHARS,
   REVIEW_TRUSTED_AUTHOR_ASSOCIATIONS,
-  REVIEW_WORKFLOW_START_UNGATED_ASSOCIATIONS,
   askQuestionTooLongHint,
 } from "../settings/index.ts";
 
@@ -133,15 +132,12 @@ export function reviewAuthorTrust(pr: {
   readonly head: { readonly repo?: { readonly id?: number | null } | null };
   readonly base?: { readonly repo?: { readonly id?: number | null } | null };
 }): ReviewAuthorTrust {
-  if (!pr.author_association || pr.head.repo == null) return "awaiting_approval";
+  if (!pr.author_association || pr.head.repo == null) return "awaiting_maintainer_approval";
   const headId = pr.head.repo.id;
   const baseId = pr.base?.repo?.id;
   if (headId != null && baseId != null && headId === baseId) return "trusted";
   const assoc = pr.author_association.toUpperCase();
-  if (REVIEW_TRUSTED_AUTHOR_ASSOCIATIONS.has(assoc)) return "trusted";
-  return REVIEW_WORKFLOW_START_UNGATED_ASSOCIATIONS.has(assoc)
-    ? "awaiting_maintainer_approval"
-    : "awaiting_approval";
+  return REVIEW_TRUSTED_AUTHOR_ASSOCIATIONS.has(assoc) ? "trusted" : "awaiting_maintainer_approval";
 }
 
 export function isSlashAssociationAllowed(

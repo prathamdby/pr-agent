@@ -437,18 +437,25 @@ export async function startWorkerConsumers(
     tick: runDiagnostics,
   });
 
-  const health = startWorkerHealthServer({
-    port: cfg.runtime.port,
-    getReadiness: async () => {
-      const deps = await probeWorkerDependencies(pool, boss);
-      return evaluateWorkerReadiness({
-        registeredQueues,
-        requiredQueues: WORKER_CONSUMER_QUEUES,
-        postgresOk: deps.postgresOk,
-        pgBossInstalled: deps.pgBossInstalled,
-      });
-    },
-  });
+  let health: { readonly close: () => Promise<void> };
+  try {
+    health = await startWorkerHealthServer({
+      port: cfg.runtime.port,
+      getReadiness: async () => {
+        const deps = await probeWorkerDependencies(pool, boss);
+        return evaluateWorkerReadiness({
+          registeredQueues,
+          requiredQueues: WORKER_CONSUMER_QUEUES,
+          postgresOk: deps.postgresOk,
+          pgBossInstalled: deps.pgBossInstalled,
+        });
+      },
+    });
+  } catch (error) {
+    diagnostics.stop();
+    await stopWorkerConsumers(boss).catch(() => undefined);
+    throw error;
+  }
 
   return {
     close: async () => {

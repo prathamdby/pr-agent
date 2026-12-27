@@ -637,7 +637,11 @@ export async function tryLightweightAutoReviewCompletion(
     REVIEW_SUMMARY_SENTINEL,
     storedId,
   );
-  const summary = await publishOnce<{ readonly id: number; readonly updated: boolean }>({
+  const summary = await publishOnce<{
+    readonly id: number;
+    readonly updated: boolean;
+    readonly skipped?: true;
+  }>({
     decodeResult: decodeProgressComment,
     fence: fenceForEpoch(params.leaseEpoch),
     client: pool,
@@ -675,6 +679,9 @@ export async function tryLightweightAutoReviewCompletion(
         ciVersion: renderedCi.version,
       }),
   });
+  if (summary.skipped === true) {
+    return { handled: true, published: false, reason: "skipped" };
+  }
   await requestHeadCiProjection(
     params.boss,
     {

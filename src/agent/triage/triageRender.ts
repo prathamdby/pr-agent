@@ -292,7 +292,10 @@ export async function applyGitDiff(dir: string, diff: string) {
   const patchPath = join(scratch, "hunk.diff");
   try {
     await writeFile(patchPath, diff.endsWith("\n") ? diff : `${diff}\n`, "utf8");
-    await exec("git", ["apply", "--whitespace=nowarn", patchPath], { cwd: dir, timeout: 30_000 });
+    await exec("git", ["apply", "-p1", "--whitespace=nowarn", patchPath], {
+      cwd: dir,
+      timeout: 30_000,
+    });
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

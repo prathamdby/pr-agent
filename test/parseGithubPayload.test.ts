@@ -275,6 +275,7 @@ describe("parseGithubPayload", () => {
     expect(p.data.issue.number).toBe(3);
     expect(p.data.comment.body).toBe("/review");
     expect(p.data.comment.author_association).toBe("MEMBER");
+    expect(p.data.comment.user.type).toBe("User");
   });
 
   it("parses real-shaped pull_request_review_comment payloads with extra GitHub fields", () => {

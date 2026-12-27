@@ -93,6 +93,8 @@ const COMMIT_SUBJECT_RE = new RegExp(`^(${TRIAGE_COMMIT_TYPES.join("|")}): ([^A-
 
 const hasBadPersonChars = (s: string) => s.includes("<") || s.includes(">") || /[\r\n\0]/.test(s);
 
+const hasCommitMessageLineBreak = (s: string) => /[\r\n\u2028\u2029\0]/.test(s);
+
 function validateGitPerson(person: GitPerson, field: string) {
   const name = person.name.trim();
   const email = person.email.trim();
@@ -145,6 +147,13 @@ export function buildCommitCommandArgs(args: CommitArgs): readonly string[] {
       context: { maxChars: TRIAGE_COMMIT_SUBJECT_MAX_CHARS },
     });
   }
+  if (hasCommitMessageLineBreak(args.subject)) {
+    throw new AppError({
+      domain: "pr_workspace",
+      kind: "commit_subject_invalid",
+      message: "Commit subject must be a single line without control characters",
+    });
+  }
   if (args.subject.endsWith(".")) {
     throw new AppError({
       domain: "pr_workspace",
@@ -175,6 +184,13 @@ export function buildCommitCommandArgs(args: CommitArgs): readonly string[] {
           domain: "pr_workspace",
           kind: "commit_body_invalid_prefix",
           message: "Commit body lines must start with '- '",
+        });
+      }
+      if (hasCommitMessageLineBreak(line)) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "commit_body_invalid",
+          message: "Commit body bullets must be a single line without control characters",
         });
       }
       if (line.endsWith(".")) {
@@ -460,9 +476,17 @@ export async function withWritablePrCheckout<T>(
         const stagedDiff = async (format: "--binary" | "--text") =>
           (
             await git([
+              "-c",
+              "diff.noprefix=false",
+              "-c",
+              "diff.mnemonicPrefix=false",
               "diff",
               "--cached",
               format,
+              "--src-prefix=a/",
+              "--dst-prefix=b/",
+              "--no-color",
+              "--no-renames",
               "--no-textconv",
               "--no-ext-diff",
               "--",

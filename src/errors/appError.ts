@@ -47,6 +47,7 @@ export const APP_ERROR_KINDS = {
   ci: ["head_state_lock_missed", "head_state_missing", "head_state_unseeded", "summary_no_json"],
   config: [
     "fallback_model_incomplete",
+    "invalid_cron",
     "invalid_enum",
     "invalid_github_app_private_key",
     "invalid_number",
@@ -87,6 +88,7 @@ export const APP_ERROR_KINDS = {
   pi: ["prompt_idle_timeout", "prompt_wall_clock_timeout"],
   pr_workspace: [
     "commit_body_capitalization",
+    "commit_body_invalid",
     "commit_body_invalid_prefix",
     "commit_body_too_many_bullets",
     "commit_body_trailing_period",

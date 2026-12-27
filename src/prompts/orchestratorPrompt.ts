@@ -379,6 +379,7 @@ export function renderJudgmentTurn(
     "Apply the shared severity rubric independently; keep or adjust `suggestedSeverity` in either direction. Publish no P0 whose reachable trigger this turn has not confirmed by reading the checkout with `readWorkspaceFile`.",
     "Anchor findings on changed files for inline threads when possible; keep actionable coverage-gap findings even on unedited paths (the server places them summary-only when no commentable right line range exists).",
     'Call `publish_thread` with one disposition per awaiting `candidateId`: `verdict: "accepted", reason: "confirmed"` (omit from `findings` to publish the specialist\'s text as written with the disposition\'s `relation` and optional `severity` + `severityRationale`; put in `findings` only when splitting a compound finding or editing text), or `verdict: "rejected"` with one of `unconfirmed_trigger`, `already_covered`, `guarded`, `unreachable`, `out_of_contract`, `wrong_anchor`, or `library_misread` (optional private `note`).',
+    "Set `sourceCandidateId` on each `findings` entry to the awaiting `candidateId` it was judged from whenever its file, lines, or title differ from that candidate, including every part of a compound split; multiple findings may share one `sourceCandidateId`. Do not set `severity`, `severityRationale`, or `relation` on a disposition covered by `findings`.",
     ...renderInventoryGuidance(inventory),
     ...(slimmed.count > 0
       ? [

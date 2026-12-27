@@ -171,7 +171,7 @@ export function toIntakeCommand(
       const { comment, installation, repository } = event.data;
       const body = comment.body ?? "";
       const slash = parseSlashCommand(body);
-      const gate = authorize(comment.user.id, comment.author_association);
+      const gate = authorize(comment.user.id, comment.author_association, comment.user.type);
       if ("kind" in gate) return gate;
       if (!slash && !commentMentionsBot(body, gate.login))
         return ignored("ignored_no_slash_command");

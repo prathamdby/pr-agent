@@ -115,6 +115,7 @@ import {
   specialistReportSchema,
   type AcceptedFindingSlimReference,
   type AcceptedPlacement,
+  type CoverageGapReportAnchor,
   type FindingLedger,
   type FindingSource,
   type OrchestratorPhaseRef,
@@ -356,6 +357,7 @@ type Identity = {
 type SubmittedFinding = {
   readonly finding: ReviewFinding;
   readonly relation: ObservationRelation | string;
+  readonly sourceCandidateId?: string;
 };
 
 type HydratedDisposition = JudgmentDisposition & {
@@ -381,6 +383,26 @@ export function candidateFindingId(params: { readonly specialist: string } & Ide
     String(params.endLine),
     params.title,
   ]);
+}
+
+function submittedCandidateId(specialist: SpecialistId, entry: SubmittedFinding): string {
+  return entry.sourceCandidateId ?? candidateFindingId({ specialist, ...entry.finding });
+}
+
+function submittedReportAnchors(
+  specialist: SpecialistId,
+  report: SpecialistReport | null,
+  entry: SubmittedFinding,
+): readonly CoverageGapReportAnchor[] | undefined {
+  if (entry.sourceCandidateId == null || report == null) return undefined;
+  return report.findings
+    .filter((row) => candidateFindingId({ specialist, ...row }) === entry.sourceCandidateId)
+    .map((row) => ({
+      file: row.file,
+      startLine: row.startLine,
+      endLine: row.endLine,
+      title: row.title,
+    }));
 }
 
 export function awaitingCandidates(
@@ -453,9 +475,7 @@ export function hydrateAcceptedCandidates(params: {
   readonly dispositions: readonly HydratedDisposition[];
 }) {
   const explicitIds = new Set<string>(
-    params.explicitFindings.map((entry) =>
-      candidateFindingId({ specialist: params.specialist, ...entry.finding }),
-    ),
+    params.explicitFindings.map((entry) => submittedCandidateId(params.specialist, entry)),
   );
   const hydrated: SubmittedFinding[] = [];
   for (const disposition of params.dispositions) {
@@ -537,7 +557,7 @@ export function dispositionMismatch(params: {
   readonly specialist: SpecialistId;
   readonly report: SpecialistReport | null;
   readonly ledger: FindingLedger;
-  readonly findings: readonly Identity[];
+  readonly findings: readonly SubmittedFinding[];
   readonly dispositions: readonly JudgmentDisposition[];
 }): string | undefined {
   const expected = new Set<string>(
@@ -560,9 +580,7 @@ export function dispositionMismatch(params: {
     params.dispositions.filter((d) => d.verdict === "accepted").map((d) => d.candidateId),
   );
   const published = new Set<string>(
-    params.findings.map((finding) =>
-      candidateFindingId({ specialist: params.specialist, ...finding }),
-    ),
+    params.findings.map((entry) => submittedCandidateId(params.specialist, entry)),
   );
   for (const candidateId of published) {
     if (!accepted.has(candidateId)) {
@@ -1914,6 +1932,15 @@ const publishThreadSchema = v.object({
           ),
         ),
         relation: v.optional(relationSchema),
+        sourceCandidateId: v.optional(
+          v.pipe(
+            v.string(),
+            v.minLength(1),
+            v.description(
+              "Awaiting candidateId this finding was judged from. Set when its file, lines, or title differ from that candidate, including every part of a compound split; several findings may share one sourceCandidateId. Omit for a same-identity edit.",
+            ),
+          ),
+        ),
       }),
     ),
     [],
@@ -2043,7 +2070,7 @@ export function buildPublishThreadTool(params: {
   const piTool: PiTool = {
     name: "publish_thread",
     description:
-      "Publish the judged findings for the active specialist as one batch. Give a dispositions array covering every candidate still awaiting judgment. An accepted disposition with no matching findings entry publishes the specialist's finding as written, at its suggested severity unless the disposition sets severity with severityRationale, and with the disposition's relation. Use the findings array only for an accepted candidate whose text you change, each with its relation to existing findings. An empty findings array is valid. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
+      "Publish the judged findings for the active specialist as one batch. Give a dispositions array covering every candidate still awaiting judgment. An accepted disposition with no matching findings entry publishes the specialist's finding as written, at its suggested severity unless the disposition sets severity with severityRationale, and with the disposition's relation. Use the findings array only for an accepted candidate whose text you change, each with its relation to existing findings. When a findings entry differs from its awaiting candidate in file, lines, or title, including every part of a compound split, set sourceCandidateId to that awaiting candidateId; several split findings may share one sourceCandidateId. An empty findings array is valid. A batch whose findings sit near existing findings without a matching relation fails once with overlap questions to answer.",
     parameters: toToolParameters(publishThreadSchema),
   };
 
@@ -2142,10 +2169,14 @@ export function buildPublishThreadTool(params: {
         });
       }
       const specialist = source;
-      for (const entry of submitted) {
+      const submittedAnchors = submitted.map((entry) =>
+        submittedReportAnchors(specialist, specialistReport, entry),
+      );
+      for (const [index, entry] of submitted.entries()) {
         const ceilingError = coverageGapPublishError({
           specialist,
           reportFindings: specialistReport?.findings ?? [],
+          reportAnchors: submittedAnchors[index],
           finding: entry.finding,
         });
         if (ceilingError != null) throw validationFailed(ceilingError);
@@ -2153,7 +2184,7 @@ export function buildPublishThreadTool(params: {
       const awaiting = awaitingCandidates(specialist, specialistReport, ledger);
       const redacted = redactReviewPayloadSecrets(
         reviewPayloadFromFindings(submitted.map((entry) => entry.finding)),
-      ).findings.map((finding) => ({
+      ).findings.map((finding, index) => ({
         ...finding,
         severity: cappedFindingSeverity({
           severity: finding.severity,
@@ -2163,10 +2194,18 @@ export function buildPublishThreadTool(params: {
           coverageGapCeiling: coverageGapCeilingForFinding({
             specialist,
             reportFindings: specialistReport?.findings ?? [],
+            reportAnchors: submittedAnchors[index],
             finding,
           }),
         }),
       }));
+      const reportAnchorsByIdentity = new Map<string, readonly CoverageGapReportAnchor[]>();
+      for (const [index, finding] of redacted.entries()) {
+        const anchors = submittedAnchors[index];
+        if (anchors != null) {
+          reportAnchorsByIdentity.set(candidateFindingId({ specialist, ...finding }), anchors);
+        }
+      }
       const prepared = submitted.map((entry, index) => ({
         finding: redacted[index] ?? entry.finding,
         relation: entry.relation,
@@ -2189,6 +2228,9 @@ export function buildPublishThreadTool(params: {
           coverageGapCeilingForFinding({
             specialist,
             reportFindings: specialistReport?.findings ?? [],
+            reportAnchors: reportAnchorsByIdentity.get(
+              candidateFindingId({ specialist, ...finding }),
+            ),
             finding,
           }),
       };
@@ -2257,10 +2299,14 @@ export function buildPublishThreadTool(params: {
       if (!parsed.ok) throw validationFailed(parsed.error);
       const checked = parseToolInput(checkedFindingsSchema, args, options);
       if (!checked.ok) throw validationFailed(checked.error);
-      const explicit = checked.value.findings.map((finding, index) => ({
-        finding,
-        relation: observationRelation(parsed.value.findings[index]?.relation),
-      }));
+      const explicit = checked.value.findings.map((finding, index) => {
+        const sourceCandidateId = parsed.value.findings[index]?.sourceCandidateId;
+        return {
+          finding,
+          relation: observationRelation(parsed.value.findings[index]?.relation),
+          ...(sourceCandidateId != null ? { sourceCandidateId } : {}),
+        };
+      });
       const normalizedDispositions = parsed.value.dispositions.map((disposition) => {
         if (disposition.verdict !== "accepted") return disposition;
         const { relation, ...rest } = disposition;
@@ -2284,6 +2330,10 @@ export function buildPublishThreadTool(params: {
           explicitFindings: explicit,
           dispositions: normalizedDispositions,
         });
+        const preSubmitted = preHydrated.ok ? preHydrated.submitted : [];
+        const preAnchors = preSubmitted.map((entry) =>
+          submittedReportAnchors(preSource, preReport, entry),
+        );
         if (
           preHydrated.ok &&
           preHydrated.submitted.length > 0 &&
@@ -2291,21 +2341,22 @@ export function buildPublishThreadTool(params: {
             specialist: preSource,
             report: preReport,
             ledger,
-            findings: preHydrated.submitted.map((entry) => entry.finding),
+            findings: preHydrated.submitted,
             dispositions: parsed.value.dispositions,
           }) == null &&
           preHydrated.submitted.every(
-            (entry) =>
+            (entry, index) =>
               coverageGapPublishError({
                 specialist: preSource,
                 reportFindings: preReport?.findings ?? [],
+                reportAnchors: preAnchors[index],
                 finding: entry.finding,
               }) == null,
           )
         ) {
           const preRedacted = redactReviewPayloadSecrets(
             reviewPayloadFromFindings(preHydrated.submitted.map((entry) => entry.finding)),
-          ).findings.map((finding) => ({
+          ).findings.map((finding, index) => ({
             ...finding,
             severity: cappedFindingSeverity({
               severity: finding.severity,
@@ -2315,6 +2366,7 @@ export function buildPublishThreadTool(params: {
               coverageGapCeiling: coverageGapCeilingForFinding({
                 specialist: preSource,
                 reportFindings: preReport?.findings ?? [],
+                reportAnchors: preAnchors[index],
                 finding,
               }),
             }),
@@ -2362,7 +2414,7 @@ export function buildPublishThreadTool(params: {
           specialist: source,
           report: specialistReport,
           ledger,
-          findings: hydrated.submitted.map((entry) => entry.finding),
+          findings: hydrated.submitted,
           dispositions: parsed.value.dispositions,
         });
         if (mismatch != null) throw validationFailed(mismatch);

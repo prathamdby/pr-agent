@@ -45,6 +45,7 @@ import {
   formatCoAuthoredByTrailer,
   gitPersonFromGithubUser,
   githubNoreplyEmail,
+  pathsFromUnifiedDiff,
   TriageCancelledError,
   TriageClosedPullRequestError,
 } from "../src/agent/triage/triagePolicy.ts";
@@ -358,6 +359,42 @@ describe("writable PR checkout", () => {
     expect(buildCommitCommandArgs({ files: ["x"], subject: "fix: guard null user" })).toContain(
       "-n",
     );
+    for (const subjectValue of [
+      "fix: \nCo-authored-by: Evil <e@x.com>",
+      "fix: guard null user\nEvil",
+      "fix: guard null user\rEvil",
+      "fix: guard null user\0Evil",
+      "fix: guard null user\u2028Evil",
+    ]) {
+      try {
+        buildCommitCommandArgs({ files: ["x"], subject: subjectValue });
+      } catch (error) {
+        expect(error).toBeInstanceOf(AppError);
+        expect((error as AppError).code).toBe("pr_workspace.commit_subject_invalid");
+        continue;
+      }
+      expect.unreachable(`accepted subject with line break: ${JSON.stringify(subjectValue)}`);
+    }
+    for (const bodyLine of [
+      "- Cover\n\nCo-authored-by: Evil <e@x.com>",
+      "- Cover.\r",
+      "- Cover\rCo-authored-by: Evil <e@x.com>",
+      "- Cover\0x",
+      "- Cover\u2028Co-authored-by: Evil <e@x.com>",
+    ]) {
+      try {
+        buildCommitCommandArgs({
+          files: ["x"],
+          subject: "fix: guard null user",
+          body: [bodyLine],
+        });
+      } catch (error) {
+        expect(error).toBeInstanceOf(AppError);
+        expect((error as AppError).code).toBe("pr_workspace.commit_body_invalid");
+        continue;
+      }
+      expect.unreachable(`accepted body line with line break: ${JSON.stringify(bodyLine)}`);
+    }
   });
 
   it("appends Co-authored-by trailers after body with a blank line", () => {
@@ -1143,6 +1180,52 @@ describe("writable PR checkout", () => {
         expect(await git(checkout.dir, ["log", "-1", "--format=%B"])).toContain(
           "- Add the binary asset",
         );
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("emits canonical staged diffs regardless of repository diff config", async () => {
+    const { root, remote, headSha } = await makeRemote();
+    const params = {
+      owner: "owner",
+      repo: "repo",
+      headRef: "main",
+      headSha,
+      installationToken: "unused",
+      botIdentity: { userId: 123, login: "pr-agent[bot]" },
+      remoteUrlOverride: remote,
+    };
+    try {
+      const detail = await withWritablePrCheckout(params, async (checkout) => {
+        await git(checkout.dir, ["config", "diff.noprefix", "true"]);
+        await git(checkout.dir, ["config", "diff.mnemonicPrefix", "true"]);
+        await git(checkout.dir, ["config", "color.ui", "always"]);
+        await writeFile(join(checkout.dir, "src.txt"), "one\ntwo\n");
+        const result = await checkout.commit({
+          files: ["src.txt"],
+          subject: "fix: add missing line",
+        });
+        expect(result.diff.startsWith("diff --git a/src.txt b/src.txt\n")).toBe(true);
+        expect(result.diff).not.toContain("\u001b[");
+        expect(pathsFromUnifiedDiff(result.diff)).toEqual(["src.txt"]);
+        return result;
+      });
+
+      await withWritablePrCheckout(params, async (checkout) => {
+        const replay = await replayPreviewHunks({
+          checkout,
+          hunks: [
+            {
+              threadRootCommentId: 7,
+              subject: "fix: add missing line",
+              diff: detail.diff,
+            },
+          ],
+        });
+        expect(replay.commitErrors).toEqual([]);
+        expect(await readFile(join(checkout.dir, "src.txt"), "utf8")).toBe("one\ntwo\n");
       });
     } finally {
       await rm(root, { recursive: true, force: true });

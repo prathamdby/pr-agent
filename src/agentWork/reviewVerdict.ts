@@ -1136,7 +1136,9 @@ export async function refreshReviewVerdictAfterVerification(params: {
         params.degradation.every((r) => DEGRADED_APPROVE_REASONS.has(r));
       const degradedRequestChanges =
         targetEvent === "REQUEST_CHANGES" &&
-        params.degradation.every((r) => r === "thread_resolution_degraded");
+        params.degradation.every(
+          (r) => r === "thread_resolution_degraded" || r === "thread_resolution_denied",
+        );
       if (params.degradation.length > 0 && !degradedApprove && !degradedRequestChanges) {
         outcome = { kind: "skipped", reason: "verification_degraded" };
         logInfo("verification_review_verdict_skipped", {

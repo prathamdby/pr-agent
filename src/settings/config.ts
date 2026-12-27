@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { CronExpressionParser } from "cron-parser";
 import { AppError } from "../errors/appError.ts";
 
 export const MODELS_JSON_FILENAME = "models.json";
@@ -254,7 +255,9 @@ function readNum(
   accept: (value: number) => boolean,
   message: string,
 ): number {
-  const value = Number(optionalEnv(name, String(fallback)));
+  const raw = process.env[name];
+  if (raw == null || raw.trim() === "") return fallback;
+  const value = Number(raw);
   if (!accept(value)) {
     throw new AppError({ domain: "config", kind: "invalid_number", message, context: { name } });
   }
@@ -312,6 +315,23 @@ function readBool(name: string, fallback: boolean): boolean {
     });
   }
   return raw === "true";
+}
+
+function readCron(name: string, fallback: string): string {
+  const raw = process.env[name];
+  if (raw == null || raw.trim() === "") return fallback;
+  const value = raw.trim();
+  try {
+    CronExpressionParser.parse(value, { tz: "UTC", strict: false });
+  } catch {
+    throw new AppError({
+      domain: "config",
+      kind: "invalid_cron",
+      message: `${name} must be a valid cron expression`,
+      context: { name },
+    });
+  }
+  return value;
 }
 
 function looksLikePem(value: string): boolean {
@@ -448,7 +468,12 @@ async function readModels(role: "web" | "worker"): Promise<Config["models"]> {
 export async function loadConfig(): Promise<Config> {
   const role = readEnum(ENV.ROLE, ROLE_VALUES, DEFAULT_ROLE);
   const runtime = {
-    port: posNum(ENV.PORT, DEFAULT_PORT),
+    port: readNum(
+      ENV.PORT,
+      DEFAULT_PORT,
+      (v) => Number.isSafeInteger(v) && v >= 1 && v <= 65535,
+      "PORT must be an integer between 1 and 65535",
+    ),
     databaseUrl: requireEnv(ENV.DATABASE_URL),
     role,
   };
@@ -697,7 +722,7 @@ export async function loadConfig(): Promise<Config> {
         ENV.AGENT_WORK_RETENTION_SECONDS,
         DEFAULT_AGENT_WORK_RETENTION_SECONDS,
       ),
-      cron: optionalEnv(ENV.RETENTION_CRON, DEFAULT_RETENTION_CRON),
+      cron: readCron(ENV.RETENTION_CRON, DEFAULT_RETENTION_CRON),
       enabled: readBool(ENV.RETENTION_ENABLED, DEFAULT_RETENTION_ENABLED),
     },
     posthog: {

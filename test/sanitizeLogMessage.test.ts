@@ -91,10 +91,78 @@ describe("sanitizeLogMessage", () => {
     expect(out).toHaveLength(MAX_LOG_MESSAGE_LEN);
   });
 
+  it("redacts a secret straddling the old scan cap after earlier redaction shrinks the prefix", () => {
+    const secret = "ghs_0123456789012345678901234567890123";
+    const lead = "a".repeat(98);
+    const keyOverhead = "-----BEGIN RSA PRIVATE KEY-----\n\n-----END RSA PRIVATE KEY-----\n".length;
+    const tokenStart = MAX_LOG_REDACTION_SCAN_LEN - 8;
+    const keyBody = "x".repeat(tokenStart - lead.length - keyOverhead);
+    const key = `-----BEGIN RSA PRIVATE KEY-----\n${keyBody}\n-----END RSA PRIVATE KEY-----\n`;
+    expect(lead.length + key.length).toBeLessThan(MAX_LOG_REDACTION_SCAN_LEN);
+    expect(lead.length + key.length + secret.length).toBeGreaterThan(MAX_LOG_REDACTION_SCAN_LEN);
+
+    const out = sanitizeLogMessage(`${lead}${key}${secret} and tail`);
+
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain("ghs_");
+    expect(out).toBe(`${lead}[redacted]\n[redacted] and tail`);
+  });
+
+  it("bounds multi-megabyte input and completes quickly", () => {
+    const secret = "ghp_0123456789012345678901234567890123";
+    const raw = `${secret} ${"x".repeat(4 * 1024 * 1024)}`;
+    const started = performance.now();
+    const out = sanitizeLogMessage(raw);
+    const elapsed = performance.now() - started;
+
+    expect(out).not.toContain(secret);
+    expect(out).toContain("[redacted]");
+    expect(out).toHaveLength(MAX_LOG_MESSAGE_LEN);
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
   it("redacts private key starts that run past the scan cap", () => {
     const out = sanitizeLogMessage(
       `failed -----BEGIN RSA PRIVATE KEY-----\n${"x".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2)}`,
     );
     expect(out).toBe("failed [redacted]");
+  });
+
+  it("redacts an installation token straddling the scan cap after a NUL prefix", () => {
+    const token = "ghs_0123456789012345678901234567890123";
+    const out = sanitizeLogMessage(`${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 8)}${token}`);
+    expect(out).toBe("[redacted]");
+    expect(out).not.toContain("ghs_");
+  });
+
+  it("redacts a credential URL straddling the scan cap after a NUL prefix", () => {
+    const url = "mysql://alice:Secret1234567@db/app";
+    const out = sanitizeLogMessage(`${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 27)}${url}`);
+    expect(out).toBe("[redacted]");
+    expect(out).not.toContain("Secret1234567");
+  });
+
+  it("discards an incomplete trailing token when NUL padding exhausts lookahead", () => {
+    const out = sanitizeLogMessage(
+      `${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 30)}err mysql://alice:Secret1234567${"\0".repeat(MAX_LOG_MESSAGE_LEN + 64)}@db/app`,
+    );
+    expect(out).toBe("err ");
+    expect(out).not.toContain("Secret1234567");
+  });
+
+  it("masks an unterminated long credential URL cut past the lookahead limit", () => {
+    const password = "S".repeat(MAX_LOG_MESSAGE_LEN + 500);
+    const out = sanitizeLogMessage(
+      `${"\0".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 - 20)}https://alice:${password}@db.example.com/app`,
+    );
+    expect(out).toBe("[redacted]");
+    expect(out).not.toContain("SSSS");
+  });
+
+  it("preserves long non-secret URLs with ports when truncated past lookahead", () => {
+    const pathTail = "x".repeat(MAX_LOG_REDACTION_SCAN_LEN * 2 + MAX_LOG_MESSAGE_LEN + 100);
+    const out = sanitizeLogMessage(`https://example.com:8080/${pathTail}`);
+    expect(out.startsWith("https://example.com:8080/")).toBe(true);
+    expect(out).toHaveLength(MAX_LOG_MESSAGE_LEN);
   });
 });

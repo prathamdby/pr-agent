@@ -15,18 +15,21 @@ function reviewComment(c: {
   line: number;
   id: number;
   url: string;
+  pullRequestReviewId?: number | null;
+  inReplyToId?: number | null;
+  authorLogin?: string;
 }): PrReviewComment {
   return {
     id: c.id,
-    inReplyToId: null,
-    pullRequestReviewId: null,
+    inReplyToId: c.inReplyToId ?? null,
+    pullRequestReviewId: c.pullRequestReviewId === undefined ? 1 : c.pullRequestReviewId,
     userId: null,
     body: "",
     path: c.path,
     line: c.line,
     originalLine: c.line,
     htmlUrl: c.url,
-    authorLogin: "pr-agent[bot]",
+    authorLogin: c.authorLogin ?? "pr-agent[bot]",
   };
 }
 
@@ -189,5 +192,141 @@ describe("published inline comment links", () => {
     });
     const body = controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body;
     expect(body).not.toContain("discussion_r1");
+  });
+
+  it("links only bot root comments from the placement's own review", async () => {
+    const f = finding();
+    const placements = [placement(f)];
+    const comments = [
+      {
+        path: "src/x.ts",
+        line: 4,
+        id: 10,
+        url: "https://github.com/acme/widgets/pull/42#discussion_r10",
+        authorLogin: "human-reviewer",
+      },
+      {
+        path: "src/x.ts",
+        line: 4,
+        id: 11,
+        url: "https://github.com/acme/widgets/pull/42#discussion_r11",
+        inReplyToId: 10,
+      },
+      {
+        path: "src/x.ts",
+        line: 4,
+        id: 12,
+        url: "https://github.com/acme/widgets/pull/42#discussion_r12",
+        pullRequestReviewId: 2,
+      },
+      {
+        path: "src/x.ts",
+        line: 4,
+        id: 13,
+        url: "https://github.com/acme/widgets/pull/42#discussion_r13",
+      },
+    ];
+    const { surface, controls } = createFakePrSurface({
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 42,
+    });
+    controls.setReviewComments(comments.map(reviewComment));
+    await publishSummaryForTest({
+      cfg: makeTestConfig(),
+      ctx: {
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 42,
+        headSha: "abc",
+        hasDescriptionReviewMap: false,
+      },
+      prSurface: surface,
+      payload: makeReviewPayload({ findings: placements.map((p) => p.finding) }),
+      ledger: createFindingLedger({
+        accepted: placements.map((p) => ({
+          kind: "posted",
+          source: "review",
+          placement: p,
+          findingId: legacyFindingId(p.finding.title),
+          reviewId: 1,
+        })),
+      }),
+    });
+    const body = controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body;
+    expect(body).toContain("discussion_r13");
+    expect(body).not.toContain("discussion_r10");
+    expect(body).not.toContain("discussion_r11");
+    expect(body).not.toContain("discussion_r12");
+  });
+
+  it("preserves a carried reaffirmed placement's existing inline comment link", async () => {
+    const acceptedFinding = finding({ title: "Accepted" });
+    const acceptedPlacement = placement(acceptedFinding);
+    const reaffirmedFinding = finding({ title: "Reaffirmed" });
+    const reaffirmedPlacement = {
+      ...placement(reaffirmedFinding),
+      inlineCommentUrl: "https://github.com/acme/widgets/pull/42#discussion_r77",
+    };
+    const comments = [
+      {
+        path: "src/x.ts",
+        line: 4,
+        id: 50,
+        url: "https://github.com/acme/widgets/pull/42#discussion_r50",
+      },
+      {
+        path: "src/x.ts",
+        line: 4,
+        id: 99,
+        url: "https://github.com/acme/widgets/pull/42#discussion_r99",
+      },
+    ];
+    const { surface, controls } = createFakePrSurface({
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 42,
+    });
+    controls.setReviewComments(comments.map(reviewComment));
+    await publishSummaryForTest({
+      cfg: makeTestConfig(),
+      ctx: {
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 42,
+        headSha: "abc",
+        hasDescriptionReviewMap: false,
+      },
+      prSurface: surface,
+      payload: makeReviewPayload({
+        findings: [acceptedFinding, reaffirmedFinding],
+      }),
+      ledger: createFindingLedger({
+        accepted: [
+          {
+            kind: "posted",
+            source: "review",
+            placement: acceptedPlacement,
+            findingId: legacyFindingId("Accepted"),
+            reviewId: 1,
+          },
+        ],
+        reaffirmed: [
+          {
+            id: legacyFindingId("Reaffirmed"),
+            source: "review",
+            severity: "P1",
+            heldBy: "summary",
+            placement: reaffirmedPlacement,
+          },
+        ],
+        inlineReviewIds: [1],
+        postedInlineCount: 2,
+      }),
+    });
+    const body = controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)?.body;
+    expect(body).toContain("discussion_r50");
+    expect(body).toContain("discussion_r77");
+    expect(body).not.toContain("discussion_r99");
   });
 });

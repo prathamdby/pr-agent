@@ -1226,7 +1226,10 @@ export async function publishVerification(
           return { posted, operation, unresolveError };
         });
         if (locked.posted?.revisionMoved) break;
-        if (unresolveState.denied) degradation.add("thread_resolution_denied");
+        if (unresolveState.denied) {
+          degradation.add("thread_resolution_denied");
+          resolutionDeniedRootCommentIds.add(verdict.threadRootCommentId);
+        }
         if (locked.unresolveError !== undefined) {
           deferredRetryError ??= locked.unresolveError;
         }

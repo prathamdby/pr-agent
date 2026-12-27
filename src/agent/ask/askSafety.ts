@@ -61,6 +61,10 @@ function redactEmailsInJson(value: unknown): unknown {
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
+      if (k === "blame" && typeof v === "string") {
+        out[k] = redactPorcelainBlame(v);
+        continue;
+      }
       out[k] =
         k === "authorEmail" || k === "email"
           ? v == null
@@ -78,7 +82,7 @@ export function sanitizeToolResultForAsk(toolName: string, result: unknown): unk
 }
 
 export function redactPorcelainBlame(text: string): string {
-  return text.replace(/^author-mail .+$/gm, "author-mail [redacted]");
+  return text.replace(/^(author-mail|committer-mail) .+$/gm, "$1 [redacted]");
 }
 
 export function sanitizeAskAnswerText(text: string): string {

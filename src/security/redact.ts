@@ -17,6 +17,7 @@ const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
   /\bxox(?:[a-z]-|e\.)[A-Za-z0-9.-]+/gi,
   /\bnpm_[A-Za-z0-9]{36}\b/g,
   /\b(?:mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/gi,
+  /\bhttps?:\/\/[^\s:@/]+:[^\s@/]+@\S*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
 ];
 const OUTBOUND_SECRET_PATTERNS: readonly RegExp[] = [
@@ -43,6 +44,7 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/i,
+  /\bhttps?:\/\/[^\s:@/]+:[^\s@/]+@\S*/i,
   /\bAuthorization["']?\s*:\s*(?:["'`]?\s*(?:Basic|Bearer|Token|Digest)\s+[A-Za-z0-9._~+/=-]{8,}|["'`][A-Za-z0-9._~+/=-]{12,}["'`])/i,
   /\b(?:verification|one[- ]time|2fa|mfa|security|auth(?:entication)?)\s+code\s*(?:[:=]|is)\s*\d{4,8}\b/i,
   /\b(?:otp|passcode)\s*(?:[:=]|is)\s*\d{4,8}\b/i,
@@ -255,11 +257,46 @@ function applyStringRedaction(
   return includePii ? redactPii(noSecrets) : noSecrets;
 }
 
+const LOG_REDACTION_SCAN_LIMIT = MAX_LOG_REDACTION_SCAN_LEN * 2;
+const LOG_REDACTION_TOKEN_LOOKAHEAD = MAX_LOG_MESSAGE_LEN;
+const WHITESPACE_RE = /\s/;
+const TRUNCATED_SECRET_TAIL_PATTERNS: readonly RegExp[] = [
+  /\b(?:mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]*$/gi,
+  /\bhttps?:\/\/[^\s:@/]+:[^\s@/]*$/gi,
+  /\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?$/g,
+  /\bghs_[A-Za-z0-9._-]*$/g,
+];
+
 export function sanitizeLogMessage(raw: string): string {
-  const clean = raw.split(NUL).join("");
-  const bounded =
-    clean.length <= MAX_LOG_REDACTION_SCAN_LEN ? clean : clean.slice(0, MAX_LOG_REDACTION_SCAN_LEN);
-  return redactOutboundSecrets(bounded).slice(0, MAX_LOG_MESSAGE_LEN);
+  let end = raw.length;
+  let cutMidToken = false;
+  if (raw.length > LOG_REDACTION_SCAN_LIMIT) {
+    end = LOG_REDACTION_SCAN_LIMIT;
+    if (!WHITESPACE_RE.test(raw.charAt(end - 1))) {
+      const maxEnd = Math.min(raw.length, LOG_REDACTION_SCAN_LIMIT + LOG_REDACTION_TOKEN_LOOKAHEAD);
+      while (end < maxEnd && !WHITESPACE_RE.test(raw.charAt(end))) {
+        end += 1;
+      }
+      cutMidToken = end < raw.length && !WHITESPACE_RE.test(raw.charAt(end));
+    }
+  }
+  let clean = (end === raw.length ? raw : raw.slice(0, end)).replaceAll(NUL, "");
+  if (cutMidToken && clean.length > 0 && !WHITESPACE_RE.test(clean.charAt(clean.length - 1))) {
+    let lastWs = clean.length - 1;
+    while (lastWs >= 0 && !WHITESPACE_RE.test(clean.charAt(lastWs))) {
+      lastWs -= 1;
+    }
+    if (clean.length - (lastWs + 1) < MAX_LOG_MESSAGE_LEN) {
+      clean = clean.slice(0, lastWs + 1);
+    }
+  }
+  let redacted = redactOutboundSecrets(clean);
+  if (cutMidToken && redacted.length > 0) {
+    for (const pattern of TRUNCATED_SECRET_TAIL_PATTERNS) {
+      redacted = redacted.replace(pattern, "[redacted]");
+    }
+  }
+  return redacted.slice(0, MAX_LOG_MESSAGE_LEN);
 }
 
 export function createSecretRedactor(

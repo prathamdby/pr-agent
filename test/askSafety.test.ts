@@ -5,6 +5,8 @@ import {
   createAskPathGate,
   isSensitivePath,
   pathAllowedForAsk,
+  redactPorcelainBlame,
+  sanitizeToolResultForAsk,
 } from "../src/agent/ask/askSafety.ts";
 import { redactOutboundSecrets } from "../src/security/redact.ts";
 import { sanitizeAskAnswerText } from "../src/agent/ask/askSafety.ts";
@@ -99,6 +101,23 @@ describe("redactOutboundSecrets", () => {
     expect(redactOutboundSecrets("see postgres://user:pass@host/db")).toContain("[redacted]");
   });
 
+  it.each(["http://user:pass@host/path", "https://token:secret@example.com:8443/repo"])(
+    "redacts credentialed URL %s",
+    (url) => {
+      const out = redactOutboundSecrets(`clone ${url} done`);
+      expect(out).not.toContain(url);
+      expect(out).toContain("[redacted]");
+    },
+  );
+
+  it.each([
+    "https://example.com:8443/path",
+    "https://user@example.com/path",
+    "const useHydrationSafeDistance = 1;",
+  ])("preserves non-credential URL or identifier %s", (text) => {
+    expect(redactOutboundSecrets(text)).toBe(text);
+  });
+
   it.each([
     "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     jwtLikeSecret,
@@ -141,6 +160,55 @@ describe("redactOutboundSecrets", () => {
     const out = redactOutboundSecrets(`leak ${secret} end`);
     expect(out).not.toContain(secret);
     expect(out).toContain("[redacted]");
+  });
+});
+
+describe("blame sanitization", () => {
+  const blame = [
+    "0000000000000000000000000000000000000000 1 1 1",
+    "author Alice",
+    "author-mail <alice@example.com>",
+    "committer Bob",
+    "committer-mail <bob@example.com>",
+    "\tconst value = 1;",
+  ].join("\n");
+
+  it("redacts author-mail and committer-mail lines", () => {
+    const out = redactPorcelainBlame(blame);
+    expect(out).not.toContain("alice@example.com");
+    expect(out).not.toContain("bob@example.com");
+    expect(out).toContain("author-mail [redacted]");
+    expect(out).toContain("committer-mail [redacted]");
+  });
+
+  it("redacts blame and email fields for getWorkspaceBlame only", () => {
+    const result = {
+      path: "src/a.ts",
+      blame,
+      authorEmail: "alice@example.com",
+      email: "bob@example.com",
+      nested: { blame, authorEmail: "nested@example.com" },
+    };
+    const out = sanitizeToolResultForAsk("getWorkspaceBlame", result) as {
+      path: string;
+      blame: string;
+      authorEmail: string;
+      email: string;
+      nested: { blame: string; authorEmail: string };
+    };
+    expect(out.path).toBe("src/a.ts");
+    expect(out.authorEmail).toBe("[redacted]");
+    expect(out.email).toBe("[redacted]");
+    expect(out.blame).not.toContain("example.com");
+    expect(out.blame).toContain("author-mail [redacted]");
+    expect(out.blame).toContain("committer-mail [redacted]");
+    expect(out.nested.blame).not.toContain("example.com");
+    expect(out.nested.authorEmail).toBe("[redacted]");
+    expect(sanitizeToolResultForAsk("getWorkspaceBlame", { blame: null })).toEqual({
+      blame: null,
+    });
+    expect(sanitizeToolResultForAsk("getWorkspaceBlame", { blame: 42 })).toEqual({ blame: 42 });
+    expect(sanitizeToolResultForAsk("readWorkspaceFile", result)).toBe(result);
   });
 });
 

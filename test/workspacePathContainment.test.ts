@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stripWorkspaceSymlinks } from "../src/prWorkspace/localPrWorkspace.ts";
-import { assertContainedWorkspacePath } from "../src/prWorkspace/repositoryReader.ts";
+import {
+  assertContainedWorkspacePath,
+  readRepositorySource,
+} from "../src/prWorkspace/repositoryReader.ts";
 import { createPathPolicy } from "../src/agent/tools/workspaceToolset.ts";
 
 describe("workspace path containment", () => {
@@ -148,6 +151,42 @@ describe("workspace path containment", () => {
     expect(triage.allows("Dockerfile")).toBe(false);
     await expect(triage.allowsSearch(".github/workflows/ci.yml")).resolves.toBe(false);
     await expect(triage.allowsSearch("Dockerfile")).resolves.toBe(false);
+  });
+
+  it("readRepositorySource reads contained files and returns null for missing files", async () => {
+    const root = await tempRoot("ws-read-source-");
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src/app.ts"), "export const value = 1;\n");
+    await expect(readRepositorySource(root, "src/app.ts", 1024)).resolves.toBe(
+      "export const value = 1;\n",
+    );
+    await expect(readRepositorySource(root, "src/missing.ts", 1024)).resolves.toBeNull();
+  });
+
+  it("readRepositorySource rejects path traversal and absolute paths", async () => {
+    const root = await tempRoot("ws-read-traversal-");
+    await expect(readRepositorySource(root, "../outside.txt", 1024)).rejects.toMatchObject({
+      code: "pr_workspace.path_traversal",
+    });
+    await expect(readRepositorySource(root, "/etc/passwd", 1024)).rejects.toMatchObject({
+      code: "pr_workspace.path_traversal",
+    });
+  });
+
+  it("readRepositorySource rejects direct and ancestor symlink escapes", async () => {
+    const root = await tempRoot("ws-read-symlink-");
+    const outside = await tempRoot("ws-read-outside-");
+    await mkdir(join(root, "docs"), { recursive: true });
+    await writeFile(join(outside, "secret.env"), "TOKEN=leak\n");
+    await symlink(join(outside, "secret.env"), join(root, "docs/direct.md"));
+    await symlink(outside, join(root, "escape-dir"));
+
+    await expect(readRepositorySource(root, "docs/direct.md", 1024)).rejects.toMatchObject({
+      code: "pr_workspace.symlink_escape",
+    });
+    await expect(readRepositorySource(root, "escape-dir/secret.env", 1024)).rejects.toMatchObject({
+      code: "pr_workspace.symlink_escape",
+    });
   });
 
   it("stripWorkspaceSymlinks removes links and leaves regular files", async () => {
