@@ -4,6 +4,50 @@ The weekly release workflow records every shipped PR Agent release in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- Seed description prompt with changed files ([`b3c1fbc`](https://github.com/prathamdby/pr-agent/commit/b3c1fbcd493191d2fee698f33271b1cfd2d8d5e9))
+
+### Fixed
+
+- Name required relation targets in judgment ([`2f15b50`](https://github.com/prathamdby/pr-agent/commit/2f15b50f78f0df0aea95cc3e31d6f2dbc2cd71fa))
+- Limit relation hints to shown inventory rows ([`5d7f939`](https://github.com/prathamdby/pr-agent/commit/5d7f939a3cde88c8f19c76f3d56a0ede11ba2a9f))
+- Narrow lease wake to blocked waiters ([`8756d38`](https://github.com/prathamdby/pr-agent/commit/8756d385c20b22919c1d235cfb1f26a62c77ca8d))
+- Parse stringified structured tool arguments ([`c9f9067`](https://github.com/prathamdby/pr-agent/commit/c9f9067a2a4c24de99ad06a24d2b37fcb1a746ea))
+- Stop retrying denied thread mutations ([`1cb2924`](https://github.com/prathamdby/pr-agent/commit/1cb2924350fcf3926b96e6da47930332ebc4f637))
+- Count review publish attempts from zero ([`6afe133`](https://github.com/prathamdby/pr-agent/commit/6afe133753d51c12c549acb1e7734654f0dc194f))
+- Enforce workspace, intake, and publish guards ([`c189d36`](https://github.com/prathamdby/pr-agent/commit/c189d36ba310bd97863ced0d8b8233d461b10c9b))
+- Redact secrets crossing log scan boundary ([`e7fb23d`](https://github.com/prathamdby/pr-agent/commit/e7fb23d884f9a6a87e9a4f3fb18ef972b9e2fc5b))
+
+### Performance
+
+- Reuse loaded conversation comments ([`d488ef5`](https://github.com/prathamdby/pr-agent/commit/d488ef5409199612c628ef5fb1c5b4379363ee28))
+- Skip unchanged CI cell version rewrites ([`7d50183`](https://github.com/prathamdby/pr-agent/commit/7d501832105d5df205145bc45327e4ec2ada8e36))
+- Wake queued lease waiter on release ([`65be939`](https://github.com/prathamdby/pr-agent/commit/65be939b712358272e9d456da32e88a298fba59c))
+- Sequence backend tests after preflight ([`384ef9d`](https://github.com/prathamdby/pr-agent/commit/384ef9d06cc736ec60aaff456b87dc440e261c1e))
+- Split unit tests into a CI job ([`48365a3`](https://github.com/prathamdby/pr-agent/commit/48365a3510a68f7b8ba5b390a0d41a4e16dbd755))
+- Skip CI work for unseeded no-PR heads ([`6030cc0`](https://github.com/prathamdby/pr-agent/commit/6030cc08d8c42bf0b9b0714317d1b9e9791ab76d))
+- Skip prior-feedback reads on first reviews ([`c0bc10d`](https://github.com/prathamdby/pr-agent/commit/c0bc10d893e4fdd00c53d88945311738568d422d))
+- Skip review list when records cover it ([`37a8b7c`](https://github.com/prathamdby/pr-agent/commit/37a8b7cd13e6b269db1f0300e2fed790efeb680c))
+- Reuse thread snapshots for finding threads ([`a519437`](https://github.com/prathamdby/pr-agent/commit/a519437df6860dfa5f7adfdbd7cf9324a8e60202))
+- Tune unused pg-boss timers ([`2d38eea`](https://github.com/prathamdby/pr-agent/commit/2d38eea50c581ab286e4c8d662fc3a72197b3592))
+- Batch queue diagnostics stats queries ([`45b8fb2`](https://github.com/prathamdby/pr-agent/commit/45b8fb2d450d1bbd6e4331f131deb1290f566c61))
+- Skip no-op verification failure clear ([`a975db0`](https://github.com/prathamdby/pr-agent/commit/a975db0ba66a700c7afe7714fa36f697b5319886))
+- Skip report outcome head fetch ([`f837937`](https://github.com/prathamdby/pr-agent/commit/f8379379adad15ca751fbe600185772083dcc63a))
+- Gate verification clear on active signal ([`3859bcd`](https://github.com/prathamdby/pr-agent/commit/3859bcd681b91ef73c26079debcd94fdc2bdf944))
+- Batch and skip CI listing source writes ([`654d2ce`](https://github.com/prathamdby/pr-agent/commit/654d2cea93eda37f0cf8b8e9b0b559279f3ffa35))
+
+### Maintenance
+
+- Drop duplicate site checks from check legs ([`0423f7e`](https://github.com/prathamdby/pr-agent/commit/0423f7e9164a84b6f26f8fb98f26f9dd0f141610))
+- Parallelize backend checks ([`0096787`](https://github.com/prathamdby/pr-agent/commit/0096787342f8886580e31933b81d8907c235946c))
+
+### Documentation
+
+- Note skipped CI cell version rewrites ([`5fd998a`](https://github.com/prathamdby/pr-agent/commit/5fd998a08ce6f7cf325c5cefb30fb9e28a051f6a))
+
 ## [0.3.0] - 2026-12-22
 
 ### Upgrade notes
@@ -112,6 +156,7 @@ The weekly release workflow records every shipped PR Agent release in this file.
 - Add release, security, and community docs ([`167767c`](https://github.com/prathamdby/pr-agent/commit/167767c32834539dc9b6587ade11f4b3892e50dc))
 - Tighten release docs and PR template ([`cee4094`](https://github.com/prathamdby/pr-agent/commit/cee409451207aeced863cc973eaf0043b6f27578))
 
-[Unreleased]: https://github.com/prathamdby/pr-agent/compare/v0.3.0...main
+[Unreleased]: https://github.com/prathamdby/pr-agent/compare/v0.4.0...main
+[0.4.0]: https://github.com/prathamdby/pr-agent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/prathamdby/pr-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/prathamdby/pr-agent/compare/357f07cb5073219196c1f6846ecf83387f23c711...v0.2.0
