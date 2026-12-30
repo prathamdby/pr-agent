@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
-import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import { chmod, lstat, mkdtemp, open, readlink, realpath, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { AppError, errorCode } from "../../errors/appError.ts";
+import { readFromPinnedHandle } from "../../prWorkspace/workspaceVfs.ts";
 import {
   LOCAL_WORKSPACE_READ_MAX_LINE_CHARACTERS,
   LOCAL_WORKSPACE_READ_SPILL_TAIL_BYTES,
@@ -11,6 +13,7 @@ import {
 } from "../../settings/index.ts";
 
 export { READ_SPILL_FILENAME_PREFIX };
+export const READ_SPILL_DIR_PREFIX = "pr-agent-spill-";
 
 export const MISSING_FROM_CHECKOUT_REASON = "Path is missing from the checkout.";
 export const BINARY_FILE_REASON = "Binary file cannot be read as text.";
@@ -307,12 +310,10 @@ function specialFileKind(info: Stats): string | undefined {
   return "a special (non-regular) file";
 }
 
-async function statReadTarget(
-  fullPath: string,
+function checkStatForRead(
+  info: Stats,
   maxFileBytes: number,
-): Promise<WorkspaceTextFileRefusal | { readonly refused?: undefined; readonly size: number }> {
-  const info = await stat(fullPath).catch(() => null);
-  if (!info) return { refused: true, refusalKind: "missing", reason: MISSING_FROM_CHECKOUT_REASON };
+): WorkspaceTextFileRefusal | { readonly refused?: undefined; readonly size: number } {
   const fileKind = specialFileKind(info);
   if (fileKind !== undefined) {
     return {
@@ -331,11 +332,38 @@ async function statReadTarget(
   return { size: info.size };
 }
 
+async function lstatReadTarget(
+  fullPath: string,
+  maxFileBytes: number,
+): Promise<
+  | WorkspaceTextFileRefusal
+  | { readonly refused?: undefined; readonly realPath: string; readonly size: number }
+> {
+  const entry = await lstat(fullPath).catch(() => null);
+  if (!entry)
+    return { refused: true, refusalKind: "missing", reason: MISSING_FROM_CHECKOUT_REASON };
+  if (entry.isSymbolicLink()) {
+    throw new AppError({
+      domain: "pr_workspace",
+      kind: "symlink_escape",
+      message: `Symlink escape blocked: ${fullPath}`,
+      context: { path: fullPath },
+    });
+  }
+  const checked = checkStatForRead(entry, maxFileBytes);
+  if (checked.refused) return checked;
+  const realPath = await realpath(fullPath).catch(() => null);
+  if (realPath === null) {
+    return { refused: true, refusalKind: "missing", reason: MISSING_FROM_CHECKOUT_REASON };
+  }
+  return { realPath, size: checked.size };
+}
+
 export async function refuseWorkspaceTextFileRead(
   fullPath: string,
   maxFileBytes: number,
 ): Promise<WorkspaceTextFileRefusal | null> {
-  const target = await statReadTarget(fullPath, maxFileBytes);
+  const target = await lstatReadTarget(fullPath, maxFileBytes);
   return target.refused ? target : null;
 }
 
@@ -347,14 +375,61 @@ export async function readWorkspaceTextFile(
   fullPath: string,
   maxFileBytes: number,
 ): Promise<WorkspaceTextFileReadResult> {
-  const target = await statReadTarget(fullPath, maxFileBytes);
+  const target = await lstatReadTarget(fullPath, maxFileBytes);
   if (target.refused) return target;
-  const content = normalizeTextFileEncoding(await readFile(fullPath, "utf8"));
-  return {
-    size: target.size,
-    content,
-    ...(target.size === 0 ? { note: "File is empty (0 bytes)." } : {}),
-  };
+  let handle;
+  try {
+    handle = await open(
+      target.realPath,
+      fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW,
+    );
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { refused: true, refusalKind: "missing", reason: MISSING_FROM_CHECKOUT_REASON };
+    }
+    if (code === "ELOOP") {
+      throw new AppError({
+        domain: "pr_workspace",
+        kind: "symlink_escape",
+        message: `Symlink escape blocked: ${fullPath}`,
+        context: { path: fullPath },
+      });
+    }
+    throw error;
+  }
+  try {
+    if (process.platform === "linux") {
+      const fdPath = await readlink(`/proc/self/fd/${handle.fd}`);
+      if (fdPath !== target.realPath) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "symlink_escape",
+          message: `Workspace path changed while opening: ${fullPath}`,
+          context: { path: fullPath },
+        });
+      }
+    }
+    const fdStat = await handle.stat();
+    const fdChecked = checkStatForRead(fdStat, maxFileBytes);
+    if (fdChecked.refused) return fdChecked;
+    const { buffer, truncated } = await readFromPinnedHandle(handle, maxFileBytes);
+    if (truncated) {
+      return {
+        refused: true,
+        refusalKind: "too-large",
+        reason: `File exceeds ${maxFileBytes} byte read limit.`,
+      };
+    }
+    const content = normalizeTextFileEncoding(buffer.toString("utf8"));
+    return {
+      size: buffer.length,
+      content,
+      ...(buffer.length === 0 ? { note: "File is empty (0 bytes)." } : {}),
+    };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 export type BudgetedWorkspaceTextFileRead =
@@ -364,6 +439,7 @@ export type BudgetedWorkspaceTextFileRead =
 export type TextSpillScope = {
   readonly workItemId: string;
   readonly toolCall: string;
+  readonly spillDir?: string;
 };
 
 export type SpilledWorkspaceTextFileRead = {
@@ -408,6 +484,12 @@ export async function readBudgetedWorkspaceTextFile(
   });
 }
 
+export async function createPrivateSpillDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), READ_SPILL_DIR_PREFIX));
+  await chmod(dir, 0o700);
+  return dir;
+}
+
 export async function spillTextToSessionFile(
   text: string,
   scope: TextSpillScope,
@@ -417,11 +499,21 @@ export async function spillTextToSessionFile(
   const size = Buffer.byteLength(text, "utf8");
   const cleanWorkItem = scope.workItemId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32) || "call";
   const cleanToolCall = scope.toolCall.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32) || "call";
+  const spillDir = scope.spillDir ?? (await createPrivateSpillDir());
   const spillPath = join(
-    tmpdir(),
+    spillDir,
     `${READ_SPILL_FILENAME_PREFIX}${cleanWorkItem}-${cleanToolCall}-${randomUUID().slice(0, 8)}.txt`,
   );
-  await writeFile(spillPath, text, { encoding: "utf8", mode: 0o600 });
+  const handle = await open(
+    spillPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    await handle.writeFile(text, { encoding: "utf8" });
+  } finally {
+    await handle.close();
+  }
   const buf = Buffer.from(text, "utf8");
   let tail: string;
   if (buf.length <= tailBytes) {
@@ -443,6 +535,11 @@ export async function spillTextToSessionFile(
 }
 
 export async function disposeSpillFile(spillPath: string) {
-  const base = spillPath.split(/[\\/]/).pop() ?? "";
-  if (base.startsWith(READ_SPILL_FILENAME_PREFIX)) await rm(spillPath, { force: true });
+  const base = basename(spillPath);
+  if (!base.startsWith(READ_SPILL_FILENAME_PREFIX)) return;
+  await rm(spillPath, { force: true });
+  const parent = dirname(spillPath);
+  if (basename(parent).startsWith(READ_SPILL_DIR_PREFIX)) {
+    await rmdir(parent).catch(() => undefined);
+  }
 }

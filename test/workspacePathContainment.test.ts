@@ -7,7 +7,14 @@ import {
   assertContainedWorkspacePath,
   readRepositorySource,
 } from "../src/prWorkspace/repositoryReader.ts";
+import { createAskPathGate } from "../src/agent/ask/askSafety.ts";
 import { createPathPolicy } from "../src/agent/tools/workspaceToolset.ts";
+import {
+  createWorkspaceVfs,
+  isDeniedWorkspacePath,
+  normalizeWorkspaceRelativePath,
+  openCanonicalWorkspaceFile,
+} from "../src/prWorkspace/workspaceVfs.ts";
 
 describe("workspace path containment", () => {
   const roots: string[] = [];
@@ -183,15 +190,258 @@ describe("workspace path containment", () => {
     });
   });
 
-  it("stripWorkspaceSymlinks removes links and leaves regular files", async () => {
+  it("stripWorkspaceSymlinks removes nested and root .git symlinks while preserving real root .git directory", async () => {
     const root = await tempRoot("ws-strip-");
     await mkdir(join(root, "docs"), { recursive: true });
+    await mkdir(join(root, "sub"), { recursive: true });
+    await mkdir(join(root, ".git"), { recursive: true });
+    await writeFile(join(root, ".git/HEAD"), "ref: refs/heads/main\n");
     await writeFile(join(root, "docs/ok.md"), "ok\n");
     await symlink("/etc/passwd", join(root, "docs/bad.md"));
+    await symlink("/etc", join(root, "sub/.git"));
     await stripWorkspaceSymlinks(root);
     await expect(assertContainedWorkspacePath(root, "docs/ok.md")).resolves.toBe(
       join(root, "docs/ok.md"),
     );
     await expect(lstat(join(root, "docs/bad.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(join(root, "sub/.git"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await lstat(join(root, ".git/HEAD"))).isFile()).toBe(true);
+
+    const symlinkRoot = await tempRoot("ws-strip-root-git-link-");
+    await symlink("/etc", join(symlinkRoot, ".git"));
+    await stripWorkspaceSymlinks(symlinkRoot);
+    await expect(lstat(join(symlinkRoot, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("never unlocks sensitive files in investigation policy even when listed in PR changed paths", async () => {
+    const root = await tempRoot("ws-sensitive-locked-");
+    await mkdir(join(root, "secrets"), { recursive: true });
+    await mkdir(join(root, ".aws"), { recursive: true });
+    await mkdir(join(root, ".kube"), { recursive: true });
+    await mkdir(join(root, ".docker"), { recursive: true });
+    await writeFile(join(root, ".env"), "TOKEN=1\n");
+    await writeFile(join(root, ".gitattributes"), "* text=auto\n");
+    await writeFile(join(root, "secrets/key.ts"), "export const k = 1;\n");
+    await writeFile(join(root, ".aws/credentials"), "[default]\n");
+    await writeFile(join(root, ".kube/config"), "apiVersion: v1\n");
+    await writeFile(join(root, ".docker/config.json"), "{}\n");
+    await writeFile(join(root, "cert.p12"), "binary");
+    await writeFile(join(root, "store.jks"), "binary");
+
+    const sensitivePaths = [
+      ".env",
+      ".gitattributes",
+      "secrets/key.ts",
+      ".aws/credentials",
+      ".kube/config",
+      ".docker/config.json",
+      "cert.p12",
+      "store.jks",
+    ];
+    const gate = createAskPathGate();
+    gate.addPaths(sensitivePaths);
+    const policy = createPathPolicy(root, { kind: "investigation", gate });
+
+    for (const path of sensitivePaths) {
+      expect(policy.allows(path)).toBe(false);
+      await expect(policy.allowsSearch(path)).resolves.toBe(false);
+      await expect(policy.resolveRead(path)).rejects.toMatchObject({
+        code: "ask.sensitive_path_blocked",
+      });
+    }
+  });
+});
+
+describe("WorkspaceVFS", () => {
+  const roots: string[] = [];
+
+  afterEach(async () => {
+    await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  });
+
+  async function tempRoot(prefix: string): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), prefix));
+    roots.push(dir);
+    return dir;
+  }
+
+  it("blocks all unified segment-aware sensitive paths", () => {
+    const denied = [
+      ".git",
+      ".git/config",
+      "nested/.git/HEAD",
+      "a/b/.gitattributes",
+      ".gitattributes",
+      ".gitmodules",
+      ".git-credentials",
+      ".env",
+      ".env.local",
+      ".env.production",
+      ".envrc",
+      "apps/api/.env.test",
+      "secrets/db.json",
+      "services/auth/secrets/key.ts",
+      "secret/token.txt",
+      "config/secrets.yaml",
+      ".aws/credentials",
+      "infra/.aws/config",
+      ".kube/config",
+      "deploy/.kube/cache/token",
+      ".docker/config.json",
+      "home/.docker/config.json",
+      ".dockercfg",
+      "certs/client.p12",
+      "certs/truststore.jks",
+      "certs/bundle.pfx",
+      "certs/server.pem",
+      "certs/private.key",
+      "ssh/id_rsa",
+      "ssh/id_ed25519",
+      "ssh/id_ecdsa",
+      ".npmrc",
+      ".netrc",
+      ".pypirc",
+    ];
+    for (const path of denied) {
+      expect([path, isDeniedWorkspacePath(path)]).toEqual([path, true]);
+    }
+
+    const allowed = [
+      "src/app.ts",
+      "src/security/contracts.ts",
+      "docs/environment.md",
+      ".github/workflows/ci.yml",
+      ".pr-agent/rules.mdc",
+      "AGENTS.md",
+      "src/secretHelper.ts",
+    ];
+    for (const path of allowed) {
+      expect([path, isDeniedWorkspacePath(path)]).toEqual([path, false]);
+    }
+  });
+
+  it("reads regular files with fd pinning, truncation, stat, and resolvePath", async () => {
+    const root = await tempRoot("ws-vfs-");
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src/index.ts"), "export const x = 42;\n", "utf8");
+
+    const vfs = createWorkspaceVfs({
+      rootDir: root,
+      maxFileBytes: 1024,
+    });
+
+    expect(vfs.resolvePath("src/index.ts")).toBe(join(root, "src/index.ts"));
+    await expect(vfs.stat("src/index.ts")).resolves.toEqual({
+      exists: true,
+      isFile: true,
+      isDirectory: false,
+      byteLength: 21,
+    });
+    await expect(vfs.stat("src/missing.ts")).resolves.toEqual({
+      exists: false,
+      isFile: false,
+      isDirectory: false,
+      byteLength: 0,
+    });
+
+    const full = await vfs.readFile("src/index.ts");
+    expect(full).toEqual({
+      path: "src/index.ts",
+      content: "export const x = 42;\n",
+      byteLength: 21,
+      truncated: false,
+    });
+
+    const partial = await vfs.readFile("src/index.ts", { maxBytes: 6 });
+    expect(partial).toEqual({
+      path: "src/index.ts",
+      content: "export",
+      byteLength: 6,
+      truncated: true,
+    });
+  });
+
+  it("rejects traversal, NUL/newline paths, symlinks, and canonical sensitive files", async () => {
+    const root = await tempRoot("ws-vfs-deny-");
+    const outside = await tempRoot("ws-vfs-out-");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "secrets"), { recursive: true });
+    await mkdir(join(root, ".git"), { recursive: true });
+    await writeFile(join(root, ".env"), "SECRET=1\n", "utf8");
+    await writeFile(join(root, "secrets/token.ts"), "export const t = 'x';\n", "utf8");
+    await writeFile(join(root, ".git/config"), "[core]\n", "utf8");
+    await writeFile(join(outside, "outside.txt"), "leaked\n", "utf8");
+    await symlink(join(outside, "outside.txt"), join(root, "src/escape.ts"));
+    await symlink(join(root, ".env"), join(root, "src/env-link.ts"));
+    await symlink(outside, join(root, "escape-dir"));
+
+    const vfs = createWorkspaceVfs({
+      rootDir: root,
+      maxFileBytes: 1024,
+      deniedPathPatterns: ["custom/blocked/**"],
+    });
+
+    await expect(vfs.readFile("../outside.txt")).rejects.toMatchObject({
+      code: "pr_workspace.path_traversal",
+    });
+    await expect(vfs.readFile("/etc/passwd")).rejects.toMatchObject({
+      code: "pr_workspace.path_traversal",
+    });
+    await expect(vfs.readFile("src/a\nb.ts")).rejects.toMatchObject({
+      code: "pr_workspace.path_traversal",
+    });
+    await expect(vfs.readFile("src\\..\\outside.txt")).rejects.toMatchObject({
+      code: "pr_workspace.path_traversal",
+    });
+    await expect(vfs.readFile(".env")).rejects.toMatchObject({
+      code: "pr_workspace.sensitive_path",
+    });
+    await expect(vfs.readFile("secrets/token.ts")).rejects.toMatchObject({
+      code: "pr_workspace.sensitive_path",
+    });
+    await expect(vfs.readFile(".git/config")).rejects.toMatchObject({
+      code: "pr_workspace.sensitive_path",
+    });
+    await expect(vfs.readFile("custom/blocked/file.ts")).rejects.toMatchObject({
+      code: "pr_workspace.sensitive_path",
+    });
+    await expect(vfs.readFile("src/escape.ts")).rejects.toMatchObject({
+      code: "pr_workspace.symlink_escape",
+    });
+    await expect(vfs.readFile("src/env-link.ts")).rejects.toMatchObject({
+      code: "pr_workspace.symlink_escape",
+    });
+    await expect(vfs.readFile("escape-dir/outside.txt")).rejects.toMatchObject({
+      code: "pr_workspace.symlink_escape",
+    });
+
+    const symlinkPermissive = createWorkspaceVfs({
+      rootDir: root,
+      allowSymlinks: true,
+      maxFileBytes: 1024,
+    });
+    await expect(symlinkPermissive.readFile("src/env-link.ts")).rejects.toMatchObject({
+      code: "pr_workspace.sensitive_path",
+    });
+  });
+
+  it("preserves literal backslash filenames on POSIX and honors AbortSignal", async () => {
+    const root = await tempRoot("ws-vfs-bs-");
+    await writeFile(join(root, "back\\slash"), "ok\n", "utf8");
+    expect(normalizeWorkspaceRelativePath("back\\slash")).toBe("back\\slash");
+
+    const opened = await openCanonicalWorkspaceFile({
+      rootDir: root,
+      relativePath: "back\\slash",
+    });
+    expect(opened?.canonicalRelativePath).toBe("back\\slash");
+    await opened?.handle.close();
+
+    const controller = new AbortController();
+    controller.abort();
+    const vfs = createWorkspaceVfs({ rootDir: root, maxFileBytes: 1024 });
+    await expect(vfs.readFile("back\\slash", { signal: controller.signal })).rejects.toMatchObject({
+      code: "agent_work.execution_aborted",
+    });
   });
 });

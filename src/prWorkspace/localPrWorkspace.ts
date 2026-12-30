@@ -1,4 +1,4 @@
-import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PrResource } from "../agentWork/types.ts";
@@ -33,9 +33,9 @@ import {
   MAX_PR_FILES_LISTED,
   MAX_PR_FILES_PATCH_BYTES,
   PR_REPOSITORY_VIEW_RELEASE_GRACE_MS,
-  READ_SPILL_FILENAME_PREFIX,
 } from "../settings/index.ts";
 import { unrefTimer } from "../util/unrefTimer.ts";
+import type { WorkspaceGitTestTransport } from "./gitGateway.ts";
 import { readBasePolicySnapshot, type PolicySnapshot } from "./policySnapshot.ts";
 import {
   createPinnedRepositoryReader,
@@ -58,8 +58,8 @@ import {
   assertGitSha,
   enforceObjectStoreByteCap,
   ensureWorkspaceFreeSpaceAfterSweep,
+  LOCAL_WORKSPACE_MAX_WORKTREE_FILES,
   READONLY_WORKSPACE_ROOT_PREFIX,
-  statIfPresent,
   sweepStaleOwnedWorkspaces,
   type WorkspaceResource,
 } from "./workspaceResource.ts";
@@ -71,16 +71,12 @@ import {
   type SymbolIndexStatus,
 } from "./workspaceSearch.ts";
 
-export type WorkspaceCheckoutMode =
-  | LocalPrWorkspaceCheckoutMode
-  | "sparse_fallback"
-  | "full_fallback";
+export type WorkspaceCheckoutMode = LocalPrWorkspaceCheckoutMode | "sparse_fallback";
 export type WorkspaceFallbackReason =
   | "fetch_timeout"
   | "fetch_too_large"
   | "git_failed"
-  | "git_low_speed"
-  | "unrepresentable_path";
+  | "git_low_speed";
 export type WorkspaceFetchAttempt = {
   readonly checkoutMode: LocalPrWorkspaceCheckoutMode;
   readonly outcome: "succeeded" | "failed";
@@ -123,6 +119,8 @@ export type PrepareLocalPrWorkspaceParams = {
   readonly repositorySizeKb?: number;
   readonly remoteUrlOverride?: string;
   readonly maxFetchBytes?: number;
+  readonly maxWorktreeBytes?: number;
+  readonly maxWorktreeFiles?: number;
   readonly fetchTimeoutMs?: number;
   readonly baseSha?: string;
   readonly includePolicySnapshot?: boolean;
@@ -245,21 +243,35 @@ export function selectLocalPrWorkspaceCheckoutMode(
     : "full";
 }
 
-export async function stripWorkspaceSymlinks(dir: string) {
+export async function stripWorkspaceSymlinks(dir: string, depth = 0) {
   const entries = await readdir(dir, { withFileTypes: true });
   for (let i = 0; i < entries.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
     await Promise.all(
       entries.slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY).map(async (entry) => {
-        if (entry.name === ".git") return;
         const full = join(dir, entry.name);
-        if (entry.isSymbolicLink()) await rm(full, { force: true });
-        else if (entry.isDirectory()) await stripWorkspaceSymlinks(full);
+        if (entry.isSymbolicLink()) {
+          await rm(full, { force: true });
+          return;
+        }
+        if (depth === 0 && entry.name === ".git" && entry.isDirectory()) return;
+        if (entry.isDirectory()) await stripWorkspaceSymlinks(full, depth + 1);
       }),
     );
   }
 }
 
-async function prepareCheckedOutTree(dir: string, prefix = ""): Promise<Set<string>> {
+type WorktreeCapBudget = {
+  readonly maxBytes: number;
+  readonly maxFiles: number;
+  bytes: number;
+  files: number;
+};
+
+async function prepareCheckedOutTree(
+  dir: string,
+  budget: WorktreeCapBudget,
+  prefix = "",
+): Promise<Set<string>> {
   const paths = new Set<string>();
   const entries = await readdir(dir, { withFileTypes: true });
   for (let i = 0; i < entries.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
@@ -271,11 +283,50 @@ async function prepareCheckedOutTree(dir: string, prefix = ""): Promise<Set<stri
           await rm(full, { force: true });
           return;
         }
-        if (entry.isDirectory()) {
-          for (const p of await prepareCheckedOutTree(full, rel)) paths.add(p);
+        if (entry.name === ".git") {
+          await rm(full, { recursive: true, force: true });
           return;
         }
-        if (entry.isFile()) paths.add(rel);
+        if (entry.isDirectory()) {
+          for (const p of await prepareCheckedOutTree(full, budget, rel)) paths.add(p);
+          return;
+        }
+        if (entry.isFile()) {
+          const info = await lstat(full);
+          if (info.isSymbolicLink()) {
+            await rm(full, { force: true });
+            return;
+          }
+          budget.files += 1;
+          budget.bytes += info.size;
+          if (budget.files > budget.maxFiles) {
+            throw new AppError({
+              domain: "pr_workspace",
+              kind: "fetch_too_large",
+              message: `PR worktree file count (${budget.files}) exceeds cap (${budget.maxFiles})`,
+              context: {
+                worktreeFiles: budget.files,
+                maxWorktreeFiles: budget.maxFiles,
+                worktreeBytes: budget.bytes,
+                maxWorktreeBytes: budget.maxBytes,
+              },
+            });
+          }
+          if (budget.bytes > budget.maxBytes) {
+            throw new AppError({
+              domain: "pr_workspace",
+              kind: "fetch_too_large",
+              message: `PR uncompressed worktree (${budget.bytes} bytes) exceeds cap (${budget.maxBytes})`,
+              context: {
+                worktreeBytes: budget.bytes,
+                maxWorktreeBytes: budget.maxBytes,
+                worktreeFiles: budget.files,
+                maxWorktreeFiles: budget.maxFiles,
+              },
+            });
+          }
+          paths.add(rel);
+        }
         await chmod(full, 0o444);
       }),
     );
@@ -303,21 +354,49 @@ function mapGithubStatus(file: PullRequestFileEntry): LocalPrChangedFile {
   return { path: file.filename, status };
 }
 
-function encodeSparsePatterns(changedFiles: readonly LocalPrChangedFile[]): string | null {
+function assertSafeChangedFilePaths(changedFiles: readonly LocalPrChangedFile[]): void {
+  for (const file of changedFiles) {
+    const candidates = file.oldPath !== undefined ? [file.path, file.oldPath] : [file.path];
+    for (const candidate of candidates) {
+      if (candidate.includes("\n") || candidate.endsWith("\r") || candidate.includes("\0")) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "path_traversal",
+          message: `Rejected unsafe PR changed filename containing newline or trailing CR`,
+          context: { path: candidate },
+        });
+      }
+    }
+  }
+}
+
+function encodeSparsePatterns(changedFiles: readonly LocalPrChangedFile[]): string {
+  assertSafeChangedFilePaths(changedFiles);
   const patterns: string[] = [];
   for (const file of changedFiles) {
     if (file.status === "deleted") continue;
-    if (file.path.includes("\n") || file.path.endsWith("\r")) return null;
     patterns.push(`/${file.path.replace(/[\\*?[ ]/g, "\\$&")}`);
   }
   return patterns.length > 0 ? `${patterns.join("\n")}\n` : "";
+}
+
+function inferTestTransport(
+  remoteUrlOverride: string | undefined,
+): WorkspaceGitTestTransport | undefined {
+  if (remoteUrlOverride === undefined) return undefined;
+  if (/^https:\/\//i.test(remoteUrlOverride)) return undefined;
+  if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(remoteUrlOverride)) {
+    return "http_loopback";
+  }
+  return "local_file";
 }
 
 function sparseFallbackReason(error: unknown): WorkspaceFallbackReason | null {
   if (
     !isAppError(error) ||
     error.context.spawnErrorCode != null ||
-    error.context.cleanup === "failed"
+    error.context.cleanup === "failed" ||
+    error.context.cleanup === "still_alive"
   ) {
     return null;
   }
@@ -336,19 +415,6 @@ export async function cleanupStaleLocalPrWorkspaces(
   options: { readonly staleAgeSeconds?: number } = {},
 ) {
   const staleAgeSeconds = options.staleAgeSeconds ?? LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS;
-  const now = Date.now();
-  for (const entry of await readdir(tmpdir(), { withFileTypes: true })) {
-    const isSession = entry.isDirectory() && entry.name.startsWith("pr-agent-pi-");
-    const isSpill = entry.isFile() && entry.name.startsWith(READ_SPILL_FILENAME_PREFIX);
-    if (!isSession && !isSpill) continue;
-    const full = join(tmpdir(), entry.name);
-    const info = await statIfPresent(full);
-    if (!info || (isSpill && !info.isFile()) || now - info.mtimeMs <= staleAgeSeconds * 1000)
-      continue;
-    await (isSession ? rm(full, { recursive: true, force: true }) : rm(full)).catch(
-      () => undefined,
-    );
-  }
   await sweepStaleOwnedWorkspaces({ staleAgeSeconds });
 }
 
@@ -407,21 +473,13 @@ async function buildLocalWorkspace(
   const remoteUrl = params.remoteUrlOverride ?? `https://github.com/${owner}/${repo}.git`;
   const fetchTimeoutMs = params.fetchTimeoutMs ?? LOCAL_WORKSPACE_FETCH_TIMEOUT_MS;
   const maxFetchBytes = params.maxFetchBytes ?? LOCAL_WORKSPACE_MAX_FETCH_BYTES;
+  const maxWorktreeBytes = params.maxWorktreeBytes ?? maxFetchBytes;
+  const maxWorktreeFiles = params.maxWorktreeFiles ?? LOCAL_WORKSPACE_MAX_WORKTREE_FILES;
+  const testTransport = inferTestTransport(params.remoteUrlOverride);
   const changedFiles = prFiles.files.map(mapGithubStatus);
   const changedFileByPath = new Map(changedFiles.map((f) => [f.path, f]));
   const encodedSparse = encodeSparsePatterns(changedFiles);
-  let sparsePatterns = plannedMode === "sparse" ? encodedSparse : null;
-  if (plannedMode === "sparse" && encodedSparse == null) {
-    recorder.mode = "full_fallback";
-    recorder.fallbackReason = "unrepresentable_path";
-    logWarn("local_pr_workspace_full_fallback", {
-      owner,
-      repo,
-      pr: prNumber,
-      headSha,
-      fallbackReason: "unrepresentable_path",
-    });
-  }
+  let sparsePatterns: string | null = plannedMode === "sparse" ? encodedSparse : null;
 
   const diffIndex = createCachedPrDiffIndex();
   const patchByPath = new Map<string, string>();
@@ -460,6 +518,7 @@ async function buildLocalWorkspace(
       redactSecrets: [params.installationToken],
       stdin: io?.stdin,
       extraEnv: io?.extraEnv,
+      testTransport,
     });
 
   const initAndMaterialize = async () => {
@@ -530,18 +589,6 @@ async function buildLocalWorkspace(
     const fullAttempt = recorder.fetchAttempts[0];
     if (!fallbackReason || !fullAttempt) throw error;
     const { outcome: _, ...attemptCtx } = fullAttempt;
-    if (encodedSparse == null) {
-      logWarn("local_pr_workspace_sparse_fallback_refused", {
-        owner,
-        repo,
-        pr: prNumber,
-        headSha,
-        fallbackReason,
-        refusalReason: "unrepresentable_path",
-        ...attemptCtx,
-      });
-      throw error;
-    }
     logWarn("local_pr_workspace_sparse_fallback", {
       owner,
       repo,
@@ -601,7 +648,30 @@ async function buildLocalWorkspace(
         });
   await enforceObjectStoreByteCap(join(privateGitDir, "objects"), maxFetchBytes);
   await resource.credentials.cleanup();
-  const checkoutPaths = await prepareCheckedOutTree(agentCwd);
+  const { stdout: headTreeListing } = await git(["ls-tree", "-r", "-z", "HEAD"]);
+  const trackedSymlinkPaths: string[] = [];
+  for (const record of headTreeListing.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab <= 0) continue;
+    if (!record.startsWith("120000 ")) continue;
+    const relPath = record.slice(tab + 1);
+    if (relPath.length > 0 && !relPath.startsWith("/") && !relPath.split("/").includes("..")) {
+      trackedSymlinkPaths.push(relPath);
+    }
+  }
+  for (let i = 0; i < trackedSymlinkPaths.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
+    await Promise.all(
+      trackedSymlinkPaths
+        .slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY)
+        .map((relPath) => rm(join(agentCwd, relPath), { force: true })),
+    );
+  }
+  const checkoutPaths = await prepareCheckedOutTree(agentCwd, {
+    maxBytes: maxWorktreeBytes,
+    maxFiles: maxWorktreeFiles,
+    bytes: 0,
+    files: 0,
+  });
   const sortedCheckoutPaths = [...checkoutPaths].toSorted();
 
   const indexablePaths = sortedCheckoutPaths.filter(isIndexableSourcePath);

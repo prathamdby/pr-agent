@@ -8,7 +8,7 @@ import {
 } from "../settings/index.ts";
 import { objectStoreAllocatedBytes } from "./workspaceResource.ts";
 
-export type GitGroupCleanup = "not_needed" | "complete" | "failed";
+export type GitGroupCleanup = "not_needed" | "complete" | "still_alive" | "failed";
 
 export type GitObjectStoreByteLimit = {
   readonly objectsDir: string;
@@ -22,6 +22,7 @@ export type GitProcessResult = {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly timedOut: boolean;
+  readonly aborted?: boolean;
   readonly outputLimited: boolean;
   readonly byteLimitExceeded: boolean;
   readonly objectStoreBytes: number | null;
@@ -34,11 +35,13 @@ export type GitProcessResult = {
 };
 
 export type GitProcessOptions = {
+  readonly executable?: string;
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly timeoutMs: number;
   readonly maxBufferBytes: number;
   readonly stdin?: Buffer | string;
+  readonly signal?: AbortSignal;
   readonly objectStoreByteLimit?: GitObjectStoreByteLimit;
 };
 
@@ -80,6 +83,7 @@ export function runGitProcess(
     let exited = false;
     let closed = false;
     let timedOut = false;
+    let aborted = false;
     let outputLimited = false;
     let byteLimitExceeded = false;
     let objectStoreBytes: number | null = null;
@@ -91,7 +95,7 @@ export function runGitProcess(
     let settled = false;
     const timers = new Set<ReturnType<typeof setTimeout>>();
 
-    const child = spawn("git", [...args], {
+    const child = spawn(options.executable ?? "git", [...args], {
       cwd: options.cwd,
       env: options.env,
       detached: true,
@@ -112,10 +116,14 @@ export function runGitProcess(
       timers.clear();
     };
 
+    let removeAbortListener: (() => void) | null = null;
+
     const settle = () => {
       if (settled) return;
       settled = true;
       clearTimers();
+      removeAbortListener?.();
+      removeAbortListener = null;
       child.stdin?.destroy();
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -137,6 +145,7 @@ export function runGitProcess(
           exitCode,
           signal: exitSignal,
           timedOut,
+          aborted,
           outputLimited,
           byteLimitExceeded,
           objectStoreBytes,
@@ -158,6 +167,7 @@ export function runGitProcess(
       }
       if (
         termination === "failed" ||
+        termination === "still_alive" ||
         (termination === "complete" && exited) ||
         (exited && closed)
       ) {
@@ -198,7 +208,7 @@ export function runGitProcess(
         return;
       }
       if (stage === "confirm") {
-        finishTermination("complete");
+        finishTermination("still_alive", "ETIMEDOUT");
         return;
       }
       if (signalRunningGroup(pgid, "SIGKILL")) {
@@ -212,7 +222,11 @@ export function runGitProcess(
       clearTimers();
       if (!signalRunningGroup(pgid, "SIGTERM")) return;
       killed =
-        timedOut || outputLimited || byteLimitExceeded || objectStoreMonitorErrorCode != null;
+        timedOut ||
+        aborted ||
+        outputLimited ||
+        byteLimitExceeded ||
+        objectStoreMonitorErrorCode != null;
       schedule(LOCAL_WORKSPACE_GIT_GROUP_POLL_MS, () => {
         pollGroupExit(performance.now() + LOCAL_WORKSPACE_GIT_KILL_GRACE_MS, "grace");
       });
@@ -282,6 +296,22 @@ export function runGitProcess(
         timedOut = true;
         terminate();
       });
+      const abortSignal = options.signal;
+      if (abortSignal != null) {
+        const onAbort = () => {
+          if (settled || termination !== "idle") return;
+          aborted = true;
+          terminate();
+        };
+        if (abortSignal.aborted) {
+          onAbort();
+        } else {
+          abortSignal.addEventListener("abort", onAbort, { once: true });
+          removeAbortListener = () => {
+            abortSignal.removeEventListener("abort", onAbort);
+          };
+        }
+      }
     }
 
     const isMonitorActive = () => !settled && termination === "idle";

@@ -53,26 +53,49 @@ export function parseCommentableRightLineRanges(patch: string): CommentableRight
     if (rawLine.startsWith("@@")) {
       const m = DIFF_HUNK_RE.exec(rawLine);
       if (!m) break;
-      leftLinesRemaining = Number(m[1] ?? "1");
-      rightLine = Number(m[2]);
-      rightLinesRemaining = Number(m[3] ?? "1");
+      const parsedLeft = Number(m[1] ?? "1");
+      const parsedRightLine = Number(m[2]);
+      const parsedRightCount = Number(m[3] ?? "1");
+      if (
+        !Number.isSafeInteger(parsedLeft) ||
+        parsedLeft < 0 ||
+        !Number.isSafeInteger(parsedRightLine) ||
+        parsedRightLine < 0 ||
+        !Number.isSafeInteger(parsedRightCount) ||
+        parsedRightCount < 0
+      ) {
+        break;
+      }
+      leftLinesRemaining = parsedLeft;
+      rightLine = parsedRightLine;
+      rightLinesRemaining = parsedRightCount;
       seenHunk = true;
       continue;
     }
     if (!seenHunk) continue;
-    if (rawLine.startsWith("+") && (rightLinesRemaining > 0 || !rawLine.startsWith("+++"))) {
+    if (rightLinesRemaining === 0) {
+      if (rawLine.length === 0 || rawLine.startsWith("\\")) continue;
+      if (leftLinesRemaining > 0 && rawLine.startsWith("-") && !rawLine.startsWith("--- ")) {
+        leftLinesRemaining -= 1;
+        continue;
+      }
+      break;
+    }
+    if (rawLine.startsWith("+")) {
+      if (rightLine < 1 || !Number.isSafeInteger(rightLine)) break;
       add(rightLine);
       rightLine += 1;
-      rightLinesRemaining = Math.max(0, rightLinesRemaining - 1);
-    } else if (rawLine.startsWith(" ") || (rawLine.length === 0 && rightLinesRemaining > 0)) {
+      rightLinesRemaining -= 1;
+    } else if (rawLine.startsWith(" ") || rawLine.length === 0) {
+      if (rightLine < 1 || !Number.isSafeInteger(rightLine)) break;
       add(rightLine);
       rightLine += 1;
       leftLinesRemaining = Math.max(0, leftLinesRemaining - 1);
-      rightLinesRemaining = Math.max(0, rightLinesRemaining - 1);
+      rightLinesRemaining -= 1;
     } else if (rawLine.startsWith("-") && (leftLinesRemaining > 0 || !rawLine.startsWith("---"))) {
       leftLinesRemaining = Math.max(0, leftLinesRemaining - 1);
       continue;
-    } else if (rawLine.length === 0 || rawLine.startsWith("\\")) {
+    } else if (rawLine.startsWith("\\")) {
       continue;
     } else {
       break;

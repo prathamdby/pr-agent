@@ -1,5 +1,3 @@
-import { readdir, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import * as v from "valibot";
 import {
@@ -21,7 +19,7 @@ import {
   REPO_POLICY_DIRNAME,
   REPO_POLICY_EXTENSION,
 } from "../settings/index.ts";
-import { errorCode, errorMessage } from "../errors/appError.ts";
+import { errorMessage } from "../errors/appError.ts";
 import type { PolicySnapshot } from "../prWorkspace/policySnapshot.ts";
 import type { LocalPrChangedFile } from "../prWorkspace/repositoryReader.ts";
 
@@ -76,34 +74,6 @@ type LoadedAgentInstruction =
       readonly reason: string;
     };
 
-async function discoverAgentInstructionFile(
-  checkoutRoot: string,
-  filename: AgentInstructionFilename,
-): Promise<LoadedAgentInstruction | null> {
-  const absolutePath = join(checkoutRoot, filename);
-  let fileStat;
-  try {
-    fileStat = await stat(absolutePath);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return null;
-    return { filename, logPath: absolutePath, kind: "skip", reason: errorMessage(error) };
-  }
-  if (!fileStat.isFile()) {
-    return { filename, logPath: absolutePath, kind: "skip", reason: "not a regular file" };
-  }
-  let raw: string;
-  try {
-    raw = await readFile(absolutePath, "utf8");
-  } catch (error) {
-    return { filename, logPath: absolutePath, kind: "skip", reason: errorMessage(error) };
-  }
-  const body = raw.trim();
-  if (body.length === 0) {
-    return { filename, logPath: absolutePath, kind: "skip", reason: "empty after trim" };
-  }
-  return { filename, logPath: absolutePath, kind: "loaded", body };
-}
-
 function finalizeAgentInstructionFiles(
   entries: readonly LoadedAgentInstruction[],
   maxBytes: number,
@@ -143,47 +113,24 @@ function finalizeAgentInstructionFiles(
 }
 
 export async function loadAgentInstructionFiles(
-  source: string | readonly AgentInstructionCandidate[],
+  candidates: readonly AgentInstructionCandidate[],
   maxBytes: number = MAX_AGENT_INSTRUCTION_BYTES,
 ): Promise<AgentInstructionFilesResult> {
-  if (typeof source !== "string") {
-    const byPath = new Map(
-      source
-        .filter((file) => isAllowlistedPolicyPath(file.path))
-        .map((file) => [file.path, file.body]),
-    );
-    const entries: LoadedAgentInstruction[] = [];
-    for (const filename of AGENT_INSTRUCTION_FILENAMES) {
-      const raw = byPath.get(filename);
-      if (raw == null) continue;
-      const body = raw.trim();
-      entries.push(
-        body.length === 0
-          ? { filename, logPath: filename, kind: "skip", reason: "empty after trim" }
-          : { filename, logPath: filename, kind: "loaded", body },
-      );
-    }
-    return finalizeAgentInstructionFiles(entries, maxBytes);
-  }
-
-  const settled = await Promise.allSettled(
-    AGENT_INSTRUCTION_FILENAMES.map((filename) => discoverAgentInstructionFile(source, filename)),
+  const byPath = new Map(
+    candidates
+      .filter((file) => isAllowlistedPolicyPath(file.path))
+      .map((file) => [file.path, file.body]),
   );
   const entries: LoadedAgentInstruction[] = [];
-  for (let i = 0; i < AGENT_INSTRUCTION_FILENAMES.length; i++) {
-    const filename = AGENT_INSTRUCTION_FILENAMES[i];
-    const outcome = settled[i];
-    if (filename == null || outcome == null) continue;
-    if (outcome.status === "rejected") {
-      entries.push({
-        filename,
-        logPath: join(source, filename),
-        kind: "skip",
-        reason: errorMessage(outcome.reason),
-      });
-    } else if (outcome.value != null) {
-      entries.push(outcome.value);
-    }
+  for (const filename of AGENT_INSTRUCTION_FILENAMES) {
+    const raw = byPath.get(filename);
+    if (raw == null) continue;
+    const body = raw.trim();
+    entries.push(
+      body.length === 0
+        ? { filename, logPath: filename, kind: "skip", reason: "empty after trim" }
+        : { filename, logPath: filename, kind: "loaded", body },
+    );
   }
   return finalizeAgentInstructionFiles(entries, maxBytes);
 }
@@ -478,11 +425,21 @@ function policyFilename(path: string): string {
 }
 
 export async function loadRepoPolicy(
-  source: string | readonly RepoPolicyCandidate[],
+  candidates: readonly RepoPolicyCandidate[],
   maxBytes: number = MAX_REPO_POLICY_BYTES,
 ): Promise<RepoPolicyResult> {
-  if (typeof source !== "string") return loadRepoPolicyCandidates(source, maxBytes);
-  return loadRepoPolicyFromCheckout(source, maxBytes);
+  const sources = candidates
+    .filter(
+      (file) => isAllowlistedPolicyPath(file.path) && file.path.endsWith(REPO_POLICY_EXTENSION),
+    )
+    .map((file) => ({
+      filename: policyFilename(file.path),
+      relativePath: file.path,
+      logPath: file.path,
+      read: async () => file.body,
+    }))
+    .toSorted((a, b) => a.relativePath.localeCompare(b.relativePath));
+  return parseRepoPolicySources(sources, maxBytes);
 }
 
 type PolicyBodySource = {
@@ -565,58 +522,6 @@ async function parseRepoPolicySources(
 
   if (rules.length === 0) return { kind: "invalid", reason: "no usable .mdc rules", drops };
   return { kind: "ok", policy: { rules }, drops };
-}
-
-async function loadRepoPolicyCandidates(
-  candidates: readonly RepoPolicyCandidate[],
-  maxBytes: number,
-): Promise<RepoPolicyResult> {
-  const sources = candidates
-    .filter(
-      (file) => isAllowlistedPolicyPath(file.path) && file.path.endsWith(REPO_POLICY_EXTENSION),
-    )
-    .map((file) => ({
-      filename: policyFilename(file.path),
-      relativePath: file.path,
-      logPath: file.path,
-      read: async () => file.body,
-    }))
-    .toSorted((a, b) => a.relativePath.localeCompare(b.relativePath));
-  return parseRepoPolicySources(sources, maxBytes);
-}
-
-async function loadRepoPolicyFromCheckout(
-  agentCwd: string,
-  maxBytes: number = MAX_REPO_POLICY_BYTES,
-): Promise<RepoPolicyResult> {
-  const policyDir = join(agentCwd, REPO_POLICY_DIRNAME);
-  let entries;
-  try {
-    entries = await readdir(policyDir, { withFileTypes: true });
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === "ENOENT") return { kind: "absent", drops: [] };
-    if (code === "ENOTDIR") return { kind: "invalid", reason: "not a directory", drops: [] };
-    return { kind: "invalid", reason: errorMessage(error), drops: [] };
-  }
-
-  const sources = entries
-    .filter(
-      (entry) =>
-        entry.isFile() && entry.name.endsWith(REPO_POLICY_EXTENSION) && !entry.name.startsWith("."),
-    )
-    .map((entry) => entry.name)
-    .toSorted()
-    .map((filename) => {
-      const absolutePath = join(policyDir, filename);
-      return {
-        filename,
-        relativePath: `${REPO_POLICY_DIRNAME}/${filename}`,
-        logPath: absolutePath,
-        read: () => readFile(absolutePath, "utf8"),
-      };
-    });
-  return parseRepoPolicySources(sources, maxBytes);
 }
 
 export function renderRepoPolicyBlock(params: {

@@ -20,6 +20,10 @@ import {
   type WorkspacePathDiff,
 } from "../../prWorkspace/repositoryReader.ts";
 import { parseCommentableRightLineRanges } from "../../prWorkspace/reviewDiffIndex.ts";
+import {
+  isDeniedWorkspacePath,
+  resolveCanonicalWorkspacePath,
+} from "../../prWorkspace/workspaceVfs.ts";
 import type { OpenReviewThread } from "../../review/findingMarker.ts";
 import { neutralizeMarkerEcho } from "../../review/findingMarker.ts";
 import {
@@ -46,10 +50,8 @@ import {
 } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import {
-  assertPathAllowedForAsk,
   createAskPathGate,
   isSensitivePath,
-  pathAllowedForAsk,
   redactPorcelainBlame,
   sanitizeToolResultForAsk,
   type AskPathGate,
@@ -57,6 +59,7 @@ import {
 import type { AgentRunnerToolExecutor } from "../providers.ts";
 import {
   capTextOutput,
+  createPrivateSpillDir,
   disposeSpillFile,
   MISSING_FROM_CHECKOUT_REASON,
   type BudgetedWorkspaceTextFileRead,
@@ -290,9 +293,21 @@ function normalizeVerificationPath(path: string): string {
   return normalizeEvidencePath(path).replace(/^(?:\.\/)+/, "");
 }
 
+function clampMaxResults(requested: number, cap: number): number {
+  if (!Number.isFinite(requested)) return cap;
+  return Math.max(1, Math.min(Math.floor(requested), cap));
+}
+
 function isVerificationScopedControlPath(path: string): boolean {
   const normalized = normalizeVerificationPath(path);
-  if (!normalized || isSensitivePath(normalized) || /\.jsonc$/i.test(normalized)) return false;
+  if (
+    !normalized ||
+    isDeniedWorkspacePath(normalized) ||
+    isSensitivePath(normalized) ||
+    /\.jsonc$/i.test(normalized)
+  ) {
+    return false;
+  }
   return VERIFICATION_SCOPED_CONTROL_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
@@ -314,13 +329,14 @@ function isMissingPathError(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
 }
 
-async function isAllowedVerificationSearchPath(
+async function isAllowedCanonicalSearchPath(
   root: string,
   realRoot: string,
   path: string,
   allows: (candidate: string) => boolean,
+  normalize: (candidate: string) => string,
 ): Promise<boolean> {
-  const normalized = normalizeVerificationPath(path);
+  const normalized = normalize(path);
   if (!normalized || !allows(normalized)) return false;
   try {
     const fullPath = assertWorkspacePath(root, path);
@@ -328,7 +344,7 @@ async function isAllowedVerificationSearchPath(
     if (entry.isSymbolicLink()) return false;
     const realCandidate = await realpath(fullPath);
     if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) return false;
-    const realRel = normalizeVerificationPath(relative(realRoot, realCandidate));
+    const realRel = normalize(relative(realRoot, realCandidate).split(sep).join("/"));
     return realRel === normalized && allows(realRel);
   } catch (error) {
     if (isMissingPathError(error) || error instanceof AppError) return false;
@@ -429,18 +445,19 @@ export function createPathPolicy(
     return normalizeEvidencePath(path);
   };
   const allows = (path: string) => {
-    if (profile.kind === "investigation") return pathAllowedForAsk(path, profile.gate);
     const normalized = normalize(path);
     if (!normalized) return false;
+    if (isDeniedWorkspacePath(normalized) || isSensitivePath(normalized)) return false;
+    if (profile.kind === "investigation") return true;
     if (!isVerificationControlPath(normalized)) return true;
-    return !isSensitivePath(normalized) && allowedControlPaths?.has(normalized) === true;
+    return allowedControlPaths?.has(normalized) === true;
   };
+  const sensitiveErrorDomain = profile.kind === "investigation" ? "ask" : "verification";
   const assertDiff = (path: string) => {
     const normalized = normalize(path);
-    if (profile.kind === "investigation") assertPathAllowedForAsk(normalized, profile.gate);
-    else if (!allows(normalized)) {
+    if (!allows(normalized)) {
       throw new AppError({
-        domain: profile.kind,
+        domain: sensitiveErrorDomain,
         kind: "sensitive_path_blocked",
         message: `Blocked sensitive path "${normalized}"`,
         context: { path: normalized },
@@ -452,13 +469,23 @@ export function createPathPolicy(
   return {
     allows,
     assertDiff,
-    resolveRead: async (path) => assertContainedWorkspacePath(root, assertDiff(path)),
-    allowsSearch: (path) => {
-      if (profile.kind === "investigation") return Promise.resolve(allows(path));
-      return resolveRealRoot().then((realRoot) =>
-        isAllowedVerificationSearchPath(root, realRoot, path, allows),
-      );
+    resolveRead: async (path) => {
+      const normalized = assertDiff(path);
+      const resolved = await resolveCanonicalWorkspacePath(root, normalized);
+      if (!allows(resolved.canonicalRelativePath)) {
+        throw new AppError({
+          domain: sensitiveErrorDomain,
+          kind: "sensitive_path_blocked",
+          message: `Blocked sensitive path "${resolved.canonicalRelativePath}"`,
+          context: { path: resolved.canonicalRelativePath },
+        });
+      }
+      return resolved.canonicalPath;
     },
+    allowsSearch: (path) =>
+      resolveRealRoot().then((realRoot) =>
+        isAllowedCanonicalSearchPath(root, realRoot, path, allows, normalize),
+      ),
   };
 }
 
@@ -903,6 +930,14 @@ function buildInvestigationTools(
     return searchTruncated ? { ...coverage, searchTruncated: true } : coverage;
   };
   const spillPaths: string[] = [];
+  let jobSpillDirPromise: Promise<string> | undefined;
+  const resolveSpillScope = async (): Promise<TextSpillScope | undefined> => {
+    if (opts?.spillScope == null) return undefined;
+    if (opts.spillScope.spillDir != null) return opts.spillScope;
+    jobSpillDirPromise ??= createPrivateSpillDir();
+    const spillDir = await jobSpillDirPromise;
+    return { ...opts.spillScope, spillDir };
+  };
   const withReviewThreads = <T extends Record<string, unknown>>(
     payload: T,
     path: string,
@@ -1077,11 +1112,12 @@ function buildInvestigationTools(
         );
       };
 
+      const spillScope = await resolveSpillScope();
       const readOpts = {
         maxFileBytes: limits.maxFileBytes,
         maxResponseBytes: limits.readResponseBytes,
         window: { startLine, maxLines },
-        ...(opts?.spillScope != null ? { spillScope: opts.spillScope } : {}),
+        ...(spillScope != null ? { spillScope } : {}),
       };
 
       const respondToMissing = async () => {
@@ -1131,7 +1167,7 @@ function buildInvestigationTools(
       maxResults: v.optional(maxResultsParam, 20),
     }),
     run: async ({ query, terms, maxResults: requestedMaxResults }) => {
-      const maxResults = Math.min(requestedMaxResults, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
+      const maxResults = clampMaxResults(requestedMaxResults, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
       const { allowedPaths, fullCoverage } = getAllowedPaths();
       if (allowedPaths.length === 0) {
         return { matches: [], truncated: false, pathsSearched: 0, filesScanned: 0 };
@@ -1276,13 +1312,25 @@ function buildInvestigationTools(
       ),
       maxResults: v.optional(maxResultsParam, LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS),
     }),
-    run: async ({ name, maxResults }) => {
+    run: async ({ name, maxResults: requestedMaxResults }) => {
+      const maxResults = clampMaxResults(
+        requestedMaxResults,
+        LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS,
+      );
       await workspace.whenSymbolIndexReady?.();
       const status = workspace.getSymbolIndexStatus();
+      const candidates = workspace.lookupSymbol(name, Number.MAX_SAFE_INTEGER);
+      const allowedMatches: Array<(typeof candidates)[number]> = [];
+      for (const candidate of candidates) {
+        if (allowedMatches.length >= maxResults) break;
+        if (await policy.allowsSearch(candidate.path)) {
+          allowedMatches.push(candidate);
+        }
+      }
       return {
         name,
         available: status.available,
-        matches: workspace.lookupSymbol(name, maxResults),
+        matches: allowedMatches,
         ...(status.available ? {} : { reason: "Symbol index unavailable for this workspace." }),
         reminder: "Call readWorkspaceFile before citing any match.",
       };
@@ -1300,7 +1348,8 @@ function buildInvestigationTools(
       ),
       maxResults: v.optional(maxResultsParam, 20),
     }),
-    run: async ({ query, maxResults }) => {
+    run: async ({ query, maxResults: requestedMaxResults }) => {
+      const maxResults = clampMaxResults(requestedMaxResults, limits.searchMaxFiles);
       const { allowedPaths, fullCoverage } = getAllowedPaths();
       return workspace.findFiles({
         query,
@@ -1430,7 +1479,7 @@ function buildVerificationTools(
       "Search the pull request's repository view for literal text, matched case-sensitively. Sensitive paths and unrelated control paths are left out, while relevant .github/workflows/*.yml, .github/workflows/*.yaml, Dockerfile, and Dockerfile.* paths are included, and `filtered: true` says some matches were removed. `truncated: true` means more matches exist, so search for more specific text.",
     schema: v.object({ query: literalQueryParam, maxResults: v.optional(maxResultsParam, 20) }),
     run: async ({ query, maxResults: requested }) => {
-      const maxResults = Math.min(requested, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
+      const maxResults = clampMaxResults(requested, LOCAL_WORKSPACE_SEARCH_MAX_MATCHES);
       const { allowedPaths, filteredCount } = await getSearchPaths();
       const fullCoverage = allowedPaths.length === workspace.sortedCheckoutPaths.length;
       const result =

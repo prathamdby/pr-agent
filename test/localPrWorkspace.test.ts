@@ -18,6 +18,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -34,12 +35,17 @@ import { AppError, isAppError, serializeAppError } from "../src/errors/appError.
 import { classifyFailure } from "../src/errors/classifiedFailure.ts";
 import { retryDispositionFor } from "../src/agentWork/retryPolicy.ts";
 import { annotateExecution, initTraces, startWorkTrace } from "../src/traces/recorder.ts";
-import { workspaceCheckoutProperties } from "../src/prWorkspace/localPrWorkspace.ts";
+import {
+  cleanupStaleLocalPrWorkspaces,
+  workspaceCheckoutProperties,
+} from "../src/prWorkspace/localPrWorkspace.ts";
 import { runGitProcess } from "../src/prWorkspace/gitProcess.ts";
 import {
   assertObjectStoreWithinCap,
   enforceObjectStoreByteCap,
   objectStoreAllocatedBytes as scanObjectStoreAllocatedBytes,
+  READONLY_WORKSPACE_ROOT_PREFIX,
+  sweepStaleOwnedWorkspaces,
 } from "../src/prWorkspace/workspaceResource.ts";
 import {
   clearBasePolicySnapshotCache,
@@ -674,7 +680,7 @@ describe("local PR workspace", () => {
     }
   });
 
-  it("refuses the sparse fallback when a changed path cannot be encoded", async () => {
+  it("rejects unrepresentable changed paths before fetching instead of attempting full or sparse fallback", async () => {
     const fixture = await getLargeBlobPrFixture({
       payloadBytes: 16 * 1024 * 1024,
       largeInBase: true,
@@ -706,14 +712,13 @@ describe("local PR workspace", () => {
         }),
       ),
     );
-    expect(error.code).toBe("pr_workspace.fetch_too_large");
+    expect(error.code).toBe("pr_workspace.path_traversal");
     const telemetry = workspaceCheckoutTelemetryFromError(error);
     expect(telemetry).toMatchObject({
       mode: "full",
       fallbackReason: null,
-      fetchAttempts: [{ checkoutMode: "full", outcome: "failed" }],
+      fetchAttempts: [],
     });
-    expect(telemetry?.fetchAttempts).toHaveLength(1);
     fetchProof.unrepresentableSparseFallbackRefused = {
       errorCode: error.code,
       telemetry,
@@ -882,106 +887,104 @@ describe("local PR workspace", () => {
     }
   });
 
-  it("falls back to a full checkout when a changed path cannot be encoded as a sparse pattern", async () => {
+  it("rejects PR changed filenames containing newline or trailing CR instead of falling back to full checkout", async () => {
     const unrepresentableNames = ["line\nbreak", "trail\r"];
-    const unrepresentableProof: {
-      readonly name: string;
-      readonly checkoutPaths: readonly string[];
-    }[] = [];
-    fetchProof.unrepresentableSparseFallback = unrepresentableProof;
     for (const hostileName of unrepresentableNames) {
-      const root = await mkdtemp(join(tmpdir(), "workspace-unrepresentable-"));
-      const repo = join(root, "repo");
-      const remote = join(root, "remote.git");
-      try {
-        await git(root, ["init", repo]);
-        await git(repo, ["config", "user.email", "test@example.com"]);
-        await git(repo, ["config", "user.name", "Test"]);
-        await writeFile(join(repo, "support.txt"), "helper\n");
-        await writeFile(join(repo, "src.txt"), "one\n");
-        await git(repo, ["add", "-A"]);
-        await git(repo, ["commit", "-m", "base"]);
+      const prFiles: ListPullRequestFilesResult = {
+        files: [
+          {
+            filename: hostileName,
+            status: "added",
+            additions: 1,
+            deletions: 0,
+            changes: 1,
+          },
+          {
+            filename: "src.txt",
+            status: "modified",
+            additions: 1,
+            deletions: 0,
+            changes: 1,
+          },
+        ],
+        truncated: false,
+        omittedCountLowerBound: 0,
+        totalChanges: 2,
+      };
+      const error = appErrorOf(
+        await rejectionOf(
+          prepareLocalPrWorkspace({
+            owner: "owner",
+            repo: "repo",
+            prNumber: 1,
+            headSha: "a".repeat(40),
+            installationToken: "unused",
+            prFiles,
+            repositorySizeKb: LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB + 1,
+          }),
+        ),
+      );
+      expect(error.code).toBe("pr_workspace.path_traversal");
+    }
+  });
 
-        await writeFile(join(repo, hostileName), "hostile\n");
-        await writeFile(join(repo, "src.txt"), "one\ntwo\n");
-        await git(repo, ["add", "-A"]);
-        await git(repo, ["commit", "-m", "head"]);
-        const headSha = await git(repo, ["rev-parse", "HEAD"]);
+  it("enforces uncompressed worktree byte and file count caps alongside object store cap", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-worktree-caps-"));
+    const repo = join(root, "repo");
+    const remote = join(root, "remote.git");
+    try {
+      await git(root, ["init", repo]);
+      await git(repo, ["config", "user.email", "test@example.com"]);
+      await git(repo, ["config", "user.name", "Test"]);
+      await writeFile(join(repo, "a.txt"), "A".repeat(4_096));
+      await writeFile(join(repo, "b.txt"), "B".repeat(4_096));
+      await writeFile(join(repo, "c.txt"), "C".repeat(4_096));
+      await git(repo, ["add", "-A"]);
+      await git(repo, ["commit", "-m", "init"]);
+      const headSha = await git(repo, ["rev-parse", "HEAD"]);
+      await git(root, ["init", "--bare", remote]);
+      await git(repo, ["push", remote, "HEAD:refs/pull/1/head"]);
 
-        await git(root, ["init", "--bare", remote]);
-        await git(remote, ["config", "uploadpack.allowFilter", "true"]);
-        await git(remote, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        await git(repo, ["remote", "add", "origin", remote]);
-        await git(repo, ["push", "origin", "HEAD:refs/pull/1/head"]);
+      const prFiles: ListPullRequestFilesResult = {
+        files: [{ filename: "a.txt", status: "added", additions: 1, deletions: 0, changes: 1 }],
+        truncated: false,
+        omittedCountLowerBound: 0,
+        totalChanges: 1,
+      };
 
-        const prFiles: ListPullRequestFilesResult = {
-          files: [
-            {
-              filename: hostileName,
-              status: "added",
-              additions: 1,
-              deletions: 0,
-              changes: 1,
-            },
-            {
-              filename: "src.txt",
-              status: "modified",
-              additions: 1,
-              deletions: 0,
-              changes: 1,
-            },
-          ],
-          truncated: false,
-          omittedCountLowerBound: 0,
-          totalChanges: 2,
-        };
-        const workspace = await prepareLocalPrWorkspace({
-          owner: "owner",
-          repo: "repo",
-          prNumber: 1,
-          headSha,
-          installationToken: "unused",
-          prFiles,
-          repositorySizeKb: LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB + 1,
-          remoteUrlOverride: remote,
-        });
-        try {
-          expect(workspace.checkoutTelemetry).toMatchObject({
-            mode: "full_fallback",
-            fallbackReason: "unrepresentable_path",
-            fetchAttempts: [{ checkoutMode: "full", outcome: "succeeded" }],
-          });
-          expect(workspace.checkoutTelemetry.fetchAttempts).toHaveLength(1);
-          expect(workspace.reader.checkoutMode).toBe("full");
-          expect(workspace.reader.checkoutPaths.has(hostileName)).toBe(true);
-          expect(workspace.reader.checkoutPaths.has("support.txt")).toBe(true);
-          const partialCloneFilter = await git(root, [
-            "--git-dir",
-            workspace.privateGitDir,
-            "config",
-            "--get",
-            "remote.origin.partialclonefilter",
-          ]).catch(() => "");
-          expect(partialCloneFilter).toBe("");
-          expect(
-            workspaceCheckoutProperties({
-              telemetry: workspace.checkoutTelemetry,
-              reused: false,
-            }),
-          ).toMatchObject({
-            workspace_checkout_mode: "full_fallback",
-            workspace_fallback_reason: "unrepresentable_path",
-          });
-          unrepresentableProof.push({
-            name: hostileName,
-            checkoutPaths: [...workspace.reader.checkoutPaths].toSorted(),
-          });
-        } finally {
-          await workspace.cleanup();
-        }
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
+      const byteErr = appErrorOf(
+        await rejectionOf(
+          prepareLocalPrWorkspace({
+            owner: "owner",
+            repo: "repo",
+            prNumber: 1,
+            headSha,
+            installationToken: "unused",
+            prFiles,
+            remoteUrlOverride: remote,
+            maxWorktreeBytes: 2_048,
+          }),
+        ),
+      );
+      expect(byteErr.code).toBe("pr_workspace.fetch_too_large");
+
+      const fileErr = appErrorOf(
+        await rejectionOf(
+          prepareLocalPrWorkspace({
+            owner: "owner",
+            repo: "repo",
+            prNumber: 1,
+            headSha,
+            installationToken: "unused",
+            prFiles,
+            remoteUrlOverride: remote,
+            maxWorktreeFiles: 2,
+          }),
+        ),
+      );
+      expect(fileErr.code).toBe("pr_workspace.fetch_too_large");
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -2464,7 +2467,7 @@ describe("workspace git fetch over HTTP", () => {
     const sharedBody = "s".repeat(9_000);
     const duplicateBody = "same-blob\n";
     const counts: number[] = [];
-    for (const ruleCount of [10, 18]) {
+    for (const ruleCount of [10, 15]) {
       const root = await mkdtemp(join(tmpdir(), `workspace-policy-http-${ruleCount}-`));
       const repo = join(root, "repo");
       const remote = join(root, "remote.git");
@@ -2554,6 +2557,51 @@ describe("workspace git fetch over HTTP", () => {
     expect(counts).toHaveLength(2);
     expect(counts[0]).toBe(counts[1]);
     expect(counts[0]).toBeLessThanOrEqual(4);
+  });
+
+  it("enforces MAX_REPO_POLICY_FILES before prefetching .pr-agent/*.mdc blobs", async () => {
+    const baseSha = "b".repeat(40);
+    const totalRules = 25;
+    const lsTreeRecords = Array.from({ length: totalRules }, (_, i) => {
+      const idx = String(i).padStart(2, "0");
+      const oid = idx.padEnd(40, "a");
+      return `100644 blob ${oid}\t.pr-agent/rule-${idx}.mdc`;
+    });
+    const prefetchedOids: string[] = [];
+    const snapshot = await readBasePolicySnapshot({
+      baseSha,
+      timeoutMs: 5_000,
+      git: async (args, _timeoutMs, io) => {
+        if (args.includes("fetch") && args.includes("--stdin")) {
+          prefetchedOids.push(
+            ...(typeof io?.stdin === "string" ? io.stdin.trim().split("\n").filter(Boolean) : []),
+          );
+          return { stdout: "" };
+        }
+        if (args.includes("fetch")) return { stdout: "" };
+        if (args[0] === "ls-tree") return { stdout: `${lsTreeRecords.join("\0")}\0` };
+        if (args[0] === "cat-file" && args[1]?.startsWith("--batch-check")) {
+          const lines = (typeof io?.stdin === "string" ? io.stdin.trim().split("\n") : [])
+            .filter(Boolean)
+            .map((oid) => `${oid} blob 4`);
+          return { stdout: `${lines.join("\n")}\n` };
+        }
+        if (args[0] === "cat-file" && args[1] === "--batch") {
+          const chunks = (typeof io?.stdin === "string" ? io.stdin.trim().split("\n") : [])
+            .filter(Boolean)
+            .map((oid) => Buffer.from(`${oid} blob 4\nrule\n`, "utf8"));
+          const buf = Buffer.concat(chunks);
+          return { stdout: buf.toString("utf8"), stdoutBuffer: buf };
+        }
+        throw new Error(`unexpected git call: ${args.join(" ")}`);
+      },
+    });
+    expect(snapshot.kind).toBe("ok");
+    if (snapshot.kind !== "ok") return;
+    expect(prefetchedOids).toHaveLength(20);
+    expect(snapshot.files).toHaveLength(20);
+    expect(snapshot.drops).toHaveLength(5);
+    expect(snapshot.drops.every((d) => d.reason === "over_cap")).toBe(true);
   });
 });
 
@@ -2860,6 +2908,42 @@ describe("workspace git process ownership", () => {
     }
   });
 
+  it("sweeps stale workspace roots when PID is reused with a different start-time or UID and leaves unowned /tmp files untouched", async () => {
+    const staleRoot = await mkdtemp(join(tmpdir(), READONLY_WORKSPACE_ROOT_PREFIX));
+    const unownedSpill = join(tmpdir(), `pr-agent-read-spill-other-job-${Date.now()}.txt`);
+    const stale = new Date(Date.now() - 4 * 3_600_000);
+    try {
+      await writeFile(
+        join(staleRoot, ".pr-agent-workspace-owner.json"),
+        JSON.stringify({
+          pid: process.pid,
+          heartbeatAtMs: stale.getTime(),
+          uid: typeof process.getuid === "function" ? process.getuid() : 1000,
+          startTimeTicks: "1",
+        }),
+      );
+      await utimes(staleRoot, stale, stale);
+      await writeFile(unownedSpill, "other job spill", "utf8");
+      await utimes(unownedSpill, stale, stale);
+
+      await sweepStaleOwnedWorkspaces({
+        nowMs: Date.now(),
+        isPidAlive: () => true,
+        readProcessIdentity: async () => ({
+          uid: typeof process.getuid === "function" ? process.getuid() : 1000,
+          startTimeTicks: "99999999",
+        }),
+      });
+      await expect(stat(staleRoot)).rejects.toMatchObject({ code: "ENOENT" });
+
+      await cleanupStaleLocalPrWorkspaces({ staleAgeSeconds: 1 });
+      expect((await stat(unownedSpill)).isFile()).toBe(true);
+    } finally {
+      await rm(staleRoot, { recursive: true, force: true }).catch(() => undefined);
+      await rm(unownedSpill, { force: true }).catch(() => undefined);
+    }
+  });
+
   it("settles exactly once when the deadline races process exit", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-race-"));
     try {
@@ -2942,7 +3026,8 @@ describe("workspace git process ownership", () => {
         timeoutMs: 5_000,
       });
       expect(result.stdout).not.toContain("alias.fixture");
-      expect(result.stdout).not.toContain("diff.external");
+      expect(result.stdout).not.toContain("/bin/false");
+      expect(result.stdout).toContain("diff.external=\n");
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;

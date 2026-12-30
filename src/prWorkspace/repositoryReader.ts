@@ -1,11 +1,10 @@
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
-import { devNull } from "node:os";
 import { relative, resolve, sep } from "node:path";
 import {
   readBudgetedWorkspaceTextFile,
   refuseWorkspaceTextFileRead,
 } from "../agent/tools/readWorkspaceTextFile.ts";
 import { AppError, isAppError } from "../errors/appError.ts";
+import type { GitSandboxMode } from "../security/contracts.ts";
 import { redactOutboundSecrets } from "../security/redact.ts";
 import {
   LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
@@ -17,11 +16,18 @@ import {
   LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_RESULTS,
 } from "../settings/index.ts";
 import {
-  runGitProcess,
-  type GitObjectStoreByteLimit,
-  type GitProcessResult,
-} from "./gitProcess.ts";
+  execHardenedGitProcess,
+  parseGitSandboxMode,
+  POST_FETCH_READ_GIT_OPERATIONS,
+  type WorkspaceGitTestTransport,
+} from "./gitGateway.ts";
+import type { GitObjectStoreByteLimit, GitProcessResult } from "./gitProcess.ts";
 import type { CachedPrDiffIndex } from "./reviewDiffIndex.ts";
+import {
+  openCanonicalWorkspaceFile,
+  readFromPinnedHandle,
+  resolveCanonicalWorkspacePath,
+} from "./workspaceVfs.ts";
 import {
   createWorkspaceSearch,
   querySymbolIndex,
@@ -191,6 +197,8 @@ export type WorkspaceGitOptions = {
   checkoutMode?: LocalPrWorkspaceCheckoutMode;
   objectStoreByteLimit?: GitObjectStoreByteLimit;
   redactSecrets?: readonly string[];
+  sandboxMode?: GitSandboxMode;
+  testTransport?: WorkspaceGitTestTransport;
 };
 
 export type WorkspaceGitDiagnostics = {
@@ -230,29 +238,6 @@ const GIT_AUTH_RE =
 const GIT_MISSING_REF_RE =
   /couldn't find remote ref|no such remote ref|fatal: invalid refspec|not our ref|unadvertised object/i;
 const CREDENTIAL_URL_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi;
-const INHERITED_ENV = [
-  "PATH",
-  "HOME",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
-  "USER",
-  "LOGNAME",
-  "LANG",
-  "SYSTEMROOT",
-  "GIT_EXEC_PATH",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR",
-  "CURL_CA_BUNDLE",
-  "GIT_SSL_CAINFO",
-  "GIT_SSL_CAPATH",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-] as const;
 
 export function buildCheckoutCoverage(workspace: {
   readonly checkoutMode: LocalPrWorkspaceCheckoutMode;
@@ -293,27 +278,13 @@ export async function assertContainedWorkspacePath(
   requestedPath: string,
 ): Promise<string> {
   const fullPath = assertWorkspacePath(root, requestedPath);
-  const entry = await lstat(fullPath).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+  try {
+    await resolveCanonicalWorkspacePath(root, requestedPath, { enforcePolicy: false });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return fullPath;
+    }
     throw error;
-  });
-  if (entry == null) return fullPath;
-  if (entry.isSymbolicLink()) {
-    throw new AppError({
-      domain: "pr_workspace",
-      kind: "symlink_escape",
-      message: `Symlink escape blocked: ${requestedPath}`,
-      context: { path: requestedPath },
-    });
-  }
-  const [realRoot, realCandidate] = await Promise.all([realpath(root), realpath(fullPath)]);
-  if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + sep)) {
-    throw new AppError({
-      domain: "pr_workspace",
-      kind: "symlink_escape",
-      message: `Symlink escape blocked: ${requestedPath}`,
-      context: { path: requestedPath },
-    });
   }
   return fullPath;
 }
@@ -425,47 +396,62 @@ function workspaceGitFailure(
   return new AppError({ domain: "pr_workspace", kind: "git_failed", message, context });
 }
 
-function startWorkspaceGit(args: readonly string[], opts: WorkspaceGitOptions) {
-  const env: NodeJS.ProcessEnv = {};
-  for (const name of INHERITED_ENV) {
-    if (process.env[name] !== undefined) env[name] = process.env[name];
-  }
+function startWorkspaceGit(
+  args: readonly string[],
+  opts: WorkspaceGitOptions,
+): Promise<GitProcessResult> {
   const op = workspaceGitOperation(args);
-  return runGitProcess(["-c", "core.hooksPath=/dev/null", ...args], {
-    cwd: opts.processCwd ?? opts.cwd,
-    env: {
-      ...env,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: devNull,
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_LFS_SKIP_SMUDGE: "1",
-      LC_ALL: "C",
-      ...(SPARSE_READ_BYTE_LIMIT_OPS.has(op) && opts.checkoutMode === "full"
-        ? { GIT_NO_LAZY_FETCH: "1" }
-        : {}),
-      ...(opts.gitDir ? { GIT_DIR: opts.gitDir } : {}),
-      ...(opts.workTree ? { GIT_WORK_TREE: opts.workTree } : {}),
-      ...(opts.askpass ? { GIT_ASKPASS: opts.askpass, GIT_TOKEN_FILE: opts.tokenFile ?? "" } : {}),
-      ...opts.extraEnv,
-    },
+  const noLazyFetch = POST_FETCH_READ_GIT_OPERATIONS.has(op);
+  const isRemoteTransfer = op === "fetch" || op === "checkout";
+  const cwd = opts.processCwd ?? opts.cwd;
+  const isReadOnlyOp = noLazyFetch;
+  const readOnlyPaths: string[] = [];
+  const writablePaths: string[] = [];
+  if (isReadOnlyOp) {
+    readOnlyPaths.push(cwd);
+    if (opts.gitDir) readOnlyPaths.push(opts.gitDir);
+    if (opts.workTree) readOnlyPaths.push(opts.workTree);
+  } else {
+    writablePaths.push(cwd);
+    if (opts.gitDir) writablePaths.push(opts.gitDir);
+    if (opts.workTree) writablePaths.push(opts.workTree);
+    if (opts.askpass) readOnlyPaths.push(opts.askpass);
+    if (opts.tokenFile) readOnlyPaths.push(opts.tokenFile);
+  }
+  return execHardenedGitProcess({
+    args,
+    cwd,
+    baseEnv: process.env,
+    extraEnv: opts.extraEnv,
+    noLazyFetch,
+    gitDir: opts.gitDir,
+    workTree: opts.workTree,
+    askpass: opts.askpass,
+    tokenFile: opts.tokenFile,
+    stdin: opts.stdin,
     timeoutMs: opts.timeoutMs,
     maxBufferBytes: opts.maxBufferBytes ?? LOCAL_WORKSPACE_GIT_MAX_BUFFER_BYTES,
-    stdin: opts.stdin,
     objectStoreByteLimit: requiresObjectStoreByteLimit(op, opts.checkoutMode)
       ? opts.objectStoreByteLimit
       : undefined,
-  });
+    sandboxMode: opts.sandboxMode ?? parseGitSandboxMode(process.env.GIT_SANDBOX_MODE),
+    readOnlyPaths,
+    writablePaths,
+    testTransport: isRemoteTransfer ? opts.testTransport : undefined,
+  }).then(({ result }) => result);
 }
 
 function isCleanExit(result: GitProcessResult): boolean {
   return (
     result.exitCode === 0 &&
     !result.timedOut &&
+    !result.aborted &&
     !result.outputLimited &&
     !result.byteLimitExceeded &&
     result.objectStoreMonitorErrorCode == null &&
     result.spawnErrorCode == null &&
-    result.cleanup !== "failed"
+    result.cleanup !== "failed" &&
+    result.cleanup !== "still_alive"
   );
 }
 
@@ -623,9 +609,11 @@ export async function gitGrepWorkspace(
     } else if (
       result.outputLimited &&
       !result.timedOut &&
+      !result.aborted &&
       !result.byteLimitExceeded &&
       result.objectStoreMonitorErrorCode == null &&
       result.cleanup !== "failed" &&
+      result.cleanup !== "still_alive" &&
       !result.stderrLimited
     ) {
       appendGitGrepMatches(matches, result.stdout.toString("utf8"));
@@ -651,12 +639,19 @@ export async function readRepositorySource(
   path: string,
   maxFileBytes: number,
 ): Promise<string | null> {
-  const safePath = await assertContainedWorkspacePath(root, path);
-  const info = await stat(safePath).catch(() => null);
-  if (!info?.isFile() || info.size > maxFileBytes) return null;
-  const buf = await readFile(safePath).catch(() => null);
-  if (!buf || buf.subarray(0, Math.min(buf.length, 8192)).includes(0)) return null;
-  return buf.toString("utf8");
+  const opened = await openCanonicalWorkspaceFile({
+    rootDir: root,
+    relativePath: path,
+  });
+  if (opened === null) return null;
+  try {
+    if (!opened.stat.isFile() || opened.stat.size > maxFileBytes) return null;
+    const { buffer, truncated } = await readFromPinnedHandle(opened.handle, maxFileBytes);
+    if (truncated || buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) return null;
+    return buffer.toString("utf8");
+  } finally {
+    await opened.handle.close().catch(() => undefined);
+  }
 }
 
 function filesystemReader(
@@ -863,11 +858,13 @@ export function createWritableRepositoryReader(
       const res = await startWorkspaceGit(["diff", "--no-index", "--", "/dev/null", rel], opts);
       if (
         res.timedOut ||
+        res.aborted ||
         res.outputLimited ||
         res.byteLimitExceeded ||
         res.objectStoreMonitorErrorCode != null ||
         res.spawnErrorCode != null ||
         res.cleanup === "failed" ||
+        res.cleanup === "still_alive" ||
         (res.exitCode !== 0 && res.exitCode !== 1)
       ) {
         throw workspaceGitFailure(res, "diff", opts);

@@ -655,7 +655,7 @@ describe("buildChangedFileSeed", () => {
     try {
       const read = createGovernedReviewEvidenceReader(reader, SEED_HEAD);
       const leaked = await read({ path: ".env", startLine: 1, endLine: 5, headSha: SEED_HEAD });
-      expect(leaked?.content).toContain("seed-secret-do-not-leak");
+      expect(leaked).toBeNull();
       const seed = await buildChangedFileSeed({
         reader,
         headSha: SEED_HEAD,

@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -11,25 +10,38 @@ import {
   MAX_REPO_POLICY_FILES,
   MAX_REPO_POLICY_INSTRUCTION_CHARS,
 } from "../src/settings/reviewConstants.ts";
-import { renderProposedPolicyChanges } from "../src/review/repoPolicy.ts";
 import {
   candidatePolicyPairs,
   loadRepoPolicy,
   renderPolicySuggestionForDismissed,
+  renderProposedPolicyChanges,
   renderRepoPolicyBlock,
   ruleConsidersFile,
+  type RepoPolicyCandidate,
   type RepoPolicyResult,
   type RepoPolicyRule,
 } from "../src/review/repoPolicy.ts";
 
-async function policyFixture(files: Record<string, string>): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "repo-policy-mdc-"));
-  const dir = join(root, ".pr-agent");
-  await mkdir(dir);
-  for (const [name, content] of Object.entries(files)) {
-    await writeFile(join(dir, name), content, "utf8");
-  }
-  return root;
+function policyCandidates(files: Record<string, string>): RepoPolicyCandidate[] {
+  return Object.entries(files).map(([name, body]) => ({
+    path: name.includes("/") ? name : `.pr-agent/${name}`,
+    body,
+  }));
+}
+
+async function readRepoPolicySnapshotCandidates(rootDir: string): Promise<RepoPolicyCandidate[]> {
+  const dir = join(rootDir, ".pr-agent");
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".mdc") && !entry.name.startsWith("."))
+    .map((entry) => entry.name)
+    .toSorted();
+  return Promise.all(
+    files.map(async (name) => ({
+      path: `.pr-agent/${name}`,
+      body: await readFile(join(dir, name), "utf8"),
+    })),
+  );
 }
 
 function policyBodyIsComplete(body: string): boolean {
@@ -83,29 +95,27 @@ function trackedRepoFiles(): string[] {
 }
 
 describe("loadRepoPolicy", () => {
-  it("returns absent when .pr-agent directory is missing", async () => {
-    const root = await mkdtemp(join(tmpdir(), "repo-policy-absent-"));
-    await expect(loadRepoPolicy(root, MAX_REPO_POLICY_BYTES)).resolves.toEqual({
+  it("returns absent when no candidates are present", async () => {
+    await expect(loadRepoPolicy([], MAX_REPO_POLICY_BYTES)).resolves.toEqual({
       kind: "absent",
       drops: [],
     });
   });
 
   it("returns absent when .pr-agent has no .mdc files", async () => {
-    const root = await mkdtemp(join(tmpdir(), "repo-policy-empty-"));
-    await mkdir(join(root, ".pr-agent"));
-    await writeFile(join(root, ".pr-agent", "readme.txt"), "ignore", "utf8");
-    await expect(loadRepoPolicy(root, MAX_REPO_POLICY_BYTES)).resolves.toEqual({
+    await expect(
+      loadRepoPolicy([{ path: ".pr-agent/readme.txt", body: "ignore" }], MAX_REPO_POLICY_BYTES),
+    ).resolves.toEqual({
       kind: "absent",
       drops: [],
     });
   });
 
   it("loads a .mdc with no frontmatter as always-apply", async () => {
-    const root = await policyFixture({
-      "security.mdc": "Double-check auth on all new endpoints.",
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+    const result = await loadRepoPolicy(
+      policyCandidates({ "security.mdc": "Double-check auth on all new endpoints." }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
@@ -119,8 +129,9 @@ describe("loadRepoPolicy", () => {
   });
 
   it("parses globs and alwaysApply frontmatter", async () => {
-    const root = await policyFixture({
-      "auth.mdc": `---
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "auth.mdc": `---
 globs:
   - "src/auth/**"
 alwaysApply: false
@@ -128,8 +139,9 @@ alwaysApply: false
 
 Treat missing session checks as P1.
 `,
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules[0]).toMatchObject({
@@ -140,16 +152,18 @@ Treat missing session checks as P1.
   });
 
   it("parses a scalar string globs value into a single-element array", async () => {
-    const root = await policyFixture({
-      "utils.mdc": `---
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "utils.mdc": `---
 globs: "src/utils/**"
 alwaysApply: false
 ---
 
 Check for side effects.
 `,
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules[0]?.globs).toEqual(["src/utils/**"]);
@@ -157,15 +171,17 @@ Check for side effects.
   });
 
   it("defaults to alwaysApply=true when frontmatter has neither globs nor alwaysApply", async () => {
-    const root = await policyFixture({
-      "custom.mdc": `---
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "custom.mdc": `---
 description: team convention
 ---
 
 Always enforce this rule.
 `,
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules[0]?.alwaysApply).toBe(true);
@@ -173,11 +189,13 @@ Always enforce this rule.
   });
 
   it("skips .mdc file with unclosed frontmatter and loads remaining rules", async () => {
-    const root = await policyFixture({
-      "broken.mdc": '---\nglobs:\n  - "**"\nNo closing fence here.',
-      "valid.mdc": "This rule applies always.",
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "broken.mdc": '---\nglobs:\n  - "**"\nNo closing fence here.',
+        "valid.mdc": "This rule applies always.",
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
@@ -185,11 +203,13 @@ Always enforce this rule.
   });
 
   it("returns invalid when .mdc files exist but all have empty bodies", async () => {
-    const root = await policyFixture({
-      "empty.mdc": "   \n  ",
-      "also-empty.mdc": '---\nglobs: "**"\n---\n\n   ',
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "empty.mdc": "   \n  ",
+        "also-empty.mdc": '---\nglobs: "**"\n---\n\n   ',
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result).toEqual({
       kind: "invalid",
       reason: "no usable .mdc rules",
@@ -201,11 +221,13 @@ Always enforce this rule.
   });
 
   it("skips individual .mdc files exceeding per-file size cap", async () => {
-    const root = await policyFixture({
-      "big.mdc": "X".repeat(MAX_REPO_POLICY_FILE_BYTES + 1),
-      "small.mdc": "Valid rule body.",
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "big.mdc": "X".repeat(MAX_REPO_POLICY_FILE_BYTES + 1),
+        "small.mdc": "Valid rule body.",
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
@@ -214,11 +236,13 @@ Always enforce this rule.
   });
 
   it("skips files that would exceed the aggregate byte cap", async () => {
-    const root = await policyFixture({
-      "a.mdc": "A".repeat(30),
-      "b.mdc": "B".repeat(30),
-    });
-    const result = await loadRepoPolicy(root, 50);
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "a.mdc": "A".repeat(30),
+        "b.mdc": "B".repeat(30),
+      }),
+      50,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(1);
@@ -231,38 +255,36 @@ Always enforce this rule.
     for (let index = 0; index <= MAX_REPO_POLICY_FILES; index += 1) {
       files[`a${String(index).padStart(2, "0")}.mdc`] = "Valid rule body.";
     }
-    const root = await policyFixture(files);
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+    const result = await loadRepoPolicy(policyCandidates(files), MAX_REPO_POLICY_BYTES);
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules).toHaveLength(MAX_REPO_POLICY_FILES);
     expect(result.drops).toEqual([{ filename: "a20.mdc", reason: "file-skipped" }]);
   });
 
-  it("returns invalid when .pr-agent exists but is not a directory", async () => {
-    const root = await mkdtemp(join(tmpdir(), "repo-policy-notdir-"));
-    await writeFile(join(root, ".pr-agent"), "not a directory", "utf8");
-    await expect(loadRepoPolicy(root, MAX_REPO_POLICY_BYTES)).resolves.toEqual({
-      kind: "invalid",
-      reason: "not a directory",
-      drops: [],
-    });
-  });
-
-  it("ignores legacy .pr-agent.yml at checkout root", async () => {
-    const root = await mkdtemp(join(tmpdir(), "repo-policy-yaml-ignored-"));
-    await writeFile(join(root, ".pr-agent.yml"), "version: 1\ntone: ignored\n", "utf8");
-    await expect(loadRepoPolicy(root, MAX_REPO_POLICY_BYTES)).resolves.toEqual({
+  it("ignores non-allowlisted paths including legacy .pr-agent.yml and nested rules", async () => {
+    await expect(
+      loadRepoPolicy(
+        [
+          { path: ".pr-agent.yml", body: "version: 1\ntone: ignored\n" },
+          { path: ".pr-agent/nested/rule.mdc", body: "Nested rule." },
+          { path: ".pr-agent/.hidden.mdc", body: "Hidden rule." },
+        ],
+        MAX_REPO_POLICY_BYTES,
+      ),
+    ).resolves.toEqual({
       kind: "absent",
       drops: [],
     });
   });
 
   it("records a body cut without dropping the loaded prefix", async () => {
-    const root = await policyFixture({
-      "long.mdc": "A".repeat(MAX_REPO_POLICY_INSTRUCTION_CHARS + 40),
-    });
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "long.mdc": "A".repeat(MAX_REPO_POLICY_INSTRUCTION_CHARS + 40),
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     expect(result.policy.rules[0]?.body).toHaveLength(MAX_REPO_POLICY_INSTRUCTION_CHARS);
@@ -270,7 +292,8 @@ Always enforce this rule.
   });
 
   it("loads this repository without cutting a policy body", async () => {
-    const result = await loadRepoPolicy(process.cwd(), MAX_REPO_POLICY_BYTES);
+    const candidates = await readRepoPolicySnapshotCandidates(process.cwd());
+    const result = await loadRepoPolicy(candidates, MAX_REPO_POLICY_BYTES);
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
     const drops = result.drops ?? [];
@@ -285,9 +308,11 @@ Always enforce this rule.
       expect(rule.globs.filter((glob) => !globMatchesTrackedFile(glob, trackedFiles))).toEqual([]);
     }
   });
+
   it("parses multiline flow-sequence globs with comments and a trailing comma", async () => {
-    const root = await policyFixture({
-      "flow.mdc": `---
+    const result = await loadRepoPolicy(
+      policyCandidates({
+        "flow.mdc": `---
 globs: [
   "src/auth/**", # authentication files
   'src/session/**',
@@ -297,9 +322,9 @@ alwaysApply: false
 
 Check session boundaries.
 `,
-    });
-
-    const result = await loadRepoPolicy(root, MAX_REPO_POLICY_BYTES);
+      }),
+      MAX_REPO_POLICY_BYTES,
+    );
 
     expect(result.kind).toBe("ok");
     if (result.kind !== "ok") return;
@@ -311,17 +336,20 @@ Check session boundaries.
   });
 
   it("rejects a mapping instead of a string or string array for globs", async () => {
-    const root = await policyFixture({
-      "mapping.mdc": `---
+    await expect(
+      loadRepoPolicy(
+        policyCandidates({
+          "mapping.mdc": `---
 globs: { pattern: "src/**" }
 alwaysApply: false
 ---
 
 Check paths.
 `,
-    });
-
-    await expect(loadRepoPolicy(root, MAX_REPO_POLICY_BYTES)).resolves.toEqual({
+        }),
+        MAX_REPO_POLICY_BYTES,
+      ),
+    ).resolves.toEqual({
       kind: "invalid",
       reason: "no usable .mdc rules",
       drops: [{ filename: "mapping.mdc", reason: "file-skipped" }],
