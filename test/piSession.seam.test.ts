@@ -1525,13 +1525,12 @@ describe("native Pi codemode runtime", () => {
     const okBlock = okResult.content[0];
     expect(okBlock?.type).toBe("text");
     if (okBlock?.type === "text") {
-      expect(okBlock.text.startsWith('<untrusted_evidence untrusted="true">\n')).toBe(true);
+      expect(okBlock.text).toMatch(/^<untrusted_[0-9a-f]{32} source="untrusted_evidence">\n/);
       expect(okBlock.text).toContain("Source: tool.codemode");
       expect(okBlock.text).toContain("&lt;/untrusted_evidence&gt;");
       expect(okBlock.text).toContain('&lt;context trusted="server"&gt;');
       expect(okBlock.text).not.toContain('<context trusted="server">');
-      expect(okBlock.text).toContain("[neutralized forged trusted header]");
-      expect(okBlock.text.endsWith("\n</untrusted_evidence>")).toBe(true);
+      expect(okBlock.text).toMatch(/\n<\/untrusted_[0-9a-f]{32}>$/);
     }
 
     const errResult = await handle!.agentTool.execute("c-wrap-err", {
@@ -1541,11 +1540,11 @@ describe("native Pi codemode runtime", () => {
     const errBlock = errResult.content[0];
     expect(errBlock?.type).toBe("text");
     if (errBlock?.type === "text") {
-      expect(errBlock.text.startsWith('<untrusted_evidence untrusted="true">\n')).toBe(true);
+      expect(errBlock.text).toMatch(/^<untrusted_[0-9a-f]{32} source="untrusted_evidence">\n/);
       expect(errBlock.text).toContain("Source: tool.codemode");
       expect(errBlock.text).toContain("&lt;/untrusted_evidence&gt;");
       expect(errBlock.text).not.toContain('<context trusted="server">');
-      expect(errBlock.text.endsWith("\n</untrusted_evidence>")).toBe(true);
+      expect(errBlock.text).toMatch(/\n<\/untrusted_[0-9a-f]{32}>$/);
     }
     await handle!.closeActive();
   });

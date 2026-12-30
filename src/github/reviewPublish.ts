@@ -176,11 +176,25 @@ export async function dismissPullRequestReview(
   });
 }
 
-export type IssueCommentRef = { id: number; url: string };
-export type IssueCommentWithBody = IssueCommentRef & { readonly body: string };
+export type IssueCommentRef = { id: number; url: string; authorId?: number };
+export type IssueCommentWithBody = IssueCommentRef & {
+  readonly body: string;
+  readonly authorId: number;
+};
 export type ResolvedSummaryCommentRef = IssueCommentWithBody & {
   source: "hint" | "scan";
 };
+
+function hasValidBotUserId(botUserId: number | null | undefined): botUserId is number {
+  return typeof botUserId === "number" && Number.isSafeInteger(botUserId) && botUserId > 0;
+}
+
+function isVerifiedBotCommentAuthor(
+  user: { readonly id?: number | null } | null | undefined,
+  botUserId: number | null | undefined,
+): botUserId is number {
+  return hasValidBotUserId(botUserId) && user?.id === botUserId;
+}
 
 export async function getIssueCommentIfSentinel(
   token: string,
@@ -189,7 +203,9 @@ export async function getIssueCommentIfSentinel(
   commentId: number,
   sentinel: string,
   expiresAtTs?: number,
+  botUserId?: number,
 ): Promise<IssueCommentWithBody | null> {
+  if (!hasValidBotUserId(botUserId)) return null;
   const octokit = installationOctokit(token, expiresAtTs);
   try {
     const { data } = await octokit.rest.issues.getComment({
@@ -197,9 +213,10 @@ export async function getIssueCommentIfSentinel(
       repo,
       comment_id: commentId,
     });
+    if (!isVerifiedBotCommentAuthor(data.user, botUserId)) return null;
     const body = data.body ?? "";
     if (!body.startsWith(sentinel)) return null;
-    return { id: data.id, url: data.html_url, body };
+    return { id: data.id, url: data.html_url, body, authorId: botUserId };
   } catch (e: unknown) {
     const status = httpStatus(e);
     if (status === 404) return null;
@@ -214,7 +231,9 @@ export async function findIssueCommentBySentinel(
   issueNumber: number,
   sentinel: string,
   expiresAtTs?: number,
+  botUserId?: number,
 ): Promise<IssueCommentWithBody | null> {
+  if (!hasValidBotUserId(botUserId)) return null;
   const octokit = installationOctokit(token, expiresAtTs);
   let lastMatch: IssueCommentWithBody | null = null;
 
@@ -233,9 +252,10 @@ export async function findIssueCommentBySentinel(
   );
 
   for (const c of pages) {
+    if (!isVerifiedBotCommentAuthor(c.user, botUserId)) continue;
     const body = c.body ?? "";
     if (body.startsWith(sentinel)) {
-      lastMatch = { id: c.id, url: c.html_url, body };
+      lastMatch = { id: c.id, url: c.html_url, body, authorId: botUserId };
     }
   }
 
@@ -250,7 +270,9 @@ export async function resolveVerifiedSummaryCommentRef(
   sentinel: string,
   hintCommentId?: number | null,
   expiresAtTs?: number,
+  botUserId?: number,
 ): Promise<ResolvedSummaryCommentRef | null> {
+  if (!hasValidBotUserId(botUserId)) return null;
   if (hintCommentId != null) {
     const verified = await getIssueCommentIfSentinel(
       token,
@@ -259,6 +281,7 @@ export async function resolveVerifiedSummaryCommentRef(
       hintCommentId,
       sentinel,
       expiresAtTs,
+      botUserId,
     );
     if (verified) return { ...verified, source: "hint" };
   }
@@ -269,6 +292,7 @@ export async function resolveVerifiedSummaryCommentRef(
     prNumber,
     sentinel,
     expiresAtTs,
+    botUserId,
   );
   return found ? { ...found, source: "scan" } : null;
 }
@@ -306,6 +330,7 @@ export async function updateIssueComment(
     repo,
     comment_id: commentId,
     body,
+    request: { retries: 0 },
   });
 }
 
@@ -318,10 +343,34 @@ export async function upsertReviewSummaryComment(
   sentinel: string = REVIEW_SUMMARY_SENTINEL,
   knownExisting?: IssueCommentRef | null,
   expiresAtTs?: number,
+  botUserId?: number,
 ): Promise<{ id: number; updated: boolean }> {
-  const existing =
-    knownExisting ??
-    (await findIssueCommentBySentinel(token, owner, repo, prNumber, sentinel, expiresAtTs));
+  let existing: IssueCommentRef | null = null;
+  if (knownExisting != null && hasValidBotUserId(botUserId)) {
+    if (knownExisting.authorId === botUserId) {
+      existing = knownExisting;
+    } else {
+      existing = await getIssueCommentIfSentinel(
+        token,
+        owner,
+        repo,
+        knownExisting.id,
+        sentinel,
+        expiresAtTs,
+        botUserId,
+      );
+    }
+  } else if (hasValidBotUserId(botUserId)) {
+    existing = await findIssueCommentBySentinel(
+      token,
+      owner,
+      repo,
+      prNumber,
+      sentinel,
+      expiresAtTs,
+      botUserId,
+    );
+  }
   if (existing) {
     await updateIssueComment(token, owner, repo, existing.id, body, expiresAtTs);
     return { id: existing.id, updated: true };

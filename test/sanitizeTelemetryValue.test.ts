@@ -1,9 +1,24 @@
-import { describe, expect, it } from "vitest";
+import type { PoolClient } from "pg";
+import { afterEach, describe, expect, it } from "vitest";
 import {
+  redactWorkOutputArtifactPayload,
+  saveWorkOutputArtifact,
+} from "../src/agentWork/workOutputArtifactRepository.ts";
+import { unleasedFence } from "../src/agentWork/writeFence.ts";
+import {
+  redactOutboundSecrets,
+  redactSecrets,
   sanitizeTelemetryRecord,
   sanitizeTelemetryString,
   sanitizeTelemetryValue,
 } from "../src/security/redact.ts";
+import {
+  MIN_REGISTERED_SECRET_LEN,
+  createSecretRegistry,
+  processSecretRegistry,
+  registerConfigSecrets,
+} from "../src/security/secretRegistry.ts";
+import { makeTestConfig } from "./helpers/config.ts";
 
 const TOKEN = ["ghp", "1234567890123456789012345678901234"].join("_");
 
@@ -162,6 +177,175 @@ describe("sanitizeTelemetryValue", () => {
     expect(sanitized.properties).toEqual({
       query: { type: "string" },
       body: { type: "string" },
+    });
+  });
+});
+
+describe("ProcessSecretRegistry and unified redaction", () => {
+  afterEach(() => {
+    processSecretRegistry.clear();
+  });
+
+  it("ignores secrets shorter than MIN_REGISTERED_SECRET_LEN", () => {
+    const registry = createSecretRegistry();
+    registry.register("short7!");
+    expect(registry.size).toBe(0);
+    expect(registry.redact("value short7! here")).toBe("value short7! here");
+    expect(MIN_REGISTERED_SECRET_LEN).toBe(8);
+  });
+
+  it("redacts raw, JSON-escaped, URL-encoded, base64, base64url, and trimmed PEM-line variants", () => {
+    const registry = createSecretRegistry();
+    const secret = 'my/secret+val="line1"\nline2+extra';
+    const pem = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef",
+      "ZZZ9876543210fedcba9876543210fedcba9876543210",
+      "-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+    registry.registerMany([secret, pem]);
+
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    const urlEncoded = encodeURIComponent(secret);
+    const b64 = Buffer.from(secret, "utf8").toString("base64");
+    const b64Url = Buffer.from(secret, "utf8").toString("base64url");
+
+    for (const encoded of [
+      secret,
+      jsonEscaped,
+      urlEncoded,
+      b64,
+      b64Url,
+      "MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef",
+      "ZZZ9876543210fedcba9876543210fedcba9876543210",
+    ]) {
+      const result = registry.redact(`before ${encoded} after`);
+      expect(result).toBe("before [redacted] after");
+    }
+  });
+
+  it("integrates processSecretRegistry with unified redactSecrets and redactOutboundSecrets", () => {
+    const runtimeSecret = "opaque-runtime-secret-value-9911";
+    processSecretRegistry.register(runtimeSecret);
+    const b64 = Buffer.from(runtimeSecret, "utf8").toString("base64");
+
+    expect(redactSecrets(`raw ${runtimeSecret} b64 ${b64}`)).toBe("raw [redacted] b64 [redacted]");
+    expect(redactOutboundSecrets(`raw ${runtimeSecret} b64 ${b64}`)).toBe(
+      "raw [redacted] b64 [redacted]",
+    );
+  });
+
+  it("registers config secrets across both web and worker configs", () => {
+    const webCfg = makeTestConfig({
+      runtime: { role: "web", databaseUrl: "postgres://u:web-db-secret-88@db/app" },
+      webhook: { secret: "web-hook-secret-77" },
+      posthog: { projectToken: "phc_webprojecttoken1234" },
+    });
+    const registry = createSecretRegistry();
+    registerConfigSecrets(webCfg, registry);
+
+    expect(registry.redact("leak web-hook-secret-77 end")).toBe("leak [redacted] end");
+    expect(registry.redact("leak phc_webprojecttoken1234 end")).toBe("leak [redacted] end");
+    expect(registry.redact(`b64 ${Buffer.from("web-hook-secret-77").toString("base64")}`)).toBe(
+      "b64 [redacted]",
+    );
+  });
+
+  it("redacts JSON credential assignments, unquoted credentials, and PostHog tokens", () => {
+    const jsonPayload = JSON.stringify({
+      password: "superSecretPassword42",
+      api_key: "liveKeyValue987654",
+      safe: "hello",
+    });
+    const redactedJson = redactOutboundSecrets(jsonPayload);
+    expect(redactedJson).not.toContain("superSecretPassword42");
+    expect(redactedJson).not.toContain("liveKeyValue987654");
+    expect(JSON.parse(redactedJson)).toEqual({
+      password: "[redacted]",
+      api_key: "[redacted]",
+      safe: "hello",
+    });
+
+    const envLine = "export CLIENT_PASSWD=mySecretPass99";
+    expect(redactSecrets(envLine)).toBe("export CLIENT_PASSWD=[redacted]");
+    expect(redactSecrets("export DB_PASSWORD=mySecretPass99")).not.toContain("mySecretPass99");
+
+    const posthogPersonal = "token phx_1234567890abcdef and phc_abcdef1234567890";
+    expect(redactOutboundSecrets(posthogPersonal)).toBe("token [redacted] and [redacted]");
+    expect(redactSecrets(posthogPersonal)).toBe("token [redacted] and [redacted]");
+  });
+
+  it("applies key-aware redaction and ignores preEncodedEnvelope bypass when saving artifacts", async () => {
+    const sanitized = redactWorkOutputArtifactPayload({
+      answer: 'see {"password":"myRealPassword99"}',
+      authorization: "opaque-auth-header",
+      nested: { clientSecret: "opaque-client-secret", keep: "ok" },
+    });
+    expect(sanitized.authorization).toBe("[redacted]");
+    expect((sanitized.nested as Record<string, unknown>).clientSecret).toBe("[redacted]");
+    expect((sanitized.nested as Record<string, unknown>).keep).toBe("ok");
+    expect(sanitized.answer).not.toContain("myRealPassword99");
+
+    let savedEnvelope = "";
+    const fakeClient = {
+      async query(_sql: string, values?: unknown[]) {
+        savedEnvelope = typeof values?.[5] === "string" ? values[5] : "";
+        return {
+          rows: [
+            {
+              work_item_id: "wi-1",
+              artifact_kind: "ask_reply",
+              head_sha: "a".repeat(40),
+              input_fingerprint: "fp-1",
+              payload_hash: "hash-1",
+              envelope: savedEnvelope,
+              encoded_bytes: Buffer.byteLength(savedEnvelope, "utf8"),
+              lease_epoch: null,
+              attempt_count: 0,
+            },
+          ],
+          rowCount: 1,
+        };
+      },
+    } as unknown as PoolClient;
+
+    const rawSecret = "ghp_1234567890123456789012345678901234";
+    const row = await saveWorkOutputArtifact(fakeClient, {
+      workItemId: "wi-1",
+      artifactKind: "ask_reply",
+      headSha: "a".repeat(40),
+      inputFingerprint: "fp-1",
+      payload: {
+        answer: `token ${rawSecret}`,
+        password: "opaque-db-password",
+      },
+      preEncodedEnvelope: JSON.stringify({
+        answer: `token ${rawSecret}`,
+        password: "opaque-db-password",
+      }),
+      fence: unleasedFence(),
+      attemptCount: 0,
+    });
+
+    expect(row).not.toBeNull();
+    expect(savedEnvelope).not.toContain(rawSecret);
+    expect(savedEnvelope).not.toContain("opaque-db-password");
+    expect(JSON.parse(savedEnvelope)).toEqual({
+      answer: "token [redacted]",
+      password: "[redacted]",
+    });
+  });
+
+  it("redacts query and body keys in telemetry records without TRACE_PRESERVED_KEYS bypass", () => {
+    const sanitized = sanitizeTelemetryRecord({
+      query: "SELECT * FROM secrets",
+      body: "raw request payload",
+      safe: "kept",
+    });
+    expect(sanitized).toEqual({
+      query: "[redacted]",
+      body: "[redacted]",
+      safe: "kept",
     });
   });
 });

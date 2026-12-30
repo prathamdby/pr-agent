@@ -122,7 +122,7 @@ describe("buildBoundPolicyJudgeUserMessage", () => {
     ]);
     expect(message).toContain("Asked ids: p0");
     expect(BOUND_POLICY_JUDGE_SYSTEM_PROMPT).toContain("listing only ids from the asked list");
-    expect(message).toContain('<bound_policy_finding untrusted="true">');
+    expect(message).toMatch(/<untrusted_[0-9a-f]{32} source="bound_policy_finding">/);
     expect(message).toContain("Rule `.pr-agent/always.mdc`");
     expect(message).not.toContain("fixPrompt");
     expect(message).not.toContain("suggestedCode");

@@ -318,13 +318,19 @@ describe("PrSurface seam", () => {
     });
     await sharedProgressCommentScenarios(fake);
 
-    const storedComments: Array<{ id: number; body: string; html_url: string }> = [];
+    const storedComments: Array<{
+      id: number;
+      body: string;
+      html_url: string;
+      user: { id: number; login: string; type: string };
+    }> = [];
     const listComments = vi.fn(async () => ({ data: [...storedComments] }));
     const createComment = vi.fn(async (args: { body: string }) => {
       const comment = {
         id: 100,
         body: args.body,
         html_url: "https://github.com/o/r/issues/1#issuecomment-100",
+        user: { id: 99, login: "pr-agent[bot]", type: "Bot" },
       };
       storedComments.push(comment);
       return { data: comment };

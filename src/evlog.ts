@@ -18,6 +18,7 @@ import {
   sanitizeTelemetryString,
   setDefaultPiiRedaction,
 } from "./security/redact.ts";
+import { processSecretRegistry } from "./security/secretRegistry.ts";
 import { isRecord } from "./util/typeGuards.ts";
 import { APP_VERSION } from "./version.ts";
 
@@ -27,9 +28,10 @@ export type WideEventLevel = "debug" | "info" | "warn" | "error";
 const LEVEL_RANK: Record<WideEventLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 let minLevel: WideEventLevel = "info";
 let maxWideEvents = LOG_MAX_WIDE_EVENTS;
-let redactPii = false;
+const redactPii = true;
 let redactEpoch = 1;
 let logShipper: LogShipper | undefined;
+setDefaultPiiRedaction(true);
 
 const sanitizedEventEpochs = new WeakMap<Record<string, unknown>, number>();
 const preparedLoggers = new WeakSet<RequestLogger>();
@@ -140,7 +142,8 @@ function emitSanitizedLog(
     appendSanitizedEvent(logger, event, safeMeta, level);
     return;
   }
-  globalFn(safeMeta ? { event, ...safeMeta } : { event });
+  const safeEvent = sanitizeTelemetryString(event, { redactPii });
+  globalFn(safeMeta ? { event: safeEvent, ...safeMeta } : { event: safeEvent });
 }
 
 function emitLog(
@@ -248,13 +251,22 @@ export function initEvlog(
   minLevel = logLevel;
   maxWideEvents = options?.maxWideEvents ?? LOG_MAX_WIDE_EVENTS;
   const isProd = process.env.NODE_ENV === "production";
-  const nextRedact = options?.redact ?? isProd;
-  if (nextRedact !== redactPii) {
-    redactPii = nextRedact;
-    redactEpoch += 1;
+  redactEpoch += 1;
+  setDefaultPiiRedaction(true);
+  const shipToken = options?.shipTo?.projectToken.trim() ?? "";
+  if (shipToken.length > 0) {
+    processSecretRegistry.register(shipToken);
   }
-  setDefaultPiiRedaction(nextRedact);
-  logShipper = options?.shipTo?.projectToken.trim() ? createLogShipper(options.shipTo) : undefined;
+  logShipper =
+    options?.shipTo != null && shipToken.length > 0
+      ? createLogShipper({
+          ...options.shipTo,
+          onLog: (level, event, meta) => {
+            if (level === "warn") logWarn(event, meta);
+            else logInfo(event, meta);
+          },
+        })
+      : undefined;
   initLogger({
     env: {
       service: "pr-agent",
@@ -263,7 +275,23 @@ export function initEvlog(
     },
     minLevel: logLevel,
     pretty: options?.pretty ?? !isProd,
-    redact: false,
+    redact: {
+      builtins: false,
+      replacement: "[redacted]",
+      paths: [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "apiKey",
+        "api_key",
+        "privateKey",
+        "clientSecret",
+        "databaseUrl",
+      ],
+    },
     silent: options?.silent ?? false,
     _suppressDrainWarning: options?.suppressDrainWarning ?? false,
     ...(logShipper ? { drain: logShipper.push } : {}),

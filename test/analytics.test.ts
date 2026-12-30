@@ -557,8 +557,8 @@ describe("analytics facade", () => {
     }) as { properties?: Record<string, unknown> } | undefined;
     expect(sanitized?.properties).toEqual({
       $ai_input: "repository text",
-      query: "find auth middleware",
-      body: "review comment body",
+      query: "[redacted]",
+      body: "[redacted]",
       apiKey: "[redacted]",
       password: "[redacted]",
       note: "[redacted]",
@@ -579,7 +579,7 @@ describe("analytics facade", () => {
       event: "$ai_generation",
       properties: {
         $ai_input: "repository text",
-        query: "find auth middleware",
+        query: "[redacted]",
         body: "[redacted]",
         apiKey: "[redacted]",
         $process_person_profile: false,
@@ -680,9 +680,52 @@ describe("posthog ai traces", () => {
     vi.restoreAllMocks();
   });
 
-  function install(capture: AiCapture, cfg = tracedConfig({ posthog: { projectToken: "phc" } })) {
-    drain = initTraces(cfg, capture);
+  function install(
+    capture: AiCapture,
+    cfg = tracedConfig({ posthog: { projectToken: "phc" } }),
+    captureAiContent = true,
+  ) {
+    drain = initTraces(cfg, capture, { captureAiContent });
   }
+
+  it("emits metadata-only spans by default when captureAiContent is not opted in", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    drain = initTraces(tracedConfig({ posthog: { projectToken: "phc" } }), {
+      capture(input) {
+        seen.push(input.properties);
+      },
+      flush: async () => undefined,
+      shutdown: async () => undefined,
+    });
+    const cfg = tracedConfig();
+    const model = traceModel({ input: 5, output: 7, cacheRead: 0, cacheWrite: 0 });
+    await startWorkTrace(work("exec-meta"), async () => {
+      const trace = createSessionTrace(sessionParams(cfg), model, "session-meta", () => 1);
+      trace.beginSend({ phase: "ask", checkpointId: "cp-meta" });
+      trace.event({
+        type: "message_start",
+        message: { role: "user", content: "sensitive-user-prompt", timestamp: 1 },
+      });
+      trace.event({ type: "turn_start" });
+      trace.event({
+        type: "message_end",
+        message: assistant("sensitive-model-answer", "sensitive-thinking"),
+      });
+      trace.dispose();
+    });
+    await drain();
+    const generation = seen.find((event) => event.$ai_span_name === "generation");
+    expect(generation).toBeDefined();
+    expect(generation?.$ai_input_tokens).toBe(10);
+    expect(generation?.$ai_output_tokens).toBe(5);
+    expect(generation).not.toHaveProperty("$ai_input");
+    expect(generation).not.toHaveProperty("$ai_output_choices");
+    expect(generation).not.toHaveProperty("$ai_tools");
+    expect(generation).not.toHaveProperty("$ai_input_state");
+    expect(generation).not.toHaveProperty("$ai_output_state");
+    expect(JSON.stringify(seen)).not.toContain("sensitive-user-prompt");
+    expect(JSON.stringify(seen)).not.toContain("sensitive-model-answer");
+  });
 
   it("keeps text and reasoning when a long transcript exceeds the event budget", async () => {
     const seen: Array<Record<string, unknown>> = [];

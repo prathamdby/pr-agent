@@ -23,10 +23,6 @@ import {
 import { createFeaturePiSession } from "../src/agent/runtime/featureSession.ts";
 import { compactionPolicyForRole } from "../src/agent/runtime/types.ts";
 import {
-  COMPACTION_SUMMARY_PREFIX,
-  COMPACTION_SUMMARY_SUFFIX,
-} from "../src/prompts/featurePrompts.ts";
-import {
   compactAgentMessages,
   compactIfNeeded,
   createSessionCompaction,
@@ -221,10 +217,15 @@ describe("compactAgentMessages overflow", () => {
       thinkingCeiling: "max",
     });
     expect(compacted?.[0]).toMatchObject({ role: "system", content: "session prompt" });
-    expect(compacted?.[1]).toMatchObject({
-      role: "user",
-      content: `${COMPACTION_SUMMARY_PREFIX}SUMMARY${COMPACTION_SUMMARY_SUFFIX}`,
-    });
+    expect(compacted?.[1]?.role).toBe("user");
+    const compactedContent =
+      compacted?.[1]?.role === "user" && typeof compacted[1].content === "string"
+        ? compacted[1].content
+        : "";
+    expect(compactedContent).toMatch(/<untrusted_[0-9a-f]{32} source="compacted_working_memory">/);
+    expect(compactedContent).toContain('"kind": "compacted_working_memory"');
+    expect(compactedContent).toContain('"trust": "untrusted"');
+    expect(compactedContent).toContain('"checkpoint": "SUMMARY"');
     const retained = compacted?.at(-1);
     expect(retained?.role).toBe("assistant");
     if (retained?.role === "assistant") {
@@ -335,9 +336,10 @@ describe("compactAgentMessages overflow", () => {
       thinkingCeiling: "off",
     });
     expect(calls).toBe(1);
-    expect(over?.[0]).toMatchObject({
-      content: `${COMPACTION_SUMMARY_PREFIX}SUMMARY${COMPACTION_SUMMARY_SUFFIX}`,
-    });
+    const overContent =
+      over?.[0]?.role === "user" && typeof over[0].content === "string" ? over[0].content : "";
+    expect(overContent).toMatch(/<untrusted_[0-9a-f]{32} source="compacted_working_memory">/);
+    expect(overContent).toContain('"checkpoint": "SUMMARY"');
 
     calls = 0;
     for (const stopReason of ["aborted", "error"] as const) {

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
 import { sanitizePostHogEvent, sanitizeTelemetryRecord } from "../src/security/redact.ts";
+import { processSecretRegistry } from "../src/security/secretRegistry.ts";
 import {
   LOG_SHIPPING_MAX_QUEUED_BYTES,
   LOG_SHIPPING_MAX_QUEUED_LINES,
@@ -195,23 +196,23 @@ describe("evlog wide events", () => {
       safeId: "work-1",
     });
   });
-  it.each([
-    { redact: true, expected: "a***@***.com" },
-    { redact: false, expected: "alice@example.com" },
-  ])("applies redact=$redact to emitted PII", ({ redact, expected }) => {
-    evlog.initEvlog("info", {
-      silent: true,
-      pretty: false,
-      redact,
-      suppressDrainWarning: true,
-    });
-    const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
-    logger.set({ contact: "alice@example.com" });
+  it.each([{ redact: true }, { redact: false }])(
+    "always enforces PII redaction even when redact=$redact is passed",
+    ({ redact }) => {
+      evlog.initEvlog("info", {
+        silent: true,
+        pretty: false,
+        redact,
+        suppressDrainWarning: true,
+      });
+      const logger = evlog.createOperationLogger({ method: "JOB", path: "/test" });
+      logger.set({ contact: "alice@example.com" });
 
-    const wide = logger.emit();
+      const wide = logger.emit();
 
-    expect(wide).toMatchObject({ contact: expected });
-  });
+      expect(wide).toMatchObject({ contact: "a***@***.com" });
+    },
+  );
 
   it("sanitizes the whole initial context including requestId before emitting", async () => {
     evlog.initEvlog("info", { silent: true, suppressDrainWarning: true });
@@ -474,7 +475,7 @@ describe("application version metadata", () => {
     expect(rendered).toContain(APP_VERSION);
   });
 
-  it("propagates initEvlog redact setting to default telemetry and PostHog PII redaction", () => {
+  it("enforces default telemetry and PostHog PII redaction even when redact: false is passed", () => {
     evlog.initEvlog("info", { redact: true, silent: true, suppressDrainWarning: true });
     const redactedRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
     expect(String(redactedRecord?.note)).not.toContain("alice@example.com");
@@ -488,14 +489,34 @@ describe("application version metadata", () => {
     );
 
     evlog.initEvlog("info", { redact: false, silent: true, suppressDrainWarning: true });
-    const rawRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
-    expect(rawRecord?.note).toBe("alice@example.com");
-    const rawEvent = sanitizePostHogEvent({
+    const stillRedactedRecord = sanitizeTelemetryRecord({ note: "alice@example.com" });
+    expect(String(stillRedactedRecord?.note)).not.toContain("alice@example.com");
+    const stillRedactedEvent = sanitizePostHogEvent({
       distinctId: "installation:1",
       event: "e",
       properties: { detail: "ip 10.20.30.40" },
     });
-    expect((rawEvent?.properties as Record<string, unknown>)?.detail).toBe("ip 10.20.30.40");
+    expect(
+      String((stillRedactedEvent?.properties as Record<string, unknown>)?.detail),
+    ).not.toContain("10.20.30.40");
+  });
+
+  it("redacts ProcessSecretRegistry secrets in raw and base64 forms on emitted logs", () => {
+    const secret = "runtime-registered-log-secret-7788";
+    const b64 = Buffer.from(secret, "utf8").toString("base64");
+    processSecretRegistry.register(secret);
+    try {
+      evlog.initEvlog("info", { silent: false, pretty: false, suppressDrainWarning: true });
+      const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+      evlog.logInfo("secret_check", { note: `raw=${secret} b64=${b64}` });
+      expect(info).toHaveBeenCalledTimes(1);
+      const line = String(info.mock.calls[0]?.[0]);
+      expect(line).not.toContain(secret);
+      expect(line).not.toContain(b64);
+      expect(line).toContain("[redacted]");
+    } finally {
+      processSecretRegistry.clear();
+    }
   });
 });
 

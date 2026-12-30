@@ -91,7 +91,7 @@ function discussionFrom(threads: readonly ReviewThreadSnapshot[]): PullRequestDi
 describe("buildAskUserContent discussion", () => {
   it("renders an explicit empty discussion when both reads succeed empty", () => {
     const content = buildAskUserContent(baseParams());
-    expect(content).toContain('<discussion untrusted="true">');
+    expect(content).toMatch(/<untrusted_[0-9a-f]{32} source="discussion">/);
     expect(content).toContain("Inline review threads:\nnone");
     expect(content).toContain("Conversation:\nnone");
     expect(content).not.toContain("thread_transcript");
@@ -109,7 +109,7 @@ describe("buildAskUserContent discussion", () => {
         },
       }),
     );
-    expect(content).toContain('<ci_state untrusted="true">');
+    expect(content).toMatch(/<untrusted_[0-9a-f]{32} source="ci_state">/);
     expect(content).toContain("rollup: failing");
     expect(content).toContain("- lint [check_run]: completed/failure");
   });
@@ -203,7 +203,7 @@ describe("buildAskUserContent discussion", () => {
       expect(message).toContain(humanBody);
       expect(message).toContain(conversationBody);
     }
-    const workList = verification.split("<discussion")[0] ?? "";
+    const workList = verification.split(/<untrusted_[0-9a-f]{32} source="discussion">/)[0] ?? "";
     expect(workList).toContain("Only open work item");
     expect(workList).not.toContain(resolvedBody);
     expect(workList).not.toContain(humanBody);

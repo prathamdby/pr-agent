@@ -26,6 +26,7 @@ import {
   VERIFICATION_FAILURE_START,
   VERIFICATION_FAILURE_TEXT,
 } from "../settings/index.ts";
+import { egressGateway, sanitizeCiSummaryUrl } from "../security/egressGateway.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import { redactReviewText } from "./findingPipeline.ts";
 import { parseEmbeddedJsonObject } from "./repoPolicy.ts";
@@ -489,11 +490,13 @@ function summarizeCiFactList(
         ...(permissionNote != null ? { permissionNote } : {}),
       };
     case "failing": {
-      const failures = params.failures ?? [];
+      const failures = (params.failures ?? []).slice(0, REVIEW_CI_SUMMARY_MAX_FAILURES);
       const displayNames = ciCheckFactDisplayNames(facts);
       const failingNames = facts
         .filter(isCheckFactFailing)
-        .map((fact) => displayNames.get(fact) ?? fact.name);
+        .map((fact) =>
+          egressGateway.sanitizeText("ci_summary", displayNames.get(fact) ?? fact.name),
+        );
       const uniqueNames = [...new Set(failingNames)];
       const nameList = uniqueNames.slice(0, 3).join(", ");
       const more = uniqueNames.length > 3 ? ` (+${uniqueNames.length - 3} more)` : "";
@@ -766,7 +769,7 @@ function legacyActionCiPhraseSpan(
 
 function replaceActionPhrase(body: string, phrase: string): string {
   const marked = renderCiActionPhrase(phrase);
-  if (CI_ACTION_MARKER_RE.test(body)) return body.replace(CI_ACTION_MARKER_RE, marked);
+  if (CI_ACTION_MARKER_RE.test(body)) return body.replace(CI_ACTION_MARKER_RE, () => marked);
   const legacy = legacyActionCiPhraseSpan(body);
   if (legacy == null) return body;
   return `${body.slice(0, legacy.start)}${marked}${body.slice(legacy.end)}`;
@@ -796,7 +799,7 @@ export function applyCiProjectionBodyUpdate(
   if (decision.kind === "reject") return null;
   if (decision.kind === "current") return { body, kind: "current" };
 
-  let next = body.replace(CI_SUMMARY_CELL_RE, nextCell);
+  let next = body.replace(CI_SUMMARY_CELL_RE, () => nextCell);
   if (options?.actionPhrase != null && options.actionPhrase.length > 0) {
     next = replaceActionPhrase(next, options.actionPhrase);
   }
@@ -837,12 +840,28 @@ export type CiSummarySections = {
   readonly permissionNote?: string;
 };
 
+function sanitizeFailureDetail(failure: CiFailureDetail): CiFailureDetail {
+  const safeUrl = sanitizeCiSummaryUrl(failure.url);
+  return {
+    name: egressGateway.sanitizeText("ci_summary", failure.name),
+    reason: egressGateway.sanitizeText("ci_summary", failure.reason),
+    fixHint: egressGateway.sanitizeText("ci_summary", failure.fixHint),
+    ...(safeUrl != null ? { url: safeUrl } : {}),
+  };
+}
+
 export function selectCiSummarySections(summary: CiSummary): CiSummarySections {
   const failures =
-    summary.status === "failing" && summary.failures.length > 0 ? [...summary.failures] : [];
-  const permissionNote = summary.permissionNote?.trim();
+    summary.status === "failing" && summary.failures.length > 0
+      ? summary.failures.slice(0, REVIEW_CI_SUMMARY_MAX_FAILURES).map(sanitizeFailureDetail)
+      : [];
+  const rawPermissionNote = summary.permissionNote?.trim();
+  const permissionNote =
+    rawPermissionNote != null && rawPermissionNote.length > 0
+      ? egressGateway.sanitizeText("ci_summary", rawPermissionNote)
+      : undefined;
   return {
-    headline: summary.headline,
+    headline: egressGateway.sanitizeText("ci_summary", summary.headline),
     failures,
     ...(permissionNote != null && permissionNote.length > 0 ? { permissionNote } : {}),
   };
@@ -941,7 +960,7 @@ export function replaceCiRollupMarkerIfNewer(
   version: number,
 ): string | null {
   if (!shouldReplaceCiRollupMarker(body, headSha, version)) return null;
-  const next = body.replace(CI_ROLLUP_RE, nextMarker);
+  const next = body.replace(CI_ROLLUP_RE, () => nextMarker);
   return next === body ? null : next;
 }
 
@@ -953,7 +972,7 @@ export function renderVerificationFailureBlock(): string {
 
 export function injectVerificationFailureIntoCiCell(body: string, block: string): string {
   if (body.includes(VERIFICATION_FAILURE_START) || !CI_SUMMARY_CELL_RE.test(body)) return body;
-  return body.replace(CI_SUMMARY_CELL_END, `${block}${CI_SUMMARY_CELL_END}`);
+  return body.replace(CI_SUMMARY_CELL_END, () => `${block}${CI_SUMMARY_CELL_END}`);
 }
 
 export const ciSummaryLlmSchema = v.object({
@@ -1261,22 +1280,30 @@ export function mergeCiSummaryWithFacts(input: CiAuthorInput, llm: CiSummaryLlmF
   const failures: CiFailureDetail[] = [];
 
   if (input.status === "failing") {
-    for (const check of input.checks.filter((candidate) => candidate.failing)) {
+    for (const check of input.checks
+      .filter((candidate) => candidate.failing)
+      .slice(0, REVIEW_CI_SUMMARY_MAX_FAILURES)) {
       const match = byName.get(check.name);
+      const safeName = egressGateway.sanitizeText("ci_summary", check.name);
+      const safeUrl = sanitizeCiSummaryUrl(check.url);
       failures.push({
-        name: check.name,
+        name: safeName,
         reason: clampCiSummaryProse(
-          redactReviewText(match?.reason ?? "Check failed; see the linked job logs for details."),
+          egressGateway.sanitizeText(
+            "ci_summary",
+            match?.reason ?? "Check failed; see the linked job logs for details.",
+          ),
           REVIEW_CI_SUMMARY_REASON_MAX_CHARS,
         ),
         fixHint: clampCiSummaryProse(
-          redactReviewText(
+          egressGateway.sanitizeText(
+            "ci_summary",
             match?.fixHint ??
-              `Inspect the failing “${check.name}” check, fix the error, and re-push.`,
+              `Inspect the failing “${safeName}” check, fix the error, and re-push.`,
           ),
           REVIEW_CI_SUMMARY_FIX_HINT_MAX_CHARS,
         ),
-        url: check.url,
+        ...(safeUrl != null ? { url: safeUrl } : {}),
       });
     }
   }
@@ -1289,7 +1316,7 @@ export function mergeCiSummaryWithFacts(input: CiAuthorInput, llm: CiSummaryLlmF
         : input.status === "none"
           ? "No CI checks on this head"
           : clampCiSummaryProse(
-              redactReviewText(llm.headline),
+              egressGateway.sanitizeText("ci_summary", llm.headline),
               REVIEW_CI_SUMMARY_HEADLINE_MAX_CHARS,
             );
 
@@ -1300,18 +1327,22 @@ export function factsOnlyFailingSummary(input: CiAuthorInput): CiSummary {
   const failing = input.checks.filter((check) => check.failing);
   const nameList = failing
     .slice(0, 3)
-    .map((check) => check.name)
+    .map((check) => egressGateway.sanitizeText("ci_summary", check.name))
     .join(", ");
   const more = failing.length > 3 ? ` (+${failing.length - 3} more)` : "";
   return {
     status: "failing",
     headline: `❌ CI failing — ${nameList}${more}`,
-    failures: failing.map((check) => ({
-      name: check.name,
-      reason: "Check failed; CI log summary was unavailable.",
-      fixHint: `Inspect the failing “${check.name}” check, fix the error, and re-push.`,
-      url: check.url,
-    })),
+    failures: failing.slice(0, REVIEW_CI_SUMMARY_MAX_FAILURES).map((check) => {
+      const safeName = egressGateway.sanitizeText("ci_summary", check.name);
+      const safeUrl = sanitizeCiSummaryUrl(check.url);
+      return {
+        name: safeName,
+        reason: "Check failed; CI log summary was unavailable.",
+        fixHint: `Inspect the failing “${safeName}” check, fix the error, and re-push.`,
+        ...(safeUrl != null ? { url: safeUrl } : {}),
+      };
+    }),
   };
 }
 

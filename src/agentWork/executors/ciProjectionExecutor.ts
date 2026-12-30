@@ -302,11 +302,45 @@ function projectedActionPhrase(row: PrHeadCiStateRow): string {
   return formatReviewActionLineCiStatus(rendered.summary);
 }
 
+type VerifiedBotAuthor = {
+  readonly botLogin: string;
+  readonly botUserId: number | null;
+};
+
+function commentNumericAuthorId(comment: PrConversationComment): number | null {
+  const authorId: unknown = Reflect.get(comment, "authorId");
+  if (typeof authorId === "number" && Number.isSafeInteger(authorId) && authorId > 0) {
+    return authorId;
+  }
+  const userId: unknown = Reflect.get(comment, "userId");
+  if (typeof userId === "number" && Number.isSafeInteger(userId) && userId > 0) {
+    return userId;
+  }
+  return null;
+}
+
+function isVerifiedBotSummaryComment(
+  comment: PrConversationComment,
+  author: VerifiedBotAuthor,
+): boolean {
+  if (author.botLogin.length === 0 || comment.authorLogin !== author.botLogin) return false;
+  const commentAuthorId = commentNumericAuthorId(comment);
+  if (commentAuthorId != null && author.botUserId != null) {
+    return commentAuthorId === author.botUserId;
+  }
+  if (commentAuthorId != null && author.botUserId == null) {
+    return false;
+  }
+  return true;
+}
+
 function findHeadSummaryComments(
   comments: readonly PrConversationComment[],
   headSha: string,
+  author: VerifiedBotAuthor,
 ): PrConversationComment[] {
   return comments.filter((comment) => {
+    if (!isVerifiedBotSummaryComment(comment, author)) return false;
     if (!SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel))) return false;
     const meta = parseReviewMetaFromCommentBody(comment.body);
     return meta?.headSha === headSha;
@@ -317,13 +351,18 @@ async function findSupersededSummaryComment(params: {
   readonly pool: Pool;
   readonly prSurface: PrSurface;
   readonly comments: readonly PrConversationComment[];
+  readonly author: VerifiedBotAuthor;
   readonly owner: string;
   readonly repo: string;
   readonly prNumber: number;
   readonly headSha: string;
 }): Promise<PrConversationComment | "retry" | "not_found" | null> {
   const latest = params.comments
-    .filter((comment) => SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel)))
+    .filter(
+      (comment) =>
+        isVerifiedBotSummaryComment(comment, params.author) &&
+        SUMMARY_SENTINELS.some((sentinel) => comment.body.startsWith(sentinel)),
+    )
     .at(-1);
   if (latest == null) return null;
   const meta = parseReviewMetaFromCommentBody(latest.body);
@@ -374,6 +413,7 @@ async function projectOnePr(params: {
   readonly row: PrHeadCiStateRow;
   readonly prNumber: number;
   readonly prSurface: PrSurface;
+  readonly botIdentity?: { readonly userId: number; readonly login: string };
 }): Promise<CiProjectionPrResult> {
   const resourceKey = prResourceKey(params.data.owner, params.data.repo, params.prNumber);
   const newest = await newestHeadShaForResource(params.pool, resourceKey);
@@ -434,13 +474,22 @@ async function projectOnePr(params: {
   const noGateResult = staleHead ? "irrelevant" : "current";
   if (nextCell == null) return noGateResult;
 
-  let targets = staleHead ? [] : findHeadSummaryComments(comments, params.data.headSha);
+  const botLogin = params.botIdentity?.login ?? (await params.prSurface.getBotLogin());
+  const verifiedAuthor: VerifiedBotAuthor = {
+    botLogin: botLogin.trim(),
+    botUserId: params.botIdentity?.userId ?? null,
+  };
+
+  let targets = staleHead
+    ? []
+    : findHeadSummaryComments(comments, params.data.headSha, verifiedAuthor);
   let supersededHead = false;
   if (targets.length === 0) {
     const superseded = await findSupersededSummaryComment({
       pool: params.pool,
       prSurface: params.prSurface,
       comments,
+      author: verifiedAuthor,
       owner: params.data.owner,
       repo: params.data.repo,
       prNumber: params.prNumber,
@@ -490,12 +539,17 @@ async function projectOnePr(params: {
             latestBody = resolved.body;
           } else {
             const reread = (await params.prSurface.listConversationComments()).comments;
-            latestBody = reread.find((entry) => entry.id === comment.id)?.body;
+            latestBody = reread.find(
+              (entry) =>
+                entry.id === comment.id && isVerifiedBotSummaryComment(entry, verifiedAuthor),
+            )?.body;
           }
         }
       } else {
         const reread = (await params.prSurface.listConversationComments()).comments;
-        latestBody = reread.find((entry) => entry.id === comment.id)?.body;
+        latestBody = reread.find(
+          (entry) => entry.id === comment.id && isVerifiedBotSummaryComment(entry, verifiedAuthor),
+        )?.body;
       }
     } catch (error) {
       if (httpStatus(error) === 404) {
@@ -548,13 +602,24 @@ async function projectOnePr(params: {
     try {
       await params.prSurface.editComment(comment.id, writeApply.body);
     } catch (error) {
-      if (httpStatus(error) === 404) {
+      const status = httpStatus(error);
+      if (status === 404) {
         logDebug("ci_projection_comment_not_found", {
           owner: params.data.owner,
           repo: params.data.repo,
           pr: params.prNumber,
           commentId: comment.id,
           kind: "review_summary",
+        });
+        continue;
+      }
+      if (status === 403) {
+        logWarn("ci_projection_edit_forbidden", {
+          owner: params.data.owner,
+          repo: params.data.repo,
+          pr: params.prNumber,
+          commentId: comment.id,
+          message: errorMessage(error),
         });
         continue;
       }
@@ -860,6 +925,7 @@ export async function executeCiProjectionJob(
   options?: {
     readonly createSurface?: CiProjectionSurfaceFactory;
     readonly author?: CiSummaryAuthor;
+    readonly botIdentity?: { readonly userId: number; readonly login: string };
   },
 ) {
   if (await isSharedRateLimitCircuitOpen(pool, data.installationId)) {
@@ -1042,6 +1108,12 @@ export async function executeCiProjectionJob(
     return;
   }
 
+  const resolvedBotIdentity =
+    options?.botIdentity ??
+    (options?.createSurface == null
+      ? await productionInstallationSurface.botIdentity(cfg)
+      : undefined);
+
   const prResults: CiProjectionPrResult[] = [];
   const notFoundPrNumbers: number[] = [];
   for (const prNumber of prNumbers) {
@@ -1054,6 +1126,7 @@ export async function executeCiProjectionJob(
       row,
       prNumber,
       prSurface,
+      botIdentity: resolvedBotIdentity,
     });
     prResults.push(result);
     if (result === "not_found") notFoundPrNumbers.push(prNumber);

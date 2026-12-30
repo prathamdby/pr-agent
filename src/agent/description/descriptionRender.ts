@@ -6,7 +6,7 @@ import {
   escapeTableHtml,
   renderInlineCodeLink,
 } from "../../github/markdownFormat.ts";
-import { redactOutboundSecrets } from "../../security/redact.ts";
+import { egressGateway } from "../../security/egressGateway.ts";
 import {
   DESCRIPTION_AGENT_BODY_BEGIN,
   DESCRIPTION_AGENT_BODY_END,
@@ -180,11 +180,10 @@ export function sanitizeDescriptionVisual(visual: DescriptionVisual): Descriptio
 }
 
 export function renderDescriptionVisual(visual: DescriptionVisual): string {
-  return [
-    "```" + fenceLanguageForVisual(visual),
-    escapeCodeFence(stripOuterMarkdownFence(visual.content)),
-    "```",
-  ].join("\n");
+  const safeContent = egressGateway
+    .sanitizeText("postgres_artifact", stripOuterMarkdownFence(visual.content))
+    .replace(/<!--/g, "&lt;!--");
+  return ["```" + fenceLanguageForVisual(visual), escapeCodeFence(safeContent), "```"].join("\n");
 }
 
 export type DescriptionVisualValidationError = { readonly index: number; readonly message: string };
@@ -238,8 +237,18 @@ export function enforceDescriptionVisualPayload(payload: DescriptionPayload): De
   return { ...payload, visuals: sanitized };
 }
 
+function escapeDescriptionBoundaryMarkers(text: string): string {
+  return text
+    .replace(
+      /<!--\s*PR_AGENT_DESCRIPTION_BEGIN\s*-->/gi,
+      "&lt;!-- PR_AGENT_DESCRIPTION_BEGIN --&gt;",
+    )
+    .replace(/<!--\s*PR_AGENT_DESCRIPTION_END\s*-->/gi, "&lt;!-- PR_AGENT_DESCRIPTION_END --&gt;");
+}
+
 export function wrapDescriptionAgentBlock(agentBlock: string): string {
-  return `${DESCRIPTION_AGENT_BODY_BEGIN}\n${agentBlock.trim()}\n${DESCRIPTION_AGENT_BODY_END}`;
+  const safeBlock = escapeDescriptionBoundaryMarkers(agentBlock.trim());
+  return `${DESCRIPTION_AGENT_BODY_BEGIN}\n${safeBlock}\n${DESCRIPTION_AGENT_BODY_END}`;
 }
 
 export function extractUserAuthoredPrBody(body: string | null | undefined): string {
@@ -287,17 +296,34 @@ export function mergeDescriptionIntoPrBody(params: {
   return userPart ? `${userPart}\n\n${wrapped}` : wrapped;
 }
 
+function sanitizeMapChangesTitle(raw: string): string {
+  const redacted = egressGateway.sanitizeText("postgres_artifact", raw.trim());
+  return escapeTableHtml(redacted)
+    .replace(
+      /(^|[^A-Za-z0-9_.\-+`])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\/[A-Za-z0-9._-]+)?)/g,
+      "$1`@$2`",
+    )
+    .replace(
+      /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)(#[0-9]+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+|https:\/\/github\.com\/[^\s)]+\/(?:issues|pull)\/[0-9]+)/gi,
+      "`$1$2$3`",
+    );
+}
+
 export function renderDescriptionAgentBlock(payload: DescriptionPayload, ctx: PrResource): string {
+  const safeTypes = payload.type
+    .map((entry) => egressGateway.sanitizeText("github_title", entry))
+    .join(", ");
+  const safeDescription = egressGateway.sanitizeText("github_markdown", payload.description.trim());
   const sections = [
     DESCRIPTION_AGENT_HEADER,
     "",
     "### PR Type",
     "",
-    payload.type.join(", "),
+    safeTypes,
     "",
     "### Description",
     "",
-    payload.description.trim(),
+    safeDescription,
   ];
   if (payload.visuals?.length) {
     sections.push("", payload.visuals.map(renderDescriptionVisual).join("\n\n"));
@@ -305,15 +331,16 @@ export function renderDescriptionAgentBlock(payload: DescriptionPayload, ctx: Pr
   if (payload.prFiles?.length) {
     const lines = [DESCRIPTION_REVIEW_MAP_HEADING, ""];
     payload.prFiles.forEach((file, index) => {
+      const safeFilename = egressGateway.sanitizeText("postgres_artifact", file.filename);
       const digest = createHash("sha256").update(file.filename).digest("hex");
       const href = `https://github.com/${ctx.owner}/${ctx.repo}/pull/${ctx.prNumber}/files#diff-${digest}`;
       lines.push(
-        `${index + 1}. ${renderInlineCodeLink(file.filename, href)}: ${escapeTableHtml(file.changesTitle.trim())}`,
+        `${index + 1}. ${renderInlineCodeLink(safeFilename, href)}: ${sanitizeMapChangesTitle(file.changesTitle)}`,
       );
     });
     sections.push("", lines.join("\n").trimEnd());
   }
-  return redactOutboundSecrets(sections.join("\n").trimEnd());
+  return escapeDescriptionBoundaryMarkers(sections.join("\n").trimEnd());
 }
 
 export function prBodyHasDescriptionReviewMap(body: string | null | undefined): boolean {
@@ -343,7 +370,9 @@ export function planDescriptionPublish(params: {
   });
   const currentTitle = pullRequest.title;
   const titleRewrite = params.cfg.features.titleRewrite;
-  const title = titleRewrite ? payload.title.trim() : currentTitle;
+  const title = titleRewrite
+    ? egressGateway.sanitizeText("github_title", payload.title)
+    : currentTitle;
   return {
     title,
     body,

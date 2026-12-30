@@ -1,7 +1,8 @@
-import { log, type DrainContext, type WideEvent } from "evlog";
+import type { DrainContext, WideEvent } from "evlog";
 import { createDrainPipeline } from "evlog/pipeline";
 import { sendBatchToPostHog } from "evlog/posthog";
 import { sanitizeErrorForTelemetry } from "../errors/appError.ts";
+import { egressGateway } from "../security/egressGateway.ts";
 import {
   LOG_SHIPPING_MAX_QUEUED_BYTES,
   LOG_SHIPPING_MAX_QUEUED_LINES,
@@ -13,8 +14,15 @@ import {
 const RECORD_ENVELOPE_BYTES = 512;
 const ATTRIBUTE_ENVELOPE_BYTES = 64;
 
+export type LogShipperLogFn = (
+  level: "info" | "warn",
+  event: string,
+  meta: Record<string, unknown>,
+) => void;
+
 export type LogShipperOptions = Config["posthog"] & {
   readonly processRole: Config["runtime"]["role"];
+  readonly onLog?: LogShipperLogFn;
 };
 
 type QueuedLine = {
@@ -61,10 +69,18 @@ export function createLogShipper(options: LogShipperOptions): LogShipper {
     for (const line of lines) queuedBytes -= line.bytes;
   };
 
+  const emitDiagnostic = (level: "info" | "warn", event: string, meta: Record<string, unknown>) => {
+    options.onLog?.(level, event, meta);
+  };
+
   const recordDrop = (count: number, message: string) => {
     const firstDrop = droppedSinceReport === 0;
     droppedSinceReport += count;
-    if (firstDrop) log.warn({ event: "log_shipping_dropped", message });
+    if (firstDrop) {
+      emitDiagnostic("warn", "log_shipping_dropped", {
+        message: egressGateway.sanitizeText("evlog", message),
+      });
+    }
   };
 
   const send = async (batch: QueuedLine[]) => {
@@ -79,7 +95,7 @@ export function createLogShipper(options: LogShipperOptions): LogShipper {
       if (droppedSinceReport > 0) {
         const droppedEvents = droppedSinceReport;
         droppedSinceReport = 0;
-        log.info({ event: "log_shipping_recovered", droppedEvents });
+        emitDiagnostic("info", "log_shipping_recovered", { droppedEvents });
       }
     }
   };
@@ -94,7 +110,24 @@ export function createLogShipper(options: LogShipperOptions): LogShipper {
 
   return {
     push({ event }) {
-      const shipped = { ...event, processRole: options.processRole };
+      const sanitized = egressGateway.sanitizeRecord("evlog", {
+        ...event,
+        processRole: options.processRole,
+      });
+      const shipped: WideEvent = {
+        ...sanitized,
+        timestamp: typeof sanitized.timestamp === "string" ? sanitized.timestamp : event.timestamp,
+        level:
+          sanitized.level === "debug" ||
+          sanitized.level === "info" ||
+          sanitized.level === "warn" ||
+          sanitized.level === "error"
+            ? sanitized.level
+            : event.level,
+        service: typeof sanitized.service === "string" ? sanitized.service : event.service,
+        environment:
+          typeof sanitized.environment === "string" ? sanitized.environment : event.environment,
+      };
       const bytes = maxRecordBytes(shipped);
       if (bytes > LOG_SHIPPING_MAX_REQUEST_BYTES) {
         recordDrop(1, "log line exceeds the request size limit");
@@ -123,7 +156,7 @@ export function createLogShipper(options: LogShipperOptions): LogShipper {
       ]);
       clearTimeout(timer);
       if (outcome === "timeout") {
-        log.warn({ event: "log_shipping_shutdown_incomplete", unsentEvents: unsent });
+        emitDiagnostic("warn", "log_shipping_shutdown_incomplete", { unsentEvents: unsent });
       }
     },
   };

@@ -7,6 +7,7 @@ import {
 } from "../src/settings/index.ts";
 
 const {
+  getComment,
   listComments,
   updateComment,
   createCheckRun,
@@ -18,6 +19,7 @@ const {
   listReviews,
   installationOctokit,
 } = vi.hoisted(() => {
+  const getComment = vi.fn();
   const listComments = vi.fn();
   const updateComment = vi.fn();
   const createCheckRun = vi.fn();
@@ -59,6 +61,7 @@ const {
     },
     rest: {
       issues: {
+        getComment,
         listComments,
         updateComment,
         listLabelsOnIssue,
@@ -76,6 +79,7 @@ const {
     },
   }));
   return {
+    getComment,
     listComments,
     updateComment,
     createCheckRun,
@@ -100,7 +104,9 @@ import {
   dismissPullRequestReview,
   findIssueCommentBySentinel,
   findReviewCheckRunByName,
+  getIssueCommentIfSentinel,
   listPullRequestLabels,
+  resolveVerifiedSummaryCommentRef,
   updateReviewCheckRun,
   upsertReviewSummaryComment,
 } from "../src/github/reviewPublish.ts";
@@ -109,6 +115,7 @@ import { findPublishedThreadBatch } from "../src/github/prSurface.ts";
 
 describe("findIssueCommentBySentinel", () => {
   beforeEach(() => {
+    getComment.mockReset();
     listComments.mockReset();
     updateComment.mockReset();
     createCheckRun.mockReset();
@@ -119,42 +126,82 @@ describe("findIssueCommentBySentinel", () => {
     installationOctokit.mockClear();
   });
 
-  it("paginates and returns the last matching comment across pages", async () => {
+  it("paginates and returns the last bot-authored matching comment across pages", async () => {
+    const botUserId = 999;
     const filler = Array.from({ length: 100 }, (_, i) => ({
       id: i + 1,
+      user: { id: 42 },
       body: `comment ${i}`,
     }));
     listComments.mockResolvedValueOnce({ data: filler }).mockResolvedValueOnce({
       data: [
-        { id: 101, body: `${REVIEW_SUMMARY_SENTINEL}\n\nold` },
-        { id: 102, body: `${REVIEW_SUMMARY_SENTINEL}\n\nnewest` },
+        { id: 101, user: { id: botUserId }, body: `${REVIEW_SUMMARY_SENTINEL}\n\nold` },
+        { id: 102, user: { id: botUserId }, body: `${REVIEW_SUMMARY_SENTINEL}\n\nnewest` },
+        { id: 103, user: { id: 777 }, body: `${REVIEW_SUMMARY_SENTINEL}\n\nspoofed` },
       ],
     });
 
-    const hit = await findIssueCommentBySentinel("tok", "o", "r", 42, REVIEW_SUMMARY_SENTINEL);
+    const hit = await findIssueCommentBySentinel(
+      "tok",
+      "o",
+      "r",
+      42,
+      REVIEW_SUMMARY_SENTINEL,
+      undefined,
+      botUserId,
+    );
 
     expect(listComments).toHaveBeenCalledTimes(2);
     expect(hit).toEqual({
       id: 102,
       url: undefined,
       body: `${REVIEW_SUMMARY_SENTINEL}\n\nnewest`,
+      authorId: botUserId,
     });
   });
 
-  it("returns null when no comment matches", async () => {
-    listComments.mockResolvedValueOnce({ data: [{ id: 1, body: "hello" }] });
+  it("refuses to match comments without a verified botUserId", async () => {
+    listComments.mockResolvedValueOnce({
+      data: [{ id: 102, user: { id: 999 }, body: `${REVIEW_SUMMARY_SENTINEL}\n\nnewest` }],
+    });
 
     const hit = await findIssueCommentBySentinel("tok", "o", "r", 1, REVIEW_SUMMARY_SENTINEL);
+
+    expect(hit).toBeNull();
+    expect(listComments).not.toHaveBeenCalled();
+  });
+
+  it("returns null when no comment matches", async () => {
+    listComments.mockResolvedValueOnce({ data: [{ id: 1, user: { id: 999 }, body: "hello" }] });
+
+    const hit = await findIssueCommentBySentinel(
+      "tok",
+      "o",
+      "r",
+      1,
+      REVIEW_SUMMARY_SENTINEL,
+      undefined,
+      999,
+    );
 
     expect(hit).toBeNull();
   });
 
   it("uses a scan-derived existing summary ref without paginating again", async () => {
+    const botUserId = 999;
     listComments.mockResolvedValueOnce({
-      data: [{ id: 102, body: `${REVIEW_SUMMARY_SENTINEL}\n\nnewest` }],
+      data: [{ id: 102, user: { id: botUserId }, body: `${REVIEW_SUMMARY_SENTINEL}\n\nnewest` }],
     });
 
-    const found = await findIssueCommentBySentinel("tok", "o", "r", 1, REVIEW_SUMMARY_SENTINEL);
+    const found = await findIssueCommentBySentinel(
+      "tok",
+      "o",
+      "r",
+      1,
+      REVIEW_SUMMARY_SENTINEL,
+      undefined,
+      botUserId,
+    );
     const result = await upsertReviewSummaryComment(
       "tok",
       "o",
@@ -163,6 +210,8 @@ describe("findIssueCommentBySentinel", () => {
       `${REVIEW_SUMMARY_SENTINEL}\n\nupdated`,
       REVIEW_SUMMARY_SENTINEL,
       found,
+      undefined,
+      botUserId,
     );
 
     expect(result).toEqual({ id: 102, updated: true });
@@ -171,8 +220,66 @@ describe("findIssueCommentBySentinel", () => {
       expect.objectContaining({
         comment_id: 102,
         body: `${REVIEW_SUMMARY_SENTINEL}\n\nupdated`,
+        request: { retries: 0 },
       }),
     );
+  });
+
+  it("rejects hint comments authored by another user even when sentinel matches", async () => {
+    getComment.mockResolvedValueOnce({
+      data: {
+        id: 500,
+        html_url: "https://github.com/o/r/pull/1#issuecomment-500",
+        user: { id: 12345 },
+        body: `${REVIEW_SUMMARY_SENTINEL}\n\nspoofed`,
+      },
+    });
+    listComments.mockResolvedValueOnce({
+      data: [
+        {
+          id: 500,
+          html_url: "https://github.com/o/r/pull/1#issuecomment-500",
+          user: { id: 12345 },
+          body: `${REVIEW_SUMMARY_SENTINEL}\n\nspoofed`,
+        },
+        {
+          id: 501,
+          html_url: "https://github.com/o/r/pull/1#issuecomment-501",
+          user: { id: 999 },
+          body: `${REVIEW_SUMMARY_SENTINEL}\n\nauthentic`,
+        },
+      ],
+    });
+
+    await expect(
+      getIssueCommentIfSentinel("tok", "o", "r", 500, REVIEW_SUMMARY_SENTINEL, undefined, 999),
+    ).resolves.toBeNull();
+
+    getComment.mockResolvedValueOnce({
+      data: {
+        id: 500,
+        html_url: "https://github.com/o/r/pull/1#issuecomment-500",
+        user: { id: 12345 },
+        body: `${REVIEW_SUMMARY_SENTINEL}\n\nspoofed`,
+      },
+    });
+    const resolved = await resolveVerifiedSummaryCommentRef(
+      "tok",
+      "o",
+      "r",
+      1,
+      REVIEW_SUMMARY_SENTINEL,
+      500,
+      undefined,
+      999,
+    );
+    expect(resolved).toEqual({
+      id: 501,
+      url: "https://github.com/o/r/pull/1#issuecomment-501",
+      body: `${REVIEW_SUMMARY_SENTINEL}\n\nauthentic`,
+      authorId: 999,
+      source: "scan",
+    });
   });
 });
 

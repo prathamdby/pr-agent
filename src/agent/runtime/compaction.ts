@@ -13,9 +13,8 @@ import {
   SESSION_OVERFLOW_COMPACT_MAX,
 } from "../../settings/index.ts";
 import {
-  COMPACTION_SUMMARY_PREFIX,
-  COMPACTION_SUMMARY_SUFFIX,
   SUMMARIZATION_SYSTEM_PROMPT,
+  renderCompactedWorkingMemory,
   renderCompactionUserPrompt,
 } from "../../prompts/featurePrompts.ts";
 import type { SessionTrace } from "./sessionTrace.ts";
@@ -278,7 +277,7 @@ export async function compactAgentMessages(params: {
   if (!summary) return undefined;
   const summaryMessage: AgentMessage = {
     role: "user",
-    content: `${COMPACTION_SUMMARY_PREFIX}${summary}${COMPACTION_SUMMARY_SUFFIX}`,
+    content: renderCompactedWorkingMemory(summary),
     timestamp: Date.now(),
   };
   return [...leadingSystem, summaryMessage, ...retained];
