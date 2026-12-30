@@ -5,8 +5,10 @@ import type { PrResource, ReplyTarget } from "../agentWork/types.ts";
 import { isUnfencedSurface, type SurfaceFence } from "../agentWork/writeFence.ts";
 import type { CiCheckRunSnapshot, CiLegacyStatus } from "../review/ci.ts";
 import type { ReviewThreadComment } from "../review/run/reviewPriorFeedback.ts";
+import type { EgressGateway } from "../security/contracts.ts";
 import type { Config, GithubReactionContent } from "../settings/index.ts";
 import type { InstallationToken } from "./installationToken.ts";
+import type { GitHubTokenBroker } from "./tokenBrokerContracts.ts";
 import type {
   CiStatusSourcesResult,
   DownloadActionsJobLogsResult,
@@ -133,9 +135,12 @@ export type PrSurfaceMutationBoundary = {
 export type CreatePrSurfaceParams = PrResource & {
   readonly cfg: Pick<Config, "github">;
   readonly installationId: number;
+  readonly repoId?: number;
   readonly installation?: InstallationToken;
   readonly capabilities?: ReviewCapabilityPolicy;
   readonly tokenResolver?: () => Promise<InstallationToken>;
+  readonly tokenBroker?: GitHubTokenBroker;
+  readonly egress?: EgressGateway;
 };
 
 export type FencedPrSurfaceParams = CreatePrSurfaceParams & {

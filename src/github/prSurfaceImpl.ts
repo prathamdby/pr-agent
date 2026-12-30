@@ -41,6 +41,7 @@ import {
 } from "./reviewThreadResolution.ts";
 import { stopPaginatedPage } from "./appAuth.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
+import { isRecord } from "../util/typeGuards.ts";
 import type { ReplyTarget } from "../agentWork/types.ts";
 import {
   COMMENT_PAGINATION_MAX_PAGES,
@@ -68,8 +69,96 @@ import { errorMessage } from "../errors/appError.ts";
 import { AppError } from "../errors/appError.ts";
 import {
   isConfirmedCapabilityDenial,
+  minimalInstallationPermissions,
+  SURFACE_SCOPED_PERMISSIONS,
   type InstallationOperation,
 } from "./installationCapabilities.ts";
+import { withScopedToken } from "./tokenBroker.ts";
+
+const THREAD_OWNERSHIP_QUERY = `
+query($threadId: ID!) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      id
+      pullRequest {
+        number
+        repository {
+          name
+          owner { login }
+          nameWithOwner
+        }
+      }
+    }
+  }
+}
+`;
+
+function surfaceBindingError(message: string, context?: Record<string, unknown>): AppError {
+  return new AppError({
+    domain: "github",
+    kind: "essential_access_denied",
+    message,
+    ...(context != null ? { context } : {}),
+  });
+}
+
+function surfaceHeadBindingError(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  expectedHeadSha: string,
+  actualHeadSha: string,
+): AppError {
+  return new AppError({
+    domain: "github",
+    kind: "head_sha_mismatch",
+    message: "Mutation head SHA does not match the bound pull request head",
+    context: { owner, repo, prNumber, expectedHeadSha, actualHeadSha },
+  });
+}
+
+function urlMatchesRepositoryNumber(
+  value: unknown,
+  owner: string,
+  repo: string,
+  kind: "issues" | "pulls",
+  number: number,
+): boolean {
+  if (typeof value !== "string") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  const segments = parsed.pathname.split("/").filter((segment) => segment.length > 0);
+  if (segments.length < 5) return false;
+  return (
+    segments[0] === "repos" &&
+    segments[1]?.toLowerCase() === owner.toLowerCase() &&
+    segments[2]?.toLowerCase() === repo.toLowerCase() &&
+    segments[3] === kind &&
+    Number(segments[4]) === number
+  );
+}
+
+function claimsRepositoryPull(
+  ownerLogin: string | undefined,
+  repoName: string | undefined,
+  nameWithOwner: string | undefined,
+  owner: string,
+  repo: string,
+): boolean {
+  if (
+    ownerLogin != null &&
+    repoName != null &&
+    ownerLogin.toLowerCase() === owner.toLowerCase() &&
+    repoName.toLowerCase() === repo.toLowerCase()
+  ) {
+    return true;
+  }
+  return nameWithOwner != null && nameWithOwner.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+}
 
 async function listConversationCommentsForPr(
   token: string,
@@ -509,7 +598,14 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
   const { cfg, installationId, owner, repo, prNumber } = params;
   let installation: InstallationToken | undefined = params.installation;
   let botUserId: number | undefined;
+  let botLogin: string | undefined;
   let botIdentityLoaded = false;
+
+  function fallbackPermissions(): Readonly<Record<string, "read" | "write">> {
+    return params.capabilities?.observation.permissions
+      ? minimalInstallationPermissions(params.capabilities.observation.permissions)
+      : { ...SURFACE_SCOPED_PERMISSIONS };
+  }
 
   async function ensureAuth(): Promise<{ token: string; expiresAtTs: number }> {
     if (params.tokenResolver) {
@@ -519,7 +615,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     if (installation != null && !isInstallationTokenNearExpiry(installation.expiresAtTs)) {
       return { token: installation.token, expiresAtTs: installation.expiresAtTs };
     }
-    const fresh = await mintInstallationToken(cfg, installationId);
+    const fresh = await mintInstallationToken(cfg, installationId, {
+      repositories: [repo],
+      permissions: fallbackPermissions(),
+    });
     installation = fresh;
     return { token: fresh.token, expiresAtTs: fresh.expiresAtTs };
   }
@@ -529,6 +628,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     try {
       const bot = await getAppBotIdentity(cfg);
       botUserId = bot.userId;
+      botLogin = bot.login;
       botIdentityLoaded = true;
     } catch (error) {
       logWarn("pr_surface_bot_identity_failed", {
@@ -538,8 +638,290 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         message: sanitizeLogMessage(errorMessage(error)),
       });
       botUserId = undefined;
+      botLogin = undefined;
     }
     return botUserId;
+  }
+
+  function egressText(
+    surface: "github_markdown" | "github_title" | "ci_summary",
+    text: string,
+  ): string {
+    return params.egress ? params.egress.sanitizeText(surface, text) : text;
+  }
+
+  function threadScope() {
+    return {
+      installationId,
+      repoId: params.repoId ?? 0,
+      owner,
+      repo,
+      prNumber,
+    };
+  }
+
+  async function verifyBotOwnership(
+    user: unknown,
+    label: string,
+    context: Record<string, unknown>,
+  ): Promise<void> {
+    const expectedBotId = await ensureBotUserId();
+    if (expectedBotId == null) return;
+    const actualUserId = isRecord(user) && typeof user.id === "number" ? user.id : undefined;
+    const actualLogin = isRecord(user) && typeof user.login === "string" ? user.login : undefined;
+    if (
+      actualUserId !== expectedBotId &&
+      !(actualUserId == null && botLogin != null && actualLogin === botLogin)
+    ) {
+      throw surfaceBindingError(`${label} is not owned by the GitHub App bot`, {
+        ...context,
+        expectedBotUserId: expectedBotId,
+        actualUserId: actualUserId ?? null,
+      });
+    }
+  }
+
+  async function verifyIssueCommentOwnership(
+    commentId: number,
+    token: string,
+    expiresAtTs?: number,
+  ): Promise<void> {
+    const octokit = installationOctokit(token, expiresAtTs);
+    const getComment = octokit.rest.issues.getComment;
+    if (typeof getComment === "function") {
+      let raw: unknown;
+      try {
+        raw = (await getComment({ owner, repo, comment_id: commentId })).data;
+      } catch (error) {
+        if (httpStatus(error) === 404) {
+          throw surfaceBindingError("Issue comment does not exist for the bound pull request", {
+            commentId,
+          });
+        }
+        throw error;
+      }
+      if (!isRecord(raw)) {
+        throw surfaceBindingError("GitHub returned malformed issue comment data", { commentId });
+      }
+      if (raw.id !== commentId) {
+        throw surfaceBindingError("GitHub returned a different issue comment", { commentId });
+      }
+      if (!urlMatchesRepositoryNumber(raw.issue_url, owner, repo, "issues", prNumber)) {
+        throw surfaceBindingError("Issue comment does not belong to the bound pull request", {
+          commentId,
+        });
+      }
+      await verifyBotOwnership(raw.user, "Issue comment", { commentId });
+      return;
+    }
+    const listed = await listConversationCommentsForPr(token, owner, repo, prNumber, expiresAtTs);
+    const comment = listed.comments.find((entry) => entry.id === commentId);
+    if (comment == null) {
+      throw surfaceBindingError("Issue comment does not belong to the bound pull request", {
+        commentId,
+      });
+    }
+    const expectedBotId = await ensureBotUserId();
+    if (expectedBotId != null && (botLogin == null || comment.authorLogin !== botLogin)) {
+      throw surfaceBindingError("Issue comment is not owned by the GitHub App bot", {
+        commentId,
+        expectedBotLogin: botLogin ?? null,
+      });
+    }
+  }
+
+  async function verifyReviewCommentOwnership(
+    commentId: number,
+    token: string,
+    expiresAtTs?: number,
+  ): Promise<void> {
+    const octokit = installationOctokit(token, expiresAtTs);
+    const getReviewComment = octokit.rest.pulls.getReviewComment;
+    if (typeof getReviewComment === "function") {
+      let raw: unknown;
+      try {
+        raw = (await getReviewComment({ owner, repo, comment_id: commentId })).data;
+      } catch (error) {
+        if (httpStatus(error) === 404) {
+          throw surfaceBindingError("Review comment does not exist for the bound pull request", {
+            commentId,
+          });
+        }
+        throw error;
+      }
+      if (!isRecord(raw)) {
+        throw surfaceBindingError("GitHub returned malformed review comment data", { commentId });
+      }
+      if (raw.id !== commentId) {
+        throw surfaceBindingError("GitHub returned a different review comment", { commentId });
+      }
+      const pullRequestUrl = Reflect.get(raw, "pull_request_url");
+      if (
+        typeof pullRequestUrl === "string" &&
+        !urlMatchesRepositoryNumber(pullRequestUrl, owner, repo, "pulls", prNumber)
+      ) {
+        throw surfaceBindingError("Review comment does not belong to the bound pull request", {
+          commentId,
+        });
+      }
+      await verifyBotOwnership(raw.user, "Review comment", { commentId });
+      return;
+    }
+    const listed = await listReviewCommentsForPr(token, owner, repo, prNumber, expiresAtTs);
+    const comment = listed.comments.find((entry) => entry.id === commentId);
+    if (comment == null) {
+      throw surfaceBindingError("Review comment does not belong to the bound pull request", {
+        commentId,
+      });
+    }
+    const expectedBotId = await ensureBotUserId();
+    if (expectedBotId != null) {
+      if (comment.userId != null) {
+        if (comment.userId !== expectedBotId) {
+          throw surfaceBindingError("Review comment is not owned by the GitHub App bot", {
+            commentId,
+            expectedBotUserId: expectedBotId,
+            actualUserId: comment.userId,
+          });
+        }
+      } else if (botLogin == null || comment.authorLogin !== botLogin) {
+        throw surfaceBindingError("Review comment is not owned by the GitHub App bot", {
+          commentId,
+          expectedBotLogin: botLogin ?? null,
+        });
+      }
+    }
+  }
+
+  async function verifyReviewOwnership(
+    reviewId: number,
+    token: string,
+    expiresAtTs?: number,
+  ): Promise<void> {
+    const octokit = installationOctokit(token, expiresAtTs);
+    const getReview = octokit.rest.pulls.getReview;
+    if (typeof getReview === "function") {
+      let raw: unknown;
+      try {
+        raw = (await getReview({ owner, repo, pull_number: prNumber, review_id: reviewId })).data;
+      } catch (error) {
+        if (httpStatus(error) === 404) {
+          throw surfaceBindingError("Review does not exist for the bound pull request", {
+            reviewId,
+          });
+        }
+        throw error;
+      }
+      if (!isRecord(raw)) {
+        throw surfaceBindingError("GitHub returned malformed pull request review data", {
+          reviewId,
+        });
+      }
+      if (raw.id !== reviewId) {
+        throw surfaceBindingError("GitHub returned a different pull request review", {
+          reviewId,
+        });
+      }
+      const pullRequestUrl = Reflect.get(raw, "pull_request_url");
+      if (
+        typeof pullRequestUrl === "string" &&
+        !urlMatchesRepositoryNumber(pullRequestUrl, owner, repo, "pulls", prNumber)
+      ) {
+        throw surfaceBindingError("Review does not belong to the bound pull request", {
+          reviewId,
+        });
+      }
+      return;
+    }
+    const reviews = await listPullRequestReviewsForPr(token, owner, repo, prNumber, expiresAtTs);
+    if (!reviews.some((review) => review.id === reviewId)) {
+      throw surfaceBindingError("Review does not belong to the bound pull request", {
+        reviewId,
+      });
+    }
+  }
+
+  async function verifyHeadMatches(
+    headSha: string,
+    token: string,
+    expiresAtTs?: number,
+  ): Promise<void> {
+    const head = await getPullRequestHead(token, owner, repo, prNumber, expiresAtTs);
+    if (head.headSha !== headSha) {
+      throw surfaceHeadBindingError(owner, repo, prNumber, head.headSha, headSha);
+    }
+  }
+
+  async function verifyCheckRunHead(
+    checkRunId: number,
+    token: string,
+    expiresAtTs?: number,
+  ): Promise<void> {
+    const head = await getPullRequestHead(token, owner, repo, prNumber, expiresAtTs);
+    const octokit = installationOctokit(token, expiresAtTs);
+    const getCheckRun = octokit.rest.checks.get;
+    if (typeof getCheckRun !== "function") {
+      throw surfaceBindingError("Cannot verify review check-run ownership", { checkRunId });
+    }
+    let raw: unknown;
+    try {
+      raw = (await getCheckRun({ owner, repo, check_run_id: checkRunId })).data;
+    } catch (error) {
+      if (httpStatus(error) === 404) {
+        throw surfaceBindingError("Check run does not exist for the bound pull request", {
+          checkRunId,
+        });
+      }
+      throw error;
+    }
+    if (!isRecord(raw) || typeof raw.head_sha !== "string") {
+      throw surfaceBindingError("GitHub returned malformed check-run data", { checkRunId });
+    }
+    if (raw.head_sha !== head.headSha) {
+      throw surfaceHeadBindingError(owner, repo, prNumber, head.headSha, raw.head_sha);
+    }
+  }
+
+  async function verifyThreadOwnership(
+    threadId: string,
+    token: string,
+    expiresAtTs?: number,
+  ): Promise<void> {
+    const octokit = installationOctokit(token, expiresAtTs);
+    const response: unknown = await octokit.graphql(THREAD_OWNERSHIP_QUERY, { threadId });
+    const node =
+      isRecord(response) && isRecord(response.node)
+        ? response.node
+        : isRecord(response) && isRecord(response.data) && isRecord(response.data.node)
+          ? response.data.node
+          : undefined;
+    if (node == null || node.id !== threadId) {
+      throw surfaceBindingError("Review thread does not belong to the bound pull request", {
+        threadId,
+      });
+    }
+    const pullRequest = isRecord(node.pullRequest) ? node.pullRequest : undefined;
+    if (pullRequest == null || pullRequest.number !== prNumber) {
+      throw surfaceBindingError("Review thread belongs to a different pull request", {
+        threadId,
+      });
+    }
+    const repository = isRecord(pullRequest.repository) ? pullRequest.repository : undefined;
+    const repoOwner =
+      repository != null && isRecord(repository.owner) && typeof repository.owner.login === "string"
+        ? repository.owner.login
+        : undefined;
+    const repoName =
+      repository != null && typeof repository.name === "string" ? repository.name : undefined;
+    const nameWithOwner =
+      repository != null && typeof repository.nameWithOwner === "string"
+        ? repository.nameWithOwner
+        : undefined;
+    if (!claimsRepositoryPull(repoOwner, repoName, nameWithOwner, owner, repo)) {
+      throw surfaceBindingError("Review thread belongs to a different repository", {
+        threadId,
+      });
+    }
   }
 
   const surface = {
@@ -564,6 +946,19 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     async setAcknowledgementReaction(targets, kind) {
       const { token, expiresAtTs } = await ensureAuth();
       const botId = await ensureBotUserId();
+      for (const target of targets) {
+        if (target.kind === "pr") {
+          if (target.prNumber !== prNumber) {
+            throw surfaceBindingError("Reaction target belongs to a different pull request", {
+              targetPrNumber: target.prNumber,
+            });
+          }
+        } else if (target.kind === "issueComment") {
+          await verifyIssueCommentOwnership(target.commentId, token, expiresAtTs);
+        } else {
+          await verifyReviewCommentOwnership(target.commentId, token, expiresAtTs);
+        }
+      }
       await reactOnAckTargets(
         token,
         owner,
@@ -577,8 +972,20 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     },
 
     async replyAt(target, body) {
+      if (target.prNumber !== prNumber) {
+        throw surfaceBindingError("Reply target belongs to a different pull request", {
+          targetPrNumber: target.prNumber,
+        });
+      }
       const { token, expiresAtTs } = await ensureAuth();
-      return postSlashReply(token, owner, repo, target, body, expiresAtTs);
+      return postSlashReply(
+        token,
+        owner,
+        repo,
+        target,
+        egressText("github_markdown", body),
+        expiresAtTs,
+      );
     },
 
     async findProgressComment(sentinel) {
@@ -612,6 +1019,9 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async upsertProgressComment(body, sentinel, knownExisting) {
       const { token, expiresAtTs } = await ensureAuth();
+      if (knownExisting != null) {
+        await verifyIssueCommentOwnership(knownExisting.id, token, expiresAtTs);
+      }
       const mappedKnown =
         knownExisting == null ? knownExisting : { id: knownExisting.id, url: knownExisting.url };
       return upsertReviewSummaryComment(
@@ -619,7 +1029,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         owner,
         repo,
         prNumber,
-        body,
+        egressText("github_markdown", body),
         sentinel,
         mappedKnown,
         expiresAtTs,
@@ -628,7 +1038,15 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async editComment(commentId, body) {
       const { token, expiresAtTs } = await ensureAuth();
-      await updateIssueComment(token, owner, repo, commentId, body, expiresAtTs);
+      await verifyIssueCommentOwnership(commentId, token, expiresAtTs);
+      await updateIssueComment(
+        token,
+        owner,
+        repo,
+        commentId,
+        egressText("github_markdown", body),
+        expiresAtTs,
+      );
     },
 
     async listReviewComments() {
@@ -643,7 +1061,18 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async setReviewCommitStatus(headSha, status) {
       const { token, expiresAtTs } = await ensureAuth();
-      await setReviewCommitStatus(token, owner, repo, headSha, status, expiresAtTs);
+      await verifyHeadMatches(headSha, token, expiresAtTs);
+      await setReviewCommitStatus(
+        token,
+        owner,
+        repo,
+        headSha,
+        {
+          ...status,
+          description: egressText("ci_summary", status.description),
+        },
+        expiresAtTs,
+      );
     },
 
     async publishThreadBatch(review: ThreadBatchReview) {
@@ -654,9 +1083,14 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         repo,
         prNumber,
         {
-          body: review.body,
+          body: egressText("github_markdown", review.body),
           event: review.event,
-          comments: review.comments ? [...review.comments] : undefined,
+          comments: review.comments
+            ? review.comments.map((comment) => ({
+                ...comment,
+                body: egressText("github_markdown", comment.body),
+              }))
+            : undefined,
           commitId: review.commitId,
         },
         expiresAtTs,
@@ -666,7 +1100,15 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async dismissPullRequestReview(review) {
       const { token, expiresAtTs } = await ensureAuth();
-      await dismissGithubPullRequestReview(token, owner, repo, prNumber, review, expiresAtTs);
+      await verifyReviewOwnership(review.reviewId, token, expiresAtTs);
+      await dismissGithubPullRequestReview(
+        token,
+        owner,
+        repo,
+        prNumber,
+        { ...review, message: egressText("github_markdown", review.message) },
+        expiresAtTs,
+      );
     },
 
     async listInlineReviewThreads() {
@@ -680,12 +1122,70 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     },
 
     async resolveInlineReviewThread(threadId) {
+      if (params.capabilities?.access("contentsWrite") !== "available") {
+        throw new AppError({
+          domain: "github",
+          kind: "essential_access_denied",
+          message: "GitHub installation cannot resolve review threads",
+          context: { operation: "contentsWrite" },
+        });
+      }
+      if (params.tokenBroker) {
+        await withScopedToken(
+          params.tokenBroker,
+          { scope: threadScope(), role: "resolve_thread" },
+          async (scoped) => {
+            const expiresAtTs = Date.parse(scoped.expiresAt);
+            await verifyThreadOwnership(
+              threadId,
+              scoped.token,
+              Number.isFinite(expiresAtTs) ? expiresAtTs : undefined,
+            );
+            await resolveReviewThread(
+              scoped.token,
+              threadId,
+              Number.isFinite(expiresAtTs) ? expiresAtTs : undefined,
+            );
+          },
+        );
+        return;
+      }
       const { token, expiresAtTs } = await ensureAuth();
+      await verifyThreadOwnership(threadId, token, expiresAtTs);
       await resolveReviewThread(token, threadId, expiresAtTs);
     },
 
     async unresolveInlineReviewThread(threadId) {
+      if (params.capabilities?.access("contentsWrite") !== "available") {
+        throw new AppError({
+          domain: "github",
+          kind: "essential_access_denied",
+          message: "GitHub installation cannot resolve review threads",
+          context: { operation: "contentsWrite" },
+        });
+      }
+      if (params.tokenBroker) {
+        await withScopedToken(
+          params.tokenBroker,
+          { scope: threadScope(), role: "resolve_thread" },
+          async (scoped) => {
+            const expiresAtTs = Date.parse(scoped.expiresAt);
+            await verifyThreadOwnership(
+              threadId,
+              scoped.token,
+              Number.isFinite(expiresAtTs) ? expiresAtTs : undefined,
+            );
+            await unresolveReviewThread(
+              scoped.token,
+              threadId,
+              Number.isFinite(expiresAtTs) ? expiresAtTs : undefined,
+            );
+          },
+        );
+        return;
+      }
       const { token, expiresAtTs } = await ensureAuth();
+      await verifyThreadOwnership(threadId, token, expiresAtTs);
       await unresolveReviewThread(token, threadId, expiresAtTs);
     },
 
@@ -718,13 +1218,14 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async startReviewCheck(headSha, externalId, summary = "PR Agent review is in progress.") {
       const { token, expiresAtTs } = await ensureAuth();
+      await verifyHeadMatches(headSha, token, expiresAtTs);
       return createGithubCheckRunOrRecoverDuplicate(
         token,
         owner,
         repo,
         headSha,
         externalId,
-        summary,
+        egressText("ci_summary", summary),
         expiresAtTs,
       );
     },
@@ -744,6 +1245,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async finishReviewCheck(outcome: ReviewCheckOutcome) {
       const { token, expiresAtTs } = await ensureAuth();
+      await verifyCheckRunHead(outcome.checkRunId, token, expiresAtTs);
       const name = outcome.name ?? REVIEW_CHECK_RUN_NAME;
       await updateReviewCheckRun(
         token,
@@ -754,7 +1256,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
           name,
           conclusion: outcome.conclusion,
           completedAt: new Date().toISOString(),
-          summary: outcome.summary,
+          summary: egressText("ci_summary", outcome.summary),
           detailsUrl: outcome.detailsUrl,
         },
         expiresAtTs,
@@ -823,13 +1325,14 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async editReviewComment(commentId, body) {
       const { token, expiresAtTs } = await ensureAuth();
+      await verifyReviewCommentOwnership(commentId, token, expiresAtTs);
       const octokit = installationOctokit(token, expiresAtTs);
       try {
         await octokit.rest.pulls.updateReviewComment({
           owner,
           repo,
           comment_id: commentId,
-          body,
+          body: egressText("github_markdown", body),
         });
         return true;
       } catch (error) {
@@ -845,8 +1348,8 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         owner,
         repo,
         pull_number: prNumber,
-        title: update.title,
-        body: update.body,
+        title: egressText("github_title", update.title),
+        body: egressText("github_markdown", update.body),
       });
       return { prNumber };
     },
@@ -887,13 +1390,22 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     },
   } satisfies PrSurface;
   const policy = params.capabilities;
-  if (!policy) return surface;
   function guard<Args extends unknown[], Result>(
     operation: InstallationOperation,
     original: (...args: Args) => Promise<Result>,
+    mutation = false,
   ): (...args: Args) => Promise<Result> {
     return async (...args) => {
-      if (policy?.access(operation) === "denied") {
+      if (policy == null) {
+        if (mutation) {
+          throw new AppError({
+            domain: "github",
+            kind: "essential_access_denied",
+            message: "GitHub capability policy is required for PR surface mutations",
+            context: { operation },
+          });
+        }
+      } else if (policy.access(operation) === "denied") {
         throw new AppError({
           domain: "github",
           kind: "essential_access_denied",
@@ -920,41 +1432,58 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     ...surface,
     getHead: guard("pullRequestsRead", surface.getHead.bind(surface)),
     getHeadSha: guard("pullRequestsRead", surface.getHeadSha.bind(surface)),
+    getBotLogin: guard("pullRequestsRead", surface.getBotLogin.bind(surface)),
     getReviewCommitStatuses: guard("statusesRead", surface.getReviewCommitStatuses.bind(surface)),
     setAcknowledgementReaction: guard(
       "reactionsWrite",
       surface.setAcknowledgementReaction.bind(surface),
+      true,
     ),
-    replyAt: guard("commentsWrite", surface.replyAt.bind(surface)),
+    replyAt: guard("commentsWrite", surface.replyAt.bind(surface), true),
     findProgressComment: guard("pullRequestsRead", surface.findProgressComment.bind(surface)),
     resolveProgressComment: guard("pullRequestsRead", surface.resolveProgressComment.bind(surface)),
-    upsertProgressComment: guard("commentsWrite", surface.upsertProgressComment.bind(surface)),
-    editComment: guard("commentsWrite", surface.editComment.bind(surface)),
+    upsertProgressComment: guard(
+      "commentsWrite",
+      surface.upsertProgressComment.bind(surface),
+      true,
+    ),
+    editComment: guard("commentsWrite", surface.editComment.bind(surface), true),
     listReviewComments: guard("pullRequestsRead", surface.listReviewComments.bind(surface)),
     listPullRequestReviews: guard("pullRequestsRead", surface.listPullRequestReviews.bind(surface)),
-    setReviewCommitStatus: guard("statusesWrite", surface.setReviewCommitStatus.bind(surface)),
-    publishThreadBatch: guard("reviewWrite", surface.publishThreadBatch.bind(surface)),
-    dismissPullRequestReview: guard("reviewWrite", surface.dismissPullRequestReview.bind(surface)),
+    setReviewCommitStatus: guard(
+      "statusesWrite",
+      surface.setReviewCommitStatus.bind(surface),
+      true,
+    ),
+    publishThreadBatch: guard("reviewWrite", surface.publishThreadBatch.bind(surface), true),
+    dismissPullRequestReview: guard(
+      "reviewWrite",
+      surface.dismissPullRequestReview.bind(surface),
+      true,
+    ),
     listInlineReviewThreads: guard(
       "pullRequestsRead",
       surface.listInlineReviewThreads.bind(surface),
     ),
     getReviewThread: guard("pullRequestsRead", surface.getReviewThread.bind(surface)),
     resolveInlineReviewThread: guard(
-      "reviewWrite",
+      "contentsWrite",
       surface.resolveInlineReviewThread.bind(surface),
+      true,
     ),
     unresolveInlineReviewThread: guard(
-      "reviewWrite",
+      "contentsWrite",
       surface.unresolveInlineReviewThread.bind(surface),
+      true,
     ),
     listChangedFiles: guard("pullRequestsRead", surface.listChangedFiles.bind(surface)),
     listCommitCompareFiles: guard("contentsRead", surface.listCommitCompareFiles.bind(surface)),
     getLabels: guard("labelsRead", surface.getLabels.bind(surface)),
-    setLabels: guard("labelsWrite", surface.setLabels.bind(surface)),
-    startReviewCheck: guard("checksWrite", surface.startReviewCheck.bind(surface)),
+    setLabels: guard("labelsWrite", surface.setLabels.bind(surface), true),
+    startReviewCheck: guard("checksWrite", surface.startReviewCheck.bind(surface), true),
     findReviewCheck: guard("checksRead", surface.findReviewCheck.bind(surface)),
-    finishReviewCheck: guard("checksWrite", surface.finishReviewCheck.bind(surface)),
+    finishReviewCheck: guard("checksWrite", surface.finishReviewCheck.bind(surface), true),
+    getCiStatus: guard("pullRequestsRead", surface.getCiStatus.bind(surface)),
     listPullsForHead: guard("pullRequestsRead", surface.listPullsForHead.bind(surface)),
     listFailingActionsJobs: guard("actionsRead", surface.listFailingActionsJobs.bind(surface)),
     downloadActionsJobLogs: guard("actionsRead", surface.downloadActionsJobLogs.bind(surface)),
@@ -963,8 +1492,9 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
       "pullRequestsRead",
       surface.listConversationComments.bind(surface),
     ),
-    editReviewComment: guard("reviewWrite", surface.editReviewComment.bind(surface)),
-    updatePullRequest: guard("reviewWrite", surface.updatePullRequest.bind(surface)),
+    editReviewComment: guard("reviewWrite", surface.editReviewComment.bind(surface), true),
+    updatePullRequest: guard("reviewWrite", surface.updatePullRequest.bind(surface), true),
     listPushedCommits: guard("pullRequestsRead", surface.listPushedCommits.bind(surface)),
+    lookupGitHubUser: guard("pullRequestsRead", surface.lookupGitHubUser.bind(surface)),
   };
 }

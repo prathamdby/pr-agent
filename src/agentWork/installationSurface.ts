@@ -25,6 +25,7 @@ export {
   type GithubRepositoryScope,
 } from "./githubCapabilitiesRepository.ts";
 import { githubAppIdentityKey } from "../github/appAuth.ts";
+import { createGitHubTokenBroker } from "../github/tokenBroker.ts";
 import {
   getAppBotIdentity,
   lookupRepositoryInstallation,
@@ -42,11 +43,15 @@ import {
   createReviewCapabilityPolicy,
   installationCapabilitiesFromPermissions,
   deniedInstallationCapabilities,
-  unknownInstallationCapabilities,
+  minimalInstallationPermissions,
   parseInstallationPermissions,
+  SURFACE_SCOPED_PERMISSIONS,
+  surfacePermissionsForAvailability,
+  unknownInstallationCapabilities,
   type InstallationCapabilities,
   type InstallationPermissions,
   type ReviewCapabilityPolicy,
+  type ScopedPermissionMap,
 } from "../github/installationCapabilities.ts";
 import { AppError } from "../errors/appError.ts";
 
@@ -58,6 +63,7 @@ export type InstallationSurfaceDependencies = {
   readonly surface: typeof createPrSurface;
   readonly now: () => number;
   readonly lookupInstallation?: typeof lookupRepositoryInstallation;
+  readonly createBroker?: typeof createGitHubTokenBroker;
 };
 export type InstallationPreflightParams = {
   readonly cfg: AppConfig;
@@ -77,6 +83,7 @@ const repositoryKey = (params: InstallationPreflightParams) =>
 const permissionKey = (permissions: InstallationPermissions) =>
   JSON.stringify(Object.entries(permissions).toSorted(([a], [b]) => a.localeCompare(b)));
 type ScopedTokenEntry = {
+  readonly requestedPermissions: ScopedPermissionMap;
   readonly permissionsKey: string;
   readonly pending: Promise<InstallationToken>;
   value?: InstallationToken;
@@ -96,12 +103,45 @@ function preflightUnavailable(cause?: unknown): AppError {
   });
 }
 
+function tokenScopedToRepository(value: InstallationToken, repo: string): boolean {
+  if (value.repositorySelection === "all") return false;
+  if (!Array.isArray(value.repositories)) return false;
+  if (value.repositories.length !== 1) return false;
+  return value.repositories[0]?.toLowerCase() === repo.toLowerCase();
+}
+
+function isMetadataLessInstallationToken(value: InstallationToken): boolean {
+  return (
+    value.repositories === undefined &&
+    value.permissions === undefined &&
+    value.repositorySelection === undefined
+  );
+}
+
+function parseTokenPermissions(
+  value: InstallationToken,
+  requested: InstallationPermissions,
+): InstallationPermissions | undefined {
+  if (value.permissions === undefined) return undefined;
+  const parsed = parseInstallationPermissions(value.permissions);
+  if (!parsed) return undefined;
+  for (const [permission, grant] of Object.entries(parsed)) {
+    const wanted = requested[permission];
+    if (wanted === undefined) return undefined;
+    if (grant === "admin") return undefined;
+    if (grant !== "read" && grant !== "write") return undefined;
+    if (grant === "write" && wanted !== "write") return undefined;
+  }
+  return parsed;
+}
+
 export function openInstallationSurface(
   dependencies: InstallationSurfaceDependencies = {
     mintToken: (cfg, id, options) => mintInstallationToken(cfg, id, options),
     resolveBot: (cfg) => getAppBotIdentity(cfg),
     surface: (params) => createPrSurface(params),
     now: Date.now,
+    createBroker: createGitHubTokenBroker,
   },
 ) {
   const tokens = new Map<string, Promise<InstallationToken>>();
@@ -109,6 +149,9 @@ export function openInstallationSurface(
   const preflights = new Map<string, PendingPreflight>();
   let lastGeneration = 0;
   const scopedTokens = new Map<string, ScopedTokenEntry>();
+  const brokerFor = (cfg: AppConfig) =>
+    (dependencies.createBroker ?? createGitHubTokenBroker)({ cfg });
+
   function usableScopedToken(params: InstallationPreflightParams): InstallationToken | undefined {
     const value = scopedTokens.get(repositoryKey(params))?.value;
     return value && value.expiresAtTs > dependencies.now() ? value : undefined;
@@ -116,35 +159,43 @@ export function openInstallationSurface(
 
   const scopedToken: (
     params: InstallationPreflightParams,
-    permissions?: InstallationPermissions,
+    permissions?: ScopedPermissionMap,
     seed?: InstallationToken,
   ) => Promise<InstallationToken> = async (
     params: InstallationPreflightParams,
-    permissions?: InstallationPermissions,
+    permissions?: ScopedPermissionMap,
     seed?: InstallationToken,
   ): Promise<InstallationToken> => {
     const key = repositoryKey(params);
     const cached = scopedTokens.get(key);
-    const permissionsKey = permissions
-      ? permissionKey(permissions)
-      : (cached?.permissionsKey ?? "");
+    const requestedPermissions =
+      permissions ??
+      cached?.requestedPermissions ??
+      (seed?.permissions != null
+        ? minimalInstallationPermissions(seed.permissions)
+        : { ...SURFACE_SCOPED_PERMISSIONS });
+    const permissionsKey = permissionKey(requestedPermissions);
     const previous = cached ? await cached.pending : seed;
     params.signal?.throwIfAborted();
     const consistent =
-      !permissions ||
+      permissions == null ||
       (previous?.permissions != null &&
-        Object.entries(permissions).every(
+        Object.entries(requestedPermissions).every(
           ([permission, grant]) => previous.permissions?.[permission] === grant,
         ));
+    const scopedPrevious = previous != null && tokenScopedToRepository(previous, params.repo);
     if (
       previous &&
+      scopedPrevious &&
       cached?.permissionsKey === permissionsKey &&
       consistent &&
       !isInstallationTokenNearExpiry(previous.expiresAtTs, dependencies.now())
     )
       return previous;
-    if (cached && scopedTokens.get(key) !== cached) return scopedToken(params, permissions, seed);
-    const repositories = previous?.repositories ? [...previous.repositories] : [params.repo];
+    if (cached && scopedTokens.get(key) !== cached) {
+      return scopedToken(params, permissions, scopedPrevious ? previous : undefined);
+    }
+    const repositories = [params.repo];
     const discardAborted = () => {
       if (scopedTokens.get(key)?.pending !== pending) return;
       if (cached?.value) scopedTokens.set(key, cached);
@@ -154,21 +205,16 @@ export function openInstallationSurface(
       .mintToken(params.cfg, params.installationId, {
         signal: params.signal,
         repositories,
+        permissions: { ...requestedPermissions },
       })
       .then((value) => {
         params.signal?.throwIfAborted();
-        const effective =
-          value.permissions === undefined
-            ? undefined
-            : parseInstallationPermissions(value.permissions);
-        if (value.permissions !== undefined && !effective) throw preflightUnavailable();
-        if (
-          value.repositorySelection === "all" ||
-          (value.repositories &&
-            (!value.repositories.includes(params.repo) ||
-              value.repositories.some((repository) => !repositories.includes(repository))))
-        ) {
-          throw preflightUnavailable();
+        if (!isMetadataLessInstallationToken(value)) {
+          const effective = parseTokenPermissions(value, requestedPermissions);
+          if (value.permissions !== undefined && !effective) throw preflightUnavailable();
+          if (value.repositorySelection === "all" || !tokenScopedToRepository(value, params.repo)) {
+            throw preflightUnavailable();
+          }
         }
         const current = scopedTokens.get(key);
         if (current?.pending === pending) current.value = value;
@@ -179,7 +225,12 @@ export function openInstallationSurface(
         throw error;
       })
       .finally(() => params.signal?.removeEventListener("abort", discardAborted));
-    scopedTokens.set(key, { pending, permissionsKey, value: cached?.value });
+    scopedTokens.set(key, {
+      pending,
+      permissionsKey,
+      requestedPermissions,
+      value: cached?.value,
+    });
     params.signal?.addEventListener("abort", discardAborted, { once: true });
     return pending;
   };
@@ -241,7 +292,7 @@ export function openInstallationSurface(
         return { observation: observed };
       const installation = await scopedToken(
         { ...params, signal: controller.signal },
-        metadata.permissions,
+        minimalInstallationPermissions(metadata.permissions),
       );
       controller.signal.throwIfAborted();
       const effective = { ...metadata.permissions };
@@ -319,38 +370,57 @@ export function openInstallationSurface(
       params.capabilities?.observation.availability.pullRequestsRead === "unknown" &&
       params.capabilities.observation.availability.contentsRead === "unknown";
     const recoverableToken = () => {
-      const usable = usableScopedToken(params) ?? params.installation;
+      const candidate = usableScopedToken(params) ?? params.installation;
+      const usable =
+        candidate != null && tokenScopedToRepository(candidate, params.repo)
+          ? candidate
+          : undefined;
       if (!usable || usable.expiresAtTs <= dependencies.now()) throw preflightUnavailable();
       return usable;
     };
-    const installation =
-      params.installation ??
-      (unknownAccess
-        ? recoverableToken()
-        : params.capabilities
-          ? await scopedToken(params, params.capabilities.observation.permissions)
-          : await token(params.cfg, params.installationId));
-    let seed = installation;
+    const requestedPermissions = params.capabilities?.observation.permissions
+      ? minimalInstallationPermissions(params.capabilities.observation.permissions)
+      : params.capabilities
+        ? surfacePermissionsForAvailability(params.capabilities.observation.availability)
+        : undefined;
+    const legacySeed =
+      params.installation != null && isMetadataLessInstallationToken(params.installation)
+        ? params.installation
+        : undefined;
+    const seedCandidate =
+      params.installation != null && tokenScopedToRepository(params.installation, params.repo)
+        ? params.installation
+        : undefined;
+    const installation = unknownAccess
+      ? recoverableToken()
+      : (legacySeed ?? (await scopedToken(params, requestedPermissions, seedCandidate)));
     return dependencies.surface({
       ...params,
       installation,
+      tokenBroker: params.tokenBroker ?? brokerFor(params.cfg),
       tokenResolver:
         params.tokenResolver ??
         (unknownAccess
           ? async () => recoverableToken()
-          : params.capabilities
-            ? () => scopedToken(params, undefined, installation)
-            : async () => {
-                if (!isInstallationTokenNearExpiry(seed.expiresAtTs, dependencies.now())) {
-                  return seed;
+          : legacySeed != null
+            ? async () => {
+                if (!isInstallationTokenNearExpiry(legacySeed.expiresAtTs, dependencies.now())) {
+                  return legacySeed;
                 }
-                seed = await token(params.cfg, params.installationId);
-                return seed;
-              }),
+                return scopedToken(params, requestedPermissions, undefined);
+              }
+            : () => scopedToken(params, undefined, installation)),
     });
   }
 
-  return { botIdentity, token, create, preflight };
+  function scopedTokenFor(
+    params: InstallationPreflightParams,
+    permissions?: ScopedPermissionMap,
+  ): Promise<InstallationToken> {
+    return scopedToken(params, permissions);
+  }
+
+  return { botIdentity, token, create, preflight, scopedToken: scopedTokenFor };
 }
 
 function joinPreflight(
@@ -418,9 +488,16 @@ export async function resolveInstallationPolicy(params: {
       availability: { ...unknown.availability, ...stored.capabilities },
     };
     if (params.fetchTokenWhenStored) {
-      installation = await params.installationSurface.token(
-        params.cfg,
-        params.scope.installationId,
+      const permissions = observation.permissions
+        ? minimalInstallationPermissions(observation.permissions)
+        : surfacePermissionsForAvailability(observation.availability);
+      installation = await params.installationSurface.scopedToken(
+        {
+          cfg: params.cfg,
+          ...params.scope,
+          ...(params.signal != null ? { signal: params.signal } : {}),
+        },
+        permissions,
       );
     }
   } else {

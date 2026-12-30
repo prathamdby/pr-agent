@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REVIEW_CI_SUMMARY_LOG_MAX_JOBS } from "../src/settings/index.ts";
 
 const { listWorkflowRunsForRepo, listJobsForWorkflowRun, downloadJobLogsForWorkflowRun } =
@@ -56,10 +56,18 @@ import {
   listFailingActionsJobsForHead,
 } from "../src/github/ciStatus.ts";
 
+const fetchMock = vi.fn();
+
 beforeEach(() => {
   listWorkflowRunsForRepo.mockReset();
   listJobsForWorkflowRun.mockReset();
   downloadJobLogsForWorkflowRun.mockReset();
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 function workflowRun(id: number, headSha: string) {
@@ -164,19 +172,28 @@ describe("listFailingActionsJobsForHead", () => {
 
 describe("downloadActionsJobLogs", () => {
   it("does not persist denial for ambiguous log-download failures", async () => {
-    const error = Object.assign(new Error("API rate limit exceeded"), { status: 403 });
-    downloadJobLogsForWorkflowRun.mockRejectedValueOnce(error);
-    await expect(downloadActionsJobLogs("tok", "o", "r", 9)).rejects.toBe(error);
+    fetchMock.mockResolvedValueOnce(new Response("API rate limit exceeded", { status: 403 }));
+    await expect(downloadActionsJobLogs("tok", "o", "r", 9)).rejects.toMatchObject({
+      status: 403,
+    });
   });
-  it("returns the full downloaded log and leaves bounding to the CI author", async () => {
+
+  it("downloads a bounded log through a streaming fetch request", async () => {
     const headSentinel = "HEAD-ONLY-SENTINEL-do-not-drop";
     const huge = `${headSentinel}\n${"z".repeat(200_000)}\nError: Process completed with exit code 1.`;
-    downloadJobLogsForWorkflowRun.mockResolvedValue({ data: huge });
+    fetchMock.mockResolvedValueOnce(new Response(huge, { status: 200 }));
 
     await expect(downloadActionsJobLogs("tok", "o", "r", 9)).resolves.toEqual({
       ok: true,
       text: huge,
     });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api.github.com/repos/o/r/actions/jobs/9/logs",
+      expect.objectContaining({
+        redirect: "manual",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
+    );
   });
 
   it("treats 403 as a missing Actions permission and 404 as empty logs", async () => {
@@ -189,13 +206,15 @@ describe("downloadActionsJobLogs", () => {
     expect(isGithubNotFoundError(missing)).toBe(true);
     expect(isGithubNotFoundError(forbidden)).toBe(false);
 
-    downloadJobLogsForWorkflowRun.mockRejectedValueOnce(forbidden);
+    fetchMock.mockResolvedValueOnce(
+      new Response("Resource not accessible by integration", { status: 403 }),
+    );
     await expect(downloadActionsJobLogs("tok", "o", "r", 9)).resolves.toEqual({
       ok: false,
       reason: "actions_permission",
     });
 
-    downloadJobLogsForWorkflowRun.mockRejectedValueOnce(missing);
+    fetchMock.mockResolvedValueOnce(new Response("Not Found", { status: 404 }));
     await expect(downloadActionsJobLogs("tok", "o", "r", 9)).resolves.toEqual({
       ok: false,
       reason: "empty",

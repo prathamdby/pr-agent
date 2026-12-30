@@ -7,9 +7,22 @@ import { createFakePrSurface } from "./helpers/fakePrSurface.ts";
 import { TOKEN_FRESHNESS_BUFFER_MS } from "../src/settings/index.ts";
 import { operationIntentMarker } from "../src/agentWork/publishOnce.ts";
 import {
+  availableInstallationCapabilities,
   installationCapabilitiesFromPermissions,
   createReviewCapabilityPolicy,
 } from "../src/github/installationCapabilities.ts";
+
+const availablePolicy = (
+  overrides: { installationId?: number; owner?: string; repo?: string } = {},
+) =>
+  createReviewCapabilityPolicy(
+    availableInstallationCapabilities({
+      appId: "1",
+      installationId: overrides.installationId ?? 42,
+      owner: overrides.owner ?? "o",
+      repo: overrides.repo ?? "r",
+    }),
+  );
 
 const reviewPublishMocks = vi.hoisted(() => ({
   createReviewCheckRun: vi.fn(),
@@ -102,6 +115,7 @@ describe("PrSurface seam", () => {
       repo: "r",
       prNumber: 5,
       installation: { token: "seed", expiresAtTs: Date.now() + 3_600_000, ttlMs: 3_600_000 },
+      capabilities: availablePolicy({ owner: "o", repo: "r" }),
     });
     const target = { kind: "prConversation", prNumber: 5 } as const;
     const body = `notice\n\n${operationIntentMarker("description:failure_reply:o/r#5", "work")}`;
@@ -341,6 +355,7 @@ describe("PrSurface seam", () => {
       repo: "r",
       prNumber: 1,
       installation: { token: "tok", expiresAtTs, ttlMs: 3_600_000 },
+      capabilities: availablePolicy({ installationId: 1, owner: "o", repo: "r" }),
     });
     await sharedProgressCommentScenarios(real);
     expect(createComment).toHaveBeenCalledTimes(1);
@@ -429,6 +444,9 @@ describe("PrSurface seam", () => {
         },
       },
     });
+    vi.mocked(installationOctokit).mockReturnValue({
+      rest: { pulls: { get: vi.fn(async () => ({ data: { head: { sha: "abc123" } } })) } },
+    } as never);
     vi.mocked(createReviewCheckRun).mockRejectedValue(duplicateError);
     vi.mocked(findReviewCheckRunByName).mockResolvedValue({
       id: 777,
@@ -447,6 +465,7 @@ describe("PrSurface seam", () => {
         expiresAtTs: Date.now() + 3_600_000,
         ttlMs: 3_600_000,
       },
+      capabilities: availablePolicy({ installationId: 1, owner: "o", repo: "r" }),
     });
 
     await expect(surface.startReviewCheck("abc123", "work-1")).resolves.toEqual({
@@ -474,6 +493,9 @@ describe("PrSurface seam", () => {
         },
       },
     });
+    vi.mocked(installationOctokit).mockReturnValue({
+      rest: { pulls: { get: vi.fn(async () => ({ data: { head: { sha: "abc123" } } })) } },
+    } as never);
     vi.mocked(createReviewCheckRun).mockRejectedValue(duplicateError);
     vi.mocked(findReviewCheckRunByName).mockResolvedValue(null);
 
@@ -489,6 +511,7 @@ describe("PrSurface seam", () => {
         expiresAtTs: Date.now() + 3_600_000,
         ttlMs: 3_600_000,
       },
+      capabilities: availablePolicy({ installationId: 1, owner: "o", repo: "r" }),
     });
 
     await expect(surface.startReviewCheck("abc123", "work-1")).rejects.toBe(duplicateError);
@@ -504,6 +527,9 @@ describe("PrSurface seam", () => {
         },
       },
     });
+    vi.mocked(installationOctokit).mockReturnValue({
+      rest: { pulls: { get: vi.fn(async () => ({ data: { head: { sha: "abc123" } } })) } },
+    } as never);
     vi.mocked(createReviewCheckRun).mockRejectedValue(validationError);
 
     const surface = createPrSurface({
@@ -518,6 +544,7 @@ describe("PrSurface seam", () => {
         expiresAtTs: Date.now() + 3_600_000,
         ttlMs: 3_600_000,
       },
+      capabilities: availablePolicy({ installationId: 1, owner: "o", repo: "r" }),
     });
 
     await expect(surface.startReviewCheck("abc123", "work-1")).rejects.toBe(validationError);
@@ -534,6 +561,9 @@ describe("PrSurface seam", () => {
           },
         },
       });
+      vi.mocked(installationOctokit).mockReturnValue({
+        rest: { pulls: { get: vi.fn(async () => ({ data: { head: { sha: "abc123" } } })) } },
+      } as never);
       vi.mocked(createReviewCheckRun).mockRejectedValueOnce(error);
 
       const surface = createPrSurface({
@@ -548,6 +578,7 @@ describe("PrSurface seam", () => {
           expiresAtTs: Date.now() + 3_600_000,
           ttlMs: 3_600_000,
         },
+        capabilities: availablePolicy({ installationId: 1, owner: "o", repo: "r" }),
       });
 
       await expect(surface.startReviewCheck("abc123", "work-1")).rejects.toBe(error);
