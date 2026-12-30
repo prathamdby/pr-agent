@@ -75,7 +75,7 @@ export function parseCommentableRightLineRanges(patch: string): CommentableRight
     if (!seenHunk) continue;
     if (rightLinesRemaining === 0) {
       if (rawLine.length === 0 || rawLine.startsWith("\\")) continue;
-      if (leftLinesRemaining > 0 && rawLine.startsWith("-") && !rawLine.startsWith("--- ")) {
+      if (leftLinesRemaining > 0 && rawLine.startsWith("-")) {
         leftLinesRemaining -= 1;
         continue;
       }
