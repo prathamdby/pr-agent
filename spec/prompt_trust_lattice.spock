@@ -1,0 +1,143 @@
+// Formal model of prompt trust lattice: trusted system prompt vs untrusted
+// nonce-enveloped inputs and compaction checkpoints preserving untrusted taint
+// (src/prompts/nonceEnvelope.ts: createNoncePromptEnvelope,
+//  src/prompts/shared.ts: wrapUntrustedBlock,
+//  src/agent/runtime/compaction.ts: compactAgentMessages,
+//  src/prompts/featurePrompts.ts: renderCompactedWorkingMemory).
+
+type TrustLevel =
+    | TrustedSystem
+    | UntrustedNonceEnveloped
+    | UntrustedRaw
+
+type MessageRole =
+    | RoleSystem
+    | RoleUser
+
+const ENFORCE_NONCE_ENVELOPE: Bool;
+const PRESERVE_TAINT_ON_COMPACTION: Bool;
+
+struct State {
+    system_prompt_trust: TrustLevel,
+    has_untrusted_history: Bool,
+    last_input_trust: TrustLevel,
+    last_input_role: MessageRole,
+    compacted_checkpoint_exists: Bool,
+    checkpoint_trust: TrustLevel,
+    checkpoint_role: MessageRole,
+    taint_promoted_to_system: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            system_prompt_trust: TrustedSystem,
+            has_untrusted_history: false,
+            last_input_trust: TrustedSystem,
+            last_input_role: RoleSystem,
+            compacted_checkpoint_exists: false,
+            checkpoint_trust: TrustedSystem,
+            checkpoint_role: RoleUser,
+            taint_promoted_to_system: false,
+        }
+    }
+
+    // Server appends a trusted system instruction (base prompt or base-commit trusted context).
+    action append_trusted_system(self) -> State {
+        Self {
+            ..self,
+            system_prompt_trust: TrustedSystem,
+            last_input_trust: TrustedSystem,
+            last_input_role: RoleSystem,
+        }
+    }
+
+    // PR metadata, diffs, comments, tool outputs, or forged headers enter the conversation.
+    // Must be wrapped in a fresh per-block nonce envelope as a user message, never system.
+    action ingest_untrusted_input(self) -> State {
+        let trust = if ENFORCE_NONCE_ENVELOPE { UntrustedNonceEnveloped } else { UntrustedRaw };
+        Self {
+            ..self,
+            has_untrusted_history: true,
+            last_input_trust: trust,
+            last_input_role: RoleUser,
+        }
+    }
+
+    // Context compaction summarizes prior turns into a working-memory checkpoint.
+    // When prior turns include untrusted history, the checkpoint must remain an untrusted
+    // nonce-enveloped user message and must never be promoted to trusted system authority.
+    action compact_history(self) -> State {
+        require self.has_untrusted_history;
+        if PRESERVE_TAINT_ON_COMPACTION {
+            Self {
+                ..self,
+                compacted_checkpoint_exists: true,
+                checkpoint_trust: UntrustedNonceEnveloped,
+                checkpoint_role: RoleUser,
+            }
+        } else {
+            Self {
+                ..self,
+                compacted_checkpoint_exists: true,
+                checkpoint_trust: TrustedSystem,
+                checkpoint_role: RoleSystem,
+                taint_promoted_to_system: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.append_trusted_system(), self.ingest_untrusted_input(), self.compact_history(), }
+    }
+
+    // No raw unwrapped untrusted input ever enters the prompt.
+    fn untrusted_inputs_are_nonce_enveloped(self) -> Bool {
+        self.last_input_trust != UntrustedRaw
+    }
+
+    // Any compacted checkpoint summarizing untrusted history retains untrusted nonce-enveloped
+    // trust and user role; it is never promoted to TrustedSystem or RoleSystem.
+    fn compaction_preserves_untrusted_taint(self) -> Bool {
+        self.compacted_checkpoint_exists
+        ==> (
+            self.checkpoint_trust == UntrustedNonceEnveloped && self.checkpoint_role == RoleUser
+            && !self.taint_promoted_to_system
+        )
+    }
+
+    // Untrusted inputs never occupy the trusted system role.
+    fn system_role_stays_trusted(self) -> Bool {
+        self.last_input_role == RoleSystem ==> self.last_input_trust == TrustedSystem
+    }
+}
+
+model safe {
+    const ENFORCE_NONCE_ENVELOPE = true;
+    const PRESERVE_TAINT_ON_COMPACTION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::untrusted_inputs_are_nonce_enveloped,
+        State::compaction_preserves_untrusted_taint,
+        State::system_role_stays_trusted,
+    ];
+    deadlock = false;
+}
+
+// Negative model: promoting a compaction checkpoint to system role / trusted authority
+// violates taint preservation.
+model bug_compaction_promotes_taint {
+    ..safe;
+    const PRESERVE_TAINT_ON_COMPACTION = false;
+    invariants = [State::compaction_preserves_untrusted_taint];
+    expect = invariant(State::compaction_preserves_untrusted_taint);
+}
+
+// Negative model: injecting untrusted PR content without a nonce envelope breaks delimiter isolation.
+model bug_raw_untrusted_input {
+    ..safe;
+    const ENFORCE_NONCE_ENVELOPE = false;
+    invariants = [State::untrusted_inputs_are_nonce_enveloped];
+    expect = invariant(State::untrusted_inputs_are_nonce_enveloped);
+}

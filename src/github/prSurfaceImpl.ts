@@ -1,4 +1,5 @@
 import { getAppBotIdentity, installationOctokit } from "./appAuth.ts";
+import { egressGateway } from "../security/egressGateway.ts";
 import { logDebug, logWarn } from "../evlog.ts";
 import {
   mintInstallationToken,
@@ -643,11 +644,23 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     return botUserId;
   }
 
+  const egress = params.egress ?? egressGateway;
+  const BOT_MARKER_RE = /(<!--\s*pr-agent[:-][^\n<>]*?-->)/g;
+
   function egressText(
     surface: "github_markdown" | "github_title" | "ci_summary",
     text: string,
   ): string {
-    return params.egress ? params.egress.sanitizeText(surface, text) : text;
+    if (surface !== "github_markdown" || !text.includes("<!--")) {
+      return egress.sanitizeText(surface, text);
+    }
+    const parts = text.split(BOT_MARKER_RE);
+    if (parts.length === 1) {
+      return egress.sanitizeText(surface, text);
+    }
+    return parts
+      .map((part, index) => (index % 2 === 1 ? part : egress.sanitizeText(surface, part)))
+      .join("");
   }
 
   function threadScope() {

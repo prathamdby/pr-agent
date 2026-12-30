@@ -680,6 +680,7 @@ export function createPinnedRepositoryReader(params: {
   readonly patchByPath: ReadonlyMap<string, string>;
   readonly patchOmittedByCapPaths: ReadonlySet<string>;
   readonly objectStoreByteLimit?: GitObjectStoreByteLimit;
+  readonly sandboxMode?: GitSandboxMode;
   readonly symbolIndex?: SymbolIndex | null;
   readonly symbolIndexSource?: SymbolIndexSource;
 }): { readonly reader: PinnedRepositoryReader; readonly dispose: () => void } {
@@ -757,6 +758,7 @@ export function createPinnedRepositoryReader(params: {
       timeoutMs: LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
       checkoutMode,
       objectStoreByteLimit,
+      sandboxMode: params.sandboxMode,
     }).then(({ stdout }) =>
       stdout.length > LOCAL_WORKSPACE_MAX_DIFF_BYTES
         ? `${stdout.slice(0, LOCAL_WORKSPACE_MAX_DIFF_BYTES)}\n...[blame truncated]`

@@ -300,7 +300,7 @@ jobs:
           actual_sha=$(docker run --rm --entrypoint sh pr-agent:ci-models-present -c 'sha256sum /app/models.json' | awk '{print $1}')
           actual_stat=$(docker run --rm --entrypoint sh pr-agent:ci-models-present -c 'stat -c "%a %U:%G" /app/models.json' | tr -d '\r')
           test "$actual_sha" = "$expected_sha"
-          test "$actual_stat" = "644 node:node"
+          test "$actual_stat" = "444 root:root"
           docker run --rm --entrypoint sh pr-agent:ci-models-present -c '
             test -f /app/package.json &&
             test -f /app/dist/index.js &&

@@ -9,18 +9,28 @@ flowchart LR
   Events --> Items[agent_work_items]
   Items --> Boss[pg-boss]
   Boss --> Worker[ROLE=worker]
+  Worker --> BotCache[bot_identity_cache]
   Worker --> Lease[PR actor lease]
   Lease --> Executor[feature executor]
   Executor --> Pi[Pi runtime]
-  Executor --> Surface[PrSurface]
-  Surface --> GitHub
+  Executor --> Ledger[FindingLedgerV2]
+  Executor --> Vfs[WorkspaceVFS]
+  Vfs --> GitGw[GitGateway]
+  Executor --> Egress[EgressGateway]
+  Egress --> Surface[PrSurface]
+  Surface --> Broker[GitHubTokenBroker]
+  Broker --> GitHub
 ```
 
 ## Process contracts
 
+`ROLE=web` and `ROLE=worker` split secret exposure: web holds webhook HMAC verification and Postgres access, while worker holds provider keys and mints GitHub installation tokens through `GitHubTokenBroker`. With `STRICT_ROLE_SECRETS=true`, startup fails if the other role's secrets are present; `false` scrubs unused role secrets at boot.
+
+Bot identity (`app_id`, numeric `bot_user_id`, `bot_login`) is persisted in `bot_identity_cache` so finding and receipt ownership checks require both `authorType == "Bot"` and exact numeric `authorUserId == botUserId`. `FindingLedgerV2` tracks durable finding status and lease-fenced resolution receipts (`fixed` and `dismissed`). Local checkouts run git subprocesses through `GitGateway` (governed by `GIT_SANDBOX_MODE`) and expose path-policy-checked file reads through `WorkspaceVFS`. Every outbound GitHub comment, PR title, CI summary, and telemetry payload passes through `EgressGateway` for sanitization and runtime secret redaction.
+
 A duplicate delivery stores metadata and creates no second job. That metadata does not prove an attack, and it expires on its own.
 
-Review, description, triage, and verification each take a per-pull-request lease, so one run of that type is active. Ask does not take that lease; its publish record makes a repeat delivery harmless. A lease epoch fences a write, so a holder that lost the lease cannot publish for the new holder. A delivery for work that is already completed or failed stops there.
+Review, description, and verification each take a per-pull-request lease, so one run of that type is active. Ask does not take that lease; its publish record makes a repeat delivery harmless. A lease epoch fences a write, so a holder that lost the lease cannot publish for the new holder. A delivery for work that is already completed or failed stops there.
 
 Deploy web and worker together. Keep the work rows, the leases, the operation intents, and the publish records; a rollback can restart a leftover chain. The inspection steps are in the [queue runbook](agent-work-ops.md#terminal-watchdog-deliveries).
 
@@ -34,7 +44,7 @@ Close and reopen take the same lock as review intake. After the app has accepted
 
 ## Pushes, cancellation, and a moved head
 
-A slash `/review`, `/describe`, `/triage`, or `/verify` that reaches insertion resolves the active row in one upsert and holds that row until intake commits. If cancellation or completion wins first, the new command can start. Otherwise you get the in-progress acknowledgement. `/verify` also has a separate early check that does not take this lock. These locks are not the review advisory lock and not the execution lease.
+A slash `/review`, `/describe`, or `/verify` that reaches insertion resolves the active row in one upsert and holds that row until intake commits. If cancellation or completion wins first, the new command can start. Otherwise you get the in-progress acknowledgement. `/verify` also has a separate early check that does not take this lock. These locks are not the review advisory lock and not the execution lease.
 
 Leased work reads cancellation again at the start and immediately before each mutation, then checks that it still holds the lease. A visible cancellation blocks new output. A request in flight cannot be withdrawn; the cancellation notice and verdict cleanup still run.
 

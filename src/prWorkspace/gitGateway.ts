@@ -207,7 +207,15 @@ export function clearGitGatewayCachesForTest(): void {
 
 export function defaultLandlockHelperPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  return resolve(here, "..", "..", "sandbox", `pr-agent-landlock-${process.arch}`);
+  const candidates = [
+    resolve(here, "..", "..", "sandbox", `pr-agent-landlock-${process.arch}`),
+    resolve(here, "..", "..", "sandbox", "pr-agent-landlock"),
+    "/usr/local/bin/pr-agent-landlock",
+  ] as const;
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 
 export function parseGitSandboxMode(raw: string | undefined): GitSandboxMode {

@@ -919,7 +919,6 @@ export async function runOrchestratedPrReview(
     const sessionCreation = params.createSession({
       role: "orchestrator",
       cfg: params.cfg,
-      cwd: sessionCwd,
       systemPrompt: orchestratorSystemPrompt,
       tools: [
         ...setup.workspaceTools.piTools,
@@ -1035,7 +1034,6 @@ export async function runOrchestratedPrReview(
       const sessionPromise = params.createSession({
         role: "orchestrator",
         cfg: params.cfg,
-        cwd: sessionCwd,
         systemPrompt: orchestratorSystemPrompt,
         tools: [
           ...judgmentTools.piTools,

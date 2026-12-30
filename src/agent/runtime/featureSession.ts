@@ -110,7 +110,6 @@ export async function createFeaturePiSession(params: {
     promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
     toolPolicy: DEFAULT_TOOL_POLICY,
     systemPrompt: params.systemPrompt,
-    cwd: params.cwd,
     eventSink,
     cfg: params.cfg,
     tools: attached.tools,

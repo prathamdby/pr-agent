@@ -1,0 +1,182 @@
+// Formal model of Verification Engine authority for finding closure and verdict emission
+// (src/review/verificationSchema.ts: validateVerificationVerdicts,
+//  src/agent/verification/publishVerification.ts: publishVerification,
+//  src/security/actorAdmission.ts: evaluateActorAdmission).
+
+type ClosureReason =
+    | Open
+    | Fixed
+    | Dismissed
+    | AlreadyResolved
+
+type ReviewDecision =
+    | RequestChanges
+    | CommentOnly
+    | Approve
+
+const REQUIRE_EXACT_TOUCHING_SHA_FOR_FIXED: Bool;
+const REQUIRE_AUTHORIZED_DISMISS_COMMAND: Bool;
+const BLOCK_ALREADY_RESOLVED_CLOSURE: Bool;
+
+struct State {
+    blocker_open: Bool,
+    closure: ClosureReason,
+    fixed_has_exact_pushed_sha: Bool,
+    fixed_sha_touches_file: Bool,
+    dismiss_has_explicit_command: Bool,
+    dismiss_actor_live_authorized: Bool,
+    review_decision: ReviewDecision,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            blocker_open: true,
+            closure: Open,
+            fixed_has_exact_pushed_sha: false,
+            fixed_sha_touches_file: false,
+            dismiss_has_explicit_command: false,
+            dismiss_actor_live_authorized: false,
+            review_decision: RequestChanges,
+        }
+    }
+
+    // Attempt to close a blocking finding as `fixed`.
+    // Safe behavior requires an exact 40-char pushed commit SHA that modifies the finding file.
+    action submit_fixed(self, exact_sha: Bool, touches_file: Bool) -> State {
+        require self.blocker_open;
+        if REQUIRE_EXACT_TOUCHING_SHA_FOR_FIXED && !(exact_sha && touches_file) {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                blocker_open: false,
+                closure: Fixed,
+                fixed_has_exact_pushed_sha: exact_sha,
+                fixed_sha_touches_file: touches_file,
+                review_decision: Approve,
+            }
+        }
+    }
+
+    // Attempt to close a blocking finding as `dismissed`.
+    // Safe behavior requires an explicit `/dismiss` command from a live-authorized maintainer.
+    action submit_dismissed(self, explicit_cmd: Bool, live_authorized: Bool) -> State {
+        require self.blocker_open;
+        if REQUIRE_AUTHORIZED_DISMISS_COMMAND && !(explicit_cmd && live_authorized) {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                blocker_open: false,
+                closure: Dismissed,
+                dismiss_has_explicit_command: explicit_cmd,
+                dismiss_actor_live_authorized: live_authorized,
+                review_decision: Approve,
+            }
+        }
+    }
+
+    // Attempt to close a blocking finding via `already-resolved`.
+    // Autonomous `already-resolved` closure is disabled and must never close a blocker or approve.
+    action submit_already_resolved(self) -> State {
+        require self.blocker_open;
+        if BLOCK_ALREADY_RESOLVED_CLOSURE {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                blocker_open: false,
+                closure: AlreadyResolved,
+                review_decision: Approve,
+            }
+        }
+    }
+
+    // Verification leaves the finding open (`skipped`).
+    action submit_skipped(self) -> State {
+        require self.blocker_open;
+        Self {
+            ..self,
+            closure: Open,
+            review_decision: RequestChanges,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.submit_fixed(false, false),
+            self.submit_fixed(true, false),
+            self.submit_fixed(false, true),
+            self.submit_fixed(true, true),
+            self.submit_dismissed(false, false),
+            self.submit_dismissed(true, false),
+            self.submit_dismissed(false, true),
+            self.submit_dismissed(true, true),
+            self.submit_already_resolved(),
+            self.submit_skipped(),
+        }
+    }
+
+    // Closing as `fixed` requires both an exact pushed 40-char SHA and a diff touching the file.
+    fn fixed_requires_pushed_touching_sha(self) -> Bool {
+        self.closure == Fixed
+        ==> (!self.blocker_open && self.fixed_has_exact_pushed_sha && self.fixed_sha_touches_file)
+    }
+
+    // Closing as `dismissed` requires an explicit `/dismiss` from a live-authorized maintainer.
+    fn dismissed_requires_authorized_command(self) -> Bool {
+        self.closure == Dismissed
+        ==> (
+            !self.blocker_open && self.dismiss_has_explicit_command
+            && self.dismiss_actor_live_authorized
+        )
+    }
+
+    // `already-resolved` can never close a blocking finding or emit APPROVE.
+    fn already_resolved_never_closes_or_approves(self) -> Bool {
+        self.closure != AlreadyResolved
+        && (
+            self.review_decision == Approve
+            ==> (!self.blocker_open && (self.closure == Fixed || self.closure == Dismissed))
+        )
+    }
+}
+
+model safe {
+    const REQUIRE_EXACT_TOUCHING_SHA_FOR_FIXED = true;
+    const REQUIRE_AUTHORIZED_DISMISS_COMMAND = true;
+    const BLOCK_ALREADY_RESOLVED_CLOSURE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::fixed_requires_pushed_touching_sha,
+        State::dismissed_requires_authorized_command,
+        State::already_resolved_never_closes_or_approves,
+    ];
+    deadlock = false;
+}
+
+// Negative model: allowing autonomous `already-resolved` closes a blocker and emits APPROVE.
+model bug_allow_already_resolved_closure {
+    ..safe;
+    const BLOCK_ALREADY_RESOLVED_CLOSURE = false;
+    invariants = [State::already_resolved_never_closes_or_approves];
+    expect = invariant(State::already_resolved_never_closes_or_approves);
+}
+
+// Negative model: accepting `fixed` without an exact pushed SHA touching the finding file.
+model bug_fixed_without_touching_sha {
+    ..safe;
+    const REQUIRE_EXACT_TOUCHING_SHA_FOR_FIXED = false;
+    invariants = [State::fixed_requires_pushed_touching_sha];
+    expect = invariant(State::fixed_requires_pushed_touching_sha);
+}
+
+// Negative model: allowing `dismissed` without explicit `/dismiss` from a live-authorized maintainer.
+model bug_dismiss_without_live_authorization {
+    ..safe;
+    const REQUIRE_AUTHORIZED_DISMISS_COMMAND = false;
+    invariants = [State::dismissed_requires_authorized_command];
+    expect = invariant(State::dismissed_requires_authorized_command);
+}
