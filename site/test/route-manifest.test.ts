@@ -245,6 +245,24 @@ describe("generated Vercel deployment configuration", () => {
       expect(new RegExp(indexMdRoute.src).test("/indexXmd")).toBe(false);
     }
 
+    const indexHtmlRoute = routes.find(
+      (route) => "src" in route && route.src === "^/index\\.html$",
+    );
+    expect(indexHtmlRoute && "dest" in indexHtmlRoute ? indexHtmlRoute.dest : null).toBe(
+      "/api/home",
+    );
+    expect(indexHtmlRoute ? routes.indexOf(indexHtmlRoute) : -1).toBeLessThan(filesystemIndex);
+
+    const notFoundHtmlRoute = routes.find(
+      (route) => "src" in route && route.src === "^/404\\.html$",
+    );
+    expect(notFoundHtmlRoute && "dest" in notFoundHtmlRoute ? notFoundHtmlRoute.dest : null).toBe(
+      "/api/not-found?path=404.html",
+    );
+    expect(notFoundHtmlRoute ? routes.indexOf(notFoundHtmlRoute) : -1).toBeLessThan(
+      filesystemIndex,
+    );
+
     const directApiRoute = routes[directApiIndex];
     expect(directApiRoute && "src" in directApiRoute && "dest" in directApiRoute).toBe(true);
     if (directApiRoute && "src" in directApiRoute && "dest" in directApiRoute) {

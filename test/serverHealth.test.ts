@@ -5,10 +5,21 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { IntakeCommand } from "../src/agentWork/intake/delivery.ts";
 import type { WebhookHeaders } from "../src/agentWork/types.ts";
-import type { Config } from "../src/settings/index.ts";
-import { initEvlog } from "../src/evlog.ts";
-import { startWebhookServerWithScheduler, type WebhookServerHandle } from "../src/server.ts";
+import { AppError } from "../src/errors/appError.ts";
+import {
+  checkOperatorEndpointUrl,
+  isWeakWebhookSecret,
+  loadConfig,
+  type Config,
+} from "../src/settings/index.ts";
+import { createOperationLogger, initEvlog } from "../src/evlog.ts";
+import {
+  processWebhookPostRequest,
+  startWebhookServerWithScheduler,
+  type WebhookServerHandle,
+} from "../src/server.ts";
 import { makeTestConfig } from "./helpers/config.ts";
+import { TEST_PRIVATE_KEY_PEM } from "./helpers/testKey.ts";
 
 const testCfg = makeTestConfig({
   webhook: { secret: "secret" },
@@ -420,6 +431,52 @@ describe("effect webhook server (end-to-end)", () => {
     expect(res.body).toBe("invalid signature");
   });
 
+  it("rejects duplicate x-github-delivery headers with 400", async () => {
+    handle = await startEffectServer();
+    const addr = handle.server.address();
+    if (typeof addr !== "object" || !addr?.port) throw new Error("no port");
+
+    const body = Buffer.from(JSON.stringify({ zen: "dup-delivery" }));
+    const realSig = signBody(testCfg.webhook.secret, body);
+    const res = await postRaw(addr.port, "/webhooks", body, [
+      "x-hub-signature-256",
+      realSig,
+      "x-github-event",
+      "ping",
+      "x-github-delivery",
+      "deliv-1",
+      "x-github-delivery",
+      "deliv-2",
+    ]);
+    expect(res.status).toBe(400);
+    expect(res.body).toBe("duplicate delivery header");
+  });
+
+  it("verifies streamed chunked HMAC-SHA256 incrementally and applies hardened server timeouts", async () => {
+    handle = await startEffectServer();
+    expect(handle.server.requestTimeout).toBe(15_000);
+    expect(handle.server.headersTimeout).toBe(10_000);
+    expect(handle.server.keepAliveTimeout).toBe(5_000);
+    expect(handle.server.maxConnections).toBe(256);
+
+    const addr = handle.server.address();
+    if (typeof addr !== "object" || !addr?.port) throw new Error("no port");
+    const body = Buffer.from(JSON.stringify({ zen: "chunked-stream", installation: { id: 1 } }));
+    const sig = signBody(testCfg.webhook.secret, body);
+    const res = await postChunked(
+      addr.port,
+      "/webhooks",
+      [body.subarray(0, 10), body.subarray(10, 24), body.subarray(24)],
+      {
+        "x-hub-signature-256": sig,
+        "x-github-event": "ping",
+        "x-github-delivery": "chunked-hmac-1",
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toBe("ok");
+  });
+
   it("returns 422 unprocessable entity for a signed payload the codec rejects", async () => {
     handle = await startEffectServer();
     const addr = handle.server.address();
@@ -721,5 +778,244 @@ describe("effect webhook server (end-to-end)", () => {
     expect(explicitUrlRes.target).toBe("http://127.0.0.1:3999");
     expect(idOne.payload.comment.id).not.toBe(idTwo.payload.comment.id);
     expect(idFixed.payload.comment.id).toBe(777);
+  });
+});
+
+describe("role-split secrets & config hardening", () => {
+  const savedEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    vi.restoreAllMocks();
+  });
+
+  it("boots ROLE=web with ONLY WEBHOOK_SECRET and DATABASE_URL", async () => {
+    process.env = {
+      ROLE: "web",
+      WEBHOOK_SECRET: "a".repeat(40),
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+    };
+
+    const cfg = await loadConfig();
+
+    expect(cfg.runtime.role).toBe("web");
+    expect(cfg.webhook.secret).toBe("a".repeat(40));
+    expect(cfg.github.appId).toBe("");
+    expect(cfg.github.privateKey).toBe("");
+    expect(cfg.models.providerKeys).toEqual({ openai: "", anthropic: "", google: "" });
+    expect(cfg.security).toEqual({ strictRoleSecrets: false, gitSandboxMode: "auto" });
+    expect(cfg.posthog.captureAiContent).toBe(false);
+  });
+
+  it("scrubs unused App key and LLM provider keys from process.env on ROLE=web when STRICT_ROLE_SECRETS=false", async () => {
+    process.env = {
+      ROLE: "web",
+      WEBHOOK_SECRET: "s".repeat(40),
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+      GITHUB_APP_ID: "42",
+      GITHUB_APP_PRIVATE_KEY: TEST_PRIVATE_KEY_PEM,
+      OPENAI_API_KEY: "sk-openai-secret",
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+      GOOGLE_GENERATIVE_AI_API_KEY: "AIza-secret",
+      GEMINI_API_KEY: "AIza-gemini-secret",
+    };
+
+    const cfg = await loadConfig();
+
+    expect(cfg.github.privateKey).toBe("");
+    expect(cfg.models.providerKeys).toEqual({ openai: "", anthropic: "", google: "" });
+    expect(process.env.GITHUB_APP_PRIVATE_KEY).toBeUndefined();
+    expect(process.env.OPENAI_API_KEY).toBeUndefined();
+    expect(process.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(process.env.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+    expect(process.env.GEMINI_API_KEY).toBeUndefined();
+    expect(process.env.WEBHOOK_SECRET).toBe("s".repeat(40));
+  });
+
+  it("fails fast on ROLE=web with STRICT_ROLE_SECRETS=true when forbidden secrets are present", async () => {
+    process.env = {
+      ROLE: "web",
+      STRICT_ROLE_SECRETS: "true",
+      WEBHOOK_SECRET: "s".repeat(40),
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+      GITHUB_APP_PRIVATE_KEY: TEST_PRIVATE_KEY_PEM,
+    };
+
+    await expect(loadConfig()).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("config.invalid_enum");
+      expect((error as AppError).context).toMatchObject({ reason: "forbidden_role_secret" });
+      return true;
+    });
+  });
+
+  it("boots ROLE=worker without WEBHOOK_SECRET and scrubs WEBHOOK_SECRET when non-strict", async () => {
+    process.env = {
+      ROLE: "worker",
+      GITHUB_APP_ID: "42",
+      GITHUB_APP_PRIVATE_KEY: TEST_PRIVATE_KEY_PEM,
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+      WEBHOOK_SECRET: "should-be-scrubbed",
+      OPENAI_API_KEY: "sk-worker-key",
+    };
+
+    const cfg = await loadConfig();
+
+    expect(cfg.runtime.role).toBe("worker");
+    expect(cfg.github.appId).toBe("42");
+    expect(cfg.github.privateKey).toContain("PRIVATE KEY");
+    expect(cfg.webhook.secret).toBe("");
+    expect(cfg.models.providerKeys.openai).toBe("sk-worker-key");
+    expect(process.env.WEBHOOK_SECRET).toBeUndefined();
+  });
+
+  it("fails fast on ROLE=worker with STRICT_ROLE_SECRETS=true when WEBHOOK_SECRET is set", async () => {
+    process.env = {
+      ROLE: "worker",
+      STRICT_ROLE_SECRETS: "true",
+      GITHUB_APP_ID: "42",
+      GITHUB_APP_PRIVATE_KEY: TEST_PRIVATE_KEY_PEM,
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+      WEBHOOK_SECRET: "forbidden-on-worker",
+    };
+
+    await expect(loadConfig()).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("config.invalid_enum");
+      expect((error as AppError).context).toMatchObject({ reason: "forbidden_role_secret" });
+      return true;
+    });
+  });
+
+  it("flags weak WEBHOOK_SECRET values shorter than 32 characters", () => {
+    expect(isWeakWebhookSecret("short")).toBe(true);
+    expect(isWeakWebhookSecret("a".repeat(31))).toBe(true);
+    expect(isWeakWebhookSecret("a".repeat(32))).toBe(false);
+    expect(isWeakWebhookSecret("")).toBe(false);
+  });
+
+  it("parses GIT_SANDBOX_MODE and POSTHOG_CAPTURE_AI_CONTENT strictly", async () => {
+    process.env = {
+      ROLE: "web",
+      WEBHOOK_SECRET: "s".repeat(40),
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+      GIT_SANDBOX_MODE: "strict",
+      POSTHOG_CAPTURE_AI_CONTENT: "true",
+    };
+    const cfg = await loadConfig();
+    expect(cfg.security?.gitSandboxMode).toBe("strict");
+    expect(cfg.posthog.captureAiContent).toBe(true);
+
+    process.env.GIT_SANDBOX_MODE = "invalid";
+    await expect(loadConfig()).rejects.toMatchObject({ code: "config.invalid_enum" });
+  });
+
+  it("validates POSTHOG_HOST against non-http schemes and cloud metadata endpoints while allowing localhost/LAN", async () => {
+    expect(checkOperatorEndpointUrl("https://us.i.posthog.com", "POSTHOG_HOST")).toEqual({
+      ok: true,
+      url: "https://us.i.posthog.com",
+    });
+    expect(checkOperatorEndpointUrl("http://127.0.0.1:8000", "POSTHOG_HOST")).toEqual({
+      ok: true,
+      url: "http://127.0.0.1:8000",
+    });
+    expect(checkOperatorEndpointUrl("http://192.168.1.50:8000", "POSTHOG_HOST")).toEqual({
+      ok: true,
+      url: "http://192.168.1.50:8000",
+    });
+
+    for (const blocked of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://169.254.170.2/v2/credentials",
+      "http://[fd00:ec2::254]/latest/meta-data",
+      "http://metadata.google.internal/computeMetadata/v1",
+      "http://[::ffff:169.254.169.254]/",
+    ]) {
+      expect(checkOperatorEndpointUrl(blocked, "POSTHOG_HOST")).toMatchObject({
+        ok: false,
+        reason: "blocked_metadata_endpoint",
+      });
+    }
+
+    for (const badScheme of ["file:///etc/passwd", "ftp://example.com", "gopher://127.0.0.1:70"]) {
+      expect(checkOperatorEndpointUrl(badScheme, "POSTHOG_HOST")).toMatchObject({
+        ok: false,
+        reason: "invalid_endpoint_url",
+      });
+    }
+
+    process.env = {
+      ROLE: "web",
+      WEBHOOK_SECRET: "s".repeat(40),
+      DATABASE_URL: "postgres://u:p@localhost:5432/db",
+      POSTHOG_HOST: "http://169.254.169.254",
+    };
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: "config.invalid_enum",
+      context: { reason: "blocked_metadata_endpoint" },
+    });
+  });
+
+  it("allows ROLE=web webhook intake to resolve bot identity from cached Postgres seam without GITHUB_APP_PRIVATE_KEY", async () => {
+    initEvlog("error", { silent: true, suppressDrainWarning: true });
+    const secret = "w".repeat(40);
+    const cfg = makeTestConfig({
+      runtime: { role: "web" },
+      github: { appId: "42", privateKey: "" },
+      webhook: { secret },
+      features: { ask: "manual" },
+    });
+    const payload = {
+      action: "created",
+      installation: { id: 9 },
+      repository: {
+        id: 100,
+        name: "repo",
+        owner: { login: "acme" },
+      },
+      issue: {
+        number: 7,
+        pull_request: { url: "https://api.github.com/repos/acme/repo/pulls/7" },
+      },
+      comment: {
+        id: 55,
+        body: "@pr-agent-bot explain this diff",
+        author_association: "OWNER",
+        user: { id: 12, login: "alice", type: "User" },
+      },
+    };
+    const rawBody = Buffer.from(JSON.stringify(payload));
+    const sig = `sha256=${crypto.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+    const submitted: unknown[] = [];
+    const getBotIdentity = vi.fn(async () => ({ userId: 999, login: "pr-agent-bot[bot]" }));
+
+    const response = await processWebhookPostRequest({
+      cfg,
+      scheduler: {
+        submit: async (command) => {
+          submitted.push(command);
+        },
+        ping: async () => true,
+      },
+      request: {
+        headers: {
+          "x-hub-signature-256": sig,
+          "x-github-event": "issue_comment",
+          "x-github-delivery": "cached-bot-delivery-1",
+          "content-type": "application/json",
+        },
+        rawBody,
+      },
+      intakeLog: createOperationLogger({
+        method: "POST",
+        path: "/webhooks",
+        requestId: "cached-bot-delivery-1",
+      }),
+      getBotIdentity,
+    });
+
+    expect(response.status).toBe(200);
+    expect(getBotIdentity).toHaveBeenCalledTimes(1);
+    expect(submitted).toHaveLength(1);
   });
 });

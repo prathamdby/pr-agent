@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import * as v from "valibot";
 import {
@@ -30,6 +31,8 @@ import {
   MAX_MODELS_CATALOG_CACHE_ENTRIES,
   MAX_SESSION_MODELS_CACHE_ENTRIES,
   MODELS_JSON_FILENAME,
+  SEALED_MODELS_JSON_PATH,
+  checkOperatorEndpointUrl,
   defaultModelsJsonCandidatePath,
   resolveModelsJsonPath,
   type Config,
@@ -37,6 +40,7 @@ import {
 } from "../../settings/index.ts";
 export {
   MODELS_JSON_FILENAME,
+  SEALED_MODELS_JSON_PATH,
   defaultModelsJsonCandidatePath,
   resolveModelsJsonPath,
   type ResolveModelsJsonPathOptions,
@@ -44,10 +48,49 @@ export {
 
 const ENV_BRACED_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 const ENV_BARE_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+const ALLOWED_PROVIDER_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_TOKEN|_KEY)$/;
+const FORBIDDEN_PROVIDER_ENV_VARS: Record<string, true> = {
+  GITHUB_APP_PRIVATE_KEY: true,
+  WEBHOOK_SECRET: true,
+  DATABASE_URL: true,
+  POSTGRES_PASSWORD: true,
+  POSTGRES_USER: true,
+  POSTGRES_DB: true,
+  GITHUB_APP_ID: true,
+  POSTHOG_PROJECT_TOKEN: true,
+  AWS_SECRET_ACCESS_KEY: true,
+  AWS_SESSION_TOKEN: true,
+};
+
+const RESERVED_BUILTIN_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  ...getBuiltinProviders().map((id) => id.toLowerCase()),
+  "openai",
+  "anthropic",
+  "google",
+  "google-vertex",
+  "azure-openai",
+  "amazon-bedrock",
+  "mistral",
+]);
+
+export function isAllowedProviderEnvVar(name: string): boolean {
+  const upper = name.toUpperCase();
+  if (Object.hasOwn(FORBIDDEN_PROVIDER_ENV_VARS, upper)) return false;
+  return ALLOWED_PROVIDER_ENV_RE.test(upper);
+}
 
 export function expandEnvTemplate(value: string): string {
   const name = ENV_BRACED_RE.exec(value)?.[1] ?? ENV_BARE_RE.exec(value)?.[1];
-  return name ? (process.env[name] ?? "") : value;
+  if (!name) return value;
+  if (!isAllowedProviderEnvVar(name)) {
+    throw new AppError({
+      domain: "settings",
+      kind: "models_json_load_error",
+      message: `Invalid models.json: environment variable "${name}" is not allowed in apiKey expansion`,
+      context: { reason: "disallowed_env_var", envVar: name },
+    });
+  }
+  return process.env[name] ?? "";
 }
 
 const nonEmptyStr = v.pipe(
@@ -230,12 +273,34 @@ function validateModelsJsonText(text: string): ValidatedCatalog {
   return parsed.output;
 }
 
+function assertNotBuiltinProviderShadow(providerId: string): void {
+  if (RESERVED_BUILTIN_PROVIDER_IDS.has(providerId.toLowerCase())) {
+    throw new AppError({
+      domain: "settings",
+      kind: "models_json_load_error",
+      message: `Invalid models.json: provider "${providerId}" cannot shadow a built-in provider`,
+      context: { reason: "builtin_shadow_forbidden", providerId },
+    });
+  }
+}
+
 function materializeCatalog(validated: ValidatedCatalog): ModelsJsonCatalog {
   const providers: Record<string, ModelsJsonProvider> = {};
   for (const [id, p] of Object.entries(validated.providers)) {
+    assertNotBuiltinProviderShadow(id);
+    const checkedUrl = checkOperatorEndpointUrl(p.baseUrl, `providers.${id}.baseUrl`);
+    if (!checkedUrl.ok) {
+      throw new AppError({
+        domain: "settings",
+        kind: "models_json_load_error",
+        message: checkedUrl.message,
+        context: { reason: checkedUrl.reason, ...checkedUrl.detail },
+      });
+    }
+    const validatedBaseUrl = checkedUrl.url;
     providers[id] = {
       ...(p.name !== undefined ? { name: p.name } : {}),
-      baseUrl: p.baseUrl,
+      baseUrl: validatedBaseUrl,
       api: p.api,
       apiKey: expandEnvTemplate(p.apiKey),
       ...(p.authHeader !== undefined ? { authHeader: p.authHeader } : {}),
@@ -417,7 +482,7 @@ export type SessionModels = {
 
 const sessionModelsCache = new Map<string, SessionModels>();
 
-function sessionModelsCacheKey(
+export function sessionModelsCacheKey(
   catalogPath: string | null,
   rawText: string | null,
   catalog: ModelsJsonCatalog | null,
@@ -432,7 +497,10 @@ function sessionModelsCacheKey(
     .map(([provider, key]) => [provider, key.trim()] as const)
     .filter(([, key]) => key.length > 0)
     .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return JSON.stringify([catalogPath ?? "", rawText ?? "", catalogKeys, configKeys]);
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify([catalogPath ?? "", rawText ?? "", catalogKeys, configKeys]))
+    .digest("hex");
 }
 
 export async function createSessionModels(cfg: Config): Promise<SessionModels> {
@@ -474,7 +542,7 @@ export async function assertPiModelSelection(options: {
       throw new AppError({
         domain: "settings",
         kind: "models_json_unknown_provider_no_catalog",
-        message: `PI_PROVIDER "${piProvider}" is unknown and no models.json catalog was loaded (looked for ${lookedFor}). Mount or copy ${MODELS_JSON_FILENAME} into the process cwd, or set MODELS_JSON_PATH. Built-ins: ${providers.slice(0, 12).join(", ")}…`,
+        message: `PI_PROVIDER "${piProvider}" is unknown and no models.json catalog was loaded (looked for ${lookedFor}). Mount ${SEALED_MODELS_JSON_PATH} read-only or set MODELS_JSON_PATH. Built-ins: ${providers.slice(0, 12).join(", ")}…`,
         context: { piProvider, lookedFor, providers: providers.slice(0, 12) },
       });
     }

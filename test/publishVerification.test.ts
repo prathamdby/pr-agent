@@ -210,32 +210,50 @@ const thirdThread = {
   titleSnippet: "P1 · Unchanged path",
 } satisfies BotFindingThread;
 
-function pool(detail?: unknown): Pool {
+function leaseFenceResponse(
+  sql: string,
+  leaseHeld: boolean,
+): { rows: { ok: number }[]; rowCount: number } | undefined {
+  if (!sql.includes("pr_actor_leases") || !sql.includes("FOR SHARE")) return undefined;
+  return leaseHeld ? { rows: [{ ok: 1 }], rowCount: 1 } : { rows: [], rowCount: 0 };
+}
+
+function pool(detail?: unknown, leaseHeld = true): Pool {
   const client = {
-    query: vi.fn(async () => ({ rows: [] })),
+    query: vi.fn(
+      async (sql: string) => leaseFenceResponse(sql, leaseHeld) ?? { rows: [], rowCount: 0 },
+    ),
     release: vi.fn(),
   };
   return {
-    query: vi.fn(async () => ({ rows: detail === undefined ? [] : [{ detail }] })),
+    query: vi.fn(
+      async (sql: string) =>
+        leaseFenceResponse(sql, leaseHeld) ?? { rows: detail === undefined ? [] : [{ detail }] },
+    ),
     connect: vi.fn(async () => client),
   } as unknown as Pool;
 }
 
-function queryAwarePool(details: {
-  readonly threads?: unknown;
-  readonly verificationFailure?: unknown;
-}): Pool & { readonly queries: string[] } {
+function queryAwarePool(
+  details: {
+    readonly threads?: unknown;
+    readonly verificationFailure?: unknown;
+  },
+  leaseHeld = true,
+): Pool & { readonly queries: string[] } {
   const queries: string[] = [];
   const client = {
     query: vi.fn(async (sql: string) => {
       queries.push(sql);
-      return { rows: [] };
+      return leaseFenceResponse(sql, leaseHeld) ?? { rows: [], rowCount: 0 };
     }),
     release: vi.fn(),
   };
   const pool = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
       queries.push(sql);
+      const lease = leaseFenceResponse(sql, leaseHeld);
+      if (lease !== undefined) return lease;
       if (sql.includes("FROM publish_records")) {
         const detail =
           values?.[2] === "verification_failure"

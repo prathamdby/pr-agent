@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { renderRobotsTxt } from "../site/lib/discovery.ts";
+import { renderHtmlDocument } from "../site/lib/htmlDocument.ts";
 import { llmsQueryResponse } from "../site/lib/llmsHttp.ts";
 import { jsonLdGraphs } from "../site/lib/jsonLd.ts";
 import {
@@ -198,12 +199,13 @@ describe("decorateHtmlResponse", () => {
     expect(response.headers.get("Link")).toBe(HTML_LINK);
   });
 
-  it("applies the report-only security headers", () => {
+  it("applies enforcing nonce-based security headers", () => {
     const response = decorateHtmlResponse(rendered(200));
     expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(response.headers.get("X-Frame-Options")).toBe("DENY");
-    expect(response.headers.get("Content-Security-Policy-Report-Only")).toBe(
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    expect(response.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
+    expect(response.headers.get("Content-Security-Policy")).toMatch(
+      /^default-src 'self'; script-src 'self' 'nonce-[A-Za-z0-9+/=]+'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'$/,
     );
   });
 
@@ -246,8 +248,9 @@ describe("notFoundResponse", () => {
     expect(response.headers.get("Link")).toBe(HTML_LINK);
     expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(response.headers.get("X-Frame-Options")).toBe("DENY");
-    expect(response.headers.get("Content-Security-Policy-Report-Only")).toBe(
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    expect(response.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
+    expect(response.headers.get("Content-Security-Policy")).toMatch(
+      /^default-src 'self'; script-src 'self' 'nonce-[A-Za-z0-9+/=]+'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'$/,
     );
     expect(await response.text()).toContain("<body>page</body>");
   });
@@ -274,6 +277,7 @@ describe("notFoundResponse", () => {
     expect(response.status).toBe(404);
     expect(response.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
     expect(response.headers.get("X-Frame-Options")).toBeNull();
+    expect(response.headers.get("Content-Security-Policy")).toBeNull();
     expect(response.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
     expect(await response.text()).toContain("# 404 Not Found");
   });
@@ -434,9 +438,8 @@ describe("content revision validators", () => {
     expect(fresh?.headers.get("Last-Modified")).toBe(lastModified);
     expect(fresh?.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(fresh?.headers.get("X-Frame-Options")).toBe("DENY");
-    expect(fresh?.headers.get("Content-Security-Policy-Report-Only")).toContain(
-      "frame-ancestors 'none'",
-    );
+    expect(fresh?.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
+    expect(fresh?.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
     expect(landingHtmlConditional(null, "not-a-date")).toBeNull();
   });
 
@@ -534,6 +537,7 @@ describe("content revision validators", () => {
     ];
     for (const response of [...sniffed, sitemapResponse()]) {
       expect(response.headers.get("X-Frame-Options")).toBeNull();
+      expect(response.headers.get("Content-Security-Policy")).toBeNull();
       expect(response.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
     }
     for (const response of sniffed) {
@@ -733,5 +737,120 @@ describe("content revision validators", () => {
     expect(response.headers.get("Last-Modified")).toMatch(/GMT$/);
     expect(response.headers.get("ETag")).toMatch(/^"[0-9a-f]+"$/);
     expect(response.headers.get("Link")).toBeNull();
+  });
+});
+
+describe("site security headers, enforcing CSP nonces, and jsonLd escaping", () => {
+  it("enforces Content-Security-Policy with unique cryptographic per-response nonces and removes unsafe-inline from script-src", async () => {
+    const html = renderHtmlDocument({
+      appHtml: "<main>hello</main>",
+      notFound: false,
+      entryScript: "/assets/entry.js",
+      preloadScripts: [],
+      css: ["/assets/app.css"],
+      jsonLd: '<script type="application/ld+json">{"name":"PR Agent"}</script>',
+    });
+
+    const first = decorateHtmlResponse(
+      new Response(html, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+    );
+    const second = decorateHtmlResponse(
+      new Response(html, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+    );
+
+    const csp1 = first.headers.get("Content-Security-Policy");
+    const csp2 = second.headers.get("Content-Security-Policy");
+    expect(first.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
+    expect(csp1).not.toBeNull();
+    expect(csp2).not.toBeNull();
+
+    const scriptSrc1 = csp1?.split(";").find((d) => d.trim().startsWith("script-src")) ?? "";
+    expect(scriptSrc1).not.toContain("'unsafe-inline'");
+    const nonceMatch1 = /'nonce-([A-Za-z0-9+/=]+)'/.exec(scriptSrc1);
+    const nonceMatch2 = /'nonce-([A-Za-z0-9+/=]+)'/.exec(csp2 ?? "");
+    expect(nonceMatch1?.[1]).toBeTruthy();
+    expect(nonceMatch2?.[1]).toBeTruthy();
+    expect(nonceMatch1?.[1]).not.toBe(nonceMatch2?.[1]);
+
+    const body1 = await first.text();
+    const nonce1 = nonceMatch1?.[1] ?? "";
+    const scriptTags = [...body1.matchAll(/<script\b([^>]*)>/gi)];
+    expect(scriptTags.length).toBeGreaterThanOrEqual(4);
+    for (const match of scriptTags) {
+      const attrs = match[1] ?? "";
+      if (/\bsrc=/i.test(attrs)) {
+        expect(attrs).not.toContain(`nonce="${nonce1}"`);
+      } else {
+        expect(attrs).toContain(`nonce="${nonce1}"`);
+      }
+    }
+  });
+
+  it("enforces Content-Security-Policy with nonces on HTML 404 responses", async () => {
+    const html404 = renderHtmlDocument({
+      appHtml: "<main>missing</main>",
+      notFound: true,
+      entryScript: "/assets/entry.js",
+      preloadScripts: [],
+      css: ["/assets/app.css"],
+    });
+    const res = notFoundResponse(
+      "/missing",
+      "text/html",
+      new Response(html404, {
+        status: 404,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+    );
+    const csp = res.headers.get("Content-Security-Policy") ?? "";
+    expect(res.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
+    expect(csp).toContain("script-src 'self' 'nonce-");
+    expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
+    const nonce = /'nonce-([A-Za-z0-9+/=]+)'/.exec(csp)?.[1] ?? "";
+    expect(await res.text()).toContain(`nonce="${nonce}"`);
+  });
+
+  it("escapes < as \\u003c inside jsonLd script serialization and attaches cspNonce when provided", () => {
+    const doc = renderHtmlDocument({
+      appHtml: "<main>ok</main>",
+      notFound: false,
+      entryScript: "/assets/entry.js",
+      preloadScripts: [],
+      css: ["/assets/app.css"],
+      cspNonce: "test-nonce-123",
+      jsonLd:
+        '<script type="application/ld+json">{"evil":"</script><script>alert(1)</script>"}</script>',
+    });
+
+    expect(doc).not.toContain("</script><script>alert(1)</script>");
+    expect(doc).toContain("\\u003c/script>\\u003cscript>alert(1)\\u003c/script>");
+    expect(doc).toContain('<script type="application/ld+json" nonce="test-nonce-123">');
+    expect(doc).toContain('<script nonce="test-nonce-123">');
+  });
+
+  it("closes direct /index.html and /404.html static bypasses before filesystem handle in site/vercel.json", () => {
+    const vercelConfig = JSON.parse(
+      fs.readFileSync(path.join(process.cwd(), "site", "vercel.json"), "utf8"),
+    ) as { routes: Array<{ src?: string; dest?: string; handle?: string }> };
+
+    const fsIndex = vercelConfig.routes.findIndex((route) => route.handle === "filesystem");
+    const indexHtmlIndex = vercelConfig.routes.findIndex(
+      (route) => route.src === "^/index\\.html$" && route.dest === "/api/home",
+    );
+    const notFoundHtmlIndex = vercelConfig.routes.findIndex(
+      (route) => route.src === "^/404\\.html$" && route.dest === "/api/not-found?path=404.html",
+    );
+
+    expect(fsIndex).toBeGreaterThan(0);
+    expect(indexHtmlIndex).toBeGreaterThan(-1);
+    expect(notFoundHtmlIndex).toBeGreaterThan(-1);
+    expect(indexHtmlIndex).toBeLessThan(fsIndex);
+    expect(notFoundHtmlIndex).toBeLessThan(fsIndex);
   });
 });

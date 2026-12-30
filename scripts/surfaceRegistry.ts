@@ -31,6 +31,7 @@ import {
   DEFAULT_FEATURE_REVIEW_LABELS,
   DEFAULT_FEATURE_TITLE_REWRITE,
   DEFAULT_FEATURE_VERIFICATION,
+  DEFAULT_GIT_SANDBOX_MODE,
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_LOG_LEVEL,
   DEFAULT_LOG_REDACT,
@@ -45,6 +46,7 @@ import {
   DEFAULT_PI_PROVIDER_RETRY_MAX,
   DEFAULT_PI_THINKING_CEILING,
   DEFAULT_PORT,
+  DEFAULT_POSTHOG_CAPTURE_AI_CONTENT,
   DEFAULT_POSTHOG_HOST,
   DEFAULT_POSTHOG_PROJECT_TOKEN,
   DEFAULT_PR_ACTOR_LEASE_RENEWAL_INTERVAL_SECONDS,
@@ -67,12 +69,14 @@ import {
   DEFAULT_ROLE,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
   DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
+  DEFAULT_STRICT_ROLE_SECRETS,
   DEFAULT_VERIFICATION_CONCURRENCY,
   DEFAULT_WEBHOOK_EVENTS_RETENTION_SECONDS,
   DESCRIBE_FEATURE_MODES,
   DESCRIPTION_QUEUE,
   ENV,
   EXTERNAL_ENV,
+  GIT_SANDBOX_MODES,
   GITHUB_AUTHOR_ASSOCIATIONS,
   LOG_LEVELS,
   PI_THINKING_CEILINGS,
@@ -731,6 +735,29 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     docDefaultOverride: "empty",
     notes: "optional host override when token is set; empty uses `https://us.i.posthog.com`",
   },
+  POSTHOG_CAPTURE_AI_CONTENT: {
+    label: "Capture PostHog AI content",
+    docSection: "tuning",
+    defaultSpec: { kind: "value", value: DEFAULT_POSTHOG_CAPTURE_AI_CONTENT },
+    allowedValues: BOOLEAN_VALUES,
+    notes:
+      "opt-in capture of prompt/completion content in PostHog AI traces (default `false`; metadata-only when false). Accepts only `true`/`false`.",
+  },
+  STRICT_ROLE_SECRETS: {
+    label: "Strict role secrets",
+    docSection: "tuning",
+    defaultSpec: { kind: "value", value: DEFAULT_STRICT_ROLE_SECRETS },
+    allowedValues: BOOLEAN_VALUES,
+    notes:
+      "fail startup when secrets belonging to the other process role are present in the environment (`false` scrubs unused role secrets at boot for single-`.env` compatibility; `true` fails fast).",
+  },
+  GIT_SANDBOX_MODE: {
+    label: "Git sandbox mode",
+    docSection: "tuning",
+    defaultSpec: { kind: "value", value: DEFAULT_GIT_SANDBOX_MODE },
+    allowedValues: GIT_SANDBOX_MODES,
+    notes: "controls OS-level sandboxing for local git subprocesses (`auto`, `strict`, or `off`).",
+  },
 };
 
 export const EXTERNAL_ENV_SURFACES: Readonly<Record<ExternalEnvKey, ExternalEnvSurfaceSpec>> = {
@@ -873,6 +900,9 @@ export const CONFIGURATION_TUNING_ORDER: readonly EnvKey[] = [
   ENV.LOG_LEVEL,
   ENV.LOG_PRETTY,
   ENV.LOG_REDACT,
+  ENV.POSTHOG_CAPTURE_AI_CONTENT,
+  ENV.STRICT_ROLE_SECRETS,
+  ENV.GIT_SANDBOX_MODE,
 ];
 
 export const EXTERNAL_ENV_ORDER: readonly ExternalEnvKey[] = [
@@ -992,8 +1022,12 @@ export const ENV_EXAMPLE_SECTIONS: readonly EnvExampleSection[] = [
     ],
   },
   {
+    heading: "Security & sandboxing",
+    keys: [ENV.STRICT_ROLE_SECRETS, ENV.GIT_SANDBOX_MODE],
+  },
+  {
     heading: "PostHog (optional analytics)",
-    keys: [ENV.POSTHOG_PROJECT_TOKEN, ENV.POSTHOG_HOST],
+    keys: [ENV.POSTHOG_PROJECT_TOKEN, ENV.POSTHOG_HOST, ENV.POSTHOG_CAPTURE_AI_CONTENT],
   },
   {
     heading: "Model provider secrets (loaded by loadConfig(), never logged)",

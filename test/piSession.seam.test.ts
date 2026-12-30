@@ -22,6 +22,7 @@ import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
 import {
   buildCodemodePiTool,
+  CODEMODE_MAX_OUTPUT_BYTES,
   CODEMODE_TOOL_NAME,
   createCodemodeAgentTool,
   type CodemodeToolDetails,
@@ -1606,8 +1607,10 @@ describe("native Pi codemode runtime", () => {
       const bigText = big.content[0];
       expect(bigText?.type).toBe("text");
       if (bigText?.type === "text") {
-        expect(bigText.text).toContain("[truncated: 40000 total chars");
-        expect(bigText.text.length).toBeLessThan(33_000);
+        expect(bigText.text).toContain(`[truncated: capped at ${CODEMODE_MAX_OUTPUT_BYTES} bytes`);
+        expect(Buffer.byteLength(bigText.text, "utf8")).toBeLessThanOrEqual(
+          CODEMODE_MAX_OUTPUT_BYTES + 1024,
+        );
       }
       await handle!.closeActive();
     } finally {

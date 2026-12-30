@@ -1,6 +1,11 @@
-import { LOG_MAX_WIDE_EVENTS, loadConfig } from "./settings/index.ts";
+import {
+  LOG_MAX_WIDE_EVENTS,
+  WEBHOOK_SECRET_MIN_RECOMMENDED_LENGTH,
+  isWeakWebhookSecret,
+  loadConfig,
+} from "./settings/index.ts";
 import { initAnalytics } from "./analytics/index.ts";
-import { flushShippedLogs, initEvlog, logError, logInfo } from "./evlog.ts";
+import { flushShippedLogs, initEvlog, logError, logInfo, logWarn } from "./evlog.ts";
 import { sanitizeErrorForTelemetry } from "./errors/appError.ts";
 import { APP_VERSION } from "./version.ts";
 
@@ -12,6 +17,12 @@ async function boot(): Promise<void> {
     redact: cfg.logging.redact,
     shipTo: { ...cfg.posthog, processRole: cfg.runtime.role },
   });
+  if (cfg.runtime.role === "web" && isWeakWebhookSecret(cfg.webhook.secret)) {
+    logWarn("webhook_secret_weak", {
+      minRecommendedLength: WEBHOOK_SECRET_MIN_RECOMMENDED_LENGTH,
+      actualLength: cfg.webhook.secret.length,
+    });
+  }
   await initAnalytics({ projectToken: cfg.posthog.projectToken, host: cfg.posthog.host });
   logInfo("boot", {
     appVersion: APP_VERSION,
@@ -23,19 +34,38 @@ async function boot(): Promise<void> {
   const handle =
     cfg.runtime.role === "worker"
       ? await (async () => {
-          const [{ prewarmAppBotIdentity }, { startAgentWorker }] = await Promise.all([
+          const [
+            { getAppBotIdentity },
+            { startAgentWorker },
+            { createPgPool },
+            { writeCachedBotIdentity },
+          ] = await Promise.all([
             import("./github/appAuth.ts"),
             import("./worker.ts"),
+            import("./db/postgres.ts"),
+            import("./db/leaseFence.ts"),
           ]);
-          prewarmAppBotIdentity(cfg);
-          return startAgentWorker(cfg);
+          const workerHandle = await startAgentWorker(cfg);
+          void (async () => {
+            try {
+              const identity = await getAppBotIdentity(cfg);
+              const cachePool = createPgPool(cfg, 1);
+              try {
+                await writeCachedBotIdentity(cachePool, cfg.github.appId, identity);
+              } finally {
+                await cachePool.end().catch(() => undefined);
+              }
+            } catch (error: unknown) {
+              logWarn("bot_identity_cache_write_failed", {
+                githubAppId: cfg.github.appId,
+                message: sanitizeErrorForTelemetry(error).message,
+              });
+            }
+          })();
+          return workerHandle;
         })()
       : await (async () => {
-          const [{ prewarmAppBotIdentity }, { startWebhookServer }] = await Promise.all([
-            import("./github/appAuth.ts"),
-            import("./server.ts"),
-          ]);
-          prewarmAppBotIdentity(cfg);
+          const { startWebhookServer } = await import("./server.ts");
           return startWebhookServer(cfg);
         })();
 

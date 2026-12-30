@@ -58,6 +58,17 @@ export function buildVercelConfig() {
     dest: destinationForRoute(route),
   }));
 
+  const staticHtmlRoutes = [
+    {
+      src: "^/index\\.html$",
+      dest: "/api/home",
+    },
+    {
+      src: "^/404\\.html$",
+      dest: "/api/not-found?path=404.html",
+    },
+  ];
+
   const directApiBlock = {
     src: "^/(api(?:/.*)?)$",
     dest: "/api/not-found?path=$1",
@@ -77,6 +88,7 @@ export function buildVercelConfig() {
     routes: [
       ...assetRoutes,
       ...publicRoutes,
+      ...staticHtmlRoutes,
       directApiBlock,
       {
         handle: "filesystem",

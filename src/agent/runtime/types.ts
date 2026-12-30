@@ -44,9 +44,13 @@ export type CompactionPolicy = {
   readonly enabled: boolean;
 };
 
-export type ToolPolicy = {
-  readonly allowBuiltin: false;
-};
+export type ToolPolicy = Readonly<Record<string, never>>;
+
+export function assertNoBuiltinToolsPolicy(policy: Record<string, unknown>): void {
+  if ("allowBuiltin" in policy && policy.allowBuiltin !== false) {
+    throw new Error("Builtin tools are forbidden in ToolPolicy");
+  }
+}
 
 export type PiSessionSendOptions = {
   readonly traceValidationRepair?: boolean;
@@ -111,9 +115,7 @@ export const DEFAULT_THINKING_POLICY: ThinkingPolicy = {
   },
 };
 
-export const DEFAULT_TOOL_POLICY: ToolPolicy = {
-  allowBuiltin: false,
-};
+export const DEFAULT_TOOL_POLICY: ToolPolicy = Object.freeze({});
 
 export type ResolvedModelPolicy = {
   readonly orchestratorPrimary: ModelAssignment;

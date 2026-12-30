@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
 import type { Server } from "node:http";
-import type { Pool } from "pg";
+import path from "node:path";
+import type { Pool, PoolClient, QueryResult } from "pg";
 import type { QueueResult } from "pg-boss";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { reconcilePendingIntents } from "../src/agentWork/publishOnce.ts";
 import {
   collectQueueDiagnostics,
   evaluateWorkerReadiness,
@@ -12,6 +15,16 @@ import {
   type WorkerReadinessSnapshot,
   WORKER_CONSUMER_QUEUES,
 } from "../src/agentWork/workerHealth.ts";
+import {
+  createLeaseFenceRunner,
+  lockLeaseForShare,
+  readCachedBotIdentity,
+  withEpochLeaseFence,
+  withLeaseFence,
+  writeCachedBotIdentity,
+} from "../src/db/leaseFence.ts";
+import { parseMigrationSql } from "../src/db/migrationSql.ts";
+import { AppError } from "../src/errors/appError.ts";
 import { REVIEW_QUEUE } from "../src/settings/index.ts";
 import * as evlog from "../src/evlog.ts";
 
@@ -176,9 +189,14 @@ describe("startWorkerHealthServer", () => {
     });
     const health = await startWorkerHealthServer({
       port: 0,
+      readinessCacheTtlMs: 0,
       getReadiness: () => getReadiness(),
     });
     try {
+      const address = health.server.address();
+      expect(typeof address === "object" && address !== null ? address.address : null).toBe(
+        "127.0.0.1",
+      );
       const base = serverBaseUrl(health.server);
 
       const healthResponse = await fetch(`${base}/health`);
@@ -201,11 +219,11 @@ describe("startWorkerHealthServer", () => {
       );
 
       getReadiness = async () => {
-        throw new Error("probe exploded");
+        throw new Error("probe exploded with secret postgres://u:pw@db");
       };
       const failedResponse = await fetch(`${base}/ready`);
       expect(failedResponse.status).toBe(503);
-      expect(await failedResponse.text()).toBe("not ready: probe exploded");
+      expect(await failedResponse.text()).toBe("not ready: readiness_probe_failed");
 
       const missingResponse = await fetch(`${base}/missing`);
       expect(missingResponse.status).toBe(404);
@@ -260,6 +278,41 @@ describe("startWorkerHealthServer", () => {
     await health.close();
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     await pending;
+  });
+
+  it("caches readiness results within TTL and times out hung readiness probes with static reason", async () => {
+    const probe = vi.fn(async () => ({
+      ready: true,
+      reasons: [],
+      missingQueues: [],
+    }));
+    const health = await startWorkerHealthServer({
+      port: 0,
+      readinessCacheTtlMs: 5_000,
+      getReadiness: probe,
+    });
+    try {
+      const base = serverBaseUrl(health.server);
+      expect((await fetch(`${base}/ready`)).status).toBe(200);
+      expect((await fetch(`${base}/ready`)).status).toBe(200);
+      expect(probe).toHaveBeenCalledTimes(1);
+    } finally {
+      await health.close();
+    }
+
+    const timedOutHealth = await startWorkerHealthServer({
+      port: 0,
+      readinessCacheTtlMs: 0,
+      readinessTimeoutMs: 25,
+      getReadiness: () => new Promise<WorkerReadinessSnapshot>(() => undefined),
+    });
+    try {
+      const res = await fetch(`${serverBaseUrl(timedOutHealth.server)}/ready`);
+      expect(res.status).toBe(503);
+      expect(await res.text()).toBe("not ready: readiness_probe_timeout");
+    } finally {
+      await timedOutHealth.close();
+    }
   });
 });
 
@@ -720,5 +773,282 @@ describe("startPeriodicQueueDiagnostics", () => {
     release?.();
     await Promise.resolve();
     loop.stop();
+  });
+});
+
+function emptyQueryResult(rowCount = 0): QueryResult {
+  return {
+    rows: [],
+    rowCount,
+    command: "SELECT",
+    oid: 0,
+    fields: [],
+  };
+}
+
+function okLeaseRowResult(): QueryResult {
+  return {
+    rows: [{ ok: 1 }],
+    rowCount: 1,
+    command: "SELECT",
+    oid: 0,
+    fields: [],
+  };
+}
+
+describe("migration 055_tenant_keys_and_db_lease_fencing.sql", () => {
+  const migrationPath = path.join(
+    process.cwd(),
+    "migrations",
+    "055_tenant_keys_and_db_lease_fencing.sql",
+  );
+  const sql = readFileSync(migrationPath, "utf8");
+
+  it("passes the strict transactional migration parser", () => {
+    const parsed = parseMigrationSql("055_tenant_keys_and_db_lease_fencing.sql", sql);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.migration.mode).toBe("transactional");
+    }
+  });
+
+  it("adds tenant keys, bot_identity_cache, FOR SHARE lease helper, and non-cascading replay FK", () => {
+    expect(sql.startsWith("-- 055_tenant_keys_and_db_lease_fencing")).toBe(true);
+    for (const table of [
+      "publish_records",
+      "pr_actor_leases",
+      "pr_head_ci_state",
+      "pr_review_approvals",
+      "verdict_projections",
+    ]) {
+      expect(sql).toContain(`ALTER TABLE ${table}`);
+    }
+    expect(sql).toContain("CREATE TABLE IF NOT EXISTS bot_identity_cache");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION assert_pr_actor_lease_held");
+    expect(sql).toContain("FOR SHARE");
+    expect(sql).toContain("ON DELETE SET NULL");
+    expect(sql).not.toContain("ON DELETE CASCADE");
+  });
+});
+
+describe("DB lease fencing (withLeaseFence)", () => {
+  it("opens a transaction on Pool, locks the active lease FOR SHARE, runs fn, and commits", async () => {
+    const calls: string[] = [];
+    const release = vi.fn();
+    const txClient = {
+      query: vi.fn(async (text: string) => {
+        const trimmed = text.trim();
+        calls.push(trimmed);
+        if (trimmed.includes("FROM pr_actor_leases")) {
+          return okLeaseRowResult();
+        }
+        return emptyQueryResult(1);
+      }),
+      release,
+    } as unknown as PoolClient;
+    const pool = {
+      connect: vi.fn(async () => txClient),
+      query: vi.fn(),
+    } as unknown as Pool;
+
+    const output = await withLeaseFence(pool, { workItemId: "wi-1", leaseEpoch: 7 }, async (tx) => {
+      await tx.query("INSERT INTO publish_records VALUES ($1)", ["ok"]);
+      return "written";
+    });
+
+    expect(output).toBe("written");
+    expect(calls[0]).toBe("BEGIN");
+    expect(calls[1]).toContain("FROM pr_actor_leases");
+    expect(calls[1]).toContain("expires_at > now()");
+    expect(calls[1]).toContain("FOR SHARE");
+    expect(calls[2]).toContain("INSERT INTO publish_records");
+    expect(calls[3]).toBe("COMMIT");
+    expect(release).toHaveBeenCalledWith(undefined);
+  });
+
+  it("rolls back and throws pr_actor_lease_lost before invoking fn when the lease is missing or expired", async () => {
+    const calls: string[] = [];
+    const release = vi.fn();
+    const txClient = {
+      query: vi.fn(async (text: string) => {
+        calls.push(text.trim());
+        return emptyQueryResult(0);
+      }),
+      release,
+    } as unknown as PoolClient;
+    const pool = {
+      connect: vi.fn(async () => txClient),
+      query: vi.fn(),
+    } as unknown as Pool;
+    const writeFn = vi.fn(async () => "should-not-run");
+
+    await expect(
+      withLeaseFence(pool, { workItemId: "wi-lost", leaseEpoch: 3 }, writeFn),
+    ).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("agent_work.pr_actor_lease_lost");
+      return true;
+    });
+
+    expect(writeFn).not.toHaveBeenCalled();
+    expect(calls[0]).toBe("BEGIN");
+    expect(calls[1]).toContain("FOR SHARE");
+    expect(calls[2]).toBe("ROLLBACK");
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("locks directly on a PoolClient without starting a nested transaction", async () => {
+    const calls: string[] = [];
+    const client = {
+      query: vi.fn(async (text: string) => {
+        calls.push(text.trim());
+        if (text.includes("FROM pr_actor_leases")) return okLeaseRowResult();
+        return emptyQueryResult(1);
+      }),
+    } as unknown as PoolClient;
+
+    const result = await withLeaseFence(
+      client,
+      { workItemId: "wi-2", leaseEpoch: 2 },
+      async (tx) => {
+        await tx.query("UPDATE publish_records SET status = 'completed'");
+        return 42;
+      },
+    );
+
+    expect(result).toBe(42);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("FOR SHARE");
+    expect(calls[1]).toContain("UPDATE publish_records");
+  });
+
+  it("skips locking in withEpochLeaseFence when leaseEpoch is nullish", async () => {
+    const query = vi.fn(async () => emptyQueryResult(1));
+    const client = { query } as unknown as PoolClient;
+
+    const res = await withEpochLeaseFence(client, "wi-ask", null, async (tx) => {
+      await tx.query("SELECT 1");
+      return "unleased-ok";
+    });
+
+    expect(res).toBe("unleased-ok");
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledWith("SELECT 1");
+  });
+
+  it("exposes LeaseFenceRunner with assertHeld and run", async () => {
+    const client = {
+      query: vi.fn(async () => okLeaseRowResult()),
+    } as unknown as PoolClient;
+    const runner = createLeaseFenceRunner(
+      client,
+      { installationId: 10, repoId: 20, owner: "acme", repo: "app", prNumber: 5 },
+      { workItemId: "wi-runner", leaseEpoch: 4 },
+    );
+
+    await expect(runner.assertHeld()).resolves.toBeUndefined();
+    await expect(
+      runner.run("publish", async (token) => `${token.workItemId}:${token.leaseEpoch}`),
+    ).resolves.toBe("wi-runner:4");
+    await expect(lockLeaseForShare(client, runner.token)).resolves.toBeUndefined();
+  });
+
+  it("fences reconciled-intent replay in reconcilePendingIntents with FOR SHARE", async () => {
+    const sqlLog: string[] = [];
+    const client = {
+      query: vi.fn(async (text: string) => {
+        sqlLog.push(text.trim());
+        if (text.includes("FROM operation_intents")) {
+          return {
+            rows: [
+              {
+                id: "intent-1",
+                work_item_id: "wi-replay",
+                operation_key: "review:summary:review:acme/app#1",
+                mutation_kind: "github.pr_surface.publishSummary",
+                status: "pending",
+                publish_record_id: null,
+                lease_epoch: 5,
+                detail: {
+                  step: "summary_comment",
+                  resourceKey: "acme/app#1",
+                  reviewLens: "review",
+                },
+              },
+            ],
+            rowCount: 1,
+            command: "SELECT",
+            oid: 0,
+            fields: [],
+          };
+        }
+        if (text.includes("FROM publish_records")) {
+          return {
+            rows: [{ id: "pr-rec-1" }],
+            rowCount: 1,
+            command: "SELECT",
+            oid: 0,
+            fields: [],
+          };
+        }
+        if (text.includes("FROM pr_actor_leases")) {
+          return emptyQueryResult(0);
+        }
+        return emptyQueryResult(0);
+      }),
+    } as unknown as PoolClient;
+
+    await expect(reconcilePendingIntents(client, "wi-replay", 5)).rejects.toMatchObject({
+      code: "agent_work.pr_actor_lease_lost",
+    });
+    expect(sqlLog.some((entry) => entry.includes("FOR SHARE"))).toBe(true);
+    expect(sqlLog.some((entry) => entry.includes("UPDATE operation_intents"))).toBe(false);
+  });
+});
+
+describe("bot_identity_cache helpers", () => {
+  it("reads cached bot identity by app_id and falls back to latest row when appId is blank", async () => {
+    const query = vi.fn(async (text: string, values?: unknown[]) => {
+      if (text.includes("WHERE app_id = $1")) {
+        expect(values).toEqual(["12345"]);
+        return {
+          rows: [{ bot_user_id: "9988", bot_login: "pr-agent[bot]" }],
+          rowCount: 1,
+          command: "SELECT",
+          oid: 0,
+          fields: [],
+        };
+      }
+      return {
+        rows: [{ bot_user_id: 777, bot_login: "fallback-bot[bot]" }],
+        rowCount: 1,
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+      };
+    });
+    const client = { query } as unknown as PoolClient;
+
+    expect(await readCachedBotIdentity(client, "12345")).toEqual({
+      userId: 9988,
+      login: "pr-agent[bot]",
+    });
+    expect(await readCachedBotIdentity(client, "")).toEqual({
+      userId: 777,
+      login: "fallback-bot[bot]",
+    });
+  });
+
+  it("upserts bot identity into bot_identity_cache", async () => {
+    const query = vi.fn(async (_sql: string, _values?: unknown[]) => emptyQueryResult(1));
+    const client = { query } as unknown as PoolClient;
+
+    await writeCachedBotIdentity(client, "12345", { userId: 9988, login: "pr-agent[bot]" });
+
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sql, params] = query.mock.calls[0] ?? [];
+    expect(sql).toContain("INSERT INTO bot_identity_cache");
+    expect(sql).toContain("ON CONFLICT (app_id)");
+    expect(params).toEqual(["12345", 9988, "pr-agent[bot]"]);
   });
 });

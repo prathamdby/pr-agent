@@ -12,6 +12,9 @@ docs
 test
 vitest.config.ts
 coverage
+models.json
+dev
+scripts
 
 **/*.md
 

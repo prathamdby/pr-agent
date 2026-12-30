@@ -3,6 +3,7 @@ export { postgresPublishStore };
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
+import { withEpochLeaseFence } from "../db/leaseFence.ts";
 import { queryOne } from "../db/postgres.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import { fencedWrite, fenceForEpoch, type WriteFence } from "./writeFence.ts";
@@ -252,22 +253,43 @@ function allowsUndefinedSuccess<T>(params: PublishOnceParams<T>): boolean {
   return params.allowsUndefinedResult === true || params.recover == null;
 }
 
+async function runIntentWrite<T, R>(
+  params: Pick<
+    PublishOnceParams<T>,
+    "store" | "client" | "workItemId" | "leaseEpoch" | "signal" | "operationKey"
+  >,
+  fn: (tx: Pool | PoolClient) => Promise<R>,
+): Promise<R> {
+  throwIfExecutionAborted(params.signal, {
+    workItemId: params.workItemId,
+    operationKey: params.operationKey,
+  });
+  if (params.store != null || typeof params.client.query !== "function") {
+    if (params.leaseEpoch != null) {
+      await assertPrActorLeaseHeld(params.client, params.workItemId, params.leaseEpoch);
+    }
+    return fn(params.client);
+  }
+  return withEpochLeaseFence(params.client, params.workItemId, params.leaseEpoch, fn);
+}
+
 async function finishWithStashedResult<T>(
   params: PublishOnceParams<T>,
   intent: OperationIntentRow,
 ): Promise<unknown> {
   const value = decodePublishResult(params, stashedResultValue(intent.detail));
   if (intent.status !== "reconciled") {
-    await assertMutationReady(params);
-    await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-      ...inFlightReconcileTarget(params, intent),
-      status: "reconciled",
-      publishRecordId: params.publishRecordId,
-      detail: {
-        ...resolveReconcileDetail(params),
-        [OPERATION_INTENT_RESULT_KEY]: intent.detail[OPERATION_INTENT_RESULT_KEY],
-      },
-    });
+    await runIntentWrite(params, (tx) =>
+      (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+        ...inFlightReconcileTarget(params, intent),
+        status: "reconciled",
+        publishRecordId: params.publishRecordId,
+        detail: {
+          ...resolveReconcileDetail(params),
+          [OPERATION_INTENT_RESULT_KEY]: intent.detail[OPERATION_INTENT_RESULT_KEY],
+        },
+      }),
+    );
   }
   return value;
 }
@@ -314,12 +336,14 @@ async function recoverByExactEvidence<T>(
     ...recovery.detail,
     [OPERATION_INTENT_RESULT_KEY]: recovery.value === undefined ? null : recovery.value,
   };
-  await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-    ...inFlightReconcileTarget(params, intent),
-    status: "reconciled",
-    publishRecordId: recovery.publishRecordId ?? publishRecordId,
-    detail: resultDetail,
-  });
+  await runIntentWrite(params, (tx) =>
+    (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+      ...inFlightReconcileTarget(params, intent),
+      status: "reconciled",
+      publishRecordId: recovery.publishRecordId ?? publishRecordId,
+      detail: resultDetail,
+    }),
+  );
   return {
     found: true,
     value,
@@ -333,17 +357,18 @@ async function finishVoidSuccess<T>(
   publishRecordId?: string | null,
 ): Promise<unknown> {
   const value = decodePublishResult(params, undefined);
-  await assertMutationReady(params);
-  await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-    ...inFlightReconcileTarget(params, intent),
-    status: "reconciled",
-    publishRecordId: publishRecordId ?? params.publishRecordId,
-    detail: {
-      ...resolveReconcileDetail(params),
-      ...extraDetail,
-      [OPERATION_INTENT_RESULT_KEY]: null,
-    },
-  });
+  await runIntentWrite(params, (tx) =>
+    (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+      ...inFlightReconcileTarget(params, intent),
+      status: "reconciled",
+      publishRecordId: publishRecordId ?? params.publishRecordId,
+      detail: {
+        ...resolveReconcileDetail(params),
+        ...extraDetail,
+        [OPERATION_INTENT_RESULT_KEY]: null,
+      },
+    }),
+  );
   return value;
 }
 
@@ -414,10 +439,8 @@ async function recoverAfterMutatingWithoutResult<T>(
       publishRecordId,
     );
   }
-  await assertMutationReady(params);
-  const resolved = await (params.store ?? postgresPublishStore).reconcileOperationIntent(
-    params.client,
-    {
+  const resolved = await runIntentWrite(params, (tx) =>
+    (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
       ...inFlightReconcileTarget(params, intent),
       status: "outcome_unknown",
       detail: {
@@ -427,7 +450,7 @@ async function recoverAfterMutatingWithoutResult<T>(
         errorCode: "operation_intent.mutation_outcome_unknown" satisfies AppErrorCode,
         errorMessage: UNKNOWN_MUTATION_MESSAGE,
       },
-    },
+    }),
   );
   if (resolved === null) {
     await assertMutationReady(params);
@@ -511,49 +534,51 @@ export async function publishOnce<T>(requested: PublishOnceParams<T>): Promise<u
   const params = await withRetainedDescriptionIdentity(requested);
   if (params.delegation == null)
     return runInOperationIntentFrame(params.operationKey, () => publishOnceBody(params));
-  const parent = await (params.store ?? postgresPublishStore).persistOperationIntent(
-    params.client,
-    {
+  const parent = await runIntentWrite(params, (tx) =>
+    (params.store ?? postgresPublishStore).persistOperationIntent(tx, {
       workItemId: params.workItemId,
       operationKey: params.operationKey,
       mutationKind: params.mutationKind,
       leaseEpoch: params.leaseEpoch,
       detail: { ...params.delegation, delegationEntered: false },
-    },
+    }),
   );
   if (parent.status === "failed")
-    await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(params.client, {
-      workItemId: params.workItemId,
-      operationKey: params.operationKey,
-      leaseEpoch: params.leaseEpoch,
-      detail: { delegationEntered: false, __mutating: false },
-    });
+    await runIntentWrite(params, (tx) =>
+      (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
+        workItemId: params.workItemId,
+        operationKey: params.operationKey,
+        leaseEpoch: params.leaseEpoch,
+        detail: { delegationEntered: false, __mutating: false },
+      }),
+    );
   if (
     parent.status === "pending" &&
     parent.detail.__mutating === true &&
     parent.detail.delegationEntered === false &&
     !Object.hasOwn(parent.detail, "__result")
   ) {
-    await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-      workItemId: params.workItemId,
-      operationKey: params.operationKey,
-      leaseEpoch: params.leaseEpoch,
-      status: "failed",
-      detail: { __mutating: false },
-    });
+    await runIntentWrite(params, (tx) =>
+      (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+        workItemId: params.workItemId,
+        operationKey: params.operationKey,
+        leaseEpoch: params.leaseEpoch,
+        status: "failed",
+        detail: { __mutating: false },
+      }),
+    );
   }
   return runInOperationIntentFrame(params.operationKey, () =>
     publishOnceBody({
       ...params,
       mutate: async () => {
-        const marked = await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(
-          params.client,
-          {
+        const marked = await runIntentWrite(params, (tx) =>
+          (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
             workItemId: params.workItemId,
             operationKey: params.operationKey,
             leaseEpoch: params.leaseEpoch,
             detail: { delegationEntered: true },
-          },
+          }),
         );
         if (marked == null)
           throw new AppError({
@@ -570,15 +595,14 @@ export async function publishOnce<T>(requested: PublishOnceParams<T>): Promise<u
 
 async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown> {
   await assertMutationReady(params);
-  const intent = await (params.store ?? postgresPublishStore).persistOperationIntent(
-    params.client,
-    {
+  const intent = await runIntentWrite(params, (tx) =>
+    (params.store ?? postgresPublishStore).persistOperationIntent(tx, {
       workItemId: params.workItemId,
       operationKey: params.operationKey,
       mutationKind: params.mutationKind,
       ...leaseEpochDetail(params),
       detail: params.detail,
-    },
+    }),
   );
   await assertMutationReady(params);
 
@@ -611,36 +635,36 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
     return recoverAfterMutatingWithoutResult(params, inFlight);
   }
 
-  await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(params.client, {
-    workItemId: params.workItemId,
-    operationKey: params.operationKey,
-    ...leaseEpochDetail(params),
-    detail: {
-      ...params.mutationDetail,
-      [OPERATION_INTENT_MUTATING_KEY]: true,
-      ...(params.leaseEpoch != null
-        ? {
-            [OPERATION_INTENT_SEND_STARTED_KEY]: false,
-            [OPERATION_INTENT_MUTATING_EPOCH_KEY]: params.leaseEpoch,
-          }
-        : {}),
-    },
-  });
+  await runIntentWrite(params, (tx) =>
+    (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
+      workItemId: params.workItemId,
+      operationKey: params.operationKey,
+      ...leaseEpochDetail(params),
+      detail: {
+        ...params.mutationDetail,
+        [OPERATION_INTENT_MUTATING_KEY]: true,
+        ...(params.leaseEpoch != null
+          ? {
+              [OPERATION_INTENT_SEND_STARTED_KEY]: false,
+              [OPERATION_INTENT_MUTATING_EPOCH_KEY]: params.leaseEpoch,
+            }
+          : {}),
+      },
+    }),
+  );
 
   let mutateSucceeded = false;
   let sendStarted = false;
   try {
     await assertMutationReady(params);
     if (params.leaseEpoch != null) {
-      await assertPrActorLeaseHeld(params.client, params.workItemId, params.leaseEpoch);
-      const marked = await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(
-        params.client,
-        {
+      const marked = await runIntentWrite(params, (tx) =>
+        (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
           workItemId: params.workItemId,
           operationKey: params.operationKey,
           ...leaseEpochDetail(params),
           detail: { [OPERATION_INTENT_SEND_STARTED_KEY]: true },
-        },
+        }),
       );
       if (marked == null) {
         throw new AppError({
@@ -660,19 +684,21 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
       ...resolveReconcileDetail(params, { value: result }),
       [OPERATION_INTENT_RESULT_KEY]: result === undefined ? null : result,
     };
-    await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(params.client, {
-      workItemId: params.workItemId,
-      operationKey: params.operationKey,
-      ...leaseEpochDetail(params),
-      detail: resultDetail,
-    });
-    await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-      workItemId: params.workItemId,
-      operationKey: params.operationKey,
-      status: "reconciled",
-      publishRecordId: params.publishRecordId,
-      ...leaseEpochDetail(params),
-      detail: resultDetail,
+    await runIntentWrite(params, async (tx) => {
+      await (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
+        workItemId: params.workItemId,
+        operationKey: params.operationKey,
+        ...leaseEpochDetail(params),
+        detail: resultDetail,
+      });
+      await (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+        workItemId: params.workItemId,
+        operationKey: params.operationKey,
+        status: "reconciled",
+        publishRecordId: params.publishRecordId,
+        ...leaseEpochDetail(params),
+        detail: resultDetail,
+      });
     });
     return result;
   } catch (error) {
@@ -702,32 +728,34 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
       params.isKnownNoAcceptanceError?.(error) ?? isKnownNoAcceptanceMutationError(error);
     if (!mutateSucceeded) {
       if (!knownNoAcceptance && (params.recover != null || isRemoteMutationError(error))) {
-        const intentForRecovery = await (
-          params.store ?? postgresPublishStore
-        ).persistOperationIntent(params.client, {
-          workItemId: params.workItemId,
-          operationKey: params.operationKey,
-          mutationKind: params.mutationKind,
-          ...leaseEpochDetail(params),
-          detail: params.detail,
-        });
+        const intentForRecovery = await runIntentWrite(params, (tx) =>
+          (params.store ?? postgresPublishStore).persistOperationIntent(tx, {
+            workItemId: params.workItemId,
+            operationKey: params.operationKey,
+            mutationKind: params.mutationKind,
+            ...leaseEpochDetail(params),
+            detail: params.detail,
+          }),
+        );
         const recovered = await recoverByExactEvidence(params, intentForRecovery, null);
         if (recovered.found) return recovered.value;
       }
-      await (params.store ?? postgresPublishStore).reconcileOperationIntent(params.client, {
-        workItemId: params.workItemId,
-        operationKey: params.operationKey,
-        status: knownNoAcceptance ? "failed" : "outcome_unknown",
-        ...leaseEpochDetail(params),
-        detail: {
-          ...resolveReconcileDetail(params),
-          [OPERATION_INTENT_MUTATING_KEY]: false,
-          errorCode: knownNoAcceptance
-            ? ("operation_intent.mutation_failed" satisfies AppErrorCode)
-            : ("operation_intent.mutation_outcome_unknown" satisfies AppErrorCode),
-          errorMessage: sanitizeLogMessage(errorMessage(error)),
-        },
-      });
+      await runIntentWrite(params, (tx) =>
+        (params.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+          workItemId: params.workItemId,
+          operationKey: params.operationKey,
+          status: knownNoAcceptance ? "failed" : "outcome_unknown",
+          ...leaseEpochDetail(params),
+          detail: {
+            ...resolveReconcileDetail(params),
+            [OPERATION_INTENT_MUTATING_KEY]: false,
+            errorCode: knownNoAcceptance
+              ? ("operation_intent.mutation_failed" satisfies AppErrorCode)
+              : ("operation_intent.mutation_outcome_unknown" satisfies AppErrorCode),
+            errorMessage: sanitizeLogMessage(errorMessage(error)),
+          },
+        }),
+      );
     }
     if (isAppError(error)) throw error;
     throw toAppError(error, {
@@ -842,14 +870,15 @@ async function recordPublishStep(
     publishStepSpecs[params.step].merge === "batches" && typeof params.detail?.batchId === "string"
       ? { batches: [params.detail] }
       : (params.detail ?? {});
-  const result = await fencedWrite(
-    pool,
-    params.workItemId,
-    params.leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      pool.query(
-        `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
+  const result = await withEpochLeaseFence(pool, params.workItemId, params.leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      params.workItemId,
+      params.leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
          SELECT $1, $2, $3, $4, $5, $6, 'completed', $7, $8::jsonb
           WHERE $7::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
@@ -891,17 +920,18 @@ async function recordPublishStep(
                     AND lease_epoch = EXCLUDED.lease_epoch
                     AND expires_at > now()
                ))`,
-        [
-          crypto.randomUUID(),
-          params.workItemId,
-          params.resourceKey,
-          params.reviewLens,
-          params.step,
-          params.githubId == null ? null : String(params.githubId),
-          params.leaseEpoch,
-          JSON.stringify(detail),
-        ],
-      ),
+          [
+            crypto.randomUUID(),
+            params.workItemId,
+            params.resourceKey,
+            params.reviewLens,
+            params.step,
+            params.githubId == null ? null : String(params.githubId),
+            params.leaseEpoch,
+            JSON.stringify(detail),
+          ],
+        ),
+    ),
   );
   if ((result.rowCount ?? 0) === 0 && params.step === "progress_comment") {
     const error = new AppError({
@@ -933,14 +963,15 @@ async function recordAskPublishStep(
     leaseEpoch: number | null;
   },
 ) {
-  await fencedWrite(
-    pool,
-    params.workItemId,
-    params.leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      pool.query(
-        `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
+  await withEpochLeaseFence(pool, params.workItemId, params.leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      params.workItemId,
+      params.leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
          SELECT $1, $2, $3, $4, $5, $6, 'completed', $7, $8::jsonb
           WHERE $7::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
@@ -953,17 +984,18 @@ async function recordAskPublishStep(
 				               lease_epoch = COALESCE(EXCLUDED.lease_epoch, publish_records.lease_epoch),
 				               detail = EXCLUDED.detail,
 			               updated_at = now()`,
-        [
-          crypto.randomUUID(),
-          params.workItemId,
-          params.resourceKey,
-          ASK_PUBLISH_LENS,
-          params.step,
-          params.githubId == null ? null : String(params.githubId),
-          params.leaseEpoch,
-          JSON.stringify(params.detail ?? {}),
-        ],
-      ),
+          [
+            crypto.randomUUID(),
+            params.workItemId,
+            params.resourceKey,
+            ASK_PUBLISH_LENS,
+            params.step,
+            params.githubId == null ? null : String(params.githubId),
+            params.leaseEpoch,
+            JSON.stringify(params.detail ?? {}),
+          ],
+        ),
+    ),
   );
 }
 
@@ -1118,9 +1150,8 @@ export function createPublishContext(
       await assertMutationReady(params);
       if (intent.detail.unknownResolution === "terminal")
         throw unknownOutcomeError(params, UNKNOWN_MUTATION_MESSAGE, true);
-      const resolved = await (identity.store ?? postgresPublishStore).reconcileOperationIntent(
-        client,
-        {
+      const resolved = await runIntentWrite(params, (tx) =>
+        (identity.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
           workItemId: workItemId(),
           operationKey: intent.operationKey,
           leaseEpoch: identity.leaseEpoch,
@@ -1131,7 +1162,7 @@ export function createPublishContext(
             errorCode: "operation_intent.mutation_outcome_unknown" satisfies AppErrorCode,
             errorMessage: UNKNOWN_MUTATION_MESSAGE,
           },
-        },
+        }),
       );
       if (resolved == null) {
         await assertMutationReady(params);
@@ -1155,42 +1186,59 @@ export function createPublishContext(
       readonly detail: Record<string, unknown>;
       readonly hasUsableResult: (detail: Record<string, unknown>) => boolean;
     }) => {
+      const ownerWorkItemId = workItemId();
+      const adoptParams = {
+        store: identity.store,
+        client,
+        workItemId: ownerWorkItemId,
+        operationKey: params.operationKey,
+        leaseEpoch: identity.leaseEpoch,
+      };
       const intent = await (identity.store ?? postgresPublishStore).getOperationIntent(
         client,
-        workItemId(),
+        ownerWorkItemId,
         params.operationKey,
       );
       if (intent == null) {
-        await (identity.store ?? postgresPublishStore).persistOperationIntent(client, {
-          workItemId: workItemId(),
-          operationKey: params.operationKey,
-          mutationKind: params.mutationKind,
-          detail: {
-            step: identity.step,
-            resourceKey: identity.resourceKey,
-            reviewLens: identity.reviewLens,
-            ...params.detail,
-            __result: params.result,
-          },
-        });
+        await runIntentWrite(adoptParams, (tx) =>
+          (identity.store ?? postgresPublishStore).persistOperationIntent(tx, {
+            workItemId: ownerWorkItemId,
+            operationKey: params.operationKey,
+            mutationKind: params.mutationKind,
+            ...(identity.leaseEpoch != null ? { leaseEpoch: identity.leaseEpoch } : {}),
+            detail: {
+              step: identity.step,
+              resourceKey: identity.resourceKey,
+              reviewLens: identity.reviewLens,
+              ...params.detail,
+              __result: params.result,
+            },
+          }),
+        );
         return;
       }
       if (params.hasUsableResult(intent.detail)) return;
       if (intent.status === "outcome_unknown") {
-        await (identity.store ?? postgresPublishStore).reconcileOperationIntent(client, {
-          workItemId: workItemId(),
-          operationKey: params.operationKey,
-          status: "reconciled",
-          detail: { __result: params.result, ...params.detail, recoveredAfterMutating: true },
-        });
+        await runIntentWrite(adoptParams, (tx) =>
+          (identity.store ?? postgresPublishStore).reconcileOperationIntent(tx, {
+            workItemId: ownerWorkItemId,
+            operationKey: params.operationKey,
+            ...(identity.leaseEpoch != null ? { leaseEpoch: identity.leaseEpoch } : {}),
+            status: "reconciled",
+            detail: { __result: params.result, ...params.detail, recoveredAfterMutating: true },
+          }),
+        );
         return;
       }
       if (intent.status === "pending")
-        await (identity.store ?? postgresPublishStore).mergeOperationIntentDetail(client, {
-          workItemId: workItemId(),
-          operationKey: params.operationKey,
-          detail: { __result: params.result, ...params.detail },
-        });
+        await runIntentWrite(adoptParams, (tx) =>
+          (identity.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
+            workItemId: ownerWorkItemId,
+            operationKey: params.operationKey,
+            ...(identity.leaseEpoch != null ? { leaseEpoch: identity.leaseEpoch } : {}),
+            detail: { __result: params.result, ...params.detail },
+          }),
+        );
     },
     latest: (step: PublishStep) =>
       records.latest(client, identity.resourceKey, identity.reviewLens, step),
@@ -1226,14 +1274,16 @@ export async function reconcilePendingIntents(
     const publishRecordId = await findCompletedPublishRecordId(client, workItemId, intent);
     if (publishRecordId == null) continue;
 
-    const row = await postgresPublishStore.reconcileOperationIntent(client, {
-      workItemId,
-      operationKey: intent.operationKey,
-      status: "reconciled",
-      publishRecordId,
-      leaseEpoch,
-      detail: { reconciledFromPublishRecord: true },
-    });
+    const row = await withEpochLeaseFence(client, workItemId, leaseEpoch, (tx) =>
+      postgresPublishStore.reconcileOperationIntent(tx, {
+        workItemId,
+        operationKey: intent.operationKey,
+        status: "reconciled",
+        publishRecordId,
+        leaseEpoch,
+        detail: { reconciledFromPublishRecord: true },
+      }),
+    );
     if (row != null) reconciled += 1;
   }
 

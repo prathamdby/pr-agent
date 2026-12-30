@@ -3121,7 +3121,7 @@ describe("Pi 1.0 compatibility", () => {
         );
       });
       try {
-        const path = writeCatalog(tempDir(), "anthropic", {
+        const path = writeCatalog(tempDir(), "anthropic-lab", {
           baseUrl: loop.origin,
           api: "anthropic-messages",
           apiKey: EXPLICIT_ANTHROPIC_KEY,
@@ -3139,10 +3139,9 @@ describe("Pi 1.0 compatibility", () => {
           cfg: makeTestConfig({
             models: {
               jsonPath: path,
-              provider: "anthropic",
+              provider: "anthropic-lab",
               model: "claude-opus-4-7",
               api: "anthropic-messages",
-              providerKeys: { anthropic: EXPLICIT_ANTHROPIC_KEY },
             },
             provider: { promptTimeoutMs: 30_000, retryMax: 0, maxRetryDelayMs: 1 },
           }),
@@ -3192,7 +3191,7 @@ describe("Pi 1.0 compatibility", () => {
       );
     });
     try {
-      const path = writeCatalog(tempDir(), "anthropic", {
+      const path = writeCatalog(tempDir(), "anthropic-lab", {
         baseUrl: compacted.origin,
         api: "anthropic-messages",
         apiKey: EXPLICIT_ANTHROPIC_KEY,
@@ -3210,7 +3209,7 @@ describe("Pi 1.0 compatibility", () => {
         cfg: makeTestConfig({
           models: {
             jsonPath: path,
-            provider: "anthropic",
+            provider: "anthropic-lab",
             model: "claude-opus-4-7",
             api: "anthropic-messages",
           },

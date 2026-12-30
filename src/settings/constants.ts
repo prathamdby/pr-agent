@@ -294,8 +294,165 @@ export const WORKSPACE_FREE_SPACE_WARN_HEADROOM_RATIO = 0.25;
 export const LEASE_SLOW_RENEWAL_INTERVAL_RATIO = 0.5;
 export const LEASE_SLOW_RENEWAL_TTL_RATIO = 0.1;
 
-export const WEBHOOK_MAX_BODY_BYTES = 25_000_000;
+export const WEBHOOK_MAX_BODY_BYTES = 10 * 1024 * 1024;
 export const WEBHOOK_TIMEOUT_MS = 10_000;
+export const WEBHOOK_REQUEST_TIMEOUT_MS = 15_000;
+export const WEBHOOK_HEADERS_TIMEOUT_MS = 10_000;
+export const WEBHOOK_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+export const WEBHOOK_MAX_CONNECTIONS = 256;
+export const WEBHOOK_DEFAULT_HOST = "0.0.0.0";
+export const WORKER_HEALTH_DEFAULT_HOST = "127.0.0.1";
+export const HEALTH_READINESS_CACHE_TTL_MS = 2_000;
+export const WEBHOOK_SECRET_MIN_RECOMMENDED_LENGTH = 32;
+export const SEALED_MODELS_JSON_PATH = "/app/models.json";
+
+const BLOCKED_METADATA_HOSTS: Record<string, true> = {
+  "169.254.169.254": true,
+  "169.254.170.2": true,
+  "100.100.100.200": true,
+  "metadata.google.internal": true,
+  "metadata.goog": true,
+  "metadata.azure.internal": true,
+  "instance-data": true,
+  "instance-data.ec2.internal": true,
+};
+
+function parseIpv6Segment(segment: string): number[] | null {
+  if (segment.length === 0) return [];
+  const tokens = segment.split(":");
+  const groups: number[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === undefined || token.length === 0) return null;
+    if (token.includes(".")) {
+      if (index !== tokens.length - 1) return null;
+      const octets = token.split(".").map((part) => Number(part));
+      if (
+        octets.length !== 4 ||
+        octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)
+      ) {
+        return null;
+      }
+      const [a = 0, b = 0, c = 0, d = 0] = octets;
+      groups.push((a << 8) | b, (c << 8) | d);
+    } else {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      groups.push(Number.parseInt(token, 16));
+    }
+  }
+  return groups;
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  const lowered = raw.toLowerCase();
+  if (!lowered.includes(":")) return null;
+  const zoneIndex = lowered.indexOf("%");
+  const withoutZone = zoneIndex >= 0 ? lowered.slice(0, zoneIndex) : lowered;
+  const parts = withoutZone.split("::");
+  if (parts.length > 2) return null;
+  const left = parseIpv6Segment(parts[0] ?? "");
+  const right = parts.length === 2 ? parseIpv6Segment(parts[1] ?? "") : [];
+  if (left === null || right === null) return null;
+  if (parts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+function isBlockedIpv4(hostname: string): boolean {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => Number(part));
+  if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
+    return false;
+  }
+  const [a, b] = octets;
+  if (a === 169 && b === 254) return true;
+  if (hostname === "100.100.100.200") return true;
+  return false;
+}
+
+function isBlockedMetadataHostname(hostname: string): boolean {
+  const normalized = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (Object.hasOwn(BLOCKED_METADATA_HOSTS, normalized)) return true;
+  if (isBlockedIpv4(normalized)) return true;
+  const v6 = parseIpv6Groups(normalized);
+  if (v6 === null) return false;
+  if (
+    v6[0] === 0xfd00 &&
+    v6[1] === 0x0ec2 &&
+    v6[2] === 0 &&
+    v6[3] === 0 &&
+    v6[4] === 0 &&
+    v6[5] === 0 &&
+    v6[6] === 0 &&
+    v6[7] === 0x0254
+  ) {
+    return true;
+  }
+  const isIpv4Mapped =
+    v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff;
+  if (isIpv4Mapped) {
+    const hi = v6[6] ?? 0;
+    const lo = v6[7] ?? 0;
+    const mappedIpv4 = `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+    return isBlockedIpv4(mappedIpv4);
+  }
+  return false;
+}
+
+export type OperatorEndpointValidation =
+  | { readonly ok: true; readonly url: string }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid_endpoint_url" | "blocked_metadata_endpoint";
+      readonly message: string;
+      readonly detail: Readonly<Record<string, string>>;
+    };
+
+export function checkOperatorEndpointUrl(
+  rawUrl: string,
+  fieldName: string,
+): OperatorEndpointValidation {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      reason: "invalid_endpoint_url",
+      message: `${fieldName} must be a valid http or https URL`,
+      detail: { fieldName },
+    };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      reason: "invalid_endpoint_url",
+      message: `${fieldName} must use http:// or https:// scheme`,
+      detail: { fieldName, protocol: parsed.protocol },
+    };
+  }
+  if (isBlockedMetadataHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      reason: "blocked_metadata_endpoint",
+      message: `${fieldName} must not target a cloud metadata endpoint`,
+      detail: { fieldName, hostname: parsed.hostname },
+    };
+  }
+  return { ok: true, url: trimmed };
+}
+
+export function isWeakWebhookSecret(secret: string): boolean {
+  return secret.length > 0 && secret.length < WEBHOOK_SECRET_MIN_RECOMMENDED_LENGTH;
+}
 export const SESSION_CACHE_ID_MAX_LENGTH = 64;
 export const SESSION_TURN_RETRY_MAX = 1;
 export const SESSION_TURN_RETRY_BASE_DELAY_MS = 250;

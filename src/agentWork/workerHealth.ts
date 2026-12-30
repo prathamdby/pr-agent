@@ -12,6 +12,7 @@ import {
   DEFERRED_HEAD_SHA,
   DESCRIPTION_QUEUE,
   HEALTH_DB_PING_TIMEOUT_MS,
+  HEALTH_READINESS_CACHE_TTL_MS,
   isAnyReviewLens,
   QUEUE_DIAGNOSTICS_DEAD_LETTER_CAUSE_LIMIT,
   QUEUE_DIAGNOSTICS_DEFERRED_WARN_THRESHOLD,
@@ -23,6 +24,11 @@ import {
   STALE_QUEUED_WORK_BATCH_SIZE,
   STALE_QUEUED_WORK_GRACE_SECONDS,
   VERIFICATION_QUEUE,
+  WEBHOOK_HEADERS_TIMEOUT_MS,
+  WEBHOOK_KEEP_ALIVE_TIMEOUT_MS,
+  WEBHOOK_MAX_CONNECTIONS,
+  WEBHOOK_REQUEST_TIMEOUT_MS,
+  WORKER_HEALTH_DEFAULT_HOST,
 } from "../settings/index.ts";
 import {
   availableInstallationCapabilities,
@@ -652,14 +658,93 @@ export function startPeriodicQueueDiagnostics(params: {
   };
 }
 
+const WORKER_READINESS_ALLOWED_REASONS: Record<string, true> = {
+  postgres_unreachable: true,
+  pg_boss_not_installed: true,
+  consumers_not_registered: true,
+  readiness_probe_timeout: true,
+  readiness_probe_failed: true,
+};
+
+function sanitizeReadinessReasons(reasons: readonly string[]): string {
+  const safe = reasons.filter((reason) => Object.hasOwn(WORKER_READINESS_ALLOWED_REASONS, reason));
+  return safe.length > 0 ? safe.join(",") : "readiness_probe_failed";
+}
+
 export async function startWorkerHealthServer(params: {
   readonly port: number;
+  readonly host?: string;
   readonly getReadiness: () => Promise<WorkerReadinessSnapshot>;
   readonly closeTimeoutMs?: number;
+  readonly readinessCacheTtlMs?: number;
+  readonly readinessTimeoutMs?: number;
   readonly serverFactory?: () => Server;
 }): Promise<{ readonly server: Server; readonly close: () => Promise<void> }> {
   const serverFactory: () => Server = params.serverFactory ?? createServer;
   const server = serverFactory();
+  server.requestTimeout = WEBHOOK_REQUEST_TIMEOUT_MS;
+  server.headersTimeout = WEBHOOK_HEADERS_TIMEOUT_MS;
+  server.keepAliveTimeout = WEBHOOK_KEEP_ALIVE_TIMEOUT_MS;
+  server.maxConnections = WEBHOOK_MAX_CONNECTIONS;
+
+  const cacheTtlMs = params.readinessCacheTtlMs ?? HEALTH_READINESS_CACHE_TTL_MS;
+  const timeoutMs = params.readinessTimeoutMs ?? HEALTH_DB_PING_TIMEOUT_MS;
+  let cached: { readonly snapshot: WorkerReadinessSnapshot; readonly expiresAt: number } | null =
+    null;
+  let inFlight: Promise<WorkerReadinessSnapshot> | null = null;
+
+  const resolveReadiness = (): Promise<WorkerReadinessSnapshot> => {
+    const now = Date.now();
+    if (cacheTtlMs > 0 && cached !== null && now < cached.expiresAt) {
+      return Promise.resolve(cached.snapshot);
+    }
+    if (inFlight !== null) {
+      return inFlight;
+    }
+    inFlight = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const snapshot = await Promise.race([
+          params.getReadiness(),
+          new Promise<WorkerReadinessSnapshot>((resolve) => {
+            timer = setTimeout(() => {
+              logWarn("worker_readiness_probe_timeout", { timeoutMs });
+              resolve({
+                ready: false,
+                reasons: ["readiness_probe_timeout"],
+                missingQueues: [],
+              });
+            }, timeoutMs);
+            timer.unref();
+          }),
+        ]);
+        if (cacheTtlMs > 0) {
+          cached = { snapshot, expiresAt: Date.now() + cacheTtlMs };
+        }
+        return snapshot;
+      } catch (error: unknown) {
+        const code = errorCode(error);
+        logWarn("worker_readiness_probe_failed", {
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+        const failedSnapshot: WorkerReadinessSnapshot = {
+          ready: false,
+          reasons: ["readiness_probe_failed"],
+          missingQueues: [],
+        };
+        if (cacheTtlMs > 0) {
+          cached = { snapshot: failedSnapshot, expiresAt: Date.now() + cacheTtlMs };
+        }
+        return failedSnapshot;
+      } finally {
+        clearTimeout(timer);
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+
   server.on("request", (req, res) => {
     const path = req.url?.split("?")[0] ?? "/";
     if (req.method === "GET" && path === "/health") {
@@ -668,26 +753,22 @@ export async function startWorkerHealthServer(params: {
       return;
     }
     if (req.method === "GET" && path === "/ready") {
-      void params
-        .getReadiness()
-        .then((snapshot) => {
-          if (res.destroyed || res.headersSent) return;
-          res.writeHead(snapshot.ready ? 200 : 503, {
-            "content-type": "text/plain; charset=utf-8",
-          });
-          res.end(snapshot.ready ? "ready" : `not ready: ${snapshot.reasons.join(",")}`);
-        })
-        .catch((error) => {
-          if (res.destroyed || res.headersSent) return;
-          res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
-          res.end(`not ready: ${errorMessage(error)}`);
+      void resolveReadiness().then((snapshot) => {
+        if (res.destroyed || res.headersSent) return;
+        res.writeHead(snapshot.ready ? 200 : 503, {
+          "content-type": "text/plain; charset=utf-8",
         });
+        res.end(
+          snapshot.ready ? "ready" : `not ready: ${sanitizeReadinessReasons(snapshot.reasons)}`,
+        );
+      });
       return;
     }
     res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
     res.end("");
   });
 
+  const listenHost = params.host ?? WORKER_HEALTH_DEFAULT_HOST;
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error) => {
       server.off("listening", onListening);
@@ -699,7 +780,7 @@ export async function startWorkerHealthServer(params: {
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    server.listen(params.port);
+    server.listen(params.port, listenHost);
   });
 
   return {

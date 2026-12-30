@@ -566,6 +566,42 @@ describe("runDurableWorkItem", () => {
     expect(capabilitiesRepository.saveGithubCapabilityObservation).not.toHaveBeenCalled();
   });
 
+  it("sets cancel_requested_at instead of calling unleased markWorkCancelled on running or leased pre-claim rows", async () => {
+    const runningReview = makeItem({ status: "running" });
+    mockFetchedItem(runningReview);
+    vi.mocked(repo.shouldSkipWork).mockResolvedValue(true);
+    const onCancelled = vi.fn();
+    const mockQuery = vi.fn(async (_sql: string, _params?: unknown[]) => ({
+      rows: [],
+      rowCount: 1,
+    }));
+    const queryPool = { query: mockQuery } as unknown as Pool;
+
+    await runDurableWorkItem({
+      contextPolicy: createWorkDefinitions({ cfg, pool: queryPool, boss }).review.contextPolicy,
+      cfg,
+      pool: queryPool,
+      boss,
+      job: makeJob(),
+      type: "review",
+      prActorLease: { queue: "agent-work-review" },
+      resolveHeadSha: async () => ({ headSha: "x" }),
+      execute: vi.fn(),
+      onCancelled,
+    });
+
+    expect(repo.markWorkCancelled).not.toHaveBeenCalled();
+    expect(onCancelled).not.toHaveBeenCalled();
+    expect(
+      mockQuery.mock.calls.some(
+        ([sql, params]) =>
+          sql.includes("cancel_requested_at = COALESCE(cancel_requested_at, now())") &&
+          Array.isArray(params) &&
+          params[0] === runningReview.id,
+      ),
+    ).toBe(true);
+  });
+
   it("happy path: claims, mints token, resolves head, executes, marks completed", async () => {
     const item = makeItem();
     mockFetchedItem(item);

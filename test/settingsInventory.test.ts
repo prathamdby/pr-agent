@@ -51,9 +51,12 @@ describe("settings inventory", () => {
     expect(envValues).not.toContain("TRACES_RETENTION_SECONDS");
     expect(envValues).not.toContain("TRACES_BUFFER_MAX_SPANS");
     expect(envValues).not.toContain("CONTEXT7_API_KEY");
-    expect(envValues.length).toBe(70);
+    expect(envValues.length).toBe(73);
     expect(envValues).toContain("REVIEW_TESTS_EVIDENCE");
     expect(envValues).toContain("REVIEW_CHECK_FAIL_SEVERITY");
+    expect(envValues).toContain("STRICT_ROLE_SECRETS");
+    expect(envValues).toContain("GIT_SANDBOX_MODE");
+    expect(envValues).toContain("POSTHOG_CAPTURE_AI_CONTENT");
   });
 
   it("docs/features.md documents every FEATURE_* key", () => {
