@@ -11,7 +11,7 @@ import { makeTestConfig } from "./helpers/config.ts";
 
 const features = makeTestConfig().features;
 
-function makeInput(command: string): SlashCommandInput {
+function makeInput(command: string, overrides: Partial<SlashCommandInput> = {}): SlashCommandInput {
   return {
     headers: {
       event: "issue_comment",
@@ -27,6 +27,7 @@ function makeInput(command: string): SlashCommandInput {
     body: `/${command}`,
     command,
     replyTarget: { kind: "prConversation", prNumber: 7 },
+    ...overrides,
   };
 }
 
@@ -126,6 +127,76 @@ describe("slash command feature gating", () => {
       expect(events.map((event) => event.name)).toContain("agent_work_enqueued");
     },
   );
+
+  it("records an authorized /dismiss finding through the ledger hook", async () => {
+    const sent: { queue: string; data: unknown }[] = [];
+    const boss = makeBoss(sent);
+    const dismissed: string[] = [];
+    const findingId = "f_0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const events = await applySlashCommandIntake(
+      boss,
+      makeClient(),
+      makeInput("dismiss", {
+        body: `/dismiss ${findingId}`,
+        maintainerAuthorized: true,
+        commenterLogin: "maintainer",
+      }),
+      features,
+      async ({ findingId: requested }) => {
+        dismissed.push(requested);
+      },
+    );
+    expect(dismissed).toEqual([findingId]);
+    expect(events.map((event) => event.name)).toContain("finding_dismissed");
+    const ack = sent[0]?.data as AckJobData;
+    expect(ack.reply?.body).toContain(findingId);
+  });
+
+  it("rejects /dismiss without maintainer authorization or finding id", async () => {
+    const sent: { queue: string; data: unknown }[] = [];
+    const boss = makeBoss(sent);
+    const events = await applySlashCommandIntake(
+      boss,
+      makeClient(),
+      makeInput("dismiss", { body: "/dismiss f_0123456789ABCDEFGHJKMNPQRSTVWXYZ" }),
+      features,
+      async () => undefined,
+    );
+    expect(events.map((event) => event.name)).toContain("ignored_unauthorized_slash");
+    const unauthorizedAck = sent[0]?.data as AckJobData;
+    expect(unauthorizedAck.reply?.body).toBe("Only maintainers can dismiss findings.");
+
+    const missingSent: { queue: string; data: unknown }[] = [];
+    const missingEvents = await applySlashCommandIntake(
+      makeBoss(missingSent),
+      makeClient(),
+      makeInput("dismiss", { body: "/dismiss", maintainerAuthorized: true }),
+      features,
+      async () => undefined,
+    );
+    expect(missingEvents.map((event) => event.name)).toContain(
+      "ignored_slash_dismiss_missing_finding_id",
+    );
+    const missingAck = missingSent[0]?.data as AckJobData;
+    expect(missingAck.reply?.body).toBe("Usage: `/dismiss <finding_id>`.");
+  });
+
+  it("reports unavailable /dismiss without a ledger hook", async () => {
+    const sent: { queue: string; data: unknown }[] = [];
+    const boss = makeBoss(sent);
+    const events = await applySlashCommandIntake(
+      boss,
+      makeClient(),
+      makeInput("dismiss", {
+        body: "/dismiss f_0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+        maintainerAuthorized: true,
+      }),
+      features,
+    );
+    expect(events.map((event) => event.name)).toContain("ignored_slash_dismiss_unavailable");
+    const ack = sent[0]?.data as AckJobData;
+    expect(ack.reply?.body).toBe("Finding dismissal is not available on this deployment.");
+  });
 });
 
 function applySlashCommandIntake(
@@ -133,6 +204,14 @@ function applySlashCommandIntake(
   client: PoolClient,
   input: SlashCommandInput,
   features: import("../src/settings/index.ts").Features,
+  dismissFinding?: import("../src/agentWork/intake/slashIntake.ts").DismissFindingHook,
 ) {
-  return applySlash(boss, new DeliveryTx(client, input.headers), input, features);
+  return applySlash(
+    boss,
+    new DeliveryTx(client, input.headers),
+    input,
+    features,
+    undefined,
+    dismissFinding,
+  );
 }

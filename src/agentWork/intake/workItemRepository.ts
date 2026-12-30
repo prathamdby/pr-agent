@@ -310,7 +310,7 @@ export async function insertAwaitingApproval(
   client: PoolClient,
   ref: PrRef,
   eventId: string,
-  workflowStartAdmits: boolean,
+  workflowStartAdmits = false,
 ) {
   const { rows } = await client.query(
     `INSERT INTO pr_review_approvals

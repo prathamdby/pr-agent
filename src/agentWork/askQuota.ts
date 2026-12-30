@@ -19,6 +19,7 @@ import {
   type Config,
 } from "../settings/index.ts";
 import { createAskWorkItem } from "./intake/workItemRepository.ts";
+import { refillTokenBalance } from "./quotaEngine.ts";
 import { prResourceKey } from "./types.ts";
 
 export type AskQuotaConfig = Config["ask"];
@@ -137,11 +138,13 @@ async function lockAndRefillBucket(
     });
   }
   const now = Date.now();
-  const elapsedSeconds = Math.max(0, (now - new Date(row.last_refill_at).getTime()) / 1000);
-  const tokenBalance = Math.min(
-    desc.burst,
-    Math.max(0, row.token_balance) + elapsedSeconds / desc.refillSeconds,
-  );
+  const tokenBalance = refillTokenBalance({
+    tokenBalance: row.token_balance,
+    lastRefillAt: new Date(row.last_refill_at).getTime(),
+    now,
+    burst: desc.burst,
+    refillSeconds: desc.refillSeconds,
+  });
   let providerTokensUsed = nonNegNum(row.provider_tokens_used);
   let providerWindowStartedAt = new Date(row.provider_window_started_at);
   if (

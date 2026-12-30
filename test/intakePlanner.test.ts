@@ -3,6 +3,9 @@ import { toIntakeCommand } from "../src/webhook/intakeCommand.ts";
 import { parseGithubPayload } from "../src/webhook/parseGithubPayload.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
+const HEAD_SHA = "a".repeat(40);
+const OTHER_SHA = "b".repeat(40);
+
 const cfg = makeTestConfig();
 const bot = { userId: 42, login: "pr-agent[bot]" };
 const headers = { event: "issue_comment", delivery: "d1", rawBody: Buffer.from("{}") };
@@ -267,7 +270,7 @@ describe("pure intake commands", () => {
       pull_request: {
         number: 7,
         author_association: "CONTRIBUTOR",
-        head: { sha: "head", repo: { id: 2 } },
+        head: { sha: HEAD_SHA, repo: { id: 2 } },
         base: { repo: { id: 1 } },
       },
     });
@@ -284,7 +287,7 @@ describe("pure intake commands", () => {
       repository,
       pull_request: {
         number: 7,
-        head: { sha: "head" },
+        head: { sha: HEAD_SHA },
         merged,
         state: "closed",
         updated_at: "2026-10-01T00:00:01Z",
@@ -304,7 +307,7 @@ describe("pure intake commands", () => {
       action: "submitted",
       installation: { id: 9 },
       repository,
-      pull_request: { number: 7, head: { sha: "head" } },
+      pull_request: { number: 7, head: { sha: HEAD_SHA } },
       review: { id: 1, state: "approved", user: { id: 7, type }, author_association: "MEMBER" },
     });
     const approvalCfg = makeTestConfig({ features: { ...cfg.features, review: "approval" } });
@@ -329,22 +332,114 @@ describe("pure intake commands", () => {
         repository,
         [name]: {
           id: 55,
-          head_sha: "head",
+          head_sha: HEAD_SHA,
           status: "completed",
           conclusion: "success",
           pull_requests: [
-            { number: 7, head: { sha: "head" } },
-            { number: 8, head: { sha: "other" } },
-            { number: 7, head: { sha: "head" } },
+            { number: 7, head: { sha: HEAD_SHA } },
+            { number: 8, head: { sha: OTHER_SHA } },
+            { number: 7, head: { sha: HEAD_SHA } },
           ],
         },
       });
       expect(toIntakeCommand(cfg, headers, event)).toMatchObject({
         kind: "ci_refresh",
-        data: { installationId: 9, owner: "acme", repo: "app", headSha: "head", prNumbers: [7] },
+        data: {
+          installationId: 9,
+          owner: "acme",
+          repo: "app",
+          headSha: HEAD_SHA,
+          prNumbers: [7],
+        },
       });
     },
   );
+
+  it("ignores workflow_run_started approval sources in approval mode", () => {
+    const workflowHeaders = { event: "workflow_run", rawBody: Buffer.from("{}") };
+    const event = parseGithubPayload("workflow_run", {
+      action: "in_progress",
+      installation: { id: 9 },
+      repository,
+      workflow_run: {
+        id: 55,
+        event: "pull_request",
+        head_sha: HEAD_SHA,
+        status: "in_progress",
+        conclusion: null,
+        pull_requests: [{ number: 7, head: { sha: HEAD_SHA } }],
+      },
+    });
+    expect(event.name).toBe("workflow_run_started");
+    expect(
+      toIntakeCommand(
+        makeTestConfig({ features: { ...cfg.features, review: "approval" } }),
+        workflowHeaders,
+        event,
+        bot,
+      ),
+    ).toEqual({
+      kind: "ignored",
+      headers: workflowHeaders,
+      decision: "ignored_review_approval_maintainer_required",
+    });
+    expect(
+      toIntakeCommand(
+        makeTestConfig({ features: { ...cfg.features, review: "auto" } }),
+        workflowHeaders,
+        event,
+        bot,
+      ),
+    ).toEqual({
+      kind: "ignored",
+      headers: workflowHeaders,
+      decision: "ignored_review_approval_not_enabled",
+    });
+  });
+
+  it("gates /dismiss on maintainer associations", () => {
+    const finding = "f_0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const body = `/dismiss ${finding}`;
+    expect(
+      toIntakeCommand(
+        makeTestConfig({ associations: { slashAllowed: new Set(["*"]) } }),
+        headers,
+        commentEvent(body, false, undefined, "CONTRIBUTOR"),
+        bot,
+      ),
+    ).toMatchObject({ kind: "ignored", decision: "ignored_unauthorized_slash" });
+    expect(
+      toIntakeCommand(
+        makeTestConfig({ associations: { slashAllowed: new Set(["*"]) } }),
+        headers,
+        commentEvent(body, false, undefined, "MEMBER"),
+        bot,
+      ),
+    ).toMatchObject({
+      kind: "slash",
+      input: {
+        command: "dismiss",
+        maintainerAuthorized: true,
+        commenterLogin: "alice",
+      },
+    });
+    expect(
+      toIntakeCommand(
+        makeTestConfig({ associations: { slashAllowed: new Set(["*"]) } }),
+        headers,
+        commentEvent("`/dismiss f_0123456789ABCDEFGHJKMNPQRSTVWXYZ`", false, undefined, "MEMBER"),
+        bot,
+      ),
+    ).toMatchObject({ kind: "ignored", decision: "ignored_no_slash_command" });
+    expect(
+      toIntakeCommand(
+        makeTestConfig({ associations: { slashAllowed: new Set(["*"]) } }),
+        headers,
+        commentEvent("> /dismiss f_0123456789ABCDEFGHJKMNPQRSTVWXYZ", false, undefined, "MEMBER"),
+        bot,
+      ),
+    ).toMatchObject({ kind: "ignored", decision: "ignored_no_slash_command" });
+  });
 
   it("ignores pull_request_review_thread events sent by the bot itself", () => {
     const event = parseGithubPayload("pull_request_review_thread", {
