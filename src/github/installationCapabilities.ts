@@ -4,6 +4,7 @@ import { httpStatus } from "./githubErrors.ts";
 export const installationOperations = [
   "pullRequestsRead",
   "contentsRead",
+  "contentsWrite",
   "reviewWrite",
   "commentsWrite",
   "checksRead",
@@ -57,6 +58,7 @@ const permissionAlternatives: Record<InstallationOperation, readonly [string, "r
   {
     pullRequestsRead: [["pull_requests", "read"]],
     contentsRead: [["contents", "read"]],
+    contentsWrite: [["contents", "write"]],
     reviewWrite: [["pull_requests", "write"]],
     commentsWrite: [
       ["issues", "write"],
@@ -105,6 +107,7 @@ function operationAvailability(
   return {
     pullRequestsRead: access("pullRequestsRead"),
     contentsRead: access("contentsRead"),
+    contentsWrite: access("contentsWrite"),
     reviewWrite: access("reviewWrite"),
     commentsWrite: access("commentsWrite"),
     checksRead: access("checksRead"),
@@ -197,6 +200,51 @@ export function createReviewCapabilityPolicy(
       await onDenied?.(operation);
     },
   };
+}
+
+export type ScopedPermissionMap = Readonly<Record<string, "read" | "write">>;
+
+export const SURFACE_SCOPED_PERMISSIONS: ScopedPermissionMap = {
+  contents: "read",
+  pull_requests: "write",
+  issues: "write",
+  checks: "write",
+  statuses: "write",
+  actions: "read",
+};
+
+const surfacePermissionOrder = Object.keys(SURFACE_SCOPED_PERMISSIONS);
+
+export function minimalInstallationPermissions(
+  permissions: InstallationPermissions,
+): ScopedPermissionMap {
+  const minimal: Record<string, "read" | "write"> = {};
+  for (const permission of surfacePermissionOrder) {
+    const grant = permissions[permission];
+    if (grant !== "read" && grant !== "write") continue;
+    const target = SURFACE_SCOPED_PERMISSIONS[permission];
+    minimal[permission] = target === "read" ? "read" : grant;
+  }
+  return minimal;
+}
+
+export function surfacePermissionsForAvailability(
+  availability: Partial<Record<InstallationOperation, CapabilityAvailability>>,
+): ScopedPermissionMap {
+  const requested: Record<string, "read" | "write"> = {};
+  for (const operation of installationOperations) {
+    if (availability[operation] !== "available") continue;
+    const [primary] = permissionAlternatives[operation];
+    if (primary == null) continue;
+    const [permission, required] = primary;
+    if (!Object.hasOwn(SURFACE_SCOPED_PERMISSIONS, permission)) continue;
+    const target = SURFACE_SCOPED_PERMISSIONS[permission];
+    const grant = target === "read" ? "read" : required;
+    if (grant === "write" || requested[permission] === undefined) {
+      requested[permission] = grant;
+    }
+  }
+  return requested;
 }
 
 export function isConfirmedCapabilityDenial(error: unknown): boolean {

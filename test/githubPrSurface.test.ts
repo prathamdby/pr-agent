@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   createReplyForReviewComment: vi.fn(),
   listPullRequestsAssociatedWithCommit: vi.fn(),
   getUserById: vi.fn(),
+  getComment: vi.fn(),
+  getReviewComment: vi.fn(),
   logDebug: vi.fn(),
   logWarn: vi.fn(),
   httpStatus: vi.fn(),
@@ -31,6 +33,10 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
         update: mocks.updatePull,
         createReplyForReviewComment: mocks.createReplyForReviewComment,
         listReviewComments: mocks.listReviewComments,
+        getReviewComment: mocks.getReviewComment,
+      },
+      issues: {
+        getComment: mocks.getComment,
       },
       repos: {
         listPullRequestsAssociatedWithCommit: mocks.listPullRequestsAssociatedWithCommit,
@@ -104,6 +110,9 @@ function prSurface() {
       expiresAtTs: Date.now() + 3_600_000,
       ttlMs: 3_600_000,
     },
+    capabilities: createReviewCapabilityPolicy(
+      availableInstallationCapabilities({ appId: "1", installationId: 1, owner: "o", repo: "r" }),
+    ),
   });
 }
 
@@ -114,6 +123,20 @@ describe("PrSurface acknowledgement reactions", () => {
     mocks.listForIssue.mockResolvedValue({ data: [] });
     mocks.createForIssue.mockResolvedValue({});
     mocks.deleteForIssue.mockResolvedValue({});
+    mocks.getComment.mockResolvedValue({
+      data: {
+        id: 55,
+        issue_url: "https://api.github.com/repos/o/r/issues/7",
+        user: { id: BOT_USER_ID },
+      },
+    });
+    mocks.getReviewComment.mockResolvedValue({
+      data: {
+        id: 66,
+        pull_request_url: "https://api.github.com/repos/o/r/pulls/7",
+        user: { id: BOT_USER_ID },
+      },
+    });
   });
 
   it("posts the requested reaction content", async () => {
@@ -171,9 +194,9 @@ describe("PrSurface acknowledgement reactions", () => {
     await expect(
       prSurface().setAcknowledgementReaction(
         [
-          { kind: "pr", prNumber: 1 },
-          { kind: "pr", prNumber: 2 },
-          { kind: "pr", prNumber: 3 },
+          { kind: "pr", prNumber: 7 },
+          { kind: "pr", prNumber: 7 },
+          { kind: "pr", prNumber: 7 },
         ],
         GITHUB_REACTION_PLUS_ONE,
       ),
@@ -358,8 +381,8 @@ describe("PrSurface acknowledgement reactions", () => {
     await expect(
       gated.setAcknowledgementReaction(
         [
-          { kind: "pr", prNumber: 1 },
-          { kind: "pr", prNumber: 2 },
+          { kind: "pr", prNumber: 7 },
+          { kind: "pr", prNumber: 7 },
         ],
         GITHUB_REACTION_EYES,
       ),

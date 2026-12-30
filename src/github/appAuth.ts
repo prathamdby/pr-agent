@@ -31,6 +31,8 @@ export type BotIdentity = { userId: number; login: string };
 export type InstallationTokenOptions = {
   readonly signal?: AbortSignal;
   readonly repositories?: string[];
+  readonly repositoryIds?: number[];
+  readonly permissions?: Readonly<Record<string, "read" | "write">>;
 };
 
 export type RepositoryInstallation = {
@@ -231,7 +233,7 @@ export function parseRepositoryInstallation(value: unknown): RepositoryInstallat
   };
 }
 
-async function mintAppJwtToken(cfg: Pick<Config, "github">): Promise<string> {
+export async function mintAppJwtToken(cfg: Pick<Config, "github">): Promise<string> {
   const authFn = createAppAuth({ appId: cfg.github.appId, privateKey: cfg.github.privateKey });
   return (await authFn({ type: "app" })).token;
 }
@@ -252,6 +254,54 @@ export async function lookupRepositoryInstallation(
   return data;
 }
 
+function targetRepositoryName(repository: unknown): string | undefined {
+  if (typeof repository !== "object" || repository == null || Array.isArray(repository)) {
+    return undefined;
+  }
+  const name = Reflect.get(repository, "name");
+  if (typeof name === "string" && name.length > 0) return name;
+  const fullName = Reflect.get(repository, "full_name");
+  if (typeof fullName === "string" && fullName.includes("/")) return fullName.split("/").at(-1);
+  return undefined;
+}
+
+function repositoryMatchesRequest(
+  repository: unknown,
+  requestedNames: readonly string[] | undefined,
+  requestedIds: readonly number[] | undefined,
+): boolean {
+  const name = targetRepositoryName(repository);
+  if (requestedNames != null) {
+    if (name == null) return false;
+    if (!requestedNames.some((requested) => requested.toLowerCase() === name.toLowerCase())) {
+      return false;
+    }
+  }
+  if (requestedIds != null) {
+    const id =
+      typeof repository === "object" && repository != null && !Array.isArray(repository)
+        ? Reflect.get(repository, "id")
+        : undefined;
+    if (typeof id !== "number" || !requestedIds.includes(id)) return false;
+  }
+  return true;
+}
+
+function permissionsWithinRequested(
+  granted: Readonly<Record<string, string>>,
+  requested: Readonly<Record<string, "read" | "write">> | undefined,
+): boolean {
+  if (requested == null) return true;
+  for (const [permission, grant] of Object.entries(granted)) {
+    const wanted = requested[permission];
+    if (wanted === undefined) return false;
+    if (grant === "admin") return false;
+    if (grant !== "read" && grant !== "write") return false;
+    if (grant === "write" && wanted !== "write") return false;
+  }
+  return true;
+}
+
 export async function mintScopedInstallationAuth(
   cfg: Pick<Config, "github">,
   installationId: number,
@@ -262,14 +312,25 @@ export async function mintScopedInstallationAuth(
   const { data } = await createObservedOctokit(jwt).rest.apps.createInstallationAccessToken({
     installation_id: installationId,
     repositories: options.repositories,
+    repository_ids: options.repositoryIds,
+    permissions: options.permissions == null ? undefined : { ...options.permissions },
     request: { signal: options.signal },
   });
+  const grantedPermissions = parseInstallationPermissions(data.permissions);
+  const scopedRequest = options.repositories != null || options.repositoryIds != null;
+  const responses = data.repositories;
+  const repositoryList = Array.isArray(responses) ? responses : undefined;
   if (
-    !parseInstallationPermissions(data.permissions) ||
+    !grantedPermissions ||
+    !permissionsWithinRequested(grantedPermissions, options.permissions) ||
     (data.repository_selection !== "all" && data.repository_selection !== "selected") ||
-    (options.repositories &&
+    (scopedRequest &&
       (data.repository_selection !== "selected" ||
-        data.repositories?.some((repository) => !options.repositories?.includes(repository.name))))
+        repositoryList == null ||
+        repositoryList.length === 0 ||
+        !repositoryList.every((repository) =>
+          repositoryMatchesRequest(repository, options.repositories, options.repositoryIds),
+        )))
   ) {
     throw new AppError({
       domain: "github",
