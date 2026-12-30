@@ -13,7 +13,6 @@ export type AgentSessionRole =
   | "specialist"
   | "ask"
   | "description"
-  | "triage"
   | "verification"
   | "ci_summary";
 
@@ -31,7 +30,6 @@ export type AgentSessionPhase =
   | "publish_recovery"
   | "ask"
   | "description"
-  | "triage"
   | "verification"
   | "ci_summary";
 
@@ -97,7 +95,6 @@ export const DEFAULT_THINKING_POLICY: ThinkingPolicy = {
       case "specialist":
       case "judgment":
       case "ask":
-      case "triage":
         return "medium";
       case "synthesis":
       case "validation_repair":
@@ -230,7 +227,6 @@ const COMPACTION_ENABLED: Readonly<Record<AgentSessionRole, boolean>> = {
   specialist: false,
   ci_summary: false,
   ask: true,
-  triage: true,
   description: true,
   verification: true,
 };
@@ -247,7 +243,6 @@ export const SEQUENTIAL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "declare_duplicate",
   "publish_summary",
   "submitDescription",
-  "submitTriage",
   "submitVerification",
 ]);
 

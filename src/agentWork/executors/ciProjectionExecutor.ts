@@ -8,7 +8,6 @@ import {
   CI_PROJECTION_RETRY_MAX_DELAY_SECONDS,
   REVIEW_SUMMARY_SENTINEL,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,
-  TRIAGE_SUMMARY_SENTINEL,
   VERIFICATION_PUBLISH_LENS,
   isAnyReviewLens,
   LEGACY_REVIEW_SUMMARY_SENTINELS,
@@ -26,8 +25,6 @@ import {
   renderVerificationFailureBlock,
   applyCiProjectionBodyUpdate,
   decideCiProjectionBodyUpdate,
-  renderCiRollupMarker,
-  replaceCiRollupMarkerIfNewer,
   renderCiSummaryCell,
   shouldRenderCiSummaryRow,
   formatReviewActionLineCiStatus,
@@ -305,56 +302,6 @@ function projectedActionPhrase(row: PrHeadCiStateRow): string {
   return formatReviewActionLineCiStatus(rendered.summary);
 }
 
-async function patchTriageRollupComments(params: {
-  readonly comments: readonly PrConversationComment[];
-  readonly prSurface: PrSurface;
-  readonly owner: string;
-  readonly repo: string;
-  readonly prNumber: number;
-  readonly headSha: string;
-  readonly version: number;
-  readonly rollup: PrHeadCiStateRow["rollup"];
-}): Promise<"updated" | "current" | "retry"> {
-  const nextMarker = renderCiRollupMarker(params.headSha, params.version, params.rollup);
-  const targets = params.comments.filter((comment) =>
-    comment.body.startsWith(TRIAGE_SUMMARY_SENTINEL),
-  );
-  let updated = false;
-  for (const comment of targets) {
-    const writeBody = replaceCiRollupMarkerIfNewer(
-      comment.body,
-      nextMarker,
-      params.headSha,
-      params.version,
-    );
-    if (writeBody == null) continue;
-    try {
-      await params.prSurface.editComment(comment.id, writeBody);
-      updated = true;
-    } catch (error) {
-      if (httpStatus(error) === 404) {
-        logDebug("ci_projection_comment_not_found", {
-          owner: params.owner,
-          repo: params.repo,
-          pr: params.prNumber,
-          commentId: comment.id,
-          kind: "triage_rollup",
-        });
-        continue;
-      }
-      logWarn("ci_projection_triage_rollup_failed", {
-        owner: params.owner,
-        repo: params.repo,
-        pr: params.prNumber,
-        commentId: comment.id,
-        message: errorMessage(error),
-      });
-      return "retry";
-    }
-  }
-  return updated ? "updated" : "current";
-}
-
 function findHeadSummaryComments(
   comments: readonly PrConversationComment[],
   headSha: string,
@@ -484,23 +431,7 @@ async function projectOnePr(params: {
   }
   const comments = commentsResult.comments;
 
-  const triageResult = await patchTriageRollupComments({
-    comments,
-    prSurface: params.prSurface,
-    owner: params.data.owner,
-    repo: params.data.repo,
-    prNumber: params.prNumber,
-    headSha: params.data.headSha,
-    version: params.row.version,
-    rollup: params.row.rollup,
-  });
-  if (triageResult === "retry") return "retry";
-
-  const noGateResult = staleHead
-    ? "irrelevant"
-    : triageResult === "updated"
-      ? "updated"
-      : "current";
+  const noGateResult = staleHead ? "irrelevant" : "current";
   if (nextCell == null) return noGateResult;
 
   let targets = staleHead ? [] : findHeadSummaryComments(comments, params.data.headSha);
@@ -521,8 +452,8 @@ async function projectOnePr(params: {
     supersededHead = true;
   }
 
-  let sawUpdate = triageResult === "updated";
-  let sawCurrent = triageResult === "current";
+  let sawUpdate = false;
+  let sawCurrent = false;
   for (const comment of targets) {
     const decision = decideCiProjectionBodyUpdate(
       comment.body,

@@ -8,15 +8,7 @@ export const ASK_QUESTION_TOO_LONG_HINT = askQuestionTooLongHint();
 
 const SLASH_COMMAND_RE = /^\/([a-z0-9-]+)(?:\s|$)/;
 const REVIEW_FORCE_RE = /^\/review\s+force(?:\s|$)/;
-const TRIAGE_PREVIEW_RE = /^\/triage\s+preview(?:\s|$)/;
-const TRIAGE_BULK_RE = /^\/triage\s+all(?:\s|$)/;
 const ASK_COMMAND_RE = /^\/ask(?:\s+(.*))?$/;
-
-export type ParsedTriageCommand =
-  | { readonly kind: "apply" }
-  | { readonly kind: "preview" }
-  | { readonly kind: "bulk"; readonly excludeThreadRootCommentIds: readonly number[] }
-  | { readonly kind: "invalid"; readonly reason: "unknown_subcommand" | "invalid_exclude" };
 
 export type AskQuestionParseResult =
   | { readonly kind: "ok"; readonly question: string }
@@ -36,36 +28,6 @@ export function parseSlashCommand(body: string): string | null {
 
 export function isReviewForceCommand(body: string): boolean {
   return REVIEW_FORCE_RE.test(firstNonEmptyLine(body));
-}
-
-export function parseTriageCommand(body: string): ParsedTriageCommand | null {
-  if (parseSlashCommand(body) !== "triage") return null;
-  const first = firstNonEmptyLine(body);
-  if (TRIAGE_PREVIEW_RE.test(first)) return { kind: "preview" };
-  if (TRIAGE_BULK_RE.test(first)) {
-    const rest = first.replace(/^\/triage\s+all(?:\s+|$)/, "").trim();
-    if (rest.length === 0) return { kind: "bulk", excludeThreadRootCommentIds: [] };
-    if (rest !== "exclude" && !rest.startsWith("exclude ") && !rest.startsWith("exclude\t")) {
-      return { kind: "invalid", reason: "unknown_subcommand" };
-    }
-    const tokens = rest
-      .slice("exclude".length)
-      .trim()
-      .split(/[,\s]+/)
-      .filter((t) => t.length > 0);
-    if (tokens.length === 0) return { kind: "invalid", reason: "invalid_exclude" };
-    const ids: number[] = [];
-    for (const token of tokens) {
-      if (!/^[1-9][0-9]*$/.test(token)) return { kind: "invalid", reason: "invalid_exclude" };
-      const id = Number(token);
-      if (!Number.isSafeInteger(id)) return { kind: "invalid", reason: "invalid_exclude" };
-      ids.push(id);
-    }
-    return { kind: "bulk", excludeThreadRootCommentIds: ids };
-  }
-  return first.replace(/^\/triage(?:\s+|$)/, "").trim().length === 0
-    ? { kind: "apply" }
-    : { kind: "invalid", reason: "unknown_subcommand" };
 }
 
 export function botMentionLogins(botLogin: string): readonly string[] {

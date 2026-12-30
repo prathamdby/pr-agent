@@ -21,7 +21,7 @@ import {
   validateVerificationVerdicts,
   VerificationPayloadSchema,
   type VerificationPayload,
-} from "../../review/triageSchema.ts";
+} from "../../review/verificationSchema.ts";
 import {
   MAX_TOOL_ROUNDS_VERIFICATION,
   SUBMIT_ONLY_MAX_TOOL_ROUNDS,

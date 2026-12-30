@@ -101,57 +101,6 @@ describe("reconcilePendingIntents", () => {
     expect(queryOne).not.toHaveBeenCalled();
   });
 
-  it("matches triage reply intents by actedThreadIds from the operation key", async () => {
-    await publishStoreState.store.persistOperationIntent(pool, {
-      workItemId: "wi-2",
-      operationKey: "triage:thread:55",
-      mutationKind: "github.triage_thread",
-      detail: {
-        step: "triage_thread_actions",
-        reviewLens: "triage",
-        resourceKey: "o/r#1",
-        threadRootCommentId: 55,
-      },
-    });
-    vi.mocked(queryOne).mockResolvedValue({ id: "pub-reply" });
-
-    await reconcilePendingIntents(pool, "wi-2");
-
-    expect(queryOne).toHaveBeenCalledWith(pool, expect.stringMatching(/actedThreadIds/), [
-      "wi-2",
-      "triage_thread_actions",
-      "triage",
-      "o/r#1",
-      "55",
-    ]);
-    expect(vi.mocked(queryOne).mock.calls[0]?.[1]).not.toMatch(/threadRootCommentId/);
-  });
-
-  it("does not reconcile triage :resolve from the reply publish record", async () => {
-    const intent = await publishStoreState.store.persistOperationIntent(pool, {
-      workItemId: "wi-2",
-      operationKey: "triage:thread:55:resolve",
-      mutationKind: "github.triage_thread_resolve",
-      detail: {
-        step: "triage_thread_actions",
-        reviewLens: "triage",
-        resourceKey: "o/r#1",
-        threadRootCommentId: 55,
-      },
-    });
-
-    await expect(findCompletedPublishRecordId(pool, "wi-2", intent)).resolves.toBeNull();
-    expect(queryOne).not.toHaveBeenCalled();
-
-    const result = await reconcilePendingIntents(pool, "wi-2");
-    expect(result).toEqual({ reconciled: 0, stillPending: 1 });
-    expect(
-      await publishStoreState.store.getOperationIntent(pool, "wi-2", "triage:thread:55:resolve"),
-    ).toMatchObject({
-      status: "pending",
-    });
-  });
-
   it("does not borrow a carried-forward verification thread entry", async () => {
     await publishStoreState.store.persistOperationIntent(pool, {
       workItemId: "wi-3",

@@ -40,7 +40,6 @@ import {
   makeAskWorkItem,
   makeDescriptionWorkItem,
   makeReviewWorkItem,
-  makeTriageWorkItem,
   makeVerificationWorkItem,
 } from "./helpers/agentWorkItems.ts";
 import { makeTestConfig } from "./helpers/config.ts";
@@ -390,35 +389,6 @@ describe("runDurableWorkItem", () => {
 
   it.each([
     {
-      label: "triage",
-      run: (execute: () => Promise<DurableExecutionResult>) => {
-        const running = makeTriageWorkItem({ status: "running" });
-        mockFetchedItem(running);
-        vi.mocked(prActorLease.acquirePrActorLease).mockResolvedValue({
-          acquired: false,
-          heldByWorkItemId: running.id,
-          leaseEpoch: 4,
-        });
-        const disabledCfg = makeTestConfig({ features: { triage: "off" } });
-        return runDurableWorkItem({
-          contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).triage
-            .contextPolicy,
-          cfg: disabledCfg,
-          pool,
-          boss,
-          job: makeJob(),
-          type: "triage",
-          prActorLease: { queue: "agent-work-triage" },
-          resolveHeadSha: async () => ({ headSha: "x" }),
-          runtime: createDurableRuntime({
-            installationSurface,
-            transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
-          }),
-          execute,
-        });
-      },
-    },
-    {
       label: "description",
       run: (execute: () => Promise<DurableExecutionResult>) => {
         const running = makeDescriptionWorkItem({ status: "running" });
@@ -486,31 +456,6 @@ describe("runDurableWorkItem", () => {
       expect(execute).not.toHaveBeenCalled();
     },
   );
-
-  it("cancels a queued leased triage row under its owned lease epoch when triage is turned off", async () => {
-    const queued = makeTriageWorkItem({ status: "queued" });
-    mockFetchedItem(queued);
-    const execute = vi.fn().mockResolvedValue(completedResult());
-    const disabledCfg = makeTestConfig({ features: { triage: "off" } });
-    await runDurableWorkItem({
-      contextPolicy: createWorkDefinitions({ cfg: disabledCfg, pool, boss }).triage.contextPolicy,
-      cfg: disabledCfg,
-      pool,
-      boss,
-      job: makeJob(),
-      type: "triage",
-      prActorLease: { queue: "agent-work-triage" },
-      resolveHeadSha: async () => ({ headSha: "x" }),
-      runtime: createDurableRuntime({
-        installationSurface,
-        transaction: async (_pool, fn) => fn(pool as unknown as PoolClient),
-      }),
-      execute,
-    });
-    expect(prActorLease.acquirePrActorLease).toHaveBeenCalledTimes(1);
-    expect(repo.markWorkCancelled).toHaveBeenCalledWith(pool, queued.id, 1);
-    expect(execute).not.toHaveBeenCalled();
-  });
 
   it("defers non-review work items when the shared GitHub rate-limit circuit is open", async () => {
     const ask = makeAskWorkItem();
@@ -842,9 +787,9 @@ describe("runDurableWorkItem", () => {
   it("terminalises a deterministic failure when the queue has no budget for its one retry", async () => {
     mockFetchedItem(makeItem());
     const boom = new AppError({
-      domain: "triage",
+      domain: "verification",
       kind: "missing_submit",
-      message: "Triage run ended without submitTriage",
+      message: "Verification run ended without submitVerification",
     });
     const execute = vi.fn().mockRejectedValue(boom);
 

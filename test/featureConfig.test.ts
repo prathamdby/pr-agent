@@ -17,7 +17,6 @@ describe("feature config", () => {
       describe: "auto",
       verification: "auto",
       ask: "manual",
-      triage: "manual",
       reviewLabels: "size",
       commitStatus: false,
       titleRewrite: true,

@@ -377,7 +377,6 @@ export const verificationEngineTarget: FuzzTarget = {
                 describe: "manual",
                 verification: "auto",
                 ask: "manual",
-                triage: "manual",
                 reviewLabels: "off",
                 commitStatus: false,
                 titleRewrite: false,

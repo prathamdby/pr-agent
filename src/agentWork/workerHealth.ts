@@ -22,7 +22,6 @@ import {
   REVIEW_QUEUE,
   STALE_QUEUED_WORK_BATCH_SIZE,
   STALE_QUEUED_WORK_GRACE_SECONDS,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
 } from "../settings/index.ts";
 import {
@@ -75,7 +74,6 @@ export const WORKER_CONSUMER_QUEUES = [
   REVIEW_QUEUE,
   ASK_QUEUE,
   DESCRIPTION_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   RETENTION_QUEUE,
 ] as const;
@@ -85,7 +83,6 @@ export const WORKER_DIAGNOSTIC_QUEUES = [
   REVIEW_QUEUE,
   ASK_QUEUE,
   DESCRIPTION_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   CI_PROJECTION_QUEUE,
   RETENTION_QUEUE,
@@ -405,7 +402,7 @@ export async function collectQueueDiagnostics(params: {
                   w.type AS work_type,
                   EXTRACT(EPOCH FROM ($1::timestamptz - w.created_at)) AS age_seconds
              FROM agent_work_items w
-            WHERE w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+            WHERE w.type IN ('review', 'description', 'verification', 'ask')
               AND w.status = 'queued'
               AND w.created_at < $1::timestamptz - ($2 * interval '1 second')
               ${staleQueuedWorkLivenessSql("$1::timestamptz")}
@@ -424,7 +421,7 @@ export async function collectQueueDiagnostics(params: {
                   w.type AS work_type,
                   EXTRACT(EPOCH FROM ($1::timestamptz - w.started_at)) AS age_seconds
              FROM agent_work_items w
-            WHERE w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+            WHERE w.type IN ('review', 'description', 'verification', 'ask')
               AND w.status = 'running'
               AND w.started_at IS NOT NULL
               AND w.started_at < $1::timestamptz - ($2 * interval '1 second')

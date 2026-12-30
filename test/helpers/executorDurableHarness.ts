@@ -159,10 +159,6 @@ export function coreOf(item: AgentWorkItem): AgentWorkItemCore {
       const { payload: _payload, ...core } = item;
       return core;
     }
-    case "triage": {
-      const { payload: _payload, ...core } = item;
-      return core;
-    }
     case "verification": {
       const { payload: _payload, ...core } = item;
       return core;

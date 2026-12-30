@@ -60,7 +60,7 @@ function makeBoss(sent: { queue: string; data: unknown }[]): PgBoss {
 }
 
 describe("slash command feature gating", () => {
-  it.each(["ask", "describe", "triage", "verify"] as const)(
+  it.each(["ask", "describe", "verify"] as const)(
     "replies with a disabled notice for /%s when its feature is off",
     async (command) => {
       const sent: { queue: string; data: unknown }[] = [];
@@ -69,7 +69,6 @@ describe("slash command feature gating", () => {
         ...features,
         ask: "off",
         describe: "off",
-        triage: "off",
         verification: "off",
       } as const;
 
@@ -96,7 +95,6 @@ describe("slash command feature gating", () => {
       ...features,
       ask: "off",
       describe: "off",
-      triage: "off",
     });
 
     expect(events.map((event) => event.name)).toContain("agent_work_enqueued");

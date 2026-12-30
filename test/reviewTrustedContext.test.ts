@@ -3,7 +3,6 @@ import { buildReviewPathProfile } from "../src/review/placement.ts";
 import { describe, expect, it } from "vitest";
 import { buildAskSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { descriptionSystemPrompt } from "../src/prompts/featurePrompts.ts";
-import { triageSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { buildTrustedReviewContextForReview } from "../src/prompts/orchestratorPrompt.ts";
 import {
   fetchPriorInlineFeedback,
@@ -122,8 +121,8 @@ describe("buildTrustedReviewContextForReview", () => {
     expect(result).toContain("Symbol index: built for 42 symbols.");
   });
 
-  it("keeps ask, describe, and triage free of a binding policy block", () => {
-    for (const prompt of [buildAskSystemPrompt(), descriptionSystemPrompt, triageSystemPrompt]) {
+  it("keeps ask and describe free of a binding policy block", () => {
+    for (const prompt of [buildAskSystemPrompt(), descriptionSystemPrompt]) {
       expect(prompt).not.toContain("Trusted context (repo policy)");
       expect(prompt).not.toContain("Trusted context (agent instruction files)");
       expect(prompt).not.toContain("proposed_policy_change");

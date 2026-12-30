@@ -31,12 +31,6 @@
       "defaultValue": "manual"
     },
     {
-      "key": "FEATURE_TRIAGE",
-      "label": "Triage",
-      "values": ["off", "manual"],
-      "defaultValue": "manual"
-    },
-    {
       "key": "FEATURE_REVIEW_LABELS",
       "label": "Review labels",
       "values": ["off", "size", "size+security"],
@@ -68,16 +62,7 @@
     "agentEventsRetentionDays": 30
   },
   "externalProviderKeys": ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
-  "queues": [
-    "ack",
-    "ci-projection",
-    "review",
-    "ask",
-    "description",
-    "triage",
-    "verification",
-    "retention"
-  ],
+  "queues": ["ack", "ci-projection", "review", "ask", "description", "verification", "retention"],
   "runtime": {
     "nodeRange": "^22.22.0 || >=24.11.0",
     "npmRange": ">=11.19.1 <12",

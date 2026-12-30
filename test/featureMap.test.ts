@@ -4,12 +4,31 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
 
 const RELEASE_SCRIPT = path.join(process.cwd(), "scripts", "release.mjs");
 const releaseFns = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as unknown as Record<
   string,
   (...args: unknown[]) => unknown
 >;
+
+type GateStep = {
+  uses?: string;
+  run?: string;
+};
+
+type GateJob = {
+  steps?: GateStep[];
+};
+
+type CiWorkflow = {
+  jobs?: Record<string, GateJob | undefined>;
+};
+
+const CI_WORKFLOW_PATH = path.join(process.cwd(), ".github", "workflows", "ci.yml");
+const CI_WORKFLOW = parseYaml(fs.readFileSync(CI_WORKFLOW_PATH, "utf8")) as CiWorkflow;
+const GATE_JOB = CI_WORKFLOW.jobs?.gate;
+const GATE_SCRIPT = GATE_JOB?.steps?.find((step) => typeof step.run === "string")?.run ?? "";
 
 const GATE_BASE = {
   CHANGES_RESULT: "success",
@@ -25,7 +44,7 @@ const GATE_BASE = {
 
 function gateExit(overrides: Partial<typeof GATE_BASE>): number {
   try {
-    execFileSync("bash", ["scripts/ci-gate.sh"], {
+    execFileSync("bash", ["-c", GATE_SCRIPT], {
       cwd: process.cwd(),
       env: { ...process.env, ...GATE_BASE, ...overrides },
       encoding: "utf8",
@@ -66,7 +85,7 @@ describe("feature map", () => {
       );
     expect(dataRows.length).toBeGreaterThanOrEqual(5);
     const workTypes = new Set(dataRows.map((cells) => cells[0]));
-    for (const workType of ["review", "ask", "description", "triage", "verification"]) {
+    for (const workType of ["review", "ask", "description", "verification"]) {
       expect(workTypes.has(workType), `missing work type ${workType} in docs/feature-map.md`).toBe(
         true,
       );
@@ -222,6 +241,16 @@ describe("feature map", () => {
 });
 
 describe("ci gate", () => {
+  it("inlines the gate script with no checkout and no ci-gate.sh reference", () => {
+    expect(GATE_JOB).toBeDefined();
+    const steps = GATE_JOB?.steps ?? [];
+    expect(steps.length).toBeGreaterThan(0);
+    expect(steps.some((step) => step.uses?.startsWith("actions/checkout"))).toBe(false);
+    expect(GATE_SCRIPT.length).toBeGreaterThan(0);
+    expect(GATE_SCRIPT).not.toContain("ci-gate.sh");
+    expect(JSON.stringify(GATE_JOB)).not.toContain("ci-gate.sh");
+  });
+
   it.each(["skipped", "cancelled", "failure"] as const)(
     "rejects check=%s when no downstream job is selected",
     (check) => {

@@ -787,12 +787,10 @@ function runAllDomainGuards() {
         allow: new Set(["src/github/prSurface.ts", "src/github/prSurfaceImpl.ts"]),
       },
       {
-        label: "withWritablePrCheckout reference",
-        pattern: /\bwithWritablePrCheckout\b/,
-        allow: new Set([
-          "src/prWorkspace/writablePrCheckout.ts",
-          "src/agentWork/executors/triageExecutor.ts",
-        ]),
+        label: "retired writablePrCheckout or TRIAGE_QUEUE reference",
+        pattern:
+          /\b(?:writablePrCheckout|withWritablePrCheckout|TRIAGE_QUEUE|TRIAGE_DEAD_LETTER_QUEUE)\b/,
+        allow: new Set(),
       },
       {
         label: "DESCRIPTION_AGENT_BODY marker reference",

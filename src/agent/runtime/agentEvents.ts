@@ -93,7 +93,6 @@ const ALLOWED_ROLES = new Set<string>([
   "specialist",
   "ask",
   "description",
-  "triage",
   "verification",
   "ci_summary",
 ]);
@@ -107,7 +106,6 @@ const ALLOWED_PHASES = new Set<string>([
   "publish_recovery",
   "ask",
   "description",
-  "triage",
   "verification",
   "ci_summary",
 ]);

@@ -78,19 +78,19 @@ describe("AppError", () => {
   it("serializeAppError and errorLogFields expose log fields", () => {
     const cause = new TypeError("git push rejected");
     const err = new AppError({
-      domain: "triage",
-      kind: "stale_head_push",
+      domain: "verification",
+      kind: "validation_failed",
       message: "head moved",
       context: { owner: "o", repo: "r" },
       cause,
     });
     expect(serializeAppError(err)).toEqual({
-      errorCode: "triage.stale_head_push",
+      errorCode: "verification.validation_failed",
       errorMessage: "head moved",
       errorContext: { owner: "o", repo: "r" },
       errorCause: { errorMessage: "git push rejected", errorName: "TypeError" },
     });
-    expect(errorLogFields(err).errorCode).toBe("triage.stale_head_push");
+    expect(errorLogFields(err).errorCode).toBe("verification.validation_failed");
     expect(errorLogFields(new Error("plain"))).toEqual({});
   });
 

@@ -171,7 +171,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -207,7 +207,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -230,7 +230,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -265,7 +265,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -309,7 +309,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: 3,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -338,7 +338,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -369,7 +369,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -396,7 +396,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
@@ -412,7 +412,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
     expect(summaryWrite).toHaveBeenCalledWith(expect.objectContaining({ hintCommentId: 55 }));
   });
 
-  it("submits an APPROVE review after a published docs-only summary", async () => {
+  it("submits a COMMENT review with neutral check after a published docs-only summary", async () => {
     const { surface } = fakeSurface();
     const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
     const result = await tryLightweightAutoReviewCompletion(pool, {
@@ -423,15 +423,19 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,
       },
     });
-    expect(result).toMatchObject({ handled: true, published: true });
+    expect(result).toMatchObject({
+      handled: true,
+      published: true,
+      check: { conclusion: "neutral", blockingCount: 0 },
+    });
     expect(publishThreadBatch).toHaveBeenCalledWith(
-      expect.objectContaining({ event: "APPROVE", commitId: "sha" }),
+      expect.objectContaining({ event: "COMMENT", commitId: "sha" }),
     );
   });
 
@@ -447,7 +451,7 @@ describe("tryLightweightAutoReviewCompletion", () => {
       leaseEpoch: null,
       checkFailSeverity: "P2",
       preflight: {
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified" }],
         truncated: false,
         fileCount: 1,
         totalChanges: 1,

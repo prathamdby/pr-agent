@@ -6,11 +6,7 @@ import type { Pool, PoolClient } from "pg";
 import { queryOne } from "../db/postgres.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import { fencedWrite, fenceForEpoch, type WriteFence } from "./writeFence.ts";
-import type {
-  DESCRIPTION_PUBLISH_LENS,
-  TRIAGE_PUBLISH_LENS,
-  VERIFICATION_PUBLISH_LENS,
-} from "../settings/index.ts";
+import type { DESCRIPTION_PUBLISH_LENS, VERIFICATION_PUBLISH_LENS } from "../settings/index.ts";
 import { ASK_PUBLISH_LENS, type AnyReviewLens } from "../settings/index.ts";
 import {
   AppError,
@@ -146,22 +142,6 @@ export function reviewDuplicateOperationKey(step: {
 
 export function reviewSummaryOperationKey(resourceKey: string, reviewLens: string): string {
   return `review:summary:${reviewLens}:${resourceKey}`;
-}
-
-export function triagePushOperationKey(resourceKey: string): string {
-  return `triage:push:${resourceKey}`;
-}
-
-export function triageThreadOperationKey(rootCommentId: number): string {
-  return `triage:thread:${rootCommentId}`;
-}
-
-export function triageReportOperationKey(resourceKey: string): string {
-  return `triage:report:${resourceKey}`;
-}
-
-export function triagePreviewOperationKey(resourceKey: string): string {
-  return `triage:preview:${resourceKey}`;
 }
 
 export function verificationThreadOperationKey(rootCommentId: number): string {
@@ -766,7 +746,6 @@ export type PublishLens =
   | AnyReviewLens
   | typeof DESCRIPTION_PUBLISH_LENS
   | typeof ASK_PUBLISH_LENS
-  | typeof TRIAGE_PUBLISH_LENS
   | typeof VERIFICATION_PUBLISH_LENS;
 type SharedPublishLens = Exclude<PublishLens, typeof ASK_PUBLISH_LENS>;
 export type PublishStep = keyof typeof publishStepSpecs;

@@ -110,7 +110,6 @@ const TERMINAL_SUBMIT_TOOLS: ReadonlySet<string> = new Set([
   "submit_specialist_brief",
   "publish_summary",
   "submitDescription",
-  "submitTriage",
   "submitVerification",
 ]);
 

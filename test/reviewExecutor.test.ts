@@ -1500,7 +1500,7 @@ describe("review work definition", () => {
       pool,
       expect.objectContaining({
         preflight: {
-          files: [{ filename: "src/a.ts" }],
+          files: [{ filename: "src/a.ts", status: "modified", previousFilename: null }],
           truncated: false,
           fileCount: 1,
           totalChanges: 2,

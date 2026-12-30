@@ -4,9 +4,7 @@ import {
   ASK_QUESTION_TOO_LONG_HINT,
   isReviewForceCommand,
   parseAskQuestion,
-  parseTriageCommand,
 } from "../../commands/parseCommand.ts";
-import { AppError } from "../../errors/appError.ts";
 import { redactOutboundSecrets } from "../../security/redact.ts";
 import {
   ASK_THROTTLED_BODY,
@@ -15,11 +13,6 @@ import {
   DESCRIPTION_ALREADY_IN_PROGRESS,
   MAX_STORED_COMMENT_TEXT_LEN,
   sanitizeGithubLogin,
-  TRIAGE_ALREADY_IN_PROGRESS,
-  TRIAGE_FULL_RUN_IN_PROGRESS,
-  TRIAGE_INLINE_USAGE_HINT,
-  TRIAGE_INVALID_EXCLUDE,
-  TRIAGE_UNKNOWN_SUBCOMMAND,
   type Features,
 } from "../../settings/index.ts";
 import {
@@ -36,7 +29,6 @@ import {
   type JobCorrelation,
   type PrRef,
   type ReplyTarget,
-  type TriageMode,
   type WebhookHeaders,
 } from "../types.ts";
 import type { DeferredIntakeEvent, DeliveryTx } from "./delivery.ts";
@@ -46,13 +38,11 @@ import {
   coalesceQueuedVerificationWorkItem,
   createDescriptionWorkItem,
   createReviewWorkItem,
-  createTriageWorkItem,
   createVerificationWorkItem,
   enqueueAck,
   enqueueAsk,
   enqueueAskAckIdempotent,
   enqueueLeasedWorkItem,
-  fetchActiveTriageWorkItem,
   fetchActiveVerificationWorkItem,
   jobCorrelation,
 } from "./workItemRepository.ts";
@@ -71,11 +61,6 @@ export type SlashCommandInput = {
   readonly command: string;
   readonly replyTarget: ReplyTarget;
   readonly codeAnchor?: CodeAnchor;
-  readonly triageScope?: "all" | "thread";
-  readonly triageMode?: TriageMode;
-  readonly excludeThreadRootCommentIds?: readonly number[];
-  readonly threadAnchorCommentId?: number;
-  readonly needsThreadRootResolution?: boolean;
   readonly botLogin?: string;
 };
 
@@ -276,7 +261,6 @@ export async function applySlashCommandIntake(
   const disabled: Record<string, boolean> = {
     ask: features.ask === "off",
     describe: features.describe === "off",
-    triage: features.triage === "off",
     verify: features.verification === "off",
   };
   if (disabled[command]) {
@@ -348,68 +332,6 @@ export async function applySlashCommandIntake(
         name: "agent_work_enqueued",
         fields: {
           type: "description",
-          source: "slash",
-          workItemId: insert.id,
-          resourceKey,
-          ...correlation,
-        },
-      });
-      return events;
-    }
-
-    case "triage": {
-      const parsed = parseTriageCommand(input.body) ?? { kind: "apply" as const };
-      if (parsed.kind === "invalid") {
-        await replyAck(
-          parsed.reason === "invalid_exclude" ? TRIAGE_INVALID_EXCLUDE : TRIAGE_UNKNOWN_SUBCOMMAND,
-        );
-        return events;
-      }
-      const mode: TriageMode = parsed.kind;
-      const isInline = input.replyTarget.kind === "inlineReviewThread";
-      const scope = mode === "bulk" ? "all" : (input.triageScope ?? (isInline ? undefined : "all"));
-      if (isInline && !scope) {
-        await replyAck(TRIAGE_INLINE_USAGE_HINT);
-        return events;
-      }
-      const triageScope = scope ?? "all";
-      const insert = await createTriageWorkItem(client, {
-        webhookEventId: event.id,
-        ref,
-        commentId: input.commentId,
-        commenterId: input.commenterId,
-        scope: triageScope,
-        mode,
-        excludeThreadRootCommentIds:
-          parsed.kind === "bulk" ? parsed.excludeThreadRootCommentIds : undefined,
-        threadAnchorCommentId: input.threadAnchorCommentId,
-        needsThreadRootResolution: input.needsThreadRootResolution,
-        replyTarget: input.replyTarget,
-        ackTargets: targets,
-      });
-      if (!insert.created) {
-        const winner = await fetchActiveTriageWorkItem(client, resourceKey, insert.id);
-        if (!winner) {
-          throw new AppError({
-            domain: "agent_work",
-            kind: "slash_triage_conflict_no_winner",
-            message: `slash triage uniqueness conflict without winner for ${resourceKey}`,
-            context: { resourceKey },
-          });
-        }
-        await replyAck(
-          triageScope === "thread" && winner.payload.scope === "all"
-            ? TRIAGE_FULL_RUN_IN_PROGRESS
-            : TRIAGE_ALREADY_IN_PROGRESS,
-        );
-        return events;
-      }
-      await sendAck({ workItemId: insert.id });
-      await enqueueLeasedWorkItem(boss, client, "triage", ref, insert.id, correlation);
-      events.push({
-        name: "agent_work_enqueued",
-        fields: {
-          type: "triage",
           source: "slash",
           workItemId: insert.id,
           resourceKey,

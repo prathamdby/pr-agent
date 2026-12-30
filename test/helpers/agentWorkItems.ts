@@ -5,8 +5,6 @@ import type {
   DescriptionWorkPayload,
   ReviewWorkItem,
   ReviewWorkPayload,
-  TriageWorkItem,
-  TriageWorkPayload,
   VerificationWorkItem,
   VerificationWorkPayload,
 } from "../../src/agentWork/types.ts";
@@ -30,13 +28,6 @@ type DescriptionOverrides = Omit<
 > & {
   source?: DescriptionWorkItem["source"];
   payload?: Partial<DescriptionWorkPayload>;
-};
-
-type TriageOverrides = Omit<
-  Partial<TriageWorkItem>,
-  "type" | "payload" | "reviewLens" | "source"
-> & {
-  payload?: Partial<TriageWorkPayload>;
 };
 
 type VerificationOverrides = Omit<
@@ -103,25 +94,6 @@ export function makeDescriptionWorkItem(overrides: DescriptionOverrides = {}): D
     reviewLens: null,
     payload: {
       source,
-      ...payload,
-    },
-    ...rest,
-  };
-}
-
-export function makeTriageWorkItem(overrides: TriageOverrides = {}): TriageWorkItem {
-  const { payload, ...rest } = overrides;
-  return {
-    ...base,
-    type: "triage",
-    source: "slash",
-    reviewLens: null,
-    payload: {
-      source: "slash",
-      commentId: 5,
-      scope: "all",
-      mode: "apply",
-      replyTarget: { kind: "prConversation", prNumber: 1 },
       ...payload,
     },
     ...rest,

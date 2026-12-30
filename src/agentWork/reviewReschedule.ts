@@ -608,7 +608,9 @@ export async function tryLightweightAutoReviewCompletion(
     { kind: "not_reviewed" },
     params.checkFailSeverity,
   );
-  const check = findingCheck(findingView);
+  const rawCheck = findingCheck(findingView);
+  const check =
+    rawCheck.conclusion === "success" ? { ...rawCheck, conclusion: "neutral" as const } : rawCheck;
   const footer = {
     headSha: params.item.headSha,
     durationMs: resolveReviewWallClockMs({

@@ -21,7 +21,7 @@ import type { ParsedGithubEvent } from "./parseGithubPayload.ts";
 import { codeAnchorFromReviewComment, prNumbersForCiHead } from "./payloads.ts";
 
 function findingReplyVerification(
-  cfg: Pick<Config, "features">,
+  cfg: Pick<Config, "features" | "associations">,
   headers: WebhookHeaders,
   event: Extract<ParsedGithubEvent, { name: "pull_request_review_comment" }>,
   bot?: BotIdentity,
@@ -36,9 +36,15 @@ function findingReplyVerification(
   ) {
     return undefined;
   }
+  if (comment.user.type?.toLowerCase() === "bot") {
+    return { kind: "ignored", headers, decision: IGNORED_BOT_SLASH_COMMAND };
+  }
   if (bot == null) return { kind: "auth_required" };
   if (comment.user.id === bot.userId) {
     return undefined;
+  }
+  if (!isSlashAssociationAllowed(cfg.associations.slashAllowed, comment.author_association)) {
+    return { kind: "ignored", headers, decision: IGNORED_UNAUTHORIZED_SLASH };
   }
   return {
     kind: "verification_reply",
@@ -143,12 +149,11 @@ export function toIntakeCommand(
         return ignored("ignored_verification_not_auto");
       }
       const { installation, repository, pull_request: pr, action, thread, sender } = event.data;
-      if (
-        sender != null &&
-        (sender.type?.toLowerCase() === "bot" || (bot != null && sender.id === bot.userId))
-      ) {
-        return ignored("ignored_bot_thread_action");
+      if (sender == null) {
+        return ignored(IGNORED_UNAUTHORIZED_SLASH);
       }
+      const gate = authorize(sender.id, pr.author_association, sender.type);
+      if ("kind" in gate) return gate;
       const rootCommentId = thread?.comments?.[0]?.id;
       return {
         kind: "verification_reply",
@@ -205,16 +210,6 @@ export function toIntakeCommand(
           commentId: comment.id,
           body,
           command,
-          ...(command === "triage"
-            ? event.name === "issue_comment"
-              ? { triageScope: "all" as const }
-              : {
-                  triageScope:
-                    event.data.comment.in_reply_to_id != null ? ("thread" as const) : undefined,
-                  threadAnchorCommentId: event.data.comment.in_reply_to_id ?? undefined,
-                  needsThreadRootResolution: event.data.comment.in_reply_to_id != null,
-                }
-            : {}),
           ...(command === "ask" ? { botLogin: gate.login } : {}),
         },
       };

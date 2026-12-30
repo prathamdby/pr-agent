@@ -141,7 +141,7 @@ describe("compactionPolicyForRole", () => {
   });
 
   it("enables auto-compaction for long interactive roles", () => {
-    for (const role of ["ask", "triage", "description", "verification"] as const) {
+    for (const role of ["ask", "description", "verification"] as const) {
       expect(compactionPolicyForRole(role)).toEqual({ enabled: true });
     }
   });

@@ -24,12 +24,8 @@ import { isPlainObject } from "../util/typeGuards.ts";
 export const GIT_ASKPASS_NAME = "git-askpass.sh";
 export const GIT_TOKEN_FILE_NAME = "git-token";
 export const READONLY_WORKSPACE_ROOT_PREFIX = "pr-agent-workspace-";
-export const WRITABLE_WORKSPACE_ROOT_PREFIX = "pr-agent-triage-";
 
-const WORKSPACE_ROOT_PREFIXES = [
-  READONLY_WORKSPACE_ROOT_PREFIX,
-  WRITABLE_WORKSPACE_ROOT_PREFIX,
-] as const;
+const WORKSPACE_ROOT_PREFIXES = [READONLY_WORKSPACE_ROOT_PREFIX] as const;
 type WorkspaceRootPrefix = (typeof WORKSPACE_ROOT_PREFIXES)[number];
 const WORKSPACE_OWNER_MARKER_NAME = ".pr-agent-workspace-owner.json";
 
@@ -308,7 +304,7 @@ export async function allocateWorkspaceResource(params: {
   readonly nowMs?: () => number;
   readonly heartbeatIntervalMs?: number;
 }): Promise<WorkspaceResource> {
-  if (!WORKSPACE_ROOT_PREFIXES.some((prefix) => prefix === params.prefix)) {
+  if (!(WORKSPACE_ROOT_PREFIXES as readonly string[]).includes(params.prefix)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "unsafe_root_prefix",

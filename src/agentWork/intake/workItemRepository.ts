@@ -11,7 +11,6 @@ import {
   RETENTION_DELETE_BATCH_SIZE,
   REVIEW_QUEUE,
   reviewCancelLastError,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   type ReviewCancelAttribution,
 } from "../../settings/index.ts";
@@ -28,14 +27,10 @@ import {
   type PrRef,
   type ReplyTarget,
   type ReviewWorkPayload,
-  type TriageMode,
-  type TriageScope,
-  type TriageWorkPayload,
   type VerificationTriggerKind,
   type VerificationWorkPayload,
   type WebhookHeaders,
 } from "../types.ts";
-import { parseWorkItemPayload } from "../workItemStateRepository.ts";
 import { transition, type TransitionSelector } from "../workItemStateRepository.ts";
 import { unleasedFence } from "../writeFence.ts";
 
@@ -52,7 +47,6 @@ export type ReviewLifecycleObservation = {
 export type AutoWorkSupersedeTarget =
   | { readonly kind: "review"; readonly resourceKey: string }
   | { readonly kind: "description"; readonly resourceKey: string }
-  | { readonly kind: "triage"; readonly resourceKey: string }
   | { readonly kind: "verification"; readonly resourceKey: string };
 
 export type AutoWorkLifecycleChange = {
@@ -69,11 +63,6 @@ export type CancelledActiveReview = {
   readonly headSha: string;
 };
 
-export type CancelledActiveTriage = CancelledActiveReview & {
-  readonly ackTargets: readonly AckTarget[];
-  readonly replyTarget: ReplyTarget;
-};
-
 type ApprovalTarget = {
   resource_key: string;
   owner: string;
@@ -83,7 +72,7 @@ type ApprovalTarget = {
 };
 
 const SLASH_ACTIVE_PREDICATE = `source = 'slash'
-  AND type IN ('review', 'description', 'triage')
+  AND type IN ('review', 'description')
   AND status IN ('queued', 'running')
   AND (payload->>'staleHeadRescheduled') IS DISTINCT FROM 'true'`;
 const SLASH_ACTIVE_CONFLICT = `(resource_key, type, review_lens) WHERE ${SLASH_ACTIVE_PREDICATE}`;
@@ -97,7 +86,6 @@ const INSERT_VALS = "$1, $2, $3, $4, 'queued', $5, $6, $7, $8, $9, $10, $11, $12
 const LEASED_QUEUE = {
   review: REVIEW_QUEUE,
   description: DESCRIPTION_QUEUE,
-  triage: TRIAGE_QUEUE,
   verification: VERIFICATION_QUEUE,
 } as const;
 
@@ -481,7 +469,7 @@ async function insertWorkItem(
   row: {
     readonly id: string;
     readonly webhookEventId: string;
-    readonly type: "review" | "description" | "triage" | "verification" | "ask";
+    readonly type: "review" | "description" | "verification" | "ask";
     readonly source: WorkSource;
     readonly ref: PrRef;
     readonly reviewLens: ReviewMode | null;
@@ -644,50 +632,6 @@ export async function createDescriptionWorkItem(
   return params.source === "slash" ? insert : insert.id;
 }
 
-export async function createTriageWorkItem(
-  client: PoolClient,
-  params: {
-    webhookEventId: string;
-    ref: PrRef;
-    commentId: number;
-    commenterId?: number;
-    scope: TriageScope;
-    mode?: TriageMode;
-    excludeThreadRootCommentIds?: readonly number[];
-    threadAnchorCommentId?: number;
-    needsThreadRootResolution?: boolean;
-    replyTarget: ReplyTarget;
-    ackTargets?: readonly AckTarget[];
-  },
-): Promise<SlashActiveWorkInsertResult> {
-  return insertWorkItem(client, {
-    id: crypto.randomUUID(),
-    webhookEventId: params.webhookEventId,
-    type: "triage",
-    source: "slash",
-    ref: params.ref,
-    reviewLens: null,
-    resourceKey: prResourceKey(params.ref.owner, params.ref.repo, params.ref.prNumber),
-    priority: 50,
-    payload: {
-      source: "slash",
-      repositorySizeKb: params.ref.repositorySizeKb,
-      commentId: params.commentId,
-      commenterId: params.commenterId,
-      scope: params.scope,
-      ...(params.mode && params.mode !== "apply" ? { mode: params.mode } : {}),
-      ...(params.excludeThreadRootCommentIds?.length
-        ? { excludeThreadRootCommentIds: params.excludeThreadRootCommentIds }
-        : {}),
-      threadAnchorCommentId: params.threadAnchorCommentId,
-      needsThreadRootResolution: params.needsThreadRootResolution,
-      replyTarget: params.replyTarget,
-      ...(params.ackTargets != null ? { ackTargets: params.ackTargets } : {}),
-    } satisfies TriageWorkPayload,
-    conflict: "slash_active",
-  });
-}
-
 type VerificationParams = {
   webhookEventId: string;
   ref: PrRef;
@@ -838,21 +782,6 @@ export async function countRecentAutoReplyVerifications(
   return Number(rows[0]?.cnt ?? 0);
 }
 
-export async function fetchActiveTriageWorkItem(
-  client: PoolClient,
-  resourceKey: string,
-  winnerId: string,
-): Promise<{ id: string; payload: TriageWorkPayload } | null> {
-  const { rows } = await client.query<{ id: string; payload: unknown }>(
-    `SELECT id, payload FROM agent_work_items
-      WHERE resource_key = $1 AND id = $2 AND type = 'triage' AND ${SLASH_ACTIVE_PREDICATE} LIMIT 1`,
-    [resourceKey, winnerId],
-  );
-  return rows[0]
-    ? { id: rows[0].id, payload: parseWorkItemPayload("triage", rows[0].payload) }
-    : null;
-}
-
 function sortDesc<T extends { id: string; created_at: Date | string }>(rows: readonly T[]): T[] {
   return [...rows].toSorted((a, b) => {
     const diff = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
@@ -862,7 +791,7 @@ function sortDesc<T extends { id: string; created_at: Date | string }>(rows: rea
 
 async function cancelActiveWork(
   client: PoolClient,
-  workType: "review" | "triage",
+  workType: "review",
   resourceKey: string,
   attribution: ReviewCancelAttribution,
 ) {
@@ -894,33 +823,4 @@ export async function cancelActiveReviews(
 ): Promise<readonly CancelledActiveReview[]> {
   const rows = await cancelActiveWork(client, "review", resourceKey, attribution);
   return rows.map((r) => ({ id: r.id, source: r.source, headSha: r.head_sha }));
-}
-
-export async function cancelActiveTriage(
-  client: PoolClient,
-  resourceKey: string,
-  attribution: ReviewCancelAttribution,
-  prNumber?: number,
-): Promise<readonly CancelledActiveTriage[]> {
-  const rows = await cancelActiveWork(client, "triage", resourceKey, attribution);
-  return rows.map((r) => {
-    const payload = parseWorkItemPayload("triage", r.payload);
-    const ackTargets: readonly AckTarget[] = payload.ackTargets?.length
-      ? payload.ackTargets
-      : prNumber == null
-        ? []
-        : [
-            { kind: "pr", prNumber },
-            payload.replyTarget.kind === "inlineReviewThread"
-              ? { kind: "reviewComment", commentId: payload.commentId }
-              : { kind: "issueComment", commentId: payload.commentId },
-          ];
-    return {
-      id: r.id,
-      source: r.source,
-      headSha: r.head_sha,
-      ackTargets,
-      replyTarget: payload.replyTarget,
-    };
-  });
 }

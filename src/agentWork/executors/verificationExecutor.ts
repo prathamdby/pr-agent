@@ -18,7 +18,7 @@ import {
   validateVerificationVerdicts,
   VerificationPayloadSchema,
   type VerificationPayload,
-} from "../../review/triageSchema.ts";
+} from "../../review/verificationSchema.ts";
 import { canonicalInputFingerprint, decodeCanonicalArtifact } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
 import { workOutputInputFingerprint } from "../saveThenPublish.ts";
@@ -89,7 +89,7 @@ import {
   VERIFICATION_PUBLISH_LENS,
 } from "../../settings/index.ts";
 import { throwIfExecutionAborted } from "../publishOnce.ts";
-import { listTriageEligibleInlineReviews } from "../publishRecordRepository.ts";
+import { listVerificationEligibleInlineReviews } from "../publishRecordRepository.ts";
 import { type DurableExecutionResult } from "../durableJob.ts";
 import { escalatedVerificationInventory, maxAttempts } from "../retryPolicy.ts";
 import { refreshReviewVerdictAfterVerification } from "../reviewVerdict.ts";
@@ -228,7 +228,7 @@ export function createVerificationWorkExecution({
       const headSha = env.headSha;
       const botIdentity = await getBotIdentity();
 
-      const eligibleReviews = await listTriageEligibleInlineReviews(pool, item.resourceKey);
+      const eligibleReviews = await listVerificationEligibleInlineReviews(pool, item.resourceKey);
       const discussion = await loadPullRequestDiscussion(prSurface);
       const resolutionResult = discussion.reviewThreads;
       const findingInventory = await loadFindingInventoryFromThreads(prSurface, {

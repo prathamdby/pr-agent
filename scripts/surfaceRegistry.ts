@@ -30,7 +30,6 @@ import {
   DEFAULT_FEATURE_REVIEW_CADENCE,
   DEFAULT_FEATURE_REVIEW_LABELS,
   DEFAULT_FEATURE_TITLE_REWRITE,
-  DEFAULT_FEATURE_TRIAGE,
   DEFAULT_FEATURE_VERIFICATION,
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_LOG_LEVEL,
@@ -68,7 +67,6 @@ import {
   DEFAULT_ROLE,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
   DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
-  DEFAULT_TRIAGE_CONCURRENCY,
   DEFAULT_VERIFICATION_CONCURRENCY,
   DEFAULT_WEBHOOK_EVENTS_RETENTION_SECONDS,
   DESCRIBE_FEATURE_MODES,
@@ -85,7 +83,6 @@ import {
   REVIEW_LABELS_MODES,
   REVIEW_QUEUE,
   ROLE_VALUES,
-  TRIAGE_QUEUE,
   VERIFICATION_FEATURE_MODES,
   VERIFICATION_QUEUE,
 } from "../src/settings/index.ts";
@@ -157,7 +154,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     notes: "`web` or `worker`",
     exampleComments: [
       "web: /health + /ready + /webhooks (enqueue only).",
-      "worker: ack, ci-projection, review, ask, description, triage, verification,",
+      "worker: ack, ci-projection, review, ask, description, verification,",
       "retention.",
       "Primary local start is docker-compose.dev.yml (includes a Cloudflare quick tunnel).",
       "See README Local development.",
@@ -212,7 +209,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     exampleComments: [
       "Describe and verification: off = disabled entirely,",
       "manual = slash command only, auto = slash command + automatic trigger.",
-      "FEATURE_ASK and FEATURE_TRIAGE accept only off | manual. auto crashes startup.",
+      "FEATURE_ASK accepts only off | manual. auto crashes startup.",
       "FEATURE_REVIEW accepts manual | auto | approval. off crashes startup.",
       "approval reviews trusted PRs on open; untrusted forks wait for maintainer approval.",
       "Trusted fork associations: OWNER, MEMBER, and COLLABORATOR.",
@@ -253,13 +250,6 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     allowedValues: COMMAND_FEATURE_MODES,
     notes: "",
   },
-  FEATURE_TRIAGE: {
-    label: "Triage",
-    docSection: "features",
-    defaultSpec: { kind: "value", value: DEFAULT_FEATURE_TRIAGE },
-    allowedValues: COMMAND_FEATURE_MODES,
-    notes: "",
-  },
   FEATURE_REVIEW_LABELS: {
     label: "Review labels",
     docSection: "features",
@@ -286,7 +276,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     docSection: "required",
     defaultSpec: { kind: "value", value: DEFAULT_PI_PROVIDER },
     notes:
-      "Primary model provider for Specialist, Ask, Description, Triage, Verification, and CI-summary sessions (built-in slug or `models.json` key)",
+      "Primary model provider for Specialist, Ask, Description, Verification, and CI-summary sessions (built-in slug or `models.json` key)",
   },
   PI_MODEL: {
     label: "General LLM model",
@@ -336,7 +326,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     defaultSpec: { kind: "value", value: DEFAULT_PI_THINKING_CEILING },
     allowedValues: PI_THINKING_CEILINGS,
     notes:
-      "Max thinking level for phase-aware thinking (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`). Recon, specialist, judgment, ask, and triage turns ask for `medium`; other phases ask for `low`. On `anthropic-messages`, one review orchestrator session holds the highest level of its phases, because a mid-session effort change rewrites the prompt cache",
+      "Max thinking level for phase-aware thinking (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`). Recon, specialist, judgment, and ask turns ask for `medium`; other phases ask for `low`. On `anthropic-messages`, one review orchestrator session holds the highest level of its phases, because a mid-session effort change rewrites the prompt cache",
     exampleComments: ["Max thinking level for phase-aware thinking"],
   },
   PI_PROVIDER_RETRY_MAX: {
@@ -561,12 +551,6 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     docSection: "tuning",
     defaultSpec: { kind: "value", value: DEFAULT_DESCRIPTION_CONCURRENCY },
     notes: "pg-boss description queue workers",
-  },
-  TRIAGE_CONCURRENCY: {
-    label: "Triage concurrency",
-    docSection: "tuning",
-    defaultSpec: { kind: "value", value: DEFAULT_TRIAGE_CONCURRENCY },
-    notes: "pg-boss triage queue workers",
   },
   VERIFICATION_CONCURRENCY: {
     label: "Verification concurrency",
@@ -795,11 +779,6 @@ export const FEATURE_SURFACES: Readonly<Record<FeatureEnvKey, FeatureSurfaceSpec
     spendsTokens: "yes",
     summary: "`/ask` and a mention of the App bot.",
   },
-  FEATURE_TRIAGE: {
-    spendsTokens: "yes",
-    summary:
-      "`/triage` applies a fix. `/triage preview` then `/triage all` applies the stored preview. The preview is required before the bulk apply.",
-  },
   FEATURE_REVIEW_LABELS: {
     spendsTokens: "no",
     summary:
@@ -823,7 +802,6 @@ export const CONFIGURATION_FEATURE_ORDER: readonly FeatureEnvKey[] = [
   ENV.FEATURE_DESCRIBE,
   ENV.FEATURE_VERIFICATION,
   ENV.FEATURE_ASK,
-  ENV.FEATURE_TRIAGE,
   ENV.FEATURE_REVIEW_LABELS,
   ENV.FEATURE_COMMIT_STATUS,
   ENV.FEATURE_TITLE_REWRITE,
@@ -874,7 +852,6 @@ export const CONFIGURATION_TUNING_ORDER: readonly EnvKey[] = [
   ENV.ASK_PROVIDER_BUDGET_WINDOW_SECONDS,
   ENV.ASK_PROVIDER_RESERVATION_TOKENS,
   ENV.DESCRIPTION_CONCURRENCY,
-  ENV.TRIAGE_CONCURRENCY,
   ENV.VERIFICATION_CONCURRENCY,
   ENV.ACK_CONCURRENCY,
   ENV.INSTALLATION_GROUP_CONCURRENCY,
@@ -923,7 +900,6 @@ export const ENV_EXAMPLE_SECTIONS: readonly EnvExampleSection[] = [
       ENV.FEATURE_DESCRIBE,
       ENV.FEATURE_VERIFICATION,
       ENV.FEATURE_ASK,
-      ENV.FEATURE_TRIAGE,
       ENV.FEATURE_REVIEW_LABELS,
       ENV.FEATURE_COMMIT_STATUS,
       ENV.FEATURE_TITLE_REWRITE,
@@ -983,7 +959,6 @@ export const ENV_EXAMPLE_SECTIONS: readonly EnvExampleSection[] = [
       ENV.ASK_PROVIDER_BUDGET_WINDOW_SECONDS,
       ENV.ASK_PROVIDER_RESERVATION_TOKENS,
       ENV.DESCRIPTION_CONCURRENCY,
-      ENV.TRIAGE_CONCURRENCY,
       ENV.VERIFICATION_CONCURRENCY,
       ENV.ACK_CONCURRENCY,
       ENV.SLASH_ALLOWED_ASSOCIATIONS,
@@ -1081,7 +1056,6 @@ export const SITE_QUEUE_NAMES = [
   REVIEW_QUEUE,
   ASK_QUEUE,
   DESCRIPTION_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   RETENTION_QUEUE,
 ].map((queue) => queue.replace(/^agent-work-/, ""));

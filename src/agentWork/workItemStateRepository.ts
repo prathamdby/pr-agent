@@ -13,7 +13,6 @@ import {
   normalizeReviewLens,
   REVIEW_QUEUE,
   STALE_QUEUED_WORK_GRACE_SECONDS,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   type AnyReviewLens,
 } from "../settings/index.ts";
@@ -28,7 +27,6 @@ import {
   type ReviewWorkPayload,
   type StaleHeadReplacement,
   type StaleHeadReplacementState,
-  type TriageWorkPayload,
   type VerificationWorkPayload,
   type WorkStatus,
   type WorkType,
@@ -46,7 +44,7 @@ type AgentWorkRow = {
   pr_number: number;
   installation_id: string;
   head_sha: string;
-  review_lens: AnyReviewLens | "description" | "ask" | "triage" | "verification" | null;
+  review_lens: AnyReviewLens | "description" | "ask" | "verification" | null;
   resource_key: string;
   attempt_count: number;
   payload: unknown;
@@ -109,17 +107,6 @@ function mapWorkItemCore(row: Omit<AgentWorkRow, "payload">): AgentWorkItemCore 
         ...base,
         type: "description",
         source: row.source,
-        reviewLens: null,
-      };
-    }
-    case "triage": {
-      if (row.source !== "slash") {
-        invalidWorkItemRow(row, `expected source "slash", got "${row.source}"`);
-      }
-      return {
-        ...base,
-        type: "triage",
-        source: "slash",
         reviewLens: null,
       };
     }
@@ -504,7 +491,7 @@ async function markOrphanedWorkFailed(
         client,
         `SELECT resource_key, type FROM agent_work_items
           WHERE id = $1
-            AND type IN ('review', 'description', 'triage', 'verification', 'ask')
+            AND type IN ('review', 'description', 'verification', 'ask')
             AND status = $2 AND cancel_requested_at IS NULL`,
         [id, status],
       );
@@ -569,7 +556,7 @@ export async function markLostRunningWorkFailed(
     "running",
     "worker_lost",
     (bind) =>
-      `AND w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+      `AND w.type IN ('review', 'description', 'verification', 'ask')
             AND w.started_at IS NOT NULL
             AND w.started_at < statement_timestamp() - (${bind(minAgeSeconds)} * interval '1 second')
             ${lostRunningWorkLivenessSql("statement_timestamp()")}`,
@@ -583,7 +570,7 @@ export async function markStaleQueuedWorkFailed(pool: Pool, id: string): Promise
     "queued",
     "queue_delivery_lost",
     (bind, type) =>
-      `AND w.type IN ('review', 'description', 'triage', 'verification', 'ask')
+      `AND w.type IN ('review', 'description', 'verification', 'ask')
             AND w.created_at < statement_timestamp() - (${bind(STALE_QUEUED_WORK_GRACE_SECONDS)} * interval '1 second')
             ${type === "ask" ? liveQueueJobSql() : staleQueuedWorkLivenessSql("statement_timestamp()")}`,
   );
@@ -740,7 +727,6 @@ export function liveQueueJobSql(): string {
              WHERE j.name = CASE w.type
                WHEN 'review' THEN '${REVIEW_QUEUE}'
                WHEN 'description' THEN '${DESCRIPTION_QUEUE}'
-               WHEN 'triage' THEN '${TRIAGE_QUEUE}'
                WHEN 'verification' THEN '${VERIFICATION_QUEUE}'
                WHEN 'ask' THEN '${ASK_QUEUE}'
              END
@@ -1100,36 +1086,6 @@ const DescriptionWorkPayloadSchema = v.looseObject({
   ackTargets: v.optional(v.array(AckTargetSchema)),
 });
 
-const TriageWorkPayloadFieldsSchema = v.looseObject({
-  source: v.literal("slash"),
-  repositorySizeKb: v.optional(v.number()),
-  commenterId: v.optional(v.pipe(v.number(), v.integer())),
-  commentId: positiveInt(),
-  scope: v.picklist(["all", "thread"]),
-  mode: v.optional(v.picklist(["apply", "preview", "bulk"])),
-  excludeThreadRootCommentIds: v.optional(v.array(positiveInt())),
-  threadAnchorCommentId: v.optional(positiveInt()),
-  needsThreadRootResolution: v.optional(v.boolean()),
-  replyTarget: ReplyTargetSchema,
-  publishDegraded: v.optional(v.boolean()),
-  ackTargets: v.optional(v.array(AckTargetSchema)),
-  cancelAttribution: v.optional(
-    v.variant("kind", [
-      v.object({ kind: v.literal("user"), login: v.pipe(v.string(), v.minLength(1)) }),
-      v.object({ kind: v.literal("merged") }),
-      v.object({ kind: v.literal("closed") }),
-    ]),
-  ),
-});
-
-const TriageWorkPayloadSchema = v.pipe(
-  TriageWorkPayloadFieldsSchema,
-  v.transform((input) => ({
-    ...input,
-    mode: input.mode ?? "apply",
-  })),
-);
-
 const VerificationTriggerKindSchema = v.picklist([
   "push",
   "thread_reply",
@@ -1183,26 +1139,15 @@ function parseWithSchema<T>(
 export function parseWorkItemPayload(type: "review", raw: unknown): ReviewWorkPayload;
 export function parseWorkItemPayload(type: "ask", raw: unknown): AskWorkPayload;
 export function parseWorkItemPayload(type: "description", raw: unknown): DescriptionWorkPayload;
-export function parseWorkItemPayload(type: "triage", raw: unknown): TriageWorkPayload;
 export function parseWorkItemPayload(type: "verification", raw: unknown): VerificationWorkPayload;
 export function parseWorkItemPayload(
   type: WorkType,
   raw: unknown,
-):
-  | ReviewWorkPayload
-  | AskWorkPayload
-  | DescriptionWorkPayload
-  | TriageWorkPayload
-  | VerificationWorkPayload;
+): ReviewWorkPayload | AskWorkPayload | DescriptionWorkPayload | VerificationWorkPayload;
 export function parseWorkItemPayload(
   type: WorkType,
   raw: unknown,
-):
-  | ReviewWorkPayload
-  | AskWorkPayload
-  | DescriptionWorkPayload
-  | TriageWorkPayload
-  | VerificationWorkPayload {
+): ReviewWorkPayload | AskWorkPayload | DescriptionWorkPayload | VerificationWorkPayload {
   switch (type) {
     case "review":
       return parseWithSchema(type, ReviewWorkPayloadSchema, raw);
@@ -1210,8 +1155,6 @@ export function parseWorkItemPayload(
       return parseWithSchema(type, AskWorkPayloadSchema, raw);
     case "description":
       return parseWithSchema(type, DescriptionWorkPayloadSchema, raw);
-    case "triage":
-      return parseWithSchema(type, TriageWorkPayloadSchema, raw);
     case "verification":
       return parseWithSchema(type, VerificationWorkPayloadSchema, raw);
     default: {
@@ -1245,11 +1188,6 @@ export function attachWorkItemPayload(core: AgentWorkItemCore, raw: unknown): Ag
       return {
         ...core,
         payload: parseWorkItemPayload("description", raw),
-      };
-    case "triage":
-      return {
-        ...core,
-        payload: parseWorkItemPayload("triage", raw),
       };
     case "verification":
       return {

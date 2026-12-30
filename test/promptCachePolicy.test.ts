@@ -23,7 +23,6 @@ const ROLES: readonly AgentSessionRole[] = [
   "specialist",
   "ask",
   "description",
-  "triage",
   "verification",
   "ci_summary",
 ];

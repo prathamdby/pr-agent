@@ -405,7 +405,7 @@ function checkAnchors() {
     "export async function refreshReviewVerdictAfterVerification",
   );
   requireOrder("refreshReviewVerdictAfterVerification", refreshVerdict, [
-    'params.cfg.features.review === "manual" || params.cfg.features.reviewCadence === "once"',
+    "getLatestReviewVerdictState(pool, resourceKey, params.headSha)",
     'if (conclusion === "success" && latestReview.outcome === "incomplete")',
   ]);
 

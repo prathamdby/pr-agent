@@ -51,7 +51,7 @@ describe("settings inventory", () => {
     expect(envValues).not.toContain("TRACES_RETENTION_SECONDS");
     expect(envValues).not.toContain("TRACES_BUFFER_MAX_SPANS");
     expect(envValues).not.toContain("CONTEXT7_API_KEY");
-    expect(envValues.length).toBe(72);
+    expect(envValues.length).toBe(70);
     expect(envValues).toContain("REVIEW_TESTS_EVIDENCE");
     expect(envValues).toContain("REVIEW_CHECK_FAIL_SEVERITY");
   });
@@ -59,7 +59,7 @@ describe("settings inventory", () => {
   it("docs/features.md documents every FEATURE_* key", () => {
     const featuresDoc = fs.readFileSync(path.join(process.cwd(), "docs", "features.md"), "utf8");
     const featureKeys = Object.values(ENV).filter((key) => key.startsWith("FEATURE_"));
-    expect(featureKeys.length).toBe(9);
+    expect(featureKeys.length).toBe(8);
     for (const key of featureKeys) {
       expect(featuresDoc.includes(key), `missing ${key} in docs/features.md`).toBe(true);
     }

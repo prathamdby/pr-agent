@@ -6,7 +6,7 @@ import { sanitizeTelemetryString } from "../security/redact.ts";
 import { MAX_LOG_MESSAGE_LEN } from "../settings/index.ts";
 import { captureEvent } from "./index.ts";
 
-export type TelemetryWorkType = "review" | "ask" | "description" | "triage" | "verification";
+export type TelemetryWorkType = "review" | "ask" | "description" | "verification";
 export type WorkCompletedOutcome =
   | "published"
   | "degraded"
@@ -88,10 +88,6 @@ export type WorkCompletion =
       | PublishedCompletion
       | DurableDegradedCompletion
       | { readonly outcome: "superseded" }
-    ))
-  | ({ readonly kind: "triage"; readonly scope: "all" | "thread" } & (
-      | PublishedCompletion
-      | DurableDegradedCompletion
     ))
   | ({
       readonly kind: "verification";
@@ -233,8 +229,6 @@ function completionProps(c: WorkCompletion) {
       return { reply_target_kind: c.replyTargetKind };
     case "description":
       return { source: c.source };
-    case "triage":
-      return { scope: c.scope };
     case "verification":
       return definedProps({
         inventory_narrowed: c.inventoryNarrowed,

@@ -65,7 +65,7 @@ describe("workspace path containment", () => {
     await symlink(join(outside, "secret.env"), join(root, "docs/escape.ts"));
     await symlink("../package.json", join(root, "docs/control.ts"));
 
-    for (const kind of ["verification", "triage"] as const) {
+    for (const kind of ["verification"] as const) {
       const policy = createPathPolicy(root, { kind });
       expect(policy.allows("src/safe.ts")).toBe(true);
       expect(policy.allows("package.json")).toBe(false);
@@ -145,12 +145,6 @@ describe("workspace path containment", () => {
     await expect(policy.resolveRead("docs/wf-link.yml")).rejects.toMatchObject({
       code: "pr_workspace.symlink_escape",
     });
-
-    const triage = createPathPolicy(root, { kind: "triage" });
-    expect(triage.allows(".github/workflows/ci.yml")).toBe(false);
-    expect(triage.allows("Dockerfile")).toBe(false);
-    await expect(triage.allowsSearch(".github/workflows/ci.yml")).resolves.toBe(false);
-    await expect(triage.allowsSearch("Dockerfile")).resolves.toBe(false);
   });
 
   it("readRepositorySource reads contained files and returns null for missing files", async () => {

@@ -63,7 +63,6 @@ export const ESSENTIAL_GITHUB_TOOL_NAMES: ReadonlySet<string> = new Set([
   "publish_summary",
   "submit_specialist_brief",
   "submitVerification",
-  "submitTriage",
   "submitDescription",
 ]);
 

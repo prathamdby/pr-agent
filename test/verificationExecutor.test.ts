@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
   publishVerificationFailure: vi.fn(),
   clearVerificationFailureSignal: vi.fn(),
   loadRepoPolicy: vi.fn(),
-  listTriageEligibleInlineReviews: vi.fn(),
+  listVerificationEligibleInlineReviews: vi.fn(),
   getLatestReviewVerdictState: vi.fn(),
   shouldSkipWork: vi.fn(),
   getActiveReviewWorkItem: vi.fn(),
@@ -74,7 +74,7 @@ vi.mock("../src/agentWork/prActorLease.ts", async (importOriginal) => {
 
 vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/agentWork/publishRecordRepository.ts")>()),
-  listTriageEligibleInlineReviews: mocks.listTriageEligibleInlineReviews,
+  listVerificationEligibleInlineReviews: mocks.listVerificationEligibleInlineReviews,
   getLatestReviewVerdictState: mocks.getLatestReviewVerdictState,
 }));
 
@@ -407,7 +407,7 @@ describe("verification work definition", () => {
     });
     mocks.clearVerificationFailureSignal.mockResolvedValue(undefined);
     mocks.loadRepoPolicy.mockResolvedValue({ kind: "absent" });
-    mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map());
+    mocks.listVerificationEligibleInlineReviews.mockResolvedValue(new Map());
     mocks.getLatestReviewVerdictState.mockResolvedValue({
       checkRunIdForHead: null,
       outcome: "complete_published",
@@ -859,7 +859,7 @@ describe("verification work definition", () => {
         updatedAt: comment.updatedAt ?? metadataAt,
       })),
     );
-    mocks.listTriageEligibleInlineReviews.mockResolvedValue(new Map([[10001, "review"]]));
+    mocks.listVerificationEligibleInlineReviews.mockResolvedValue(new Map([[10001, "review"]]));
     let priorListCalls: string[] = [];
     mocks.runVerification.mockImplementationOnce(async () => {
       priorListCalls = controls.events
@@ -1863,13 +1863,11 @@ describe("verification work definition", () => {
     );
   });
 
-  it("carries once-cadence verdict with SHA suffix and stays fail-closed under every_push", async () => {
-    const carriedSha = "b".repeat(40);
+  it("does not carry once-cadence verdict across heads and stays fail-closed for unreviewed commits", async () => {
     const controls = durablePrSurfaceControls();
     mocks.getLatestReviewVerdictState.mockResolvedValue({
       checkRunIdForHead: null,
-      outcome: "complete_published",
-      carriedFromHeadSha: carriedSha,
+      outcome: "incomplete",
     });
 
     await runExecution();
@@ -1878,16 +1876,8 @@ describe("verification work definition", () => {
       pool,
       expect.any(String),
       "a".repeat(40),
-      { allowCrossHeadCarry: true },
     );
-    expect(controls.events).toContainEqual(
-      expect.objectContaining({
-        kind: "startReviewCheck",
-        headSha: "a".repeat(40),
-        summary: expect.stringContaining(carriedSha.slice(0, 7)),
-      }),
-    );
-    expect(controls.events).toContainEqual(
+    expect(controls.events).not.toContainEqual(
       expect.objectContaining({ kind: "finishReviewCheck", conclusion: "success" }),
     );
   });

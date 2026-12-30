@@ -48,7 +48,6 @@ import {
   DESCRIPTION_QUEUE,
   REVIEW_QUEUE,
   STALE_QUEUED_WORK_GRACE_SECONDS,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
 } from "../../src/settings/index.ts";
 import type { QueueConfig } from "../../src/agentWork/types.ts";
@@ -154,7 +153,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
   }
 
   async function insertAgedQueuedWork(options?: {
-    readonly type?: "review" | "description" | "triage" | "verification" | "ask";
+    readonly type?: "review" | "description" | "verification" | "ask";
     readonly ageSeconds?: number;
     readonly now?: Date;
     readonly installationId?: number;
@@ -167,7 +166,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     const ageSeconds = options?.ageSeconds ?? STALE_QUEUED_WORK_GRACE_SECONDS + 60;
     const now = options?.now ?? new Date();
     const resourceKey = `${OWNER}/r#${id.slice(0, 8)}`;
-    const source = type === "triage" || type === "ask" ? "slash" : "auto";
+    const source = type === "ask" ? "slash" : "auto";
     await pool.query(
       `INSERT INTO agent_work_items (
          id, type, source, status, owner, repo, pr_number, installation_id,
@@ -582,7 +581,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     expect(await outstandingAskCount()).toBe(1);
   });
 
-  it.each(["review", "description", "triage", "verification"] as const)(
+  it.each(["review", "description", "verification"] as const)(
     "fails a truly stale queued %s item",
     async (workType) => {
       const cfg = makeTestConfig({
@@ -637,7 +636,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
   );
 
   it.each([
-    ...(["review", "description", "triage", "verification"] as const).flatMap((workType) =>
+    ...(["review", "description", "verification"] as const).flatMap((workType) =>
       (["renewal", "job insert"] as const).map((revival) => ({ workType, revival })),
     ),
     { workType: "ask" as const, revival: "job insert" as const },
@@ -652,7 +651,6 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       const queue = {
         review: REVIEW_QUEUE,
         description: DESCRIPTION_QUEUE,
-        triage: TRIAGE_QUEUE,
         verification: VERIFICATION_QUEUE,
         ask: ASK_QUEUE,
       }[workType];
@@ -822,7 +820,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
   );
 
   it.each(
-    (["review", "description", "triage", "verification"] as const).flatMap((workType) =>
+    (["review", "description", "verification"] as const).flatMap((workType) =>
       (["renewal", "job update", "job insert"] as const).map((revival) => ({
         workType,
         revival,
@@ -838,12 +836,11 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       `UPDATE agent_work_items
           SET type = $2, source = $3, status = 'running', started_at = created_at
         WHERE id = $1`,
-      [id, workType, workType === "triage" ? "slash" : "auto"],
+      [id, workType, "auto"],
     );
     const queue = {
       review: REVIEW_QUEUE,
       description: DESCRIPTION_QUEUE,
-      triage: TRIAGE_QUEUE,
       verification: VERIFICATION_QUEUE,
     }[workType];
     let epoch: number | null = null;
@@ -1752,7 +1749,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
   );
 
   it.each(
-    (["review", "description", "triage", "verification"] as const).flatMap((workType) =>
+    (["review", "description", "verification"] as const).flatMap((workType) =>
       (["renewal", "job revival"] as const).map((revival) => ({ workType, revival })),
     ),
   )("terminal UPDATE survives $revival for $workType", async ({ workType, revival }) => {
@@ -1763,7 +1760,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       `UPDATE agent_work_items
           SET type = $2, source = $3, status = 'running', started_at = created_at
         WHERE id = $1`,
-      [id, workType, workType === "triage" ? "slash" : "auto"],
+      [id, workType, "auto"],
     );
     const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
     const token = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
@@ -1837,7 +1834,6 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
             const queue = {
               review: REVIEW_QUEUE,
               description: DESCRIPTION_QUEUE,
-              triage: TRIAGE_QUEUE,
               verification: VERIFICATION_QUEUE,
             }[workType];
             await client.query(
@@ -1956,7 +1952,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
     },
   );
 
-  it.each(["review", "description", "triage", "verification", "ask"] as const)(
+  it.each(["review", "description", "verification", "ask"] as const)(
     "fails truly lost %s work and retries a failed review close",
     async (workType) => {
       const cfg = makeTestConfig({
@@ -1968,7 +1964,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
         `UPDATE agent_work_items
             SET type = $2, source = $3, status = 'running', started_at = created_at
           WHERE id = $1`,
-        [id, workType, workType === "triage" || workType === "ask" ? "slash" : "auto"],
+        [id, workType, workType === "ask" ? "slash" : "auto"],
       );
       const fake = createFakePrSurface({ owner: OWNER, repo: "r", prNumber: 1 });
       vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
@@ -1999,7 +1995,6 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
           {
             review: REVIEW_QUEUE,
             description: DESCRIPTION_QUEUE,
-            triage: TRIAGE_QUEUE,
             verification: VERIFICATION_QUEUE,
             ask: ASK_QUEUE,
           }[workType],
