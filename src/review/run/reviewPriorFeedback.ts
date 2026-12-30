@@ -15,7 +15,7 @@ import { formatPriorInlineFeedbackBlock } from "../../prompts/orchestratorPrompt
 import type { PrReview, PrSurface } from "../../github/prSurface.ts";
 import type { ListReviewThreadResolutionResult } from "../../github/reviewThreadResolution.ts";
 import type { FindingId } from "../findingMarker.ts";
-import { commentCarriesObjectionAnswer, isBotAuthor } from "../findingMarker.ts";
+import { commentCarriesObjectionAnswer, isBotAuthor, isFindingId } from "../findingMarker.ts";
 import {
   loadFindingInventory,
   unavailableFindingInventory,
@@ -309,7 +309,7 @@ export function assembleBotReviewThreads(
     params.maintainerDecisionAssociations ?? DEFAULT_MAINTAINER_DECISION_ASSOCIATION_SET;
   for (const group of groupCommentsByThreadRoot(comments)) {
     const root = group.root;
-    if (root.userId !== params.botUserId || root.path == null) continue;
+    if (!isBotAuthor(root, params.botUserId) || root.path == null) continue;
     if (root.pullRequestReviewId == null) continue;
     const lens = params.reviewLenses.get(root.pullRequestReviewId);
     if (!lens || !params.allowedLenses.has(lens)) continue;
@@ -369,7 +369,7 @@ export function selectFindingObjections(
   thread: Pick<AssembledBotReviewThread, "rootCommentId" | "comments">,
   params: {
     readonly botUserId: number;
-    readonly botLogin: string;
+    readonly botLogin?: string;
     readonly allowedAssociations: ReadonlySet<string>;
   },
 ): FindingObjection[] {
@@ -386,7 +386,7 @@ export function selectFindingObjections(
     if (!isStrictlyAfter(createdAt, anchor) && !isStrictlyAfter(updatedAt, anchor)) continue;
     const answered = thread.comments.some(
       (reply) =>
-        isBotAuthor(reply.authorLogin ?? null, params.botLogin) &&
+        isBotAuthor(reply, params.botUserId) &&
         commentCarriesObjectionAnswer(reply.body, comment.id, updatedAt),
     );
     if (answered) continue;
@@ -680,7 +680,11 @@ export async function fetchPriorInlineFeedback(
   const reviews = await prSurface.listPullRequestReviews();
   const reviewLenses = reviewLensesFromReviews(reviews, params.botUserId);
   if (reviewLenses.size === 0) return [];
-  const emptyContext = { renames: new Map<string, string>(), deletedPaths: new Set<string>() };
+  const emptyContext = {
+    renames: new Map<string, string>(),
+    deletedPaths: new Set<string>(),
+    botUserId: params.botUserId,
+  };
   const [listed, inventory] = await Promise.all([
     prSurface.listReviewComments(),
     loadFindingInventory(prSurface, emptyContext).catch(() =>
@@ -757,10 +761,50 @@ export async function fetchBotFindingThreads(
   };
 }
 
-export function hasAuthorizedMaintainerDecision(
-  thread: Pick<BotFindingThread, "authorizedReplies">,
+export type ParsedDismissCommand =
+  | { readonly kind: "in_thread" }
+  | { readonly kind: "targeted"; readonly findingId: FindingId };
+
+const DISMISS_COMMAND_LINE_RE = /^\/dismiss(?:\s+([^\s]+))?(?:\s+.*)?$/i;
+const FINDING_ID_CANDIDATE_RE = /^[fl]_/i;
+
+export function parseStructuredDismissCommand(body: string): ParsedDismissCommand | null {
+  let inFence = false;
+  for (const rawLine of body.replace(/\r\n/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || trimmed.length === 0 || trimmed.startsWith(">")) continue;
+    const match = DISMISS_COMMAND_LINE_RE.exec(trimmed);
+    if (!match) continue;
+    const arg = match[1];
+    if (arg != null && FINDING_ID_CANDIDATE_RE.test(arg)) {
+      if (!isFindingId(arg)) return null;
+      return { kind: "targeted", findingId: arg };
+    }
+    return { kind: "in_thread" };
+  }
+  return null;
+}
+
+export function matchesStructuredDismissCommand(
+  body: string,
+  threadFindingId?: FindingId,
 ): boolean {
-  return (thread.authorizedReplies?.length ?? 0) > 0;
+  const parsed = parseStructuredDismissCommand(body);
+  if (parsed == null) return false;
+  if (parsed.kind === "in_thread") return true;
+  if (threadFindingId == null) return true;
+  return parsed.findingId === threadFindingId;
+}
+
+export function hasAuthorizedMaintainerDecision(
+  thread: Pick<BotFindingThread, "authorizedReplies" | "findingId">,
+): boolean {
+  const replies = thread.authorizedReplies ?? [];
+  return replies.some((body) => matchesStructuredDismissCommand(body, thread.findingId));
 }
 
 export function isAuthorizedMaintainerDecision(params: {

@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import * as v from "valibot";
 import type { CheckoutCoverage } from "../prWorkspace/repositoryReader.ts";
-import { parseCommentableRightLineRanges } from "../prWorkspace/reviewDiffIndex.ts";
+import {
+  parseCommentableRightLineRanges,
+  type CachedPrDiffIndex,
+  type CommentableRightLineRanges,
+} from "../prWorkspace/reviewDiffIndex.ts";
 import { redactReviewText } from "./findingPipeline.ts";
 import type { ReviewFinding } from "./reviewSchema.ts";
 
@@ -150,14 +154,40 @@ export type EvidenceLedger = {
   noteOpened: (path: string) => void;
   hasOpened: (path: string) => boolean;
   openedPaths: () => readonly string[];
+  deliveredRangesForPath: (path: string) => readonly (readonly [number, number])[];
+  hasDeliveredRangeForPath: (path: string, requiredRanges?: CommentableRightLineRanges) => boolean;
   covers: (path: string, startLine: number, endLine: number) => boolean;
   snapshot: () => readonly EvidenceRead[];
 };
+
+function rangesIntersect(
+  delivered: readonly (readonly [number, number])[],
+  requiredRanges?: CommentableRightLineRanges,
+): boolean {
+  if (delivered.length === 0) return false;
+  if (requiredRanges == null || requiredRanges.length === 0) return true;
+  return requiredRanges.every(([hunkStart, hunkEnd]) =>
+    delivered.some(([readStart, readEnd]) => readStart <= hunkEnd && readEnd >= hunkStart),
+  );
+}
 
 export function createEvidenceLedger(headSha: string): EvidenceLedger {
   const reads: EvidenceRead[] = [];
   const readsByPath = new Map<string, EvidenceRead[]>();
   const opened = new Set<string>();
+
+  const deliveredRangesForPath = (path: string): readonly (readonly [number, number])[] => {
+    const bucket = readsByPath.get(normalizeEvidencePath(path));
+    if (!bucket) return [];
+    const ranges: [number, number][] = [];
+    for (const read of bucket) {
+      if (read.headSha !== headSha) continue;
+      if (read.startLine == null || read.endLine == null) continue;
+      if (read.startLine <= 0 || read.endLine < read.startLine) continue;
+      ranges.push([read.startLine, read.endLine]);
+    }
+    return ranges;
+  };
 
   return {
     headSha,
@@ -183,6 +213,10 @@ export function createEvidenceLedger(headSha: string): EvidenceLedger {
     openedPaths() {
       return [...opened].toSorted();
     },
+    deliveredRangesForPath,
+    hasDeliveredRangeForPath(path, requiredRanges) {
+      return rangesIntersect(deliveredRangesForPath(path), requiredRanges);
+    },
     covers(path, startLine, endLine) {
       const bucket = readsByPath.get(normalizeEvidencePath(path));
       if (!bucket) return false;
@@ -203,13 +237,27 @@ export function unreadChangedPaths(params: {
   readonly ledgers: readonly EvidenceLedger[];
   readonly changedFiles: readonly { readonly path: string; readonly status: string }[];
   readonly isPathInCheckout: (path: string) => boolean;
+  readonly diffIndex?: CachedPrDiffIndex;
 }): readonly string[] {
   const unread: string[] = [];
   for (const file of params.changedFiles) {
     if (file.status === "deleted") continue;
     const path = normalizeEvidencePath(file.path);
     if (!params.isPathInCheckout(path)) continue;
-    if (params.ledgers.some((ledger) => ledger.hasOpened(path))) continue;
+    const diffEntry = params.diffIndex?.files.get(path) ?? params.diffIndex?.files.get(file.path);
+    const requiredRanges =
+      diffEntry != null &&
+      !diffEntry.patchOmitted &&
+      diffEntry.commentableRightLineRanges.length > 0
+        ? diffEntry.commentableRightLineRanges
+        : undefined;
+    const combinedDelivered: [number, number][] = [];
+    for (const ledger of params.ledgers) {
+      for (const range of ledger.deliveredRangesForPath(path)) {
+        combinedDelivered.push([range[0], range[1]]);
+      }
+    }
+    if (rangesIntersect(combinedDelivered, requiredRanges)) continue;
     unread.push(path);
   }
   return unread;
@@ -331,7 +379,7 @@ export type EvidenceRejectedFinding<T extends EvidenceAnchor = ReviewFinding> = 
 export function assertFindingsHaveEvidence<T extends EvidenceAnchor>(
   findings: readonly T[],
   ledger: EvidenceLedger,
-  _headSha: string,
+  headSha: string,
   opts?: {
     readonly checkoutCoverage?: CheckoutCoverage;
     readonly isPathInCheckout?: (path: string) => boolean;
@@ -339,10 +387,18 @@ export function assertFindingsHaveEvidence<T extends EvidenceAnchor>(
 ): { accepted: T[]; rejected: EvidenceRejectedFinding<T>[] } {
   const accepted: T[] = [];
   const rejected: EvidenceRejectedFinding<T>[] = [];
+  const headMatches = ledger.headSha === headSha;
 
   for (const finding of findings) {
-    if (ledger.covers(finding.file, finding.startLine, finding.endLine)) {
+    if (headMatches && ledger.covers(finding.file, finding.startLine, finding.endLine)) {
       accepted.push(finding);
+      continue;
+    }
+    if (!headMatches) {
+      rejected.push({
+        finding,
+        reasonCode: "head_sha_mismatch",
+      });
       continue;
     }
     const path = normalizeEvidencePath(finding.file);

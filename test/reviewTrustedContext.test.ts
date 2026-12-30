@@ -163,6 +163,7 @@ describe("fetchPriorInlineFeedbackBlockForReview", () => {
         pullRequestReviewId: 100,
         userId: 99,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
         body: "**P1** · **Missing await**",
       },
       {

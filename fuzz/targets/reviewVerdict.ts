@@ -101,7 +101,7 @@ export const reviewVerdictTarget: FuzzTarget = {
     "Fuzzes closeOutcomeForCoverage, ownVerdictSurfaces, githubReviewEventFromCloseOutcome, and summary metadata roundtrips against review_verdict.spock",
   async run(options: PropertyOptions) {
     await property(
-      gen.constantFrom("Full" as const, "Partial" as const),
+      gen.constantFrom("Full" as const, "Partial" as const, "None" as const),
       gen.constantFrom(
         "NoCheck" as const,
         "CheckSuccess" as const,
@@ -130,9 +130,13 @@ export const reviewVerdictTarget: FuzzTarget = {
           actionName = "close_crashed";
         } else {
           const coverageArg =
-            cov === "Partial"
-              ? ({ kind: "partial", note: "Partial coverage." } as const)
-              : undefined;
+            cov === "Full"
+              ? ({ kind: "full" } as const)
+              : cov === "Partial"
+                ? ({ kind: "partial", note: "Partial coverage." } as const)
+                : blockingCount % 2 === 0
+                  ? undefined
+                  : ({ kind: "none", failed: ["correctness"] } as const);
           const checkArg =
             chk === "NoCheck"
               ? undefined

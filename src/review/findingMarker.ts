@@ -36,7 +36,16 @@ export type FindingReceipt =
   | { readonly kind: "duplicate"; readonly id: FindingId; readonly canonical: FindingId }
   | { readonly kind: "fixed" | "dismissed"; readonly id: FindingId };
 
-type OwnedComment = { readonly body: string; readonly authorLogin: string | null };
+export type VerifiedBotAuthor = {
+  readonly authorType?: string | null;
+  readonly authorUserId?: number | null;
+  readonly userId?: number | null;
+};
+
+export type OwnedComment = VerifiedBotAuthor & {
+  readonly body: string;
+  readonly authorLogin?: string | null;
+};
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ID_BODY_CHARS = 26;
@@ -91,15 +100,21 @@ function isFindingSeverity(value: string): value is FindingSeverity {
   return value === "P0" || value === "P1" || value === "P2" || value === "P3";
 }
 
-function normalizedLogin(login: string): string {
-  return login
-    .trim()
-    .toLowerCase()
-    .replace(/\[bot\]$/, "");
-}
-
-export function isBotAuthor(authorLogin: string | null, botLogin: string): boolean {
-  return authorLogin != null && normalizedLogin(authorLogin) === normalizedLogin(botLogin);
+export function isBotAuthor(
+  author: VerifiedBotAuthor | null | undefined,
+  botUserId: number | null | undefined,
+): boolean {
+  if (author == null) return false;
+  if (typeof botUserId !== "number" || !Number.isSafeInteger(botUserId) || botUserId <= 0) {
+    return false;
+  }
+  if (author.authorType !== "Bot") return false;
+  const numericUserId = author.authorUserId ?? author.userId;
+  return (
+    typeof numericUserId === "number" &&
+    Number.isSafeInteger(numericUserId) &&
+    numericUserId === botUserId
+  );
 }
 
 const OBJECTION_ANSWER_MARKER = /<!--\s*pr-agent:objection-answer\b[\s\S]*?-->/gi;
@@ -143,9 +158,9 @@ function parseMarkerFields(
 
 export function parseOwnedFindingMarker(
   comment: OwnedComment & { readonly isRoot: boolean },
-  botLogin: string,
+  botUserId: number,
 ): FindingMarker | null {
-  if (!comment.isRoot || !isBotAuthor(comment.authorLogin, botLogin)) return null;
+  if (!comment.isRoot || !isBotAuthor(comment, botUserId)) return null;
   const matches = [...comment.body.matchAll(FINDING_MARKER_RE)];
   const [match] = matches;
   if (matches.length !== 1 || match == null) return null;
@@ -173,8 +188,11 @@ function parseRowLine(value: string): number | null | undefined {
   return Number(value);
 }
 
-export function parseOwnedFindingRows(comment: OwnedComment, botLogin: string): FindingRowMarker[] {
-  if (!isBotAuthor(comment.authorLogin, botLogin)) return [];
+export function parseOwnedFindingRows(
+  comment: OwnedComment,
+  botUserId: number,
+): FindingRowMarker[] {
+  if (!isBotAuthor(comment, botUserId)) return [];
   return [...comment.body.matchAll(FINDING_ROW_RE)].flatMap((match) => {
     const [, version, rawId, rawLens, rawSeverity, rawPath, rawLine, rawTitle, rawReopens] = match;
     if (
@@ -205,10 +223,10 @@ export function renderReceipt(receipt: FindingReceipt): string {
 
 export function parseOwnedReceipts(
   comments: readonly OwnedComment[],
-  botLogin: string,
+  botUserId: number,
 ): FindingReceipt[] {
   return comments.flatMap((comment) => {
-    if (!isBotAuthor(comment.authorLogin, botLogin)) return [];
+    if (!isBotAuthor(comment, botUserId)) return [];
     return [...comment.body.matchAll(RECEIPT_RE)].flatMap((match): FindingReceipt[] => {
       const [, version, kind, rawId, rawCanonical] = match;
       if (version !== MARKER_VERSION || rawId == null || !isFindingId(rawId)) return [];
@@ -232,41 +250,35 @@ type ReceiptTarget = {
 
 function hasPostedReceipt(
   comments: readonly ReviewThreadSnapshotComment[],
-  botLogin: string,
+  botUserId: number,
   target: ReceiptTarget,
 ): boolean {
-  return parseOwnedReceipts(comments, botLogin).some(
+  return parseOwnedReceipts(comments, botUserId).some(
     (receipt) => receipt.kind === target.kind && receipt.id === target.findingId,
   );
 }
 
 export async function unpostedResolutionReceipt(
-  surface: Pick<PrSurface, "getBotLogin" | "getReviewThread">,
-  params: ReceiptTarget & { readonly ownCommentId?: number },
+  surface: Pick<PrSurface, "getReviewThread">,
+  params: ReceiptTarget & { readonly botUserId: number; readonly ownCommentId?: number },
 ): Promise<string | null> {
-  const [botLogin, thread] = await Promise.all([
-    surface.getBotLogin(),
-    surface.getReviewThread(params.threadNodeId),
-  ]);
+  const thread = await surface.getReviewThread(params.threadNodeId);
   const others = (thread?.comments ?? []).filter(
     (comment) => comment.databaseId !== params.ownCommentId,
   );
-  return hasPostedReceipt(others, botLogin, params)
+  return hasPostedReceipt(others, params.botUserId, params)
     ? null
     : `\n\n${renderReceipt({ kind: params.kind, id: params.findingId })}`;
 }
 
 export async function appendRootResolutionReceipt(
-  surface: Pick<PrSurface, "getBotLogin" | "getReviewThread" | "editReviewComment">,
-  target: ReceiptTarget,
+  surface: Pick<PrSurface, "getReviewThread" | "editReviewComment">,
+  target: ReceiptTarget & { readonly botUserId: number },
 ): Promise<boolean> {
-  const [botLogin, thread] = await Promise.all([
-    surface.getBotLogin(),
-    surface.getReviewThread(target.threadNodeId),
-  ]);
+  const thread = await surface.getReviewThread(target.threadNodeId);
   const root = thread?.comments[0];
-  if (thread == null || root == null || !isBotAuthor(root.authorLogin, botLogin)) return false;
-  if (hasPostedReceipt(thread.comments, botLogin, target)) return false;
+  if (thread == null || root == null || !isBotAuthor(root, target.botUserId)) return false;
+  if (hasPostedReceipt(thread.comments, target.botUserId, target)) return false;
   return surface.editReviewComment(
     root.databaseId,
     `${root.body}\n${renderReceipt({ kind: target.kind, id: target.findingId })}`,
@@ -383,22 +395,27 @@ export type AcceptedOpenThread = {
 export type InventoryPathContext = {
   readonly renames: RenameMap;
   readonly deletedPaths: ReadonlySet<string>;
+  readonly botUserId?: number;
 };
 
-export type InventorySummaryComment = {
+export type InventorySummaryComment = VerifiedBotAuthor & {
   readonly body: string;
-  readonly authorLogin: string | null;
+  readonly authorLogin?: string | null;
   readonly url: string;
 };
 
 const FINDING_HEADING_RE = /^\*\*(P[0-3])\*\* · \*\*(.+?)\*\*\s*$/m;
 const FINDING_DETAIL_CAP = 400;
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const HTML_COMMENT_OPEN_RE = /<!--/gi;
 const PROMPT_TO_FIX_BLOCK_RE =
   /<details>\s*<summary>\s*Prompt to fix[\s\S]*?<\/summary>[\s\S]*?<\/details>/gi;
 
 export function capFindingDetail(text: string): string | undefined {
-  const compact = neutralizeMarkerEcho(text).replace(/\s+/g, " ").trim();
+  const compact = neutralizeMarkerEcho(text)
+    .replace(HTML_COMMENT_OPEN_RE, "&lt;!--")
+    .replace(/\s+/g, " ")
+    .trim();
   if (compact.length === 0) return undefined;
   if (compact.length <= FINDING_DETAIL_CAP) return compact;
   return `${compact.slice(0, FINDING_DETAIL_CAP - 1)}…`;
@@ -498,26 +515,32 @@ function placePath(
 
 export function hasHumanReplies(
   thread: Pick<ReviewThreadSnapshot, "comments">,
-  botLogin: string,
+  botUserId: number,
 ): boolean {
-  return thread.comments.slice(1).some((reply) => !isBotAuthor(reply.authorLogin, botLogin));
+  return thread.comments.slice(1).some((reply) => !isBotAuthor(reply, botUserId));
 }
 
 function threadFinding(
   thread: ReviewThreadSnapshot,
-  botLogin: string,
+  botUserId: number,
   context: InventoryPathContext,
 ): InventoryFinding | null {
   const [root] = thread.comments;
-  if (root == null || thread.path == null || !isBotAuthor(root.authorLogin, botLogin)) return null;
+  if (root == null || thread.path == null || !isBotAuthor(root, botUserId)) return null;
   const marker = parseOwnedFindingMarker(
-    { body: root.body, authorLogin: root.authorLogin, isRoot: true },
-    botLogin,
+    {
+      body: root.body,
+      authorLogin: root.authorLogin,
+      authorType: root.authorType,
+      authorUserId: root.authorUserId,
+      isRoot: true,
+    },
+    botUserId,
   );
   const heading = parseHeading(root.body);
   if (marker == null && heading == null) return null;
   const id = marker?.id ?? legacyFindingId(thread.threadNodeId);
-  const receipts = parseOwnedReceipts(thread.comments, botLogin).filter(
+  const receipts = parseOwnedReceipts(thread.comments, botUserId).filter(
     (receipt) => receipt.id === id,
   );
   const duplicate = receipts.find((receipt) => receipt.kind === "duplicate");
@@ -556,7 +579,7 @@ function threadFinding(
     title: heading?.title ?? root.body.split("\n")[0]?.trim() ?? "",
     ...(detail != null ? { detail } : {}),
     createdAt: root.createdAt,
-    hasHumanReplies: hasHumanReplies(thread, botLogin),
+    hasHumanReplies: hasHumanReplies(thread, botUserId),
     commentsComplete: thread.commentsComplete,
   };
 }
@@ -582,18 +605,39 @@ function canonicalResolver(
   };
 }
 
+const surfaceBotUserIds = new WeakMap<object, number>();
+
+export function bindSurfaceBotUserId(surface: object, botUserId: number): void {
+  if (Number.isSafeInteger(botUserId) && botUserId > 0) {
+    surfaceBotUserIds.set(surface, botUserId);
+  }
+}
+
+export function surfaceBotUserId(surface: object): number | undefined {
+  return surfaceBotUserIds.get(surface);
+}
+
 export function buildFindingInventory(
   input: InventoryPathContext & {
     readonly threads: Pick<ListReviewThreadResolutionResult, "status" | "threads">;
     readonly summary: InventorySummaryComment | null;
     readonly summaryComplete: boolean;
-    readonly botLogin: string;
+    readonly botUserId: number;
   },
 ): FindingInventory {
   const findings = new Map<FindingId, InventoryFinding>();
   const sameIdCopies: InventoryFinding[] = [];
+  if (!Number.isSafeInteger(input.botUserId) || input.botUserId <= 0) {
+    return {
+      completeness: "unavailable",
+      summaryUrl: undefined,
+      findings,
+      sameIdCopies,
+      canonicalOf: canonicalResolver(findings),
+    };
+  }
   for (const thread of input.threads.threads) {
-    const finding = threadFinding(thread, input.botLogin, input);
+    const finding = threadFinding(thread, input.botUserId, input);
     if (finding == null) continue;
     const existing = findings.get(finding.id);
     if (existing == null) {
@@ -606,7 +650,7 @@ export function buildFindingInventory(
     }
   }
   if (input.summary != null) {
-    for (const row of parseOwnedFindingRows(input.summary, input.botLogin)) {
+    for (const row of parseOwnedFindingRows(input.summary, input.botUserId)) {
       if (findings.has(row.id)) continue;
       findings.set(row.id, {
         id: row.id,
@@ -639,19 +683,20 @@ export function buildFindingInventory(
 
 export function readSummaryCommentFromComments(
   surface: Pick<PrSurface, "owner" | "repo" | "prNumber">,
-  comments: readonly PrConversationComment[],
-  botLogin: string,
+  comments: readonly (PrConversationComment & VerifiedBotAuthor)[],
+  botUserId: number,
 ): { readonly summary: InventorySummaryComment | null; readonly complete: boolean } {
   const summary = comments.findLast(
     (comment) =>
-      comment.body.startsWith(REVIEW_SUMMARY_SENTINEL) &&
-      isBotAuthor(comment.authorLogin, botLogin),
+      comment.body.startsWith(REVIEW_SUMMARY_SENTINEL) && isBotAuthor(comment, botUserId),
   );
   if (summary == null) return { summary: null, complete: true };
   return {
     summary: {
       body: summary.body,
       authorLogin: summary.authorLogin,
+      authorType: summary.authorType,
+      authorUserId: summary.authorUserId ?? summary.userId,
       url: `https://github.com/${surface.owner}/${surface.repo}/pull/${surface.prNumber}#issuecomment-${summary.id}`,
     },
     complete: true,
@@ -660,11 +705,11 @@ export function readSummaryCommentFromComments(
 
 async function readSummaryComment(
   surface: PrSurface,
-  botLogin: string,
+  botUserId: number,
 ): Promise<{ readonly summary: InventorySummaryComment | null; readonly complete: boolean }> {
   try {
     const comments = (await surface.listConversationComments()).comments;
-    return readSummaryCommentFromComments(surface, comments, botLogin);
+    return readSummaryCommentFromComments(surface, comments, botUserId);
   } catch {
     return { summary: null, complete: false };
   }
@@ -674,19 +719,19 @@ export async function loadFindingInventoryFromThreads(
   surface: PrSurface,
   input: InventoryPathContext & {
     readonly threads: Pick<ListReviewThreadResolutionResult, "status" | "threads">;
-    readonly botLogin: string;
-    readonly conversationComments?: readonly PrConversationComment[];
+    readonly botUserId: number;
+    readonly conversationComments?: readonly (PrConversationComment & VerifiedBotAuthor)[];
   },
 ): Promise<FindingInventory> {
   const summary =
     input.conversationComments == null
-      ? await readSummaryComment(surface, input.botLogin)
-      : readSummaryCommentFromComments(surface, input.conversationComments, input.botLogin);
+      ? await readSummaryComment(surface, input.botUserId)
+      : readSummaryCommentFromComments(surface, input.conversationComments, input.botUserId);
   return buildFindingInventory({
     threads: input.threads,
     summary: summary.summary,
     summaryComplete: summary.complete,
-    botLogin: input.botLogin,
+    botUserId: input.botUserId,
     renames: input.renames,
     deletedPaths: input.deletedPaths,
   });
@@ -696,18 +741,18 @@ export async function loadFindingInventory(
   surface: PrSurface,
   context: InventoryPathContext,
 ): Promise<FindingInventory> {
-  const botLogin = await surface.getBotLogin();
+  const botUserId = context.botUserId ?? surfaceBotUserId(surface) ?? 0;
   const [threads, summary] = await Promise.all([
     surface
       .listInlineReviewThreads()
       .catch(() => ({ status: "unavailable" as const, threads: [] })),
-    readSummaryComment(surface, botLogin),
+    readSummaryComment(surface, botUserId),
   ]);
   return buildFindingInventory({
     threads,
     summary: summary.summary,
     summaryComplete: summary.complete,
-    botLogin,
+    botUserId,
     ...context,
   });
 }
@@ -717,7 +762,7 @@ export function unavailableFindingInventory(context: InventoryPathContext): Find
     threads: { status: "unavailable", threads: [] },
     summary: null,
     summaryComplete: false,
-    botLogin: "",
+    botUserId: context.botUserId ?? 0,
     ...context,
   });
 }

@@ -5,7 +5,10 @@ import { productionInstallationSurface } from "../installationSurface.ts";
 import { AppError } from "../../errors/appError.ts";
 import { logInfo, logWarn } from "../../evlog.ts";
 import { warnReviewThreadResolutionDegraded } from "../../github/reviewThreadResolution.ts";
-import { loadFindingInventoryFromThreads } from "../../review/findingMarker.ts";
+import {
+  bindSurfaceBotUserId,
+  loadFindingInventoryFromThreads,
+} from "../../review/findingMarker.ts";
 import { loadRepoPolicy, type RepoPolicyResult } from "../../review/repoPolicy.ts";
 import { extractPullRequestBaseSha } from "../../github/prSurface.ts";
 import {
@@ -14,9 +17,13 @@ import {
   type BotFindingThread,
   type FindingObjection,
 } from "../../review/run/reviewPriorFeedback.ts";
+import { parseCommentableRightLineRanges } from "../../prWorkspace/reviewDiffIndex.ts";
 import {
+  formatVerificationValidationError,
   validateVerificationVerdicts,
   VerificationPayloadSchema,
+  type CommitDiffMetadata,
+  type CommitFileDiffMetadata,
   type VerificationPayload,
 } from "../../review/verificationSchema.ts";
 import { canonicalInputFingerprint, decodeCanonicalArtifact } from "../canonicalArtifact.ts";
@@ -135,6 +142,17 @@ function withPresentedObjections(
   return { ...thread, objections };
 }
 
+function validationInventoryFor(threadsForRun: readonly BotFindingThread[]) {
+  return threadsForRun.map((thread) => ({
+    threadRootCommentId: thread.rootCommentId,
+    ...(thread.findingId != null ? { findingId: thread.findingId } : {}),
+    path: thread.path,
+    line: thread.line,
+    hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
+    ...(thread.objections?.length ? { objections: thread.objections } : {}),
+  }));
+}
+
 function objectionCount(threads: readonly BotFindingThread[]): number {
   return threads.reduce((sum, thread) => sum + (thread.objections?.length ?? 0), 0);
 }
@@ -227,13 +245,14 @@ export function createVerificationWorkExecution({
       const { prSurface } = env;
       const headSha = env.headSha;
       const botIdentity = await getBotIdentity();
+      bindSurfaceBotUserId(prSurface, botIdentity.userId);
 
       const eligibleReviews = await listVerificationEligibleInlineReviews(pool, item.resourceKey);
       const discussion = await loadPullRequestDiscussion(prSurface);
       const resolutionResult = discussion.reviewThreads;
       const findingInventory = await loadFindingInventoryFromThreads(prSurface, {
         threads: resolutionResult,
-        botLogin: botIdentity.login,
+        botUserId: botIdentity.userId,
         renames: new Map(),
         deletedPaths: new Set(),
         ...(discussion.conversation.loaded
@@ -275,6 +294,9 @@ export function createVerificationWorkExecution({
         targetIds == null
           ? candidateThreads
           : candidateThreads.filter((thread) => {
+              if (findingInventory.completeness === "complete" && thread.findingId == null) {
+                return false;
+              }
               if (targetIds.has(thread.rootCommentId)) return true;
               if (
                 thread.verificationStubCommentId != null &&
@@ -282,10 +304,7 @@ export function createVerificationWorkExecution({
               ) {
                 return true;
               }
-              if (thread.objections?.some((o) => targetIds.has(o.commentId))) return true;
-              const isResolved =
-                resolutionByRootCommentId.get(thread.rootCommentId)?.isResolved === true;
-              return isResolved && thread.hasOwnResolutionReceipt !== true;
+              return thread.objections?.some((o) => targetIds.has(o.commentId)) ?? false;
             });
       let orderedThreads = scopedThreads.toSorted((a, b) => a.rootCommentId - b.rootCommentId);
       let objectionsSkippedIncomplete = 0;
@@ -347,6 +366,7 @@ export function createVerificationWorkExecution({
           leaseEpoch: env.leaseEpoch,
           canPublish: canPublish ?? (async () => (await checkCompletionGate()) == null),
           degradation,
+          botUserId: botIdentity.userId,
           ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
         });
 
@@ -449,6 +469,40 @@ export function createVerificationWorkExecution({
       const baseSha = extractPullRequestBaseSha(resolvedHead.pullRequest);
       const fence = fenceForEpoch(env.leaseEpoch);
       const pushedShas = pushedCommits.map((commit) => commit.sha);
+      const prFileMetadataByPath = new Map<string, CommitFileDiffMetadata>();
+      const prFileMetadataList: CommitFileDiffMetadata[] = prFiles.files.map((file) => {
+        const entry: CommitFileDiffMetadata = {
+          path: file.filename,
+          ...(file.previousFilename != null ? { previousPath: file.previousFilename } : {}),
+          ...(typeof file.patch === "string" && file.patch.length > 0
+            ? { hunks: parseCommentableRightLineRanges(file.patch) }
+            : {}),
+        };
+        prFileMetadataByPath.set(file.filename, entry);
+        return entry;
+      });
+      const baselineCommitDiffsBySha = new Map<string, CommitDiffMetadata>();
+      for (const commit of pushedCommits) {
+        const normalizedSha = commit.sha.toLowerCase();
+        if (
+          payload.pushBeforeSha != null &&
+          normalizedSha === headSha.toLowerCase() &&
+          pushDeltaFiles != null &&
+          !pushDeltaFiles.truncated
+        ) {
+          baselineCommitDiffsBySha.set(normalizedSha, {
+            complete: true,
+            files: pushDeltaFiles.files.map(
+              (filePath) => prFileMetadataByPath.get(filePath) ?? { path: filePath },
+            ),
+          });
+        } else if (!prFiles.truncated && prFileMetadataList.length > 0) {
+          baselineCommitDiffsBySha.set(normalizedSha, {
+            complete: true,
+            files: prFileMetadataList,
+          });
+        }
+      }
       const sortedChangedFilePaths = [...changedFilePaths].toSorted();
       const fingerprintPayloadForInventory = (threadsForRun: readonly BotFindingThread[]) => ({
         workItemId: item.id,
@@ -472,12 +526,11 @@ export function createVerificationWorkExecution({
           if (!parsed.success) return null;
           const issues = validateVerificationVerdicts({
             payload: parsed.output.payload,
-            inventory: threadsForRun.map((thread) => ({
-              threadRootCommentId: thread.rootCommentId,
-              hasAuthorizedMaintainerDecision: hasAuthorizedMaintainerDecision(thread),
-              ...(thread.objections?.length ? { objections: thread.objections } : {}),
-            })),
+            inventory: validationInventoryFor(threadsForRun),
             pushedShas,
+            ...(baselineCommitDiffsBySha.size > 0
+              ? { commitDiffsBySha: baselineCommitDiffsBySha }
+              : {}),
           });
           if (issues.length > 0) return null;
           return {
@@ -648,6 +701,51 @@ export function createVerificationWorkExecution({
                   message: "Verification run ended without submitVerification",
                 });
               }
+              const commitDiffsForValidation = new Map(baselineCommitDiffsBySha);
+              const citedFixedShas = new Set(
+                runResult.payload.verdicts.flatMap((verdict) =>
+                  verdict.verdict === "fixed" ? [verdict.commitSha.toLowerCase()] : [],
+                ),
+              );
+              for (const citedSha of citedFixedShas) {
+                const commitIndex = pushedCommits.findIndex(
+                  (commit) => commit.sha.toLowerCase() === citedSha,
+                );
+                if (commitIndex < 0) continue;
+                const parentSha = commitIndex > 0 ? pushedCommits[commitIndex - 1]?.sha : baseSha;
+                if (
+                  parentSha == null ||
+                  (payload.pushBeforeSha != null &&
+                    parentSha === payload.pushBeforeSha &&
+                    citedSha === headSha.toLowerCase())
+                ) {
+                  continue;
+                }
+                const compared = await prSurface.listCommitCompareFiles(parentSha, citedSha);
+                if (!compared.truncated) {
+                  commitDiffsForValidation.set(citedSha, {
+                    complete: true,
+                    files: compared.files.map(
+                      (filePath) => prFileMetadataByPath.get(filePath) ?? { path: filePath },
+                    ),
+                  });
+                }
+              }
+              const validationIssues = validateVerificationVerdicts({
+                payload: runResult.payload,
+                inventory: validationInventoryFor(inventory),
+                pushedShas,
+                ...(commitDiffsForValidation.size > 0
+                  ? { commitDiffsBySha: commitDiffsForValidation }
+                  : {}),
+              });
+              if (validationIssues.length > 0) {
+                throw new AppError({
+                  domain: "verification",
+                  kind: "validation_failed",
+                  message: formatVerificationValidationError(validationIssues),
+                });
+              }
               return {
                 kind: "output" as const,
                 output: { payload: runResult.payload, policyResult: groundedPolicy },
@@ -685,6 +783,7 @@ export function createVerificationWorkExecution({
             changedMembershipComplete,
             policyResult: artifact.policyResult,
             leaseEpoch: env.leaseEpoch,
+            botUserId: botIdentity.userId,
           });
           await clearVerificationFailureSignal({
             pool,

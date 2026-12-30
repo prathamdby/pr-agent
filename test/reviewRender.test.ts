@@ -409,7 +409,10 @@ describe("renderReviewSummaryComment", () => {
     );
     const body = renderReviewSummaryComment(payload, { ...ctx, placements });
 
-    const rows = parseOwnedFindingRows({ body, authorLogin: "pr-agent[bot]" }, "pr-agent[bot]");
+    const rows = parseOwnedFindingRows(
+      { body, authorLogin: "pr-agent[bot]", authorType: "Bot", authorUserId: 999 },
+      999,
+    );
 
     expect(rows).toEqual([
       {
@@ -919,7 +922,10 @@ describe("renderReviewSummaryComment", () => {
     const body = fitReviewSummaryBody(payload, { ...ctx, placements }, 6_000);
 
     expect(body.length).toBeLessThanOrEqual(6_000);
-    const rows = parseOwnedFindingRows({ body, authorLogin: "pr-agent[bot]" }, "pr-agent[bot]");
+    const rows = parseOwnedFindingRows(
+      { body, authorLogin: "pr-agent[bot]", authorType: "Bot", authorUserId: 999 },
+      999,
+    );
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.length).toBeLessThan(40);
     expect(body).toContain(`${40 - rows.length} ${REVIEW_SUMMARY_FINDINGS_OMITTED_SUFFIX}`);
@@ -1148,7 +1154,7 @@ describe("review action line helpers", () => {
       coverage: { kind: "full", failed: [], skipped: ["tests"] },
     });
     expect(fullBody).toContain(
-      "Specialists ran with full coverage; tests skipped as not applicable.",
+      "Specialists ran with partial coverage; tests skipped as not applicable.",
     );
     const partialBody = renderReviewSummaryComment(basePayload(), {
       ...ctx,
@@ -1207,7 +1213,10 @@ describe("renderInlineThreadBody", () => {
       renderFindingMarker({ ...inlineIdentity, severity: "P0" }),
     );
     expect(
-      parseOwnedFindingMarker({ body, authorLogin: "pr-agent[bot]", isRoot: true }, "pr-agent"),
+      parseOwnedFindingMarker(
+        { body, authorLogin: "pr-agent[bot]", authorType: "Bot", authorUserId: 999, isRoot: true },
+        999,
+      ),
     ).toEqual({ ...inlineIdentity, severity: "P0" });
   });
 
@@ -1235,7 +1244,10 @@ describe("renderInlineThreadBody", () => {
     expect(body).not.toContain("```suggestion");
     expect(body.split("\n").filter((line) => line === echoed)).toEqual([]);
     expect(
-      parseOwnedFindingMarker({ body, authorLogin: "pr-agent[bot]", isRoot: true }, "pr-agent"),
+      parseOwnedFindingMarker(
+        { body, authorLogin: "pr-agent[bot]", authorType: "Bot", authorUserId: 999, isRoot: true },
+        999,
+      ),
     ).toEqual({ ...inlineIdentity, severity: "P1" });
   });
 

@@ -62,7 +62,8 @@ function configuredSummarySurface() {
       id,
       inReplyToId: null,
       pullRequestReviewId: id,
-      userId: null,
+      userId: 999,
+      authorType: "Bot",
       body: "",
       path: "src/a.ts",
       line,
@@ -202,12 +203,16 @@ describe("publishReviewSummaryOnly", () => {
       publishReviewSummaryOnly(session, {
         payload: makeReviewPayload({ findings: [] }),
         ledger: createFindingLedger(),
-        coverage: { kind: "full", skipped: ["tests"] },
+        coverage: {
+          kind: "partial",
+          skipped: ["tests"],
+          note: "Coverage partial: tests specialist skipped.",
+        },
       }),
     ).resolves.toMatchObject({ kind: "published" });
     const summaryBody = upsertProgressComment.mock.calls[0]?.[0];
     expect(summaryBody).toContain(
-      "Specialists ran with full coverage; tests skipped as not applicable.",
+      "Specialists ran with partial coverage; tests skipped as not applicable.",
     );
   });
 
@@ -259,6 +264,7 @@ describe("publishReviewSummaryOnly", () => {
         hasDescriptionReviewMap: false,
       },
       prSurface: surface,
+      botUserId: 999,
       payload,
       ledger,
       coverage: {
@@ -531,7 +537,8 @@ describe("publishReviewSummaryOnly", () => {
 
   it("submits an APPROVE review after a complete summary with no blockers", async () => {
     const pool = { connect: vi.fn() } as unknown as Pool;
-    const { surface } = configuredSummarySurface();
+    const { surface, controls } = configuredSummarySurface();
+    controls.setHeadSha("sha");
     const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
     const dismissPullRequestReview = vi.spyOn(surface, "dismissPullRequestReview");
     const result = await publishSummaryForTest({
@@ -776,7 +783,8 @@ describe("publishReviewSummaryOnly", () => {
 
   it("reuses the terminal review when the same work item publishes twice", async () => {
     const pool = { connect: vi.fn() } as unknown as Pool;
-    const { surface } = configuredSummarySurface();
+    const { surface, controls } = configuredSummarySurface();
+    controls.setHeadSha("sha");
     const publishThreadBatch = vi.spyOn(surface, "publishThreadBatch");
     const params = {
       prSurface: surface,

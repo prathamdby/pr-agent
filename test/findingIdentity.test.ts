@@ -1,4 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import type { Pool, PoolClient } from "pg";
+import { describe, expect, it, vi } from "vitest";
+import { parseMigrationSql } from "../src/db/migrationSql.ts";
+import { isAppError } from "../src/errors/appError.ts";
+import {
+  InMemoryFindingLedgerV2,
+  isLedgerSeverityBlocking,
+  isVerifiedLegacyBotFindingAuthor,
+  ledgerSeverityToReviewSeverity,
+  PostgresFindingLedgerV2,
+  reviewSeverityToLedgerSeverity,
+  type ExtendedLedgerFindingRecord,
+} from "../src/review/findingLedger.ts";
+import type { LeaseFenceToken, TenantScope } from "../src/security/contracts.ts";
 import {
   isFindingId,
   legacyFindingId,
@@ -54,6 +69,23 @@ function buildFindingView(
 }
 
 const BOT = "pr-agent[bot]";
+const BOT_USER_ID = 999;
+
+function botComment(body: string) {
+  return {
+    body,
+    authorLogin: BOT,
+    authorType: "Bot" as const,
+    authorUserId: BOT_USER_ID,
+  };
+}
+
+function botRootComment(body: string, isRoot = true) {
+  return {
+    ...botComment(body),
+    isRoot,
+  };
+}
 
 function id(value: string): FindingId {
   if (!isFindingId(value)) throw new Error(`not a finding id: ${value}`);
@@ -83,7 +115,7 @@ describe("finding markers", () => {
       severity: "P1",
       reopens: B,
     })}`;
-    expect(parseOwnedFindingMarker({ body, authorLogin: BOT, isRoot: true }, BOT)).toEqual({
+    expect(parseOwnedFindingMarker(botRootComment(body, true), BOT_USER_ID)).toEqual({
       id: A,
       lens: "correctness",
       severity: "P1",
@@ -91,25 +123,72 @@ describe("finding markers", () => {
     });
   });
 
-  it("matches the bot login with or without the GraphQL-dropped [bot] suffix", () => {
+  it("fails closed for human users whose login matches the bot slug or wrong bot userId", () => {
     const body = renderFindingMarker({ id: A, lens: "review", severity: "P2" });
-    expect(parseOwnedFindingMarker({ body, authorLogin: "pr-agent", isRoot: true }, BOT)?.id).toBe(
-      A,
-    );
-    expect(parseOwnedFindingMarker({ body, authorLogin: BOT, isRoot: true }, "pr-agent")?.id).toBe(
-      A,
-    );
+    expect(
+      parseOwnedFindingMarker(
+        {
+          body,
+          authorLogin: "pr-agent",
+          authorType: "User",
+          authorUserId: BOT_USER_ID,
+          isRoot: true,
+        },
+        BOT_USER_ID,
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedFindingMarker(
+        {
+          body,
+          authorLogin: "pr-agent",
+          authorType: "User",
+          authorUserId: 12345,
+          isRoot: true,
+        },
+        BOT_USER_ID,
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedFindingMarker(
+        {
+          body,
+          authorLogin: BOT,
+          authorType: "Bot",
+          authorUserId: BOT_USER_ID + 1,
+          isRoot: true,
+        },
+        BOT_USER_ID,
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedFindingMarker(
+        {
+          body,
+          authorLogin: BOT,
+          isRoot: true,
+        },
+        BOT_USER_ID,
+      ),
+    ).toBeNull();
   });
 
   it("ignores a forged marker in a user comment", () => {
     const body = renderFindingMarker({ id: A, lens: "review", severity: "P0" });
-    expect(parseOwnedFindingMarker({ body, authorLogin: "mallory", isRoot: true }, BOT)).toBeNull();
-    expect(parseOwnedFindingMarker({ body, authorLogin: null, isRoot: true }, BOT)).toBeNull();
+    expect(
+      parseOwnedFindingMarker(
+        { body, authorLogin: "mallory", authorType: "User", authorUserId: 42, isRoot: true },
+        BOT_USER_ID,
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedFindingMarker({ body, authorLogin: null, isRoot: true }, BOT_USER_ID),
+    ).toBeNull();
   });
 
   it("ignores a marker in a reply instead of the thread root", () => {
     const body = renderFindingMarker({ id: A, lens: "review", severity: "P1" });
-    expect(parseOwnedFindingMarker({ body, authorLogin: BOT, isRoot: false }, BOT)).toBeNull();
+    expect(parseOwnedFindingMarker(botRootComment(body, false), BOT_USER_ID)).toBeNull();
   });
 
   it("ignores an unknown marker version or malformed fields", () => {
@@ -121,7 +200,7 @@ describe("finding markers", () => {
       `text <!-- pr-agent:finding v=1 id=${A} lens=review sev=P1 --> trailing`,
     ];
     for (const body of forms) {
-      expect(parseOwnedFindingMarker({ body, authorLogin: BOT, isRoot: true }, BOT)).toBeNull();
+      expect(parseOwnedFindingMarker(botRootComment(body, true), BOT_USER_ID)).toBeNull();
     }
   });
 
@@ -130,7 +209,7 @@ describe("finding markers", () => {
       renderFindingMarker({ id: A, lens: "review", severity: "P1" }),
       renderFindingMarker({ id: B, lens: "review", severity: "P1" }),
     ].join("\n");
-    expect(parseOwnedFindingMarker({ body, authorLogin: BOT, isRoot: true }, BOT)).toBeNull();
+    expect(parseOwnedFindingMarker(botRootComment(body, true), BOT_USER_ID)).toBeNull();
   });
 
   it("round-trips summary rows whose path and title hold marker-breaking text", () => {
@@ -149,24 +228,35 @@ describe("finding markers", () => {
         line: 7,
       },
     )}`;
-    expect(parseOwnedFindingRows({ body, authorLogin: BOT }, BOT)).toEqual([
+    expect(parseOwnedFindingRows(botComment(body), BOT_USER_ID)).toEqual([
       row,
       { ...row, id: B, line: 7 },
     ]);
-    expect(parseOwnedFindingRows({ body, authorLogin: "mallory" }, BOT)).toEqual([]);
+    expect(
+      parseOwnedFindingRows(
+        { body, authorLogin: "mallory", authorType: "User", authorUserId: 7 },
+        BOT_USER_ID,
+      ),
+    ).toEqual([]);
   });
 
-  it("parses receipts only from bot-authored comments", () => {
+  it("parses receipts only from verified Bot + botUserId comments", () => {
     const duplicate = renderReceipt({ kind: "duplicate", id: B, canonical: A });
     const fixed = renderReceipt({ kind: "fixed", id: A });
     expect(
       parseOwnedReceipts(
         [
-          { body: `Tracked elsewhere.\n${duplicate}`, authorLogin: BOT },
-          { body: fixed, authorLogin: "mallory" },
-          { body: renderReceipt({ kind: "dismissed", id: A }), authorLogin: "pr-agent" },
+          botComment(`Tracked elsewhere.\n${duplicate}`),
+          { body: fixed, authorLogin: "mallory", authorType: "User", authorUserId: 42 },
+          {
+            body: renderReceipt({ kind: "dismissed", id: A }),
+            authorLogin: "pr-agent",
+            authorType: "User",
+            authorUserId: 77,
+          },
+          botComment(renderReceipt({ kind: "dismissed", id: A })),
         ],
-        BOT,
+        BOT_USER_ID,
       ),
     ).toEqual([
       { kind: "duplicate", id: B, canonical: A },
@@ -205,6 +295,14 @@ function thread(
       {
         databaseId: rootCommentId,
         authorLogin: rootAuthor === undefined ? "pr-agent" : rootAuthor,
+        authorType:
+          rootAuthor === undefined || rootAuthor === BOT || rootAuthor === "pr-agent"
+            ? "Bot"
+            : "User",
+        authorUserId:
+          rootAuthor === undefined || rootAuthor === BOT || rootAuthor === "pr-agent"
+            ? BOT_USER_ID
+            : 42,
         body: rootBody,
         createdAt,
         updatedAt: createdAt,
@@ -213,6 +311,8 @@ function thread(
       ...(replies ?? []).map((reply, index) => ({
         databaseId: rootCommentId * 1000 + index,
         authorLogin: reply.authorLogin,
+        authorType: reply.authorLogin === BOT ? "Bot" : "User",
+        authorUserId: reply.authorLogin === BOT ? BOT_USER_ID : 42 + index,
         body: reply.body,
         createdAt,
         updatedAt: createdAt,
@@ -234,6 +334,8 @@ function inventoryOf(
     readonly summary?: {
       readonly body: string;
       readonly authorLogin: string | null;
+      readonly authorType?: string | null;
+      readonly authorUserId?: number | null;
       readonly url: string;
     } | null;
     readonly summaryComplete?: boolean;
@@ -241,11 +343,22 @@ function inventoryOf(
     readonly deletedPaths?: ReadonlySet<string>;
   } = {},
 ) {
+  const summary =
+    options.summary == null
+      ? null
+      : {
+          ...options.summary,
+          authorType:
+            options.summary.authorType ?? (options.summary.authorLogin === BOT ? "Bot" : "User"),
+          authorUserId:
+            options.summary.authorUserId ??
+            (options.summary.authorLogin === BOT ? BOT_USER_ID : 42),
+        };
   return buildFindingInventory({
     threads: { status: options.status ?? "ok", threads },
-    summary: options.summary ?? null,
+    summary,
     summaryComplete: options.summaryComplete ?? true,
-    botLogin: BOT,
+    botUserId: BOT_USER_ID,
     renames: options.renames ?? new Map(),
     deletedPaths: options.deletedPaths ?? new Set(),
   });
@@ -1380,7 +1493,7 @@ describe("finding lifecycle view", () => {
     expect(view.rows).toMatchObject([{ id: A, status: "new" }]);
   });
 
-  it("drops an unobserved summary row after a review but keeps a re-observed one", () => {
+  it("carries an unobserved open summary row across a reviewed run alongside re-observed ones", () => {
     const inventory = inventoryOf([], {
       summary: summaryWithRows([
         { id: A, severity: "P1" },
@@ -1391,8 +1504,12 @@ describe("finding lifecycle view", () => {
       inventory,
       reviewed({ reaffirmed: [reaffirmedThisRun(B, "P2", "summary")] }),
     );
-    expect(view.rows).toMatchObject([{ id: B, status: "summary_only", severity: "P1" }]);
+    expect(view.rows).toMatchObject([
+      { id: B, status: "summary_only", severity: "P1", observedThisRun: true },
+      { id: A, status: "summary_only", severity: "P1", observedThisRun: false },
+    ]);
     expect(view.rows[0]?.held?.source).toBe("summary");
+    expect(view.rows[1]?.held?.source).toBe("summary");
   });
 
   it("carries every open summary row when no review ran", () => {
@@ -1522,9 +1639,9 @@ describe("findings section", () => {
       { kind: "not_reviewed" },
     );
     const section = renderFindingsSection(view, 60_000);
-    expect(
-      parseOwnedFindingRows({ body: section, authorLogin: BOT }, BOT).map((row) => row.id),
-    ).toEqual([A]);
+    expect(parseOwnedFindingRows(botComment(section), BOT_USER_ID).map((row) => row.id)).toEqual([
+      A,
+    ]);
   });
 
   it("drops thread rows before summary rows when over budget and keeps counts exact", () => {
@@ -1542,9 +1659,9 @@ describe("findings section", () => {
     const trimmed = renderFindingsSection(view, Math.floor(full.length / 3));
     expect(trimmed.length).toBeLessThanOrEqual(Math.floor(full.length / 3));
     expect(trimmed).toContain("31 open · 30 blocking");
-    expect(
-      parseOwnedFindingRows({ body: trimmed, authorLogin: BOT }, BOT).map((row) => row.id),
-    ).toEqual([A]);
+    expect(parseOwnedFindingRows(botComment(trimmed), BOT_USER_ID).map((row) => row.id)).toEqual([
+      A,
+    ]);
     expect(trimmed).toMatch(/\d+ more open findings/);
   });
 
@@ -1564,7 +1681,7 @@ describe("findings section", () => {
     }
     const oneRow = renderFindingsSection(view, full.length - 1);
     expect(
-      parseOwnedFindingRows({ body: oneRow, authorLogin: BOT }, BOT).map((row) => row.id),
+      parseOwnedFindingRows(botComment(oneRow), BOT_USER_ID).map((row) => row.id),
     ).toHaveLength(1);
     expect(renderFindingsSection(view, -50)).toBe("");
   });
@@ -1588,7 +1705,7 @@ function heldFinding(inventory: ReturnType<typeof inventoryOf>, findingId: Findi
 describe("duplicate receipts and lifecycle", () => {
   it("parses a same-id copy receipt without aliasing the finding to itself", () => {
     const copyReceipt = renderReceipt({ kind: "duplicate", id: A, canonical: A });
-    expect(parseOwnedReceipts([{ body: copyReceipt, authorLogin: BOT }], BOT)).toEqual([
+    expect(parseOwnedReceipts([botComment(copyReceipt)], BOT_USER_ID)).toEqual([
       { kind: "duplicate", id: A, canonical: A },
     ]);
     const inventory = inventoryOf([
@@ -1974,6 +2091,8 @@ function cleanupHarness(initial: readonly ReviewThreadSnapshot[]) {
           {
             databaseId: 9000 + events.length,
             authorLogin: BOT,
+            authorType: "Bot",
+            authorUserId: BOT_USER_ID,
             body,
             createdAt: "2026-01-02T00:00:00Z",
             updatedAt: "2026-01-02T00:00:00Z",
@@ -1997,6 +2116,7 @@ function cleanupHarness(initial: readonly ReviewThreadSnapshot[]) {
     steps,
     deps: {
       surface,
+      botUserId: BOT_USER_ID,
       withThreadLock: async <T>(apply: () => Promise<T>): Promise<T> => {
         lockDepth += 1;
         try {
@@ -2046,7 +2166,7 @@ describe("duplicate cleanup execution", () => {
     ]);
     const reply = harness.threads.get(id)?.snapshot?.comments.at(-1)?.body ?? "";
     expect(reply).toContain("https://github.com/o/r/pull/1#discussion_r71");
-    expect(parseOwnedReceipts([{ body: reply, authorLogin: BOT }], BOT)).toEqual([
+    expect(parseOwnedReceipts([botComment(reply)], BOT_USER_ID)).toEqual([
       { kind: "duplicate", id: B, canonical: A },
     ]);
   });
@@ -2072,6 +2192,8 @@ describe("duplicate cleanup execution", () => {
           {
             databaseId: 1,
             authorLogin: BOT,
+            authorType: "Bot",
+            authorUserId: BOT_USER_ID,
             body: renderReceipt({ kind: "duplicate", id: B, canonical: A }),
             createdAt: "2026-01-02T00:00:00Z",
             updatedAt: "2026-01-02T00:00:00Z",
@@ -2167,5 +2289,391 @@ describe("duplicate cleanup execution", () => {
       { outcome: "linked" },
     ]);
     expect(repliedDuring.events.filter((event) => event.startsWith("resolve:"))).toEqual([]);
+  });
+});
+
+const LEDGER_SCOPE_A: TenantScope = {
+  installationId: 101,
+  repoId: 202,
+  owner: "acme",
+  repo: "widgets",
+  prNumber: 7,
+};
+
+const LEDGER_SCOPE_B: TenantScope = {
+  installationId: 101,
+  repoId: 202,
+  owner: "acme",
+  repo: "widgets",
+  prNumber: 8,
+};
+
+const LEDGER_SHA_1 = "a".repeat(40);
+const LEDGER_SHA_2 = "b".repeat(40);
+const LEDGER_FENCE_1: LeaseFenceToken = { workItemId: "wi-1", leaseEpoch: 1 };
+const LEDGER_FENCE_2: LeaseFenceToken = { workItemId: "wi-2", leaseEpoch: 2 };
+
+function makeLedgerFinding(
+  overrides: Partial<ExtendedLedgerFindingRecord> = {},
+): ExtendedLedgerFindingRecord {
+  return {
+    id: "f_0000000000000000000000000A",
+    scope: LEDGER_SCOPE_A,
+    fingerprint: "src/auth.ts:42:null-deref",
+    path: "src/auth.ts",
+    line: 42,
+    endLine: 45,
+    severity: "high",
+    title: "Unchecked token expiry",
+    status: "open",
+    headSha: LEDGER_SHA_1,
+    workItemId: LEDGER_FENCE_1.workItemId,
+    source: "thread",
+    commentId: 9001,
+    threadId: "PRRT_9001",
+    botUserId: 777,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("054_finding_ledger_v2 migration", () => {
+  it("parses as a valid transactional migration defining finding_ledger_v2 and finding_ledger_receipts", async () => {
+    const migrationPath = path.join(process.cwd(), "migrations", "054_finding_ledger_v2.sql");
+    const sql = await readFile(migrationPath, "utf8");
+    const parsed = parseMigrationSql("054_finding_ledger_v2.sql", sql);
+
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.migration.mode).toBe("transactional");
+    expect(sql).toContain("CREATE TABLE finding_ledger_v2");
+    expect(sql).toContain("CREATE TABLE finding_ledger_receipts");
+    expect(sql).toContain("PRIMARY KEY (installation_id, repo_id, pr_number, finding_id)");
+    expect(sql).toContain("status IN (\n    'open', 'fixed', 'dismissed', 'superseded'");
+    expect(sql).toContain(
+      "source text NOT NULL DEFAULT 'thread' CHECK (source IN ('thread', 'summary'))",
+    );
+    expect(sql).toContain("kind text NOT NULL CHECK (kind IN ('fixed', 'dismissed'))");
+    expect(sql).toContain("receipt_sha text NOT NULL CHECK (receipt_sha ~ '^[0-9a-f]{40,64}$')");
+    expect(sql).toContain("actor_user_id bigint");
+  });
+});
+
+describe("FindingLedgerV2", () => {
+  it("isolates findings by (installationId, repoId, prNumber, findingId) and rejects cross-scope upserts", async () => {
+    const ledger = new InMemoryFindingLedgerV2();
+    await ledger.upsertExtendedFindings(LEDGER_SCOPE_A, [makeLedgerFinding()], LEDGER_FENCE_1);
+    await ledger.upsertExtendedFindings(
+      LEDGER_SCOPE_B,
+      [
+        makeLedgerFinding({
+          scope: LEDGER_SCOPE_B,
+          id: "f_0000000000000000000000000B",
+          source: "summary",
+        }),
+      ],
+      LEDGER_FENCE_1,
+    );
+
+    expect((await ledger.listFindings(LEDGER_SCOPE_A)).map((f) => f.id)).toEqual([
+      "f_0000000000000000000000000A",
+    ]);
+    expect((await ledger.listFindings(LEDGER_SCOPE_B)).map((f) => f.id)).toEqual([
+      "f_0000000000000000000000000B",
+    ]);
+
+    await expect(
+      ledger.upsertFindings(
+        LEDGER_SCOPE_A,
+        [makeLedgerFinding({ scope: LEDGER_SCOPE_B })],
+        LEDGER_FENCE_1,
+      ),
+    ).rejects.toSatisfy(
+      (error: unknown) => isAppError(error) && error.code === "agent_work.invalid_payload",
+    );
+  });
+
+  it("enforces monotonic lease epochs and rejects stale fence mutations", async () => {
+    const ledger = new InMemoryFindingLedgerV2();
+    await ledger.upsertExtendedFindings(LEDGER_SCOPE_A, [makeLedgerFinding()], LEDGER_FENCE_2);
+
+    await expect(
+      ledger.upsertExtendedFindings(
+        LEDGER_SCOPE_A,
+        [makeLedgerFinding({ title: "Stale overwrite" })],
+        LEDGER_FENCE_1,
+      ),
+    ).rejects.toSatisfy(
+      (error: unknown) => isAppError(error) && error.code === "agent_work.pr_actor_lease_lost",
+    );
+
+    await expect(
+      ledger.recordReceipt({
+        scope: LEDGER_SCOPE_A,
+        findingId: "f_0000000000000000000000000A",
+        kind: "fixed",
+        actorLogin: "maintainer",
+        headSha: LEDGER_SHA_2,
+        fence: LEDGER_FENCE_1,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) => isAppError(error) && error.code === "agent_work.pr_actor_lease_lost",
+    );
+  });
+
+  it("records server-minted receipts with exact 40-char hex SHA and updates canonical status", async () => {
+    const ledger = new InMemoryFindingLedgerV2();
+    await ledger.upsertExtendedFindings(LEDGER_SCOPE_A, [makeLedgerFinding()], LEDGER_FENCE_1);
+
+    await expect(
+      ledger.recordReceipt({
+        scope: LEDGER_SCOPE_A,
+        findingId: "f_0000000000000000000000000A",
+        kind: "fixed",
+        actorLogin: "maintainer",
+        headSha: "abcdef1",
+        fence: LEDGER_FENCE_2,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) => isAppError(error) && error.code === "pr_workspace.invalid_sha",
+    );
+
+    const updated = await ledger.recordVerifiedReceipt({
+      scope: LEDGER_SCOPE_A,
+      findingId: "f_0000000000000000000000000A",
+      kind: "dismissed",
+      actorLogin: "alice",
+      actorUserId: 500,
+      headSha: LEDGER_SHA_2,
+      reason: "/dismiss intentional",
+      fence: LEDGER_FENCE_2,
+    });
+
+    expect(updated?.status).toBe("dismissed");
+    expect(updated?.headSha).toBe(LEDGER_SHA_2);
+    const receipts = await ledger.listReceipts(LEDGER_SCOPE_A, "f_0000000000000000000000000A");
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      findingId: "f_0000000000000000000000000A",
+      kind: "dismissed",
+      receiptSha: LEDGER_SHA_2,
+      actorUserId: 500,
+      actorLogin: "alice",
+      reason: "/dismiss intentional",
+      workItemId: LEDGER_FENCE_2.workItemId,
+      leaseEpoch: LEDGER_FENCE_2.leaseEpoch,
+    });
+
+    const missing = await ledger.recordReceipt({
+      scope: LEDGER_SCOPE_A,
+      findingId: "f_0000000000000000000000000Z",
+      kind: "fixed",
+      actorLogin: "alice",
+      headSha: LEDGER_SHA_2,
+      fence: LEDGER_FENCE_2,
+    });
+    expect(missing).toBeNull();
+  });
+
+  it("imports pre-upgrade legacy bot findings strictly verified by authorType === 'Bot' && authorUserId === botUserId without overwriting existing entries", async () => {
+    const ledger = new InMemoryFindingLedgerV2();
+    const botUserId = 777;
+
+    expect(isVerifiedLegacyBotFindingAuthor({ authorType: "Bot", authorUserId: 777 }, 777)).toBe(
+      true,
+    );
+    expect(isVerifiedLegacyBotFindingAuthor({ authorType: "User", authorUserId: 777 }, 777)).toBe(
+      false,
+    );
+    expect(isVerifiedLegacyBotFindingAuthor({ authorType: "Bot", authorUserId: 778 }, 777)).toBe(
+      false,
+    );
+    expect(isVerifiedLegacyBotFindingAuthor({ authorType: null, authorUserId: 777 }, 777)).toBe(
+      false,
+    );
+
+    const first = await ledger.importLegacyBotFindings({
+      scope: LEDGER_SCOPE_A,
+      botUserId,
+      fence: LEDGER_FENCE_1,
+      candidates: [
+        {
+          findingId: "f_00000000000000000000000001",
+          fingerprint: "fp-1",
+          file: "src/a.ts",
+          line: 10,
+          endLine: 12,
+          severity: "high",
+          title: "Verified bot thread finding",
+          source: "thread",
+          commentId: 101,
+          threadNodeId: "PRRT_101",
+          headSha: LEDGER_SHA_1,
+          authorUserId: botUserId,
+          authorType: "Bot",
+        },
+        {
+          findingId: "f_00000000000000000000000002",
+          fingerprint: "fp-2",
+          file: "src/b.ts",
+          line: 20,
+          severity: "critical",
+          title: "Spoofed human using bot slug",
+          source: "summary",
+          headSha: LEDGER_SHA_1,
+          authorUserId: botUserId,
+          authorType: "User",
+        },
+        {
+          findingId: "f_00000000000000000000000003",
+          fingerprint: "fp-3",
+          file: "src/c.ts",
+          line: 30,
+          severity: "medium",
+          title: "Different bot userId",
+          source: "thread",
+          headSha: LEDGER_SHA_1,
+          authorUserId: 888,
+          authorType: "Bot",
+        },
+      ],
+    });
+
+    expect(first).toEqual({
+      importedCount: 1,
+      rejectedCount: 2,
+      skippedExistingCount: 0,
+    });
+
+    await ledger.recordVerifiedReceipt({
+      scope: LEDGER_SCOPE_A,
+      findingId: "f_00000000000000000000000001",
+      kind: "fixed",
+      actorLogin: "alice",
+      actorUserId: 42,
+      headSha: LEDGER_SHA_2,
+      fence: LEDGER_FENCE_2,
+    });
+
+    const repeat = await ledger.importLegacyBotFindings({
+      scope: LEDGER_SCOPE_A,
+      botUserId,
+      fence: LEDGER_FENCE_2,
+      candidates: [
+        {
+          findingId: "f_00000000000000000000000001",
+          fingerprint: "fp-1",
+          file: "src/a.ts",
+          line: 10,
+          severity: "high",
+          title: "Should not reopen",
+          status: "open",
+          source: "thread",
+          headSha: LEDGER_SHA_1,
+          authorUserId: botUserId,
+          authorType: "Bot",
+        },
+      ],
+    });
+
+    expect(repeat).toEqual({
+      importedCount: 0,
+      rejectedCount: 0,
+      skippedExistingCount: 1,
+    });
+    const stored = await ledger.listExtendedFindings(LEDGER_SCOPE_A);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.status).toBe("fixed");
+  });
+
+  it("maps review severities to ledger severities and blocking thresholds consistently", () => {
+    expect(reviewSeverityToLedgerSeverity("P0")).toBe("critical");
+    expect(reviewSeverityToLedgerSeverity("P1")).toBe("high");
+    expect(reviewSeverityToLedgerSeverity("P2")).toBe("medium");
+    expect(reviewSeverityToLedgerSeverity("P3")).toBe("low");
+    expect(ledgerSeverityToReviewSeverity("critical")).toBe("P0");
+    expect(ledgerSeverityToReviewSeverity("info")).toBe("P3");
+    expect(isLedgerSeverityBlocking("critical", "P1")).toBe(true);
+    expect(isLedgerSeverityBlocking("high", "P1")).toBe(true);
+    expect(isLedgerSeverityBlocking("medium", "P1")).toBe(false);
+    expect(isLedgerSeverityBlocking("medium", "P2")).toBe(true);
+    expect(isLedgerSeverityBlocking("info", "P3")).toBe(false);
+  });
+
+  it("issues tenant-scoped lease-fenced Postgres queries and atomic receipt writes", async () => {
+    const queries: Array<{ readonly sql: string; readonly params: readonly unknown[] }> = [];
+    const client = {
+      query: vi.fn(async (sql: string, params: readonly unknown[] = []) => {
+        queries.push({ sql, params });
+        if (sql.includes("INSERT INTO finding_ledger_v2")) {
+          return { rowCount: 1, rows: [{ finding_id: "f_0000000000000000000000000A" }] };
+        }
+        if (sql.includes("SELECT lease_epoch")) {
+          return { rowCount: 1, rows: [{ lease_epoch: "1" }] };
+        }
+        if (sql.includes("UPDATE finding_ledger_v2")) {
+          return {
+            rowCount: 1,
+            rows: [
+              {
+                installation_id: "101",
+                repo_id: "202",
+                owner: "acme",
+                repo: "widgets",
+                pr_number: 7,
+                finding_id: "f_0000000000000000000000000A",
+                fingerprint: "src/auth.ts:42:null-deref",
+                status: "fixed",
+                severity: "high",
+                file: "src/auth.ts",
+                line: 42,
+                end_line: 45,
+                title: "Unchecked token expiry",
+                source: "thread",
+                comment_id: "9001",
+                thread_node_id: "PRRT_9001",
+                bot_user_id: "777",
+                head_sha: LEDGER_SHA_2,
+                work_item_id: LEDGER_FENCE_2.workItemId,
+                lease_epoch: "2",
+                updated_at: new Date("2026-01-02T00:00:00.000Z"),
+              },
+            ],
+          };
+        }
+        return { rowCount: 0, rows: [] };
+      }),
+    } as unknown as PoolClient;
+
+    const ledger = new PostgresFindingLedgerV2(client);
+    await ledger.upsertExtendedFindings(LEDGER_SCOPE_A, [makeLedgerFinding()], LEDGER_FENCE_1);
+    const updated = await ledger.recordVerifiedReceipt({
+      scope: LEDGER_SCOPE_A,
+      findingId: "f_0000000000000000000000000A",
+      kind: "fixed",
+      actorLogin: "maintainer",
+      actorUserId: 500,
+      headSha: LEDGER_SHA_2,
+      fence: LEDGER_FENCE_2,
+    });
+
+    expect(updated?.status).toBe("fixed");
+    expect(updated?.commentId).toBe(9001);
+    expect(queries.some((q) => q.sql.includes("INSERT INTO finding_ledger_receipts"))).toBe(true);
+    expect(
+      queries.some((q) =>
+        q.sql.includes("WHERE finding_ledger_v2.lease_epoch <= EXCLUDED.lease_epoch"),
+      ),
+    ).toBe(true);
+
+    const staleClient = {
+      query: vi.fn(async () => ({ rowCount: 0, rows: [] })),
+    } as unknown as Pool;
+    const staleLedger = new PostgresFindingLedgerV2(staleClient);
+    await expect(
+      staleLedger.upsertExtendedFindings(LEDGER_SCOPE_A, [makeLedgerFinding()], LEDGER_FENCE_1),
+    ).rejects.toSatisfy(
+      (error: unknown) => isAppError(error) && error.code === "agent_work.pr_actor_lease_lost",
+    );
   });
 });

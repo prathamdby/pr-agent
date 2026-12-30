@@ -35,11 +35,13 @@ import {
   type SpecialistOutcome,
 } from "../src/review/orchestrator/orchestratorTypes.ts";
 
+const TEST_BOT_USER_ID = 999;
+
 const emptyInventory = buildFindingInventory({
   threads: { status: "ok", threads: [] },
   summary: null,
   summaryComplete: true,
-  botLogin: "pr-agent[bot]",
+  botUserId: TEST_BOT_USER_ID,
   renames: new Map(),
   deletedPaths: new Set(),
 });
@@ -1042,6 +1044,8 @@ describe("orchestrator prompts", () => {
               {
                 databaseId: 501,
                 authorLogin: "pr-agent",
+                authorType: "Bot",
+                authorUserId: TEST_BOT_USER_ID,
                 body: `**P1** · **Existing defect**\n\ndetail\n\n${renderFindingMarker({ id: nearbyId, lens: "correctness", severity: "P1" })}`,
                 createdAt: "2026-01-01T00:00:00Z",
                 updatedAt: "2026-01-01T00:00:00Z",
@@ -1065,6 +1069,8 @@ describe("orchestrator prompts", () => {
               {
                 databaseId: 502,
                 authorLogin: "pr-agent",
+                authorType: "Bot",
+                authorUserId: TEST_BOT_USER_ID,
                 body: `**P1** · **Other file defect**\n\ndetail\n\n${renderFindingMarker({ id: otherFileId, lens: "correctness", severity: "P1" })}`,
                 createdAt: "2026-01-01T00:00:00Z",
                 updatedAt: "2026-01-01T00:00:00Z",
@@ -1076,7 +1082,7 @@ describe("orchestrator prompts", () => {
       },
       summary: null,
       summaryComplete: true,
-      botLogin: "pr-agent[bot]",
+      botUserId: TEST_BOT_USER_ID,
       renames: new Map(),
       deletedPaths: new Set(),
     });
@@ -1148,6 +1154,8 @@ describe("orchestrator prompts", () => {
           {
             databaseId: rootCommentId,
             authorLogin: "pr-agent",
+            authorType: "Bot",
+            authorUserId: TEST_BOT_USER_ID,
             body: `**P1** · **Title ${findingId}**\n\ndetail\n\n${renderFindingMarker({ id: findingId, lens: "correctness", severity: "P1" })}`,
             createdAt: "2026-01-01T00:00:00Z",
             updatedAt: "2026-01-01T00:00:00Z",
@@ -1167,7 +1175,7 @@ describe("orchestrator prompts", () => {
       },
       summary: null,
       summaryComplete: true,
-      botLogin: "pr-agent[bot]",
+      botUserId: TEST_BOT_USER_ID,
       renames: new Map(),
       deletedPaths: new Set(),
     });
@@ -1260,7 +1268,7 @@ describe("orchestrator prompts", () => {
           threads: { status: "partial", threads: [] },
           summary: null,
           summaryComplete: true,
-          botLogin: "pr-agent[bot]",
+          botUserId: TEST_BOT_USER_ID,
           renames: new Map(),
           deletedPaths: new Set(),
         }),

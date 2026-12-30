@@ -39,16 +39,17 @@ import { unfencedSurface } from "../src/agentWork/writeFence.ts";
 function comment(
   partial: Partial<ReviewThreadComment> & Pick<ReviewThreadComment, "id">,
 ): ReviewThreadComment {
+  const userId = partial.userId ?? 1;
   return {
     inReplyToId: null,
     pullRequestReviewId: 100,
-    userId: 1,
+    userId,
     body: "**P1** · **Finding**",
     path: "src/a.ts",
     line: 4,
     originalLine: 4,
     htmlUrl: `https://github.com/o/r/pull/1#discussion_r${partial.id}`,
-    authorType: "User",
+    authorType: userId === 1 ? "Bot" : "User",
     ...partial,
   };
 }
@@ -209,7 +210,7 @@ describe("reviewPriorFeedback", () => {
           id: 10,
           in_reply_to_id: null,
           pull_request_review_id: 100,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P1** · **Missing await**",
           path: "src/a.ts",
           line: 4,
@@ -242,7 +243,7 @@ describe("reviewPriorFeedback", () => {
           id: 10,
           in_reply_to_id: null,
           pull_request_review_id: 100,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P1** · **Missing await**",
           path: "src/a.ts",
           line: 4,
@@ -282,7 +283,7 @@ describe("reviewPriorFeedback", () => {
 
   it("keeps unauthorized replies as evidence and only authorizes matching maintainer metadata", () => {
     const comments: ReviewThreadComment[] = [
-      comment({ id: 1, userId: 99, body: "**P1** · **Finding**" }),
+      comment({ id: 1, userId: 99, authorType: "Bot", body: "**P1** · **Finding**" }),
       comment({
         id: 2,
         inReplyToId: 1,
@@ -315,6 +316,7 @@ describe("reviewPriorFeedback", () => {
         id: 6,
         inReplyToId: 1,
         userId: 99,
+        authorType: "Bot",
         authorAssociation: "OWNER",
         body: "Bot text must not authorize",
       }),
@@ -367,7 +369,7 @@ describe("reviewPriorFeedback", () => {
   it("uses the default maintainer associations when none are supplied", () => {
     const [thread] = assembleBotReviewThreads(
       [
-        comment({ id: 1, userId: 99, body: "**P1** · **Finding**" }),
+        comment({ id: 1, userId: 99, authorType: "Bot", body: "**P1** · **Finding**" }),
         comment({ id: 2, inReplyToId: 1, userId: 10, authorAssociation: "OWNER", body: "owner" }),
         comment({ id: 3, inReplyToId: 1, userId: 11, authorAssociation: "NONE", body: "none" }),
         comment({
@@ -402,7 +404,7 @@ describe("reviewPriorFeedback", () => {
           id: 1,
           in_reply_to_id: null,
           pull_request_review_id: 10,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P1** · **General**",
           path: "src/a.ts",
           line: 1,
@@ -421,7 +423,7 @@ describe("reviewPriorFeedback", () => {
           id: 3,
           in_reply_to_id: null,
           pull_request_review_id: 11,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P0** · **Security**",
           path: "src/b.ts",
           line: 2,
@@ -440,7 +442,7 @@ describe("reviewPriorFeedback", () => {
           id: 5,
           in_reply_to_id: null,
           pull_request_review_id: 12,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P2** · **Quality**",
           path: "src/c.ts",
           line: 3,
@@ -459,7 +461,7 @@ describe("reviewPriorFeedback", () => {
           id: 7,
           in_reply_to_id: null,
           pull_request_review_id: 13,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P3** · **Tests**",
           path: "src/d.ts",
           line: 4,
@@ -573,7 +575,7 @@ describe("reviewPriorFeedback", () => {
           id: 4,
           in_reply_to_id: null,
           pull_request_review_id: 20,
-          user: { id: 1 },
+          user: { id: 1, type: "Bot" },
           body: "**P1** · **Leak**",
           path: "src/leak.ts",
           line: 2,

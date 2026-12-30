@@ -63,16 +63,16 @@ export type PublishSummaryOnlyResult =
 function actionLineCoverage(
   coverage: Exclude<ReviewCoverage, { readonly kind: "none" }>,
 ): ReviewActionLineCoverage {
+  if (coverage.kind === "full") {
+    return {
+      kind: "full",
+      failed: [],
+    };
+  }
   const skipped =
     coverage.skipped != null && coverage.skipped.length > 0
       ? { skipped: [...coverage.skipped] }
       : {};
-  if (coverage.kind === "full")
-    return {
-      kind: "full",
-      failed: [],
-      ...skipped,
-    };
   return {
     kind: "partial",
     failed: coverage.failed ?? [],
@@ -177,11 +177,8 @@ export async function publishReviewSummaryOnly(
   let reviewComments: readonly PublishedReviewComment[] = [];
   if (placementsNeedingUrls) {
     try {
-      const [botLogin, listed] = await Promise.all([
-        session.prSurface.getBotLogin(),
-        session.prSurface.listReviewComments(),
-      ]);
-      reviewComments = publishedReviewComments(listed.comments, botLogin);
+      const listed = await session.prSurface.listReviewComments();
+      reviewComments = publishedReviewComments(listed.comments, session.botUserId ?? 0);
       if (listed.truncated) {
         logWarn("review_inline_comment_urls_truncated", {
           mode,
@@ -472,15 +469,22 @@ type PublishedReviewComment = {
 function publishedReviewComments(
   comments: readonly Pick<
     PrReviewComment,
-    "path" | "line" | "id" | "htmlUrl" | "inReplyToId" | "authorLogin" | "pullRequestReviewId"
+    | "path"
+    | "line"
+    | "id"
+    | "htmlUrl"
+    | "inReplyToId"
+    | "userId"
+    | "authorType"
+    | "pullRequestReviewId"
   >[],
-  botLogin: string,
+  botUserId: number,
 ): PublishedReviewComment[] {
   return comments
     .flatMap((comment) =>
       comment.inReplyToId != null ||
       comment.pullRequestReviewId == null ||
-      !isBotAuthor(comment.authorLogin, botLogin) ||
+      !isBotAuthor(comment, botUserId) ||
       comment.path == null ||
       comment.line == null
         ? []

@@ -77,6 +77,7 @@ export function seedBotFindingThreads(
         id: thread.rootCommentId,
         userId: SEEDED_BOT_USER_ID,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
         pullRequestReviewId: 10_000 + thread.rootCommentId,
         path: thread.path,
         line: thread.line,
@@ -91,6 +92,7 @@ export function seedBotFindingThreads(
           id: nextReplyId++,
           inReplyToId: thread.rootCommentId,
           userId: 7,
+          authorType: "User",
           body: reply,
         }),
       );
@@ -101,6 +103,8 @@ export function seedBotFindingThreads(
           id: nextReplyId++,
           inReplyToId: thread.rootCommentId,
           userId: SEEDED_BOT_USER_ID,
+          authorLogin: "pr-agent[bot]",
+          authorType: "Bot",
           body: "**Triage**: handled",
         }),
       );
@@ -111,6 +115,8 @@ export function seedBotFindingThreads(
           id: thread.verificationStubCommentId,
           inReplyToId: thread.rootCommentId,
           userId: SEEDED_BOT_USER_ID,
+          authorLogin: "pr-agent[bot]",
+          authorType: "Bot",
           body: `${VERIFICATION_STUB_MARKER}\n**Verification**: stub`,
         }),
       );

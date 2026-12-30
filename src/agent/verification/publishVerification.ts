@@ -100,6 +100,7 @@ type PublishVerificationParams = {
   readonly changedMembershipComplete?: boolean;
   readonly policyResult: RepoPolicyResult;
   readonly leaseEpoch: number | null;
+  readonly botUserId?: number;
 };
 
 function withStubMarker(body: string, operationMarker?: string): string {
@@ -112,11 +113,10 @@ function withStubMarker(body: string, operationMarker?: string): string {
 }
 
 function terminalSuccessStubBody(
-  verdict: Extract<VerificationVerdict, { verdict: "fixed" | "already-resolved" }>,
+  _verdict: Extract<VerificationVerdict, { verdict: "fixed" }>,
   operationMarker?: string,
 ): string {
-  const label = verdict.verdict === "fixed" ? "Fixed" : "Already resolved";
-  return withStubMarker(redactReviewText(`**Verification**: ${label}`), operationMarker);
+  return withStubMarker(redactReviewText("**Verification**: Fixed"), operationMarker);
 }
 
 function dismissedReplyBody(
@@ -150,6 +150,7 @@ async function recoverVerificationMutation(params: {
   readonly stubCommentId?: number;
   readonly threadNodeId?: string;
   readonly expectedBody: string;
+  readonly botUserId: number;
 }): Promise<OperationIntentRecovery<number | undefined>> {
   if (params.publishRecordId != null) {
     const { rows } = await params.pool.query<{ detail: unknown }>(
@@ -224,10 +225,7 @@ async function recoverVerificationMutation(params: {
       if (detail.__result === true) {
         stubProven = true;
         stubCommentId = params.stubCommentId;
-      } else if (
-        detail.__result === false &&
-        (params.verdict === "fixed" || params.verdict === "already-resolved")
-      ) {
+      } else if (detail.__result === false && params.verdict === "fixed") {
         stubProven = true;
       }
     }
@@ -245,14 +243,13 @@ async function recoverVerificationMutation(params: {
     }
   }
   if (!stubProven) {
-    const botLogin = await params.prSurface.getBotLogin();
     const { comments, truncated } = await params.prSurface.listReviewComments();
     stubCommentId =
       findCommentIdByMarker(
         comments,
         params.marker,
         (comment) =>
-          comment.authorLogin === botLogin &&
+          isBotAuthor(comment, params.botUserId) &&
           comment.inReplyToId === params.rootCommentId &&
           comment.body === params.expectedBody,
       ) ?? undefined;
@@ -477,6 +474,7 @@ async function withVerificationThreadOperation(
         stubCommentId: expectedStubId,
         threadNodeId: requirements.threadNodeId,
         expectedBody: requirements.body(operationMarker),
+        botUserId: params.botUserId ?? 0,
       });
     },
     isKnownNoAcceptanceError: (error) => {
@@ -620,13 +618,13 @@ function objectionAnswerBody(
 
 function existingAnswerCommentId(
   snapshot: ReviewThreadSnapshot,
-  botLogin: string,
+  botUserId: number,
   commentId: number,
   updatedAt: string,
 ): number | undefined {
   const match = snapshot.comments.find(
     (comment) =>
-      isBotAuthor(comment.authorLogin, botLogin) &&
+      isBotAuthor(comment, botUserId) &&
       commentCarriesObjectionAnswer(comment.body, commentId, updatedAt),
   );
   return match?.databaseId;
@@ -648,6 +646,7 @@ async function recoverObjectionAnswer(params: {
   readonly rootCommentId: number;
   readonly objectionCommentId: number;
   readonly updatedAt: string;
+  readonly botUserId: number;
 }): Promise<OperationIntentRecovery<number>> {
   if (params.publishRecordId != null) {
     const { rows } = await params.pool.query<{ detail: unknown }>(
@@ -700,7 +699,6 @@ async function recoverObjectionAnswer(params: {
     }
     return { kind: "reconciled", value: detail.__result.commentId };
   }
-  const botLogin = await params.prSurface.getBotLogin();
   const listed = await params.prSurface.listReviewComments();
   if (listed.truncated) {
     throw new Error("Verification objection answer recovery listing is truncated");
@@ -708,7 +706,7 @@ async function recoverObjectionAnswer(params: {
   const commentId = findCommentIdByMarker(
     listed.comments,
     renderObjectionAnswerMarker(params.objectionCommentId, params.updatedAt),
-    (comment) => isBotAuthor(comment.authorLogin, botLogin),
+    (comment) => isBotAuthor(comment, params.botUserId),
   );
   if (commentId != null) return { kind: "reconciled", value: commentId };
   if (rows.length >= 16)
@@ -782,6 +780,7 @@ async function publishObjectionAnswer(params: {
         rootCommentId: params.thread.rootCommentId,
         objectionCommentId: params.decision.commentId,
         updatedAt: params.decision.updatedAt,
+        botUserId: params.publish.botUserId ?? 0,
       }),
     mutate: () =>
       params.publish.prSurface
@@ -887,7 +886,7 @@ async function postObjectionAnswers(params: {
       };
     }
   }
-  const botLogin = await params.publish.prSurface.getBotLogin();
+  const botUserId = params.publish.botUserId ?? 0;
   const journal: VerificationObjectionJournalEntry[] = [...confirmedQuiet];
   let answered = 0;
   for (const decision of answers) {
@@ -896,7 +895,7 @@ async function postObjectionAnswers(params: {
     if (objection == null || live == null) continue;
     const existing = existingAnswerCommentId(
       snapshot,
-      botLogin,
+      botUserId,
       decision.commentId,
       decision.updatedAt,
     );
@@ -1045,6 +1044,7 @@ export async function publishVerification(
               threadNodeId: resolution.threadNodeId,
               findingId,
               kind: "fixed",
+              botUserId: params.botUserId ?? 0,
             }))
           ) {
             accepted();
@@ -1083,6 +1083,7 @@ export async function publishVerification(
                   threadNodeId: resolution.threadNodeId,
                   findingId,
                   kind: "fixed",
+                  botUserId: params.botUserId ?? 0,
                   ownCommentId: priorStubId,
                 })) ?? "");
           const operation = await withVerificationThreadOperation(
@@ -1300,6 +1301,7 @@ export async function publishVerification(
               threadNodeId: resolution.threadNodeId,
               findingId,
               kind: "dismissed",
+              botUserId: params.botUserId ?? 0,
               ownCommentId: priorStubId,
             })) ?? "";
           const operation = await withVerificationThreadOperation(

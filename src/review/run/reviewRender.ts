@@ -570,9 +570,9 @@ export type SummaryPlacement = InlinePlacement & { readonly findingRow?: Finding
 const DURABLE_ROW_TITLE_MAX_CHARS = 80;
 const HTML_COMMENT_DASH_RE = /--/g;
 const HTML_COMMENT_CLOSE_RE = />/g;
-const CONTROL_MARKER_OPEN_RE = /<!--(?=\s*pr-agent:)/g;
+export const CONTROL_MARKER_OPEN_RE = /<!--/gi;
 
-function neutralizeControlMarkers(text: string): string {
+export function neutralizeControlMarkers(text: string): string {
   return text.replace(CONTROL_MARKER_OPEN_RE, "&lt;!--");
 }
 
@@ -934,7 +934,7 @@ export function formatReviewCoverageStatus(coverage: ReviewActionLineCoverage): 
     base = `with no coverage (${names} failed)`;
   } else if (coverage.kind !== "full" && failed) {
     base = `except ${names}`;
-  } else if (coverage.kind === "partial" || coverage.skipped?.includes("security") === true) {
+  } else if (coverage.kind === "partial" || (coverage.skipped?.length ?? 0) > 0) {
     base = "with partial coverage";
   }
   return unjudgedText.length > 0 ? `${base}, ${unjudgedText}` : base;
@@ -1022,7 +1022,7 @@ function buildReviewSummaryBody(
     coverageStatusText: formatReviewCoverageStatus(coverage),
     followUpCount: payload.followUps.length,
     suppressReadyToMerge:
-      coverage.unread === true || coverage.skipped?.includes("security") === true,
+      coverage.kind !== "full" || coverage.unread === true || (coverage.skipped?.length ?? 0) > 0,
     unjudged: unjudgedLenses.length > 0,
     skipped: coverage.skipped,
   });

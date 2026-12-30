@@ -120,7 +120,7 @@ const emptyFindingInventory = buildFindingInventory({
   threads: { status: "ok", threads: [] },
   summary: null,
   summaryComplete: true,
-  botLogin: "pr-agent[bot]",
+  botUserId: 1,
   renames: new Map(),
   deletedPaths: new Set(),
 });

@@ -577,6 +577,7 @@ export async function tryLightweightAutoReviewCompletion(
     leaseEpoch: number | null;
     boss?: PgBoss;
     checkFailSeverity: "P0" | "P1" | "P2" | "P3";
+    botUserId?: number;
   },
 ): Promise<LightweightAutoReviewResult> {
   if (params.item.source !== "auto") return { handled: false };
@@ -604,6 +605,7 @@ export async function tryLightweightAutoReviewCompletion(
     await loadFindingInventoryOrUnavailable(params.prSurface, {
       renames: new Map(),
       deletedPaths: new Set(),
+      ...(params.botUserId != null ? { botUserId: params.botUserId } : {}),
     }),
     { kind: "not_reviewed" },
     params.checkFailSeverity,

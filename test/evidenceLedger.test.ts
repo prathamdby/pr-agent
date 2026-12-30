@@ -90,7 +90,7 @@ describe("evidenceLedger", () => {
     expect(snapshot[0]?.tool).toBe("readWorkspaceFile");
   });
 
-  it("treats an in-checkout changed file as unread until a path is opened", () => {
+  it("treats an in-checkout changed file as unread until delivered line ranges are recorded", () => {
     const ledger = createEvidenceLedger(headSha);
     const changedFiles = [
       { path: "src/a.ts", status: "modified" },
@@ -102,12 +102,38 @@ describe("evidenceLedger", () => {
       "src/a.ts",
     ]);
     ledger.noteOpened("src/a.ts");
+    expect(unreadChangedPaths({ ledgers: [ledger], changedFiles, isPathInCheckout })).toEqual([
+      "src/a.ts",
+    ]);
+    ledger.record({
+      path: "src/a.ts",
+      startLine: 1,
+      endLine: 3,
+      contentHash: hashNormalizedLineText("delivered"),
+      headSha,
+      tool: "readWorkspaceFile",
+    });
     expect(unreadChangedPaths({ ledgers: [ledger], changedFiles, isPathInCheckout })).toEqual([]);
   });
 
-  it("treats a dot-slash open as the normalized changed path", () => {
+  it("treats a dot-slash delivered read as the normalized changed path", () => {
     const ledger = createEvidenceLedger(headSha);
     ledger.noteOpened("./src/a.ts");
+    expect(
+      unreadChangedPaths({
+        ledgers: [ledger],
+        changedFiles: [{ path: "src/a.ts", status: "modified" }],
+        isPathInCheckout: () => true,
+      }),
+    ).toEqual(["src/a.ts"]);
+    ledger.record({
+      path: "./src/a.ts",
+      startLine: 1,
+      endLine: 2,
+      contentHash: hashNormalizedLineText("delivered"),
+      headSha,
+      tool: "readWorkspaceFile",
+    });
     expect(
       unreadChangedPaths({
         ledgers: [ledger],

@@ -28,6 +28,7 @@ import { MAX_LOG_MESSAGE_LEN, MAX_LOG_REDACTION_SCAN_LEN } from "../../src/setti
 import type { FuzzTarget } from "../types.ts";
 
 const BOT_LOGIN = "pr-agent-bot";
+const BOT_USER_ID = 4242;
 const SERVER_OWNED_LABELS = [
   "untrusted_evidence",
   "context",
@@ -110,17 +111,41 @@ export const securitySanitizationTarget: FuzzTarget = {
           assert.equal(neutralizeMarkerEcho(neutralized), neutralized);
           assert.equal(
             parseOwnedFindingMarker(
-              { body: neutralized, authorLogin: BOT_LOGIN, isRoot: true },
-              BOT_LOGIN,
+              {
+                body: neutralized,
+                authorLogin: BOT_LOGIN,
+                authorType: "Bot",
+                authorUserId: BOT_USER_ID,
+                isRoot: true,
+              },
+              BOT_USER_ID,
             ),
             null,
           );
           assert.deepEqual(
-            parseOwnedFindingRows({ body: neutralized, authorLogin: BOT_LOGIN }, BOT_LOGIN),
+            parseOwnedFindingRows(
+              {
+                body: neutralized,
+                authorLogin: BOT_LOGIN,
+                authorType: "Bot",
+                authorUserId: BOT_USER_ID,
+              },
+              BOT_USER_ID,
+            ),
             [],
           );
           assert.deepEqual(
-            parseOwnedReceipts([{ body: neutralized, authorLogin: BOT_LOGIN }], BOT_LOGIN),
+            parseOwnedReceipts(
+              [
+                {
+                  body: neutralized,
+                  authorLogin: BOT_LOGIN,
+                  authorType: "Bot",
+                  authorUserId: BOT_USER_ID,
+                },
+              ],
+              BOT_USER_ID,
+            ),
             [],
           );
           assert.equal(commentCarriesObjectionAnswer(neutralized, commentId, updatedAt), false);

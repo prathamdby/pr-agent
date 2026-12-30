@@ -10,11 +10,17 @@ import type { InstallationOperation } from "../github/installationCapabilities.t
 import type { PrSurface } from "../github/prSurface.ts";
 import { decodeCheckRef } from "../github/prSurfaceMutation.ts";
 import type { ReviewCheckRunConclusion } from "../github/reviewPublish.ts";
-import { loadFindingInventory, type FindingInventory } from "../review/findingMarker.ts";
+import {
+  loadFindingInventory,
+  surfaceBotUserId,
+  threadMutationLock,
+  type FindingInventory,
+} from "../review/findingMarker.ts";
 import type { FindingCheck, FindingCheckConclusion } from "../review/findingLifecycle.ts";
-import { threadMutationLock } from "../review/findingMarker.ts";
+import { reviewSeverityToLedgerSeverity } from "../review/findingLedger.ts";
 import type { ReviewCoverage } from "../review/orchestrator/orchestratorTypes.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
+import { zeroTrustVerdictAuthority } from "../review/verdictAuthority.ts";
 import { formatFindingCountClause } from "../review/run/reviewRender.ts";
 import { isCheckFailingSeverity } from "../review/reviewSchema.ts";
 import {
@@ -121,14 +127,6 @@ const PUBLISHED_COMMIT_STATUS: Record<FindingCheckConclusion, OwnVerdictSurfaces
     neutral: "error",
     success: "success",
   };
-
-const DEGRADED_APPROVE_REASONS = new Set<VerificationDegradationReason>([
-  "compare_files_truncated",
-  "inventory_narrowed",
-  "objection_answers_capped",
-  "objection_detection_incomplete",
-  "thread_resolution_denied",
-]);
 
 const hasAccess = (surface: PrSurface, operation: InstallationOperation) =>
   surface.capabilities == null || surface.capabilities.access(operation) === "available";
@@ -288,6 +286,7 @@ export function summaryCommentVerdictMeta(params: {
 }) {
   return {
     ownVerdictKind: params.kind,
+    ownCheckConclusion: params.conclusion,
     ...(params.kind === "partial" && params.note ? { ownVerdictNote: params.note } : {}),
     ...(params.partialReason != null ? { ownPartialReason: params.partialReason } : {}),
     ownCheckFailing: params.conclusion === "failure",
@@ -317,7 +316,12 @@ export function closeOutcomeForCoverage(
   coverage: ReviewCoverage | undefined,
   check: FindingCheck | undefined,
 ): OwnVerdictOutcome {
-  if (coverage?.kind === "partial") {
+  if (coverage == null || coverage.kind === "none") {
+    return check?.conclusion === "failure"
+      ? { kind: "published", conclusion: "failure", blockingCount: check.blockingCount }
+      : { kind: "not_published" };
+  }
+  if (coverage.kind === "partial") {
     return check?.conclusion === "failure"
       ? { kind: "published", conclusion: "failure", blockingCount: check.blockingCount }
       : { kind: "partial", note: coverage.note };
@@ -350,11 +354,20 @@ export function ownVerdictFromSummaryDetail(
         : "Partial specialist coverage.";
     return { kind: "partial", note };
   }
-  if (detail.ownCheckFailing === true)
+  if (detail.ownCheckFailing === true) {
     return { kind: "published", conclusion: "failure", blockingCount };
-  if (detail.ownCheckIncomplete === true)
+  }
+  if (detail.ownCheckIncomplete === true || detail.lightweightCompletion === true) {
     return { kind: "published", conclusion: "neutral", blockingCount: 0 };
-  return { kind: "published", conclusion: "success", blockingCount: 0 };
+  }
+  const explicitSuccess =
+    detail.ownVerdictKind === "published" &&
+    detail.ownCheckFailing === false &&
+    (detail.ownCheckConclusion === "success" || detail.ownBlockingCount === 0);
+  if (explicitSuccess) {
+    return { kind: "published", conclusion: "success", blockingCount: 0 };
+  }
+  return { kind: "not_published" };
 }
 
 async function ensureReviewCheckRunStarted(
@@ -995,19 +1008,6 @@ function isTrustedResolvedThread(
   );
 }
 
-function everyOwnedReviewThreadResolved(
-  inventory: FindingInventory,
-  resolutionDeniedRootCommentIds: ReadonlySet<number>,
-): boolean {
-  for (const f of inventory.findings.values()) {
-    if (f.source !== "thread") continue;
-    if (!isTrustedResolvedThread(f, resolutionDeniedRootCommentIds)) return false;
-  }
-  return inventory.sameIdCopies.every(
-    (c) => c.source !== "thread" || isTrustedResolvedThread(c, resolutionDeniedRootCommentIds),
-  );
-}
-
 export function receiptBackedVerificationCheck(
   inventory: FindingInventory,
   checkFailSeverity: Config["review"]["checkFailSeverity"],
@@ -1082,6 +1082,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
   readonly degradation: readonly VerificationDegradationReason[];
   readonly resolutionDeniedRootCommentIds?: readonly number[];
   readonly holdingThreadMutationLock?: boolean;
+  readonly botUserId?: number;
 }): Promise<VerificationVerdictRefreshOutcome> {
   const { prSurface, pool, resourceKey, workItemId } = params;
   let outcome: VerificationVerdictRefreshOutcome = { kind: "applied" };
@@ -1102,9 +1103,11 @@ export async function refreshReviewVerdictAfterVerification(params: {
         skip("active_review");
         return;
       }
+      const resolvedBotUserId = params.botUserId ?? surfaceBotUserId(prSurface);
       const inventory = await loadFindingInventory(prSurface, {
         renames: new Map(),
         deletedPaths: new Set(),
+        ...(resolvedBotUserId != null ? { botUserId: resolvedBotUserId } : {}),
       });
       const deniedRootIds = new Set(params.resolutionDeniedRootCommentIds ?? []);
       const check = receiptBackedVerificationCheck(
@@ -1118,28 +1121,27 @@ export async function refreshReviewVerdictAfterVerification(params: {
         return;
       }
       const [botLogin, reviews] = await Promise.all([
-        prSurface.getBotLogin(),
+        resolvedBotUserId != null ? Promise.resolve("") : prSurface.getBotLogin(),
         prSurface.listPullRequestReviews(),
       ]);
-      const standing = reviews.findLast(
-        (r) =>
-          r.authorLogin === botLogin && (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED"),
-      )?.state;
+      const standing = reviews.findLast((r) => {
+        if (r.state !== "APPROVED" && r.state !== "CHANGES_REQUESTED") return false;
+        if (resolvedBotUserId != null && resolvedBotUserId > 0) {
+          return r.userId === resolvedBotUserId;
+        }
+        return r.authorLogin === botLogin;
+      })?.state;
       const event = verificationReviewEvent(
         { conclusion, blockingCount: check.blockingCount },
         standing === "APPROVED" || standing === "CHANGES_REQUESTED" ? standing : undefined,
       );
       const targetEvent = event ?? (conclusion === "success" ? "APPROVE" : "REQUEST_CHANGES");
-      const degradedApprove =
-        targetEvent === "APPROVE" &&
-        everyOwnedReviewThreadResolved(inventory, deniedRootIds) &&
-        params.degradation.every((r) => DEGRADED_APPROVE_REASONS.has(r));
       const degradedRequestChanges =
         targetEvent === "REQUEST_CHANGES" &&
         params.degradation.every(
           (r) => r === "thread_resolution_degraded" || r === "thread_resolution_denied",
         );
-      if (params.degradation.length > 0 && !degradedApprove && !degradedRequestChanges) {
+      if (params.degradation.length > 0 && !degradedRequestChanges) {
         outcome = { kind: "skipped", reason: "verification_degraded" };
         logInfo("verification_review_verdict_skipped", {
           workItemId,
@@ -1158,8 +1160,53 @@ export async function refreshReviewVerdictAfterVerification(params: {
         return;
       }
       const latestReview = await getLatestReviewVerdictState(pool, resourceKey, params.headSha);
-      if (conclusion === "success" && latestReview.outcome === "incomplete") {
-        skip("incomplete_review");
+      const ledgerFindings = [...inventory.findings.values(), ...inventory.sameIdCopies].flatMap(
+        (finding) => {
+          if (finding.severity === "unknown") return [];
+          const resolved = isTrustedResolvedThread(finding, deniedRootIds);
+          return [
+            {
+              id: finding.id,
+              scope: {
+                installationId: 1,
+                repoId: 1,
+                owner: prSurface.owner,
+                repo: prSurface.repo,
+                prNumber: prSurface.prNumber,
+              },
+              fingerprint: `${finding.path}:${finding.line ?? 0}:${finding.id}`,
+              path: finding.path,
+              line: finding.line ?? 0,
+              severity: reviewSeverityToLedgerSeverity(finding.severity),
+              title: finding.title,
+              status: resolved ? ("fixed" as const) : ("open" as const),
+              headSha: params.headSha,
+              workItemId,
+              ...(finding.threadId != null ? { threadId: finding.threadId } : {}),
+              updatedAt: finding.createdAt,
+            },
+          ];
+        },
+      );
+      const authorityDecision = zeroTrustVerdictAuthority.decideStrict({
+        scope: {
+          installationId: 1,
+          repoId: 1,
+          owner: prSurface.owner,
+          repo: prSurface.repo,
+          prNumber: prSurface.prNumber,
+        },
+        headSha: params.headSha,
+        reviewedHeadSha: latestReview.outcome === "complete_published" ? params.headSha : null,
+        findings: ledgerFindings,
+        coverage: latestReview.outcome === "complete_published" ? "full" : "partial",
+        degraded: params.degradation.length > 0,
+        degradationReasons: params.degradation,
+        inventoryComplete: inventory.completeness === "complete",
+        checkFailSeverity: params.cfg.review.checkFailSeverity,
+      });
+      if (conclusion === "success" && authorityDecision.verdict !== "approve") {
+        skip(latestReview.outcome === "incomplete" ? "incomplete_review" : "no_review_for_head");
         return;
       }
       if (event) {
@@ -1173,6 +1220,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
           pool,
           leaseEpoch: params.leaseEpoch,
           operationKey: `verification:verdict_review:${workItemId}:${params.headSha}:${event}`,
+          ...(resolvedBotUserId != null ? { botUserId: resolvedBotUserId } : {}),
         });
       }
       const surfaceFailures: string[] = [];

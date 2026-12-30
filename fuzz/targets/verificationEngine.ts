@@ -247,8 +247,19 @@ export const verificationEngineTarget: FuzzTarget = {
       const intake = createVerificationIntakeHarness(priorRows);
       let head: "Fresh" | "Stale" = "Fresh";
       let threadResolved = false;
-      const threadComments: Array<{ body: string; authorLogin: string | null }> = [
-        { body: "Finding root body", authorLogin: BOT_LOGIN },
+      const botUserId = 9001;
+      const threadComments: Array<{
+        body: string;
+        authorLogin: string | null;
+        authorType?: string | null;
+        authorUserId?: number | null;
+      }> = [
+        {
+          body: "Finding root body",
+          authorLogin: BOT_LOGIN,
+          authorType: "Bot",
+          authorUserId: botUserId,
+        },
       ];
       const deniedIds = new Set<number>();
       let resolutionDenied = false;
@@ -258,7 +269,7 @@ export const verificationEngineTarget: FuzzTarget = {
       let seq = 0;
 
       const hasReceipt = () =>
-        parseOwnedReceipts(threadComments, BOT_LOGIN).some(
+        parseOwnedReceipts(threadComments, botUserId).some(
           (r) => (r.kind === "fixed" || r.kind === "dismissed") && r.id === FINDING_ID,
         );
 
@@ -301,6 +312,8 @@ export const verificationEngineTarget: FuzzTarget = {
           threadComments.push({
             body: `Verification\n${renderReceipt({ kind: receiptKind, id: FINDING_ID })}`,
             authorLogin: BOT_LOGIN,
+            authorType: "Bot",
+            authorUserId: botUserId,
           });
           if (!threadResolved) {
             if (action.denied) {
@@ -356,11 +369,7 @@ export const verificationEngineTarget: FuzzTarget = {
         }
 
         if (action.kind === "trigger_reply" || action.kind === "trigger_thread_state") {
-          if (
-            intake.queuedCount() === 0 &&
-            intake.recentAutoTriggers() >= 4 &&
-            action.kind === "trigger_reply"
-          ) {
+          if (intake.queuedCount() === 0 && intake.recentAutoTriggers() >= 4) {
             continue;
           }
           seq += 1;
@@ -414,10 +423,9 @@ export const verificationEngineTarget: FuzzTarget = {
             events.some((entry) => entry.event === "ignored_verification_reply_rate_limited")
           ) {
             triggerOutcome = "RateLimited";
-            assert.equal(action.kind, "trigger_reply");
           } else if (events.some((entry) => entry.event === "agent_work_enqueued")) {
             triggerOutcome = "Enqueued";
-            if (action.kind === "trigger_reply" && priorRecent >= 2) {
+            if (priorRecent >= 2) {
               replyOverCap = true;
             }
           }

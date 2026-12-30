@@ -158,6 +158,12 @@ vi.mock("../src/review/run/reviewRunSetup.ts", async (importOriginal) => {
     },
     hasOpened: (path: string) => testState.ledgerOpens[key].has(path),
     openedPaths: () => [...testState.ledgerOpens[key]],
+    deliveredRangesForPath: (path: string) =>
+      testState.ledgerOpens[key].has(path.replace(/^\.\//, ""))
+        ? ([[1, 1000]] as const)
+        : ([] as const),
+    hasDeliveredRangeForPath: (path: string) =>
+      testState.ledgerOpens[key].has(path.replace(/^\.\//, "")),
     covers: () => true,
     snapshot: () => testState.findingEvidence,
   });
@@ -681,7 +687,8 @@ describe("reviewRunCoverage", () => {
       failed: ["correctness"],
     });
     expect(reviewRunCoverage([], [], [], ["tests"])).toEqual({
-      kind: "full",
+      kind: "partial",
+      note: "Coverage partial: tests specialist skipped.",
       skipped: ["tests"],
     });
     const skippedSecurity = reviewRunCoverage([], [], [], ["security"]);
@@ -707,8 +714,11 @@ describe("reviewRunCoverage", () => {
       ],
     };
     expect(
-      canSkipSecurityForChangedPaths({ paths: ["README.md", "docs/guide.mdx"], truncated: false }),
+      canSkipSecurityForChangedPaths({ paths: ["README.md", "docs/guide.md"], truncated: false }),
     ).toBe(true);
+    expect(canSkipSecurityForChangedPaths({ paths: ["docs/guide.mdx"], truncated: false })).toBe(
+      false,
+    );
     expect(canSkipSecurityForChangedPaths({ paths: ["src/auth/login.ts"], truncated: false })).toBe(
       false,
     );
@@ -2791,7 +2801,11 @@ describe("runOrchestratedPrReview", () => {
     expect(testState.briefMessages.some((message) => message.includes("## tests focus"))).toBe(
       false,
     );
-    expect(skippedResult.coverage).toEqual({ kind: "full", skipped: ["tests"] });
+    expect(skippedResult.coverage).toEqual({
+      kind: "partial",
+      note: "Coverage partial: tests specialist skipped.",
+      skipped: ["tests"],
+    });
     expect(testState.ticks.map((tick) => tick.progressRevision)).toEqual([1, 2, 3, 4, 5]);
     expect(
       testState.ticks.slice(1).every((tick) => tick.specialists?.tests?.phase === "skipped"),

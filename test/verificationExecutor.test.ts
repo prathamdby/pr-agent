@@ -317,8 +317,14 @@ async function appendReceiptToReviewComment(rootCommentId: number, threadNodeId:
     listed.comments.map((comment) => {
       if (comment.id !== rootCommentId) return comment;
       const marker = parseOwnedFindingMarker(
-        { body: comment.body, authorLogin: comment.authorLogin, isRoot: true },
-        "pr-agent[bot]",
+        {
+          body: comment.body,
+          authorLogin: comment.authorLogin,
+          authorType: comment.authorType ?? "Bot",
+          userId: comment.userId ?? 999,
+          isRoot: true,
+        },
+        999,
       );
       const id = marker?.id ?? legacyFindingId(threadNodeId);
       const receipt = renderReceipt({ kind: "fixed", id });
@@ -395,10 +401,26 @@ describe("verification work definition", () => {
           preflight: {},
         }),
     );
-    mocks.runVerification.mockResolvedValue({
-      submitted: true,
-      payload: { verdicts: [] },
-    });
+    mocks.runVerification.mockImplementation(
+      async (params: { readonly inventory: readonly BotFindingThread[] }) => ({
+        submitted: true,
+        payload: {
+          verdicts: params.inventory.map((thread) => ({
+            verdict: "skipped" as const,
+            threadRootCommentId: thread.rootCommentId,
+            reason: "still open",
+          })),
+          objectionDecisions: params.inventory.flatMap((thread) =>
+            (thread.objections ?? []).map((objection) => ({
+              decision: "not_objection" as const,
+              commentId: objection.commentId,
+              updatedAt: objection.updatedAt,
+              reason: "not an objection",
+            })),
+          ),
+        },
+      }),
+    );
     mocks.publishVerification.mockReset().mockResolvedValue({ degradation: [] });
     mocks.publishVerificationFailure.mockResolvedValue({
       headSha: "a".repeat(40),
@@ -439,14 +461,14 @@ describe("verification work definition", () => {
     { scenario: "active full review", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "publisher failure", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "nonblocking finding", standing: "CHANGES_REQUESTED", event: "APPROVE" },
-    { scenario: "narrowed inventory", standing: "CHANGES_REQUESTED", event: "APPROVE" },
+    { scenario: "narrowed inventory", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "review starts during refresh", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "latest approval", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "latest changes requested", standing: "APPROVED", event: "APPROVE" },
     { scenario: "self review", standing: "CHANGES_REQUESTED", event: "COMMENT" },
-    { scenario: "truncated objections", standing: "CHANGES_REQUESTED", event: "APPROVE" },
-    { scenario: "capped objections", standing: "CHANGES_REQUESTED", event: "APPROVE" },
-    { scenario: "truncated compare", standing: "CHANGES_REQUESTED", event: "APPROVE" },
+    { scenario: "truncated objections", standing: "CHANGES_REQUESTED", event: undefined },
+    { scenario: "capped objections", standing: "CHANGES_REQUESTED", event: undefined },
+    { scenario: "truncated compare", standing: "CHANGES_REQUESTED", event: undefined },
     { scenario: "degraded publisher", standing: "APPROVED", event: undefined },
     { scenario: "partial inventory blocker", standing: "APPROVED", event: "REQUEST_CHANGES" },
     { scenario: "partial inventory clear", standing: "CHANGES_REQUESTED", event: undefined },
@@ -867,7 +889,12 @@ describe("verification work definition", () => {
           (event) => event.kind === "listReviewComments" || event.kind === "listPullRequestReviews",
         )
         .map((event) => event.kind);
-      return { submitted: true, payload: { verdicts: [] } };
+      return {
+        submitted: true,
+        payload: {
+          verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "still open" }],
+        },
+      };
     });
     controls.events.length = 0;
 
@@ -1465,7 +1492,6 @@ describe("verification work definition", () => {
       [1, { threadNodeId: "node-1", isResolved: false }],
       [2, { threadNodeId: "node-2", isResolved: false }],
     ]);
-    mocks.runVerification.mockResolvedValue({ submitted: true, payload: { verdicts: [] } });
 
     let executeResult: unknown;
     configureExecution(async (spec) => {
@@ -1507,7 +1533,6 @@ describe("verification work definition", () => {
     configureVerificationThreads(
       ids.map((id) => [id, { threadNodeId: `node-${id}`, isResolved: false }] as const),
     );
-    mocks.runVerification.mockResolvedValue({ submitted: true, payload: { verdicts: [] } });
     const escalation = { attempt: 2, kinds: ["tool_rounds"] as const };
 
     let executeResult: unknown;
@@ -1550,10 +1575,6 @@ describe("verification work definition", () => {
     seedBotFindingThreads([findingThread(1)]);
     configureVerificationThreads([[1, { threadNodeId: "node-1", isResolved: false }]]);
     await addUserObjections(1, [{ id: 50, createdAt: "2026-01-01T14:32:47Z" }]);
-    mocks.runVerification.mockResolvedValue({
-      submitted: true,
-      payload: { verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "open" }] },
-    });
 
     await runExecution();
 
@@ -1611,10 +1632,6 @@ describe("verification work definition", () => {
         createdAt: `2026-01-01T14:${String(index).padStart(2, "0")}:00Z`,
       })),
     );
-    mocks.runVerification.mockResolvedValue({
-      submitted: true,
-      payload: { verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "open" }] },
-    });
 
     let executeResult: unknown;
     configureExecution(async (spec) => {
@@ -1652,7 +1669,6 @@ describe("verification work definition", () => {
       ids.map((id) => [id, { threadNodeId: `node-${id}`, isResolved: false }] as const),
     );
     await addUserObjections(12, [{ id: 90, createdAt: "2026-01-01T14:32:47Z" }]);
-    mocks.runVerification.mockResolvedValue({ submitted: true, payload: { verdicts: [] } });
     const escalation = { attempt: 2, kinds: ["tool_rounds"] as const };
 
     let executeResult: unknown;
@@ -1855,10 +1871,7 @@ describe("verification work definition", () => {
 
     expect(mocks.runVerification).toHaveBeenCalledWith(
       expect.objectContaining({
-        inventory: [
-          expect.objectContaining({ rootCommentId: 1 }),
-          expect.objectContaining({ rootCommentId: 3 }),
-        ],
+        inventory: [expect.objectContaining({ rootCommentId: 1 })],
       }),
     );
   });
@@ -1907,6 +1920,39 @@ describe("verification work definition", () => {
     expect(mocks.publishVerification).toHaveBeenCalled();
     expect(mocks.publishVerificationFailure).not.toHaveBeenCalled();
     expect(mocks.clearVerificationFailureSignal).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a fixed verdict citing a pushed commit that modifies an unrelated file", async () => {
+    const unrelatedSha = "c".repeat(40);
+    seedBotFindingThreads([findingThread(1, { path: "src/auth.ts", line: 20 })]);
+    durablePrSurfaceControls().setChangedFilesResult({
+      files: [
+        { filename: "README.md", status: "modified", additions: 1, deletions: 0, changes: 1 },
+      ],
+      truncated: false,
+      omittedCountLowerBound: 0,
+      totalChanges: 1,
+      headSha: "a".repeat(40),
+    });
+    durablePrSurfaceControls().setPushedCommits([{ sha: unrelatedSha, subject: "docs: typo" }]);
+    mocks.runVerification.mockResolvedValueOnce({
+      submitted: true,
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed",
+            threadRootCommentId: 1,
+            commitSha: unrelatedSha,
+            evidence: "unrelated docs commit",
+          },
+        ],
+      },
+    });
+
+    await expect(runExecution()).rejects.toMatchObject({
+      code: "verification.validation_failed",
+    });
+    expect(mocks.publishVerification).not.toHaveBeenCalled();
   });
 
   it("loads conversation comments once before the stale-head exit in verification", async () => {
@@ -2139,6 +2185,8 @@ describe("verification work definition", () => {
         id: 77,
         inReplyToId: null,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorUserId: 999,
         body: `${REVIEW_SUMMARY_SENTINEL}\n${renderFindingRowMarker({
           id: summaryId,
           lens: "review",
@@ -2152,7 +2200,7 @@ describe("verification work definition", () => {
 
     const inventory = await loadFindingInventoryFromThreads(surface, {
       threads: { status: "ok", threads: [] },
-      botLogin: "pr-agent[bot]",
+      botUserId: 999,
       renames: new Map(),
       deletedPaths: new Set(),
       conversationComments,

@@ -5,6 +5,7 @@
 type CoverageKind =
     | Full
     | Partial
+    | None
 
 type CheckKind =
     | NoCheck
@@ -70,7 +71,25 @@ impl State {
 
     action close_from_coverage(self) -> State {
         require self.verdict == VUnset;
-        if self.coverage == Partial {
+        if self.coverage == None {
+            if self.check == CheckFailure {
+                Self {
+                    ..self,
+                    verdict: VPublishedFailure,
+                    check_run: CRFailure,
+                    commit_status: CSFailure,
+                    review_event: RERequestChanges,
+                }
+            } else {
+                Self {
+                    ..self,
+                    verdict: VNotPublished,
+                    check_run: CRActionRequired,
+                    commit_status: CSError,
+                    review_event: RENone,
+                }
+            }
+        } else if self.coverage == Partial {
             if self.check == CheckFailure {
                 Self {
                     ..self,
@@ -188,9 +207,9 @@ impl State {
         }
     }
 
-    // Partial coverage must never produce APPROVE or a green check/status.
+    // Non-full coverage (partial or none) must never produce APPROVE or a green check/status.
     fn never_approve_partial(self) -> Bool {
-        self.coverage == Partial
+        self.coverage != Full
         ==> (
             self.review_event != REApprove && self.check_run != CRSuccess
             && self.commit_status != CSSuccess

@@ -588,8 +588,7 @@ export function buildFindingView(
         finding.state === "open" &&
         finding.aliasOf == null &&
         !observedIds.has(finding.id) &&
-        !cleanedIds.has(finding.id) &&
-        (finding.source === "thread" || outcomes.kind === "not_reviewed"),
+        !cleanedIds.has(finding.id),
     )
     .toSorted(compareCarried)
     .map((finding) =>
@@ -861,7 +860,6 @@ export type DuplicateCleanupOutcome = {
 
 export type DuplicateCleanupSurface = {
   readonly prNumber: number;
-  readonly getBotLogin: () => Promise<string>;
   readonly getReviewThread: (threadNodeId: string) => Promise<ReviewThreadSnapshot | null>;
   readonly replyAt: (
     target: Extract<ReplyTarget, { readonly kind: "inlineReviewThread" }>,
@@ -872,6 +870,7 @@ export type DuplicateCleanupSurface = {
 
 export type DuplicateCleanupDeps = {
   readonly surface: DuplicateCleanupSurface;
+  readonly botUserId: number;
   readonly withThreadLock: <T>(apply: () => Promise<T>) => Promise<T>;
   readonly publishStep: (step: DuplicateCleanupStep, mutate: () => Promise<void>) => Promise<void>;
 };
@@ -974,11 +973,11 @@ export function planSameIdCleanup(inventory: FindingInventory): DuplicateCleanup
 
 function hasDuplicateReceipt(
   thread: ReviewThreadSnapshot,
-  botLogin: string,
+  botUserId: number,
   duplicateId: FindingId,
   canonicalId: FindingId,
 ): boolean {
-  return parseOwnedReceipts(thread.comments, botLogin).some(
+  return parseOwnedReceipts(thread.comments, botUserId).some(
     (receipt) =>
       receipt.kind === "duplicate" &&
       receipt.id === duplicateId &&
@@ -987,21 +986,19 @@ function hasDuplicateReceipt(
 }
 
 export async function duplicateStepApplied(
-  surface: Pick<DuplicateCleanupSurface, "getBotLogin" | "getReviewThread">,
+  surface: Pick<DuplicateCleanupSurface, "getReviewThread">,
   step: DuplicateCleanupStep,
+  botUserId: number,
 ): Promise<boolean> {
-  const [botLogin, thread] = await Promise.all([
-    surface.getBotLogin(),
-    surface.getReviewThread(step.threadId),
-  ]);
+  const thread = await surface.getReviewThread(step.threadId);
   if (thread == null) return false;
   return step.kind === "duplicate_resolve"
     ? thread.isResolved
-    : hasDuplicateReceipt(thread, botLogin, step.duplicateId, step.canonicalId);
+    : hasDuplicateReceipt(thread, botUserId, step.duplicateId, step.canonicalId);
 }
 
-function resolvable(thread: ReviewThreadSnapshot, botLogin: string): boolean {
-  return thread.commentsComplete && !hasHumanReplies(thread, botLogin);
+function resolvable(thread: ReviewThreadSnapshot, botUserId: number): boolean {
+  return thread.commentsComplete && !hasHumanReplies(thread, botUserId);
 }
 
 function duplicateReplyBody(entry: DuplicateCleanupEntry, plan: DuplicateCleanupPlan): string {
@@ -1030,11 +1027,15 @@ async function cleanEntry(
     threadId,
   });
   return deps.withThreadLock(async () => {
-    const botLogin = await deps.surface.getBotLogin();
     const before = await deps.surface.getReviewThread(threadId);
     if (before == null || before.isResolved) return "skipped";
-    const receipted = hasDuplicateReceipt(before, botLogin, entry.finding.id, plan.canonical.id);
-    const resolve = entry.resolve && resolvable(before, botLogin);
+    const receipted = hasDuplicateReceipt(
+      before,
+      deps.botUserId,
+      entry.finding.id,
+      plan.canonical.id,
+    );
+    const resolve = entry.resolve && resolvable(before, deps.botUserId);
     if (!receipted) {
       await deps.publishStep(step("duplicate_reply"), async () => {
         await deps.surface.replyAt(
@@ -1050,7 +1051,8 @@ async function cleanEntry(
     if (!resolve) return receipted ? "skipped" : "linked";
     const current = await deps.surface.getReviewThread(threadId);
     if (current?.isResolved === true) return receipted ? "skipped" : "resolved";
-    if (current == null || !resolvable(current, botLogin)) return receipted ? "skipped" : "linked";
+    if (current == null || !resolvable(current, deps.botUserId))
+      return receipted ? "skipped" : "linked";
     await deps.publishStep(step("duplicate_resolve"), () =>
       deps.surface.resolveInlineReviewThread(threadId),
     );

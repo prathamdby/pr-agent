@@ -320,6 +320,7 @@ function baseParams(overrides: {
     changedFilePathsTruncated: overrides.changedFilePathsTruncated,
     changedMembershipComplete: overrides.changedMembershipComplete,
     policyResult: overrides.policyResult ?? ({ kind: "absent" } as const),
+    botUserId: 999,
   };
 }
 

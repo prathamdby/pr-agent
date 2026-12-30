@@ -5,7 +5,15 @@ import {
   VERIFICATION_SKIP_REASON_MAX_CHARS,
   VERIFICATION_VERDICT_EVIDENCE_MAX_CHARS,
 } from "../settings/index.ts";
-import { isUsableReviewTimestamp, type FindingObjection } from "./run/reviewPriorFeedback.ts";
+import type { CommentableRightLineRanges } from "../prWorkspace/reviewDiffIndex.ts";
+import { normalizeEvidencePath } from "./evidenceLedger.ts";
+import { OVERLAP_WINDOW_LINES } from "./findingLifecycle.ts";
+import type { FindingId } from "./findingMarker.ts";
+import {
+  isUsableReviewTimestamp,
+  matchesStructuredDismissCommand,
+  type FindingObjection,
+} from "./run/reviewPriorFeedback.ts";
 
 const threadRootCommentIdField = v.pipe(
   v.number(),
@@ -31,8 +39,10 @@ const VerificationVerdictSchema = v.variant("verdict", [
     threadRootCommentId: threadRootCommentIdField,
     commitSha: v.pipe(
       v.string(),
-      v.regex(/^[0-9a-f]{7,40}$/),
-      v.description("Full lowercase sha of the fixing commit, exactly as reported."),
+      v.regex(/^[0-9a-f]{40}$/),
+      v.description(
+        "Exact 40-character lowercase hex sha of the fixing commit, exactly as reported.",
+      ),
     ),
     evidence: evidenceField,
   }),
@@ -120,18 +130,35 @@ export type VerificationPayload = Omit<ParsedVerificationPayload, "objectionDeci
   readonly objectionDecisions?: ParsedVerificationPayload["objectionDecisions"];
 };
 
-type VerificationInventoryItem = {
+export type CommitFileDiffMetadata = {
+  readonly path: string;
+  readonly previousPath?: string | null;
+  readonly hunks?: CommentableRightLineRanges;
+};
+
+export type CommitDiffMetadata = {
+  readonly files: readonly CommitFileDiffMetadata[];
+  readonly complete?: boolean;
+};
+
+export type VerificationInventoryItem = {
   readonly threadRootCommentId: number;
+  readonly findingId?: FindingId;
+  readonly path?: string;
+  readonly line?: number;
   readonly hasAuthorizedMaintainerDecision: boolean;
   readonly objections?: readonly FindingObjection[];
 };
 
 const OBJECTION_MENTION = /(^|\s)@[A-Za-z0-9]/;
+const EXACT_FULL_SHA_RE = /^[0-9a-f]{40}$/;
 
 export type VerificationValidationInput = {
   readonly payload: VerificationPayload;
   readonly inventory: readonly VerificationInventoryItem[];
   readonly pushedShas: readonly string[];
+  readonly commitDiffsBySha?: ReadonlyMap<string, CommitDiffMetadata>;
+  readonly findingHunkWindowLines?: number;
 };
 
 function formatPayloadValidationError(title: string, issues: readonly string[]): string {
@@ -146,7 +173,10 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
   const issues: string[] = [];
   const inventoryById = new Map(params.inventory.map((item) => [item.threadRootCommentId, item]));
   const verdictById = new Map<number, VerificationVerdict>();
-  const pushed = params.pushedShas.map((sha) => sha.toLowerCase());
+  const pushed = new Set(
+    params.pushedShas.map((sha) => sha.toLowerCase()).filter((sha) => EXACT_FULL_SHA_RE.test(sha)),
+  );
+  const hunkWindow = params.findingHunkWindowLines ?? OVERLAP_WINDOW_LINES;
 
   for (const verdict of params.payload.verdicts) {
     const item = inventoryById.get(verdict.threadRootCommentId);
@@ -165,17 +195,53 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
         `already-resolved verdict for ${verdict.threadRootCommentId} is disabled; cite a pushed commit with fixed or use skipped/dismissed`,
       );
     }
-    if (
-      verdict.verdict === "fixed" &&
-      !pushed.some((full) => full.startsWith(verdict.commitSha.toLowerCase()))
-    ) {
-      issues.push(
-        `fixed verdict for ${verdict.threadRootCommentId} references an unknown commit; cite a pushed commit from the request`,
-      );
+    if (verdict.verdict === "fixed") {
+      const normalizedSha = verdict.commitSha.toLowerCase();
+      if (!EXACT_FULL_SHA_RE.test(normalizedSha) || !pushed.has(normalizedSha)) {
+        issues.push(
+          `fixed verdict for ${verdict.threadRootCommentId} references an unknown commit; cite an exact 40-char pushed commit SHA from the request`,
+        );
+      } else if (params.commitDiffsBySha != null && item.path != null) {
+        const diffMeta = params.commitDiffsBySha.get(normalizedSha);
+        const targetPath = normalizeEvidencePath(item.path);
+        if (diffMeta == null) {
+          issues.push(
+            `fixed verdict for ${verdict.threadRootCommentId} has no diff metadata for commit ${normalizedSha}`,
+          );
+        } else {
+          const matchingFile = diffMeta.files.find(
+            (file) =>
+              normalizeEvidencePath(file.path) === targetPath ||
+              (file.previousPath != null &&
+                normalizeEvidencePath(file.previousPath) === targetPath),
+          );
+          if (matchingFile == null) {
+            issues.push(
+              `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} which does not modify ${targetPath}`,
+            );
+          } else if (
+            item.line != null &&
+            item.line > 0 &&
+            matchingFile.hunks != null &&
+            matchingFile.hunks.length > 0
+          ) {
+            const minLine = Math.max(1, item.line - hunkWindow);
+            const maxLine = item.line + hunkWindow;
+            const intersects = matchingFile.hunks.some(
+              ([hunkStart, hunkEnd]) => hunkStart <= maxLine && hunkEnd >= minLine,
+            );
+            if (!intersects) {
+              issues.push(
+                `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} which does not modify the anchored hunk around ${targetPath}:${item.line}`,
+              );
+            }
+          }
+        }
+      }
     }
     if (verdict.verdict === "dismissed" && !item.hasAuthorizedMaintainerDecision) {
       issues.push(
-        `dismissed verdict for ${verdict.threadRootCommentId} requires an authorized maintainer decision`,
+        `dismissed verdict for ${verdict.threadRootCommentId} requires an explicit authorized /dismiss decision`,
       );
     }
   }
@@ -232,10 +298,12 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
     if (
       decision.decision === "concede" &&
       verdict.verdict === "dismissed" &&
-      (!match.objection.authorized || !match.item.hasAuthorizedMaintainerDecision)
+      (!match.objection.authorized ||
+        !match.item.hasAuthorizedMaintainerDecision ||
+        !matchesStructuredDismissCommand(match.objection.body, match.item.findingId))
     ) {
       issues.push(
-        `concede for ${decision.commentId} cannot dismiss without that candidate's authorized maintainer decision`,
+        `concede for ${decision.commentId} cannot dismiss without that candidate's explicit authorized /dismiss decision`,
       );
     }
     if (decision.decision !== "not_objection" && OBJECTION_MENTION.test(decision.body)) {
