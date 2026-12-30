@@ -4998,7 +4998,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     expect(await approvalRow(admitted)).toMatchObject({
       state: "awaiting",
       approved_by: null,
-      workflow_start_admits: true,
+      workflow_start_admits: false,
     });
     await expect(reviewJobsFor(held)).resolves.toHaveLength(0);
     await expect(reviewJobsFor(admitted)).resolves.toHaveLength(0);
@@ -5008,8 +5008,8 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     const ref = makePrRef("pre-upgrade");
     const cfg = approvalCfg();
     await pool.query(
-      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state)
-       VALUES ($1, $2, $3, $4, $5, 'awaiting')`,
+      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state, workflow_start_admits)
+       VALUES ($1, $2, $3, $4, $5, 'awaiting', true)`,
       [
         prResourceKey(ref.owner, ref.repo, ref.prNumber),
         ref.owner,

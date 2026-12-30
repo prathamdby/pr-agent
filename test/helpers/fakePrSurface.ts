@@ -28,6 +28,7 @@ import {
 } from "../../src/github/prSurface.ts";
 import { withPrSurfaceMutationBoundary } from "../../src/github/prSurfaceMutation.ts";
 import type { CiCheckRunSnapshot, CiLegacyStatus } from "../../src/review/ci.ts";
+import { surfaceBotUserId } from "../../src/review/findingMarker.ts";
 import type { ReviewCheckRunConclusion } from "../../src/github/reviewPublish.ts";
 
 export type FakePrSurfaceEvent =
@@ -528,7 +529,7 @@ export function createFakePrSurface(
           id: commentId,
           inReplyToId: target.inReplyToCommentId,
           pullRequestReviewId: null,
-          userId: 999,
+          userId: surfaceBotUserId(surface) ?? 999,
           authorLogin: "pr-agent[bot]",
           authorType: "Bot",
           authorAssociation: null,
@@ -618,7 +619,7 @@ export function createFakePrSurface(
         ...seededReviews,
         ...publishedThreadBatches.map((batch): PrReview => ({
           id: batch.id,
-          userId: 999,
+          userId: surfaceBotUserId(surface) ?? 999,
           authorLogin: batch.authorLogin,
           body: batch.review.body,
           commitId: batch.review.commitId ?? null,
@@ -651,7 +652,7 @@ export function createFakePrSurface(
           id: commentId,
           inReplyToId: null,
           pullRequestReviewId: reviewId,
-          userId: 999,
+          userId: surfaceBotUserId(surface) ?? 999,
           authorLogin: "pr-agent[bot]",
           authorType: "Bot",
           authorAssociation: null,

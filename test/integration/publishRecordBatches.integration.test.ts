@@ -5324,7 +5324,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       fileDiffs: [{ path: "src/app.ts", patch: "@@ -9,0 +10,1 @@\n+guarded\n" }],
       truncated: false,
     });
-    controls.setPushedCommits([{ sha: headSha, subject: "fix finding" }]);
+    controls.setPushedCommits([
+      { sha: "0".repeat(40), subject: "base commit" },
+      { sha: headSha, subject: "fix finding" },
+    ]);
     controls.setPullRequestReviews([
       {
         id: 89,
@@ -5708,7 +5711,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       fileDiffs: [{ path: "src/app.ts", patch: "@@ -9,0 +10,1 @@\n+guarded\n" }],
       truncated: false,
     });
-    controls.setPushedCommits([{ sha: headSha, subject: "fix finding" }]);
+    controls.setPushedCommits([
+      { sha: "0".repeat(40), subject: "base commit" },
+      { sha: headSha, subject: "fix finding" },
+    ]);
     controls.setPullRequestReviews([
       {
         id: 89,

@@ -702,8 +702,10 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
     });
     return result;
   } catch (error) {
+    const knownNoAcceptance =
+      params.isKnownNoAcceptanceError?.(error) ?? isKnownNoAcceptanceMutationError(error);
     if (
-      !sendStarted &&
+      (!sendStarted || knownNoAcceptance) &&
       !mutateSucceeded &&
       params.leaseEpoch != null &&
       isAppError(error) &&
@@ -714,6 +716,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
           workItemId: params.workItemId,
           operationKey: params.operationKey,
           leaseEpoch: params.leaseEpoch,
+          ...(knownNoAcceptance ? { allowAfterSendStart: true } : {}),
         });
       } catch (releaseError) {
         logWarn("operation_intent_unsent_release_failed", {
@@ -724,8 +727,6 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
       }
       throw error;
     }
-    const knownNoAcceptance =
-      params.isKnownNoAcceptanceError?.(error) ?? isKnownNoAcceptanceMutationError(error);
     if (!mutateSucceeded) {
       if (!knownNoAcceptance && (params.recover != null || isRemoteMutationError(error))) {
         const intentForRecovery = await runIntentWrite(params, (tx) =>
