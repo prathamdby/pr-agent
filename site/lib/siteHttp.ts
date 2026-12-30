@@ -93,13 +93,60 @@ export function notAcceptableResponse(produces: readonly string[]) {
   );
 }
 
-const SECURITY_POLICY_REPORT_ONLY =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const INLINE_SCRIPT_OPEN_TAG_RE = /<script\b([^>]*)>/gi;
 
-function applySecurityHeaders(headers: Headers) {
+export function generateCspNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+export function buildContentSecurityPolicy(nonce: string): string {
+  return `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`;
+}
+
+export function injectCspNonceIntoHtml(html: string, nonce: string): string {
+  return html.replace(INLINE_SCRIPT_OPEN_TAG_RE, (fullTag, rawAttrs: string) => {
+    if (/\bsrc\s*=/i.test(rawAttrs)) {
+      return fullTag;
+    }
+    if (/\bnonce\s*=/i.test(rawAttrs)) {
+      return `<script${rawAttrs.replace(/\bnonce\s*=\s*"[^"]*"/i, `nonce="${nonce}"`)}>`;
+    }
+    return `<script${rawAttrs} nonce="${nonce}">`;
+  });
+}
+
+function injectNonceIntoHtmlStream(
+  body: ReadableStream<Uint8Array>,
+  nonce: string,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  const transform = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk) {
+      buffered += decoder.decode(chunk, { stream: true });
+    },
+    flush(controller) {
+      buffered += decoder.decode();
+      if (buffered.length > 0) {
+        controller.enqueue(encoder.encode(injectCspNonceIntoHtml(buffered, nonce)));
+      }
+    },
+  });
+  return body.pipeThrough(transform);
+}
+
+function applySecurityHeaders(headers: Headers, nonce: string) {
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
-  headers.set("Content-Security-Policy-Report-Only", SECURITY_POLICY_REPORT_ONLY);
+  headers.delete("Content-Security-Policy-Report-Only");
+  headers.set("Content-Security-Policy", buildContentSecurityPolicy(nonce));
 }
 
 const NO_VALIDATORS: ConditionalHeaders = { ifNoneMatch: null, ifModifiedSince: null };
@@ -276,7 +323,7 @@ export function landingHtmlConditional(ifNoneMatch: string | null, ifModifiedSin
       vary: "Accept",
       extra: (headers) => {
         headers.set("Link", HTML_LINK);
-        applySecurityHeaders(headers);
+        applySecurityHeaders(headers, generateCspNonce());
       },
     }),
   );
@@ -289,11 +336,17 @@ export function conditionalHeaders(request: Request) {
   });
 }
 
-function withHeaders(response: Response, apply: (headers: Headers) => void) {
+function withNonceHtmlHeaders(
+  response: Response,
+  apply: (headers: Headers, nonce: string) => void,
+) {
+  const nonce = generateCspNonce();
   const headers = new Headers(response.headers);
-  apply(headers);
+  headers.delete("Content-Length");
+  apply(headers, nonce);
+  const body = response.body === null ? null : injectNonceIntoHtmlStream(response.body, nonce);
   return ((pinnedReturn: Response) => pinnedReturn)(
-    new Response(response.body, {
+    new Response(body, {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -303,10 +356,10 @@ function withHeaders(response: Response, apply: (headers: Headers) => void) {
 
 export function decorateHtmlResponse(response: Response) {
   return ((pinnedReturn: Response) => pinnedReturn)(
-    withHeaders(response, (headers) => {
+    withNonceHtmlHeaders(response, (headers, nonce) => {
       varyOnAccept(headers);
       headers.set("Link", HTML_LINK);
-      applySecurityHeaders(headers);
+      applySecurityHeaders(headers, nonce);
       if (!headers.has("Cache-Control")) {
         headers.set("Cache-Control", PAGE_CACHE_CONTROL);
       }
@@ -331,10 +384,10 @@ export function notFoundResponse(pathname: string, accept: string | null, render
     return ((pinnedReturn: Response) => pinnedReturn)(response);
   }
   return ((pinnedReturn: Response) => pinnedReturn)(
-    withHeaders(rendered, (headers) => {
+    withNonceHtmlHeaders(rendered, (headers, nonce) => {
       varyOnAccept(headers);
       headers.set("Link", HTML_LINK);
-      applySecurityHeaders(headers);
+      applySecurityHeaders(headers, nonce);
       headers.set("Cache-Control", ERROR_CACHE_CONTROL);
     }),
   );

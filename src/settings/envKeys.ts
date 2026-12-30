@@ -69,6 +69,9 @@ export const ENV = {
   LOG_REDACT: "LOG_REDACT",
   POSTHOG_PROJECT_TOKEN: "POSTHOG_PROJECT_TOKEN",
   POSTHOG_HOST: "POSTHOG_HOST",
+  POSTHOG_CAPTURE_AI_CONTENT: "POSTHOG_CAPTURE_AI_CONTENT",
+  STRICT_ROLE_SECRETS: "STRICT_ROLE_SECRETS",
+  GIT_SANDBOX_MODE: "GIT_SANDBOX_MODE",
 } as const;
 
 export const EXTERNAL_ENV = {
@@ -96,6 +99,8 @@ export const PI_THINKING_CEILINGS = [
 export const REVIEW_CHECK_FAIL_SEVERITIES = ["P0", "P1", "P2", "P3"] as const;
 export type ReviewCheckFailSeverity = (typeof REVIEW_CHECK_FAIL_SEVERITIES)[number];
 export const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
+export const GIT_SANDBOX_MODES = ["auto", "strict", "off"] as const;
+export type GitSandboxModeValue = (typeof GIT_SANDBOX_MODES)[number];
 
 export type Features = {
   readonly review: (typeof REVIEW_FEATURE_MODES)[number];
@@ -183,5 +188,8 @@ export const DEFAULT_RETENTION_ENABLED = true;
 
 export const DEFAULT_POSTHOG_PROJECT_TOKEN = "";
 export const DEFAULT_POSTHOG_HOST = "";
+export const DEFAULT_POSTHOG_CAPTURE_AI_CONTENT = false;
+export const DEFAULT_STRICT_ROLE_SECRETS = false;
+export const DEFAULT_GIT_SANDBOX_MODE: GitSandboxModeValue = "auto";
 export const DEFAULT_LOG_LEVEL = "info" as const;
 export const DEFAULT_LOG_REDACT = true;

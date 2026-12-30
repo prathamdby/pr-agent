@@ -45,6 +45,14 @@ function headerEntries(headers: Headers) {
   return [...headers.entries()].toSorted(([a], [b]) => a.localeCompare(b));
 }
 
+function normalizeCspNonce(entries: Array<[string, string]>) {
+  return entries.map(([key, value]) =>
+    key === "content-security-policy"
+      ? [key, value.replace(/'nonce-[A-Za-z0-9+/=]+'/g, "'nonce-<NONCE>'")]
+      : [key, value],
+  );
+}
+
 function requestFor(pathname: string, init?: RequestInit) {
   return new Request(`https://example.test${pathname}`, init);
 }
@@ -83,8 +91,10 @@ describe("route dispatcher HTTP contract", () => {
     expect(htmlHome.headers.get("link")).toBe(HTML_LINKS);
     expect(htmlHome.headers.get("x-frame-options")).toBe("DENY");
     expect(htmlHome.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(htmlHome.headers.get("content-security-policy-report-only")).toContain(
-      "frame-ancestors 'none'",
+    expect(htmlHome.headers.get("content-security-policy-report-only")).toBeNull();
+    expect(htmlHome.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(htmlHome.headers.get("content-security-policy")).toMatch(
+      /script-src 'self' 'nonce-[A-Za-z0-9+/=]+'/,
     );
     expect(await htmlHome.text()).toContain('<div id="root">');
 
@@ -98,6 +108,7 @@ describe("route dispatcher HTTP contract", () => {
     expect(mdHome.headers.get("vary")).toBe("Accept, Accept-Language");
     expect(mdHome.headers.get("link")).toBe(LANDING_MARKDOWN_LINKS);
     expect(mdHome.headers.get("x-frame-options")).toBeNull();
+    expect(mdHome.headers.get("content-security-policy")).toBeNull();
     expect(mdHome.headers.get("content-security-policy-report-only")).toBeNull();
 
     const indexMd = await handleSiteRequest(
@@ -148,6 +159,7 @@ describe("route dispatcher HTTP contract", () => {
     expect(robots.headers.get("cache-control")).toBeNull();
     expect(robots.headers.get("x-frame-options")).toBeNull();
     expect(robots.headers.get("x-content-type-options")).toBeNull();
+    expect(robots.headers.get("content-security-policy")).toBeNull();
     expect(robots.headers.get("content-security-policy-report-only")).toBeNull();
 
     const webmanifest = await handleSiteRequest(requestFor("/site.webmanifest"), docs);
@@ -426,7 +438,9 @@ describe("route dispatcher HTTP contract", () => {
         docs,
       );
       expect(headResponse.status).toBe(getResponse.status);
-      expect(headerEntries(headResponse.headers)).toEqual(headerEntries(getResponse.headers));
+      expect(normalizeCspNonce(headerEntries(headResponse.headers))).toEqual(
+        normalizeCspNonce(headerEntries(getResponse.headers)),
+      );
       expect(await headResponse.text()).toBe("");
     }
 

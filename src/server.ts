@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { openAgentWorkScheduler, type AgentWorkScheduler } from "./agentWork/runtime.ts";
 import type { WebhookHeaders } from "./agentWork/types.ts";
 import { captureWebhookReceived } from "./analytics/workCompleted.ts";
+import { readCachedBotIdentity, type CachedBotIdentity } from "./db/leaseFence.ts";
+import { createPgPool } from "./db/postgres.ts";
 import { errorCode, errorMessage } from "./errors/appError.ts";
 import {
   createOperationLogger,
@@ -15,16 +17,28 @@ import {
 import {
   type Config,
   GITHUB_WEBHOOK_RESPONSE_MARGIN_MS,
+  HEALTH_DB_PING_TIMEOUT_MS,
+  HEALTH_READINESS_CACHE_TTL_MS,
+  WEBHOOK_DEFAULT_HOST,
+  WEBHOOK_HEADERS_TIMEOUT_MS,
+  WEBHOOK_KEEP_ALIVE_TIMEOUT_MS,
   WEBHOOK_LATENCY_WARN_RATIO,
+  WEBHOOK_MAX_CONNECTIONS,
+  WEBHOOK_REQUEST_TIMEOUT_MS,
 } from "./settings/index.ts";
 import { isRecord } from "./util/typeGuards.ts";
 import { toIntakeCommand } from "./webhook/intakeCommand.ts";
-import { WebhookParseError, parseGithubPayload } from "./webhook/parseGithubPayload.ts";
-import { verifyGithubWebhookSignature } from "./webhook/parseGithubPayload.ts";
+import {
+  WebhookParseError,
+  parseGithubPayload,
+  verifyGithubWebhookSignature,
+} from "./webhook/parseGithubPayload.ts";
 
 export type WebhookPostRequest = {
   headers: Record<string, string | undefined>;
   rawBody: Buffer;
+  readonly computedSignatureHex?: string;
+  readonly duplicateDeliveryHeader?: boolean;
 };
 
 export type WebhookResponseLike = {
@@ -38,16 +52,37 @@ export type HandleWebhookInput = {
   readonly scheduler: AgentWorkScheduler;
   readonly request: WebhookPostRequest;
   readonly intakeLog: RequestLogger;
+  readonly getBotIdentity?: () => Promise<CachedBotIdentity | null>;
 };
 
 type BodyReadResult =
-  | { readonly kind: "ok"; readonly rawBody: Buffer }
-  | { readonly kind: "too_large" };
+  | { readonly kind: "ok"; readonly rawBody: Buffer; readonly computedSignatureHex?: string }
+  | { readonly kind: "too_large" }
+  | { readonly kind: "aborted" };
 
 const BODY_TOO_LARGE: BodyReadResult = { kind: "too_large" };
+const BODY_ABORTED: BodyReadResult = { kind: "aborted" };
+const SIGNATURE_HEX_RE = /^sha256=([0-9a-f]{64})$/i;
+const BOT_IDENTITY_CACHE_TTL_MS = 60_000;
 
 function singleHeader(v: string | string[] | undefined): string | undefined {
   return Array.isArray(v) ? v.join(", ") : v;
+}
+
+function hasDuplicateHeader(req: IncomingMessage, lowerName: string): boolean {
+  const rawHeaders = req.rawHeaders;
+  if (Array.isArray(rawHeaders) && rawHeaders.length > 0) {
+    let count = 0;
+    for (let i = 0; i < rawHeaders.length; i += 2) {
+      if (rawHeaders[i]?.toLowerCase() === lowerName) {
+        count += 1;
+        if (count > 1) return true;
+      }
+    }
+  }
+  const value = req.headers[lowerName];
+  if (Array.isArray(value)) return value.length > 1;
+  return typeof value === "string" && value.includes(",");
 }
 
 function parseContentLength(value: string | undefined): number | undefined {
@@ -56,13 +91,32 @@ function parseContentLength(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<BodyReadResult> {
+function verifyStreamedSignatureHex(
+  computedHex: string,
+  signatureHeader: string | undefined,
+): boolean {
+  if (!signatureHeader) return false;
+  const match = SIGNATURE_HEX_RE.exec(signatureHeader.trim());
+  const providedHex = match?.[1];
+  if (!providedHex) return false;
+  const expected = Buffer.from(computedHex, "hex");
+  const actual = Buffer.from(providedHex, "hex");
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+function readNodeRawBody(
+  req: IncomingMessage,
+  maxBodyBytes: number,
+  webhookSecret: string,
+): Promise<BodyReadResult> {
   const contentLength = parseContentLength(singleHeader(req.headers["content-length"]));
   if (contentLength !== undefined && contentLength > maxBodyBytes) {
     return Promise.resolve(BODY_TOO_LARGE);
   }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
+    const hmac = webhookSecret.length > 0 ? crypto.createHmac("sha256", webhookSecret) : null;
     let totalBytes = 0;
     let settled = false;
 
@@ -70,6 +124,8 @@ function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bo
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
     }
 
     function settle(result: BodyReadResult) {
@@ -87,6 +143,7 @@ function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bo
         settle(BODY_TOO_LARGE);
         return;
       }
+      hmac?.update(buffer);
       chunks.push(buffer);
     }
 
@@ -95,7 +152,18 @@ function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bo
       settle({
         kind: "ok",
         rawBody: chunks.length === 1 && onlyChunk ? onlyChunk : Buffer.concat(chunks, totalBytes),
+        ...(hmac !== null ? { computedSignatureHex: hmac.digest("hex") } : {}),
       });
+    }
+
+    function onAborted() {
+      settle(BODY_ABORTED);
+    }
+
+    function onClose() {
+      if (!req.complete) {
+        settle(BODY_ABORTED);
+      }
     }
 
     function onError(error: Error) {
@@ -108,6 +176,8 @@ function readNodeRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bo
     req.on("data", onData);
     req.once("end", onEnd);
     req.once("error", onError);
+    req.once("aborted", onAborted);
+    req.once("close", onClose);
   });
 }
 
@@ -239,9 +309,14 @@ async function dispatchWithBudget(
     let command = toIntakeCommand(input.cfg, headers, parsed);
     if (command.kind === "auth_required") {
       try {
-        const { getAppBotIdentity } = await import("./github/appAuth.ts");
-        const bot = await getAppBotIdentity(input.cfg);
-        command = toIntakeCommand(input.cfg, headers, parsed, bot);
+        let bot = input.getBotIdentity ? await input.getBotIdentity() : null;
+        if (bot == null && input.cfg.github.privateKey.length > 0) {
+          const { getAppBotIdentity } = await import("./github/appAuth.ts");
+          bot = await getAppBotIdentity(input.cfg);
+        }
+        if (bot != null) {
+          command = toIntakeCommand(input.cfg, headers, parsed, bot);
+        }
       } catch (cause) {
         const code = errorCode(cause);
         recordEvent(
@@ -371,8 +446,29 @@ export async function processWebhookPostRequest(
   });
 
   try {
+    if (
+      input.request.duplicateDeliveryHeader === true ||
+      (delivery !== undefined && delivery.includes(","))
+    ) {
+      recordEvent(input.intakeLog, "duplicate_delivery_header", undefined, "warn");
+      return await rejectedResponse(
+        input,
+        githubEvent,
+        logDelivery,
+        startedAt,
+        { status: 400, body: "duplicate delivery header" },
+        "duplicate_delivery_header",
+        { status: 400, duplicateDeliveryHeader: true },
+        "duplicate_delivery_header",
+      );
+    }
+
     const sig = input.request.headers["x-hub-signature-256"];
-    if (!verifyGithubWebhookSignature(input.cfg.webhook.secret, input.request.rawBody, sig)) {
+    const signatureValid =
+      input.request.computedSignatureHex !== undefined
+        ? verifyStreamedSignatureHex(input.request.computedSignatureHex, sig)
+        : verifyGithubWebhookSignature(input.cfg.webhook.secret, input.request.rawBody, sig);
+    if (!signatureValid) {
       recordEvent(input.intakeLog, "invalid_signature", undefined, "warn");
       return await rejectedResponse(
         input,
@@ -565,10 +661,74 @@ function sendText(
   res.end(body);
 }
 
+export type WebhookRequestListenerOptions = {
+  readonly getBotIdentity?: () => Promise<CachedBotIdentity | null>;
+  readonly readinessCacheTtlMs?: number;
+  readonly readinessTimeoutMs?: number;
+};
+
+function createCachedReadyProbe(
+  ping: () => Promise<boolean>,
+  cacheTtlMs: number,
+  timeoutMs: number,
+): () => Promise<boolean> {
+  let cached: { readonly ready: boolean; readonly expiresAt: number } | null = null;
+  let inFlight: Promise<boolean> | null = null;
+
+  return async () => {
+    const now = Date.now();
+    if (cacheTtlMs > 0 && cached !== null && now < cached.expiresAt) {
+      return cached.ready;
+    }
+    if (inFlight !== null) {
+      return inFlight;
+    }
+    inFlight = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const ready = await Promise.race([
+          ping(),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => {
+              logWarn("web_readiness_probe_timeout", { timeoutMs });
+              resolve(false);
+            }, timeoutMs);
+            timer.unref();
+          }),
+        ]);
+        if (cacheTtlMs > 0) {
+          cached = { ready, expiresAt: Date.now() + cacheTtlMs };
+        }
+        return ready;
+      } catch (error: unknown) {
+        const code = errorCode(error);
+        logWarn("web_readiness_probe_failed", {
+          message: errorMessage(error),
+          ...(code != null ? { errorCode: code } : {}),
+        });
+        if (cacheTtlMs > 0) {
+          cached = { ready: false, expiresAt: Date.now() + cacheTtlMs };
+        }
+        return false;
+      } finally {
+        clearTimeout(timer);
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+}
+
 export function createWebhookRequestListener(
   cfg: Config,
   scheduler: AgentWorkScheduler,
+  options: WebhookRequestListenerOptions = {},
 ): (req: IncomingMessage, res: ServerResponse) => void {
+  const probeReady = createCachedReadyProbe(
+    () => scheduler.ping(),
+    options.readinessCacheTtlMs ?? HEALTH_READINESS_CACHE_TTL_MS,
+    options.readinessTimeoutMs ?? HEALTH_DB_PING_TIMEOUT_MS,
+  );
   return (req, res) => {
     void (async () => {
       const rawUrl = req.url ?? "/";
@@ -580,7 +740,7 @@ export function createWebhookRequestListener(
       }
 
       if (req.method === "GET" && path === "/ready") {
-        const ready = await scheduler.ping();
+        const ready = await probeReady();
         sendText(res, ready ? 200 : 503, ready ? "ready" : "not ready");
         return;
       }
@@ -590,9 +750,43 @@ export function createWebhookRequestListener(
         return;
       }
 
-      const body = await readNodeRawBody(req, cfg.webhook.maxBodyBytes);
+      const duplicateDeliveryHeader = hasDuplicateHeader(req, "x-github-delivery");
+      if (duplicateDeliveryHeader) {
+        const intakeLog = createOperationLogger({
+          method: req.method,
+          path,
+          requestId: crypto.randomUUID(),
+          context: { role: "web" },
+        });
+        const rejected = await processWebhookPostRequest({
+          cfg,
+          scheduler,
+          request: {
+            headers: {
+              "x-hub-signature-256": singleHeader(req.headers["x-hub-signature-256"]),
+              "x-github-event": singleHeader(req.headers["x-github-event"]),
+              "x-github-delivery": singleHeader(req.headers["x-github-delivery"]),
+              "content-type": singleHeader(req.headers["content-type"]),
+            },
+            rawBody: Buffer.alloc(0),
+            duplicateDeliveryHeader: true,
+          },
+          intakeLog,
+          getBotIdentity: options.getBotIdentity,
+        });
+        sendText(res, rejected.status, rejected.body, rejected.contentType);
+        return;
+      }
+
+      const body = await readNodeRawBody(req, cfg.webhook.maxBodyBytes, cfg.webhook.secret);
       if (body.kind === "too_large") {
         sendText(res, 413, "payload too large");
+        return;
+      }
+      if (body.kind === "aborted") {
+        if (!res.writableEnded && !res.destroyed) {
+          sendText(res, 400, "request aborted");
+        }
         return;
       }
 
@@ -614,8 +808,12 @@ export function createWebhookRequestListener(
             "content-type": singleHeader(req.headers["content-type"]),
           },
           rawBody: body.rawBody,
+          ...(body.computedSignatureHex !== undefined
+            ? { computedSignatureHex: body.computedSignatureHex }
+            : {}),
         },
         intakeLog,
+        getBotIdentity: options.getBotIdentity,
       });
 
       sendText(res, result.status, result.body, result.contentType);
@@ -643,13 +841,23 @@ export type WebhookServerHandle = {
   readonly close: () => Promise<void>;
 };
 
+function configureHardenedHttpServer(server: Server): void {
+  server.requestTimeout = WEBHOOK_REQUEST_TIMEOUT_MS;
+  server.headersTimeout = WEBHOOK_HEADERS_TIMEOUT_MS;
+  server.keepAliveTimeout = WEBHOOK_KEEP_ALIVE_TIMEOUT_MS;
+  server.maxConnections = WEBHOOK_MAX_CONNECTIONS;
+}
+
 export async function startWebhookServerWithScheduler(
   cfg: Config,
   scheduler: AgentWorkScheduler,
   serverFactory: () => Server = createServer,
+  options: WebhookRequestListenerOptions & { readonly host?: string } = {},
 ): Promise<WebhookServerHandle> {
   const server = serverFactory();
-  server.on("request", createWebhookRequestListener(cfg, scheduler));
+  configureHardenedHttpServer(server);
+  server.on("request", createWebhookRequestListener(cfg, scheduler, options));
+  const listenHost = options.host ?? WEBHOOK_DEFAULT_HOST;
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error) => {
       server.off("listening", onListening);
@@ -661,7 +869,7 @@ export async function startWebhookServerWithScheduler(
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    server.listen(cfg.runtime.port);
+    server.listen(cfg.runtime.port, listenHost);
   });
   return {
     server,
@@ -677,10 +885,25 @@ export async function startWebhookServerWithScheduler(
 
 export async function startWebhookServer(cfg: Config): Promise<WebhookServerHandle> {
   const handle = await openAgentWorkScheduler(cfg);
+  const botCachePool = createPgPool(cfg, 1);
+  let cachedBot: { readonly value: CachedBotIdentity; readonly expiresAt: number } | null = null;
+  const getBotIdentity = async (): Promise<CachedBotIdentity | null> => {
+    if (cachedBot !== null && Date.now() < cachedBot.expiresAt) {
+      return cachedBot.value;
+    }
+    const row = await readCachedBotIdentity(botCachePool, cfg.github.appId);
+    if (row !== null) {
+      cachedBot = { value: row, expiresAt: Date.now() + BOT_IDENTITY_CACHE_TTL_MS };
+    }
+    return row;
+  };
   let serverHandle: WebhookServerHandle;
   try {
-    serverHandle = await startWebhookServerWithScheduler(cfg, handle.scheduler);
+    serverHandle = await startWebhookServerWithScheduler(cfg, handle.scheduler, createServer, {
+      getBotIdentity,
+    });
   } catch (error) {
+    await botCachePool.end().catch(() => undefined);
     await handle.close().catch(() => undefined);
     throw error;
   }
@@ -688,6 +911,7 @@ export async function startWebhookServer(cfg: Config): Promise<WebhookServerHand
     server: serverHandle.server,
     close: async () => {
       await serverHandle.close().catch(() => undefined);
+      await botCachePool.end().catch(() => undefined);
       await handle.close();
     },
   };

@@ -150,7 +150,7 @@ import { openLeasedExecution, startLeaseRenewal } from "../src/agentWork/leasedE
 let installationSurface = openInstallationSurface();
 
 const cfg = makeTestConfig();
-const pool = {} as Pool;
+const pool = { query: vi.fn(async () => ({ rows: [], rowCount: 1 })) } as unknown as Pool;
 const boss = {
   send: vi.fn().mockResolvedValue("deferred-job"),
   findJobs: vi.fn().mockResolvedValue([]),
@@ -753,7 +753,13 @@ describe("leased execution", () => {
 
     await runReviewWorkItem({ execute });
 
-    expect(repo.markWorkCancelled).toHaveBeenCalledWith(pool, "wi-1", null);
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining("SET cancel_requested_at"), [
+      "wi-1",
+    ]);
+    expect(vi.mocked(pool.query).mock.calls[0]?.[0]).toEqual(
+      expect.stringContaining("status IN ('queued', 'running')"),
+    );
+    expect(repo.markWorkCancelled).not.toHaveBeenCalled();
     expect(repo.claimWorkForExecution).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
   });
@@ -766,6 +772,9 @@ describe("leased execution", () => {
 
     await runReviewWorkItem({ execute, onCancelled });
 
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining("cancel_requested_at"), [
+      "wi-1",
+    ]);
     expect(execute).not.toHaveBeenCalled();
     expect(onCancelled).not.toHaveBeenCalled();
   });
@@ -1174,8 +1183,11 @@ describe("leased execution", () => {
       execute,
     });
 
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining("SET cancel_requested_at"), [
+      "wi-1",
+    ]);
     expect(repo.claimWorkForExecution).not.toHaveBeenCalled();
-    expect(repo.markWorkCancelled).toHaveBeenCalledWith(pool, "wi-1", null);
+    expect(repo.markWorkCancelled).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
   });
 

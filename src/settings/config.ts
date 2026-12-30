@@ -1,42 +1,10 @@
 import crypto from "node:crypto";
 import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { CronExpressionParser } from "cron-parser";
 import { AppError } from "../errors/appError.ts";
+import type { GitSandboxMode } from "../security/contracts.ts";
 
-export const MODELS_JSON_FILENAME = "models.json";
-
-export type ResolveModelsJsonPathOptions = {
-  readonly cwd?: string;
-  readonly explicitPath?: string | null;
-};
-
-export function resolveModelsJsonPath(
-  cwdOrOptions: string | ResolveModelsJsonPathOptions = process.cwd(),
-): string | null {
-  const options: ResolveModelsJsonPathOptions =
-    typeof cwdOrOptions === "string" ? { cwd: cwdOrOptions } : cwdOrOptions;
-  const cwd = options.cwd ?? process.cwd();
-  const explicit = options.explicitPath?.trim();
-  if (explicit) {
-    const path = isAbsolute(explicit) ? explicit : join(cwd, explicit);
-    if (!existsSync(path)) {
-      throw new AppError({
-        domain: "settings",
-        kind: "models_json_path_not_found",
-        message: `MODELS_JSON_PATH "${path}" does not exist`,
-        context: { path },
-      });
-    }
-    return path;
-  }
-  const path = join(cwd, MODELS_JSON_FILENAME);
-  return existsSync(path) ? path : null;
-}
-
-export function defaultModelsJsonCandidatePath(cwd: string = process.cwd()): string {
-  return join(cwd, MODELS_JSON_FILENAME);
-}
 import {
   DEFAULT_ASK_ACTOR_BURST,
   DEFAULT_ASK_ACTOR_MAX_OUTSTANDING,
@@ -50,9 +18,53 @@ import {
   DEFAULT_ASK_REPOSITORY_BURST,
   DEFAULT_ASK_REPOSITORY_MAX_OUTSTANDING,
   DEFAULT_ASK_REPOSITORY_REFILL_SECONDS,
+  SEALED_MODELS_JSON_PATH,
   WEBHOOK_MAX_BODY_BYTES,
   WEBHOOK_TIMEOUT_MS,
+  checkOperatorEndpointUrl,
 } from "./constants.ts";
+
+function requireSafeOperatorEndpointUrl(rawUrl: string, fieldName: string): string {
+  const checked = checkOperatorEndpointUrl(rawUrl, fieldName);
+  if (!checked.ok) {
+    throw new AppError({
+      domain: "config",
+      kind: "invalid_enum",
+      message: checked.message,
+      context: { reason: checked.reason, ...checked.detail },
+    });
+  }
+  return checked.url;
+}
+
+export const MODELS_JSON_FILENAME = "models.json";
+
+export type ResolveModelsJsonPathOptions = {
+  readonly explicitPath?: string | null;
+  readonly sealedPath?: string;
+};
+
+export function resolveModelsJsonPath(options: ResolveModelsJsonPathOptions = {}): string | null {
+  const explicit = options.explicitPath?.trim();
+  if (explicit) {
+    const targetPath = isAbsolute(explicit) ? explicit : resolve(explicit);
+    if (!existsSync(targetPath)) {
+      throw new AppError({
+        domain: "settings",
+        kind: "models_json_path_not_found",
+        message: `MODELS_JSON_PATH "${targetPath}" does not exist`,
+        context: { path: targetPath },
+      });
+    }
+    return targetPath;
+  }
+  const sealedPath = options.sealedPath ?? SEALED_MODELS_JSON_PATH;
+  return existsSync(sealedPath) ? sealedPath : null;
+}
+
+export function defaultModelsJsonCandidatePath(): string {
+  return SEALED_MODELS_JSON_PATH;
+}
 import {
   COMMAND_FEATURE_MODES,
   DEFAULT_ACK_CONCURRENCY,
@@ -69,6 +81,7 @@ import {
   DEFAULT_FEATURE_REVIEW_LABELS,
   DEFAULT_FEATURE_TITLE_REWRITE,
   DEFAULT_FEATURE_VERIFICATION,
+  DEFAULT_GIT_SANDBOX_MODE,
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_LOG_LEVEL,
   DEFAULT_LOG_REDACT,
@@ -83,6 +96,7 @@ import {
   DEFAULT_PI_PROVIDER_RETRY_MAX,
   DEFAULT_PI_THINKING_CEILING,
   DEFAULT_PORT,
+  DEFAULT_POSTHOG_CAPTURE_AI_CONTENT,
   DEFAULT_POSTHOG_HOST,
   DEFAULT_POSTHOG_PROJECT_TOKEN,
   DEFAULT_PR_ACTOR_LEASE_RENEWAL_INTERVAL_SECONDS,
@@ -105,11 +119,13 @@ import {
   DEFAULT_ROLE,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
   DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
+  DEFAULT_STRICT_ROLE_SECRETS,
   DEFAULT_VERIFICATION_CONCURRENCY,
   DEFAULT_WEBHOOK_EVENTS_RETENTION_SECONDS,
   DESCRIBE_FEATURE_MODES,
   ENV,
   EXTERNAL_ENV,
+  GIT_SANDBOX_MODES,
   GITHUB_AUTHOR_ASSOCIATIONS,
   LOG_LEVELS,
   PI_THINKING_CEILINGS,
@@ -221,6 +237,11 @@ export type Config = {
   readonly posthog: {
     readonly projectToken: string;
     readonly host: string;
+    readonly captureAiContent?: boolean;
+  };
+  readonly security?: {
+    readonly strictRoleSecrets: boolean;
+    readonly gitSandboxMode: GitSandboxMode;
   };
   readonly logging: {
     readonly level: "debug" | "info" | "warn" | "error";
@@ -454,16 +475,61 @@ async function readModels(role: "web" | "worker"): Promise<Config["models"]> {
     ),
     api,
     jsonPath,
-    providerKeys: {
-      openai: optionalEnv(EXTERNAL_ENV.OPENAI_API_KEY, ""),
-      anthropic: optionalEnv(EXTERNAL_ENV.ANTHROPIC_API_KEY, ""),
-      google: optionalEnv(EXTERNAL_ENV.GOOGLE_GENERATIVE_AI_API_KEY, ""),
-    },
+    providerKeys:
+      role === "worker"
+        ? {
+            openai: optionalEnv(EXTERNAL_ENV.OPENAI_API_KEY, ""),
+            anthropic: optionalEnv(EXTERNAL_ENV.ANTHROPIC_API_KEY, ""),
+            google: optionalEnv(EXTERNAL_ENV.GOOGLE_GENERATIVE_AI_API_KEY, ""),
+          }
+        : {
+            openai: "",
+            anthropic: "",
+            google: "",
+          },
   };
+}
+
+const WEB_FORBIDDEN_ENV_KEYS: readonly string[] = [
+  ENV.GITHUB_APP_PRIVATE_KEY,
+  EXTERNAL_ENV.OPENAI_API_KEY,
+  EXTERNAL_ENV.ANTHROPIC_API_KEY,
+  EXTERNAL_ENV.GOOGLE_GENERATIVE_AI_API_KEY,
+  "GEMINI_API_KEY",
+];
+
+const WORKER_FORBIDDEN_ENV_KEYS: readonly string[] = [ENV.WEBHOOK_SECRET];
+
+function enforceOrScrubRoleSecrets(role: "web" | "worker", strictRoleSecrets: boolean): void {
+  const forbiddenKeys = role === "web" ? WEB_FORBIDDEN_ENV_KEYS : WORKER_FORBIDDEN_ENV_KEYS;
+  const present: string[] = [];
+  for (const key of forbiddenKeys) {
+    const value = process.env[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      present.push(key);
+    }
+  }
+  if (strictRoleSecrets && present.length > 0) {
+    throw new AppError({
+      domain: "config",
+      kind: "invalid_enum",
+      message: `ROLE=${role} with STRICT_ROLE_SECRETS=true forbids secret env vars: ${present.join(", ")}`,
+      context: { reason: "forbidden_role_secret", role, forbiddenEnvKeys: present },
+    });
+  }
+  for (const key of forbiddenKeys) {
+    delete process.env[key];
+  }
 }
 
 export async function loadConfig(): Promise<Config> {
   const role = readEnum(ENV.ROLE, ROLE_VALUES, DEFAULT_ROLE);
+  const strictRoleSecrets = readBool(ENV.STRICT_ROLE_SECRETS, DEFAULT_STRICT_ROLE_SECRETS);
+  const gitSandboxMode = readEnum(
+    ENV.GIT_SANDBOX_MODE,
+    GIT_SANDBOX_MODES,
+    DEFAULT_GIT_SANDBOX_MODE,
+  );
   const runtime = {
     port: readNum(
       ENV.PORT,
@@ -474,15 +540,29 @@ export async function loadConfig(): Promise<Config> {
     databaseUrl: requireEnv(ENV.DATABASE_URL),
     role,
   };
-  const github = {
-    appId: requireEnv(ENV.GITHUB_APP_ID),
-    privateKey: normalizeGithubAppPrivateKey(requireEnv(ENV.GITHUB_APP_PRIVATE_KEY)),
-  };
-  const webhook = {
-    secret: requireEnv(ENV.WEBHOOK_SECRET),
-    timeoutMs: WEBHOOK_TIMEOUT_MS,
-    maxBodyBytes: WEBHOOK_MAX_BODY_BYTES,
-  };
+  enforceOrScrubRoleSecrets(role, strictRoleSecrets);
+  const github =
+    role === "worker"
+      ? {
+          appId: requireEnv(ENV.GITHUB_APP_ID),
+          privateKey: normalizeGithubAppPrivateKey(requireEnv(ENV.GITHUB_APP_PRIVATE_KEY)),
+        }
+      : {
+          appId: optionalEnv(ENV.GITHUB_APP_ID, "").trim(),
+          privateKey: "",
+        };
+  const webhook =
+    role === "web"
+      ? {
+          secret: requireEnv(ENV.WEBHOOK_SECRET),
+          timeoutMs: WEBHOOK_TIMEOUT_MS,
+          maxBodyBytes: WEBHOOK_MAX_BODY_BYTES,
+        }
+      : {
+          secret: "",
+          timeoutMs: WEBHOOK_TIMEOUT_MS,
+          maxBodyBytes: WEBHOOK_MAX_BODY_BYTES,
+        };
   const models = await readModels(role);
   const promptTimeoutMs = posNum(
     ENV.PROVIDER_PROMPT_TIMEOUT_MS,
@@ -722,7 +802,18 @@ export async function loadConfig(): Promise<Config> {
     },
     posthog: {
       projectToken: optionalEnv(ENV.POSTHOG_PROJECT_TOKEN, DEFAULT_POSTHOG_PROJECT_TOKEN),
-      host: optionalEnv(ENV.POSTHOG_HOST, DEFAULT_POSTHOG_HOST).trim(),
+      host: (() => {
+        const rawHost = optionalEnv(ENV.POSTHOG_HOST, DEFAULT_POSTHOG_HOST).trim();
+        return rawHost.length > 0 ? requireSafeOperatorEndpointUrl(rawHost, ENV.POSTHOG_HOST) : "";
+      })(),
+      captureAiContent: readBool(
+        ENV.POSTHOG_CAPTURE_AI_CONTENT,
+        DEFAULT_POSTHOG_CAPTURE_AI_CONTENT,
+      ),
+    },
+    security: {
+      strictRoleSecrets,
+      gitSandboxMode,
     },
     logging: {
       level: readEnum(ENV.LOG_LEVEL, LOG_LEVELS, DEFAULT_LOG_LEVEL),

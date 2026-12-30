@@ -509,9 +509,28 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     installation?: InstallationToken,
     notifyHook = true,
   ) {
-    const won = lease
-      ? await lease.cancelWhileOwned(itemCore, reason)
-      : await markWorkCancelled(spec.pool, itemCore.id, null);
+    let won: boolean | null;
+    if (lease) {
+      won = await lease.cancelWhileOwned(itemCore, reason);
+    } else if (spec.prActorLease != null) {
+      await spec.pool.query(
+        `UPDATE agent_work_items
+            SET cancel_requested_at = COALESCE(cancel_requested_at, now()),
+                updated_at = now()
+          WHERE id = $1
+            AND status IN ('queued', 'running')`,
+        [itemCore.id],
+      );
+      logInfo("agent_work_cancel_requested_without_lease", {
+        type: spec.type,
+        workItemId: itemCore.id,
+        status: itemCore.status,
+        reason,
+      });
+      return;
+    } else {
+      won = await markWorkCancelled(spec.pool, itemCore.id, null);
+    }
     if (won === null) return;
     if (won) {
       captureWorkTerminal({

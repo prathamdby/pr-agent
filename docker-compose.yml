@@ -21,6 +21,15 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-pr_agent}
       POSTGRES_USER: ${POSTGRES_USER:-pr_agent}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pr_agent}
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
@@ -34,6 +43,22 @@ services:
     build: .
     image: pr-agent:local
     pull_policy: never
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    pids_limit: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - internal
+      - egress
     env_file:
       - ${PR_AGENT_ENV_FILE:-.env}
     environment:
@@ -54,6 +79,22 @@ services:
     build: .
     image: pr-agent:local
     pull_policy: never
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    pids_limit: 512
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    networks:
+      - internal
+      - egress
     env_file:
       - ${PR_AGENT_ENV_FILE:-.env}
     environment:
@@ -76,6 +117,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+
+networks:
+  internal:
+    internal: true
+  egress:
 
 volumes:
   postgres-data:

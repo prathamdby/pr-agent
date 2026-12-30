@@ -18,6 +18,7 @@ export type RenderHtmlDocumentOptions = {
   readonly includeAnalytics?: boolean;
   readonly moduleAsync?: boolean;
   readonly jsonLd?: string;
+  readonly cspNonce?: string;
 };
 
 function escapeHtml(value: string): string {
@@ -26,6 +27,29 @@ function escapeHtml(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function escapeJsonLdPayload(payload: string): string {
+  return payload.replaceAll("<", "\\u003c");
+}
+
+function renderSafeJsonLd(jsonLd: string | undefined, nonceAttr: string): string {
+  if (jsonLd === undefined || jsonLd.length === 0) {
+    return "";
+  }
+  const trimmed = jsonLd.trim();
+  const closingTag = "</script>";
+  if (trimmed.startsWith("<script") && trimmed.toLowerCase().endsWith(closingTag)) {
+    const openEnd = trimmed.indexOf(">");
+    if (openEnd !== -1) {
+      const openTag = trimmed.slice(0, openEnd);
+      const inner = trimmed.slice(openEnd + 1, trimmed.length - closingTag.length);
+      const withNonce =
+        nonceAttr.length > 0 && !/\bnonce=/i.test(openTag) ? `${openTag}${nonceAttr}` : openTag;
+      return `${withNonce}>${escapeJsonLdPayload(inner)}</script>`;
+    }
+  }
+  return `<script type="application/ld+json"${nonceAttr}>${escapeJsonLdPayload(jsonLd)}</script>`;
 }
 
 function attrs(entries: ReadonlyArray<readonly [string, string | undefined]>): string {
@@ -76,8 +100,10 @@ export function renderHtmlDocument({
   includeAnalytics = true,
   moduleAsync = true,
   jsonLd,
+  cspNonce,
 }: RenderHtmlDocumentOptions): string {
   const head = seoHead(notFound, css[0] ?? "");
+  const nonceAttr = cspNonce ? ` nonce="${escapeHtml(cspNonce)}"` : "";
   const stylesheetLinks = css
     .map((href) => `<link rel="stylesheet" href="${escapeHtml(href)}"/>`)
     .join("");
@@ -92,9 +118,10 @@ export function renderHtmlDocument({
   const monoPreload = notFound
     ? ""
     : `<link rel="preload" href="/fonts/GeistMono-Variable.woff2" as="font" type="font/woff2" crossorigin="anonymous" fetchpriority="low"/>`;
-  const analyticsTag = includeAnalytics ? `<script>${ANALYTICS_SCRIPT}</script>` : "";
+  const analyticsTag = includeAnalytics ? `<script${nonceAttr}>${ANALYTICS_SCRIPT}</script>` : "";
+  const jsonLdTag = renderSafeJsonLd(jsonLd, nonceAttr);
   const entryTag = moduleAsync
     ? `<script type="module" crossorigin async fetchpriority="low" src="${escapeHtml(entryScript)}"></script>`
     : `<script type="module" src="${escapeHtml(entryScript)}"></script>`;
-  return `<!doctype html><html lang="en" class="scroll-root"><head>${metaTags}${stylesheetLinks}${linkTags}${monoPreload}<script>${renderThemeScript()}</script>${analyticsTag}${jsonLd ?? ""}</head><body><div id="root">${appHtml}</div><script>${renderWebMcpScript()}</script>${preloadLinks}${entryTag}</body></html>`;
+  return `<!doctype html><html lang="en" class="scroll-root"><head>${metaTags}${stylesheetLinks}${linkTags}${monoPreload}<script${nonceAttr}>${renderThemeScript()}</script>${analyticsTag}${jsonLdTag}</head><body><div id="root">${appHtml}</div><script${nonceAttr}>${renderWebMcpScript()}</script>${preloadLinks}${entryTag}</body></html>`;
 }

@@ -2,6 +2,7 @@ import { fencedWrite } from "./writeFence.ts";
 import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import * as v from "valibot";
+import { withEpochLeaseFence } from "../db/leaseFence.ts";
 import { queryOne } from "../db/postgres.ts";
 import { withSessionLock } from "../db/sessionLock.ts";
 import { AppError } from "../errors/appError.ts";
@@ -31,14 +32,15 @@ export async function claimSummaryCommentCreation(
   reviewLens: AnyReviewLens,
   leaseEpoch?: number | null,
 ): Promise<boolean> {
-  const result = await fencedWrite(
-    pool,
-    workItemId,
-    leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      pool.query(
-        `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
+  const result = await withEpochLeaseFence(pool, workItemId, leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      workItemId,
+      leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
      SELECT $1, $2, $3, $4, 'summary_comment_claim', 'completed', $5, '{}'::jsonb
       WHERE $5::bigint IS NULL OR EXISTS (
         SELECT 1 FROM pr_actor_leases
@@ -46,8 +48,9 @@ export async function claimSummaryCommentCreation(
       )
 	     ON CONFLICT (resource_key, review_lens, step) WHERE review_lens <> 'ask' AND step <> 'check_run'
      DO NOTHING`,
-        [crypto.randomUUID(), workItemId, resourceKey, reviewLens, leaseEpoch ?? null],
-      ),
+          [crypto.randomUUID(), workItemId, resourceKey, reviewLens, leaseEpoch ?? null],
+        ),
+    ),
   );
   return (result.rowCount ?? 0) > 0;
 }
@@ -414,8 +417,8 @@ export async function recordOwnVerdictSurfaceState(
   state: Exclude<OwnVerdictSurfaceState, "applied">,
 ) {
   const key = surface === "check" ? "ownCheckState" : "ownStatusState";
-  await fencedWrite(client, params.workItemId, params.leaseEpoch, { before: true }, () =>
-    client.query(
+  await withEpochLeaseFence(client, params.workItemId, params.leaseEpoch, (tx) =>
+    tx.query(
       `UPDATE publish_records SET detail = detail || $4::jsonb, updated_at = now()
         WHERE work_item_id = $1 AND resource_key = $2 AND review_lens = $3 AND step = 'check_run'
           AND detail->'selectedOwnVerdict' = $5::jsonb
@@ -504,8 +507,8 @@ async function reconcileSavedOwnVerdictAcceptance(
   client: Pool | PoolClient,
   params: OwnVerdictIdentity,
 ) {
-  await fencedWrite(client, params.workItemId, params.leaseEpoch, { before: true }, () =>
-    client.query(
+  await withEpochLeaseFence(client, params.workItemId, params.leaseEpoch, (tx) =>
+    tx.query(
       `UPDATE operation_intents SET status = 'reconciled', updated_at = now()
         WHERE work_item_id = $1
           AND mutation_kind = ANY($2::text[])
@@ -549,18 +552,18 @@ export async function claimOwnVerdict(
   client: Pool | PoolClient,
   params: OwnVerdictIdentity & { readonly selected: SelectedOwnVerdict },
 ) {
-  return fencedWrite(client, params.workItemId, params.leaseEpoch, { before: true }, async () => {
+  return withEpochLeaseFence(client, params.workItemId, params.leaseEpoch, async (tx) => {
     const eligible = await queryOne<{ ok: number }>(
-      client,
+      tx,
       `SELECT 1 AS ok FROM agent_work_items
       WHERE id = $1 AND type = 'review' AND resource_key = $2 AND review_lens = $3
         AND ($4::bigint IS NOT NULL OR status IN ('completed', 'failed', 'cancelled', 'superseded'))`,
       [params.workItemId, params.resourceKey, params.reviewLens, params.leaseEpoch ?? null],
     );
     if (eligible == null) return null;
-    await reconcileSavedOwnVerdictAcceptance(client, params);
-    const existing = await getOwnVerdictCloseRecord(client, params);
-    if (existing?.selected == null && (await hasLegacyOwnVerdictCompletion(client, params))) {
+    await reconcileSavedOwnVerdictAcceptance(tx, params);
+    const existing = await getOwnVerdictCloseRecord(tx, params);
+    if (existing?.selected == null && (await hasLegacyOwnVerdictCompletion(tx, params))) {
       logWarn("review_own_verdict_legacy_unresolved", {
         workItemId: params.workItemId,
         reviewLens: params.reviewLens,
@@ -568,12 +571,12 @@ export async function claimOwnVerdict(
       return null;
     }
     await fencedWrite(
-      client,
+      tx,
       params.workItemId,
       params.leaseEpoch,
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
-        client.query(
+        tx.query(
           `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
        SELECT $1, $2, $3, $4, 'check_run', 'pending', $5,
               jsonb_build_object('selectedOwnVerdict', $6::jsonb)
@@ -603,7 +606,7 @@ export async function claimOwnVerdict(
           ],
         ),
     );
-    let record = await getOwnVerdictCloseRecord(client, params);
+    let record = await getOwnVerdictCloseRecord(tx, params);
     if (
       record?.selected != null &&
       record.selected.status == null &&
@@ -617,9 +620,8 @@ export async function claimOwnVerdict(
       } satisfies SelectedOwnVerdict;
       const selectedBeforeEnrichment = record.selected;
       const statusAlreadyApplied = record.statusApplied;
-      await fencedWrite(client, params.workItemId, params.leaseEpoch, { before: false }, () =>
-        client.query(
-          `UPDATE publish_records SET detail = jsonb_set(detail, '{selectedOwnVerdict}', $4::jsonb)
+      await tx.query(
+        `UPDATE publish_records SET detail = jsonb_set(detail, '{selectedOwnVerdict}', $4::jsonb)
              || CASE WHEN $7 THEN '{"status":"in_progress"}'::jsonb ELSE '{}'::jsonb END,
              updated_at = now()
         WHERE work_item_id = $1 AND resource_key = $2 AND review_lens = $3 AND step = 'check_run'
@@ -627,18 +629,17 @@ export async function claimOwnVerdict(
           AND ($6::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $6 AND expires_at > now()
           ))`,
-          [
-            params.workItemId,
-            params.resourceKey,
-            params.reviewLens,
-            JSON.stringify(selected),
-            JSON.stringify(selectedBeforeEnrichment),
-            params.leaseEpoch ?? null,
-            ownVerdictStatusApplicable(selected) && !statusAlreadyApplied,
-          ],
-        ),
+        [
+          params.workItemId,
+          params.resourceKey,
+          params.reviewLens,
+          JSON.stringify(selected),
+          JSON.stringify(selectedBeforeEnrichment),
+          params.leaseEpoch ?? null,
+          ownVerdictStatusApplicable(selected) && !statusAlreadyApplied,
+        ],
       );
-      record = await getOwnVerdictCloseRecord(client, params);
+      record = await getOwnVerdictCloseRecord(tx, params);
     }
     return record;
   });
@@ -650,14 +651,15 @@ export async function recordOwnVerdictSurfaceApplied(
   surface: "check" | "status",
 ) {
   const check = surface === "check";
-  const result = await fencedWrite(
-    client,
-    params.workItemId,
-    params.leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      client.query(
-        `UPDATE publish_records
+  const result = await withEpochLeaseFence(client, params.workItemId, params.leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      params.workItemId,
+      params.leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `UPDATE publish_records
         SET detail = detail || $4::jsonb || jsonb_build_object(
               'status', CASE WHEN ($5 OR detail->'ownCheckApplied' = 'true'::jsonb
                                       OR detail->>'ownCheckState' = 'skipped-for-this-run')
@@ -673,28 +675,29 @@ export async function recordOwnVerdictSurfaceApplied(
         AND ($9::bigint IS NULL OR EXISTS (
           SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $9 AND expires_at > now()
         ))`,
-        [
-          params.workItemId,
-          params.resourceKey,
-          params.reviewLens,
-          JSON.stringify(
-            check
-              ? {
-                  ownCheckApplied: true,
-                  ownCheckState: "applied",
-                  conclusion: params.selected.conclusion,
-                  completedAt: new Date().toISOString(),
-                  detailsUrl: params.selected.detailsUrl,
-                }
-              : { ownStatusApplied: true, ownStatusState: "applied" },
-          ),
-          check,
-          ownVerdictStatusApplicable(params.selected),
-          !check,
-          JSON.stringify(params.selected),
-          params.leaseEpoch ?? null,
-        ],
-      ),
+          [
+            params.workItemId,
+            params.resourceKey,
+            params.reviewLens,
+            JSON.stringify(
+              check
+                ? {
+                    ownCheckApplied: true,
+                    ownCheckState: "applied",
+                    conclusion: params.selected.conclusion,
+                    completedAt: new Date().toISOString(),
+                    detailsUrl: params.selected.detailsUrl,
+                  }
+                : { ownStatusApplied: true, ownStatusState: "applied" },
+            ),
+            check,
+            ownVerdictStatusApplicable(params.selected),
+            !check,
+            JSON.stringify(params.selected),
+            params.leaseEpoch ?? null,
+          ],
+        ),
+    ),
   );
   if ((result.rowCount ?? 0) === 0) {
     throw new AppError({
@@ -740,14 +743,15 @@ export async function reserveReviewCheckRun(
     detail?: Record<string, unknown>;
   },
 ): Promise<boolean> {
-  const result = await fencedWrite(
-    pool,
-    params.workItemId,
-    params.leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      pool.query(
-        `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
+  const result = await withEpochLeaseFence(pool, params.workItemId, params.leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      params.workItemId,
+      params.leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
 			 SELECT $1, $2, $3, $4, 'check_run', 'pending', $5, $6::jsonb
 			  WHERE $5::bigint IS NULL OR EXISTS (
 			    SELECT 1 FROM pr_actor_leases
@@ -766,15 +770,16 @@ export async function reserveReviewCheckRun(
              SELECT 1 FROM pr_actor_leases WHERE work_item_id = EXCLUDED.work_item_id
                AND lease_epoch = EXCLUDED.lease_epoch AND expires_at > now()
            ))`,
-        [
-          crypto.randomUUID(),
-          params.workItemId,
-          params.resourceKey,
-          params.reviewLens,
-          params.leaseEpoch ?? null,
-          JSON.stringify(params.detail ?? {}),
-        ],
-      ),
+          [
+            crypto.randomUUID(),
+            params.workItemId,
+            params.resourceKey,
+            params.reviewLens,
+            params.leaseEpoch ?? null,
+            JSON.stringify(params.detail ?? {}),
+          ],
+        ),
+    ),
   );
   return (result.rowCount ?? 0) > 0;
 }
@@ -790,14 +795,15 @@ export async function recordReviewCheckRun(
     detail?: Record<string, unknown>;
   },
 ) {
-  await fencedWrite(
-    pool,
-    params.workItemId,
-    params.leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      pool.query(
-        `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
+  await withEpochLeaseFence(pool, params.workItemId, params.leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      params.workItemId,
+      params.leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
          SELECT $1, $2, $3, $4, 'check_run', $5, 'completed', $6, $7::jsonb
           WHERE $6::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
@@ -815,16 +821,17 @@ export async function recordReviewCheckRun(
             WHERE work_item_id = EXCLUDED.work_item_id
               AND lease_epoch = EXCLUDED.lease_epoch AND expires_at > now()
          )`,
-        [
-          crypto.randomUUID(),
-          params.workItemId,
-          params.resourceKey,
-          params.reviewLens,
-          String(params.githubId),
-          params.leaseEpoch ?? null,
-          JSON.stringify(params.detail ?? {}),
-        ],
-      ),
+          [
+            crypto.randomUUID(),
+            params.workItemId,
+            params.resourceKey,
+            params.reviewLens,
+            String(params.githubId),
+            params.leaseEpoch ?? null,
+            JSON.stringify(params.detail ?? {}),
+          ],
+        ),
+    ),
   );
 }
 
@@ -858,14 +865,15 @@ export async function releaseUnstartedReviewCheckRunReservation(
            ${staleAlternative}
          )`;
   const eligibilityClause = leaseParam == null ? staleClause : leaseClause;
-  const result = await fencedWrite(
-    pool,
-    params.workItemId,
-    params.leaseEpoch,
-    { before: true, rejected: (written) => (written.rowCount ?? 0) === 0 },
-    () =>
-      pool.query(
-        `WITH protected AS (
+  const result = await withEpochLeaseFence(pool, params.workItemId, params.leaseEpoch, (tx) =>
+    fencedWrite(
+      tx,
+      params.workItemId,
+      params.leaseEpoch,
+      { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
+      () =>
+        tx.query(
+          `WITH protected AS (
        UPDATE publish_records
           SET detail = detail - 'status' - 'headSha' - 'name' - 'externalId' - 'recoveredStaleReservation',
               updated_at = now()
@@ -886,8 +894,9 @@ export async function releaseUnstartedReviewCheckRunReservation(
     ${eligibilityClause}
        RETURNING id
      ) SELECT id FROM protected UNION ALL SELECT id FROM ordinary`,
-        values,
-      ),
+          values,
+        ),
+    ),
   );
   return (result.rowCount ?? 0) > 0;
 }

@@ -7,15 +7,44 @@
 # localhost inside pr-agent-web / pr-agent-worker is the app container.
 services:
   postgres:
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
 
   pr-agent-web:
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    networks:
+      - internal
+      - egress
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
 
   pr-agent-worker:
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    networks:
+      - internal
+      - egress
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+
+networks:
+  internal:
+    internal: true
+  egress:

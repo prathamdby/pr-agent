@@ -38,7 +38,7 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 
 # Optional: copy a repo-root models.json (for example a Dokploy patch) to
 # /app/models.json. The exact glob excludes models.json.example; no match is a no-op.
-COPY --chown=node:node models.jso[n] /app/
+COPY --chown=root:root --chmod=0444 models.jso[n] /app/
 COPY migrations ./migrations
 COPY --from=build /app/dist ./dist
 
