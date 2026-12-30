@@ -820,6 +820,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       leaseEpoch: null,
       canPublish: async () => true,
       degradation: [],
+      botUserId: 999,
     };
     const fullParams = {
       pool,
@@ -1023,7 +1024,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     const reviewWorkId = await insertRunningWorkItem(resourceKey);
     await pool.query(
       `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
-       VALUES ($1, $2, $3, 'review', 'check_run', 'completed', '504', $4::jsonb)`,
+       VALUES ($1, $2, $3, 'review', 'summary_comment', 'completed', '504', $4::jsonb)`,
       [
         randomUUID(),
         reviewWorkId,
@@ -1056,6 +1057,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       leaseEpoch: 999999,
       canPublish: async () => true,
       degradation: [],
+      botUserId: 999,
     });
     expect(fake.controls.events).toContainEqual(
       expect.objectContaining({ kind: "startReviewCheck", headSha: h2 }),

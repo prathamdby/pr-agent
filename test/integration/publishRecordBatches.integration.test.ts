@@ -5671,7 +5671,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
     }
   });
 
-  it("verification executor: persists denied resolution ids before deferred verdict recovery and approves on sweep", async () => {
+  it("verification executor: persists denied resolution ids and refuses degraded approve on thread_resolution_denied", async () => {
     const headSha = "c".repeat(40);
     const reviewId = randomUUID();
     const verifyId = randomUUID();
@@ -5809,45 +5809,22 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         verifyId,
       ]);
 
-      const pending = await getVerdictProjection(pool, {
+      const projection = await getVerdictProjection(pool, {
         workItemId: verifyId,
         projectionKind: "verification_verdict",
         fence: fenceForEpoch(lease.leaseEpoch),
       });
-      expect(pending?.verdictStatus).toBe("pending");
-      expect(pending?.payload).toMatchObject({
+      expect(projection?.verdictStatus).toBe("superseded");
+      expect(projection?.payload).toMatchObject({
         kind: "verification_verdict",
         degradation: expect.arrayContaining(["thread_resolution_denied"]),
         resolutionDeniedRootCommentIds: [501],
       });
-      expect(pending?.payload).not.toHaveProperty("provisional");
-
-      await pool.query(
-        "UPDATE verdict_projections SET updated_at = NOW() - INTERVAL '120 seconds' WHERE work_item_id = $1",
-        [verifyId],
-      );
-      const recovered = await recoverStrandedVerdictProjections({
-        cfg,
-        pool,
-        minAgeSeconds: 30,
-        createPrSurface: async (core) => (core.id === verifyId ? surface : null),
-      });
-      expect(recovered.projected).toBeGreaterThanOrEqual(1);
-
-      const projected = await getVerdictProjection(pool, {
-        workItemId: verifyId,
-        projectionKind: "verification_verdict",
-        fence: fenceForEpoch(lease.leaseEpoch),
-      });
-      expect(projected?.verdictStatus).toBe("projected");
-      const successCheck = controls.events.find(
-        (e) => e.kind === "finishReviewCheck" && e.conclusion === "success",
-      );
-      expect(successCheck).toBeDefined();
+      expect(projection?.payload).not.toHaveProperty("provisional");
       const approveReview = controls.events.find(
         (e) => e.kind === "publishThreadBatch" && e.review.event === "APPROVE",
       );
-      expect(approveReview).toBeDefined();
+      expect(approveReview).toBeUndefined();
     } finally {
       await cleanupWorkItem(verifyId, resourceKey);
       await cleanupWorkItem(reviewId, resourceKey);

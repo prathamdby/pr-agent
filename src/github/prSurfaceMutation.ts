@@ -5,7 +5,7 @@ import {
   currentOperationIntentKey,
   type OperationIntentRecovery,
 } from "../agentWork/publishOnce.ts";
-import { AppError, throwIfAborted } from "../errors/appError.ts";
+import { AppError, isAppError, throwIfAborted } from "../errors/appError.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import {
   findCommentIdByMarker,
@@ -475,9 +475,28 @@ export function withPrSurfaceMutationBoundary(
     };
     return boundary
       .run(selected, async () => {
-        throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
-        await boundary.confirmLeaseHeld();
-        return mutate();
+        let githubCallStarted = false;
+        try {
+          throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
+          await boundary.confirmLeaseHeld();
+          githubCallStarted = true;
+          return await mutate();
+        } catch (error) {
+          if (
+            !githubCallStarted &&
+            isAppError(error) &&
+            error.code === "agent_work.pr_actor_lease_lost"
+          ) {
+            throw new AppError({
+              domain: "agent_work",
+              kind: "pr_actor_lease_lost",
+              message: error.message,
+              context: { ...error.context, mutationAccepted: false },
+              cause: error,
+            });
+          }
+          throw error;
+        }
       })
       .then(selected.decodeResult);
   };

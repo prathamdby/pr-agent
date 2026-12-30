@@ -1229,7 +1229,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
       let decisionFindings: readonly LedgerFindingRecord[] = ledgerFindings;
       if (tenantScope != null) {
         const ledger = new PostgresFindingLedgerV2(pool);
-        if (params.leaseEpoch != null) {
+        if (params.leaseEpoch != null && ledgerFindings.length > 0) {
           await ledger.upsertFindings(decisionScope, ledgerFindings, {
             workItemId,
             leaseEpoch: params.leaseEpoch,
