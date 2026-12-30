@@ -811,14 +811,36 @@ function runAllDomainGuards() {
           "src/settings/reviewConstants.ts",
         ]),
       },
+      {
+        label: "raw git subprocess spawn/execFile",
+        pattern: /\b(?:execFile|spawn)(?:Sync)?\s*\(\s*["']git["']/,
+        allow: new Set(["src/prWorkspace/gitProcess.ts", "src/prWorkspace/gitGateway.ts"]),
+      },
+      {
+        label: "raw evlog import outside src/evlog.ts",
+        pattern: /\bfrom\s+["']evlog["']/,
+        allow: new Set(["src/evlog.ts", "src/analytics/logShipper.ts"]),
+      },
+      {
+        label: "initEvlog with redact: false",
+        pattern: /\binitEvlog\s*\([\s\S]{0,400}\bredact\s*:\s*false\b/,
+        allow: new Set(),
+      },
+      {
+        label: "unscoped mintInstallationToken/mintScopedInstallationAuth call outside src/github/",
+        pattern: /\b(?:mintInstallationToken|mintScopedInstallationAuth)\s*\(/,
+        allow: new Set(["src/agentWork/installationSurface.ts"]),
+        allowPrefix: "src/github/",
+      },
     ];
 
     for (const rel of srcFiles) {
       const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
       for (const rule of singleOwnerRules) {
-        if (!rule.allow.has(rel) && rule.pattern.test(content)) {
+        const allowedByPrefix = rule.allowPrefix ? rel.startsWith(rule.allowPrefix) : false;
+        if (!rule.allow.has(rel) && !allowedByPrefix && rule.pattern.test(content)) {
           fail(
-            `single-owner seam violation (${rule.label}) in ${rel}; allowed only in ${[...rule.allow].join(", ")}`,
+            `single-owner seam violation (${rule.label}) in ${rel}; allowed only in ${[...rule.allow, ...(rule.allowPrefix ? [`${rule.allowPrefix}*`] : [])].join(", ")}`,
           );
         }
       }

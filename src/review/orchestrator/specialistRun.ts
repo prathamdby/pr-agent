@@ -295,7 +295,6 @@ async function runAttempt(
     role: "specialist",
     specialistId: params.specialist,
     cfg: params.cfg,
-    cwd: params.cwd,
     systemPrompt: SPECIALIST_SYSTEM_PROMPTS[params.specialist],
     tools: sessionTools.piTools,
     executors: sessionTools.executors,

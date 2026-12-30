@@ -393,7 +393,12 @@ function checkAnchors() {
 
   const verdict = readRepo("src/agentWork/reviewVerdict.ts");
   const closeCov = sliceExport(verdict, "export function closeOutcomeForCoverage");
-  requireIncludes("closeOutcomeForCoverage", closeCov, 'coverage?.kind === "partial"');
+  requireIncludes(
+    "closeOutcomeForCoverage",
+    closeCov,
+    'coverage == null || coverage.kind === "none"',
+  );
+  requireIncludes("closeOutcomeForCoverage", closeCov, 'coverage.kind === "partial"');
   const receiptCheck = sliceExport(verdict, "export function receiptBackedVerificationCheck");
   requireOrder("receiptBackedVerificationCheck", receiptCheck, [
     "!isTrustedResolvedThread(finding, resolutionDeniedRootCommentIds)",
@@ -406,7 +411,8 @@ function checkAnchors() {
   );
   requireOrder("refreshReviewVerdictAfterVerification", refreshVerdict, [
     "getLatestReviewVerdictState(pool, resourceKey, params.headSha)",
-    'if (conclusion === "success" && latestReview.outcome === "incomplete")',
+    "zeroTrustVerdictAuthority.decideStrict(",
+    'if (conclusion === "success" && authorityDecision.verdict !== "approve")',
   ]);
 
   const quota = readRepo("src/agentWork/askQuota.ts");

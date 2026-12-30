@@ -15,7 +15,7 @@
 
 A pull request is opened on your project. PR Agent reads the change and comments next to the lines it flags.
 
-You can have it write the description, answer a question in the thread, try a fix, or look again after you push.
+You can have it write the description, answer a question in the thread, dismiss a finding, or look again after you push.
 
 PR Agent is free to install. You pay to run it and use your chosen model, not for a seat per teammate. You pick who reads the code.
 
@@ -35,18 +35,18 @@ This repository (`prathamdby/pr-agent`) is separate from the community-maintaine
 
 ## Features
 
-| Feature             | When it runs                                                                                                                                                      | Command                         |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| Orchestrated review | PR opens in `auto`; trusted opens or maintainer approval for forks in `approval`. `FEATURE_REVIEW_CADENCE=every_push` also reviews each later admitted push       | `/review` on open PRs           |
-| PR description      | PR `opened` when `FEATURE_DESCRIBE=auto`                                                                                                                          | `/describe`                     |
-| Verification        | PR `synchronize`, a non-self reply on an inline review thread (human or bot), or `pull_request_review_thread` resolve/unresolve, when `FEATURE_VERIFICATION=auto` | `/verify`                       |
-| Ask                 | On demand when `FEATURE_ASK=manual`                                                                                                                               | `/ask …` or mention the App bot |
-| Triage autofix      | On demand when `FEATURE_TRIAGE=manual`                                                                                                                            | `/triage`                       |
-| Cancel review       | On demand                                                                                                                                                         | `/cancel`                       |
-| Restart review      | On demand (cancels the active run, latest commit)                                                                                                                 | `/review force`                 |
-| Help                | On demand                                                                                                                                                         | `/help`                         |
+| Feature             | When it runs                                                                                                                                                                          | Command                         |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| Orchestrated review | PR opens in `auto`; trusted opens or maintainer approval for forks in `approval`. `FEATURE_REVIEW_CADENCE=every_push` also reviews each later admitted push                           | `/review` on open PRs           |
+| PR description      | PR `opened` for trusted authors when `FEATURE_DESCRIBE=auto`                                                                                                                          | `/describe`                     |
+| Verification        | PR `synchronize` for trusted authors, a non-self reply on an inline review thread (human or bot), or `pull_request_review_thread` resolve/unresolve, when `FEATURE_VERIFICATION=auto` | `/verify`                       |
+| Ask                 | On demand when `FEATURE_ASK=manual`                                                                                                                                                   | `/ask …` or mention the App bot |
+| Dismiss finding     | On demand (authorized maintainers only)                                                                                                                                               | `/dismiss <finding_id>`         |
+| Cancel review       | On demand                                                                                                                                                                             | `/cancel`                       |
+| Restart review      | On demand (cancels the active run, latest commit)                                                                                                                                     | `/review force`                 |
+| Help                | On demand                                                                                                                                                                             | `/help`                         |
 
-Defaults match [`.env.example`](.env.example) and [docs/features.md](docs/features.md). `FEATURE_REVIEW` accepts `manual`, `auto`, or `approval`. `off` crashes startup. `FEATURE_ASK` and `FEATURE_TRIAGE` accept only `off` or `manual`. `auto` aborts startup. `FEATURE_REVIEW_CADENCE` accepts `once` or `every_push`. `every_push` together with `FEATURE_REVIEW=manual` crashes startup.
+Defaults match [`.env.example`](.env.example) and [docs/features.md](docs/features.md). `FEATURE_REVIEW` accepts `manual`, `auto`, or `approval`. `off` crashes startup. `FEATURE_ASK` accepts only `off` or `manual`. `auto` aborts startup. `FEATURE_REVIEW_CADENCE` accepts `once` or `every_push`. `every_push` together with `FEATURE_REVIEW=manual` crashes startup.
 
 If a PR description uses all its workspace reads, the next model request offers only the tool that submits the description. This applies both on open and to `/describe`.
 
@@ -59,7 +59,7 @@ With no open findings, verification skips the agent. It checks the live head fir
 
 A review posts one `## PR Agent Review` summary. Up to four specialists read the change: correctness, security, quality, and tests. Correctness always runs; the brief can skip another lens when the change gives it nothing to check, and the summary names it. They stay separate. A finding is posted only when it names the defect, what triggers it, the impact, and a bounded fix.
 
-Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Who may run them is `SLASH_ALLOWED_ASSOCIATIONS`, default `OWNER,MEMBER,COLLABORATOR`. A mention matches the App bot login, not the word `@bot`.
+Slash commands are case-sensitive. The command must be the first non-empty line of a new comment. Mutating commands and fork approvals require live GitHub collaborator permission (`write`, `maintain`, or `admin`) in addition to `SLASH_ALLOWED_ASSOCIATIONS` (default `OWNER,MEMBER,COLLABORATOR`). Dismissing a finding requires an explicit `/dismiss <finding_id>` from an authorized maintainer. A mention matches the App bot login, not the word `@bot`.
 
 `/review force` cancels the active review and starts a fresh one on the latest commit. `/cancel` stops new review output once the worker sees the cancellation. A request already in flight still finishes. After a close or a merge, `/review` asks you to reopen a closed pull request and refuses a merged one.
 
@@ -86,15 +86,15 @@ Create the GitHub App and paste a real private key before you start Compose. The
 7. Set repository permissions (table below). Create the App, generate a **private key**, and copy the **App ID**.
 8. Install the App on the orgs or repos you want reviewed. Creating the App is not enough. If you pick **Only select repositories**, include the test repo.
 
-| Permission      | Access       | Why                                                                             |
-| --------------- | ------------ | ------------------------------------------------------------------------------- |
-| Issues          | Read & write | PR conversation comments and reactions                                          |
-| Pull requests   | Read & write | Reviews, inline threads, PR body for `/describe`                                |
-| Contents        | Read         | Read code. Add write to resolve finding threads and for `/triage` pushes.       |
-| Metadata        | Read         | Required by GitHub for apps                                                     |
-| Checks          | Read & write | Review check run + CI summary inputs                                            |
-| Actions         | Read         | Required to subscribe to `workflow_run`. Condensed job logs when CI fails.      |
-| Commit statuses | Read         | Legacy `status` events and CI facts. Add write if `FEATURE_COMMIT_STATUS=true`. |
+| Permission      | Access       | Why                                                                                 |
+| --------------- | ------------ | ----------------------------------------------------------------------------------- |
+| Issues          | Read & write | PR conversation comments and reactions                                              |
+| Pull requests   | Read & write | Reviews, inline threads, PR body for `/describe`                                    |
+| Contents        | Read         | Read code (default read-only). Add write only to resolve or reopen finding threads. |
+| Metadata        | Read         | Required by GitHub for apps                                                         |
+| Checks          | Read & write | Review check run + CI summary inputs                                                |
+| Actions         | Read         | Required to subscribe to `workflow_run`. Condensed job logs when CI fails.          |
+| Commit statuses | Read         | Legacy `status` events and CI facts. Add write if `FEATURE_COMMIT_STATUS=true`.     |
 
 Before a new review, the App checks its grants on that repository. Missing code or pull request reads, or missing permission to publish the review, stops the run before it reads the checkout or calls the model. Checks, commit statuses, labels, and reactions are optional. Missing access turns only those off and adds one notice. GitHub will not send `workflow_run` without Actions: Read. Skipping that grant drops workflow-start admission and the CI refresh when Actions finish. Conversation comments and labels accept either Issues or Pull requests at the required level. Reviews do not need Contents write. GitHub does require it before an App can resolve or reopen a finding thread. After you add it, accept the updated permissions on each installation.
 
@@ -128,6 +128,7 @@ Paste the GitHub App private key as one line with `\n` for newlines, or as base6
 - `.env.example` sets `LOG_PRETTY=true` for a laptop. On a public host, set `LOG_PRETTY=false` or drop the line so production defaults apply. Change the default Postgres password if the host is reachable.
 - On shutdown the worker stops taking jobs, waits briefly for in-flight work to record its outcome, and exits. Work that outlives that window is recovered by a later worker. Details: [docs/operations.md](docs/operations.md).
 - The worker holds one PR actor lease per pull request and work type. A blocked delivery retries through a 15-second watchdog hop until the lease frees. A successful lease release wakes the oldest queued never-attempted waiter that has a pending watchdog hop and no pending retry delivery immediately, while the watchdog hop stays as a crash backstop. Details: [docs/agent-work-ops.md](docs/agent-work-ops.md).
+- Security boundaries: `STRICT_ROLE_SECRETS=true` fails startup if a process sees secrets owned by the other role (`false` scrubs unused role secrets at boot). `GIT_SANDBOX_MODE` (`auto`, `strict`, or `off`) controls OS-level sandboxing for local git subprocesses. `POSTHOG_CAPTURE_AI_CONTENT` defaults to `false` so PostHog AI traces stay metadata-only unless you opt in.
 - Full env catalog: [docs/configuration.md](docs/configuration.md). Feature switches: [docs/features.md](docs/features.md).
 
 </details>
@@ -139,11 +140,11 @@ docker compose build
 docker compose up -d
 ```
 
-| Service           | Role          | What it does                                                                                      |
-| ----------------- | ------------- | ------------------------------------------------------------------------------------------------- |
-| `postgres`        | database      | Durable webhook dedupe, duplicate metadata, work items, pg-boss jobs. Not published to the host.  |
-| `pr-agent-web`    | `ROLE=web`    | `POST /webhooks`, `GET /health`, `GET /ready` on port `7224`                                      |
-| `pr-agent-worker` | `ROLE=worker` | Consumes ack, review, ask, description, triage, verification, CI-projection, and retention queues |
+| Service           | Role          | What it does                                                                                     |
+| ----------------- | ------------- | ------------------------------------------------------------------------------------------------ |
+| `postgres`        | database      | Durable webhook dedupe, duplicate metadata, work items, pg-boss jobs. Not published to the host. |
+| `pr-agent-web`    | `ROLE=web`    | `POST /webhooks`, `GET /health`, `GET /ready` on port `7224`                                     |
+| `pr-agent-worker` | `ROLE=worker` | Consumes ack, review, ask, description, verification, CI-projection, and retention queues        |
 
 `postgres`, `pr-agent-web`, and `pr-agent-worker` use `restart: unless-stopped`. A host reboot starts containers that were running, and `docker compose stop` keeps a service down across that reboot. A `postgres` container created before this policy stays down until you run `docker compose up -d` again. That recreate keeps the data volume. Do not run `docker compose down -v`.
 
@@ -198,7 +199,7 @@ The worker stops a model request if a tool call's arguments exceed its size limi
 
 | What                    | Env vars                                            | Used for                                                               |
 | ----------------------- | --------------------------------------------------- | ---------------------------------------------------------------------- |
-| General primary         | `PI_PROVIDER`, `PI_MODEL`                           | Specialists, ask, describe, triage, verification, CI-summary authoring |
+| General primary         | `PI_PROVIDER`, `PI_MODEL`                           | Specialists, ask, describe, verification, CI-summary authoring         |
 | Orchestrator (optional) | `PI_ORCHESTRATOR_PROVIDER`, `PI_ORCHESTRATOR_MODEL` | Review orchestrator session; empty means inherit general primary       |
 | Fallback (optional)     | `PI_FALLBACK_PROVIDER`, `PI_FALLBACK_MODEL`         | Second attempt onward via retry escalation; both must be set to enable |
 
@@ -282,15 +283,6 @@ If webhooks return 200 but the PR stays quiet, check the worker logs, the provid
     </td>
     <td width="64%">
       <img src="site/public/screenshots/ask.example.webp" alt="PR Agent answer on a pull request" width="100%" />
-    </td>
-  </tr>
-  <tr>
-    <td width="36%" valign="middle">
-      <h3>Triage the findings</h3>
-      <p>Revisits earlier findings, fixes what it can, and pushes the commit. Each finding gets a verdict. Dismissed ones come with policy suggestions for your repo.</p>
-    </td>
-    <td width="64%">
-      <img src="site/public/screenshots/triage.example.webp" alt="PR Agent triage report with a verdict for each finding" width="100%" />
     </td>
   </tr>
 </table>
@@ -411,17 +403,18 @@ the model. Rows are deleted after publication completes, and any leftover rows
 cascade with `agent_work_items` retention. Workers do not read or write the
 historical `review_run_artifacts` table from migration 037; work-item retention
 still cascades leftover rows. Disabling scheduled retention leaves those rows.
-A configured PostHog project still keeps credential-redacted prompts and tool
-arguments. Leave `POSTHOG_PROJECT_TOKEN` empty and nothing is sent.
+When `POSTHOG_PROJECT_TOKEN` is set, AI traces send metadata only by default;
+set `POSTHOG_CAPTURE_AI_CONTENT=true` to opt into credential-redacted prompts
+and tool arguments. Leave `POSTHOG_PROJECT_TOKEN` empty and nothing is sent.
 
-| Topic         | Rule                                                                                                                              |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Self-hosted   | Postgres, pg-boss, webhook bodies, and work-item state stay on your infrastructure. You own the GitHub App credentials.           |
-| LLM providers | Review text leaves your network only when the worker calls `PI_PROVIDER` / `PI_MODEL`. Read that provider's data policy.          |
-| Ask safety    | `/ask` applies outbound redaction before posting. Questions aimed at bot internals can get a short refusal without an LLM call.   |
-| Retention     | Agent event rows older than 30 days are deleted with the other cleanup. Set `AGENT_EVENTS_RETENTION_SECONDS` to `0` to keep them. |
+| Topic           | Rule                                                                                                                                                                                                                                                          |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Self-hosted     | Postgres, pg-boss, webhook bodies, and work-item state stay on your infrastructure. You own the GitHub App credentials.                                                                                                                                       |
+| LLM providers   | Review text leaves your network only when the worker calls `PI_PROVIDER` / `PI_MODEL`. Read that provider's data policy.                                                                                                                                      |
+| Outbound safety | Every GitHub comment and title passes through `EgressGateway`, stripping raw HTML, image beacons, HTML comments, live mentions, issue-closing keywords, and registered secrets. Questions aimed at bot internals can get a short refusal without an LLM call. |
+| Retention       | Agent event rows older than 30 days are deleted with the other cleanup. Set `AGENT_EVENTS_RETENTION_SECONDS` to `0` to keep them.                                                                                                                             |
 
-Repository searches, including `/triage`, share a bounded output budget. A truncated search is incomplete, not proof that code is absent. Sensitive-path gates still apply. See [workspace search diagnostics](docs/agent-work-ops.md#workspace-search-diagnostics).
+Repository searches share a bounded output budget. A truncated search is incomplete, not proof that code is absent. Sensitive-path gates still apply. See [workspace search diagnostics](docs/agent-work-ops.md#workspace-search-diagnostics).
 
 Duplicate deliveries retain local metadata only: incoming delivery ID, body fingerprint, and dedupe guard reason, not another body copy. `WEBHOOK_EVENTS_RETENTION_SECONDS` deletes this evidence by its own arrival age (30 days by default). `RETENTION_ENABLED=false` leaves it unpurged. These patterns do not prove malicious intent. See [duplicate-delivery inspection](docs/agent-work-ops.md#duplicate-delivery-evidence).
 
@@ -441,7 +434,7 @@ Structured logs use [evlog](https://www.evlog.dev) on your hosts. A configured P
 
 PR Agent can send work and webhook events, AI traces, and its own logs to [PostHog](https://posthog.com). Set `POSTHOG_PROJECT_TOKEN` in `.env`. Leave it empty and nothing is sent. Use `POSTHOG_HOST` only if your project is not on the default host.
 
-A configured project also receives one AI trace per worker execution. That trace includes credential-redacted prompts, reasoning, and tool arguments and results. Text is bounded, and a cut is marked. Tool spans include a hash of the redacted input, and execute includes a hash of the script. A cancelled or failed session also includes its last turns, the last tool input and output, partial findings, and why it stopped. Repository text can still be sensitive. Removing the token is the opt-out. Ordinary work and webhook events stay metadata. They do not include prompts or tool payloads. Work events can include how the pull request checkout was fetched, with Git exit codes but no Git output. Classified failures can include sanitized, bounded error messages. Raw error payloads are not sent.
+A configured project also receives one AI trace per worker execution. By default (`POSTHOG_CAPTURE_AI_CONTENT=false`), traces send metadata only (model, tokens, latency, span names, and hashes). Set `POSTHOG_CAPTURE_AI_CONTENT=true` to include credential-redacted prompts, reasoning, and tool arguments and results (bounded, with cuts marked, plus last turns and partial findings on cancelled or failed sessions). Repository text can still be sensitive when content capture is enabled. Removing `POSTHOG_PROJECT_TOKEN` disables all PostHog traffic. Ordinary work and webhook events stay metadata. They do not include prompts or tool payloads. Work events can include how the pull request checkout was fetched, with Git exit codes but no Git output. Classified failures can include sanitized, bounded error messages. Raw error payloads are not sent.
 
 The web and worker logs go to [PostHog Logs](https://posthog.com/docs/logs). PostHog receives the lines your hosts print, after the same redaction, with `processRole` set to `web` or `worker`. Those lines hold no prompts, but they can hold error messages, causes, and Git output that the events leave out. `LOG_LEVEL` sets what is printed and what is sent. PostHog bills logs by volume. If PostHog is slow or down, reviews continue and the lines stay on your hosts.
 

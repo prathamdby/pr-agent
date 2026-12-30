@@ -1,0 +1,152 @@
+// Formal model of EgressGateway outbound GitHub markdown sanitization
+// (src/security/egressGateway.ts: sanitizeGithubMarkdown, sanitizeGithubTitle,
+//  src/security/secretRegistry.ts: ProcessSecretRegistry).
+
+type OutboundSurface =
+    | GithubMarkdown
+    | GithubTitle
+
+const SANITIZE_RAW_HTML: Bool;
+const STRIP_MARKDOWN_IMAGES: Bool;
+const ESCAPE_HTML_COMMENTS: Bool;
+const NEUTRALIZE_MENTIONS_AND_CLOSERS: Bool;
+const REDACT_REGISTERED_SECRETS: Bool;
+
+struct State {
+    surface: OutboundSurface,
+    emitted: Bool,
+    out_has_raw_html: Bool,
+    out_has_markdown_image: Bool,
+    out_has_html_comment: Bool,
+    out_has_live_mention: Bool,
+    out_has_issue_closer: Bool,
+    out_has_registered_secret: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            surface: GithubMarkdown,
+            emitted: false,
+            out_has_raw_html: false,
+            out_has_markdown_image: false,
+            out_has_html_comment: false,
+            out_has_live_mention: false,
+            out_has_issue_closer: false,
+            out_has_registered_secret: false,
+        }
+    }
+
+    // Route candidate model or tool text through EgressGateway before posting to GitHub.
+    action publish_outbound(
+        self,
+        surface: OutboundSurface,
+        in_raw_html: Bool,
+        in_md_image: Bool,
+        in_html_comment: Bool,
+        in_mention: Bool,
+        in_issue_closer: Bool,
+        in_secret: Bool,
+    ) -> State {
+        Self {
+            surface: surface,
+            emitted: true,
+            out_has_raw_html: in_raw_html && !SANITIZE_RAW_HTML,
+            out_has_markdown_image: in_md_image && !STRIP_MARKDOWN_IMAGES,
+            out_has_html_comment: in_html_comment && !ESCAPE_HTML_COMMENTS,
+            out_has_live_mention: in_mention && !NEUTRALIZE_MENTIONS_AND_CLOSERS,
+            out_has_issue_closer: in_issue_closer && !NEUTRALIZE_MENTIONS_AND_CLOSERS,
+            out_has_registered_secret: in_secret && !REDACT_REGISTERED_SECRETS,
+        }
+    }
+
+    action next(self) -> State {
+        any surface: OutboundSurface,
+        raw_html: Bool,
+        md_image: Bool,
+        html_comment: Bool,
+        mention: Bool,
+        issue_closer: Bool,
+        secret: Bool {
+            self.publish_outbound(
+                surface,
+                raw_html,
+                md_image,
+                html_comment,
+                mention,
+                issue_closer,
+                secret,
+            )
+        }
+    }
+
+    // Raw HTML tags and markdown image beacons never reach GitHub comment/title surfaces.
+    fn no_raw_html_or_image_beacons(self) -> Bool {
+        self.emitted ==> (!self.out_has_raw_html && !self.out_has_markdown_image)
+    }
+
+    // Unescaped HTML comments (`<!--`) never survive outbound sanitization.
+    fn no_html_comments(self) -> Bool {
+        self.emitted ==> !self.out_has_html_comment
+    }
+
+    // Live `@mentions` and GitHub issue-closing keywords (`Fixes #N`) are always neutralized.
+    fn no_live_mentions_or_issue_closers(self) -> Bool {
+        self.emitted ==> (!self.out_has_live_mention && !self.out_has_issue_closer)
+    }
+
+    // Registered runtime secrets never leak onto GitHub surfaces.
+    fn no_registered_secrets(self) -> Bool {
+        self.emitted ==> !self.out_has_registered_secret
+    }
+}
+
+model safe {
+    const SANITIZE_RAW_HTML = true;
+    const STRIP_MARKDOWN_IMAGES = true;
+    const ESCAPE_HTML_COMMENTS = true;
+    const NEUTRALIZE_MENTIONS_AND_CLOSERS = true;
+    const REDACT_REGISTERED_SECRETS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_raw_html_or_image_beacons,
+        State::no_html_comments,
+        State::no_live_mentions_or_issue_closers,
+        State::no_registered_secrets,
+    ];
+    deadlock = false;
+}
+
+// Negative model: bypassing HTML/image stripping lets raw HTML or beacon images reach GitHub.
+model bug_bypass_html_and_image_sanitization {
+    ..safe;
+    const SANITIZE_RAW_HTML = false;
+    const STRIP_MARKDOWN_IMAGES = false;
+    invariants = [State::no_raw_html_or_image_beacons];
+    expect = invariant(State::no_raw_html_or_image_beacons);
+}
+
+// Negative model: skipping HTML comment escaping allows forged `<!--` markers onto GitHub.
+model bug_bypass_html_comment_escape {
+    ..safe;
+    const ESCAPE_HTML_COMMENTS = false;
+    invariants = [State::no_html_comments];
+    expect = invariant(State::no_html_comments);
+}
+
+// Negative model: omitting mention / issue-closer neutralization leaks live pings and `Fixes #N`.
+model bug_bypass_mention_and_closer_neutralization {
+    ..safe;
+    const NEUTRALIZE_MENTIONS_AND_CLOSERS = false;
+    invariants = [State::no_live_mentions_or_issue_closers];
+    expect = invariant(State::no_live_mentions_or_issue_closers);
+}
+
+// Negative model: omitting secret registry redaction leaks runtime credentials to GitHub.
+model bug_bypass_secret_redaction {
+    ..safe;
+    const REDACT_REGISTERED_SECRETS = false;
+    invariants = [State::no_registered_secrets];
+    expect = invariant(State::no_registered_secrets);
+}

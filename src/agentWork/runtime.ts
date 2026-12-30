@@ -179,7 +179,9 @@ export async function openAgentWorkWorkerResources(
     throw error;
   }
   const executions = createExecutionTracker();
-  const closeTraces = initTraces(cfg);
+  const closeTraces = initTraces(cfg, undefined, {
+    captureAiContent: cfg.posthog.captureAiContent,
+  });
   return {
     pool: poolHandle.pool,
     boss: bossHandle.boss,

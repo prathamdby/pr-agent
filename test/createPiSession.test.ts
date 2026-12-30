@@ -165,7 +165,6 @@ async function createPiRunnerSession(params: {
     promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
     toolPolicy: DEFAULT_TOOL_POLICY,
     systemPrompt: params.systemPrompt,
-    cwd: params.cwd,
     eventSink: params.eventSink ?? (() => undefined),
     cfg: params.cfg,
     tools: params.tools,
@@ -1379,7 +1378,6 @@ describe("createPiSession prompt cache identity", () => {
       promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
       toolPolicy: DEFAULT_TOOL_POLICY,
       systemPrompt: "specialist",
-      cwd: "/tmp/pr-agent-specialist-cache",
       eventSink: () => undefined,
       cfg,
       tools: [],
@@ -1407,7 +1405,6 @@ describe("createPiSession prompt cache identity", () => {
       promptCachePolicy: DEFAULT_PROMPT_CACHE_POLICY,
       toolPolicy: DEFAULT_TOOL_POLICY,
       systemPrompt: `${specialistSharedPrefix}\n\nYou are the correctness specialist.`,
-      cwd: "/tmp/pr-agent-specialist-shared-cache",
       eventSink: (event) => {
         events.push({ kind: event.kind, specialistId: event.specialistId });
       },

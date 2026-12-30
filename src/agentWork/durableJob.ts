@@ -81,6 +81,7 @@ import {
   type PrRepositoryView,
   type WorkspaceCheckoutProperties,
 } from "../prWorkspace/localPrWorkspace.ts";
+import type { GitSandboxMode } from "../security/contracts.ts";
 import {
   assertEssentialInstallationCapabilities,
   essentialInstallationOperations,
@@ -144,6 +145,7 @@ export function createDurableExecutionContext(
     readonly getClaim: () => WorkClaim | undefined;
     readonly getEscalation: () => EscalationPlan | undefined;
     readonly executionId?: string;
+    readonly sandboxMode?: GitSandboxMode;
     readonly recordWorkspaceCheckout?: (properties: WorkspaceCheckoutProperties) => void;
   },
 ): DurableExecutionContext {
@@ -184,6 +186,7 @@ export function createDurableExecutionContext(
             prNumber: item.prNumber,
             headSha: context.headSha,
             pullRequest: context.pullRequest,
+            sandboxMode: params.sandboxMode,
             gitCredentialAuth: () => context.prSurface.gitCredentialAuth(),
           },
           (view) => {
@@ -874,6 +877,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
               : undefined,
           getClaim: () => workClaim,
           executionId,
+          sandboxMode: spec.cfg.security?.gitSandboxMode,
           recordWorkspaceCheckout,
           getEscalation: () =>
             workAdmissionAcknowledged && workClaim

@@ -7,10 +7,12 @@ import {
 import { initAnalytics } from "./analytics/index.ts";
 import { flushShippedLogs, initEvlog, logError, logInfo, logWarn } from "./evlog.ts";
 import { sanitizeErrorForTelemetry } from "./errors/appError.ts";
+import { registerConfigSecrets } from "./security/secretRegistry.ts";
 import { APP_VERSION } from "./version.ts";
 
 async function boot(): Promise<void> {
   const cfg = await loadConfig();
+  registerConfigSecrets(cfg);
   initEvlog(cfg.logging.level, {
     maxWideEvents: LOG_MAX_WIDE_EVENTS,
     pretty: cfg.logging.pretty,

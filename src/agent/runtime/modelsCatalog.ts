@@ -38,6 +38,8 @@ import {
   type Config,
   type ResolveModelsJsonPathOptions,
 } from "../../settings/index.ts";
+import { processSecretRegistry } from "../../security/secretRegistry.ts";
+
 export {
   MODELS_JSON_FILENAME,
   SEALED_MODELS_JSON_PATH,
@@ -298,11 +300,16 @@ function materializeCatalog(validated: ValidatedCatalog): ModelsJsonCatalog {
       });
     }
     const validatedBaseUrl = checkedUrl.url;
+    const apiKey = expandEnvTemplate(p.apiKey);
+    processSecretRegistry.register(apiKey);
+    if (p.headers !== undefined) {
+      processSecretRegistry.registerMany(Object.values(p.headers));
+    }
     providers[id] = {
       ...(p.name !== undefined ? { name: p.name } : {}),
       baseUrl: validatedBaseUrl,
       api: p.api,
-      apiKey: expandEnvTemplate(p.apiKey),
+      apiKey,
       ...(p.authHeader !== undefined ? { authHeader: p.authHeader } : {}),
       ...(p.compat !== undefined ? { compat: p.compat } : {}),
       ...(p.headers !== undefined ? { headers: p.headers } : {}),

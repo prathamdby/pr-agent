@@ -50,6 +50,7 @@ import {
   type WorkspaceGitFailureKind,
   type WorkspaceGitTimeoutSource,
 } from "./repositoryReader.ts";
+import type { GitSandboxMode } from "../security/contracts.ts";
 import { createCachedPrDiffIndex, ingestListPullRequestFilesResult } from "./reviewDiffIndex.ts";
 import {
   allocateWorkspaceResource,
@@ -125,6 +126,7 @@ export type PrepareLocalPrWorkspaceParams = {
   readonly baseSha?: string;
   readonly includePolicySnapshot?: boolean;
   readonly includeSymbolIndex?: boolean;
+  readonly sandboxMode?: GitSandboxMode;
 };
 
 export type PrRepositoryView = {
@@ -146,6 +148,7 @@ export type PreparePrRepositoryViewParams = PrResource & {
   readonly baseSha?: string;
   readonly includePolicySnapshot?: boolean;
   readonly includeSymbolIndex?: boolean;
+  readonly sandboxMode?: GitSandboxMode;
   readonly prepareWorkspace?: typeof prepareLocalPrWorkspace;
 };
 
@@ -518,6 +521,7 @@ async function buildLocalWorkspace(
       redactSecrets: [params.installationToken],
       stdin: io?.stdin,
       extraEnv: io?.extraEnv,
+      sandboxMode: params.sandboxMode,
       testTransport,
     });
 
@@ -753,6 +757,7 @@ async function buildLocalWorkspace(
     patchByPath,
     patchOmittedByCapPaths,
     objectStoreByteLimit: { objectsDir: join(privateGitDir, "objects"), maxBytes: maxFetchBytes },
+    sandboxMode: params.sandboxMode,
     symbolIndexSource: {
       get: () => symbolIndex,
       isBuilding: () => symbolIndexBuilding,
@@ -913,6 +918,7 @@ export async function withPrRepositoryView<T>(
             baseSha: params.baseSha,
             includePolicySnapshot: params.includePolicySnapshot,
             includeSymbolIndex: params.includeSymbolIndex,
+            sandboxMode: params.sandboxMode,
           });
           return {
             workspace,

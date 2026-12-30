@@ -17,6 +17,14 @@ COPY tsconfig.base.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build
 
+FROM node:24.22.1-bookworm-slim AS landlock-build
+WORKDIR /app
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends gcc libc6-dev linux-libc-dev \
+  && rm -rf /var/lib/apt/lists/*
+COPY sandbox/landlock.c ./sandbox/landlock.c
+RUN gcc -O2 -Wall -Wextra -o /app/sandbox/pr-agent-landlock ./sandbox/landlock.c
+
 FROM node:24.22.1-bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="PR Agent" \
   org.opencontainers.image.description="Self-hosted GitHub App for AI pull request reviews" \
@@ -39,6 +47,7 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 # Optional: copy a repo-root models.json (for example a Dokploy patch) to
 # /app/models.json. The exact glob excludes models.json.example; no match is a no-op.
 COPY --chown=root:root --chmod=0444 models.jso[n] /app/
+COPY --from=landlock-build --chown=root:root --chmod=0755 /app/sandbox/pr-agent-landlock /app/sandbox/pr-agent-landlock
 COPY migrations ./migrations
 COPY --from=build /app/dist ./dist
 

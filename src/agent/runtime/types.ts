@@ -74,7 +74,6 @@ export type PiSessionCreateParams = {
   readonly promptCachePolicy: PromptCachePolicy;
   readonly toolPolicy: ToolPolicy;
   readonly systemPrompt: string;
-  readonly cwd?: string;
   readonly eventSink: (event: AgentLifecycleEvent) => void;
   readonly cfg: Config;
   readonly tools: readonly PiTool[];

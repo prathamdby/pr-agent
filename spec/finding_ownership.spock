@@ -1,0 +1,105 @@
+// Formal model of bot finding/receipt ownership verification
+// (src/review/findingMarker.ts: isBotAuthor, parseOwnedFindingMarker,
+//  parseOwnedFindingRows, parseOwnedReceipts).
+
+type AuthorKind =
+    | HumanUser
+    | BotAccount
+    | UnknownActor
+
+type ActorId =
+    | BotId
+    | OtherBotId
+    | HumanId
+    | MissingId
+
+const REQUIRE_BOT_TYPE: Bool;
+const REQUIRE_NUMERIC_USER_ID: Bool;
+
+struct State {
+    author_kind: AuthorKind,
+    author_id: ActorId,
+    slug_matches_bot: Bool,
+    accepted_as_owned: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            author_kind: UnknownActor,
+            author_id: MissingId,
+            slug_matches_bot: false,
+            accepted_as_owned: false,
+        }
+    }
+
+    // Evaluate whether a GitHub comment carrying a finding marker or resolution receipt
+    // is owned by this GitHub App's bot identity.
+    // Ownership requires BOTH authorType == Bot AND numeric authorUserId == botUserId;
+    // a human user with a matching login/slug or another bot account must be rejected.
+    action evaluate_comment(self, kind: AuthorKind, id: ActorId, slug_match: Bool,) -> State {
+        let type_ok = if REQUIRE_BOT_TYPE { kind == BotAccount } else { true };
+        let id_ok = if REQUIRE_NUMERIC_USER_ID { id == BotId } else { slug_match };
+        Self {
+            author_kind: kind,
+            author_id: id,
+            slug_matches_bot: slug_match,
+            accepted_as_owned: type_ok && id_ok,
+        }
+    }
+
+    action next(self) -> State {
+        any kind: AuthorKind,
+        id: ActorId,
+        slug_match: Bool {
+            self.evaluate_comment(kind, id, slug_match)
+        }
+    }
+
+    // An accepted comment must have both Bot author type and the exact numeric bot user ID.
+    fn owned_requires_bot_type_and_numeric_id(self) -> Bool {
+        self.accepted_as_owned ==> (self.author_kind == BotAccount && self.author_id == BotId)
+    }
+
+    // A human user whose login/slug mimics the bot is never accepted as finding owner.
+    fn human_with_matching_slug_rejected(self) -> Bool {
+        (self.author_kind == HumanUser && self.slug_matches_bot) ==> !self.accepted_as_owned
+    }
+
+    // A different bot or missing numeric user ID is never accepted as finding owner.
+    fn foreign_or_missing_id_rejected(self) -> Bool {
+        self.author_id != BotId ==> !self.accepted_as_owned
+    }
+}
+
+model safe {
+    const REQUIRE_BOT_TYPE = true;
+    const REQUIRE_NUMERIC_USER_ID = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::owned_requires_bot_type_and_numeric_id,
+        State::human_with_matching_slug_rejected,
+        State::foreign_or_missing_id_rejected,
+    ];
+    deadlock = false;
+}
+
+// Negative model: trusting login/slug match instead of numeric botUserId lets a
+// spoofed or foreign account forge finding markers and resolution receipts.
+model bug_slug_only_ownership {
+    ..safe;
+    const REQUIRE_NUMERIC_USER_ID = false;
+    invariants = [State::foreign_or_missing_id_rejected];
+    expect = invariant(State::foreign_or_missing_id_rejected);
+}
+
+// Negative model: dropping the authorType == Bot check lets a human user with a
+// matching slug or spoofed metadata pass ownership verification.
+model bug_missing_bot_type_check {
+    ..safe;
+    const REQUIRE_BOT_TYPE = false;
+    const REQUIRE_NUMERIC_USER_ID = false;
+    invariants = [State::human_with_matching_slug_rejected];
+    expect = invariant(State::human_with_matching_slug_rejected);
+}
