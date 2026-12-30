@@ -245,14 +245,26 @@ export function prepareReviewPayloadForPublish(params: {
       (params.severityFloor == null ||
         REVIEW_SEVERITY_RANK[finding.severity] <= params.severityFloor),
   );
-  const findings =
-    params.evidenceLedger != null && params.headSha != null
-      ? assertFindingsHaveEvidence(filtered, params.evidenceLedger, params.headSha, {
-          checkoutCoverage: params.checkoutCoverage,
-          isPathInCheckout: params.isPathInCheckout,
-        }).accepted
-      : filtered;
-  const candidate = { ...params.payload, findings };
+  if (params.evidenceLedger != null && params.headSha != null) {
+    const checked = assertFindingsHaveEvidence(filtered, params.evidenceLedger, params.headSha, {
+      checkoutCoverage: params.checkoutCoverage,
+      isPathInCheckout: params.isPathInCheckout,
+    });
+    if (checked.rejected.length > 0) {
+      const details = checked.rejected
+        .map(
+          (entry) =>
+            `${entry.finding.file}:${entry.finding.startLine}-${entry.finding.endLine} (${entry.reasonCode})`,
+        )
+        .join(", ");
+      return {
+        ok: false,
+        error: `Evidence validation failed for ${checked.rejected.length} finding(s): ${details}`,
+        anchorFailures: [],
+      };
+    }
+  }
+  const candidate = { ...params.payload, findings: filtered };
 
   const validation = validateReviewPayload({
     payload: candidate,

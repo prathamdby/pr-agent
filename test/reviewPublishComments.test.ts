@@ -18,18 +18,23 @@ function reviewComment(c: {
   pullRequestReviewId?: number | null;
   inReplyToId?: number | null;
   authorLogin?: string;
+  userId?: number | null;
+  authorType?: string;
 }): PrReviewComment {
+  const authorLogin = c.authorLogin ?? "pr-agent[bot]";
+  const isBot = authorLogin === "pr-agent[bot]";
   return {
     id: c.id,
     inReplyToId: c.inReplyToId ?? null,
     pullRequestReviewId: c.pullRequestReviewId === undefined ? 1 : c.pullRequestReviewId,
-    userId: null,
+    userId: c.userId !== undefined ? c.userId : isBot ? 999 : 42,
     body: "",
     path: c.path,
     line: c.line,
     originalLine: c.line,
     htmlUrl: c.url,
-    authorLogin: c.authorLogin ?? "pr-agent[bot]",
+    authorLogin,
+    authorType: c.authorType !== undefined ? c.authorType : isBot ? "Bot" : "User",
   };
 }
 

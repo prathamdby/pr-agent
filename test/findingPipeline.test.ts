@@ -142,9 +142,14 @@ describe("findingPipeline", () => {
     });
   });
 
-  it("strips findings without evidence before publish preparation", () => {
+  it("fails closed and rejects publish preparation when any finding lacks evidence", () => {
     const evidenced = finding({ title: "Evidenced", startLine: 1 });
-    const unevidenced = finding({ title: "Unevidenced", startLine: 2, file: "src/b.ts" });
+    const unevidenced = finding({
+      title: "Unevidenced",
+      startLine: 2,
+      endLine: 2,
+      file: "src/b.ts",
+    });
     const evidenceLedger = createTestEvidenceLedger();
     seedEvidenceForFinding(evidenceLedger, evidenced);
 
@@ -154,9 +159,10 @@ describe("findingPipeline", () => {
       headSha: evidenceLedger.headSha,
     });
 
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.prepared.payload.findings.map((item) => item.title)).toEqual(["Evidenced"]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toContain("Evidence validation failed");
+    expect(result.error).toContain("src/b.ts:2-2");
   });
 
   it("keeps publishable findings when evidence covers cited lines", () => {

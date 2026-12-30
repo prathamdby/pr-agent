@@ -77,6 +77,7 @@ import {
 } from "../evidenceLedger.ts";
 import { buildFindingView } from "../findingLifecycle.ts";
 import {
+  bindSurfaceBotUserId,
   loadFindingInventoryOrUnavailable,
   openReviewThreads,
   type AcceptedOpenThread,
@@ -473,10 +474,9 @@ export function reviewRunCoverage(
     if (paths.length === UNREAD_COVERAGE_PATH_LIMIT) break;
   }
   const unjudged = [...unjudgedSpecialists];
-  const securitySkipped = skipped.includes("security");
   const skippedField = skipped.length > 0 ? { skipped } : {};
-  if (failed.length === 0 && paths.length === 0 && unjudged.length === 0 && !securitySkipped) {
-    return { kind: "full", ...skippedField };
+  if (failed.length === 0 && paths.length === 0 && unjudged.length === 0 && skipped.length === 0) {
+    return { kind: "full" };
   }
   const sentences: string[] = [];
   if (failed.length > 0) {
@@ -484,7 +484,11 @@ export function reviewRunCoverage(
       `Coverage partial: ${failed.join(", ")} specialist${failed.length === 1 ? "" : "s"} failed.`,
     );
   }
-  if (securitySkipped) sentences.push("Coverage partial: security specialist skipped.");
+  if (skipped.length > 0) {
+    sentences.push(
+      `Coverage partial: ${skipped.join(", ")} specialist${skipped.length === 1 ? "" : "s"} skipped.`,
+    );
+  }
   if (paths.length > 0) sentences.push(unreadChangedFilesNote(unreadPaths));
   if (unjudged.length > 0) sentences.push(`Not judged: ${unjudged.join(", ")}.`);
   return {
@@ -605,7 +609,11 @@ async function loadReviewFindingInventory(
     if (file.status === "renamed" && file.oldPath != null) renames.set(file.oldPath, file.path);
     if (file.status === "deleted") deletedPaths.add(file.path);
   }
-  return loadFindingInventoryOrUnavailable(params.prSurface, { renames, deletedPaths });
+  return loadFindingInventoryOrUnavailable(params.prSurface, {
+    renames,
+    deletedPaths,
+    ...(params.botUserId != null ? { botUserId: params.botUserId } : {}),
+  });
 }
 
 async function resolveReviewSeedByteBudget(
@@ -721,6 +729,7 @@ export async function runOrchestratedPrReview(
         ledgers: [setup.evidenceLedger, ...SPECIALIST_IDS.map((id) => setup.specialistLedgers[id])],
         changedFiles: params.workspace.reader.changedFiles,
         isPathInCheckout: (path) => params.workspace.reader.isPathInCheckout(path),
+        diffIndex: setup.cachedDiffIndex,
       }),
       SPECIALIST_IDS.filter((id) => state.specialists[id].phase === "unjudged"),
       state.skippedSpecialists,
@@ -786,6 +795,9 @@ export async function runOrchestratedPrReview(
     }
     return reviewCheckDetailsUrl(params.owner, params.repo, params.prNumber, commentId);
   };
+  if (params.botUserId != null) {
+    bindSurfaceBotUserId(setup.prSurface, params.botUserId);
+  }
   const findingInventory = await findingInventoryPromise;
   const publishSession = createReviewPublishSession({
     cfg: params.cfg,
@@ -798,6 +810,7 @@ export async function runOrchestratedPrReview(
     },
     prSurface: setup.prSurface,
     findingInventory,
+    ...(params.botUserId != null ? { botUserId: params.botUserId } : {}),
     mode: reviewMode,
     cachedDiffIndex: setup.cachedDiffIndex,
     shouldLinkToSummary: params.shouldLinkToSummary,

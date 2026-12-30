@@ -162,24 +162,26 @@ impl State {
     }
 
     // thread_resolved / thread_unresolved trigger: coalesces when queued,
-    // otherwise enqueues regardless of the thread_reply rate cap (while still
-    // contributing to the window's recent auto triggers).
+    // otherwise enforces the same per-window auto-reply rate cap against recent auto triggers.
     action trigger_thread_state(self) -> State {
         if self.queued_work_items > 0 {
             Self {
                 ..self,
                 trigger_outcome: Coalesced,
             }
+        } else if ENFORCE_RATE_CAP && self.recent_auto_triggers >= MAX_AUTO_REPLIES {
+            Self {
+                ..self,
+                trigger_outcome: RateLimited,
+            }
         } else {
-            let next_recent = if self.recent_auto_triggers < 4 {
-                self.recent_auto_triggers + 1
-            } else {
-                4
-            };
+            require self.recent_auto_triggers < 4;
             Self {
                 ..self,
                 queued_work_items: self.queued_work_items + 1,
-                recent_auto_triggers: next_recent,
+                recent_auto_triggers: self.recent_auto_triggers + 1,
+                reply_over_cap:
+                    self.reply_over_cap || self.recent_auto_triggers >= MAX_AUTO_REPLIES,
                 trigger_outcome: Enqueued,
             }
         }

@@ -65,9 +65,9 @@ Own-verdict outcome transitions from initial review completion and post-verifica
 stateDiagram-v2
   [*] --> VUnset
   VUnset --> VPublishedFailure: close_from_coverage
+  VUnset --> VNotPublished: close_from_coverage
   VUnset --> VPartial: close_from_coverage
   VUnset --> VPublishedSuccess: close_from_coverage
-  VUnset --> VNotPublished: close_from_coverage
   VUnset --> VPublishedNeutral: close_from_coverage
   VUnset --> VCancelled: close_cancelled
   VUnset --> VCrashed: close_crashed

@@ -635,6 +635,7 @@ export type ReviewRunParams = {
   readonly publishAbortState?: { readonly staleHead?: boolean };
   readonly severityFloor?: number;
   readonly repoPolicy?: RepoPolicyResult;
+  readonly botUserId?: number;
   readonly signal?: AbortSignal;
 };
 

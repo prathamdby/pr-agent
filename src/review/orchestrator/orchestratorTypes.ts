@@ -20,6 +20,7 @@ import { reviewFindingEntries, type CoverageGapCeiling } from "../reviewSchema.t
 export { NO_CANDIDATE_TEST_GAP };
 
 export const SPECIALIST_IDS = ["correctness", "security", "quality", "tests"] as const;
+export const REQUIRED_SPECIALIST_IDS = SPECIALIST_IDS;
 export type SpecialistId = (typeof SPECIALIST_IDS)[number];
 export const SKIPPABLE_SPECIALIST_IDS = ["security", "quality", "tests"] as const;
 export type SkippableSpecialistId = (typeof SKIPPABLE_SPECIALIST_IDS)[number];
@@ -277,7 +278,7 @@ export type FindingLedger = {
 export type FindingLedgerDelta = FindingLedger;
 
 export type ReviewCoverage =
-  | { readonly kind: "full"; readonly skipped?: readonly SpecialistId[] }
+  | { readonly kind: "full" }
   | {
       readonly kind: "partial";
       readonly failed?: readonly SpecialistId[];
@@ -288,7 +289,7 @@ export type ReviewCoverage =
     }
   | { readonly kind: "none"; readonly failed: readonly SpecialistId[] };
 
-const SECURITY_SKIP_SAFE_EXT_RE = /\.(?:md|mdx|txt|rst|adoc|png|jpe?g|gif|webp|ico|woff2?)$/i;
+const SECURITY_SKIP_SAFE_EXT_RE = /\.(?:md|txt|rst|adoc|png|jpe?g|gif|webp|ico|woff2?)$/i;
 const SECURITY_BLOCKING_RISK_CATEGORIES = ["auth", "migration", "config", "security"] as const;
 
 export type SkipSpecialistChangeSet = {
@@ -346,7 +347,7 @@ export function decidingCoverageReason(
   coverage: Extract<ReviewCoverage, { readonly kind: "partial" }>,
 ): "unjudged" | "specialists" | "unread" {
   if ((coverage.unjudged?.length ?? 0) > 0) return "unjudged";
-  if ((coverage.failed?.length ?? 0) > 0 || coverage.skipped?.includes("security") === true) {
+  if ((coverage.failed?.length ?? 0) > 0 || (coverage.skipped?.length ?? 0) > 0) {
     return "specialists";
   }
   return "unread";

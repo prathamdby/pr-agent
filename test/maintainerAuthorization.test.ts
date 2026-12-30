@@ -28,6 +28,7 @@ describe("maintainer decisions in assembled review threads", () => {
             inReplyToId: null,
             pullRequestReviewId: 7,
             userId: 99,
+            authorType: "Bot",
             body: "Finding",
             path: "src/x.ts",
             line: 4,

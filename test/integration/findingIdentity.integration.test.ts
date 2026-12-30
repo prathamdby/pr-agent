@@ -367,15 +367,14 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
     ]);
   }
 
-  async function receiptsByThread(surface: PrSurface) {
-    const botLogin = await surface.getBotLogin();
+  async function receiptsByThread(surface: PrSurface, botUserId = 999) {
     const { threads } = await surface.listInlineReviewThreads();
     return new Map(
       threads.map((thread) => [
         thread.rootCommentId,
         {
           isResolved: thread.isResolved,
-          receipts: parseOwnedReceipts(thread.comments, botLogin),
+          receipts: parseOwnedReceipts(thread.comments, botUserId),
         },
       ]),
     );
@@ -471,7 +470,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         const threads = await surface.listInlineReviewThreads();
         const inventory = await loadFindingInventoryFromThreads(surface, {
           threads,
-          botLogin,
+          botUserId,
           renames: new Map(),
           deletedPaths: new Set(),
         });
@@ -747,9 +746,11 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         {
           body: controls.threadBatches.at(-1)?.comments?.[0]?.body ?? "",
           authorLogin: botLogin,
+          authorType: "Bot",
+          authorUserId: 999,
           isRoot: true,
         },
-        botLogin,
+        999,
       );
       expect(marker).toMatchObject({ id: reopened?.findingId, reopens: fixedId });
       expect(marker?.id).not.toBe(fixedId);

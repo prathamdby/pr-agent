@@ -125,22 +125,38 @@ describe("submitVerification tool", () => {
   it("rejects dismissal from an unauthorized reply", async () => {
     const { executor, submitState } = buildVerificationFixture({
       ...verificationInventoryThread(),
-      humanReplies: ["intentional"],
-      untrustedReplies: ["intentional"],
+      humanReplies: ["/dismiss intentional"],
+      untrustedReplies: ["/dismiss intentional"],
       authorizedReplies: [],
     });
 
     await expect(executor({ verdicts: [verificationDismissedVerdict] })).rejects.toMatchObject({
       code: "verification.validation_failed",
     });
-    expect(submitState.lastValidationError).toContain("authorized maintainer decision");
+    expect(submitState.lastValidationError).toContain("authorized /dismiss decision");
   });
 
-  it("accepts dismissal only with a server-authorized reply", async () => {
-    const { executor } = buildVerificationFixture({
+  it("accepts dismissal only with an explicit server-authorized /dismiss reply", async () => {
+    const withoutCommand = buildVerificationFixture({
       ...verificationInventoryThread(),
       humanReplies: ["intentional"],
       authorizedReplies: ["intentional"],
+      untrustedReplies: [],
+    });
+
+    await expect(
+      withoutCommand.executor({ verdicts: [verificationDismissedVerdict] }),
+    ).rejects.toMatchObject({
+      code: "verification.validation_failed",
+    });
+    expect(withoutCommand.submitState.lastValidationError).toContain(
+      "authorized /dismiss decision",
+    );
+
+    const { executor } = buildVerificationFixture({
+      ...verificationInventoryThread(),
+      humanReplies: ["/dismiss intentional"],
+      authorizedReplies: ["/dismiss intentional"],
       untrustedReplies: [],
     });
 

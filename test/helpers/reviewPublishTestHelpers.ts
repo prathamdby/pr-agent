@@ -38,7 +38,7 @@ export function completeFindingInventory(): FindingInventory {
     threads: { status: "ok", threads: [] },
     summary: null,
     summaryComplete: true,
-    botLogin: "",
+    botUserId: 999,
     renames: new Map(),
     deletedPaths: new Set(),
   });
@@ -98,6 +98,7 @@ export async function runTestPublishFlow(
     }),
     ctx: params,
     prSurface: params.prSurface,
+    botUserId: 999,
     findingInventory: completeFindingInventory(),
     mode: params.mode,
     cachedDiffIndex: params.cachedDiffIndex ?? createCachedPrDiffIndex(),
@@ -163,6 +164,7 @@ export function publishSummaryForTest(
   return publishReviewSummaryOnly(
     createReviewPublishSession({
       ...sessionInput,
+      botUserId: sessionInput.botUserId ?? 999,
       findingInventory: sessionInput.findingInventory ?? completeFindingInventory(),
       verdictWorkItemId: sessionInput.verdictWorkItemId ?? sessionInput.workItemId,
       verdictResourceKey: sessionInput.verdictResourceKey ?? resourceKey,

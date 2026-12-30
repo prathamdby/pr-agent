@@ -1640,10 +1640,10 @@ describe("review work definition", () => {
   });
 
   it("retries a transient inventory failure for the post-clone orchestrator read", async () => {
-    const getBotLogin = vi
-      .spyOn(durableSurfaceBundle.surface, "getBotLogin")
+    const listInlineReviewThreads = vi
+      .spyOn(durableSurfaceBundle.surface, "listInlineReviewThreads")
       .mockRejectedValueOnce(new Error("temporary"))
-      .mockResolvedValue("pr-agent[bot]");
+      .mockResolvedValue({ status: "ok", threads: [], byRootCommentId: new Map() });
     mocks.fetchPriorFeedback.mockImplementationOnce(async () => {
       await findingInventory
         .loadFindingInventory(durableSurfaceBundle.surface, {
@@ -1668,7 +1668,7 @@ describe("review work definition", () => {
 
     await runExecution();
 
-    expect(getBotLogin).toHaveBeenCalledTimes(2);
+    expect(listInlineReviewThreads).toHaveBeenCalledTimes(2);
   });
 
   it("re-reads the finding inventory for the orchestrator after repository admission", async () => {
@@ -1918,7 +1918,12 @@ describe("review work definition", () => {
   it("does not overwrite a completed summary from the terminal failure hook", async () => {
     mocks.completed.mockImplementation(async (...args: unknown[]) => {
       if (args[4] === "summary_comment") {
-        return { ownVerdictKind: "published", ownCheckFailing: false };
+        return {
+          ownVerdictKind: "published",
+          ownCheckFailing: false,
+          ownCheckConclusion: "success",
+          ownBlockingCount: 0,
+        };
       }
       return { status: "in_progress" };
     });

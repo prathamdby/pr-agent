@@ -152,6 +152,8 @@ function heldInventory(id: FindingId, severity: ReviewFinding["severity"], path:
             {
               databaseId: 42,
               authorLogin: "pr-agent",
+              authorType: "Bot",
+              authorUserId: 999,
               body: `**${severity}** · **Held**\n\ndetail\n\n${renderFindingMarker({ id, lens: "correctness", severity })}`,
               createdAt,
               updatedAt: createdAt,
@@ -163,7 +165,7 @@ function heldInventory(id: FindingId, severity: ReviewFinding["severity"], path:
     },
     summary: null,
     summaryComplete: true,
-    botLogin: "pr-agent",
+    botUserId: 999,
     renames: new Map(),
     deletedPaths: new Set(),
   });
@@ -470,17 +472,18 @@ describe("publishFindingBatch", () => {
     expect(second.delta.reaffirmed).toEqual([expect.objectContaining({ id: firstId })]);
   });
 
-  it("does not publish findings that lack evidence", async () => {
+  it("fails closed and refuses to publish findings that lack evidence", async () => {
     const evidenceLedger = createTestEvidenceLedger("abc1234");
-    const result = await publishFindingBatch(
-      [finding],
-      ...batchContext(createFindingLedger(), undefined, { evidenceLedger }),
-    );
+    await expect(
+      publishFindingBatch(
+        [finding],
+        ...batchContext(createFindingLedger(), undefined, { evidenceLedger }),
+      ),
+    ).rejects.toMatchObject({
+      code: "review.finding_batch_invalid",
+    });
 
-    expect(result.kind).toBe("empty");
     expect(harness.publishThreadBatch).not.toHaveBeenCalled();
-    if (result.kind !== "empty") return;
-    expect(result.delta.accepted).toEqual([]);
   });
 
   it("drops leftover violatedRule and posts no Bound footer without policy", async () => {
@@ -1130,7 +1133,8 @@ describe("publishFindingBatch", () => {
         id: 770 + index,
         inReplyToId: null,
         pullRequestReviewId: remoteReview.reviewId,
-        userId: null,
+        userId: 999,
+        authorType: "Bot",
         authorLogin: "pr-agent[bot]",
         body: comment.body,
         path: comment.path,
@@ -1143,6 +1147,7 @@ describe("publishFindingBatch", () => {
     const [session, input] = batchContext(createFindingLedger(), recordPublishStep, {
       operationIntent: { client: pool, workItemId: "wi-review-unknown", resourceKey: "o/r#1" },
       workItemId: "wi-review-unknown",
+      botUserId: 999,
     });
     recordLineTenRead(input);
 

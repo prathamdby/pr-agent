@@ -569,9 +569,9 @@ function planIds(plan: DuplicateCleanupPlan): FindingId[] {
 
 function cleanupDeps(session: ReviewPublishSession): DuplicateCleanupDeps {
   const { prSurface, ctx, operationIntent } = session;
+  const botUserId = session.botUserId ?? 0;
   const surface = {
     prNumber: ctx.prNumber,
-    getBotLogin: () => prSurface.getBotLogin(),
     getReviewThread: (threadNodeId: string) => prSurface.getReviewThread(threadNodeId),
     replyAt: (target: Parameters<DuplicateCleanupDeps["surface"]["replyAt"]>[0], body: string) =>
       prSurface.replyAt(target, body),
@@ -580,6 +580,7 @@ function cleanupDeps(session: ReviewPublishSession): DuplicateCleanupDeps {
   };
   return {
     surface,
+    botUserId,
     withThreadLock: threadMutationLock(
       session.pool ?? session.verdict?.pool,
       operationIntent?.resourceKey ?? prResourceKey(ctx.owner, ctx.repo, ctx.prNumber),
@@ -602,7 +603,7 @@ function cleanupDeps(session: ReviewPublishSession): DuplicateCleanupDeps {
           threadId: step.threadId,
         },
         recover: async () =>
-          (await duplicateStepApplied(surface, step))
+          (await duplicateStepApplied(surface, step, botUserId))
             ? { kind: "reconciled" as const, value: undefined }
             : { kind: "absent" as const },
         mutate,
@@ -702,6 +703,7 @@ export type ReviewPublishSession = {
   readonly mode: AnyReviewLens;
   readonly prSurface: PrSurface;
   readonly findingInventory: FindingInventory;
+  readonly botUserId?: number;
   readonly duplicateCleanup: ReviewDuplicateCleanup;
   readonly cachedDiffIndex?: CachedPrDiffIndex;
   readonly shouldLinkToSummary?: boolean;
@@ -732,6 +734,7 @@ export type ReviewPublishSessionInput = {
   readonly ctx: ReviewPublishContext;
   readonly prSurface: PrSurface;
   readonly findingInventory: FindingInventory;
+  readonly botUserId?: number;
   readonly mode?: AnyReviewLens;
   readonly cachedDiffIndex?: CachedPrDiffIndex;
   readonly shouldLinkToSummary?: boolean;
@@ -764,6 +767,7 @@ export function createReviewPublishSession(input: ReviewPublishSessionInput): Re
     mode: input.mode ?? "review",
     prSurface: input.prSurface,
     findingInventory: input.findingInventory,
+    ...(input.botUserId != null ? { botUserId: input.botUserId } : {}),
     duplicateCleanup: createReviewDuplicateCleanup(input.findingInventory),
     cachedDiffIndex: input.cachedDiffIndex,
     shouldLinkToSummary: input.shouldLinkToSummary,
@@ -1035,19 +1039,55 @@ async function submitTerminalReview(params: {
   }
 }
 
+const STALE_APPROVE_DISMISS_MESSAGE =
+  "Dismissed stale approval because the pull request head moved during review submission.";
+
+async function verifyPostApproveHeadOrDismiss(params: {
+  readonly prSurface: PrSurface;
+  readonly expectedHeadSha: string;
+  readonly reviewId: number;
+}): Promise<void> {
+  const liveHeadSha = await params.prSurface.getHeadSha();
+  if (liveHeadSha === params.expectedHeadSha) return;
+  let dismissError: unknown;
+  try {
+    await params.prSurface.dismissPullRequestReview({
+      reviewId: params.reviewId,
+      message: STALE_APPROVE_DISMISS_MESSAGE,
+    });
+  } catch (error) {
+    dismissError = error;
+  }
+  throw new AppError({
+    domain: "github",
+    kind: "head_sha_mismatch",
+    message: `Pull request head moved from ${params.expectedHeadSha} to ${liveHeadSha} during APPROVE submission; dismissed stale review ${params.reviewId}.`,
+    context: {
+      expectedHeadSha: params.expectedHeadSha,
+      liveHeadSha,
+      reviewId: params.reviewId,
+    },
+    ...(dismissError != null ? { cause: dismissError } : {}),
+  });
+}
+
 async function dismissStandingVerdicts(
   prSurface: PrSurface,
   existingReviews?: readonly PrReview[],
+  botUserId?: number,
 ) {
   const [botLogin, reviews] =
     existingReviews != null
-      ? [await prSurface.getBotLogin(), existingReviews]
-      : await Promise.all([prSurface.getBotLogin(), prSurface.listPullRequestReviews()]);
-  const targets = reviews.filter(
-    (review) =>
-      review.authorLogin === botLogin &&
-      (review.state === "CHANGES_REQUESTED" || review.state === "APPROVED"),
-  );
+      ? [botUserId != null ? "" : await prSurface.getBotLogin(), existingReviews]
+      : await Promise.all([
+          botUserId != null ? Promise.resolve("") : prSurface.getBotLogin(),
+          prSurface.listPullRequestReviews(),
+        ]);
+  const targets = reviews.filter((review) => {
+    if (review.state !== "CHANGES_REQUESTED" && review.state !== "APPROVED") return false;
+    if (botUserId != null && botUserId > 0) return review.userId === botUserId;
+    return review.authorLogin === botLogin;
+  });
   if (targets.length === 0) return;
   const settled = await Promise.allSettled(
     targets.map((review) =>
@@ -1070,6 +1110,7 @@ export async function publishCloseOutcomeReview(params: {
   readonly workItemId?: string;
   readonly pool?: Pool | PoolClient;
   readonly leaseEpoch?: number | null;
+  readonly botUserId?: number;
 }) {
   const event = githubReviewEventFromCloseOutcome(params.outcome);
   if (event == null) return;
@@ -1102,6 +1143,7 @@ export async function publishReviewVerdictEvent(params: {
   readonly blockingCount?: number;
   readonly reason?: string;
   readonly summaryUrl?: string;
+  readonly botUserId?: number;
 }) {
   const { event, summaryUrl } = params;
   const reason = params.reason ?? formatVerdictReason(event, params.blockingCount);
@@ -1113,7 +1155,16 @@ export async function publishReviewVerdictEvent(params: {
       body,
       headSha: params.headSha,
     });
-    if (submitted.event === "COMMENT") await dismissStandingVerdicts(params.prSurface);
+    if (submitted.event === "APPROVE") {
+      await verifyPostApproveHeadOrDismiss({
+        prSurface: params.prSurface,
+        expectedHeadSha: params.headSha,
+        reviewId: submitted.batch.reviewId,
+      });
+    }
+    if (submitted.event === "COMMENT") {
+      await dismissStandingVerdicts(params.prSurface, undefined, params.botUserId);
+    }
     return;
   }
   const operationKey = params.operationKey ?? reviewVerdictReviewOperationKey(params.workItemId);
@@ -1150,13 +1201,33 @@ export async function publishReviewVerdictEvent(params: {
       return submitted.batch;
     },
   });
+  if (submittedRef.event === "APPROVE") {
+    await verifyPostApproveHeadOrDismiss({
+      prSurface: params.prSurface,
+      expectedHeadSha: params.headSha,
+      reviewId: published.reviewId,
+    });
+    return;
+  }
   if (submittedRef.event != null) {
-    if (submittedRef.event === "COMMENT") await dismissStandingVerdicts(params.prSurface);
+    if (submittedRef.event === "COMMENT") {
+      await dismissStandingVerdicts(params.prSurface, undefined, params.botUserId);
+    }
     return;
   }
   const reviews = await params.prSurface.listPullRequestReviews();
+  if (event === "APPROVE") {
+    const recoveredReview = reviews.find((review) => review.id === published.reviewId);
+    if (recoveredReview == null || recoveredReview.state === "APPROVED") {
+      await verifyPostApproveHeadOrDismiss({
+        prSurface: params.prSurface,
+        expectedHeadSha: params.headSha,
+        reviewId: published.reviewId,
+      });
+    }
+  }
   if (reviews.some((review) => review.id === published.reviewId && review.state === "COMMENTED")) {
-    await dismissStandingVerdicts(params.prSurface, reviews);
+    await dismissStandingVerdicts(params.prSurface, reviews, params.botUserId);
   }
 }
 
@@ -1751,13 +1822,19 @@ export async function publishPlannedInlineBatch(
       (comment) => comment.pullRequestReviewId === found.reviewId && comment.inReplyToId == null,
     );
     if (observed.length === 0) return { kind: "absent" as const };
-    const botLogin = await session.prSurface.getBotLogin();
+    const botUserId = session.botUserId ?? 0;
     const plannedIds = new Set(inlineTargets.map((placement) => placement.findingId));
     const postedIds = new Set<FindingId>();
     for (const comment of observed) {
       const marker = parseOwnedFindingMarker(
-        { body: comment.body, authorLogin: comment.authorLogin, isRoot: true },
-        botLogin,
+        {
+          body: comment.body,
+          authorLogin: comment.authorLogin,
+          userId: comment.userId,
+          authorType: comment.authorType,
+          isRoot: true,
+        },
+        botUserId,
       );
       if (marker == null || !plannedIds.has(marker.id) || postedIds.has(marker.id))
         return { kind: "absent" as const };
@@ -2051,13 +2128,19 @@ export async function publishFindingBatch(
       (comment) => comment.pullRequestReviewId === found.reviewId && comment.inReplyToId == null,
     );
     if (observed.length === 0) return { kind: "absent" as const };
-    const botLogin = await session.prSurface.getBotLogin();
+    const botUserId = session.botUserId ?? 0;
     const plannedIds = new Set(targets.inline.map((placement) => placement.findingId));
     const postedIds = new Set<FindingId>();
     for (const comment of observed) {
       const marker = parseOwnedFindingMarker(
-        { body: comment.body, authorLogin: comment.authorLogin, isRoot: true },
-        botLogin,
+        {
+          body: comment.body,
+          authorLogin: comment.authorLogin,
+          userId: comment.userId,
+          authorType: comment.authorType,
+          isRoot: true,
+        },
+        botUserId,
       );
       if (marker == null || !plannedIds.has(marker.id) || postedIds.has(marker.id))
         return { kind: "absent" as const };

@@ -5,6 +5,9 @@ import {
   validateVerificationVerdicts,
 } from "../src/review/verificationSchema.ts";
 
+const PUSHED_SHA = "abcdef1234567890abcdef1234567890abcdef12";
+const UNKNOWN_SHA = "deadbeef1234567890abcdef1234567890abcdef";
+
 describe("verification schema", () => {
   it("rejects autonomous already-resolved verdicts", () => {
     const payload = v.parse(VerificationPayloadSchema, {
@@ -19,19 +22,20 @@ describe("verification schema", () => {
     const issues = validateVerificationVerdicts({
       payload,
       inventory: [{ threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false }],
-      pushedShas: ["abcdef1"],
+      pushedShas: [PUSHED_SHA],
     });
     expect(issues).toContain(
       "already-resolved verdict for 1 is disabled; cite a pushed commit with fixed or use skipped/dismissed",
     );
   });
-  it("accepts one verdict per inventory thread with pushed shas", () => {
+
+  it("accepts one verdict per inventory thread with exact 40-char pushed shas", () => {
     const payload = v.parse(VerificationPayloadSchema, {
       verdicts: [
         {
           verdict: "fixed",
           threadRootCommentId: 1,
-          commitSha: "abcdef1",
+          commitSha: PUSHED_SHA,
           evidence: "user fixed it",
         },
         {
@@ -49,7 +53,7 @@ describe("verification schema", () => {
           { threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false },
           { threadRootCommentId: 2, hasAuthorizedMaintainerDecision: false },
         ],
-        pushedShas: ["abcdef1"],
+        pushedShas: [PUSHED_SHA],
       }),
     ).toEqual([]);
   });
@@ -60,7 +64,7 @@ describe("verification schema", () => {
         {
           verdict: "fixed",
           threadRootCommentId: 1,
-          commitSha: "deadbee",
+          commitSha: UNKNOWN_SHA,
           evidence: "changed",
         },
         {
@@ -79,11 +83,11 @@ describe("verification schema", () => {
           { threadRootCommentId: 2, hasAuthorizedMaintainerDecision: false },
           { threadRootCommentId: 3, hasAuthorizedMaintainerDecision: false },
         ],
-        pushedShas: ["abcdef1"],
+        pushedShas: [PUSHED_SHA],
       }),
     ).toEqual([
-      "fixed verdict for 1 references an unknown commit; cite a pushed commit from the request",
-      "dismissed verdict for 3 requires an authorized maintainer decision",
+      "fixed verdict for 1 references an unknown commit; cite an exact 40-char pushed commit SHA from the request",
+      "dismissed verdict for 3 requires an explicit authorized /dismiss decision",
       "threadRootCommentId 2 is missing a verdict",
     ]);
   });
@@ -103,7 +107,7 @@ describe("verification schema", () => {
         {
           verdict: "fixed",
           threadRootCommentId: 1,
-          commitSha: "abcdef1",
+          commitSha: PUSHED_SHA,
           evidence: "guarded",
         },
       ],
@@ -126,7 +130,7 @@ describe("verification schema", () => {
             objections: [candidate],
           },
         ],
-        pushedShas: ["abcdef1"],
+        pushedShas: [PUSHED_SHA],
       }),
     ).toContain("hold for 50 requires a skipped verdict");
 
@@ -154,7 +158,7 @@ describe("verification schema", () => {
         pushedShas: [],
       }),
     ).toContain(
-      "concede for 50 cannot dismiss without that candidate's authorized maintainer decision",
+      "concede for 50 cannot dismiss without that candidate's explicit authorized /dismiss decision",
     );
 
     const stale = v.parse(VerificationPayloadSchema, {
@@ -262,8 +266,8 @@ describe("verification schema", () => {
     ).toContain("objection 99 is not in the verification inventory");
   });
 
-  it("matches short SHA prefix against full SHA from API", () => {
-    const payload = v.parse(VerificationPayloadSchema, {
+  it("rejects short SHA prefixes and requires exact 40-char lowercase hex SHA", () => {
+    const parsedShort = v.safeParse(VerificationPayloadSchema, {
       verdicts: [
         {
           verdict: "fixed",
@@ -273,12 +277,79 @@ describe("verification schema", () => {
         },
       ],
     });
+    expect(parsedShort.success).toBe(false);
+
+    const issues = validateVerificationVerdicts({
+      payload: {
+        verdicts: [
+          {
+            verdict: "fixed",
+            threadRootCommentId: 1,
+            commitSha: "abcdef1",
+            evidence: "user fixed it",
+          },
+        ],
+      },
+      inventory: [{ threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false }],
+      pushedShas: [PUSHED_SHA],
+    });
+    expect(issues).toEqual([
+      "fixed verdict for 1 references an unknown commit; cite an exact 40-char pushed commit SHA from the request",
+    ]);
+  });
+
+  it("verifies via commit diff metadata that a fixed commit modifies the finding file and anchored hunk", () => {
+    const payload = v.parse(VerificationPayloadSchema, {
+      verdicts: [
+        {
+          verdict: "fixed",
+          threadRootCommentId: 1,
+          commitSha: PUSHED_SHA,
+          evidence: "fixed auth guard",
+        },
+      ],
+    });
+    const inventory = [
+      {
+        threadRootCommentId: 1,
+        path: "src/auth.ts",
+        line: 25,
+        hasAuthorizedMaintainerDecision: false,
+      },
+    ];
 
     expect(
       validateVerificationVerdicts({
         payload,
-        inventory: [{ threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false }],
-        pushedShas: ["abcdef1234567890abcdef1234567890abcdef12"],
+        inventory,
+        pushedShas: [PUSHED_SHA],
+        commitDiffsBySha: new Map([
+          [PUSHED_SHA, { files: [{ path: "README.md", hunks: [[1, 5]] }] }],
+        ]),
+      }),
+    ).toEqual([`fixed verdict for 1 cites commit ${PUSHED_SHA} which does not modify src/auth.ts`]);
+
+    expect(
+      validateVerificationVerdicts({
+        payload,
+        inventory,
+        pushedShas: [PUSHED_SHA],
+        commitDiffsBySha: new Map([
+          [PUSHED_SHA, { files: [{ path: "src/auth.ts", hunks: [[200, 210]] }] }],
+        ]),
+      }),
+    ).toEqual([
+      `fixed verdict for 1 cites commit ${PUSHED_SHA} which does not modify the anchored hunk around src/auth.ts:25`,
+    ]);
+
+    expect(
+      validateVerificationVerdicts({
+        payload,
+        inventory,
+        pushedShas: [PUSHED_SHA],
+        commitDiffsBySha: new Map([
+          [PUSHED_SHA, { files: [{ path: "src/auth.ts", hunks: [[20, 30]] }] }],
+        ]),
       }),
     ).toEqual([]);
   });
