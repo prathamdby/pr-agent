@@ -9,6 +9,7 @@ import {
   MAX_POLICY_SNAPSHOT_CACHE_BYTES,
   MAX_POLICY_SNAPSHOT_CACHE_ENTRIES,
   MAX_REPO_POLICY_FILE_BYTES,
+  MAX_REPO_POLICY_FILES,
   REPO_POLICY_DIRNAME,
 } from "../settings/index.ts";
 import { workspaceGitFailureKind } from "./repositoryReader.ts";
@@ -226,7 +227,8 @@ async function loadBasePolicySnapshot(params: {
       params.timeoutMs,
     );
     const drops: PolicySnapshotDrop[] = [];
-    const candidates: { readonly path: string; readonly blobSha: string }[] = [];
+    const instructionCandidates: { readonly path: string; readonly blobSha: string }[] = [];
+    const ruleCandidates: { readonly path: string; readonly blobSha: string }[] = [];
     let allowlisted = 0;
     for (const record of listed.stdout.split("\0")) {
       const tab = record.indexOf("\t");
@@ -237,9 +239,23 @@ async function loadBasePolicySnapshot(params: {
       const path = record.slice(tab + 1);
       if (!mode || !blobSha || !path || !isAllowlistedPolicyPath(path)) continue;
       allowlisted += 1;
-      if (!REGULAR_FILE_MODES.has(mode)) drops.push({ path, reason: "non_regular_mode" });
-      else candidates.push({ path, blobSha });
+      if (!REGULAR_FILE_MODES.has(mode)) {
+        drops.push({ path, reason: "non_regular_mode" });
+      } else if (INSTRUCTION_FILENAMES.has(path)) {
+        instructionCandidates.push({ path, blobSha });
+      } else {
+        ruleCandidates.push({ path, blobSha });
+      }
     }
+
+    const sortedRuleCandidates = ruleCandidates.toSorted(byPath);
+    for (const excess of sortedRuleCandidates.slice(MAX_REPO_POLICY_FILES)) {
+      drops.push({ path: excess.path, reason: "over_cap" });
+    }
+    const candidates = [
+      ...instructionCandidates,
+      ...sortedRuleCandidates.slice(0, MAX_REPO_POLICY_FILES),
+    ];
 
     const prefetchOids = [...new Set(candidates.map((c) => c.blobSha))];
     if (prefetchOids.length > 0) {

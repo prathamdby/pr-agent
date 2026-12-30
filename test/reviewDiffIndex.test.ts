@@ -259,4 +259,29 @@ describe("reviewDiffIndex", () => {
     ].join("\n");
     expect(parseCommentableRightLineRanges(patch)).toEqual([[1, 1]]);
   });
+
+  it("stops scanning hunk lines once rightLinesRemaining reaches zero", () => {
+    const extraPlus = [
+      "@@ -1,1 +1,1 @@",
+      "+valid",
+      "+phantom-after-zero",
+      " context-after-zero",
+    ].join("\n");
+    expect(parseCommentableRightLineRanges(extraPlus)).toEqual([[1, 1]]);
+
+    const extraContext = ["@@ -5,1 +5,1 @@", " valid-context", " phantom-context"].join("\n");
+    expect(parseCommentableRightLineRanges(extraContext)).toEqual([[5, 5]]);
+  });
+
+  it("rejects unsafe integer line numbers in malformed hunk headers", () => {
+    const overflowStart = ["@@ -1,1 +9007199254740992,2 @@", "+overflow1", "+overflow2"].join("\n");
+    expect(parseCommentableRightLineRanges(overflowStart)).toEqual([]);
+
+    const overflowAdvance = ["@@ -1,1 +9007199254740991,2 @@", "+max-safe", "+past-max-safe"].join(
+      "\n",
+    );
+    expect(parseCommentableRightLineRanges(overflowAdvance)).toEqual([
+      [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+    ]);
+  });
 });

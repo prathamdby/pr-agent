@@ -3991,4 +3991,89 @@ describe("workspace search optimizations", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("resolveSymbol enforces canonical path policy and clamps maxResults across resolveSymbol and findFiles", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-tools-symbol-policy-"));
+    try {
+      await writeWorkspaceFiles(root, {
+        "src/public.ts": "export function secretToken() {}\n",
+        "secrets/private.ts": "export function secretToken() {}\n",
+        ".env": "export function secretToken() {}\n",
+      });
+      await symlink(join(root, "src/public.ts"), join(root, "src/link.ts"));
+
+      const manyMatches = Array.from({ length: 120 }, (_, i) => ({
+        path: i === 0 ? "secrets/private.ts" : i === 1 ? "src/link.ts" : "src/public.ts",
+        line: i + 1,
+        kind: "function" as const,
+      }));
+      const manyFiles = Array.from({ length: 20 }, (_, i) => `src/file-${i}.ts`);
+      await writeWorkspaceFiles(
+        root,
+        Object.fromEntries(manyFiles.map((f) => [f, "export const x = 1;\n"])),
+      );
+      const workspace = mockWorkspace(root, ["src/public.ts", "secrets/private.ts", ...manyFiles], {
+        changedFiles: [{ path: ".env", status: "modified" }],
+        lookupSymbol: (_name, maxResults = 50) => manyMatches.slice(0, maxResults),
+        getSymbolIndexStatus: () => ({ available: true, symbolCount: manyMatches.length }),
+      });
+
+      const { executors } = buildWorkspaceTools(workspace.reader, {
+        limits: testLimits({ searchMaxFiles: 5 }),
+      });
+
+      const symOut = (await executors.resolveSymbol?.({
+        name: "secretToken",
+        maxResults: 10_000,
+      })) as { matches: Array<{ path: string }> };
+      expect(symOut.matches.length).toBeLessThanOrEqual(50);
+      expect(symOut.matches.every((m) => m.path === "src/public.ts")).toBe(true);
+
+      const findOut = (await executors.findFiles?.({
+        query: "file-",
+        maxResults: 10_000,
+      })) as { paths: string[]; truncated: boolean };
+      expect(findOut.paths).toHaveLength(5);
+      expect(findOut.truncated).toBe(true);
+
+      await expect(executors.readWorkspaceFile?.({ path: ".env" })).rejects.toMatchObject({
+        code: "ask.sensitive_path_blocked",
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates spill files inside a private 0700 per-job directory with 0600 mode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-tools-spill-perms-"));
+    try {
+      const body = `${"z".repeat(200)}\n`.repeat(2_000);
+      await writeWorkspaceFiles(root, {
+        "src/changed.ts": "export const changed = true;\n",
+        "src/large.ts": body,
+      });
+
+      const workspace = mockWorkspace(root, ["src/changed.ts", "src/large.ts"]);
+      const { executors, disposeSpillFiles } = buildWorkspaceTools(workspace.reader, {
+        limits: testLimits({ maxFileBytes: 1_000_000 }),
+        spillScope: { workItemId: "wi-perms", toolCall: "readWorkspaceFile" },
+      });
+      const out = (await executors.readWorkspaceFile?.({ path: "src/large.ts" })) as {
+        spilled: boolean;
+        spillPath: string;
+      };
+      expect(out.spilled).toBe(true);
+      const spillDir = join(out.spillPath, "..");
+      const dirStat = await stat(spillDir);
+      const fileStat = await stat(out.spillPath);
+      expect(dirStat.mode & 0o777).toBe(0o700);
+      expect(fileStat.mode & 0o777).toBe(0o600);
+      expect(spillDir).not.toBe(tmpdir());
+      expect(await disposeSpillFiles()).toEqual([]);
+      await expect(access(out.spillPath)).rejects.toThrow();
+      await expect(access(spillDir)).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

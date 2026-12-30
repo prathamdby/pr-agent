@@ -24,6 +24,7 @@ import { isPlainObject } from "../util/typeGuards.ts";
 export const GIT_ASKPASS_NAME = "git-askpass.sh";
 export const GIT_TOKEN_FILE_NAME = "git-token";
 export const READONLY_WORKSPACE_ROOT_PREFIX = "pr-agent-workspace-";
+export const LOCAL_WORKSPACE_MAX_WORKTREE_FILES = 100_000;
 
 const WORKSPACE_ROOT_PREFIXES = [READONLY_WORKSPACE_ROOT_PREFIX] as const;
 type WorkspaceRootPrefix = (typeof WORKSPACE_ROOT_PREFIXES)[number];
@@ -41,7 +42,17 @@ export type WorkspaceResource = {
   readonly release: () => Promise<void>;
 };
 
-type WorkspaceOwnerMarker = { readonly pid: number; readonly heartbeatAtMs: number };
+export type ProcessIdentity = {
+  readonly uid: number;
+  readonly startTimeTicks: string;
+};
+
+type WorkspaceOwnerMarker = {
+  readonly pid: number;
+  readonly heartbeatAtMs: number;
+  readonly uid?: number;
+  readonly startTimeTicks?: string;
+};
 
 const liveWorkspaceRoots = new Set<string>();
 
@@ -253,6 +264,31 @@ function isPidAliveDefault(pid: number): boolean {
   }
 }
 
+export function parseLinuxProcStatStartTime(statContent: string): string | null {
+  const closeParen = statContent.lastIndexOf(")");
+  if (closeParen < 0) return null;
+  const rest = statContent.slice(closeParen + 1).trim();
+  if (rest.length === 0) return null;
+  const fields = rest.split(/\s+/);
+  const startTime = fields[19];
+  return startTime != null && /^\d+$/.test(startTime) ? startTime : null;
+}
+
+export async function readProcessIdentityDefault(pid: number): Promise<ProcessIdentity | null> {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const [procDirStat, statContent] = await Promise.all([
+      stat(`/proc/${pid}`),
+      readFile(`/proc/${pid}/stat`, "utf8"),
+    ]);
+    const startTimeTicks = parseLinuxProcStatStartTime(statContent);
+    if (startTimeTicks === null) return null;
+    return { uid: procDirStat.uid, startTimeTicks };
+  } catch {
+    return null;
+  }
+}
+
 function ownerMarkerPath(rootDir: string): string {
   return join(rootDir, WORKSPACE_OWNER_MARKER_NAME);
 }
@@ -266,7 +302,7 @@ async function readOwnerMarker(rootDir: string): Promise<WorkspaceOwnerMarker | 
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainObject(parsed)) return null;
-    const { pid, heartbeatAtMs } = parsed;
+    const { pid, heartbeatAtMs, uid, startTimeTicks } = parsed;
     if (
       typeof pid === "number" &&
       Number.isInteger(pid) &&
@@ -274,7 +310,18 @@ async function readOwnerMarker(rootDir: string): Promise<WorkspaceOwnerMarker | 
       typeof heartbeatAtMs === "number" &&
       Number.isFinite(heartbeatAtMs)
     ) {
-      return { pid, heartbeatAtMs };
+      const validUid =
+        typeof uid === "number" && Number.isInteger(uid) && uid >= 0 ? uid : undefined;
+      const validStartTime =
+        typeof startTimeTicks === "string" && /^\d+$/.test(startTimeTicks)
+          ? startTimeTicks
+          : undefined;
+      return {
+        pid,
+        heartbeatAtMs,
+        ...(validUid !== undefined ? { uid: validUid } : {}),
+        ...(validStartTime !== undefined ? { startTimeTicks: validStartTime } : {}),
+      };
     }
     return null;
   } catch {
@@ -282,13 +329,32 @@ async function readOwnerMarker(rootDir: string): Promise<WorkspaceOwnerMarker | 
   }
 }
 
-function isLiveOwner(
+async function isLiveOwner(
   marker: WorkspaceOwnerMarker | null,
   nowMs: number,
   staleAgeMs: number,
   isPidAlive: (pid: number) => boolean,
-): boolean {
-  return marker != null && (nowMs - marker.heartbeatAtMs <= staleAgeMs || isPidAlive(marker.pid));
+  readProcessIdentity: (pid: number) => Promise<ProcessIdentity | null>,
+  enforceProcIdentity: boolean,
+): Promise<boolean> {
+  if (marker == null) return false;
+  if (nowMs - marker.heartbeatAtMs <= staleAgeMs) return true;
+  if (!isPidAlive(marker.pid)) return false;
+  const needsIdentityCheck =
+    enforceProcIdentity || marker.uid !== undefined || marker.startTimeTicks !== undefined;
+  if (!needsIdentityCheck) return true;
+  const identity = await readProcessIdentity(marker.pid);
+  if (identity === null) return false;
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (marker.uid !== undefined) {
+    if (identity.uid !== marker.uid) return false;
+  } else if (currentUid !== undefined && identity.uid !== currentUid) {
+    return false;
+  }
+  if (marker.startTimeTicks !== undefined && identity.startTimeTicks !== marker.startTimeTicks) {
+    return false;
+  }
+  return true;
 }
 
 async function removeWorkspaceRoot(rootDir: string) {
@@ -337,11 +403,20 @@ export async function allocateWorkspaceResource(params: {
       ...(code != null ? { errorCode: code } : {}),
     });
   };
+  const selfIdentity = await readProcessIdentityDefault(process.pid);
+  const selfUid =
+    selfIdentity?.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
   const writeHeartbeat = async () => {
     if (isReleased()) return;
     const target = ownerMarkerPath(rootDir);
     const temp = `${target}.${process.pid}.tmp`;
-    await writeFile(temp, `${JSON.stringify({ pid: process.pid, heartbeatAtMs: nowMs() })}\n`, {
+    const payload: WorkspaceOwnerMarker = {
+      pid: process.pid,
+      heartbeatAtMs: nowMs(),
+      ...(selfUid !== undefined ? { uid: selfUid } : {}),
+      ...(selfIdentity !== null ? { startTimeTicks: selfIdentity.startTimeTicks } : {}),
+    };
+    await writeFile(temp, `${JSON.stringify(payload)}\n`, {
       mode: 0o600,
     });
     await rename(temp, target);
@@ -404,11 +479,16 @@ export async function sweepStaleOwnedWorkspaces(
   options: {
     readonly nowMs?: number;
     readonly isPidAlive?: (pid: number) => boolean;
+    readonly readProcessIdentity?: (pid: number) => Promise<ProcessIdentity | null>;
     readonly staleAgeSeconds?: number;
   } = {},
 ) {
   const nowMs = options.nowMs ?? Date.now();
   const isPidAlive = options.isPidAlive ?? isPidAliveDefault;
+  const readProcessIdentity = options.readProcessIdentity ?? readProcessIdentityDefault;
+  const enforceProcIdentity =
+    options.readProcessIdentity !== undefined ||
+    (options.isPidAlive === undefined && process.platform === "linux");
   const staleAgeMs = (options.staleAgeSeconds ?? LOCAL_WORKSPACE_STALE_CLEANUP_AGE_SECONDS) * 1000;
   const tmp = tmpdir();
 
@@ -434,10 +514,32 @@ export async function sweepStaleOwnedWorkspaces(
         return null;
       });
     const marker = await readMarker();
-    if (isLiveOwner(marker, nowMs, staleAgeMs, isPidAlive)) continue;
-    const latest = await readMarker();
-    if (liveWorkspaceRoots.has(full) || isLiveOwner(latest, nowMs, staleAgeMs, isPidAlive))
+    if (
+      await isLiveOwner(
+        marker,
+        nowMs,
+        staleAgeMs,
+        isPidAlive,
+        readProcessIdentity,
+        enforceProcIdentity,
+      )
+    ) {
       continue;
+    }
+    const latest = await readMarker();
+    if (
+      liveWorkspaceRoots.has(full) ||
+      (await isLiveOwner(
+        latest,
+        nowMs,
+        staleAgeMs,
+        isPidAlive,
+        readProcessIdentity,
+        enforceProcIdentity,
+      ))
+    ) {
+      continue;
+    }
     await removeWorkspaceRoot(full).catch((error: unknown) => {
       const code = errorCode(error);
       logDebug("workspace_stale_sweep_remove_failed", {
