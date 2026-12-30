@@ -66,6 +66,7 @@ export type PiSessionSendOptions = {
 export type PiSessionCreateParams = {
   readonly traceRole?: "judge";
   readonly traceWorkItemId?: string;
+  readonly installationId?: number;
   readonly role: AgentSessionRole;
   readonly specialistId?: string;
   readonly primary: ModelAssignment;

@@ -18,6 +18,7 @@ import {
 import {
   createLeaseFenceRunner,
   lockLeaseForShare,
+  populateBotIdentityCacheWithRetry,
   readCachedBotIdentity,
   withEpochLeaseFence,
   withLeaseFence,
@@ -181,6 +182,23 @@ function serverBaseUrl(server: Server): string {
 }
 
 describe("startWorkerHealthServer", () => {
+  it("binds an explicit worker health host override", async () => {
+    const health = await startWorkerHealthServer({
+      port: 0,
+      host: "0.0.0.0",
+      readinessCacheTtlMs: 0,
+      getReadiness: async () => ({ ready: true, reasons: [], missingQueues: [] }),
+    });
+    try {
+      const address = health.server.address();
+      expect(typeof address === "object" && address !== null ? address.address : null).toBe(
+        "0.0.0.0",
+      );
+    } finally {
+      await health.close();
+    }
+  });
+
   it("serves health, readiness, rejection, and not-found responses", async () => {
     let getReadiness: () => Promise<WorkerReadinessSnapshot> = async () => ({
       ready: true,
@@ -900,6 +918,8 @@ describe("DB lease fencing (withLeaseFence)", () => {
   it("locks directly on a PoolClient without starting a nested transaction", async () => {
     const calls: string[] = [];
     const client = {
+      connect: vi.fn(),
+      release: vi.fn(),
       query: vi.fn(async (text: string) => {
         calls.push(text.trim());
         if (text.includes("FROM pr_actor_leases")) return okLeaseRowResult();
@@ -934,6 +954,55 @@ describe("DB lease fencing (withLeaseFence)", () => {
     expect(res).toBe("unleased-ok");
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenCalledWith("SELECT 1");
+  });
+
+  it("retries bot identity cache population after a transient failure", async () => {
+    const controller = new AbortController();
+    const readIdentity = vi
+      .fn<() => Promise<{ userId: number; login: string }>>()
+      .mockRejectedValueOnce(new Error("github unavailable"))
+      .mockResolvedValueOnce({ userId: 42, login: "pr-agent[bot]" });
+    const writeIdentity = vi.fn(async () => undefined);
+    const onFailure = vi.fn();
+
+    await expect(
+      populateBotIdentityCacheWithRetry({
+        readIdentity,
+        writeIdentity,
+        signal: controller.signal,
+        onFailure,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+      }),
+    ).resolves.toBe(true);
+
+    expect(readIdentity).toHaveBeenCalledTimes(2);
+    expect(writeIdentity).toHaveBeenCalledExactlyOnceWith({ userId: 42, login: "pr-agent[bot]" });
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith(expect.any(Error), 1);
+  });
+
+  it("stops bot identity cache retries when aborted", async () => {
+    const controller = new AbortController();
+    const readIdentity = vi.fn(async () => {
+      throw new Error("github unavailable");
+    });
+    const writeIdentity = vi.fn(async () => undefined);
+    const onFailure = vi.fn(() => {
+      controller.abort();
+    });
+
+    await expect(
+      populateBotIdentityCacheWithRetry({
+        readIdentity,
+        writeIdentity,
+        signal: controller.signal,
+        onFailure,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+      }),
+    ).resolves.toBe(false);
+    expect(readIdentity).toHaveBeenCalledTimes(1);
+    expect(writeIdentity).not.toHaveBeenCalled();
   });
 
   it("exposes LeaseFenceRunner with assertHeld and run", async () => {

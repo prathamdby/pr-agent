@@ -8,6 +8,13 @@ import type { EndpointDefaults } from "@octokit/types";
 import { AppError, errorMessage } from "../errors/appError.ts";
 import { logDebug, logWarn } from "../evlog.ts";
 import {
+  collaboratorPermissionPath,
+  createLivePermissionResolver,
+  type CollaboratorPermissionFetcher,
+  type LivePermissionResolver,
+} from "../security/actorAdmission.ts";
+import type { ActorAdmissionPolicy } from "../security/contracts.ts";
+import {
   type Config,
   GITHUB_RATE_LIMIT_HEADROOM_WARN_RATIO,
   INSTALLATION_TOKEN_FALLBACK_TTL_MS,
@@ -294,7 +301,10 @@ function permissionsWithinRequested(
   if (requested == null) return true;
   for (const [permission, grant] of Object.entries(granted)) {
     const wanted = requested[permission];
-    if (wanted === undefined) return false;
+    if (wanted === undefined) {
+      if (permission === "metadata" && grant === "read") continue;
+      return false;
+    }
     if (grant === "admin") return false;
     if (grant !== "read" && grant !== "write") return false;
     if (grant === "write" && wanted !== "write") return false;
@@ -440,4 +450,35 @@ export function prewarmAppBotIdentity(cfg: Pick<Config, "github">) {
       message: errorMessage(error),
     });
   });
+}
+
+export function createInstallationPermissionFetcher(
+  cfg: Pick<Config, "github">,
+): CollaboratorPermissionFetcher {
+  return async (request) => {
+    const auth = await mintScopedInstallationAuth(cfg, request.installationId, {
+      repositories: [request.repo],
+      permissions: { metadata: "read" },
+    });
+    const expiresAtMs = Date.parse(auth.expires_at);
+    const octokit = installationOctokit(
+      auth.token,
+      Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now() + INSTALLATION_TOKEN_FALLBACK_TTL_MS,
+    );
+    try {
+      const { data } = await octokit.request(
+        `GET ${collaboratorPermissionPath(request.owner, request.repo, request.username)}`,
+      );
+      return data;
+    } finally {
+      await octokit.request("DELETE /installation/token").catch(() => undefined);
+    }
+  };
+}
+
+export function createInstallationLivePermissionResolver(
+  cfg: Pick<Config, "github">,
+  policy?: ActorAdmissionPolicy,
+): LivePermissionResolver {
+  return createLivePermissionResolver(createInstallationPermissionFetcher(cfg), policy);
 }

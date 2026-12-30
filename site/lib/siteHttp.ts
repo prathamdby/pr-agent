@@ -142,10 +142,14 @@ function injectNonceIntoHtmlStream(
   return body.pipeThrough(transform);
 }
 
-function applySecurityHeaders(headers: Headers, nonce: string) {
+function applyStaticSecurityHeaders(headers: Headers) {
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   headers.delete("Content-Security-Policy-Report-Only");
+}
+
+function applySecurityHeaders(headers: Headers, nonce: string) {
+  applyStaticSecurityHeaders(headers);
   headers.set("Content-Security-Policy", buildContentSecurityPolicy(nonce));
 }
 
@@ -323,7 +327,7 @@ export function landingHtmlConditional(ifNoneMatch: string | null, ifModifiedSin
       vary: "Accept",
       extra: (headers) => {
         headers.set("Link", HTML_LINK);
-        applySecurityHeaders(headers, generateCspNonce());
+        applyStaticSecurityHeaders(headers);
       },
     }),
   );

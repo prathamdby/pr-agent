@@ -81,6 +81,10 @@ const EXPECTED_MIGRATIONS = [
   "049_verdict_projections.sql",
   "050_triage_artifact_kind.sql",
   "051_validate_triage_artifact_kind.sql",
+  "052_retire_triage_work.sql",
+  "053_universal_quotas_and_admission.sql",
+  "054_finding_ledger_v2.sql",
+  "055_tenant_keys_and_db_lease_fencing.sql",
 ].toSorted();
 
 function migrationFilesOnDisk(): string[] {
@@ -364,6 +368,93 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
     } finally {
       await pool.query("DELETE FROM pr_actor_leases WHERE resource_key = $1", [resourceKey]);
       await pool.query("DELETE FROM agent_work_items WHERE id = $1", [workItemId]);
+    }
+  });
+
+  it("retires queued and running triage work and releases triage leases under migration 052", async () => {
+    const queuedTriage = randomUUID();
+    const runningTriage = randomUUID();
+    const reviewItem = randomUUID();
+    const triageResource = `migration-triage/${randomUUID()}#1`;
+    const reviewResource = `migration-triage/${randomUUID()}#2`;
+    await pool.query(
+      `INSERT INTO agent_work_items
+         (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
+       VALUES ($1, 'triage', 'auto', 'queued', 'migration-triage', 'r', 1, 1, 'head', 'triage', $2, '{}'::jsonb),
+              ($3, 'triage', 'auto', 'running', 'migration-triage', 'r', 1, 1, 'head', 'triage', $2, '{}'::jsonb),
+              ($4, 'review', 'auto', 'queued', 'migration-triage', 'r', 1, 1, 'head', 'review', $5, '{}'::jsonb)`,
+      [queuedTriage, triageResource, runningTriage, reviewItem, reviewResource],
+    );
+    await pool.query(
+      `INSERT INTO pr_actor_leases
+         (resource_key, work_type, lease_epoch, work_item_id, holder_id, expires_at)
+       VALUES ($1, 'triage', 4, $2, 'triage-holder', now() + interval '5 minutes'),
+              ($3, 'review', 7, $4, 'review-holder', now() + interval '5 minutes')`,
+      [triageResource, queuedTriage, reviewResource, reviewItem],
+    );
+    try {
+      const sql = await readFile(join(MIGRATIONS_DIR, "052_retire_triage_work.sql"), "utf8");
+      await pool.query(sql);
+
+      const triageRows = await pool.query<{
+        status: string;
+        cancel_requested_at: Date | null;
+        completed_at: Date | null;
+        last_error: string | null;
+      }>(
+        `SELECT status, cancel_requested_at, completed_at, last_error
+           FROM agent_work_items
+          WHERE id = ANY($1::uuid[])
+          ORDER BY id`,
+        [[queuedTriage, runningTriage]],
+      );
+      expect(triageRows.rows).toHaveLength(2);
+      for (const row of triageRows.rows) {
+        expect(row.status).toBe("cancelled");
+        expect(row.cancel_requested_at).not.toBeNull();
+        expect(row.completed_at).not.toBeNull();
+        expect(row.last_error).toBe("triage work type retired");
+      }
+
+      const control = await pool.query(
+        `SELECT status, cancel_requested_at, completed_at, last_error
+           FROM agent_work_items WHERE id = $1`,
+        [reviewItem],
+      );
+      expect(control.rows).toEqual([
+        { status: "queued", cancel_requested_at: null, completed_at: null, last_error: null },
+      ]);
+
+      const leases = await pool.query<{
+        resource_key: string;
+        work_item_id: string | null;
+        holder_id: string | null;
+        expired: boolean;
+      }>(
+        `SELECT resource_key, work_item_id, holder_id, expires_at <= now() AS expired
+           FROM pr_actor_leases
+          WHERE resource_key = ANY($1::text[])
+          ORDER BY resource_key`,
+        [[triageResource, reviewResource]],
+      );
+      expect(leases.rows).toEqual(
+        [
+          { resource_key: triageResource, work_item_id: null, holder_id: null, expired: true },
+          {
+            resource_key: reviewResource,
+            work_item_id: reviewItem,
+            holder_id: "review-holder",
+            expired: false,
+          },
+        ].toSorted((left, right) => left.resource_key.localeCompare(right.resource_key)),
+      );
+    } finally {
+      await pool.query("DELETE FROM pr_actor_leases WHERE resource_key = ANY($1::text[])", [
+        [triageResource, reviewResource],
+      ]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = ANY($1::uuid[])", [
+        [queuedTriage, runningTriage, reviewItem],
+      ]);
     }
   });
 

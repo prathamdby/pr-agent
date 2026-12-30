@@ -1,6 +1,6 @@
 # Configuration
 
-Change a setting in `.env`, then recreate the web and worker containers so they read it. The nine `FEATURE_*` switches are listed below, and what they do is in [features.md](features.md). What the running app does is in [operations.md](operations.md).
+Change a setting in `.env`, then recreate the web and worker containers so they read it. The eight `FEATURE_*` switches are listed below, and what they do is in [features.md](features.md). What the running app does is in [operations.md](operations.md).
 
 A name in the tables below is an environment variable when the Env var column names it. A compiled value is not an environment variable. You do not set it in `.env`. Those tables are for someone reading the code. Environment variable defaults live in `src/settings/envKeys.ts` and `src/settings/constants.ts`, read by `src/settings/config.ts`. `LOG_PRETTY` defaults to true when `NODE_ENV` is not `production`. The env-var tables below are generated from `scripts/surfaceRegistry.ts` by `npm run gen:surfaces`.
 
@@ -130,6 +130,7 @@ Upgrade web and worker together.
 | Capture PostHog AI content    | `POSTHOG_CAPTURE_AI_CONTENT`              | `false`                     | opt-in capture of prompt/completion content in PostHog AI traces (default `false`; metadata-only when false). Accepts only `true`/`false`.                                                                                                                                                                                                                          |
 | Strict role secrets           | `STRICT_ROLE_SECRETS`                     | `false`                     | fail startup when secrets belonging to the other process role are present in the environment (`false` scrubs unused role secrets at boot for single-`.env` compatibility; `true` fails fast).                                                                                                                                                                       |
 | Git sandbox mode              | `GIT_SANDBOX_MODE`                        | `auto`                      | controls OS-level sandboxing for local git subprocesses (`auto`, `strict`, or `off`).                                                                                                                                                                                                                                                                               |
+| Worker health bind host       | `WORKER_HEALTH_HOST`                      | `127.0.0.1`                 | bind address for the worker `/ready` and `/health` listener (default `127.0.0.1`; set `0.0.0.0` only behind a private dev proxy).                                                                                                                                                                                                                                   |
 
 <!-- GENERATED:configuration-tuning:end -->
 
@@ -329,7 +330,7 @@ Verification:
 
 ---
 
-Retries use `QUEUE_RETRY_LIMIT`, `QUEUE_RETRY_DELAY_SECONDS`, and `QUEUE_RETRY_DELAY_MAX_SECONDS`. Backoff is always on. A review may use `QUEUE_RETRY_LIMIT + 1` attempts. Preparing a workspace and replaying a triage patch count. A start that dies before the provider answers still counts. A new worker may finish that same review from the saved result without another model call. Once the cap is used, another fresh start fails with `agent_work.attempts_exhausted`. A failure before the work is admitted does not spend an attempt.
+Retries use `QUEUE_RETRY_LIMIT`, `QUEUE_RETRY_DELAY_SECONDS`, and `QUEUE_RETRY_DELAY_MAX_SECONDS`. Backoff is always on. A review may use `QUEUE_RETRY_LIMIT + 1` attempts. Preparing a workspace counts. A start that dies before the provider answers still counts. A new worker may finish that same review from the saved result without another model call. Once the cap is used, another fresh start fails with `agent_work.attempts_exhausted`. A failure before the work is admitted does not spend an attempt.
 
 An unconfirmed publish stops that run even when retries remain. A failed evidence read still retries until `QUEUE_RETRY_LIMIT + 1`. There is no separate switch for that.
 
@@ -351,13 +352,11 @@ These values are compiled into the program. You do not set them in `.env`. They 
 | `REVIEW_QUEUE`                             | `agent-work-review`                                                                                                                                                                                                                                                        |
 | `ASK_QUEUE`                                | `agent-work-ask`                                                                                                                                                                                                                                                           |
 | `DESCRIPTION_QUEUE`                        | `agent-work-description`                                                                                                                                                                                                                                                   |
-| `TRIAGE_QUEUE`                             | `agent-work-triage`                                                                                                                                                                                                                                                        |
 | `VERIFICATION_QUEUE`                       | `agent-work-verification`                                                                                                                                                                                                                                                  |
 | `ACK_DEAD_LETTER_QUEUE`                    | `agent-work-ack-dead`                                                                                                                                                                                                                                                      |
 | `REVIEW_DEAD_LETTER_QUEUE`                 | `agent-work-review-dead`                                                                                                                                                                                                                                                   |
 | `ASK_DEAD_LETTER_QUEUE`                    | `agent-work-ask-dead`                                                                                                                                                                                                                                                      |
 | `DESCRIPTION_DEAD_LETTER_QUEUE`            | `agent-work-description-dead`                                                                                                                                                                                                                                              |
-| `TRIAGE_DEAD_LETTER_QUEUE`                 | `agent-work-triage-dead`                                                                                                                                                                                                                                                   |
 | `VERIFICATION_DEAD_LETTER_QUEUE`           | `agent-work-verification-dead`                                                                                                                                                                                                                                             |
 | `CI_PROJECTION_DEAD_LETTER_QUEUE`          | `agent-work-ci-projection-dead`                                                                                                                                                                                                                                            |
 | `RETENTION_QUEUE`                          | `agent-work-retention`. scheduled cleanup sweep                                                                                                                                                                                                                            |
@@ -367,7 +366,6 @@ These values are compiled into the program. You do not set them in `.env`. They 
 | `REVIEW_TRUSTED_AUTHOR_ASSOCIATIONS`       | `OWNER`, `MEMBER`, `COLLABORATOR`; trusted fork authors reviewed on open in approval mode (see [features.md](features.md))                                                                                                                                                 |
 | `DESCRIPTION_PUBLISH_LENS`                 | `description`                                                                                                                                                                                                                                                              |
 | `ASK_PUBLISH_LENS`                         | `ask`                                                                                                                                                                                                                                                                      |
-| `TRIAGE_PUBLISH_LENS`                      | `triage`                                                                                                                                                                                                                                                                   |
 | `VERIFICATION_PUBLISH_LENS`                | `verification`                                                                                                                                                                                                                                                             |
 | `VERIFICATION_STUB_MARKER`                 | `<!-- pr-agent:verification-stub -->` HTML marker in the single verification stub reply per finding thread                                                                                                                                                                 |
 | `VERIFICATION_FAILURE_START` / `_END`      | Start `<!-- pr-agent:verification-failure -->`. End `<!-- /pr-agent:verification-failure -->`.                                                                                                                                                                             |
@@ -516,7 +514,7 @@ Legacy `.pr-agent.yml` is ignored. Rules augment prompts only. They never replac
 
 #### Root agent instruction files (`AGENTS.md` / `CLAUDE.md` / `REVIEW.md`)
 
-On each review run, the worker loads `AGENTS.md`, `CLAUDE.md`, and `REVIEW.md` from the recorded base commit into a sibling trusted-context block. Head copies are untrusted proposed changes and are not binding. The per-file cap is 32768 bytes and the aggregate cap stays 64 KiB. Missing files are skipped and are not cited; oversized, unreadable, or empty files are skipped (warn logged). Bodies are injected raw. `@include` and pointer expansion are not performed. Ask, describe, and triage do not load these files. Verification reads `.mdc` rules from the same base snapshot and does not load these instruction files. Review prompts mention `AGENTS.md`, `CLAUDE.md`, or `REVIEW.md` only when that file was loaded.
+On each review run, the worker loads `AGENTS.md`, `CLAUDE.md`, and `REVIEW.md` from the recorded base commit into a sibling trusted-context block. Head copies are untrusted proposed changes and are not binding. The per-file cap is 32768 bytes and the aggregate cap stays 64 KiB. Missing files are skipped and are not cited; oversized, unreadable, or empty files are skipped (warn logged). Bodies are injected raw. `@include` and pointer expansion are not performed. Ask and describe do not load these files. Verification reads `.mdc` rules from the same base snapshot and does not load these instruction files. Review prompts mention `AGENTS.md`, `CLAUDE.md`, or `REVIEW.md` only when that file was loaded.
 
 `REVIEW.md` holds review-only guidance, the convention other review agents read from the repository root. It loads last, so an existing `AGENTS.md` or `CLAUDE.md` keeps its budget; when the aggregate cap is already spent, `REVIEW.md` is skipped with a warning. Its instructions follow the same anti-suppression rule as every trusted file: they can add checks, but they cannot skip paths, suppress, omit, or downgrade findings.
 
@@ -568,12 +566,10 @@ An orchestrated review computes its hard return deadline from the pg-boss job st
 | `MAX_PR_FILES_LISTED`                        | 300, within the GitHub API cap                                                                                                                                  |
 | `MAX_PR_FILES_PATCH_BYTES`                   | 500000 (aggregate retained patch byte budget; oversized patches are omitted individually without blocking smaller later patches that still fit)                 |
 | `REVIEW_ANCHOR_MENU_MAX_RANGES_PER_FILE`     | 20                                                                                                                                                              |
-| `MAX_TOOL_ROUNDS_TRIAGE`                     | 32                                                                                                                                                              |
 | `MAX_TOOL_ROUNDS_VERIFICATION`               | 32                                                                                                                                                              |
 | `MAX_ESCALATED_VERIFICATION_INVENTORY`       | 10 oldest open findings re-checked by an escalated verification attempt; the rest waits for a later run                                                         |
 | `VERIFICATION_OBJECTION_ANSWER_MAX_CHARS`    | 800 characters in one objection answer body. Not an environment variable.                                                                                       |
 | `VERIFICATION_MAX_OBJECTION_ANSWERS_PER_RUN` | 8 oldest finding objections answered in one verification run. Not an environment variable.                                                                      |
-| `MAX_TRIAGE_FIXES_PER_RUN`                   | 10                                                                                                                                                              |
 | `MAX_ASK_TOOL_ROUNDS`                        | 12                                                                                                                                                              |
 | `MAX_ASK_FINALIZE_ROUNDS`                    | 2                                                                                                                                                               |
 | `SESSION_CACHE_ID_MAX_LENGTH`                | 64. OpenAI-style `prompt_cache_key` clamp for Pi session ids                                                                                                    |
@@ -620,52 +616,18 @@ Writing policy is computed once per description run from workspace size stats (`
 
 When a description turn uses all its evidence rounds, the next model request offers only `submitDescription`. The worker also blocks workspace calls at that point. Each nudge or validation repair starts a new turn with `SUBMIT_ONLY_MAX_TOOL_ROUNDS` evidence rounds and the same handoff. The model gets two submission attempts within the turn, and a blocked workspace call uses one.
 
-### Triage
-
-| Symbol                               | Default / role                                      |
-| ------------------------------------ | --------------------------------------------------- |
-| `TRIAGE_SUMMARY_SENTINEL`            | `## PR Agent Triage`                                |
-| `TRIAGE_PREVIEW_SENTINEL`            | `## PR Agent Triage Preview`                        |
-| `TRIAGE_UNKNOWN_SUBCOMMAND`          | unknown `/triage` subcommand ack                    |
-| `TRIAGE_INVALID_EXCLUDE`             | `/triage all exclude` missing or non-digit ids ack  |
-| `TRIAGE_BULK_REQUIRES_PREVIEW`       | `/triage all` without a preview on this PR          |
-| `TRIAGE_BULK_PREVIEW_STALE`          | `/triage all` after the head moved since preview    |
-| `TRIAGE_BULK_PARTIAL_NOTICE`         | bulk report notice when some findings failed        |
-| `TRIAGE_ALREADY_IN_PROGRESS`         | duplicate `/triage` ack text                        |
-| `TRIAGE_FAILURE_MESSAGE`             | terminal failure PR comment                         |
-| `TRIAGE_NO_ELIGIBLE_FINDINGS`        | no triage-eligible unresolved findings report text  |
-| `TRIAGE_THREAD_NOT_ELIGIBLE`         | scoped thread not in inventory ack/report text      |
-| `TRIAGE_FULL_RUN_IN_PROGRESS`        | thread `/triage` while full-PR triage active ack    |
-| `TRIAGE_INLINE_USAGE_HINT`           | top-level inline `/triage` usage hint               |
-| `TRIAGE_ALL_PRIOR_FINDINGS_RESOLVED` | resolved-only inventory report text                 |
-| `TRIAGE_FORK_PR_NOTICE`              | fork PR report-only text                            |
-| `TRIAGE_STALE_HEAD_NOTICE`           | stale push report text                              |
-| `TRIAGE_THREAD_RESOLUTION_NOTICE`    | missing thread mapping report text                  |
-| `TRIAGE_VALIDATION_REPAIR_ROUNDS`    | 3                                                   |
-| `TRIAGE_PRE_SUBMIT_NUDGE_ROUNDS`     | 2                                                   |
-| `MAX_TRIAGE_FINDINGS`                | 128                                                 |
-| `TRIAGE_VERDICT_EVIDENCE_MAX_CHARS`  | 500                                                 |
-| `TRIAGE_SKIP_REASON_MAX_CHARS`       | 300                                                 |
-| `TRIAGE_COMMIT_SUBJECT_MAX_CHARS`    | 50                                                  |
-| `TRIAGE_COMMIT_TYPES`                | feat, fix, refactor, docs, test, chore, style, perf |
-| `TRIAGE_COMMIT_BODY_MAX_BULLETS`     | 5                                                   |
-| `TRIAGE_COMMIT_MAX_FILES`            | 20                                                  |
-| `TRIAGE_MAX_COMMIT_DIFF_LINES`       | 200                                                 |
-| `TRIAGE_NEW_FILE_MAX_BYTES`          | 32768                                               |
-
 ### Ask safety
 
 `MAX_ASK_THREAD_TRANSCRIPT_CHARS` is the character ceiling for the shared ask and verification discussion block.
 
-| Symbol                            | Default                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `ASK_META_REFUSAL`                | meta-probe reply                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `BOT_META_PATTERNS`               | regex set                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens                                                                                                                                                                                                                                                                                                                                                                                                |
-| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification reads, diffs, and search, and triage reads, search, writes, staging, and commits                                                                                                                                                                                                                                                                                                                                         |
-| `TRIAGE_CONTROL_PATH_PATTERNS`    | control-plane paths, including every `.jsonc` file at any depth and case, blocked by triage workspace reads, search, writes, staging, and commits, and by verification reads, diffs, and search except read-only verification access to relevant `.github/workflows/*.yml`, `.github/workflows/*.yaml`, `Dockerfile`, and `Dockerfile.*` paths in the pull request changed-file or finding inventory (sensitive paths stay blocked). Lives in `src/agent/triage/triagePolicy.ts`. |
+| Symbol                            | Default                                                                            |
+| --------------------------------- | ---------------------------------------------------------------------------------- |
+| `MAX_ASK_QUESTION_CHARS`          | 8192                                                                               |
+| `MAX_ASK_THREAD_TRANSCRIPT_CHARS` | 24000                                                                              |
+| `ASK_META_REFUSAL`                | meta-probe reply                                                                   |
+| `BOT_META_PATTERNS`               | regex set                                                                          |
+| `BOT_SECRET_PATTERNS`             | outbound redaction for auth headers, provider keys, JWTs, and secret-shaped tokens |
+| `SENSITIVE_PATH_PATTERNS`         | shared sensitive-path policy for ask reads, verification reads, diffs, and search  |
 
 ### GitHub API
 
@@ -731,7 +693,7 @@ When a description turn uses all its evidence rounds, the next model request off
 | `LOCAL_WORKSPACE_PATH_SUGGESTION_MIN_SIMILARITY` | 0.6                    |
 | `READ_SPILL_FILENAME_PREFIX`                     | `pr-agent-read-spill-` |
 
-`LOCAL_WORKSPACE_MAX_FETCH_BYTES` is enforced while workspace Git commands write objects, including temporary object-transfer files and lazy blob backfill, not only after checkout. The object-store scanner polls at `LOCAL_WORKSPACE_OBJECT_STORE_CAP_POLL_MS`; when allocated object-store bytes cross the cap, the worker terminates the Git process group and reports `pr_workspace.fetch_too_large`. The same total ceiling applies to read-only full and sparse checkouts, base-policy object fetches, writable triage checkouts, and later pinned Git object reads. A full-checkout cap hit may use the existing sparse fallback once, unless a changed path cannot be encoded as a sparse pattern; a sparse cap hit is terminal.
+`LOCAL_WORKSPACE_MAX_FETCH_BYTES` is enforced while workspace Git commands write objects, including temporary object-transfer files and lazy blob backfill, not only after checkout. The object-store scanner polls at `LOCAL_WORKSPACE_OBJECT_STORE_CAP_POLL_MS`; when allocated object-store bytes cross the cap, the worker terminates the Git process group and reports `pr_workspace.fetch_too_large`. The same total ceiling applies to read-only full and sparse checkouts, base-policy object fetches, and later pinned Git object reads. A full-checkout cap hit may use the existing sparse fallback once, unless a changed path cannot be encoded as a sparse pattern; a sparse cap hit is terminal.
 
 Workspace content searches run `git grep` and path discovery uses an in-process fuzzy path scorer over tracked files. Both apply `LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES` to the result and the tool `maxResults` after parse. A buffer cut returns partial results with `truncated: true`, not proof of absence. Those limits do not use Git 2.40 `--max-count`. Debian bookworm Git 2.39.x in the application image is enough.
 

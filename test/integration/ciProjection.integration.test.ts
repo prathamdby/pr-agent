@@ -4882,6 +4882,112 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
   });
 
+  it("retries a 403 rate-limited editComment and keeps projectionRepairPending", async () => {
+    const headSha = "d1".repeat(20);
+    const workItemId = await insertReviewWorkItem(headSha);
+    const passing = ciStateFact({ name: "lint", conclusion: "success" });
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, $4::jsonb, 'passing', 2, $5::jsonb, now(), true)`,
+      [
+        OWNER,
+        REPO,
+        headSha,
+        JSON.stringify(canonicalizeCiCheckFacts({ lint: passing })),
+        JSON.stringify([PR_NUMBER]),
+      ],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 1, workItemId),
+      816,
+    );
+    let editAttempts = 0;
+    const rateLimitedSurface = {
+      ...fake.surface,
+      editComment: async () => {
+        editAttempts += 1;
+        throw Object.assign(new Error("API rate limit exceeded"), { status: 403 });
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      { createSurface: async () => rateLimitedSurface, author: stubCiAuthor([]) },
+    );
+
+    expect(editAttempts).toBeGreaterThan(0);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.projectionRepairPending).toBe(true);
+    const jobs = await boss.findJobs(CI_PROJECTION_QUEUE, {});
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.data).toMatchObject({ headSha, retryAttempt: 1 });
+  });
+
+  it("skips a forbidden editComment 403 without scheduling a retry", async () => {
+    const headSha = "d2".repeat(20);
+    const workItemId = await insertReviewWorkItem(headSha);
+    const passing = ciStateFact({ name: "lint", conclusion: "success" });
+    await pool.query(
+      `INSERT INTO pr_head_ci_state
+         (owner, repo, head_sha, checks, rollup, version, pr_numbers, seeded_at, projection_repair_pending)
+       VALUES ($1, $2, $3, $4::jsonb, 'passing', 2, $5::jsonb, now(), true)`,
+      [
+        OWNER,
+        REPO,
+        headSha,
+        JSON.stringify(canonicalizeCiCheckFacts({ lint: passing })),
+        JSON.stringify([PR_NUMBER]),
+      ],
+    );
+    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
+    fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
+    fake.controls.setProgressComment(
+      REVIEW_SUMMARY_SENTINEL,
+      reviewCommentBody(headSha, 1, workItemId),
+      817,
+    );
+    let editAttempts = 0;
+    const forbiddenSurface = {
+      ...fake.surface,
+      editComment: async () => {
+        editAttempts += 1;
+        throw httpError(403, "Resource not accessible by integration");
+      },
+    };
+
+    await executeCiProjectionJob(
+      cfg,
+      pool,
+      boss,
+      {
+        kind: "ci_projection",
+        installationId: 9001,
+        owner: OWNER,
+        repo: REPO,
+        headSha,
+      },
+      { createSurface: async () => forbiddenSurface, author: stubCiAuthor([]) },
+    );
+
+    expect(editAttempts).toBeGreaterThan(0);
+    const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
+    expect(row?.projectionRepairPending).toBe(false);
+    expect(await boss.findJobs(CI_PROJECTION_QUEUE, {})).toEqual([]);
+  });
+
   it("retries message-only not found errors without numeric status 404 instead of pruning", async () => {
     const headSha = "a8".repeat(20);
     await pool.query(

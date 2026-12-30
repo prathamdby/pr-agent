@@ -7,6 +7,7 @@ import {
   createUniversalQuotaEngine,
   releaseUniversalQuotaLease,
   resolveUniversalQuotaConfig,
+  settleUniversalQuotaLease,
   universalQuotaLimitsForAsk,
   type UniversalQuotaConfig,
   type UniversalQuotaConfigOverrides,
@@ -110,6 +111,8 @@ class FakeQuotaClient {
           0,
           bucket.provider_tokens_reserved - Number(values[3]),
         );
+      } else if (text.includes("provider_tokens_used = provider_tokens_used +")) {
+        bucket.provider_tokens_used += Number(values[3]);
       }
       return { rows: [], rowCount: 1 };
     }
@@ -355,6 +358,60 @@ describe("universal quota engine", () => {
       client.buckets.get("review:repository:repository:9:42:acme/app")?.outstanding_count,
     ).toBe(0);
     expect(client.buckets.get("review:installation:installation:9")?.outstanding_count).toBe(0);
+  });
+
+  it("settles actual provider usage idempotently and denies over-budget admissions", async () => {
+    const nowMs = 3_000_000;
+    const now = () => nowMs;
+    const client = new FakeQuotaClient(now);
+    const limited = config({
+      ask: limits({
+        providerBudgetTokens: 10,
+        providerReservationTokens: 4,
+        providerBudgetWindowSeconds: 100,
+      }),
+    });
+    const first = await admit(client, "ask", { actor: "alice", config: limited, now });
+    if (!first.allowed) throw new Error("expected first ask admission");
+    const installBucket = client.buckets.get("ask:installation:installation:9");
+    expect(installBucket).toMatchObject({
+      provider_tokens_reserved: 4,
+      provider_tokens_used: 0,
+    });
+    await settleUniversalQuotaLease(client as never, first.leaseId ?? "", {
+      providerTokensUsed: 7,
+    });
+    await settleUniversalQuotaLease(client as never, first.leaseId ?? "", {
+      providerTokensUsed: 7,
+    });
+    expect(installBucket).toMatchObject({
+      outstanding_count: 0,
+      provider_tokens_reserved: 0,
+      provider_tokens_used: 7,
+    });
+    await expect(
+      admit(client, "ask", { actor: "bob", config: limited, now }),
+    ).resolves.toMatchObject({
+      allowed: false,
+      reason: "provider_budget",
+      limit: 10,
+    });
+  });
+
+  it("charges the provider reservation when settlement usage is unknown", async () => {
+    const nowMs = 4_000_000;
+    const now = () => nowMs;
+    const client = new FakeQuotaClient(now);
+    const limited = config({
+      ask: limits({ providerBudgetTokens: 10, providerReservationTokens: 4 }),
+    });
+    const admitted = await admit(client, "ask", { actor: "alice", config: limited, now });
+    if (!admitted.allowed) throw new Error("expected ask admission");
+    await releaseUniversalQuotaLease(client as never, admitted.leaseId ?? "");
+    expect(client.buckets.get("ask:installation:installation:9")).toMatchObject({
+      provider_tokens_reserved: 0,
+      provider_tokens_used: 4,
+    });
   });
 
   it("serializes admissions with an advisory transaction lock", async () => {

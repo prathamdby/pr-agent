@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { makeTestConfig } from "../helpers/config.ts";
@@ -44,6 +44,12 @@ describe.skipIf(!hasDatabase)("webhook dedupe (integration)", () => {
   });
 
   afterEach(async () => {
+    await pool.query(
+      `DELETE FROM webhook_event_replays
+        WHERE webhook_event_id IS NULL
+           OR webhook_event_id IN (SELECT id FROM webhook_events WHERE event_name = $1)`,
+      [EVENT],
+    );
     await pool.query("DELETE FROM webhook_delivery_duplicates WHERE event_name = $1", [EVENT]);
     await pool.query("DELETE FROM webhook_events WHERE event_name = $1", [EVENT]);
   });
@@ -203,10 +209,12 @@ describe.skipIf(!hasDatabase)("webhook dedupe (integration)", () => {
     await expect(countRows()).resolves.toBe(1);
   });
 
-  it("releases a body hash after webhook-event retention", async () => {
-    const first = await insert('{"retained":true}', "delivery-retained-old");
+  it("keeps a body hash reserved after webhook-event retention", async () => {
+    const retainedBody = '{"retained":true}';
+    const retainedHash = createHash("sha256").update(retainedBody).digest("hex");
+    const first = await insert(retainedBody, "delivery-retained-old");
     if (first.duplicate) throw new Error("initial retained event was treated as duplicate");
-    const duplicate = await insert('{"retained":true}', "delivery-retained-duplicate");
+    const duplicate = await insert(retainedBody, "delivery-retained-duplicate");
     expect(duplicate.duplicate).toBe(true);
     await pool.query(
       "UPDATE webhook_events SET received_at = now() - interval '31 days' WHERE id = $1",
@@ -221,14 +229,25 @@ describe.skipIf(!hasDatabase)("webhook dedupe (integration)", () => {
       }),
     );
 
-    const retry = await insert('{"retained":true}', "delivery-retained-new");
-    expect(retry.duplicate).toBe(false);
-    await expect(countRows()).resolves.toBe(1);
-    const evidence = await pool.query(
-      "SELECT delivery_id FROM webhook_delivery_duplicates WHERE event_name = $1",
+    await expect(countRows()).resolves.toBe(0);
+    const replay = await pool.query<{ webhook_event_id: string | null }>(
+      "SELECT webhook_event_id FROM webhook_event_replays WHERE body_sha256 = $1",
+      [retainedHash],
+    );
+    expect(replay.rows).toEqual([{ webhook_event_id: null }]);
+    const retry = await insert(retainedBody, "delivery-retained-new");
+    expect(retry.duplicate).toBe(true);
+    expect(retry.dedupeKey).toBe(`body:${retainedHash}`);
+    await expect(countRows()).resolves.toBe(0);
+    const evidence = await pool.query<{ delivery_id: string }>(
+      `SELECT delivery_id FROM webhook_delivery_duplicates
+        WHERE event_name = $1 AND dedupe_reason = 'body_replay'`,
       [EVENT],
     );
-    expect(evidence.rows).toEqual([{ delivery_id: "delivery-retained-duplicate" }]);
+    expect(evidence.rows.map((row) => row.delivery_id).toSorted()).toEqual([
+      "delivery-retained-duplicate",
+      "delivery-retained-new",
+    ]);
   });
 });
 
@@ -348,6 +367,10 @@ describe.skipIf(!hasDatabase)("webhook HTTP server end-to-end (integration)", ()
       createdResourceKeys.length = 0;
     }
     if (createdDeliveries.length > 0) {
+      await pool.query(
+        "DELETE FROM webhook_event_replays WHERE webhook_event_id IS NULL OR webhook_event_id IN (SELECT id FROM webhook_events WHERE delivery_id = ANY($1::text[]))",
+        [createdDeliveries],
+      );
       await pool.query(
         "DELETE FROM webhook_delivery_duplicates WHERE delivery_id = ANY($1::text[])",
         [createdDeliveries],

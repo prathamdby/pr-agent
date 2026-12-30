@@ -236,6 +236,12 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     }
     await pool.query("DELETE FROM agent_work_items WHERE owner = $1", [OWNER]);
     await pool.query("DELETE FROM pr_review_approvals WHERE owner = $1", [OWNER]);
+    await pool.query(
+      `DELETE FROM webhook_event_replays
+        WHERE webhook_event_id IS NULL
+           OR webhook_event_id IN (SELECT id FROM webhook_events WHERE event_name = $1)`,
+      [EVENT],
+    );
     await pool.query("DELETE FROM webhook_events WHERE event_name = $1", [EVENT]);
     await pool.query("DELETE FROM webhook_events WHERE delivery_id LIKE $1", [
       `${OWNER}-approval-%`,
@@ -269,6 +275,12 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     await pool.query(
       "DELETE FROM ask_quota_buckets WHERE scope_key LIKE $1 OR scope_key LIKE $2 OR scope_key LIKE $3",
       ["installation:658900%", "repository:658900%", "actor:658900%"],
+    );
+    await pool.query(
+      `DELETE FROM webhook_event_replays
+        WHERE webhook_event_id IS NULL
+           OR webhook_event_id IN (SELECT id FROM webhook_events WHERE event_name = $1)`,
+      [EVENT],
     );
     await pool.query("DELETE FROM webhook_events WHERE event_name = $1", [EVENT]);
     await pool.query("DELETE FROM webhook_events WHERE delivery_id LIKE $1", [
@@ -436,9 +448,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
             kind: "slash",
             input: {
               ...input,
-              headers: headers("triage", randomUUID()),
+              headers: headers("describe", randomUUID()),
               commentId: 102,
-              body: "/triage",
+              body: "/describe",
               command: "describe",
             },
           },
@@ -1102,7 +1114,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
   );
 
   it.each(["closed", "merged"] as const)(
-    "close %s commits mixed review/triage cancellation and running-primary acknowledgement",
+    "close %s commits review cancellation and running-primary acknowledgement",
     async (state) => {
       const ref = makePrRef();
       const cfg = makeTestConfig({
@@ -1143,24 +1155,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         },
         intakeLog(),
       );
-      await runDelivery(
-        pool,
-        boss,
-        cfg,
-        {
-          kind: "slash",
-          input: {
-            ...ref,
-            headers: headers("triage", randomUUID()),
-            command: "triage",
-            body: "/triage",
-            commentId: 101,
-            commenterId: 7,
-            replyTarget: { kind: "prConversation", prNumber: ref.prNumber },
-          },
-        },
-        intakeLog(),
-      );
       const h = headers("closed", randomUUID());
       await applyAutomatedPullRequestIntake(boss, pool, h, ref, "closed", intakeLog(), cfg, {
         lifecycle: { state, observedAt: "2026-10-01T00:00:01Z" },
@@ -1177,7 +1171,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       expect(
         (await pool.query("SELECT status FROM agent_work_items WHERE resource_key = $1", [key]))
           .rows,
-      ).toEqual([{ status: "cancelled" }, { status: "cancelled" }, { status: "cancelled" }]);
+      ).toEqual([{ status: "cancelled" }, { status: "cancelled" }]);
       await applyAutomatedPullRequestIntake(boss, pool, h, ref, "closed", intakeLog(), cfg, {
         lifecycle: { state, observedAt: "2026-10-01T00:00:01Z" },
       });
@@ -1197,8 +1191,11 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       "Unknown command `/review-security`. Run `/help` for available commands.",
     ],
     ["/cancel", "cancel", "No review is queued or in progress for this pull request."],
-    ["/triage nonsense", "triage", "unknown"],
-    ["/triage all exclude nope", "triage", "exclude"],
+    [
+      "/triage nonsense",
+      "triage",
+      "Unknown command `/triage`. Run `/help` for available commands.",
+    ],
   ])("publishes durable slash acknowledgement: %s", async (body, command, expected) => {
     const ref = makePrRef();
     const h = headers(command, randomUUID());

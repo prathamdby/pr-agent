@@ -32,8 +32,7 @@ const MENTION_RE =
   /(^|[^A-Za-z0-9_.\-+`])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\/[A-Za-z0-9._-]+)?)/g;
 const ISSUE_CLOSE_KEYWORD_RE =
   /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)(#[0-9]+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+|https:\/\/github\.com\/[^\s)]+\/(?:issues|pull)\/[0-9]+)/gi;
-const REF_IMAGE_RE = /!\[[^\]]*\]\[[^\]]*\]/g;
-const REF_DEF_LINE_RE = /^([ ]{0,3}\[[^\]]+\]:[ \t]*)(\S+)(.*)$/;
+const REF_DEF_LINE_RE = /^((?:[ ]{0,3}>[ ]?)*[ ]{0,3}\[[^\]]+\]:[ \t]*)(\S+)(.*)$/;
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
 
 function stripAngleBrackets(raw: string): string {
@@ -100,12 +99,35 @@ export function sanitizeCiSummaryUrl(
   return serialized;
 }
 
+function backtickRunLength(text: string, start: number): number {
+  let runLength = 0;
+  while (start + runLength < text.length && text[start + runLength] === "`") runLength += 1;
+  return runLength;
+}
+
+function findInlineCodeEnd(text: string, openIndex: number): number {
+  const tickCount = backtickRunLength(text, openIndex);
+  if (tickCount === 0) return -1;
+  const delimiter = "`".repeat(tickCount);
+  const close = text.indexOf(delimiter, openIndex + tickCount);
+  return close < 0 ? -1 : close + tickCount;
+}
+
+function skipInlineCode(text: string, index: number): number {
+  const codeEnd = findInlineCodeEnd(text, index);
+  return codeEnd >= 0 ? codeEnd - 1 : index + backtickRunLength(text, index) - 1;
+}
+
 function findClosingBracket(text: string, openIndex: number): number {
   let depth = 0;
   for (let i = openIndex; i < text.length; i += 1) {
     const ch = text[i];
     if (ch === "\\") {
       i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      i = skipInlineCode(text, i);
       continue;
     }
     if (ch === "[") depth += 1;
@@ -126,6 +148,10 @@ function findClosingParen(text: string, openIndex: number): number {
       i += 1;
       continue;
     }
+    if (ch === "`") {
+      i = skipInlineCode(text, i);
+      continue;
+    }
     if (inQuote !== null) {
       if (ch === inQuote) inQuote = null;
       continue;
@@ -143,24 +169,50 @@ function findClosingParen(text: string, openIndex: number): number {
   return -1;
 }
 
-function sanitizeInlineLinksAndImages(prose: string, registry: SecretRegistry): string {
+function sanitizeInlineLinksAndImages(text: string, registry: SecretRegistry): string {
   let out = "";
   let i = 0;
-  while (i < prose.length) {
-    const isImage = prose[i] === "!" && prose[i + 1] === "[";
-    const isLink = prose[i] === "[";
-    if (isImage || isLink) {
-      const bracketStart = isImage ? i + 1 : i;
-      const bracketEnd = findClosingBracket(prose, bracketStart);
-      if (bracketEnd > bracketStart && prose[bracketEnd + 1] === "(") {
-        const parenEnd = findClosingParen(prose, bracketEnd + 1);
+  while (i < text.length) {
+    if (text[i] === "`") {
+      const codeEnd = findInlineCodeEnd(text, i);
+      if (codeEnd >= 0) {
+        out += text.slice(i, codeEnd);
+        i = codeEnd;
+        continue;
+      }
+      const runLength = backtickRunLength(text, i);
+      out += text.slice(i, i + runLength);
+      i += runLength;
+      continue;
+    }
+    const isImage = text[i] === "!" && text[i + 1] === "[";
+    const isLink = text[i] === "[";
+    if (isImage) {
+      const bracketStart = i + 1;
+      const bracketEnd = findClosingBracket(text, bracketStart);
+      if (bracketEnd > bracketStart) {
+        let end = bracketEnd + 1;
+        if (text[bracketEnd + 1] === "(") {
+          const parenEnd = findClosingParen(text, bracketEnd + 1);
+          if (parenEnd > bracketEnd + 1) end = parenEnd + 1;
+        } else if (text[bracketEnd + 1] === "[") {
+          const refEnd = findClosingBracket(text, bracketEnd + 1);
+          if (refEnd > bracketEnd + 1) end = refEnd + 1;
+        }
+        i = end;
+        continue;
+      }
+      out += "!";
+      i += 1;
+      continue;
+    }
+    if (isLink) {
+      const bracketEnd = findClosingBracket(text, i);
+      if (bracketEnd > i && text[bracketEnd + 1] === "(") {
+        const parenEnd = findClosingParen(text, bracketEnd + 1);
         if (parenEnd > bracketEnd + 1) {
-          const label = prose.slice(bracketStart + 1, bracketEnd);
-          const rawTarget = prose.slice(bracketEnd + 2, parenEnd);
-          if (isImage) {
-            i = parenEnd + 1;
-            continue;
-          }
+          const label = text.slice(i + 1, bracketEnd);
+          const rawTarget = text.slice(bracketEnd + 2, parenEnd);
           const url = extractTargetUrl(rawTarget);
           const redactedUrl = redactSecrets(registry.redact(url));
           if (isAllowedOutboundMarkdownUrl(url) && redactedUrl === url) {
@@ -174,55 +226,58 @@ function sanitizeInlineLinksAndImages(prose: string, registry: SecretRegistry): 
         }
       }
     }
-    out += prose[i] ?? "";
+    out += text[i] ?? "";
     i += 1;
   }
-  return out.replace(REF_IMAGE_RE, "");
+  return out;
 }
 
-function sanitizeProseSegment(segment: string, registry: SecretRegistry): string {
-  let out = segment
+function applyHtmlRules(segment: string): string {
+  return segment
     .replace(HTML_COMMENT_ESCAPED_CLOSE_RE, "&lt;!--$1--&gt;")
     .replace(SCRIPT_BLOCK_RE, "")
     .replace(STYLE_BLOCK_RE, "")
     .replace(HTML_TAG_RE, "")
     .replace(STRAY_TAG_OPEN_RE, "&lt;");
-  out = sanitizeInlineLinksAndImages(out, registry);
-  out = out.replace(MENTION_RE, "$1`@$2`");
-  out = out.replace(ISSUE_CLOSE_KEYWORD_RE, "`$1$2$3`");
-  return out;
 }
 
-function sanitizeProseChunkPreservingInlineCode(chunk: string, registry: SecretRegistry): string {
+function neutralizeProseMentionsAndClosers(segment: string): string {
+  return segment.replace(MENTION_RE, "$1`@$2`").replace(ISSUE_CLOSE_KEYWORD_RE, "`$1$2$3`");
+}
+
+function mapNonCodeSegments(text: string, transform: (prose: string) => string): string {
   let out = "";
   let proseStart = 0;
   let i = 0;
-  while (i < chunk.length) {
-    if (chunk[i] !== "`") {
+  while (i < text.length) {
+    if (text[i] !== "`") {
       i += 1;
       continue;
     }
-    let tickCount = 0;
-    while (i + tickCount < chunk.length && chunk[i + tickCount] === "`") {
-      tickCount += 1;
-    }
-    const delimiter = "`".repeat(tickCount);
-    const close = chunk.indexOf(delimiter, i + tickCount);
-    if (close < 0) {
-      i += tickCount;
+    const codeEnd = findInlineCodeEnd(text, i);
+    if (codeEnd < 0) {
+      i += backtickRunLength(text, i);
       continue;
     }
-    if (i > proseStart) {
-      out += sanitizeProseSegment(chunk.slice(proseStart, i), registry);
-    }
-    out += chunk.slice(i, close + tickCount);
-    i = close + tickCount;
+    if (i > proseStart) out += transform(text.slice(proseStart, i));
+    out += text.slice(i, codeEnd);
+    i = codeEnd;
     proseStart = i;
   }
-  if (proseStart < chunk.length) {
-    out += sanitizeProseSegment(chunk.slice(proseStart), registry);
-  }
+  if (proseStart < text.length) out += transform(text.slice(proseStart));
   return out;
+}
+
+function sanitizeProseSegment(segment: string, registry: SecretRegistry): string {
+  const htmlSafe = applyHtmlRules(segment);
+  const linkSafe = sanitizeInlineLinksAndImages(htmlSafe, registry);
+  return neutralizeProseMentionsAndClosers(linkSafe);
+}
+
+function sanitizeProseChunkPreservingInlineCode(chunk: string, registry: SecretRegistry): string {
+  const htmlSafe = mapNonCodeSegments(chunk, applyHtmlRules);
+  const linkSafe = sanitizeInlineLinksAndImages(htmlSafe, registry);
+  return mapNonCodeSegments(linkSafe, neutralizeProseMentionsAndClosers);
 }
 
 function sanitizeProseBlock(lines: readonly string[], registry: SecretRegistry): string {

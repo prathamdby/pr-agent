@@ -599,7 +599,7 @@ function rowToExtendedRecord(row: FindingLedgerRow): ExtendedLedgerFindingRecord
 }
 
 function isPool(client: Pool | PoolClient): client is Pool {
-  return "connect" in client && typeof client.connect === "function";
+  return "end" in client && typeof client.end === "function" && !("release" in client);
 }
 
 async function runAtomic<T>(

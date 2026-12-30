@@ -208,6 +208,10 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
           issues.push(
             `fixed verdict for ${verdict.threadRootCommentId} has no diff metadata for commit ${normalizedSha}`,
           );
+        } else if (diffMeta.complete === false) {
+          issues.push(
+            `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} whose diff metadata is incomplete`,
+          );
         } else {
           const matchingFile = diffMeta.files.find(
             (file) =>
@@ -219,21 +223,22 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
             issues.push(
               `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} which does not modify ${targetPath}`,
             );
-          } else if (
-            item.line != null &&
-            item.line > 0 &&
-            matchingFile.hunks != null &&
-            matchingFile.hunks.length > 0
-          ) {
-            const minLine = Math.max(1, item.line - hunkWindow);
-            const maxLine = item.line + hunkWindow;
-            const intersects = matchingFile.hunks.some(
-              ([hunkStart, hunkEnd]) => hunkStart <= maxLine && hunkEnd >= minLine,
-            );
-            if (!intersects) {
+          } else if (item.line != null && item.line > 0) {
+            if (matchingFile.hunks == null || matchingFile.hunks.length === 0) {
               issues.push(
-                `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} which does not modify the anchored hunk around ${targetPath}:${item.line}`,
+                `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} which has no patch hunk for ${targetPath}`,
               );
+            } else {
+              const minLine = Math.max(1, item.line - hunkWindow);
+              const maxLine = item.line + hunkWindow;
+              const intersects = matchingFile.hunks.some(
+                ([hunkStart, hunkEnd]) => hunkStart <= maxLine && hunkEnd >= minLine,
+              );
+              if (!intersects) {
+                issues.push(
+                  `fixed verdict for ${verdict.threadRootCommentId} cites commit ${normalizedSha} which does not modify the anchored hunk around ${targetPath}:${item.line}`,
+                );
+              }
             }
           }
         }

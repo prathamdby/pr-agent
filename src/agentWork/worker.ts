@@ -430,6 +430,7 @@ export async function startWorkerConsumers(
   try {
     health = await startWorkerHealthServer({
       port: cfg.runtime.port,
+      host: cfg.runtime.workerHealthHost,
       getReadiness: async () => {
         const deps = await probeWorkerDependencies(pool, boss);
         return evaluateWorkerReadiness({

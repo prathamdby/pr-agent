@@ -53,6 +53,7 @@ export type SlashCommandInput = {
   readonly installationId: number;
   readonly owner: string;
   readonly repo: string;
+  readonly repoId?: number;
   readonly repositorySizeKb?: number;
   readonly prNumber: number;
   readonly commentId: number;
@@ -66,10 +67,15 @@ export type SlashCommandInput = {
   readonly maintainerAuthorized?: boolean;
 };
 
+export type DismissFindingOutcome =
+  | { readonly kind: "dismissed" }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "unavailable" };
+
 export type DismissFindingHook = (params: {
   readonly input: SlashCommandInput;
   readonly findingId: string;
-}) => Promise<void>;
+}) => Promise<DismissFindingOutcome | void>;
 
 export type AskIntakeInput = {
   readonly webhookEventId: string;
@@ -239,6 +245,7 @@ export async function applySlashCommandIntake(
     repo: input.repo,
     prNumber: input.prNumber,
     installationId: input.installationId,
+    ...(input.repoId != null ? { repoId: input.repoId } : {}),
     headSha: DEFERRED_HEAD_SHA,
     repositorySizeKb: input.repositorySizeKb,
   };
@@ -546,7 +553,25 @@ export async function applySlashCommandIntake(
         });
         return events;
       }
-      await dismissFinding({ input, findingId: parsed.findingId });
+      const outcome = (await dismissFinding({ input, findingId: parsed.findingId })) ?? {
+        kind: "dismissed" as const,
+      };
+      if (outcome.kind === "not_found") {
+        await replyAck(`Finding \`${parsed.findingId}\` was not found on this pull request.`);
+        events.push({
+          name: "ignored_slash_dismiss_not_found",
+          fields: { findingId: parsed.findingId, ...correlation },
+        });
+        return events;
+      }
+      if (outcome.kind === "unavailable") {
+        await replyAck("Finding dismissal is not available on this deployment.");
+        events.push({
+          name: "ignored_slash_dismiss_unavailable",
+          fields: { findingId: parsed.findingId, ...correlation },
+        });
+        return events;
+      }
       await replyAck(`Dismissed finding \`${parsed.findingId}\`.`);
       events.push({
         name: "finding_dismissed",

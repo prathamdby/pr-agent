@@ -771,14 +771,14 @@ try {
           batches: [{ batchId: "first" }, { batchId: "second" }],
         });
         const incoming = { nested: { saved: true } };
-        await ctx.record({ step: "triage_push", detail: incoming });
+        await ctx.record({ step: "labels", detail: incoming });
         incoming.nested.saved = false;
-        expect(await ctx.latest("triage_push")).toEqual({ nested: { saved: true } });
-        expect(await ctx.withoutNewer("triage_push", "triage_report")).toEqual({
+        expect(await ctx.latest("labels")).toEqual({ nested: { saved: true } });
+        expect(await ctx.withoutNewer("labels", "pr_body")).toEqual({
           nested: { saved: true },
         });
-        await ctx.record({ step: "triage_report", detail: { reported: true } });
-        expect(await ctx.withoutNewer("triage_push", "triage_report")).toBeNull();
+        await ctx.record({ step: "pr_body", detail: { reported: true } });
+        expect(await ctx.withoutNewer("labels", "pr_body")).toBeNull();
         expect(
           await createPublishContext(
             pool,
@@ -1011,10 +1011,6 @@ try {
       "description:pr_body:golden/repo#7",
       "review:inline:cc23cc57c4010b1fbf7eb7c487896581",
       "review:summary:review:golden/repo#7",
-      "triage:push:golden/repo#7",
-      "triage:thread:70",
-      "triage:report:golden/repo#7",
-      "triage:preview:golden/repo#7",
       "verification:thread:70",
       "review:check_run:golden-work",
       "review:check_run_close:golden-work:review",
@@ -1056,7 +1052,6 @@ try {
       "agent-work-description",
       "agent-work-retention",
       "agent-work-review",
-      "agent-work-triage",
       "agent-work-verification",
     ]);
     expect([...WORKER_DLQ_QUEUES].toSorted()).toEqual([
@@ -1065,7 +1060,6 @@ try {
       "agent-work-ci-projection-dead",
       "agent-work-description-dead",
       "agent-work-review-dead",
-      "agent-work-triage-dead",
       "agent-work-verification-dead",
     ]);
     const capture = vi.spyOn(analytics, "captureEvent").mockImplementation(() => {});
@@ -1579,10 +1573,6 @@ try {
           ["review", "progress_comment"],
           ["review", "summary_comment"],
           ["review", "summary_comment_claim"],
-          ["triage", "triage_preview"],
-          ["triage", "triage_push"],
-          ["triage", "triage_report"],
-          ["triage", "triage_thread_actions"],
           ["verification", "verification_failure"],
           ["verification", "verification_thread_actions"],
         ].map(([review_lens, step]) => ({ review_lens, step, status: "completed" })),
@@ -2478,13 +2468,13 @@ try {
     },
   );
 
-  async function insertJudgeWorkItem(resourceKey: string, type: "review" | "triage" = "review") {
+  async function insertJudgeWorkItem(resourceKey: string) {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO agent_work_items
        (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
-     VALUES ($1, $2, 'slash', 'running', 'o', 'r', 1, 42, 'abc1234', $3, $4, '{"mode":"review","source":"slash"}')`,
-      [id, type, type === "triage" ? null : "review", resourceKey],
+     VALUES ($1, 'review', 'slash', 'running', 'o', 'r', 1, 42, 'abc1234', 'review', $2, '{"mode":"review","source":"slash"}')`,
+      [id, resourceKey],
     );
     return id;
   }

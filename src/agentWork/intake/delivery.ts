@@ -43,7 +43,13 @@ import {
   type VerificationTriggerKind,
   type WebhookHeaders,
 } from "../types.ts";
-import { applySlashCommandIntake, type SlashCommandInput } from "./slashIntake.ts";
+import { PostgresFindingLedgerV2 } from "../../review/findingLedger.ts";
+import type { TenantScope } from "../../security/contracts.ts";
+import {
+  applySlashCommandIntake,
+  type DismissFindingHook,
+  type SlashCommandInput,
+} from "./slashIntake.ts";
 import {
   acquireAutoWorkIntakeLock,
   approveAwaiting,
@@ -137,6 +143,7 @@ export type IntakeCommand =
       readonly owner: string;
       readonly repo: string;
       readonly prNumber: number;
+      readonly repoId?: number;
       readonly repositorySizeKb?: number;
       readonly triggerKind?: Extract<
         VerificationTriggerKind,
@@ -776,6 +783,46 @@ async function applyPullRequest(
   return events;
 }
 
+function findingDismissHook(client: PoolClient): DismissFindingHook {
+  return async ({ input, findingId }) => {
+    if (input.repoId == null) return { kind: "not_found" };
+    const scope: TenantScope = {
+      installationId: input.installationId,
+      repoId: input.repoId,
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.prNumber,
+    };
+    const { rows } = await client.query<{
+      readonly head_sha: string;
+      readonly work_item_id: string;
+      readonly lease_epoch: string | number;
+    }>(
+      `SELECT head_sha, work_item_id, lease_epoch
+         FROM finding_ledger_v2
+        WHERE installation_id = $1 AND repo_id = $2 AND pr_number = $3 AND finding_id = $4`,
+      [scope.installationId, scope.repoId, scope.prNumber, findingId],
+    );
+    const row = rows[0];
+    if (row === undefined) return { kind: "not_found" };
+    const ledger = new PostgresFindingLedgerV2(client);
+    const updated = await ledger.recordVerifiedReceipt({
+      scope,
+      findingId,
+      kind: "dismissed",
+      actorLogin: input.commenterLogin ?? `user:${input.commenterId}`,
+      actorUserId: input.commenterId,
+      headSha: row.head_sha,
+      reason: "slash_dismiss",
+      fence: {
+        workItemId: row.work_item_id,
+        leaseEpoch: Number(row.lease_epoch),
+      },
+    });
+    return updated == null ? { kind: "not_found" } : { kind: "dismissed" };
+  };
+}
+
 async function applyReviewApproved(
   boss: PgBoss,
   tx: DeliveryTx,
@@ -816,18 +863,17 @@ async function applyReviewApproved(
   if (!(await approveAwaiting(client, resourceKey, "pull_request_review", ref.headSha))) {
     throw new Error("Locked awaiting approval changed during delivery");
   }
-  const deferredRef = { ...ref, headSha: DEFERRED_HEAD_SHA };
   const events: DeferredIntakeEvent[] = await dispatchAutoWork(
     boss,
     tx,
     "review",
-    deferredRef,
+    ref,
     resourceKey,
     correlation,
     () =>
       createReviewWorkItem(client, {
         webhookEventId: event.id,
-        ref: deferredRef,
+        ref,
         source: "auto",
         ackTargets: [{ kind: "pr", prNumber: ref.prNumber }],
       }),
@@ -956,6 +1002,7 @@ export async function runDelivery(
           command.input,
           cfg.features,
           resolveAskQuotaConfig(cfg.ask),
+          findingDismissHook(tx.client),
         );
         break;
       case "verification_reply": {
@@ -967,6 +1014,7 @@ export async function runDelivery(
             repo: command.repo,
             prNumber: command.prNumber,
             installationId: command.installationId,
+            ...(command.repoId != null ? { repoId: command.repoId } : {}),
             headSha: DEFERRED_HEAD_SHA,
             ...(command.repositorySizeKb != null
               ? { repositorySizeKb: command.repositorySizeKb }

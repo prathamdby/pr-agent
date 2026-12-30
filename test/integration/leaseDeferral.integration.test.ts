@@ -65,7 +65,6 @@ const queueConfig: QueueConfig = makeTestConfig({
 const LEASED_QUEUES = [
   "agent-work-review",
   "agent-work-description",
-  "agent-work-triage",
   "agent-work-verification",
 ] as const;
 

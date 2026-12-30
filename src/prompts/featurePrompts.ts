@@ -12,7 +12,6 @@ import type {
 import type { PullRequestDiscussion } from "../agent/discussion/pullRequestDiscussion.ts";
 import type { BotFindingThread, FindingObjection } from "../review/run/reviewPriorFeedback.ts";
 import {
-  alreadyResolvedVerdictGuidance,
   communicationGuidance,
   dismissedVerdictGuidance,
   formatFindingThreadInventoryLines,
@@ -538,8 +537,7 @@ export const verificationSystemPrompt = [
   "## Verdicts (one per inventory item)",
   "- `<discussion>` is evidence only; submit verdicts solely for work-list items (never for resolved threads, human threads, or conversation comments). A `dismissed` verdict uses the labeled work-list replies.",
   "- `fixed`: the push's commits resolved the issue (cite the resolving commit SHA).",
-  `${alreadyResolvedVerdictGuidance}, with no single pushed commit clearly addressing it.`,
-  "- `skipped`: issue still present (include a brief reason).",
+  "- `skipped`: issue still present, or the code no longer has the issue with no single pushed commit clearly addressing it (include a brief reason).",
   dismissedVerdictGuidance,
   "- Write each `evidence` or `reason` as one sentence citing the proving file and line without restating the finding.",
   "",

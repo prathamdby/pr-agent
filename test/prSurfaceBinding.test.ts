@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   checksCreate: vi.fn(),
   checksUpdate: vi.fn(),
   createCommitStatus: vi.fn(),
+  listPullRequestsAssociatedWithCommit: vi.fn(),
   graphql: vi.fn(async (..._args: unknown[]): Promise<unknown> => ({
     node: {
       id: "PRRT_thread",
@@ -43,12 +44,25 @@ vi.mock("../src/github/appAuth.ts", async (importOriginal) => ({
       },
       issues: { getComment: mocks.getComment, updateComment: mocks.updateComment },
       checks: { get: mocks.checksGet, create: mocks.checksCreate, update: mocks.checksUpdate },
-      repos: { createCommitStatus: mocks.createCommitStatus },
+      repos: {
+        createCommitStatus: mocks.createCommitStatus,
+        listPullRequestsAssociatedWithCommit: mocks.listPullRequestsAssociatedWithCommit,
+      },
+    },
+    paginate: async (
+      fn: (opts: unknown) => Promise<{ data?: unknown }>,
+      opts: unknown,
+      map?: (response: { data: unknown }, done: () => void) => unknown,
+    ) => {
+      const result = await fn(opts);
+      if (map) return map({ ...result, data: result?.data }, () => undefined);
+      return result?.data;
     },
   }),
   getAppBotIdentity: mocks.botIdentity,
 }));
 
+import { parseCiSummaryMarker, renderCiSummaryCell } from "../src/review/ci.ts";
 import { createPrSurface } from "../src/github/prSurface.ts";
 import { unfencedSurface } from "../src/agentWork/writeFence.ts";
 import {
@@ -92,6 +106,7 @@ function surface(extra: Partial<Parameters<typeof createPrSurface>[0]> = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.pullsGet.mockResolvedValue({ data: { head: { sha: "head-7" } } });
+  mocks.listPullRequestsAssociatedWithCommit.mockResolvedValue({ data: [] });
   mocks.graphql.mockResolvedValue({
     node: {
       id: "PRRT_thread",
@@ -113,7 +128,10 @@ describe("PrSurface capability policy and head binding", () => {
       code: "github.essential_access_denied",
     });
     await expect(denied.resolveInlineReviewThread("PRRT_thread")).rejects.toMatchObject({
-      code: "github.essential_access_denied",
+      code: "github.review_thread_resolution_denied",
+    });
+    await expect(denied.unresolveInlineReviewThread("PRRT_thread")).rejects.toMatchObject({
+      code: "github.review_thread_resolution_denied",
     });
   });
 
@@ -139,6 +157,32 @@ describe("PrSurface capability policy and head binding", () => {
     expect(mocks.createCommitStatus).not.toHaveBeenCalled();
     expect(mocks.checksCreate).not.toHaveBeenCalled();
     expect(mocks.checksUpdate).not.toHaveBeenCalled();
+  });
+
+  it("binds terminal check and status updates to a previous head of the bound PR", async () => {
+    mocks.pullsGet.mockResolvedValue({ data: { head: { sha: "head-8" } } });
+    mocks.listPullRequestsAssociatedWithCommit.mockResolvedValue({
+      data: [{ number: 7, base: { repo: { owner: { login: "o" }, name: "r" } } }],
+    });
+    mocks.checksGet.mockResolvedValue({ data: { id: 88, head_sha: "head-7" } });
+    mocks.createCommitStatus.mockResolvedValue({ data: {} });
+    mocks.checksUpdate.mockResolvedValue({ data: {} });
+    const prSurface = surface();
+    await expect(
+      prSurface.setReviewCommitStatus("head-7", { state: "success", description: "ok" }),
+    ).resolves.toBeUndefined();
+    await expect(
+      prSurface.finishReviewCheck({ checkRunId: 88, conclusion: "success", summary: "done" }),
+    ).resolves.toBeUndefined();
+    expect(mocks.createCommitStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ sha: "head-7", state: "success" }),
+    );
+    expect(mocks.checksUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ check_run_id: 88, conclusion: "success" }),
+    );
+    await expect(prSurface.startReviewCheck("head-7", "ext-1")).rejects.toMatchObject({
+      code: "github.head_sha_mismatch",
+    });
   });
 });
 
@@ -198,6 +242,12 @@ describe("PrSurface ownership binding", () => {
     });
     await expect(surface().editReviewComment(13, "hello")).rejects.toThrow(/bound pull request/i);
     expect(mocks.updateReviewComment).not.toHaveBeenCalled();
+
+    mocks.getReviewComment.mockRejectedValueOnce(
+      Object.assign(new Error("Not Found"), { status: 404 }),
+    );
+    await expect(surface().editReviewComment(14, "hello")).resolves.toBe(false);
+    expect(mocks.updateReviewComment).not.toHaveBeenCalled();
   });
 
   it("rejects dismissing a review that does not belong to the bound pull request", async () => {
@@ -237,7 +287,82 @@ describe("PrSurface egress and thread token broker", () => {
       }),
     );
     expect(egress.sanitizeText).toHaveBeenCalledWith("github_markdown", "secret body");
-    expect(egress.sanitizeText).toHaveBeenCalledWith("github_title", "secret title");
+    expect(egress.sanitizeText).toHaveBeenCalledWith("postgres_artifact", "secret title");
+    expect(egress.sanitizeText).toHaveBeenCalledWith("postgres_artifact", "secret body");
+  });
+
+  it("preserves server markers and trusted summary HTML while sanitizing untrusted content", async () => {
+    mocks.getComment.mockResolvedValueOnce({
+      data: {
+        id: 15,
+        issue_url: "https://api.github.com/repos/o/r/issues/7",
+        user: { id: 999 },
+      },
+    });
+    mocks.updateComment.mockResolvedValue({ data: {} });
+    const ciCell = renderCiSummaryCell(
+      {
+        status: "failing",
+        headline: "CI failed",
+        failures: [
+          {
+            name: "build",
+            reason: "bad",
+            fixHint: "fix",
+            url: "https://github.com/o/r/actions/runs/1",
+          },
+        ],
+      },
+      "head-7",
+      1,
+    );
+    const body = [
+      "<table>",
+      "<tbody>",
+      `<tr><td><strong>CI</strong></td><td>${ciCell}</td></tr>`,
+      "</tbody>",
+      "</table>",
+      "",
+      "@user Fixes #123 <script>alert(1)</script> ![img](https://evil.test/x.png)",
+      "<!-- pr-agent:review-meta headSha=head-7 lens=review stale=false -->",
+    ].join("\n");
+    await surface().editComment(15, body);
+    const sent = mocks.updateComment.mock.calls[0]?.[0]?.body as string;
+    expect(sent).toContain("<table>");
+    expect(sent).toContain(
+      '<strong><a href="https://github.com/o/r/actions/runs/1">build</a></strong>',
+    );
+    expect(parseCiSummaryMarker(sent)).toMatchObject({ head: "head-7", version: 1 });
+    expect(sent).toContain("<!-- pr-agent:review-meta headSha=head-7 lens=review stale=false -->");
+    expect(sent).not.toContain("<script>");
+    expect(sent).not.toContain("![img]");
+    expect(sent).toContain("`@user`");
+    expect(sent).toContain("`Fixes #123`");
+  });
+
+  it("preserves description markers and user-authored PR content on updatePullRequest", async () => {
+    mocks.updatePull.mockResolvedValue({ data: {} });
+    const user =
+      "Screenshot: ![img](https://evil.test/x.png)\n\n<table><tr><td>raw</td></tr></table>\n\n[@user](https://example.test) Fixes #123";
+    const agent = [
+      "<!-- PR_AGENT_DESCRIPTION_BEGIN -->",
+      "## PR Agent Description",
+      "",
+      '1. <a href="https://github.com/o/r/pull/7/files#diff-x"><code>src/x.ts</code></a>: change',
+      "<!-- PR_AGENT_DESCRIPTION_END -->",
+    ].join("\n");
+    await surface().updatePullRequest({
+      title: "<b>My Title</b>",
+      body: `${user}\n\n${agent}`,
+    });
+    const sent = mocks.updatePull.mock.calls[0]?.[0];
+    expect(sent?.title).toBe("<b>My Title</b>");
+    expect(sent?.body).toContain(user);
+    expect(sent?.body).toContain("<!-- PR_AGENT_DESCRIPTION_BEGIN -->");
+    expect(sent?.body).toContain("<!-- PR_AGENT_DESCRIPTION_END -->");
+    expect(sent?.body).toContain(
+      '<a href="https://github.com/o/r/pull/7/files#diff-x"><code>src/x.ts</code></a>',
+    );
   });
 
   it("mints and revokes a resolve_thread token only when resolution is enabled", async () => {

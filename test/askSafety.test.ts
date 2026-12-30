@@ -283,6 +283,38 @@ describe("EgressGateway outbound markdown and title sanitization", () => {
     expect(out).toContain("Tracker exfil");
   });
 
+  it("parses links and images across inline code and strips every reference image form", () => {
+    const input = [
+      "Image ![`status`](https://attacker.example/pixel.png)",
+      "Bracket ![`a]b`](https://attacker.example/two.png)",
+      "Label [`docs`](https://evil.example/page)",
+      "Repo [`src/app.ts`](https://github.com/acme/widgets/blob/main/src/app.ts)",
+      "Literal `![x](https://code.example/literal)` and `![pixel]` stay.",
+      "Shortcut ![pixel] uses an allowlisted definition.",
+      "Full ![shot][pic] and collapsed ![shot][].",
+      "[pixel]: https://github.com/acme/widgets/raw/main/pixel.png",
+      "> [quoted]: https://quoted.evil.example/q.png",
+      "> > [nested]: https://nested.evil.example/n.png",
+    ].join("\n");
+
+    const out = egressGateway.sanitizeText("github_markdown", input);
+    const lines = out.split("\n");
+    expect(lines[0]).toBe("Image ");
+    expect(lines[1]).toBe("Bracket ");
+    expect(lines[2]).toBe("Label `docs`");
+    expect(lines[3]).toBe(
+      "Repo [`src/app.ts`](https://github.com/acme/widgets/blob/main/src/app.ts)",
+    );
+    expect(lines[4]).toBe("Literal `![x](https://code.example/literal)` and `![pixel]` stay.");
+    expect(lines[5]).toBe("Shortcut  uses an allowlisted definition.");
+    expect(lines[6]).toBe("Full  and collapsed .");
+    expect(lines[7]).toBe("[pixel]: https://github.com/acme/widgets/raw/main/pixel.png");
+    expect(lines[8]).toBe("");
+    expect(lines[9]).toBe("");
+    expect(out).not.toContain("attacker.example");
+    expect(out).not.toContain("evil.example");
+  });
+
   it("neutralizes live @mentions, line-start slash commands, and issue-closing keywords outside code", () => {
     const input = [
       "/review now",

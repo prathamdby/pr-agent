@@ -438,8 +438,14 @@ describe("content revision validators", () => {
     expect(fresh?.headers.get("Last-Modified")).toBe(lastModified);
     expect(fresh?.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(fresh?.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(fresh?.headers.get("Link")).toBe(HTML_LINK);
+    expect(fresh?.headers.get("Cache-Control")).toBe(
+      "public, max-age=0, s-maxage=600, stale-while-revalidate=86400",
+    );
+    expect(fresh?.headers.get("Vary")).toBe("Accept");
+    expect(fresh?.headers.get("ETag")).toBe(entityTag(TEST_MANIFEST.landingHtml.hash));
     expect(fresh?.headers.get("Content-Security-Policy-Report-Only")).toBeNull();
-    expect(fresh?.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+    expect(fresh?.headers.get("Content-Security-Policy")).toBeNull();
     expect(landingHtmlConditional(null, "not-a-date")).toBeNull();
   });
 

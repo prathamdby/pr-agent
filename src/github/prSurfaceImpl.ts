@@ -43,6 +43,7 @@ import {
 import { stopPaginatedPage } from "./appAuth.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
 import { isRecord } from "../util/typeGuards.ts";
+import { splitDescriptionAgentBlock } from "../agent/description/descriptionRender.ts";
 import type { ReplyTarget } from "../agentWork/types.ts";
 import {
   COMMENT_PAGINATION_MAX_PAGES,
@@ -116,6 +117,20 @@ function surfaceHeadBindingError(
     message: "Mutation head SHA does not match the bound pull request head",
     context: { owner, repo, prNumber, expectedHeadSha, actualHeadSha },
   });
+}
+
+function trustedHtmlHref(href: string): boolean {
+  if (href.length === 0) return false;
+  for (let index = 0; index < href.length; index += 1) {
+    const code = href.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  try {
+    const parsed = new URL(href);
+    return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
+  } catch {
+    return false;
+  }
 }
 
 function urlMatchesRepositoryNumber(
@@ -645,22 +660,75 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
   }
 
   const egress = params.egress ?? egressGateway;
-  const BOT_MARKER_RE = /(<!--\s*pr-agent[:-][^\n<>]*?-->)/g;
+  const SERVER_MARKER_NAMES = [
+    "objection-answer",
+    "progress-revision",
+    "verification-failure",
+    "verification-stub",
+    "finding-row",
+    "operation-intent",
+    "review-pointer",
+    "ci-action",
+    "ci-rollup",
+    "ci-summary",
+    "review-meta",
+    "finding",
+    "receipt",
+  ] as const;
+  const BOT_MARKER_RE = new RegExp(
+    `(<!--\\s*(?:(?:\\/\\s*)?pr-agent:(?:${SERVER_MARKER_NAMES.join("|")})(?:\\s+[^\\n<>]*?)?|pr-agent-progress|PR_AGENT_DESCRIPTION_(?:BEGIN|END))\\s*-->)`,
+    "g",
+  );
+  const TRUSTED_HTML_TAG_RE =
+    /<(a) href="([^"<>]*)">|<\/(a)>|<(table|tbody|tr|td|strong|em|code|br|sub|details|summary)>|<\/(table|tbody|tr|td|strong|em|code|sub|details|summary)>/g;
+
+  function sanitizeMarkdownSegment(segment: string, preserveTrustedHtml: boolean): string {
+    if (!preserveTrustedHtml || !segment.includes("<")) {
+      return egress.sanitizeText("github_markdown", segment);
+    }
+    const restores: string[] = [];
+    let tokenPrefix = "PRAGENTTRUSTEDHTMLPLACEHOLDER";
+    while (segment.includes(tokenPrefix)) tokenPrefix += "X";
+    const protectedText = segment.replace(
+      TRUSTED_HTML_TAG_RE,
+      (match: string, _aOpen?: string, href?: string) => {
+        if (match.startsWith("<a href=") && href != null && !trustedHtmlHref(href)) return match;
+        const token = `${tokenPrefix}${restores.length}END`;
+        restores.push(match);
+        return token;
+      },
+    );
+    if (restores.length === 0) return egress.sanitizeText("github_markdown", segment);
+    const sanitized = egress.sanitizeText("github_markdown", protectedText);
+    return restores.reduce(
+      (text, tag, index) => text.replace(`${tokenPrefix}${index}END`, tag),
+      sanitized,
+    );
+  }
 
   function egressText(
     surface: "github_markdown" | "github_title" | "ci_summary",
     text: string,
+    preserveTrustedHtml = false,
   ): string {
-    if (surface !== "github_markdown" || !text.includes("<!--")) {
-      return egress.sanitizeText(surface, text);
-    }
+    if (surface !== "github_markdown") return egress.sanitizeText(surface, text);
     const parts = text.split(BOT_MARKER_RE);
-    if (parts.length === 1) {
-      return egress.sanitizeText(surface, text);
-    }
+    if (parts.length === 1) return sanitizeMarkdownSegment(text, preserveTrustedHtml);
     return parts
-      .map((part, index) => (index % 2 === 1 ? part : egress.sanitizeText(surface, part)))
+      .map((part, index) =>
+        index % 2 === 1 ? part : sanitizeMarkdownSegment(part, preserveTrustedHtml),
+      )
       .join("");
+  }
+
+  function sanitizePullRequestBody(body: string): string {
+    const split = splitDescriptionAgentBlock(body);
+    if (split == null) return egress.sanitizeText("postgres_artifact", body);
+    return (
+      egress.sanitizeText("postgres_artifact", split.before) +
+      egressText("github_markdown", split.agentBlock, true) +
+      egress.sanitizeText("postgres_artifact", split.after)
+    );
   }
 
   function threadScope() {
@@ -698,7 +766,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     commentId: number,
     token: string,
     expiresAtTs?: number,
-  ): Promise<void> {
+    options: { readonly requireBot?: boolean; readonly allowMissing?: boolean } = {},
+  ): Promise<boolean> {
+    const requireBot = options.requireBot ?? true;
+    const allowMissing = options.allowMissing ?? false;
     const octokit = installationOctokit(token, expiresAtTs);
     const getComment = octokit.rest.issues.getComment;
     if (typeof getComment === "function") {
@@ -707,6 +778,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         raw = (await getComment({ owner, repo, comment_id: commentId })).data;
       } catch (error) {
         if (httpStatus(error) === 404) {
+          if (allowMissing) return false;
           throw surfaceBindingError("Issue comment does not exist for the bound pull request", {
             commentId,
           });
@@ -724,30 +796,35 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
           commentId,
         });
       }
-      await verifyBotOwnership(raw.user, "Issue comment", { commentId });
-      return;
+      if (requireBot) await verifyBotOwnership(raw.user, "Issue comment", { commentId });
+      return true;
     }
     const listed = await listConversationCommentsForPr(token, owner, repo, prNumber, expiresAtTs);
     const comment = listed.comments.find((entry) => entry.id === commentId);
     if (comment == null) {
+      if (allowMissing) return false;
       throw surfaceBindingError("Issue comment does not belong to the bound pull request", {
         commentId,
       });
     }
-    const expectedBotId = await ensureBotUserId();
+    const expectedBotId = requireBot ? await ensureBotUserId() : undefined;
     if (expectedBotId != null && (botLogin == null || comment.authorLogin !== botLogin)) {
       throw surfaceBindingError("Issue comment is not owned by the GitHub App bot", {
         commentId,
         expectedBotLogin: botLogin ?? null,
       });
     }
+    return true;
   }
 
   async function verifyReviewCommentOwnership(
     commentId: number,
     token: string,
     expiresAtTs?: number,
-  ): Promise<void> {
+    options: { readonly requireBot?: boolean; readonly allowMissing?: boolean } = {},
+  ): Promise<boolean> {
+    const requireBot = options.requireBot ?? true;
+    const allowMissing = options.allowMissing ?? false;
     const octokit = installationOctokit(token, expiresAtTs);
     const getReviewComment = octokit.rest.pulls.getReviewComment;
     if (typeof getReviewComment === "function") {
@@ -756,6 +833,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         raw = (await getReviewComment({ owner, repo, comment_id: commentId })).data;
       } catch (error) {
         if (httpStatus(error) === 404) {
+          if (allowMissing) return false;
           throw surfaceBindingError("Review comment does not exist for the bound pull request", {
             commentId,
           });
@@ -777,17 +855,18 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
           commentId,
         });
       }
-      await verifyBotOwnership(raw.user, "Review comment", { commentId });
-      return;
+      if (requireBot) await verifyBotOwnership(raw.user, "Review comment", { commentId });
+      return true;
     }
     const listed = await listReviewCommentsForPr(token, owner, repo, prNumber, expiresAtTs);
     const comment = listed.comments.find((entry) => entry.id === commentId);
     if (comment == null) {
+      if (allowMissing) return false;
       throw surfaceBindingError("Review comment does not belong to the bound pull request", {
         commentId,
       });
     }
-    const expectedBotId = await ensureBotUserId();
+    const expectedBotId = requireBot ? await ensureBotUserId() : undefined;
     if (expectedBotId != null) {
       if (comment.userId != null) {
         if (comment.userId !== expectedBotId) {
@@ -804,6 +883,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         });
       }
     }
+    return true;
   }
 
   async function verifyReviewOwnership(
@@ -865,12 +945,24 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     }
   }
 
-  async function verifyCheckRunHead(
-    checkRunId: number,
+  async function verifyCommitBelongsToPr(
+    headSha: string,
     token: string,
     expiresAtTs?: number,
   ): Promise<void> {
     const head = await getPullRequestHead(token, owner, repo, prNumber, expiresAtTs);
+    if (head.headSha === headSha) return;
+    const pulls = await listPullsForHead(token, owner, repo, headSha, expiresAtTs);
+    if (pulls.some((pull) => pull.number === prNumber)) return;
+    throw surfaceHeadBindingError(owner, repo, prNumber, head.headSha, headSha);
+  }
+
+  async function verifyCheckRunHead(
+    checkRunId: number,
+    token: string,
+    expiresAtTs?: number,
+    recordedHeadSha?: string,
+  ): Promise<void> {
     const octokit = installationOctokit(token, expiresAtTs);
     const getCheckRun = octokit.rest.checks.get;
     if (typeof getCheckRun !== "function") {
@@ -890,9 +982,17 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     if (!isRecord(raw) || typeof raw.head_sha !== "string") {
       throw surfaceBindingError("GitHub returned malformed check-run data", { checkRunId });
     }
-    if (raw.head_sha !== head.headSha) {
-      throw surfaceHeadBindingError(owner, repo, prNumber, head.headSha, raw.head_sha);
+    if (recordedHeadSha != null && raw.head_sha !== recordedHeadSha) {
+      throw surfaceHeadBindingError(owner, repo, prNumber, recordedHeadSha, raw.head_sha);
     }
+    const associated = Array.isArray(raw.pull_requests) ? raw.pull_requests : undefined;
+    if (associated != null && associated.length > 0) {
+      if (!associated.some((entry) => isRecord(entry) && entry.number === prNumber)) {
+        throw surfaceBindingError("Check run belongs to a different pull request", { checkRunId });
+      }
+      return;
+    }
+    await verifyCommitBelongsToPr(raw.head_sha, token, expiresAtTs);
   }
 
   async function verifyThreadOwnership(
@@ -967,9 +1067,13 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
             });
           }
         } else if (target.kind === "issueComment") {
-          await verifyIssueCommentOwnership(target.commentId, token, expiresAtTs);
+          await verifyIssueCommentOwnership(target.commentId, token, expiresAtTs, {
+            requireBot: false,
+          });
         } else {
-          await verifyReviewCommentOwnership(target.commentId, token, expiresAtTs);
+          await verifyReviewCommentOwnership(target.commentId, token, expiresAtTs, {
+            requireBot: false,
+          });
         }
       }
       await reactOnAckTargets(
@@ -1053,7 +1157,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         owner,
         repo,
         prNumber,
-        egressText("github_markdown", body),
+        egressText("github_markdown", body, true),
         sentinel,
         mappedKnown,
         expiresAtTs,
@@ -1069,7 +1173,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         owner,
         repo,
         commentId,
-        egressText("github_markdown", body),
+        egressText("github_markdown", body, true),
         expiresAtTs,
       );
     },
@@ -1086,7 +1190,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async setReviewCommitStatus(headSha, status) {
       const { token, expiresAtTs } = await ensureAuth();
-      await verifyHeadMatches(headSha, token, expiresAtTs);
+      await verifyCommitBelongsToPr(headSha, token, expiresAtTs);
       await setReviewCommitStatus(
         token,
         owner,
@@ -1108,12 +1212,12 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         repo,
         prNumber,
         {
-          body: egressText("github_markdown", review.body),
+          body: egressText("github_markdown", review.body, true),
           event: review.event,
           comments: review.comments
             ? review.comments.map((comment) => ({
                 ...comment,
-                body: egressText("github_markdown", comment.body),
+                body: egressText("github_markdown", comment.body, true),
               }))
             : undefined,
           commitId: review.commitId,
@@ -1150,7 +1254,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
       if (params.capabilities?.access("contentsWrite") !== "available") {
         throw new AppError({
           domain: "github",
-          kind: "essential_access_denied",
+          kind: "review_thread_resolution_denied",
           message: "GitHub installation cannot resolve review threads",
           context: { operation: "contentsWrite" },
         });
@@ -1184,7 +1288,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
       if (params.capabilities?.access("contentsWrite") !== "available") {
         throw new AppError({
           domain: "github",
-          kind: "essential_access_denied",
+          kind: "review_thread_resolution_denied",
           message: "GitHub installation cannot resolve review threads",
           context: { operation: "contentsWrite" },
         });
@@ -1270,7 +1374,14 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async finishReviewCheck(outcome: ReviewCheckOutcome) {
       const { token, expiresAtTs } = await ensureAuth();
-      await verifyCheckRunHead(outcome.checkRunId, token, expiresAtTs);
+      const recordedHeadSha = (outcome as ReviewCheckOutcome & { readonly headSha?: unknown })
+        .headSha;
+      await verifyCheckRunHead(
+        outcome.checkRunId,
+        token,
+        expiresAtTs,
+        typeof recordedHeadSha === "string" ? recordedHeadSha : undefined,
+      );
       const name = outcome.name ?? REVIEW_CHECK_RUN_NAME;
       await updateReviewCheckRun(
         token,
@@ -1350,7 +1461,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
 
     async editReviewComment(commentId, body) {
       const { token, expiresAtTs } = await ensureAuth();
-      await verifyReviewCommentOwnership(commentId, token, expiresAtTs);
+      const exists = await verifyReviewCommentOwnership(commentId, token, expiresAtTs, {
+        allowMissing: true,
+      });
+      if (!exists) return false;
       const octokit = installationOctokit(token, expiresAtTs);
       try {
         await octokit.rest.pulls.updateReviewComment({
@@ -1373,8 +1487,8 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         owner,
         repo,
         pull_number: prNumber,
-        title: egressText("github_title", update.title),
-        body: egressText("github_markdown", update.body),
+        title: egress.sanitizeText("postgres_artifact", update.title),
+        body: sanitizePullRequestBody(update.body),
       });
       return { prNumber };
     },
@@ -1419,13 +1533,16 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     operation: InstallationOperation,
     original: (...args: Args) => Promise<Result>,
     mutation = false,
+    denialKind:
+      | "essential_access_denied"
+      | "review_thread_resolution_denied" = "essential_access_denied",
   ): (...args: Args) => Promise<Result> {
     return async (...args) => {
       if (policy == null) {
         if (mutation) {
           throw new AppError({
             domain: "github",
-            kind: "essential_access_denied",
+            kind: denialKind,
             message: "GitHub capability policy is required for PR surface mutations",
             context: { operation },
           });
@@ -1433,7 +1550,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
       } else if (policy.access(operation) === "denied") {
         throw new AppError({
           domain: "github",
-          kind: "essential_access_denied",
+          kind: denialKind,
           message: "GitHub installation operation is unavailable",
           context: { operation },
         });
@@ -1445,7 +1562,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         await policy?.deny(operation);
         throw new AppError({
           domain: "github",
-          kind: "essential_access_denied",
+          kind: denialKind,
           message: "GitHub denied installation operation",
           context: { operation },
           cause: error,
@@ -1495,11 +1612,13 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
       "contentsWrite",
       surface.resolveInlineReviewThread.bind(surface),
       true,
+      "review_thread_resolution_denied",
     ),
     unresolveInlineReviewThread: guard(
       "contentsWrite",
       surface.unresolveInlineReviewThread.bind(surface),
       true,
+      "review_thread_resolution_denied",
     ),
     listChangedFiles: guard("pullRequestsRead", surface.listChangedFiles.bind(surface)),
     listCommitCompareFiles: guard("contentsRead", surface.listCommitCompareFiles.bind(surface)),

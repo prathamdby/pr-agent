@@ -82,7 +82,11 @@ import {
 } from "../settings/index.ts";
 import { isRecord } from "../util/typeGuards.ts";
 import { buildFindingView, findingCheck } from "./findingLifecycle.ts";
-import { loadFindingInventoryOrUnavailable, type FindingInventory } from "./findingMarker.ts";
+import {
+  bindSurfaceBotUserId,
+  loadFindingInventoryOrUnavailable,
+  type FindingInventory,
+} from "./findingMarker.ts";
 import { runOrchestratedPrReview } from "./orchestrator/orchestratorRun.ts";
 import {
   ledgerFindings,
@@ -167,7 +171,7 @@ type ReviewWorkCtx = {
   readonly leaseEpoch: number | null;
   readonly commitStatusEnabled: boolean;
   readonly profile: ReviewProfileSession;
-  readonly getBotIdentity: () => Promise<BotIdentity>;
+  readonly botUserId: number;
   readonly createSession: typeof createFeaturePiSession;
 };
 
@@ -334,6 +338,7 @@ async function runLightweightCompletionOrSkip(ctx: ReviewWorkCtx): Promise<Light
     leaseEpoch: ctx.leaseEpoch,
     boss: ctx.boss,
     checkFailSeverity: ctx.cfg.review.checkFailSeverity,
+    botUserId: ctx.botUserId,
   });
   if (!lightweightResult.handled) return { done: false, prefetchedPrFiles };
   logInfo("review_lightweight_completion", {
@@ -379,12 +384,11 @@ async function fetchPriorInlineFeedback(ctx: ReviewWorkCtx): Promise<SettledPrio
     });
   };
   try {
-    const bot = await ctx.getBotIdentity();
     return {
       ok: true,
       value: await fetchPriorInlineFeedbackBlockForReview({
         prSurface: ctx.prSurface,
-        botUserId: bot.userId,
+        botUserId: ctx.botUserId,
         reviewLens: ctx.reviewLens,
         maintainerDecisionAssociations: ctx.cfg.associations.maintainerDecision,
         onPriorFeedbackError: onError,
@@ -992,6 +996,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
               signal: ctx.env.signal,
               escalation: ctx.env.escalation,
               createSession: ctx.createSession,
+              botUserId: ctx.botUserId,
             });
 
             if (result.stopReason === "host_abort" && !result.published) {
@@ -1021,6 +1026,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
                   (await loadFindingInventoryOrUnavailable(ctx.prSurface, {
                     renames: new Map(),
                     deletedPaths: new Set(),
+                    botUserId: ctx.botUserId,
                   }));
                 await publishReviewRunFailureNotice({
                   cfg: ctx.cfg,
@@ -1131,6 +1137,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
       const findingInventory = await loadFindingInventoryOrUnavailable(ctx.prSurface, {
         renames: new Map(saved.renames ?? []),
         deletedPaths: new Set(saved.deletedPaths ?? []),
+        botUserId: ctx.botUserId,
       });
       const publishSession = createReviewPublishSession({
         cfg: ctx.cfg,
@@ -1144,6 +1151,7 @@ async function runClaimedReview(ctx: ReviewWorkCtx): Promise<DurableExecutionRes
         prSurface: ctx.prSurface,
         findingInventory,
         mode: ctx.reviewLens,
+        botUserId: ctx.botUserId,
         shouldLinkToSummary: publishContext.shouldLinkToSummary,
         progressCommentIdHint: publishContext.progressCommentGithubId,
         recordPublishStep,
@@ -1404,6 +1412,21 @@ export async function runReviewForWorkItem(
     payload,
     getClaim: () => env.claim,
   });
+  let botUserId: number;
+  try {
+    const bot = await deps.getBotIdentity();
+    bindSurfaceBotUserId(env.prSurface, bot.userId);
+    botUserId = bot.userId;
+  } catch (error) {
+    logWarn("prior_inline_feedback_fetch_failed", {
+      owner: item.owner,
+      repo: item.repo,
+      pr: item.prNumber,
+      reviewLens,
+      message: errorMessage(error),
+    });
+    throw error;
+  }
   const result = await runClaimedReview({
     cfg,
     pool,
@@ -1417,7 +1440,7 @@ export async function runReviewForWorkItem(
     leaseEpoch: env.leaseEpoch,
     commitStatusEnabled: cfg.features.commitStatus,
     profile,
-    getBotIdentity: deps.getBotIdentity,
+    botUserId,
     createSession: deps.createSession,
   });
   const completion = profile.capture();

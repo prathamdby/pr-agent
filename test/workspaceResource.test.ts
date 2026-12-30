@@ -12,9 +12,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { GIT_TOKEN_FILE_NAME } from "../src/prWorkspace/workspaceResource.ts";
 import {
   allocateWorkspaceResource,
+  isWorkspaceAllocationPrefix,
+  LEGACY_TRIAGE_WORKSPACE_ROOT_PREFIX,
   makeDirectoriesWritable,
   READONLY_WORKSPACE_ROOT_PREFIX,
   sweepStaleOwnedWorkspaces,
@@ -37,7 +38,7 @@ describe("WorkspaceResource", () => {
     );
   });
 
-  it("releases root and credential files after injected credential-setup failure", async () => {
+  it("releases root after injected credential-setup failure", async () => {
     const dirsBefore = new Set(await workspaceDirs(READONLY_WORKSPACE_ROOT_PREFIX));
     let leakedRoot: string | undefined;
 
@@ -45,9 +46,8 @@ describe("WorkspaceResource", () => {
       allocateWorkspaceResource({
         prefix: READONLY_WORKSPACE_ROOT_PREFIX,
         installationToken: "ghs_INJECTED_CREDENTIAL_FAILURE_TOKEN",
-        createCredentials: async (rootDir, token) => {
+        createCredentials: async (rootDir) => {
           leakedRoot = rootDir;
-          await writeFile(join(rootDir, GIT_TOKEN_FILE_NAME), token, { mode: 0o600 });
           throw new Error("injected credential setup failure");
         },
       }),
@@ -55,9 +55,6 @@ describe("WorkspaceResource", () => {
 
     expect(leakedRoot).toEqual(expect.stringContaining(READONLY_WORKSPACE_ROOT_PREFIX));
     await expect(stat(leakedRoot as string)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(stat(join(leakedRoot as string, GIT_TOKEN_FILE_NAME))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
     const dirsAfter = await workspaceDirs(READONLY_WORKSPACE_ROOT_PREFIX);
     expect(dirsAfter.every((name) => dirsBefore.has(name))).toBe(true);
   });
@@ -156,6 +153,27 @@ describe("WorkspaceResource", () => {
       await sweepStaleOwnedWorkspaces({
         nowMs: Date.now(),
         isPidAlive: () => false,
+      });
+      await expect(stat(rootDir)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(rootDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it("stale sweep removes legacy triage roots while new allocations reject that prefix", async () => {
+    expect(isWorkspaceAllocationPrefix(READONLY_WORKSPACE_ROOT_PREFIX)).toBe(true);
+    expect(isWorkspaceAllocationPrefix(LEGACY_TRIAGE_WORKSPACE_ROOT_PREFIX)).toBe(false);
+
+    const rootDir = await mkdtemp(join(tmpdir(), LEGACY_TRIAGE_WORKSPACE_ROOT_PREFIX));
+    try {
+      await mkdir(join(rootDir, "checkout"), { recursive: true });
+      await writeFile(join(rootDir, "checkout", "token"), "legacy");
+      const stale = new Date(Date.now() - 4 * STALE_AGE_MS);
+      await utimes(rootDir, stale, stale);
+
+      await sweepStaleOwnedWorkspaces({
+        nowMs: Date.now(),
+        isPidAlive: () => true,
       });
       await expect(stat(rootDir)).rejects.toMatchObject({ code: "ENOENT" });
     } finally {

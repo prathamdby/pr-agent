@@ -9,6 +9,7 @@ import {
   compileJsonSchemaToValibot,
   createCodemodeAgentTool,
   createCodemodeWorkerPool,
+  resolveCodemodeTenantKey,
   validateCodemodeToolInput,
 } from "../src/agent/runtime/codemode.ts";
 import {
@@ -871,6 +872,55 @@ describe("codemode host security hardening", () => {
     } finally {
       await handle.closeActive();
     }
+  });
+
+  it("uses installation tenant keys so two installations each get two workers within the global limit", async () => {
+    const pool = createCodemodeWorkerPool({
+      maxWorkers: 4,
+      maxWorkersPerTenant: 2,
+      waitTimeoutMs: 5_000,
+    });
+    const installationA = "installation:101";
+    const installationB = "installation:202";
+
+    const a1 = await pool.acquire(installationA);
+    const a2 = await pool.acquire(installationA);
+    const b1 = await pool.acquire(installationB);
+    const b2 = await pool.acquire(installationB);
+    expect(pool.snapshot()).toEqual({
+      activeTotal: 4,
+      activeByTenant: { [installationA]: 2, [installationB]: 2 },
+      queuedTotal: 0,
+    });
+
+    const a3Pending = pool.acquire(installationA);
+    expect(pool.snapshot().queuedTotal).toBe(1);
+    a1.release();
+    const a3 = await a3Pending;
+    expect(pool.snapshot()).toEqual({
+      activeTotal: 4,
+      activeByTenant: { [installationA]: 2, [installationB]: 2 },
+      queuedTotal: 0,
+    });
+
+    a2.release();
+    a3.release();
+    b1.release();
+    b2.release();
+  });
+
+  it("avoids the shared default tenant when a codemode handle has no tenant key", () => {
+    const customPool = createCodemodeWorkerPool({
+      maxWorkers: 4,
+      maxWorkersPerTenant: 2,
+      waitTimeoutMs: 5_000,
+    });
+    const sharedKey = resolveCodemodeTenantKey({});
+    expect(sharedKey).toMatch(/^session:/);
+    expect(sharedKey).not.toBe("default");
+    expect(resolveCodemodeTenantKey({ workerPool: customPool })).toBe("default");
+    expect(resolveCodemodeTenantKey({ workerPool: customPool, tenantKey: 101 })).toBe("101");
+    expect(resolveCodemodeTenantKey({ tenantKey: "installation:101" })).toBe("installation:101");
   });
 
   it("enforces per-tenant concurrency caps and round-robin fairness so one tenant cannot starve another", async () => {

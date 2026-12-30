@@ -181,10 +181,10 @@ describe("loadConfig validation", () => {
     expect([...cfg.associations.slashAllowed]).toEqual(["OWNER", "COLLABORATOR"]);
   });
 
-  it("allows slash command association opt-out with star", async () => {
-    const cfg = await load({ SLASH_ALLOWED_ASSOCIATIONS: "*" });
-
-    expect([...cfg.associations.slashAllowed]).toEqual(["*"]);
+  it("rejects slash command association wildcard", async () => {
+    await expect(load({ SLASH_ALLOWED_ASSOCIATIONS: "*" })).rejects.toMatchObject({
+      code: "config.invalid_enum",
+    });
   });
 
   it("rejects unknown slash command author associations", async () => {

@@ -211,6 +211,7 @@ export const SURFACE_SCOPED_PERMISSIONS: ScopedPermissionMap = {
   checks: "write",
   statuses: "write",
   actions: "read",
+  metadata: "read",
 };
 
 const surfacePermissionOrder = Object.keys(SURFACE_SCOPED_PERMISSIONS);
@@ -232,18 +233,33 @@ export function surfacePermissionsForAvailability(
   availability: Partial<Record<InstallationOperation, CapabilityAvailability>>,
 ): ScopedPermissionMap {
   const requested: Record<string, "read" | "write"> = {};
-  for (const operation of installationOperations) {
-    if (availability[operation] !== "available") continue;
-    const [primary] = permissionAlternatives[operation];
-    if (primary == null) continue;
-    const [permission, required] = primary;
-    if (!Object.hasOwn(SURFACE_SCOPED_PERMISSIONS, permission)) continue;
+  const request = (permission: string, grant: "read" | "write") => {
+    if (!Object.hasOwn(SURFACE_SCOPED_PERMISSIONS, permission)) return;
     const target = SURFACE_SCOPED_PERMISSIONS[permission];
-    const grant = target === "read" ? "read" : required;
-    if (grant === "write" || requested[permission] === undefined) {
-      requested[permission] = grant;
-    }
+    const clamped = target === "read" ? "read" : grant;
+    if (requested[permission] !== "write") requested[permission] = clamped;
+  };
+  const available = (operation: InstallationOperation) => availability[operation] === "available";
+  if (available("reviewWrite")) request("pull_requests", "write");
+  else if (available("pullRequestsRead")) request("pull_requests", "read");
+  if (available("contentsWrite")) request("contents", "write");
+  else if (available("contentsRead")) request("contents", "read");
+  if (available("checksWrite")) request("checks", "write");
+  else if (available("checksRead")) request("checks", "read");
+  if (available("statusesWrite")) request("statuses", "write");
+  else if (available("statusesRead")) request("statuses", "read");
+  if (available("actionsRead")) request("actions", "read");
+  const pullRequestsWrite = requested.pull_requests === "write";
+  if (
+    !pullRequestsWrite &&
+    (available("commentsWrite") || available("labelsWrite") || available("reactionsWrite"))
+  ) {
+    request("issues", "write");
   }
+  if (!pullRequestsWrite && available("labelsRead") && requested.pull_requests === undefined) {
+    request("issues", "read");
+  }
+  if (Object.keys(requested).length > 0) request("metadata", "read");
   return requested;
 }
 

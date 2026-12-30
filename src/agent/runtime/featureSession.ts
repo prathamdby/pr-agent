@@ -102,6 +102,7 @@ export async function createFeaturePiSession(params: {
   const session = await createSession({
     role: params.role,
     traceWorkItemId: params.sessionContext?.workItemId,
+    ...(params.sessionContext ? { installationId: params.sessionContext.installationId } : {}),
     traceRole: params.traceRole,
     ...(params.specialistId ? { specialistId: params.specialistId } : {}),
     primary,

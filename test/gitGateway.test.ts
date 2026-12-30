@@ -1,5 +1,5 @@
 import { ChildProcess, execFile, spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance as perfHooksPerformance } from "node:perf_hooks";
@@ -11,6 +11,7 @@ import {
   buildHardenedGitEnv,
   clearGitGatewayCachesForTest,
   createGitGateway,
+  execHardenedGitProcess,
   INHERITED_GIT_ENV_ALLOWLIST,
   parseGitSandboxMode,
   PINNED_GIT_CONFIG_ENTRIES,
@@ -122,6 +123,23 @@ describe("GitGateway", () => {
     expect(env.CUSTOM_SAFE_FLAG).toBe("ok");
   });
 
+  it("passes in-memory HTTP Basic auth scoped to the remote origin without askpass env", () => {
+    const token = "ghs_gateway_secret_token";
+    const env = buildHardenedGitEnv({
+      baseEnv: { PATH: "/usr/bin:/bin" },
+      noLazyFetch: false,
+      httpAuth: { remoteUrl: "https://github.com/owner/repo.git", token },
+    });
+    expect(env.GIT_CONFIG_COUNT).toBe("1");
+    expect(env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
+    expect(env.GIT_CONFIG_VALUE_0).toBe(
+      `Authorization: Basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`,
+    );
+    expect(env.GIT_ASKPASS).toBeUndefined();
+    expect(env.GIT_TOKEN_FILE).toBeUndefined();
+    expect(env.GIT_CONFIG_VALUE_0).not.toContain(token);
+  });
+
   it("resolves an absolute git binary path", () => {
     const bin = resolveAbsoluteGitBinary(process.env.PATH);
     expect(bin.startsWith("/")).toBe(true);
@@ -155,6 +173,12 @@ describe("GitGateway", () => {
       ["-c", "core.fsmonitor=true", "status"],
       ["--exec-path=/tmp", "status"],
       ["diff", "--output=/tmp/out", "HEAD"],
+      ["grep", "--open-files-in-pager=sh", "-e", "hello"],
+      ["grep", "--open-files-in-pager", "sh", "-e", "hello"],
+      ["grep", "-O", "-e", "hello"],
+      ["grep", "-Osh", "-e", "hello"],
+      ["diff", "--ext-diff", "HEAD"],
+      ["show", "--textconv", "HEAD"],
     ]) {
       await expect(gateway.exec({ cwd: repo, args: disallowed })).rejects.toMatchObject({
         code: "pr_workspace.git_failed",
@@ -219,6 +243,39 @@ describe("GitGateway", () => {
     const autoResult = await autoGateway.exec({ cwd: repo, args: ["rev-parse", "HEAD"] });
     expect(autoResult.exitCode).toBe(0);
     expect(autoResult.sandboxed).toBe(false);
+  });
+
+  it("emits an --exec grant before read-only paths for explicit executables", async () => {
+    const work = await tempDir("git-gw-exec-grant-");
+    const repo = join(work, "repo");
+    const helper = join(work, "fake-landlock-helper");
+    const executable = join(work, "git-auth-helper");
+    const log = join(work, "helper.log");
+    await initFixtureRepo(repo);
+    await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(helper, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexit 0\n`, {
+      mode: 0o755,
+    });
+
+    const outcome = await execHardenedGitProcess({
+      args: ["version"],
+      cwd: repo,
+      baseEnv: process.env,
+      noLazyFetch: true,
+      timeoutMs: 5_000,
+      maxBufferBytes: 4_096,
+      sandboxMode: "strict",
+      landlockHelperPath: helper,
+      gitBinary: resolveAbsoluteGitBinary(process.env.PATH),
+      execPaths: [executable],
+      readOnlyPaths: [executable],
+    });
+
+    expect(outcome.sandboxed).toBe(true);
+    expect(outcome.result.exitCode).toBe(0);
+    const invocation = (await readFile(log, "utf8")).trim().split("\n").at(-1) ?? "";
+    expect(invocation).toContain(`--exec ${executable}`);
+    expect(invocation).not.toContain(`--ro ${executable}`);
   });
 
   it("runs git inside compiled Landlock + seccomp helper in strict mode without /proc", async () => {

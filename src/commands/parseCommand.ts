@@ -57,12 +57,43 @@ function stripFencedCodeBlocks(body: string): string {
   return stripped.join("\n");
 }
 
+function startsBlockConstruct(line: string): boolean {
+  if (/^ {0,3}#{1,6}(?:\s|$)/.test(line)) return true;
+  if (/^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:\s|$)/.test(line)) return true;
+  if (/^ {0,3}(?:`{3,}|~{3,})/.test(line)) return true;
+  if (/^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(line)) return true;
+  if (/^ {0,3}=+\s*$/.test(line)) return true;
+  if (/^ {0,3}<[A-Za-z/!?]/.test(line)) return true;
+  return false;
+}
+
+function maskBlockquotes(body: string): string {
+  const lines = body.split("\n");
+  const masked: string[] = [];
+  let inBlockquote = false;
+  for (const line of lines) {
+    if (/^ {0,3}>/.test(line)) {
+      inBlockquote = true;
+      masked.push(blankPreservingNewlines(line));
+      continue;
+    }
+    if (inBlockquote) {
+      if (/^\s*$/.test(line) || startsBlockConstruct(line)) {
+        inBlockquote = false;
+        masked.push(line);
+        continue;
+      }
+      masked.push(blankPreservingNewlines(line));
+      continue;
+    }
+    masked.push(line);
+  }
+  return masked.join("\n");
+}
+
 export function stripMarkdownForCommands(body: string): string {
   let text = body.replace(/<!--[\s\S]*?-->/g, blankPreservingNewlines);
-  text = text
-    .split("\n")
-    .map((line) => (/^\s*>/.test(line) ? blankPreservingNewlines(line) : line))
-    .join("\n");
+  text = maskBlockquotes(text);
   text = stripFencedCodeBlocks(text);
   return text.replace(/(`+)([\s\S]*?)\1/g, blankPreservingNewlines);
 }

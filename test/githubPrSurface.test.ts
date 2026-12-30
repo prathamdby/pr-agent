@@ -209,6 +209,74 @@ describe("PrSurface acknowledgement reactions", () => {
     );
   });
 
+  it("accepts human-authored comments on the bound pull request for acknowledgement reactions", async () => {
+    mocks.getComment.mockResolvedValue({
+      data: {
+        id: 55,
+        issue_url: "https://api.github.com/repos/o/r/issues/7",
+        user: { id: 1234 },
+      },
+    });
+    mocks.getReviewComment.mockResolvedValue({
+      data: {
+        id: 66,
+        pull_request_url: "https://api.github.com/repos/o/r/pulls/7",
+        user: { id: 1234 },
+      },
+    });
+    mocks.listForIssueComment.mockResolvedValue({ data: [] });
+    mocks.createForIssueComment.mockResolvedValue({});
+    mocks.listForPullRequestReviewComment.mockResolvedValue({ data: [] });
+    mocks.createForPullRequestReviewComment.mockResolvedValue({});
+
+    await prSurface().setAcknowledgementReaction(
+      [
+        { kind: "issueComment", commentId: 55 },
+        { kind: "reviewComment", commentId: 66 },
+      ],
+      GITHUB_REACTION_PLUS_ONE,
+    );
+
+    expect(mocks.createForIssueComment).toHaveBeenCalledWith(
+      expect.objectContaining({ comment_id: 55, content: GITHUB_REACTION_PLUS_ONE }),
+    );
+    expect(mocks.createForPullRequestReviewComment).toHaveBeenCalledWith(
+      expect.objectContaining({ comment_id: 66, content: GITHUB_REACTION_PLUS_ONE }),
+    );
+  });
+
+  it("rejects acknowledgement reactions for comments on another pull request", async () => {
+    mocks.getComment.mockResolvedValueOnce({
+      data: {
+        id: 55,
+        issue_url: "https://api.github.com/repos/o/r/issues/8",
+        user: { id: 1234 },
+      },
+    });
+    await expect(
+      prSurface().setAcknowledgementReaction(
+        [{ kind: "issueComment", commentId: 55 }],
+        GITHUB_REACTION_PLUS_ONE,
+      ),
+    ).rejects.toThrow(/bound pull request/i);
+    expect(mocks.createForIssueComment).not.toHaveBeenCalled();
+
+    mocks.getReviewComment.mockResolvedValueOnce({
+      data: {
+        id: 66,
+        pull_request_url: "https://api.github.com/repos/o/r/pulls/8",
+        user: { id: 1234 },
+      },
+    });
+    await expect(
+      prSurface().setAcknowledgementReaction(
+        [{ kind: "reviewComment", commentId: 66 }],
+        GITHUB_REACTION_PLUS_ONE,
+      ),
+    ).rejects.toThrow(/bound pull request/i);
+    expect(mocks.createForPullRequestReviewComment).not.toHaveBeenCalled();
+  });
+
   it("replaces eyes with plus-one atomically for the bot", async () => {
     mocks.listForIssue.mockResolvedValue({
       data: [
