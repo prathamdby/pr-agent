@@ -2,7 +2,7 @@ import { AppError } from "../../errors/appError.ts";
 import type { ReplyTarget } from "../../agentWork/types.ts";
 import { operationIntentMarker } from "../../agentWork/publishOnce.ts";
 import { findCommentIdByMarker, type PrSurface } from "../../github/prSurface.ts";
-import { redactOutboundSecrets } from "../../security/redact.ts";
+import { egressGateway } from "../../security/egressGateway.ts";
 import {
   ASK_TRUNCATED_NOTICE,
   BOT_META_PATTERNS,
@@ -86,9 +86,7 @@ export function redactPorcelainBlame(text: string): string {
 }
 
 export function sanitizeAskAnswerText(text: string): string {
-  let out = redactOutboundSecrets(text.trim()).replace(/\n\//g, "\n /").replace(/\r\//g, "\r /");
-  if (out.startsWith("/")) out = ` ${out}`;
-  return out;
+  return egressGateway.sanitizeText("github_markdown", text.trim());
 }
 
 export function formatAskReply(params: {
@@ -100,7 +98,7 @@ export function formatAskReply(params: {
   const sanitized = sanitizeAskAnswerText(params.answer);
   const answer = params.truncated ? `${sanitized}\n\n${ASK_TRUNCATED_NOTICE}` : sanitized;
   if (params.replyTarget.kind === "inlineReviewThread") return answer;
-  const question = redactOutboundSecrets(params.question.trim());
+  const question = egressGateway.sanitizeText("github_markdown", params.question.trim());
   return [`**Question:** ${question}`, "", "**Answer:**", "", answer].join("\n");
 }
 
@@ -130,10 +128,10 @@ export function askReplyBodyMatchesQuestion(
   replyTarget: ReplyTarget,
 ): boolean {
   if (replyTarget.kind === "inlineReviewThread") return false;
-  const redactedQuestion = redactOutboundSecrets(question.trim());
+  const sanitizedQuestion = egressGateway.sanitizeText("github_markdown", question.trim());
   return Boolean(
-    redactedQuestion &&
-    body.includes(`**Question:** ${redactedQuestion}`) &&
+    sanitizedQuestion &&
+    body.includes(`**Question:** ${sanitizedQuestion}`) &&
     body.includes("**Answer:**"),
   );
 }

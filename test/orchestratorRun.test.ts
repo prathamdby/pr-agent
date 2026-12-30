@@ -2079,7 +2079,7 @@ describe("runOrchestratedPrReview", () => {
       const coverageAt = message.indexOf("Checkout coverage:");
       const policyAt = message.indexOf("Trusted context (repo policy):");
       const antiAt = message.indexOf(FINDING_ANTI_SUPPRESSION);
-      const proposedAt = message.indexOf("<proposed_policy_change");
+      const proposedAt = message.search(/<untrusted_[0-9a-f]{32} source="proposed_policy_change">/);
       expect(coverageAt).toBeGreaterThan(message.indexOf("untrusted_evidence"));
       expect(policyAt).toBeGreaterThan(coverageAt);
       expect(antiAt).toBeGreaterThan(policyAt);

@@ -989,7 +989,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     },
 
     async findProgressComment(sentinel) {
-      const { token, expiresAtTs } = await ensureAuth();
+      const [{ token, expiresAtTs }, resolvedBotUserId] = await Promise.all([
+        ensureAuth(),
+        ensureBotUserId(),
+      ]);
       const found = await findIssueCommentBySentinel(
         token,
         owner,
@@ -997,12 +1000,16 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         prNumber,
         sentinel,
         expiresAtTs,
+        resolvedBotUserId,
       );
       return found ? { id: found.id, url: found.url, body: found.body } : null;
     },
 
     async resolveProgressComment(sentinel, hintCommentId) {
-      const { token, expiresAtTs } = await ensureAuth();
+      const [{ token, expiresAtTs }, resolvedBotUserId] = await Promise.all([
+        ensureAuth(),
+        ensureBotUserId(),
+      ]);
       const resolved = await resolveVerifiedSummaryCommentRef(
         token,
         owner,
@@ -1011,6 +1018,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         sentinel,
         hintCommentId,
         expiresAtTs,
+        resolvedBotUserId,
       );
       if (!resolved) return null;
       const { source: _source, ...ref } = resolved;
@@ -1018,7 +1026,10 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
     },
 
     async upsertProgressComment(body, sentinel, knownExisting) {
-      const { token, expiresAtTs } = await ensureAuth();
+      const [{ token, expiresAtTs }, resolvedBotUserId] = await Promise.all([
+        ensureAuth(),
+        ensureBotUserId(),
+      ]);
       if (knownExisting != null) {
         await verifyIssueCommentOwnership(knownExisting.id, token, expiresAtTs);
       }
@@ -1033,6 +1044,7 @@ export function createPrSurfaceImpl(params: CreatePrSurfaceParams): PrSurface {
         sentinel,
         mappedKnown,
         expiresAtTs,
+        resolvedBotUserId,
       );
     },
 

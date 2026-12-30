@@ -816,7 +816,7 @@ describe("renderReviewSummaryComment", () => {
     expect(body).toContain(REVIEW_SUMMARY_COMPACTION_NOTE);
     const fixAll = body.indexOf(`<summary>${AGENT_FIX_PROMPT_ACCORDION_SUMMARY}</summary>`);
     expect(fixAll).toBeGreaterThan(-1);
-    expect(body.indexOf('<ci_summary untrusted="true">', fixAll)).toBeGreaterThan(fixAll);
+    expect(body.slice(fixAll)).toMatch(/<untrusted_[0-9a-f]{32} source="ci_summary">/);
     expect(body.indexOf("❌ CI failing — lint", fixAll)).toBeGreaterThan(fixAll);
   });
 
@@ -1598,12 +1598,12 @@ describe("renderAgentFixPrompt", () => {
 
     expect(prompt).toContain("Fix src/a.ts line 1.");
     expect(prompt.indexOf("Findings:")).toBeLessThan(
-      prompt.indexOf('<ci_summary untrusted="true">'),
+      prompt.search(/<untrusted_[0-9a-f]{32} source="ci_summary">/),
     );
     expect(prompt).toContain("❌ CI failing — lint");
     expect(prompt).toContain("src/foo.ts:12 — Unexpected any");
     expect(prompt).toContain("Fix the reported lint/format findings locally, then re-push.");
-    expect(prompt.endsWith("</ci_summary>")).toBe(true);
+    expect(prompt).toMatch(/<\/untrusted_[0-9a-f]{32}>$/);
   });
 
   it("appends numbered follow-ups after findings and before the CI summary", () => {
@@ -1633,7 +1633,7 @@ describe("renderAgentFixPrompt", () => {
     );
     expect(prompt.indexOf("Fix src/a.ts line 1.")).toBeLessThan(prompt.indexOf("Follow-ups:"));
     expect(prompt.indexOf("Follow-ups:")).toBeLessThan(
-      prompt.indexOf('<ci_summary untrusted="true">'),
+      prompt.search(/<untrusted_[0-9a-f]{32} source="ci_summary">/),
     );
     expect(prompt).not.toContain("Mergeability");
     expect(prompt).not.toContain("Blast Radius");
@@ -1688,7 +1688,7 @@ describe("renderAgentFixPrompt", () => {
 
     expect(prompt).not.toContain(forged);
     expect(prompt).not.toContain("<!-- pr-agent:");
-    expect(prompt.match(/&lt;!-- pr-agent:finding-row/g)).toHaveLength(4);
+    expect(prompt.match(/(?:&amp;lt;|&lt;)!-- pr-agent:finding-row/g)).toHaveLength(4);
     expect(prompt).toContain("@src/a.ts &lt;!-- pr-agent:finding-row");
   });
 
@@ -1751,8 +1751,8 @@ describe("renderAgentFixPrompt", () => {
     );
 
     expect(prompt.indexOf("Findings:")).toBeLessThan(prompt.indexOf("✅ All CI is passing"));
-    expect(prompt).toContain('<ci_summary untrusted="true">');
-    expect(prompt.endsWith("</ci_summary>")).toBe(true);
+    expect(prompt).toMatch(/<untrusted_[0-9a-f]{32} source="ci_summary">/);
+    expect(prompt).toMatch(/<\/untrusted_[0-9a-f]{32}>$/);
   });
 
   it("renders no-CI table and action copy while omitting none from the agent fix prompt", () => {

@@ -5,7 +5,6 @@ import { errorCode, isAppError } from "../errors/appError.ts";
 import { classifyFailure } from "../errors/classifiedFailure.ts";
 import { logWarn } from "../evlog.ts";
 import {
-  TRACE_PRESERVED_KEYS,
   createSecretRedactor,
   sanitizeTelemetryString,
   sanitizeTelemetryValue,
@@ -255,10 +254,15 @@ function metadataOnly(props: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+export type InitTracesOptions = {
+  readonly captureAiContent?: boolean;
+};
+
 function buildProperties(
   exec: ExecutionState,
   draft: TraceDraft,
   redact: (v: unknown) => unknown,
+  captureAiContent: boolean,
 ): Record<string, unknown> {
   const props: Record<string, unknown> = {
     $ai_trace_id: exec.executionId,
@@ -291,14 +295,20 @@ function buildProperties(
     ...(exec.repo != null ? { repo: exec.repo } : {}),
     ...(exec.prNumber != null ? { pr_number: exec.prNumber } : {}),
     ...(exec.headSha != null ? { head_sha: exec.headSha } : {}),
-    ...(draft.input !== undefined ? { $ai_input: redact(draft.input) } : {}),
-    ...(draft.outputChoices !== undefined
+    ...(captureAiContent && draft.input !== undefined ? { $ai_input: redact(draft.input) } : {}),
+    ...(captureAiContent && draft.outputChoices !== undefined
       ? { $ai_output_choices: redact(draft.outputChoices) }
       : {}),
-    ...(draft.tools !== undefined ? { $ai_tools: redact(draft.tools) } : {}),
-    ...(draft.inputState !== undefined ? { $ai_input_state: redact(draft.inputState) } : {}),
-    ...(draft.outputState !== undefined ? { $ai_output_state: redact(draft.outputState) } : {}),
-    ...(draft.hostCalls !== undefined ? { codemode_host_calls: redact(draft.hostCalls) } : {}),
+    ...(captureAiContent && draft.tools !== undefined ? { $ai_tools: redact(draft.tools) } : {}),
+    ...(captureAiContent && draft.inputState !== undefined
+      ? { $ai_input_state: redact(draft.inputState) }
+      : {}),
+    ...(captureAiContent && draft.outputState !== undefined
+      ? { $ai_output_state: redact(draft.outputState) }
+      : {}),
+    ...(captureAiContent && draft.hostCalls !== undefined
+      ? { codemode_host_calls: redact(draft.hostCalls) }
+      : {}),
   };
   const extra = draft.extra == null ? undefined : redact({ ...draft.extra });
   if (isPlainObject(extra)) Object.assign(props, extra);
@@ -429,6 +439,7 @@ function fitProperties(
 
 class TraceRecorder {
   private readonly redactor;
+  private readonly captureAiContent: boolean;
   private capture: AiCapture | undefined;
   private loading: Promise<AiCapture> | undefined;
   private readonly loader: (() => Promise<AiCapture>) | undefined;
@@ -442,8 +453,13 @@ class TraceRecorder {
   private closed = false;
   private readonly timer;
 
-  constructor(cfg: Config, capture: AiCapture | (() => Promise<AiCapture>)) {
+  constructor(
+    cfg: Config,
+    capture: AiCapture | (() => Promise<AiCapture>),
+    options?: InitTracesOptions,
+  ) {
     this.redactor = createSecretRedactor(cfg);
+    this.captureAiContent = options?.captureAiContent === true;
     if (typeof capture === "function") this.loader = capture;
     else this.capture = capture;
     this.timer = setInterval(() => void this.flush(), FLUSH_MS);
@@ -456,7 +472,6 @@ class TraceRecorder {
 
   redact(value: unknown): unknown {
     return sanitizeTelemetryValue(value, {
-      preserveKeys: TRACE_PRESERVED_KEYS,
       redactString: (s) => this.redactor.redact(s),
     });
   }
@@ -464,7 +479,7 @@ class TraceRecorder {
   emit(exec: ExecutionState, draft: TraceDraft) {
     if (this.closed) return;
     try {
-      const full = buildProperties(exec, draft, (v) => this.redact(v));
+      const full = buildProperties(exec, draft, (v) => this.redact(v), this.captureAiContent);
       const fitted = fitProperties(full);
       if (!fitted) {
         logWarn("agent_trace_event_degraded", { kind: draft.spanName, bytes: TRACE_EVENT_BYTES });
@@ -637,7 +652,11 @@ class TraceRecorder {
 
 let recorder: TraceRecorder | undefined;
 
-export function initTraces(cfg: Config, capture?: AiCapture): () => Promise<void> {
+export function initTraces(
+  cfg: Config,
+  capture?: AiCapture,
+  options?: InitTracesOptions,
+): () => Promise<void> {
   if (cfg.runtime.role !== "worker") return async () => undefined;
   const token = cfg.posthog.projectToken.trim();
   if (!capture && token.length === 0) return async () => undefined;
@@ -645,6 +664,7 @@ export function initTraces(cfg: Config, capture?: AiCapture): () => Promise<void
   const active = new TraceRecorder(
     cfg,
     capture ?? (() => createPostHogAiCapture({ projectToken: token, host: cfg.posthog.host })),
+    options,
   );
   recorder = active;
   if (previous) void previous.drain();

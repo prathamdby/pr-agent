@@ -3,9 +3,11 @@ import path from "node:path";
 export const PROMPTS_ROOT = "src/prompts/";
 
 export const SHARED_FILE = "shared.ts";
+export const NONCE_ENVELOPE_FILE = "nonceEnvelope.ts";
 
 export const PROMPT_FILES = [
   SHARED_FILE,
+  NONCE_ENVELOPE_FILE,
   "orchestratorPrompt.ts",
   "specialistPrompts.ts",
   "featurePrompts.ts",
@@ -173,7 +175,8 @@ export const promptImports = {
         importerParts.length === 1 &&
         importerParts[0] === SHARED_FILE &&
         targetParts != null &&
-        targetParts[0] !== SHARED_FILE
+        targetParts[0] !== SHARED_FILE &&
+        targetParts[0] !== NONCE_ENVELOPE_FILE
       ) {
         context.report({ node, messageId: "sharedRole", data: { specifier: shown } });
         return;

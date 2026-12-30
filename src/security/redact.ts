@@ -5,6 +5,11 @@ import {
   type Config,
 } from "../settings/index.ts";
 import { isRecord } from "../util/typeGuards.ts";
+import {
+  createSecretRegistry,
+  processSecretRegistry,
+  registerConfigSecrets,
+} from "./secretRegistry.ts";
 
 const CIRCULAR = "[circular]";
 const UNSUPPORTED = "[unsupported]";
@@ -16,6 +21,8 @@ const PARTIAL_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
 const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
   /\bxox(?:[a-z]-|e\.)[A-Za-z0-9.-]+/gi,
   /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\bph[cx]_[A-Za-z0-9_-]{8,}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\b(?:mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s:]+:[^\s@]+@\S*/gi,
   /\bhttps?:\/\/[^\s:@/]+:[^\s@/]+@\S*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -37,7 +44,8 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{10,}\b/,
   /\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\bph[cx]_[A-Za-z0-9_-]{8,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
   /\bxox(?:[a-z]-|e\.)[A-Za-z0-9.-]+/i,
   /\bnpm_[A-Za-z0-9]{36}\b/,
@@ -50,15 +58,16 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
   /\b(?:otp|passcode)\s*(?:[:=]|is)\s*\d{4,8}\b/i,
 ];
 
+const CREDENTIAL_KEYWORD_PRECHECK_RE = /(?:password|passwd|secret|token|key|bearer|database_url)/i;
 const CREDENTIAL_ASSIGNMENT_PATTERNS: readonly RegExp[] = [
   /\b(?:DATABASE_URL|(?:OPENAI|ANTHROPIC|GOOGLE_GENERATIVE_AI|CURSOR)_API_KEY|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?(?<value>[A-Za-z0-9_./:@+-]{12,})/gi,
   /\bBearer\s+(?<value>[A-Za-z0-9._~+/=-]{16,})/gi,
-  /\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["'`](?<value>[^"'`\s${}]{6,})["'`]/gi,
-  /\b[A-Za-z0-9_-]*(?:secret|private)[_-]?key["']?\s*[=:]\s*["'`](?<value>(?=[^"'`]*\d)[^"'`\s${}]{8,})["'`]/gi,
+  /\b[A-Za-z0-9_-]{0,64}(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["'`](?<value>[^"'`\s${}]{6,})["'`]/gi,
+  /\b[A-Za-z0-9_-]{0,64}(?:secret|private)[_-]?key["']?\s*[=:]\s*["'`](?<value>(?=[^"'`]*\d)[^"'`\s${}]{8,})["'`]/gi,
 ];
 const UNQUOTED_CREDENTIAL_PATTERNS: readonly RegExp[] = [
-  /^[+ -]?[ \t]*(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|TOKEN|API_?KEY)[ \t]*=[ \t]*(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
-  /^[+ -]?[ \t]*(?:-[ \t]+)?(?:[a-z0-9]+[_-])*(?:password|passwd|client[_-]secret|secret[_-]key|api[_-]key):[ \t]+(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
+  /^[+ -]?[ \t]*(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]{0,63}_)?(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|TOKEN|API_?KEY)[ \t]*=[ \t]*(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
+  /^[+ -]?[ \t]*(?:-[ \t]+)?(?:[a-z0-9]{1,32}[_-]){0,8}(?:password|passwd|client[_-]secret|secret[_-]key|api[_-]key):[ \t]+(?<value>[A-Za-z0-9!@#%^&*+=_-]{8,})[ \t]*(?:#.*)?$/gm,
 ];
 const PLACEHOLDER_VALUE_RE =
   /^(?:<[^<>]*>|\[redacted\]|[x*.]+|(?:(?:test|fake|mock|dummy|example|sample|placeholder|your|my|change[_-]?me|redacted|here|token|password|passwd|secret|api|key|client|access|refresh|auth|value)[_-]?)+)$/i;
@@ -88,6 +97,23 @@ function matchesCredential(
     if (isSecretValue(match.groups?.value ?? "")) return true;
   }
   return false;
+}
+
+function redactCredentialPattern(
+  text: string,
+  pattern: RegExp,
+  isSecretValue: (value: string) => boolean,
+): string {
+  return text.replace(pattern, (...args: unknown[]) => {
+    const match = typeof args[0] === "string" ? args[0] : "";
+    const maybeGroups = args[args.length - 1];
+    const value =
+      isRecord(maybeGroups) && typeof maybeGroups.value === "string" ? maybeGroups.value : "";
+    if (value.length === 0 || !isSecretValue(value)) return match;
+    const idx = match.lastIndexOf(value);
+    if (idx < 0) return match;
+    return `${match.slice(0, idx)}[redacted]${match.slice(idx + value.length)}`;
+  });
 }
 
 let defaultRedactPii = false;
@@ -149,7 +175,7 @@ const SENSITIVE_SUFFIXES = [
   "authorization",
 ];
 
-export const TRACE_PRESERVED_KEYS: ReadonlySet<string> = new Set(["query", "body"]);
+export const TRACE_PRESERVED_KEYS: ReadonlySet<string> = new Set();
 
 const sensitiveKeyCache = new Map<string, boolean>();
 
@@ -188,13 +214,27 @@ function setProp(target: Record<string, unknown>, key: string, value: unknown) {
   target[key] = value;
 }
 
-export function redactOutboundSecrets(text: string): string {
-  if (text.length < MIN_SECRET_MATCH_LEN || !OUTBOUND_SECRET_PRECHECK_RE.test(text)) return text;
-  let out = text;
-  for (const pattern of OUTBOUND_SECRET_PATTERNS) {
-    out = out.replace(pattern, "[redacted]");
+export function redactSecrets(text: string): string {
+  if (text.length < MIN_SECRET_MATCH_LEN) return text;
+  let out = processSecretRegistry.redact(text);
+  if (OUTBOUND_SECRET_PRECHECK_RE.test(out)) {
+    for (const pattern of OUTBOUND_SECRET_PATTERNS) {
+      out = out.replace(pattern, "[redacted]");
+    }
+  }
+  if (CREDENTIAL_KEYWORD_PRECHECK_RE.test(out)) {
+    for (const pattern of CREDENTIAL_ASSIGNMENT_PATTERNS) {
+      out = redactCredentialPattern(out, pattern, isLiteralCredential);
+    }
+    for (const pattern of UNQUOTED_CREDENTIAL_PATTERNS) {
+      out = redactCredentialPattern(out, pattern, isUnquotedLiteralCredential);
+    }
   }
   return out;
+}
+
+export function redactOutboundSecrets(text: string): string {
+  return redactSecrets(text);
 }
 
 export function containsHighConfidenceSecret(text: string): boolean {
@@ -302,35 +342,18 @@ export function sanitizeLogMessage(raw: string): string {
 export function createSecretRedactor(
   cfg: Pick<Config, "github" | "models" | "webhook" | "runtime" | "posthog">,
 ) {
-  const secrets = new Set<string>();
-  let sorted: string[] = [];
-  let dirty = false;
+  const localRegistry = createSecretRegistry();
   const addSecret = (value: string | undefined) => {
     if (!value) return;
-    const before = secrets.size;
-    secrets.add(value);
-    secrets.add(JSON.stringify(value).slice(1, -1));
-    if (secrets.size !== before) dirty = true;
+    localRegistry.register(value);
+    processSecretRegistry.register(value);
   };
-  [
-    cfg.github.privateKey,
-    cfg.webhook.secret,
-    cfg.runtime.databaseUrl,
-    ...Object.values(cfg.models.providerKeys),
-    cfg.posthog.projectToken,
-  ].forEach(addSecret);
+  registerConfigSecrets(cfg, localRegistry);
+  registerConfigSecrets(cfg, processSecretRegistry);
   return {
     addSecret,
     redact(text: string): string {
-      if (dirty) {
-        sorted = [...secrets].toSorted((a, b) => b.length - a.length);
-        dirty = false;
-      }
-      let out = text;
-      for (const secret of sorted) {
-        if (out.includes(secret)) out = out.split(secret).join("[redacted]");
-      }
-      return redactOutboundSecrets(out);
+      return redactSecrets(localRegistry.redact(text));
     },
   };
 }

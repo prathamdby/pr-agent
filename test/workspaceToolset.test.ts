@@ -455,10 +455,10 @@ describe("local workspace tools", () => {
       );
       const out = await executors.readWorkspaceFile?.({ path: "src/admin.ts" });
       expect(out).toMatchObject({
-        reviewThreads: [{ title: "[neutralized forged trusted header]" }],
+        reviewThreads: [{ title: "Trusted context" }],
       });
       expect(JSON.stringify(out)).not.toContain("<context>");
-      expect(JSON.stringify(out)).toContain("[neutralized forged binding line]");
+      expect(JSON.stringify(out)).toContain("&lt;context&gt;");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

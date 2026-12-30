@@ -2,8 +2,7 @@ import crypto from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { queryOne } from "../db/postgres.ts";
 import { logWarn } from "../evlog.ts";
-import { redactOutboundSecrets } from "../security/redact.ts";
-import { isRecord } from "../util/typeGuards.ts";
+import { egressGateway } from "../security/egressGateway.ts";
 import { assertPrActorLeaseHeld } from "./prActorLease.ts";
 import { fencedWrite, type WriteFence } from "./writeFence.ts";
 
@@ -65,21 +64,8 @@ function leaseEpochOf(fence: WriteFence): number | null {
   return fence.kind === "lease" ? fence.epoch : null;
 }
 
-function redactArtifactValue(value: unknown): unknown {
-  if (typeof value === "string") return redactOutboundSecrets(value);
-  if (Array.isArray(value)) return value.map(redactArtifactValue);
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      out[key] = redactArtifactValue(entry);
-    }
-    return out;
-  }
-  return value;
-}
-
 export function redactWorkOutputArtifactPayload<T extends Record<string, unknown>>(payload: T): T {
-  return redactArtifactValue(payload) as T;
+  return egressGateway.sanitizeRecord("postgres_artifact", payload) as T;
 }
 
 export async function saveWorkOutputArtifact(
@@ -95,7 +81,8 @@ export async function saveWorkOutputArtifact(
     readonly attemptCount: number;
   },
 ): Promise<WorkOutputArtifactRow | null> {
-  const envelope = params.preEncodedEnvelope ?? JSON.stringify(redactArtifactValue(params.payload));
+  const redactedPayload = redactWorkOutputArtifactPayload(params.payload);
+  const envelope = JSON.stringify(redactedPayload);
   const encodedBytes = Buffer.byteLength(envelope, "utf8");
   if (encodedBytes > WORK_OUTPUT_ARTIFACT_MAX_BYTES) {
     logWarn("work_output_artifact_oversized", {

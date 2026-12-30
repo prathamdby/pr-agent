@@ -415,7 +415,7 @@ describe("ciSummarySchema and author prompt", () => {
       failingNames: ["lint"],
       condensedLogs: "Format issues found",
     });
-    expect(message).toContain('<ci_context untrusted="true">');
+    expect(message).toMatch(/<untrusted_[0-9a-f]{32} source="ci_context">/);
     expect(message).toContain("Format issues found");
     expect(message).toContain("Condensed CI context:");
     expect(message).not.toContain("checkOutputFallback");
@@ -430,7 +430,7 @@ describe("ciSummarySchema and author prompt", () => {
       condensedLogs: "   ",
     });
     expect(message).toContain("(no logs available)");
-    expect(message).toContain('<ci_context untrusted="true">');
+    expect(message).toMatch(/<untrusted_[0-9a-f]{32} source="ci_context">/);
   });
 });
 

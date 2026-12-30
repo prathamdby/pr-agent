@@ -1762,7 +1762,8 @@ function inspectRequest(
     model,
     effort,
     thinkingType,
-    hasSummaryPrefix: includesMarker(body, SUMMARY_PREFIX),
+    hasSummaryPrefix:
+      includesMarker(body, SUMMARY_PREFIX) || includesMarker(body, "compacted_working_memory"),
     hasSystemMarker: includesMarker(body, SYS_MARKER),
     hasThinkingMarker: includesMarker(body, THINK_MARKER),
     hasToolMarker: includesMarker(body, TOOL_MARKER),

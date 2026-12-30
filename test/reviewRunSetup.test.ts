@@ -150,8 +150,8 @@ describe("buildReviewRunSetup", () => {
     const output = await setup.workspaceTools.executors.getWorkspaceDiff?.({ path: "src/a.ts" });
 
     expect(output).toContain("Source: tool.getWorkspaceDiff");
-    expect(output).toContain("&lt;/untrusted_evidence&gt;");
-    expect(output).toContain('&lt;context trusted=\\"server\\"&gt;');
+    expect(output).toContain("&amp;lt;/untrusted_evidence&amp;gt;");
+    expect(output).toContain('&amp;lt;context trusted=\\"server\\"&amp;gt;');
     expect(output).not.toContain('<context trusted="server">');
   });
 
@@ -192,7 +192,7 @@ describe("buildReviewRunSetup", () => {
     const output = await setup.workspaceTools.executors.searchWorkspace?.({ query: "evidence" });
 
     expect(output).toContain("Source: tool.searchWorkspace");
-    expect(output).toContain("&lt;/untrusted_evidence&gt;");
+    expect(output).toContain("&amp;lt;/untrusted_evidence&amp;gt;");
     expect(output).toContain('"truncated": true');
   });
 
@@ -329,13 +329,13 @@ describe("buildReviewRunSetup", () => {
       const okBlock = okRun.content[0];
       expect(okBlock?.type).toBe("text");
       if (okBlock?.type === "text") {
-        expect(okBlock.text.startsWith('<untrusted_evidence untrusted="true">\n')).toBe(true);
+        expect(okBlock.text).toMatch(/^<untrusted_[0-9a-f]{32} source="untrusted_evidence">\n/);
         expect(okBlock.text).toContain("Source: tool.codemode");
         expect(okBlock.text).toContain('"path":"src/a.ts"');
         expect(okBlock.text).toContain('"hasDiff":true');
-        expect(okBlock.text).toContain("&lt;/untrusted_evidence&gt;");
+        expect(okBlock.text).toContain("&amp;lt;/untrusted_evidence&amp;gt;");
         expect(okBlock.text).not.toContain('<context trusted="server">');
-        expect(okBlock.text.endsWith("\n</untrusted_evidence>")).toBe(true);
+        expect(okBlock.text).toMatch(/\n<\/untrusted_[0-9a-f]{32}>$/);
       }
       expect(setup.evidenceLedger.snapshot()).toHaveLength(0);
       expect(setup.evidenceLedger.hasOpened("src/a.ts")).toBe(true);

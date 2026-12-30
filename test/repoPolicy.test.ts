@@ -764,8 +764,8 @@ describe("renderProposedPolicyChanges", () => {
     expect(block).not.toContain(".PR-AGENT/x.mdc");
     expect(block).not.toContain(".pr-agent//x.mdc");
     expect(block).not.toContain(".pr-agent\\x.mdc");
-    expect(block).toContain('proposed_policy_change untrusted="true"');
-    expect(block).toContain('proposed_agent_instruction untrusted="true"');
+    expect(block).toMatch(/<untrusted_[0-9a-f]{32} source="proposed_policy_change">/);
+    expect(block).toMatch(/<untrusted_[0-9a-f]{32} source="proposed_agent_instruction">/);
   });
 
   it("renders deleted and unreadable head changes as headers only", async () => {

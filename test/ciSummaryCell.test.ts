@@ -4,6 +4,7 @@ import {
   CI_SUMMARY_CELL_END,
   CI_SUMMARY_CELL_START,
   formatCiSummaryPlainText,
+  mergeCiSummaryWithFacts,
   parseCiSummaryMarkerVersion,
   renderCiSummaryCell,
   shouldIncludeCiInAgentFixPrompt,
@@ -15,7 +16,10 @@ import {
   formatReviewActionLineCiStatus,
 } from "../src/review/ci.ts";
 import type { CiSummary } from "../src/review/ci.ts";
-import { VERIFICATION_FAILURE_TEXT } from "../src/settings/index.ts";
+import {
+  REVIEW_CI_SUMMARY_MAX_FAILURES,
+  VERIFICATION_FAILURE_TEXT,
+} from "../src/settings/index.ts";
 
 describe("renderCiSummary", () => {
   it("formats failing CI fields as plain text for the agent fix prompt", () => {
@@ -418,5 +422,47 @@ describe("renderCiSummary", () => {
         1,
       ),
     ).toBeNull();
+  });
+
+  it("prevents String.replace $ expansion, strips unsafe CI URLs, and enforces REVIEW_CI_SUMMARY_MAX_FAILURES", () => {
+    const head = "a".repeat(40);
+    const initial = [
+      "PREFIX",
+      renderCiSummaryCell({ status: "pending", headline: "Pending", failures: [] }, head, 1),
+      "SUFFIX-SENTINEL",
+    ].join("\n");
+    const maliciousCell = renderCiSummaryCell(
+      {
+        status: "failing",
+        headline: "Failed on $' and $& and $$",
+        failures: [
+          {
+            name: "check $' $& $$",
+            reason: "bad $' output",
+            fixHint: "run $$cmd",
+            url: "javascript:alert(1)",
+          },
+        ],
+      },
+      head,
+      2,
+    );
+    expect(maliciousCell).not.toContain("javascript:");
+    const updated = applyCiProjectionBodyUpdate(initial, maliciousCell, head, 2);
+    expect(updated?.kind).toBe("updated");
+    expect(updated?.body.match(/SUFFIX-SENTINEL/g)).toHaveLength(1);
+    expect(updated?.body).toContain("check $' $&amp; $$");
+
+    const manyChecks = Array.from({ length: REVIEW_CI_SUMMARY_MAX_FAILURES + 10 }, (_, idx) => ({
+      key: `check_run\njob-${idx}`,
+      name: `job-${idx}`,
+      failing: true,
+      url: "https://ci.example.com/job",
+    }));
+    const merged = mergeCiSummaryWithFacts(
+      { status: "failing", checks: manyChecks, condensedLogs: "" },
+      { headline: "Many failures", failures: [] },
+    );
+    expect(merged.failures).toHaveLength(REVIEW_CI_SUMMARY_MAX_FAILURES);
   });
 });
