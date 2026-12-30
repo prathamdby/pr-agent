@@ -538,7 +538,6 @@ describe("effect webhook server (end-to-end)", () => {
       ["slash-review", "review"],
       ["slash-ask", "ask"],
       ["slash-describe", "describe"],
-      ["slash-triage", "triage"],
     ] as const) {
       const { stdout } = await execFileAsync(
         process.execPath,

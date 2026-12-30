@@ -14,7 +14,6 @@ export const REPLAY_SCENARIOS = [
   "slash-review",
   "slash-ask",
   "slash-describe",
-  "slash-triage",
   "check_run",
 ];
 
@@ -119,13 +118,11 @@ export function buildFixture(scenario, options = {}) {
       };
     case "slash-review":
     case "slash-ask":
-    case "slash-describe":
-    case "slash-triage": {
+    case "slash-describe": {
       const defaultBodies = {
         "slash-review": "/review",
         "slash-ask": "/ask Summarize the main risk in this pull request",
         "slash-describe": "/describe",
-        "slash-triage": "/triage",
       };
       return {
         event: "issue_comment",

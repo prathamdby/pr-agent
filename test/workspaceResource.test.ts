@@ -18,7 +18,6 @@ import {
   makeDirectoriesWritable,
   READONLY_WORKSPACE_ROOT_PREFIX,
   sweepStaleOwnedWorkspaces,
-  WRITABLE_WORKSPACE_ROOT_PREFIX,
 } from "../src/prWorkspace/workspaceResource.ts";
 
 const STALE_AGE_MS = 3_600_000;
@@ -122,7 +121,7 @@ describe("WorkspaceResource", () => {
   });
 
   it("stale sweep skips a recent heartbeat even when the owner pid is dead", async () => {
-    const rootDir = await mkdtemp(join(tmpdir(), WRITABLE_WORKSPACE_ROOT_PREFIX));
+    const rootDir = await mkdtemp(join(tmpdir(), READONLY_WORKSPACE_ROOT_PREFIX));
     roots.push(rootDir);
     await writeFile(
       join(rootDir, ".pr-agent-workspace-owner.json"),

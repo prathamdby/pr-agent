@@ -123,7 +123,6 @@ export function buildKnowledgeChunks(registry: GeneratedRegistry) {
   const featureDescribe = requireFeature(registry, "FEATURE_DESCRIBE");
   const featureVerification = requireFeature(registry, "FEATURE_VERIFICATION");
   const featureAsk = requireFeature(registry, "FEATURE_ASK");
-  const featureTriage = requireFeature(registry, "FEATURE_TRIAGE");
   const featureReviewLabels = requireFeature(registry, "FEATURE_REVIEW_LABELS");
   const featureCommitStatus = requireFeature(registry, "FEATURE_COMMIT_STATUS");
   const featureTitleRewrite = requireFeature(registry, "FEATURE_TITLE_REWRITE");
@@ -142,7 +141,7 @@ export function buildKnowledgeChunks(registry: GeneratedRegistry) {
         "You run webhook intake, Postgres, and workers. MIT licensed. No per-seat fee.",
         "You pay hosting and model usage.",
         "Signed GitHub webhooks are recorded in Postgres and enqueued with pg-boss.",
-        "Workers run review, describe, ask, triage, and verification, then publish on the pull request.",
+        "Workers run review, describe, ask, and verification, then publish on the pull request.",
         "You keep model keys on your infrastructure. Review context reaches the provider you configure.",
         "GitHub only for now. GitLab and Bitbucket are not supported.",
       ]),
@@ -192,7 +191,6 @@ export function buildKnowledgeChunks(registry: GeneratedRegistry) {
         "review",
         "describe",
         "ask",
-        "triage",
         "cancel",
         "help",
         "comment",
@@ -208,9 +206,6 @@ export function buildKnowledgeChunks(registry: GeneratedRegistry) {
         "/describe: write summary bullets and optional visual sketches into the PR body.",
         "If a description run ends without writing the PR body, PR Agent tries to leave a failure comment. Automatic runs stay quiet when the body already has an agent description. A cancelled run, a run that lost its lease, or a run that already published or may have published does not post the notice.",
         "/ask … or mention the App bot ({slug}[bot]): answer a code question in the same thread. The prompt includes a read-only ci_state block from pr_head_ci_state. No CI tool is added. The literal string @bot only matches if the App was named that. Repeat accepted deliveries of the same triggering comment join the retained run instead of posting a second answer, without a new quota charge; a new comment is a new question. This reuse lasts until the ask work item is purged by AGENT_WORK_RETENTION_SECONDS.",
-        "/triage: apply-mode fix for open bot findings. The report stamps a CI rollup marker the projector patches. A fix whose patch contains a detected secret is withheld and reported as skipped, as is an apply-mode fix that cannot be replayed. /triage preview renders would-be diffs without push. /triage all replays those stored hunks (refused without a matching preview on this head).",
-        "/triage preview: render the would-be unified diff. No commits, no push.",
-        "/triage all: replay the stored preview hunks (optional exclude <thread ids>). Refused without a matching preview on this head. Does not start a second agent run.",
         "/cancel: cancel a queued or running orchestrated review. The final publication check rereads durable cancellation and blocks new review output when it is visible. Requests already in flight cannot be withdrawn. The cancellation notice and check closure still run.",
         "/verify: recheck open findings against the current pull request head.",
         "/help: list available commands.",
@@ -232,7 +227,6 @@ export function buildKnowledgeChunks(registry: GeneratedRegistry) {
         "With no open findings, verification skips the agent after checking the live head. An older-head run completes degraded instead of clean and preserves any existing verification failure signal.",
         "After thread actions or the receipted already-resolved shortcut, verification refreshes the standing app review (CHANGES_REQUESTED to APPROVE or APPROVED to REQUEST_CHANGES), the PR Agent Review check run on the head SHA, the optional pr-agent/review commit status, and the summary comment banner together under the pull request's thread-mutation lock. An unreceipted externally resolved thread remains blocking until verified against code. If GitHub denies resolveReviewThread or unresolveReviewThread, verification writes the PR Agent receipt, records thread_resolution_denied degradation, and still refreshes verdict surfaces. After the first denial in one verification job, later calls of that same mutation kind are skipped and still recorded as degraded per thread. Active full reviews take precedence; App approvals may not satisfy required-review branch rules.",
         `${formatFeatureHeader(featureAsk)} /ask and App-bot mention questions.`,
-        `${formatFeatureHeader(featureTriage)} /triage autofix, plus /triage preview then /triage all.`,
         `${formatFeatureHeader(featureReviewLabels)} Size and security labels. off still syncs Category labels. No model tokens.`,
         `${formatFeatureHeader(featureCommitStatus)} Posts pr-agent/review: pending when admitted review work starts, independently of Checks access; success or failure from published findings; error on cancel, crash, stale head, unpublished, published neutral when the finding inventory is incomplete and nothing known blocks, or partial coverage unless a known open or unreceipted resolved finding is already at or above REVIEW_CHECK_FAIL_SEVERITY, in which case the check and status are failure. No model tokens.`,
         "Concurrent attempts to finish a review keep the first verdict. A later cancellation or recovery does not replace it. The check and optional commit status use that same verdict. Ambiguous publication stays fail-closed.",
@@ -424,7 +418,7 @@ export function buildKnowledgeChunks(registry: GeneratedRegistry) {
         `Coalesced CI attribution stays in retained pg-boss job JSON, independently of AGENT_EVENTS_ENABLED. QUEUE_RETENTION_SECONDS defaults to ${String(defaults.queueRetentionDays)}\u00a0days; QUEUE_DELETE_AFTER_SECONDS defaults to ${String(defaults.queueDeleteAfterDays)}\u00a0days after completion. Job deletion removes this evidence.`,
         `Duplicate evidence stays local: incoming delivery ID, body fingerprint, and dedupe guard reason, not another body copy. These patterns do not prove malicious intent. WEBHOOK_EVENTS_RETENTION_SECONDS expires it by its own arrival age (${String(defaults.webhookEventsRetentionDays)}\u00a0days by default), independently of accepted events and replay reservations. RETENTION_ENABLED=false leaves it unpurged.`,
         "You own the GitHub App credentials.",
-        "Review, description, ask, triage, verification, and CI-summary text leave your network only when the worker calls your configured provider.",
+        "Review, description, ask, verification, and CI-summary text leave your network only when the worker calls your configured provider.",
         "The GitHub App still talks to GitHub. A local catalog does not isolate the deployment from GitHub or optional external services.",
         `Structured logs use evlog with service pr-agent and the packaged application version from root package.json. Explicit event-specific version fields such as migration filenames stay intact. Both web and worker include appVersion on boot logs for visibility in pretty output. LOG_REDACT defaults to ${String(defaults.logRedact)} and drives one shared recursive sanitizer across evlog, PostHog events, exceptions, and logs, and PostHog AI traces, replacing secret-shaped strings and PII patterns (emails, phone numbers, credit cards, non-loopback IPv4 addresses, and IBANs), plus sensitive keys (AI traces preserve only query and body while still redacting their values). Local agent_events rows do not run the LOG_REDACT PII sanitizer; they use an explicit field allowlist, drop forbidden keys, and scrub reason text for secrets.`,
         `Agent event rows older than ${String(defaults.agentEventsRetentionDays)}\u00a0days are deleted with the other cleanup. Set AGENT_EVENTS_RETENTION_SECONDS to 0 to keep them.`,

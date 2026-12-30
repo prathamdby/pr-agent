@@ -68,7 +68,6 @@ import {
   DEFAULT_FEATURE_REVIEW_CADENCE,
   DEFAULT_FEATURE_REVIEW_LABELS,
   DEFAULT_FEATURE_TITLE_REWRITE,
-  DEFAULT_FEATURE_TRIAGE,
   DEFAULT_FEATURE_VERIFICATION,
   DEFAULT_INSTALLATION_GROUP_CONCURRENCY,
   DEFAULT_LOG_LEVEL,
@@ -106,7 +105,6 @@ import {
   DEFAULT_ROLE,
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
   DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
-  DEFAULT_TRIAGE_CONCURRENCY,
   DEFAULT_VERIFICATION_CONCURRENCY,
   DEFAULT_WEBHOOK_EVENTS_RETENTION_SECONDS,
   DESCRIBE_FEATURE_MODES,
@@ -184,7 +182,6 @@ export type Config = {
     readonly ask: number;
     readonly ack: number;
     readonly description: number;
-    readonly triage: number;
     readonly verification: number;
     readonly installationGroup: number;
   };
@@ -601,7 +598,6 @@ export async function loadConfig(): Promise<Config> {
         DEFAULT_FEATURE_VERIFICATION,
       ),
       ask: readEnum(ENV.FEATURE_ASK, COMMAND_FEATURE_MODES, DEFAULT_FEATURE_ASK),
-      triage: readEnum(ENV.FEATURE_TRIAGE, COMMAND_FEATURE_MODES, DEFAULT_FEATURE_TRIAGE),
       reviewLabels: readEnum(
         ENV.FEATURE_REVIEW_LABELS,
         REVIEW_LABELS_MODES,
@@ -642,7 +638,6 @@ export async function loadConfig(): Promise<Config> {
       ask: posNum(ENV.ASK_CONCURRENCY, DEFAULT_ASK_CONCURRENCY),
       ack: posNum(ENV.ACK_CONCURRENCY, DEFAULT_ACK_CONCURRENCY),
       description: posNum(ENV.DESCRIPTION_CONCURRENCY, DEFAULT_DESCRIPTION_CONCURRENCY),
-      triage: posNum(ENV.TRIAGE_CONCURRENCY, DEFAULT_TRIAGE_CONCURRENCY),
       verification: posNum(ENV.VERIFICATION_CONCURRENCY, DEFAULT_VERIFICATION_CONCURRENCY),
       installationGroup: posNum(
         ENV.INSTALLATION_GROUP_CONCURRENCY,

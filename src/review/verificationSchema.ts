@@ -1,9 +1,9 @@
 import * as v from "valibot";
 import {
-  MAX_TRIAGE_FINDINGS,
-  TRIAGE_SKIP_REASON_MAX_CHARS,
-  TRIAGE_VERDICT_EVIDENCE_MAX_CHARS,
+  MAX_VERIFICATION_FINDINGS,
   VERIFICATION_OBJECTION_ANSWER_MAX_CHARS,
+  VERIFICATION_SKIP_REASON_MAX_CHARS,
+  VERIFICATION_VERDICT_EVIDENCE_MAX_CHARS,
 } from "../settings/index.ts";
 import { isUsableReviewTimestamp, type FindingObjection } from "./run/reviewPriorFeedback.ts";
 
@@ -16,13 +16,13 @@ const threadRootCommentIdField = v.pipe(
 const evidenceField = v.pipe(
   v.string(),
   v.minLength(1),
-  v.maxLength(TRIAGE_VERDICT_EVIDENCE_MAX_CHARS),
+  v.maxLength(VERIFICATION_VERDICT_EVIDENCE_MAX_CHARS),
   v.description(
-    `What in the current code supports this verdict, with file and line. At most ${TRIAGE_VERDICT_EVIDENCE_MAX_CHARS} characters.`,
+    `What in the current code supports this verdict, with file and line. At most ${VERIFICATION_VERDICT_EVIDENCE_MAX_CHARS} characters.`,
   ),
 );
 
-const TriageVerdictSchema = v.variant("verdict", [
+const VerificationVerdictSchema = v.variant("verdict", [
   v.object({
     verdict: v.pipe(
       v.literal("fixed"),
@@ -39,7 +39,7 @@ const TriageVerdictSchema = v.variant("verdict", [
   v.object({
     verdict: v.pipe(
       v.literal("already-resolved"),
-      v.description("The current code no longer has the problem, without a fix from this run."),
+      v.description("Disabled: autonomous already-resolved closure is not permitted."),
     ),
     threadRootCommentId: threadRootCommentIdField,
     evidence: evidenceField,
@@ -53,9 +53,9 @@ const TriageVerdictSchema = v.variant("verdict", [
     reason: v.pipe(
       v.string(),
       v.minLength(1),
-      v.maxLength(TRIAGE_SKIP_REASON_MAX_CHARS),
+      v.maxLength(VERIFICATION_SKIP_REASON_MAX_CHARS),
       v.description(
-        `Why the finding was left open. At most ${TRIAGE_SKIP_REASON_MAX_CHARS} characters.`,
+        `Why the finding was left open. At most ${VERIFICATION_SKIP_REASON_MAX_CHARS} characters.`,
       ),
     ),
   }),
@@ -70,20 +70,6 @@ const TriageVerdictSchema = v.variant("verdict", [
     evidence: evidenceField,
   }),
 ]);
-
-export const TriagePayloadSchema = v.object({
-  verdicts: v.pipe(
-    v.array(TriageVerdictSchema),
-    v.minLength(1),
-    v.maxLength(MAX_TRIAGE_FINDINGS),
-    v.description("One verdict for every inventory thread."),
-  ),
-});
-
-export type TriageVerdict = v.InferOutput<typeof TriageVerdictSchema>;
-export type TriagePayload = v.InferOutput<typeof TriagePayloadSchema>;
-
-const VerificationVerdictSchema = TriageVerdictSchema;
 
 const objectionCommentIdField = v.pipe(v.number(), v.integer(), v.gtValue(0));
 const objectionUpdatedAtField = v.pipe(
@@ -113,7 +99,7 @@ const ObjectionDecisionSchema = v.variant("decision", [
     decision: v.literal("not_objection"),
     commentId: objectionCommentIdField,
     updatedAt: objectionUpdatedAtField,
-    reason: v.pipe(v.string(), v.minLength(1), v.maxLength(TRIAGE_SKIP_REASON_MAX_CHARS)),
+    reason: v.pipe(v.string(), v.minLength(1), v.maxLength(VERIFICATION_SKIP_REASON_MAX_CHARS)),
   }),
 ]);
 
@@ -121,7 +107,7 @@ export const VerificationPayloadSchema = v.object({
   verdicts: v.pipe(
     v.array(VerificationVerdictSchema),
     v.minLength(1),
-    v.maxLength(MAX_TRIAGE_FINDINGS),
+    v.maxLength(MAX_VERIFICATION_FINDINGS),
     v.description("One verdict for every inventory thread."),
   ),
   objectionDecisions: v.optional(v.array(ObjectionDecisionSchema), []),
@@ -174,12 +160,17 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
       issues.push(`threadRootCommentId ${verdict.threadRootCommentId} has more than one verdict`);
     }
     verdictById.set(verdict.threadRootCommentId, verdict);
+    if (verdict.verdict === "already-resolved") {
+      issues.push(
+        `already-resolved verdict for ${verdict.threadRootCommentId} is disabled; cite a pushed commit with fixed or use skipped/dismissed`,
+      );
+    }
     if (
       verdict.verdict === "fixed" &&
       !pushed.some((full) => full.startsWith(verdict.commitSha.toLowerCase()))
     ) {
       issues.push(
-        `fixed verdict for ${verdict.threadRootCommentId} references an unknown commit; cite a pushed commit from the request, or use already-resolved`,
+        `fixed verdict for ${verdict.threadRootCommentId} references an unknown commit; cite a pushed commit from the request`,
       );
     }
     if (verdict.verdict === "dismissed" && !item.hasAuthorizedMaintainerDecision) {
@@ -234,12 +225,9 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
     if (
       decision.decision === "concede" &&
       verdict.verdict !== "dismissed" &&
-      verdict.verdict !== "fixed" &&
-      verdict.verdict !== "already-resolved"
+      verdict.verdict !== "fixed"
     ) {
-      issues.push(
-        `concede for ${decision.commentId} requires a dismissed, fixed, or already-resolved verdict`,
-      );
+      issues.push(`concede for ${decision.commentId} requires a dismissed or fixed verdict`);
     }
     if (
       decision.decision === "concede" &&
@@ -257,68 +245,6 @@ export function validateVerificationVerdicts(params: VerificationValidationInput
   for (const [commentId] of presented) {
     if ((decisionCounts.get(commentId) ?? 0) === 0) {
       issues.push(`objection ${commentId} is missing a decision`);
-    }
-  }
-
-  return issues;
-}
-
-type TriageInventoryItem = {
-  readonly threadRootCommentId: number;
-  readonly hasAuthorizedMaintainerDecision: boolean;
-};
-
-export type TriageValidationInput = {
-  readonly payload: TriagePayload;
-  readonly inventory: readonly TriageInventoryItem[];
-  readonly committedShas: readonly string[];
-  readonly commitByThreadRootCommentId?: ReadonlyMap<number, string>;
-};
-
-export function formatTriageValidationError(issues: readonly string[]) {
-  return formatPayloadValidationError("TriagePayload validation failed:", issues);
-}
-
-export function validateTriageVerdicts(params: TriageValidationInput): string[] {
-  const issues: string[] = [];
-  const inventoryById = new Map(params.inventory.map((item) => [item.threadRootCommentId, item]));
-  const verdictById = new Map<number, TriageVerdict>();
-  const committed = new Set(params.committedShas.map((sha) => sha.toLowerCase()));
-
-  for (const verdict of params.payload.verdicts) {
-    const item = inventoryById.get(verdict.threadRootCommentId);
-    if (!item) {
-      issues.push(
-        `threadRootCommentId ${verdict.threadRootCommentId} is not in the triage inventory`,
-      );
-      continue;
-    }
-    if (verdictById.has(verdict.threadRootCommentId)) {
-      issues.push(`threadRootCommentId ${verdict.threadRootCommentId} has more than one verdict`);
-    }
-    verdictById.set(verdict.threadRootCommentId, verdict);
-    if (verdict.verdict === "fixed" && !committed.has(verdict.commitSha.toLowerCase())) {
-      issues.push(`fixed verdict for ${verdict.threadRootCommentId} references an unknown commit`);
-    }
-    if (verdict.verdict === "dismissed" && !item.hasAuthorizedMaintainerDecision) {
-      issues.push(
-        `dismissed verdict for ${verdict.threadRootCommentId} requires an authorized maintainer decision`,
-      );
-    }
-  }
-
-  for (const item of params.inventory) {
-    if (!verdictById.has(item.threadRootCommentId)) {
-      issues.push(`threadRootCommentId ${item.threadRootCommentId} is missing a verdict`);
-    }
-  }
-
-  for (const [threadRootCommentId, sha] of params.commitByThreadRootCommentId ?? new Map()) {
-    const verdict = verdictById.get(threadRootCommentId);
-    if (verdict?.verdict !== "fixed") {
-      issues.push(
-        `threadRootCommentId ${threadRootCommentId} has commit ${sha} but no fixed verdict`,
-      );
     }
   }
 

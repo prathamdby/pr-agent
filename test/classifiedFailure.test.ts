@@ -548,7 +548,6 @@ describe("retryDispositionFor", () => {
       { domain: "verification", kind: "missing_submit" },
       "Verification run ended without submitVerification",
     ],
-    [{ domain: "triage", kind: "missing_submit" }, "Triage run ended without submitTriage"],
     [
       { domain: "review", kind: "specialist_invalid_report" },
       "Specialist did not submit a valid report",

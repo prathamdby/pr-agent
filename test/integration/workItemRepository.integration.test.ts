@@ -22,7 +22,6 @@ import {
   createAskWorkItem,
   createDescriptionWorkItem,
   createReviewWorkItem,
-  createTriageWorkItem,
   createVerificationWorkItem,
   recordReviewLifecycleObservation,
 } from "../../src/agentWork/intake/workItemRepository.ts";
@@ -461,58 +460,6 @@ describe.skipIf(!hasDatabase)("work item repository inserts (integration)", () =
     );
     expect(rows).toHaveLength(1);
     expect(rows[0]?.id).toBe(first.id);
-  });
-
-  it("returns winner for description and triage without follow-up races", async () => {
-    const repo = `repo-${randomUUID().slice(0, 8)}`;
-    const ref = makeRef(repo, 12);
-
-    const descEvent = randomUUID();
-    const descDup = randomUUID();
-    const triageEvent = randomUUID();
-    const triageDup = randomUUID();
-
-    const desc = await inTransaction(pool, async (client) => {
-      await insertWebhookEvent(client, descEvent);
-      return createDescriptionWorkItem(client, {
-        webhookEventId: descEvent,
-        source: "slash",
-        ref,
-      });
-    });
-    const descConflict = await inTransaction(pool, async (client) => {
-      await insertWebhookEvent(client, descDup);
-      return createDescriptionWorkItem(client, {
-        webhookEventId: descDup,
-        source: "slash",
-        ref,
-      });
-    });
-    expect(desc.created).toBe(true);
-    expect(descConflict).toEqual({ created: false, id: desc.id });
-
-    const triage = await inTransaction(pool, async (client) => {
-      await insertWebhookEvent(client, triageEvent);
-      return createTriageWorkItem(client, {
-        webhookEventId: triageEvent,
-        ref,
-        commentId: 1,
-        scope: "all",
-        replyTarget: { kind: "prConversation", prNumber: 12 },
-      });
-    });
-    const triageConflict = await inTransaction(pool, async (client) => {
-      await insertWebhookEvent(client, triageDup);
-      return createTriageWorkItem(client, {
-        webhookEventId: triageDup,
-        ref,
-        commentId: 2,
-        scope: "thread",
-        replyTarget: { kind: "inlineReviewThread", prNumber: 12, inReplyToCommentId: 2 },
-      });
-    });
-    expect(triage.created).toBe(true);
-    expect(triageConflict).toEqual({ created: false, id: triage.id });
   });
 
   it("preserves ask webhook idempotency via conflict-aware insert", async () => {

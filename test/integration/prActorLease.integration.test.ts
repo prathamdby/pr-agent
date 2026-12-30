@@ -22,7 +22,6 @@ import * as bossModule from "../../src/agentWork/boss.ts";
 import * as executionTrackerModule from "../../src/agentWork/executionTracker.ts";
 import * as reviewExecutorModule from "../../src/agentWork/executors/reviewExecutor.ts";
 import * as descriptionExecutorModule from "../../src/agentWork/executors/descriptionExecutor.ts";
-import * as triageExecutorModule from "../../src/agentWork/executors/triageExecutor.ts";
 import * as verificationExecutorModule from "../../src/agentWork/executors/verificationExecutor.ts";
 import * as askExecutorModule from "../../src/agentWork/executors/askExecutor.ts";
 import * as descriptionRun from "../../src/agent/description/descriptionRun.ts";
@@ -89,10 +88,7 @@ import {
   WORK_QUEUES,
   type ReviewWorkItem,
 } from "../../src/agentWork/types.ts";
-import {
-  cancelActiveReviews,
-  cancelActiveTriage,
-} from "../../src/agentWork/intake/workItemRepository.ts";
+import { cancelActiveReviews } from "../../src/agentWork/intake/workItemRepository.ts";
 import {
   replaceAutoWorkItem,
   supersedeActiveAutoWork,
@@ -240,7 +236,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
   const surfaceParams = { owner: "o", repo: "r", prNumber: 1 };
 
   it.each(
-    (["review", "description", "triage", "verification", "ask"] as const).flatMap((type) =>
+    (["review", "description", "verification", "ask"] as const).flatMap((type) =>
       (["completed", "failed"] as const).flatMap((status) =>
         (type === "ask" ? (["absent"] as const) : (["absent", "free", "foreign"] as const)).map(
           (leaseState) => ({
@@ -258,8 +254,6 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       let workItemId: string;
       if (type === "ask") {
         workItemId = await insertRunningWorkItem(resourceKey);
-      } else if (type === "triage") {
-        workItemId = await insertTriageQueued(resourceKey);
       } else {
         workItemId = await insertAutoQueued(resourceKey, type);
       }
@@ -281,10 +275,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         detail: { headSha: "h", status: "in_progress" },
       });
       if (leaseState !== "absent" && type !== "ask") {
-        const holderId =
-          type === "triage"
-            ? await insertTriageQueued(resourceKey)
-            : await insertAutoQueued(resourceKey, type);
+        const holderId = await insertAutoQueued(resourceKey, type);
         const holder = await acquireFor(resourceKey, type, holderId);
         if (!holder.acquired) throw new Error("expected fixture lease");
         await claimWorkForExecution(pool, holderId, holder.leaseEpoch);
@@ -321,7 +312,6 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       vi.spyOn(descriptionExecutorModule, "createDescriptionWorkExecution").mockReturnValue(
         execution,
       );
-      vi.spyOn(triageExecutorModule, "createTriageWorkExecution").mockReturnValue(execution);
       vi.spyOn(verificationExecutorModule, "createVerificationWorkExecution").mockReturnValue(
         execution,
       );
@@ -1962,7 +1952,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       const failure =
         outcome === "deterministic"
           ? new AppError({
-              domain: "triage",
+              domain: "verification",
               kind: "missing_submit",
               message: "synthetic missing submit",
             })
@@ -4789,22 +4779,6 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     return rows[0] ?? null;
   }
 
-  async function insertTriageQueued(resourceKey: string, prNumber = 1): Promise<string> {
-    const id = randomUUID();
-    await pool.query(
-      `INSERT INTO agent_work_items (
-         id, type, source, status, owner, repo, pr_number, installation_id,
-         head_sha, review_lens, resource_key, payload
-       )
-       VALUES (
-         $1, 'triage', 'slash', 'queued', $2, 'r', $3, 1, 'h', NULL, $4,
-         '{"source":"slash","commentId":1,"scope":"all","replyTarget":{"kind":"prConversation","prNumber":1}}'::jsonb
-       )`,
-      [id, OWNER, prNumber, resourceKey],
-    );
-    return id;
-  }
-
   async function insertAutoQueued(
     resourceKey: string,
     type: "review" | "description" | "verification",
@@ -4846,7 +4820,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
 
   function acquireFor(
     resourceKey: string,
-    workType: "review" | "description" | "verification" | "triage",
+    workType: "review" | "description" | "verification",
     workItemId: string,
   ) {
     return acquirePrActorLease(pool, {
@@ -4857,83 +4831,6 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       ttlSeconds: TTL_SECONDS,
     });
   }
-
-  it("cancelActiveTriage clears the triage holder so the next triage acquires immediately (#663)", async () => {
-    const resourceKey = `${OWNER}/triage-cancel-${randomUUID().slice(0, 8)}#1`;
-    const oldId = await insertTriageQueued(resourceKey);
-    await claimWorkForExecution(pool, oldId);
-    const acquisition = await acquireFor(resourceKey, "triage", oldId);
-    if (!acquisition.acquired) throw new Error("expected triage acquisition to succeed");
-    await claimWorkForExecution(pool, oldId, acquisition.leaseEpoch);
-
-    const client = await pool.connect();
-    try {
-      const cancelled = await cancelActiveTriage(
-        client,
-        resourceKey,
-        { kind: "closed" as const },
-        1,
-      );
-      expect(cancelled.map((row) => row.id)).toEqual([oldId]);
-    } finally {
-      client.release();
-    }
-
-    expect((await getLeaseRowFor(resourceKey, "triage"))?.work_item_id).toBeNull();
-
-    const nextId = await insertTriageQueued(resourceKey);
-    await expect(acquireFor(resourceKey, "triage", nextId)).resolves.toEqual({
-      acquired: true,
-      leaseEpoch: 2,
-    });
-    await expect(claimWorkForExecution(pool, nextId, 2)).resolves.toMatchObject({
-      attemptCount: expect.any(Number),
-    });
-    await expect(markWorkCompleted(pool, nextId, 2)).resolves.toBe(true);
-
-    await expect(
-      renewPrActorLease(pool, {
-        resourceKey,
-        workType: "triage",
-        workItemId: oldId,
-        leaseEpoch: acquisition.leaseEpoch,
-        ttlSeconds: TTL_SECONDS,
-      }),
-    ).resolves.toBe(false);
-    await expect(markWorkCompleted(pool, oldId, acquisition.leaseEpoch)).resolves.toBe(false);
-    await expect(assertPrActorLeaseHeld(pool, oldId, acquisition.leaseEpoch)).rejects.toMatchObject(
-      {
-        code: "agent_work.pr_actor_lease_lost",
-      },
-    );
-  });
-
-  it("cancelActiveTriage fails closed when the holder predates epoch recording", async () => {
-    const resourceKey = `${OWNER}/triage-cancel-legacy-${randomUUID().slice(0, 8)}#1`;
-    const legacy = await insertTriageQueued(resourceKey);
-    await claimWorkForExecution(pool, legacy);
-    await expect(acquireFor(resourceKey, "triage", legacy)).resolves.toEqual({
-      acquired: true,
-      leaseEpoch: 1,
-    });
-
-    const client = await pool.connect();
-    try {
-      const cancelled = await cancelActiveTriage(
-        client,
-        resourceKey,
-        { kind: "closed" as const },
-        1,
-      );
-      expect(cancelled.map((row) => row.id)).toEqual([legacy]);
-    } finally {
-      client.release();
-    }
-
-    const row = await getLeaseRowFor(resourceKey, "triage");
-    expect(row?.work_item_id).toBe(legacy);
-    expect(Number(row?.lease_epoch)).toBe(1);
-  });
 
   it("auto supersede hands the review lease to the replacement immediately (#663)", async () => {
     const resourceKey = `${OWNER}/supersede-review-${randomUUID().slice(0, 8)}#1`;
@@ -5033,63 +4930,6 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         attemptCount: expect.any(Number),
       });
     }
-  });
-
-  it("auto supersede fails closed on queued-only and legacy rows and matches zero triage rows", async () => {
-    const queuedOnlyKey = `${OWNER}/supersede-queued-only-${randomUUID().slice(0, 8)}#1`;
-    await insertAutoQueued(queuedOnlyKey, "review");
-    await insertAutoQueued(queuedOnlyKey, "review");
-    const queuedClient = await pool.connect();
-    try {
-      const result = await replaceAutoWorkItem({
-        client: queuedClient,
-        target: { kind: "review", resourceKey: queuedOnlyKey },
-        onlyIfActive: true,
-        createWorkItem: async () => insertAutoQueued(queuedOnlyKey, "review"),
-      });
-      expect(result.supersededIds).toHaveLength(2);
-      expect(result.workItemId).toEqual(expect.any(String));
-    } finally {
-      queuedClient.release();
-    }
-    expect(await getLeaseRowFor(queuedOnlyKey, "review")).toBeNull();
-
-    const legacyKey = `${OWNER}/supersede-legacy-${randomUUID().slice(0, 8)}#1`;
-    const legacy = await insertAutoRunning(legacyKey, "review");
-    await expect(acquireFor(legacyKey, "review", legacy)).resolves.toEqual({
-      acquired: true,
-      leaseEpoch: 1,
-    });
-    const legacyClient = await pool.connect();
-    try {
-      const result = await replaceAutoWorkItem({
-        client: legacyClient,
-        target: { kind: "review", resourceKey: legacyKey },
-        onlyIfActive: true,
-        createWorkItem: async () => insertAutoQueued(legacyKey, "review"),
-      });
-      expect(result.supersededIds).toContain(legacy);
-    } finally {
-      legacyClient.release();
-    }
-    const legacyRow = await getLeaseRowFor(legacyKey, "review");
-    expect(legacyRow?.work_item_id).toBe(legacy);
-    expect(Number(legacyRow?.lease_epoch)).toBe(1);
-
-    const triageKey = `${OWNER}/supersede-triage-zero-${randomUUID().slice(0, 8)}#1`;
-    const triageClient = await pool.connect();
-    try {
-      const result = await replaceAutoWorkItem({
-        client: triageClient,
-        target: { kind: "triage", resourceKey: triageKey },
-        onlyIfActive: true,
-        createWorkItem: async () => insertAutoQueued(triageKey, "review"),
-      });
-      expect(result).toEqual({ workItemId: null, supersededIds: [], lifecycleChanges: [] });
-    } finally {
-      triageClient.release();
-    }
-    expect(await getLeaseRowFor(triageKey, "triage")).toBeNull();
   });
 
   it("auto supersede never steals a live slash holder (review + description)", async () => {

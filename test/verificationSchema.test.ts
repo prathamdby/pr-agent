@@ -1,81 +1,30 @@
 import * as v from "valibot";
 import { describe, expect, it } from "vitest";
 import {
-  TriagePayloadSchema,
-  validateTriageVerdicts,
   VerificationPayloadSchema,
   validateVerificationVerdicts,
-} from "../src/review/triageSchema.ts";
-
-describe("triage schema", () => {
-  it("accepts one verdict per inventory thread", () => {
-    const payload = v.parse(TriagePayloadSchema, {
-      verdicts: [
-        {
-          verdict: "fixed",
-          threadRootCommentId: 1,
-          commitSha: "abcdef1",
-          evidence: "guarded null user",
-        },
-        {
-          verdict: "dismissed",
-          threadRootCommentId: 2,
-          evidence: "maintainer said intentional",
-        },
-      ],
-    });
-
-    expect(
-      validateTriageVerdicts({
-        payload,
-        inventory: [
-          { threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false },
-          { threadRootCommentId: 2, hasAuthorizedMaintainerDecision: true },
-        ],
-        committedShas: ["abcdef1"],
-        commitByThreadRootCommentId: new Map([[1, "abcdef1"]]),
-      }),
-    ).toEqual([]);
-  });
-
-  it("rejects hallucinated ids, unknown commits, missing verdicts, and dismissed without authorization", () => {
-    const payload = v.parse(TriagePayloadSchema, {
-      verdicts: [
-        {
-          verdict: "fixed",
-          threadRootCommentId: 1,
-          commitSha: "deadbee",
-          evidence: "changed",
-        },
-        {
-          verdict: "dismissed",
-          threadRootCommentId: 3,
-          evidence: "no reply exists",
-        },
-      ],
-    });
-
-    expect(
-      validateTriageVerdicts({
-        payload,
-        inventory: [
-          { threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false },
-          { threadRootCommentId: 2, hasAuthorizedMaintainerDecision: false },
-          { threadRootCommentId: 3, hasAuthorizedMaintainerDecision: false },
-        ],
-        committedShas: ["abcdef1"],
-        commitByThreadRootCommentId: new Map([[2, "abcdef1"]]),
-      }),
-    ).toEqual([
-      "fixed verdict for 1 references an unknown commit",
-      "dismissed verdict for 3 requires an authorized maintainer decision",
-      "threadRootCommentId 2 is missing a verdict",
-      "threadRootCommentId 2 has commit abcdef1 but no fixed verdict",
-    ]);
-  });
-});
+} from "../src/review/verificationSchema.ts";
 
 describe("verification schema", () => {
+  it("rejects autonomous already-resolved verdicts", () => {
+    const payload = v.parse(VerificationPayloadSchema, {
+      verdicts: [
+        {
+          verdict: "already-resolved",
+          threadRootCommentId: 1,
+          evidence: "looks fixed without commit",
+        },
+      ],
+    });
+    const issues = validateVerificationVerdicts({
+      payload,
+      inventory: [{ threadRootCommentId: 1, hasAuthorizedMaintainerDecision: false }],
+      pushedShas: ["abcdef1"],
+    });
+    expect(issues).toContain(
+      "already-resolved verdict for 1 is disabled; cite a pushed commit with fixed or use skipped/dismissed",
+    );
+  });
   it("accepts one verdict per inventory thread with pushed shas", () => {
     const payload = v.parse(VerificationPayloadSchema, {
       verdicts: [
@@ -133,7 +82,7 @@ describe("verification schema", () => {
         pushedShas: ["abcdef1"],
       }),
     ).toEqual([
-      "fixed verdict for 1 references an unknown commit; cite a pushed commit from the request, or use already-resolved",
+      "fixed verdict for 1 references an unknown commit; cite a pushed commit from the request",
       "dismissed verdict for 3 requires an authorized maintainer decision",
       "threadRootCommentId 2 is missing a verdict",
     ]);
@@ -311,21 +260,6 @@ describe("verification schema", () => {
         pushedShas: [],
       }),
     ).toContain("objection 99 is not in the verification inventory");
-  });
-
-  it("drops objection decisions when a triage payload is parsed", () => {
-    const parsed = v.parse(TriagePayloadSchema, {
-      verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "still open" }],
-      objectionDecisions: [
-        {
-          decision: "hold",
-          commentId: 50,
-          updatedAt: "2026-01-01T14:32:47Z",
-          body: "Still open.",
-        },
-      ],
-    });
-    expect(parsed).not.toHaveProperty("objectionDecisions");
   });
 
   it("matches short SHA prefix against full SHA from API", () => {

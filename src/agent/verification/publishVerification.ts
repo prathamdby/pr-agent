@@ -52,7 +52,7 @@ import type {
   VerificationObjectionDecision,
   VerificationPayload,
   VerificationVerdict,
-} from "../../review/triageSchema.ts";
+} from "../../review/verificationSchema.ts";
 import { VERIFICATION_STUB_MARKER, VERIFICATION_PUBLISH_LENS } from "../../settings/index.ts";
 import {
   loadVerificationThreadLedger,
@@ -1011,8 +1011,10 @@ export async function publishVerification(
     const prior = ledger.threads[String(verdict.threadRootCommentId)];
 
     switch (verdict.verdict) {
-      case "fixed":
       case "already-resolved": {
+        break;
+      }
+      case "fixed": {
         const resolution = params.resolutionByRootCommentId.get(verdict.threadRootCommentId);
         const findingId = thread.findingId;
         if (!resolution || findingId == null) {

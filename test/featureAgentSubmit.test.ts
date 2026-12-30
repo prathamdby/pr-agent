@@ -5,103 +5,10 @@ import { makeTestConfig } from "./helpers/config.ts";
 import { runValidationRepairLoop } from "../src/agent/runtime/featureSession.ts";
 import { describe, expect, it, vi } from "vitest";
 import * as evlog from "../src/evlog.ts";
-import { buildSubmitTriageTool, createSubmitTriageState } from "../src/agent/triage/triageRun.ts";
-import type { TriageWorkspaceToolState } from "../src/agent/triage/triageRun.ts";
-import type { WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 
-function inventoryThread(): BotFindingThread {
-  return {
-    rootCommentId: 1,
-    lens: "review",
-    path: "src/a.ts",
-    line: 1,
-    severity: "P1",
-    titleSnippet: "Guard the missing value",
-    humanReplies: [],
-    threadUrl: "https://example.com/threads/1",
-  };
-}
-
-function buildTool(thread: BotFindingThread = inventoryThread()) {
-  const submitState = createSubmitTriageState();
-  const checkout = { listCommittedShas: () => [] } as unknown as WritablePrCheckout;
-  const workspaceState = {
-    commitByThreadRootCommentId: new Map(),
-  } as unknown as TriageWorkspaceToolState;
-  const tool = buildSubmitTriageTool({
-    owner: "o",
-    repo: "r",
-    prNumber: 1,
-    inventory: [thread],
-    checkout,
-    workspaceState,
-    submitState,
-  });
-  return { ...tool, submitState };
-}
-
-const skippedVerdict = { verdict: "skipped", threadRootCommentId: 1, reason: "later" };
-const dismissedVerdict = {
-  verdict: "dismissed",
-  threadRootCommentId: 1,
-  evidence: "false positive",
-};
-
-describe("submitTriage tool", () => {
-  it("accepts a valid verdict payload", async () => {
-    const { executor, submitState } = buildTool();
-
-    await expect(executor({ verdicts: [skippedVerdict] })).resolves.toEqual({ ok: true });
-    expect(submitState.payload?.verdicts).toEqual([skippedVerdict]);
-  });
-
-  it("repairs a stringified verdicts array at the parse seam", async () => {
-    const { executor, submitState } = buildTool();
-
-    await expect(executor({ verdicts: JSON.stringify([skippedVerdict]) })).resolves.toEqual({
-      ok: true,
-    });
-    expect(submitState.payload?.verdicts).toEqual([skippedVerdict]);
-  });
-
-  it("rejects unrepairable payloads with the formatted issue list", async () => {
-    const { executor, submitState } = buildTool();
-
-    await expect(executor({ verdicts: "not json" })).rejects.toMatchObject({
-      code: "triage.validation_failed",
-    });
-    expect(submitState.lastValidationError).toContain("verdicts");
-  });
-
-  it("rejects dismissal from an unauthorized reply", async () => {
-    const { executor, submitState } = buildTool({
-      ...inventoryThread(),
-      humanReplies: ["false positive"],
-      untrustedReplies: ["false positive"],
-      authorizedReplies: [],
-    });
-
-    await expect(executor({ verdicts: [dismissedVerdict] })).rejects.toMatchObject({
-      code: "triage.validation_failed",
-    });
-    expect(submitState.lastValidationError).toContain("authorized maintainer decision");
-  });
-
-  it("accepts dismissal only with a server-authorized reply", async () => {
-    const { executor } = buildTool({
-      ...inventoryThread(),
-      humanReplies: ["false positive"],
-      authorizedReplies: ["false positive"],
-      untrustedReplies: [],
-    });
-
-    await expect(executor({ verdicts: [dismissedVerdict] })).resolves.toEqual({ ok: true });
-  });
-});
-
 describe("feature submit repair", () => {
-  it.each(["verification", "description", "triage"])(
+  it.each(["verification", "description"])(
     "%s retains the error after the final capped repair",
     async (role) => {
       const info = vi.spyOn(evlog, "logInfo").mockImplementation(() => undefined);
@@ -111,7 +18,7 @@ describe("feature submit repair", () => {
         let calls = 0;
         await runValidationRepairLoop({
           rounds: 2,
-          role: role as "verification" | "description" | "triage",
+          role: role as "verification" | "description",
           phase: role,
           shouldContinue: () => true,
           getValidationError: () => error,
@@ -261,7 +168,7 @@ describe("submitVerification tool", () => {
 });
 
 describe("injected feature agent", () => {
-  it.each(["verification", "description", "triage"] as const)(
+  it.each(["verification", "description"] as const)(
     "%s preserves repair budgets and disposes the injected adapter",
     async (role) => {
       const state = { lastValidationError: "invalid payload", payload: null };
@@ -275,7 +182,7 @@ describe("injected feature agent", () => {
           finalize: {
             phase: role,
             checkpointId: `${role}:${role}`,
-            maxToolRounds: role === "triage" ? 32 : 4,
+            maxToolRounds: 4,
           },
           nudge: "submit now",
           nudgeRounds: 1,
@@ -304,11 +211,9 @@ describe("injected feature agent", () => {
       expect(result.lastText).toBe("");
       expect(fake?.controls.sends).toHaveLength(6);
       expect(fake?.controls.sends[0]?.opts.maxToolRounds).toBe(32);
-      expect(
-        fake?.controls.sends
-          .slice(1)
-          .every(({ opts }) => opts.maxToolRounds === (role === "triage" ? 32 : 4)),
-      ).toBe(true);
+      expect(fake?.controls.sends.slice(1).every(({ opts }) => opts.maxToolRounds === 4)).toBe(
+        true,
+      );
       await expect(
         fake?.session.send("late", { phase: role, checkpointId: "late" }),
       ).rejects.toMatchObject({ code: "runtime.session_disposed" });

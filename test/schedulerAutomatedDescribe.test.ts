@@ -106,6 +106,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
         headers: makeAutomatedHeaders(),
         ref: makePrRef(),
         action: "opened",
+        opts: { authorTrust: "trusted" },
       },
       intakeLog,
     );
@@ -114,6 +115,34 @@ describe("makeAgentWorkScheduler automated describe", () => {
     expect(sentQueues).toContain(ACK_QUEUE);
     expect(sentQueues).toContain(DESCRIPTION_QUEUE);
     expect(sentQueues).toContain(CI_PROJECTION_QUEUE);
+  });
+
+  it("does not auto-enqueue description on opened for untrusted fork PRs", async () => {
+    const sentQueues: string[] = [];
+    const boss = makeBoss(sentQueues);
+
+    const client = mockAutomatedClient();
+    const pool = {} as Pool;
+    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+
+    const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
+    const intakeLog = createOperationLogger({
+      method: "POST",
+      path: "/webhooks",
+    });
+
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "opened",
+        opts: { authorTrust: "awaiting_maintainer_approval" },
+      },
+      intakeLog,
+    );
+
+    expect(sentQueues).not.toContain(DESCRIPTION_QUEUE);
   });
 
   it("does not enqueue a replacement review on synchronize when no review is active", async () => {
@@ -228,6 +257,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
         headers: makeAutomatedHeaders(),
         ref: makePrRef(),
         action: "synchronize",
+        opts: { authorTrust: "trusted" },
       },
       intakeLog,
     );
@@ -260,6 +290,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
         headers: makeAutomatedHeaders(),
         ref: makePrRef(),
         action: "synchronize",
+        opts: { authorTrust: "trusted" },
       },
       intakeLog,
     );
@@ -267,6 +298,35 @@ describe("makeAgentWorkScheduler automated describe", () => {
     expect(sentQueues).toContain(VERIFICATION_QUEUE);
     expect(sentQueues).toContain(CI_PROJECTION_QUEUE);
     expect(sentQueues).not.toContain(REVIEW_QUEUE);
+    expect(sentQueues).not.toContain(DESCRIPTION_QUEUE);
+  });
+
+  it("does not auto-enqueue verification on synchronize for untrusted fork PRs", async () => {
+    const sentQueues: string[] = [];
+    const boss = makeBoss(sentQueues);
+
+    const client = mockAutomatedClient();
+    const pool = {} as Pool;
+    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+
+    const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
+    const intakeLog = createOperationLogger({
+      method: "POST",
+      path: "/webhooks",
+    });
+
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "synchronize",
+        opts: { authorTrust: "awaiting_maintainer_approval" },
+      },
+      intakeLog,
+    );
+
+    expect(sentQueues).not.toContain(VERIFICATION_QUEUE);
     expect(sentQueues).not.toContain(DESCRIPTION_QUEUE);
   });
 

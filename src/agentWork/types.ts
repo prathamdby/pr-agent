@@ -3,19 +3,17 @@ import {
   ASK_QUEUE,
   DESCRIPTION_QUEUE,
   REVIEW_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
 } from "../settings/index.ts";
 import type { ReviewMode } from "../review/reviewSchema.ts";
 import type { WorkSource } from "../review/reviewSchema.ts";
 
-export type WorkType = "review" | "ask" | "description" | "triage" | "verification";
+export type WorkType = "review" | "ask" | "description" | "verification";
 
 export const WORK_QUEUES = {
   review: REVIEW_QUEUE,
   ask: ASK_QUEUE,
   description: DESCRIPTION_QUEUE,
-  triage: TRIAGE_QUEUE,
   verification: VERIFICATION_QUEUE,
 } as const satisfies Record<WorkType, string>;
 export const WORK_STATUSES = [
@@ -87,13 +85,6 @@ export type AckJobData = JobCorrelation & {
     readonly cancelledWorkItemIds?: readonly string[];
     readonly attribution: ReviewCancelAttribution;
   };
-  readonly cancelTriage?: {
-    readonly workItemId: string;
-    readonly cancelledWorkItemIds?: readonly string[];
-    readonly attribution: ReviewCancelAttribution;
-    readonly targets: readonly AckTarget[];
-    readonly replyTarget: ReplyTarget;
-  };
   readonly reply?: {
     readonly target: ReplyTarget;
     readonly body: string;
@@ -113,11 +104,6 @@ export type AskJobData = JobCorrelation & {
 
 export type DescriptionJobData = JobCorrelation & {
   readonly kind: "description";
-  readonly workItemId: string;
-};
-
-export type TriageJobData = JobCorrelation & {
-  readonly kind: "triage";
   readonly workItemId: string;
 };
 
@@ -191,30 +177,6 @@ export type DescriptionWorkPayload = {
   readonly ackTargets?: readonly AckTarget[];
 };
 
-export type TriageScope = "all" | "thread";
-
-export type TriageMode = "apply" | "preview" | "bulk";
-
-export type TriageWorkPayload = {
-  readonly source: "slash";
-  readonly repositorySizeKb?: number;
-  readonly commenterId?: number;
-  readonly commentId: number;
-  readonly scope: TriageScope;
-  readonly mode?: TriageMode;
-  readonly excludeThreadRootCommentIds?: readonly number[];
-  readonly threadAnchorCommentId?: number;
-  readonly needsThreadRootResolution?: boolean;
-  readonly replyTarget: ReplyTarget;
-  readonly publishDegraded?: boolean;
-  readonly ackTargets?: readonly AckTarget[];
-  readonly cancelAttribution?: ReviewCancelAttribution;
-};
-
-export function triageMode(payload: Pick<TriageWorkPayload, "mode">): TriageMode {
-  return payload.mode ?? "apply";
-}
-
 export type VerificationTriggerKind =
   | "push"
   | "thread_reply"
@@ -262,13 +224,6 @@ export type DescriptionWorkItem = WorkItemBase & {
   readonly payload: DescriptionWorkPayload;
 };
 
-export type TriageWorkItem = WorkItemBase & {
-  readonly type: "triage";
-  readonly source: "slash";
-  readonly reviewLens: null;
-  readonly payload: TriageWorkPayload;
-};
-
 export type VerificationWorkItem = WorkItemBase & {
   readonly type: "verification";
   readonly source: WorkSource;
@@ -280,20 +235,17 @@ export type AgentWorkItem =
   | ReviewWorkItem
   | AskWorkItem
   | DescriptionWorkItem
-  | TriageWorkItem
   | VerificationWorkItem;
 
 type ReviewWorkItemCore = Omit<ReviewWorkItem, "payload">;
 type AskWorkItemCore = Omit<AskWorkItem, "payload">;
 type DescriptionWorkItemCore = Omit<DescriptionWorkItem, "payload">;
-type TriageWorkItemCore = Omit<TriageWorkItem, "payload">;
 type VerificationWorkItemCore = Omit<VerificationWorkItem, "payload">;
 
 export type AgentWorkItemCore =
   | ReviewWorkItemCore
   | AskWorkItemCore
   | DescriptionWorkItemCore
-  | TriageWorkItemCore
   | VerificationWorkItemCore;
 
 export function isWorkItemType<T extends WorkType>(

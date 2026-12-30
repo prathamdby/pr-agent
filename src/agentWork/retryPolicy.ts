@@ -16,7 +16,6 @@ export type RetryDisposition = "transient" | "deterministic" | "terminal";
 
 const DETERMINISTIC_FAILURE_CODES: ReadonlySet<AppErrorCode> = new Set([
   "verification.missing_submit",
-  "triage.missing_submit",
   "review.specialist_invalid_report",
 ]);
 

@@ -23,8 +23,8 @@ jobs:
       backend: ${{ steps.filter.outputs.backend }}
       site: ${{ steps.filter.outputs.site }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter
         with:
           filters: |
@@ -84,8 +84,68 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/ci-gate.sh
+      - run: |
+          # Required-check gate. `check` must succeed on every pull request. Path-selected
+          # jobs must succeed; unselected jobs may skip. `commit-messages` skips on a push
+          # to main.
+          set -euo pipefail
+
+          : "${CHANGES_RESULT:?}"
+          : "${CHECK_RESULT:?}"
+          : "${UNIT_RESULT:?}"
+          : "${COMMIT_MESSAGES_RESULT:?}"
+          : "${INTEGRATION_RESULT:?}"
+          : "${DOCKER_RESULT:?}"
+          : "${SITE_RESULT:?}"
+          : "${BACKEND_SELECTED:?}"
+          : "${SITE_SELECTED:?}"
+
+          echo "changes=${CHANGES_RESULT} check=${CHECK_RESULT} unit=${UNIT_RESULT} commit-messages=${COMMIT_MESSAGES_RESULT} integration=${INTEGRATION_RESULT} docker=${DOCKER_RESULT} site=${SITE_RESULT} backend=${BACKEND_SELECTED} site_filter=${SITE_SELECTED}"
+
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "gate: failing on changes=${CHANGES_RESULT}"
+            exit 1
+          fi
+          if [ "$CHECK_RESULT" != "success" ]; then
+            echo "gate: check must succeed, got ${CHECK_RESULT}"
+            exit 1
+          fi
+          if [ "$UNIT_RESULT" != "success" ]; then
+            echo "gate: unit must succeed, got ${UNIT_RESULT}"
+            exit 1
+          fi
+          case "$COMMIT_MESSAGES_RESULT" in
+            success|skipped) ;;
+            *)
+              echo "gate: failing on commit-messages=${COMMIT_MESSAGES_RESULT}"
+              exit 1
+              ;;
+          esac
+
+          require_selected() {
+            name="$1"
+            result="$2"
+            selected="$3"
+            if [ "$selected" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                echo "gate: $name selected but result=$result"
+                exit 1
+              fi
+            else
+              case "$result" in
+                success|skipped) ;;
+                *)
+                  echo "gate: failing on $name=$result"
+                  exit 1
+                  ;;
+              esac
+            fi
+          }
+
+          require_selected integration "$INTEGRATION_RESULT" "$BACKEND_SELECTED"
+          require_selected docker "$DOCKER_RESULT" "$BACKEND_SELECTED"
+          require_selected site "$SITE_RESULT" "$SITE_SELECTED"
+          echo "gate green"
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CHECK_RESULT: ${{ needs.check.result }}
@@ -106,8 +166,8 @@ jobs:
       matrix:
         node: [pinned, "22.22.0"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           cache: npm
           node-version-file: .node-version
@@ -115,7 +175,7 @@ jobs:
         if: matrix.node != 'pinned'
         working-directory: ${{ runner.temp }}
         run: npm install --global --prefix "$RUNNER_TEMP/pr-agent-npm" --ignore-scripts --engine-strict --min-release-age=7 npm@11.19.1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: matrix.node != 'pinned'
         with:
           node-version: ${{ matrix.node }}
@@ -138,8 +198,8 @@ jobs:
       matrix:
         node: [pinned, "22.22.0"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           cache: npm
           node-version-file: .node-version
@@ -147,7 +207,7 @@ jobs:
         if: matrix.node != 'pinned'
         working-directory: ${{ runner.temp }}
         run: npm install --global --prefix "$RUNNER_TEMP/pr-agent-npm" --ignore-scripts --engine-strict --min-release-age=7 npm@11.19.1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: matrix.node != 'pinned'
         with:
           node-version: ${{ matrix.node }}
@@ -162,14 +222,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Fetch base branch
         run: git fetch --no-tags origin "$BASE_REF"
         env:
           BASE_REF: ${{ github.base_ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
       - name: Check PR commit messages
@@ -199,8 +259,8 @@ jobs:
     env:
       DATABASE_URL: postgres://pr_agent:pr_agent@localhost:5432/pr_agent
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           cache: npm
           node-version-file: .node-version
@@ -213,16 +273,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: false
           load: true
           tags: pr-agent:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
       - name: Assert runtime layout without catalog
         run: |
           docker run --rm --entrypoint sh pr-agent:ci -c '
@@ -372,8 +432,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
       - name: Install Bun 1.5.0

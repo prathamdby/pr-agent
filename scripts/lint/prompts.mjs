@@ -18,7 +18,6 @@ export const PROMPT_ROLES = [
   "tests",
   "orchestrator",
   "ask",
-  "triage",
   "verification",
   "description",
   "ci",

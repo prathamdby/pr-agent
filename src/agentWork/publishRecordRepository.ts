@@ -42,7 +42,7 @@ export async function claimSummaryCommentCreation(
      SELECT $1, $2, $3, $4, 'summary_comment_claim', 'completed', $5, '{}'::jsonb
       WHERE $5::bigint IS NULL OR EXISTS (
         SELECT 1 FROM pr_actor_leases
-         WHERE work_item_id = $2 AND lease_epoch = $5
+         WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
       )
 	     ON CONFLICT (resource_key, review_lens, step) WHERE review_lens <> 'ask' AND step <> 'check_run'
      DO NOTHING`,
@@ -179,7 +179,6 @@ export async function getLatestReviewCheckRunGithubIdForHead(
 export type LatestReviewVerdictState = {
   readonly checkRunIdForHead: number | null;
   readonly outcome: "none" | "incomplete" | "complete_published";
-  readonly carriedFromHeadSha: string | null;
 };
 
 type ReviewCheckRecordRow = {
@@ -234,10 +233,9 @@ export async function getLatestReviewVerdictState(
   pool: Pool | PoolClient,
   resourceKey: string,
   headSha: string,
-  options?: { readonly allowCrossHeadCarry?: boolean },
 ): Promise<LatestReviewVerdictState> {
   if (typeof pool.query !== "function") {
-    return { checkRunIdForHead: null, outcome: "none", carriedFromHeadSha: null };
+    return { checkRunIdForHead: null, outcome: "none" };
   }
   const [checkForHead, headCheck, headSummary] = await Promise.all([
     getLatestReviewCheckRunGithubIdForHead(pool, resourceKey, headSha),
@@ -270,44 +268,9 @@ export async function getLatestReviewVerdictState(
     return {
       checkRunIdForHead: checkForHead,
       outcome: evaluateReviewVerdictRows(headCheck, headSummary),
-      carriedFromHeadSha: null,
     };
   }
-  if (!options?.allowCrossHeadCarry) {
-    return { checkRunIdForHead: checkForHead, outcome: "none", carriedFromHeadSha: null };
-  }
-  const [priorCheck, priorSummary] = await Promise.all([
-    queryOne<ReviewCheckRecordRow>(
-      pool,
-      `SELECT pr.work_item_id, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
-		     FROM publish_records pr
-		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
-		    WHERE pr.resource_key = $1
-		      AND pr.step = 'check_run'
-		    ORDER BY pr.updated_at DESC, pr.id DESC
-		    LIMIT 1`,
-      [resourceKey],
-    ),
-    queryOne<ReviewSummaryRecordRow>(
-      pool,
-      `SELECT pr.work_item_id, pr.status, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
-		     FROM publish_records pr
-		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
-		    WHERE pr.resource_key = $1
-		      AND pr.step IN ('summary_comment', 'summary')
-		      AND pr.review_lens != 'verification'
-		    ORDER BY pr.updated_at DESC, pr.id DESC
-		    LIMIT 1`,
-      [resourceKey],
-    ),
-  ]);
-  const priorOutcome = evaluateReviewVerdictRows(priorCheck, priorSummary);
-  const priorHeadSha = priorCheck?.head_sha ?? priorSummary?.head_sha ?? null;
-  return {
-    checkRunIdForHead: checkForHead,
-    outcome: priorOutcome,
-    carriedFromHeadSha: priorOutcome === "complete_published" ? priorHeadSha : null,
-  };
+  return { checkRunIdForHead: checkForHead, outcome: "none" };
 }
 
 const selectedOwnVerdictSchema = v.object({
@@ -465,7 +428,7 @@ export async function recordOwnVerdictSurfaceState(
                 OR (i.status <> 'failed' AND i.detail->'__mutating' = 'true'::jsonb)))
           ))
           AND ($7::bigint IS NULL OR EXISTS (
-            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $7
+            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $7 AND expires_at > now()
           ))`,
       [
         params.workItemId,
@@ -548,7 +511,7 @@ async function reconcileSavedOwnVerdictAcceptance(
           AND mutation_kind = ANY($2::text[])
           AND detail ? '__result' AND status <> 'reconciled'
           AND ($3::bigint IS NULL OR EXISTS (
-            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $3
+            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $3 AND expires_at > now()
           ))`,
       [
         params.workItemId,
@@ -619,7 +582,7 @@ export async function claimOwnVerdict(
             AND resource_key = $3 AND review_lens = $4
             AND ($5::bigint IS NOT NULL OR status IN ('completed', 'failed', 'cancelled', 'superseded'))
         ) AND ($5::bigint IS NULL OR EXISTS (
-          SELECT 1 FROM pr_actor_leases WHERE work_item_id = $2 AND lease_epoch = $5
+          SELECT 1 FROM pr_actor_leases WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
         ))
        ON CONFLICT (work_item_id, review_lens, step) WHERE step = 'check_run'
        DO UPDATE SET detail = publish_records.detail || EXCLUDED.detail, updated_at = now()
@@ -628,7 +591,7 @@ export async function claimOwnVerdict(
          AND COALESCE(publish_records.detail->>'conclusion', '') = ''
          AND (EXCLUDED.lease_epoch IS NULL OR EXISTS (
            SELECT 1 FROM pr_actor_leases WHERE work_item_id = EXCLUDED.work_item_id
-             AND lease_epoch = EXCLUDED.lease_epoch
+             AND lease_epoch = EXCLUDED.lease_epoch AND expires_at > now()
          ))`,
           [
             crypto.randomUUID(),
@@ -662,7 +625,7 @@ export async function claimOwnVerdict(
         WHERE work_item_id = $1 AND resource_key = $2 AND review_lens = $3 AND step = 'check_run'
           AND detail->'selectedOwnVerdict' = $5::jsonb
           AND ($6::bigint IS NULL OR EXISTS (
-            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $6
+            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $6 AND expires_at > now()
           ))`,
           [
             params.workItemId,
@@ -708,7 +671,7 @@ export async function recordOwnVerdictSurfaceApplied(
         AND COALESCE(detail->>CASE WHEN $5 THEN 'ownCheckState' ELSE 'ownStatusState' END, '')
               <> 'skipped-for-this-run'
         AND ($9::bigint IS NULL OR EXISTS (
-          SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $9
+          SELECT 1 FROM pr_actor_leases WHERE work_item_id = $1 AND lease_epoch = $9 AND expires_at > now()
         ))`,
         [
           params.workItemId,
@@ -788,7 +751,7 @@ export async function reserveReviewCheckRun(
 			 SELECT $1, $2, $3, $4, 'check_run', 'pending', $5, $6::jsonb
 			  WHERE $5::bigint IS NULL OR EXISTS (
 			    SELECT 1 FROM pr_actor_leases
-			     WHERE work_item_id = $2 AND lease_epoch = $5
+			     WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
 			  )
 			 ON CONFLICT (work_item_id, review_lens, step) WHERE step = 'check_run'
 			 DO UPDATE SET detail = publish_records.detail || EXCLUDED.detail,
@@ -801,7 +764,7 @@ export async function reserveReviewCheckRun(
            AND publish_records.detail->>'status' IS DISTINCT FROM 'starting'
            AND (EXCLUDED.lease_epoch IS NULL OR EXISTS (
              SELECT 1 FROM pr_actor_leases WHERE work_item_id = EXCLUDED.work_item_id
-               AND lease_epoch = EXCLUDED.lease_epoch
+               AND lease_epoch = EXCLUDED.lease_epoch AND expires_at > now()
            ))`,
         [
           crypto.randomUUID(),
@@ -838,7 +801,7 @@ export async function recordReviewCheckRun(
          SELECT $1, $2, $3, $4, 'check_run', $5, 'completed', $6, $7::jsonb
           WHERE $6::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
-             WHERE work_item_id = $2 AND lease_epoch = $6
+             WHERE work_item_id = $2 AND lease_epoch = $6 AND expires_at > now()
           )
 			 ON CONFLICT (work_item_id, review_lens, step) WHERE step = 'check_run'
 			 DO UPDATE SET resource_key = EXCLUDED.resource_key,
@@ -850,7 +813,7 @@ export async function recordReviewCheckRun(
          WHERE EXCLUDED.lease_epoch IS NULL OR EXISTS (
            SELECT 1 FROM pr_actor_leases
             WHERE work_item_id = EXCLUDED.work_item_id
-              AND lease_epoch = EXCLUDED.lease_epoch
+              AND lease_epoch = EXCLUDED.lease_epoch AND expires_at > now()
          )`,
         [
           crypto.randomUUID(),
@@ -888,7 +851,7 @@ export async function releaseUnstartedReviewCheckRunReservation(
       ? ""
       : `AND EXISTS (
            SELECT 1 FROM pr_actor_leases
-            WHERE work_item_id = $1 AND lease_epoch = $${leaseParam}
+            WHERE work_item_id = $1 AND lease_epoch = $${leaseParam} AND expires_at > now()
          )
          AND (
            lease_epoch = $${leaseParam}
@@ -929,7 +892,7 @@ export async function releaseUnstartedReviewCheckRunReservation(
   return (result.rowCount ?? 0) > 0;
 }
 
-export async function listTriageEligibleInlineReviews(
+export async function listVerificationEligibleInlineReviews(
   pool: Pool,
   resourceKey: string,
 ): Promise<Map<number, AnyReviewLens>> {
@@ -1230,14 +1193,7 @@ export function matchesVerificationThreadCompletion(
   );
 }
 
-const TRIAGE_THREAD_KEY = /^triage:thread:(\d+)(?::resolve)?$/;
 const VERIFICATION_THREAD_KEY = /^verification:thread:(\d+)$/;
-
-function triageThreadRootFromOperationKey(operationKey: string) {
-  const match = TRIAGE_THREAD_KEY.exec(operationKey);
-  if (!match) return null;
-  return { rootCommentId: Number(match[1]), isResolve: operationKey.endsWith(":resolve") };
-}
 
 function verificationThreadRootFromOperationKey(operationKey: string): number | null {
   const match = VERIFICATION_THREAD_KEY.exec(operationKey);
@@ -1253,7 +1209,6 @@ export async function findCompletedPublishRecordId(
   const step = detail.step;
   if (typeof step !== "string") return null;
 
-  const triageThread = triageThreadRootFromOperationKey(intent.operationKey);
   const verificationRoot = verificationThreadRootFromOperationKey(intent.operationKey);
   if (
     verificationRoot != null &&
@@ -1263,7 +1218,6 @@ export async function findCompletedPublishRecordId(
   ) {
     return null;
   }
-  if (triageThread?.isResolve) return null;
 
   const values: unknown[] = [workItemId, step];
   let query = `
@@ -1286,10 +1240,7 @@ export async function findCompletedPublishRecordId(
     query += ` AND detail @> jsonb_build_object('batches', jsonb_build_array(jsonb_build_object('batchId', $${values.length}::text)))`;
   }
 
-  if (triageThread != null) {
-    values.push(String(triageThread.rootCommentId));
-    query += ` AND detail @> jsonb_build_object('actedThreadIds', jsonb_build_array(($${values.length}::text)::bigint))`;
-  } else if (verificationRoot != null) {
+  if (verificationRoot != null) {
     values.push(String(verificationRoot));
     const rootIndex = values.length;
     values.push(

@@ -70,11 +70,7 @@ import {
   type CiCheckFact,
   type CiCheckRunSnapshot,
 } from "../../src/review/ci.ts";
-import {
-  renderCiRollupMarker,
-  parseCiSummaryMarkerVersion,
-  renderCiSummaryCell,
-} from "../../src/review/ci.ts";
+import { parseCiSummaryMarkerVersion, renderCiSummaryCell } from "../../src/review/ci.ts";
 import { createFindingLedger } from "../../src/review/orchestrator/orchestratorTypes.ts";
 import { tickProgressComment } from "../../src/review/orchestrator/orchestratorRun.ts";
 import { publishSummaryForTest } from "../helpers/reviewPublishTestHelpers.ts";
@@ -106,7 +102,6 @@ import {
   REVIEW_CI_SUMMARY_INCOMPLETE,
   REVIEW_QUEUE,
   REVIEW_SUMMARY_SENTINEL,
-  TRIAGE_SUMMARY_SENTINEL,
   VERIFICATION_PUBLISH_LENS,
   VERIFICATION_QUEUE,
 } from "../../src/settings/index.ts";
@@ -2498,67 +2493,6 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect(latest?.body).toContain("v=2");
   });
 
-  it("patches a triage rollup marker after a push whose work-item head is older", async () => {
-    const oldHead = "11".repeat(20);
-    const newHead = "22".repeat(20);
-    await insertReviewWorkItem(oldHead);
-    await applyCiStateIntake(
-      boss,
-      pool,
-      headers("check_run", `ci-state-triage-${randomUUID().slice(0, 8)}`),
-      {
-        installationId: 9001,
-        owner: OWNER,
-        repo: REPO,
-        headSha: newHead,
-        fact: ciStateFact({
-          observed_at: "2026-09-13T00:00:30.000Z",
-        }),
-      },
-      intakeLog(),
-    );
-    const row = await loadPrHeadCiState(pool, OWNER, REPO, newHead);
-    expect(row?.rollup).toBe("failing");
-    expect(row?.version).toBe(1);
-
-    const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
-    fake.controls.setPullsForHead(newHead, [{ number: PR_NUMBER }]);
-    fake.controls.setProgressComment(
-      TRIAGE_SUMMARY_SENTINEL,
-      [
-        TRIAGE_SUMMARY_SENTINEL,
-        "",
-        "Full PR triage.",
-        `Evaluated head: \`${oldHead}\``,
-        "",
-        `CI: ${renderCiRollupMarker(newHead, 0, "none")}`,
-      ].join("\n"),
-      92,
-    );
-
-    await executeCiProjectionJob(
-      cfg,
-      pool,
-      boss,
-      {
-        kind: "ci_projection",
-        installationId: 9001,
-        owner: OWNER,
-        repo: REPO,
-        headSha: newHead,
-      },
-      {
-        createSurface: async () => fake.surface,
-        author: stubCiAuthor([]),
-      },
-    );
-
-    const seeded = await loadPrHeadCiState(pool, OWNER, REPO, newHead);
-    const latest = fake.controls.getProgressComment(TRIAGE_SUMMARY_SENTINEL);
-    expect(latest?.body).toContain(renderCiRollupMarker(newHead, seeded?.version ?? 0, "failing"));
-    expect(latest?.body).not.toContain(renderCiRollupMarker(newHead, 0, "none"));
-  });
-
   it("keeps an older-head cell when a later head is published and projected", async () => {
     const resourceKey = `${OWNER}/${REPO}#${PR_NUMBER}`;
     const headA = "33".repeat(20);
@@ -2849,17 +2783,6 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       reviewCommentBody(headSha, 0, workItemId),
       55,
     );
-    fake.controls.setProgressComment(
-      TRIAGE_SUMMARY_SENTINEL,
-      [
-        TRIAGE_SUMMARY_SENTINEL,
-        "",
-        "Full PR triage.",
-        "",
-        `CI: ${renderCiRollupMarker(headSha, 0, "none")}`,
-      ].join("\n"),
-      56,
-    );
 
     const job = {
       kind: "ci_projection" as const,
@@ -2879,8 +2802,6 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     expect(review?.body).toContain(REVIEW_CI_SUMMARY_INCOMPLETE);
     expect(review?.body).not.toContain("<!-- pr-agent:ci-rollup");
     expect(review?.body).not.toMatch(/All CI is passing/i);
-    const triage = fake.controls.getProgressComment(TRIAGE_SUMMARY_SENTINEL);
-    expect(triage?.body).toContain(renderCiRollupMarker(headSha, row?.version ?? 0, "unknown"));
 
     await executeCiProjectionJob(cfg, pool, boss, job, options);
     expect(getCiStatusCount(fake.controls.events)).toBe(2);
@@ -4926,11 +4847,6 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     );
     const fake = createFakePrSurface({ owner: OWNER, repo: REPO, prNumber: PR_NUMBER });
     fake.controls.setPullsForHead(headSha, [{ number: PR_NUMBER }]);
-    fake.controls.setProgressComment(
-      TRIAGE_SUMMARY_SENTINEL,
-      `${TRIAGE_SUMMARY_SENTINEL}\n\n${renderCiRollupMarker(headSha, 1, "pending")}`,
-      814,
-    );
     fake.controls.setProgressComment(
       REVIEW_SUMMARY_SENTINEL,
       reviewCommentBody(headSha, 1, workItemId),

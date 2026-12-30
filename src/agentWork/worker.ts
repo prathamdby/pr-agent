@@ -20,7 +20,6 @@ import { executeCiProjectionJob } from "./executors/ciProjectionExecutor.ts";
 import { createAskWorkExecution } from "./executors/askExecutor.ts";
 import { createDescriptionWorkExecution } from "./executors/descriptionExecutor.ts";
 import { createReviewWorkExecution } from "./executors/reviewExecutor.ts";
-import { createTriageWorkExecution } from "./executors/triageExecutor.ts";
 import { createVerificationWorkExecution } from "./executors/verificationExecutor.ts";
 import { productionInstallationSurface } from "./installationSurface.ts";
 import { leaseBinding } from "./writeFence.ts";
@@ -145,15 +144,6 @@ export function createWorkDefinitions(
         resolveHeadSha: resolveWorkItemHead,
       },
       createDescriptionWorkExecution(executionDependencies),
-    ),
-    triage: define(
-      {
-        type: "triage",
-        concurrency: dependencies.cfg.concurrency.triage,
-        contextPolicy: { commenterId: (item) => item.payload.commenterId },
-        resolveHeadSha: resolveWorkItemHead,
-      },
-      createTriageWorkExecution(executionDependencies),
     ),
     verification: define(
       {
@@ -422,7 +412,6 @@ export async function startWorkerConsumers(
     askConcurrency: cfg.concurrency.ask,
     ackConcurrency: cfg.concurrency.ack,
     descriptionConcurrency: cfg.concurrency.description,
-    triageConcurrency: cfg.concurrency.triage,
     verificationConcurrency: cfg.concurrency.verification,
   });
 

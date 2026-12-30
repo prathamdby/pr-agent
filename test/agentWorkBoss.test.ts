@@ -52,8 +52,6 @@ import {
   DESCRIPTION_QUEUE,
   REVIEW_DEAD_LETTER_QUEUE,
   REVIEW_QUEUE,
-  TRIAGE_DEAD_LETTER_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_DEAD_LETTER_QUEUE,
   VERIFICATION_QUEUE,
 } from "../src/settings/index.ts";
@@ -227,7 +225,6 @@ describe("ensureAgentQueues", () => {
       REVIEW_DEAD_LETTER_QUEUE,
       ASK_DEAD_LETTER_QUEUE,
       DESCRIPTION_DEAD_LETTER_QUEUE,
-      TRIAGE_DEAD_LETTER_QUEUE,
       VERIFICATION_DEAD_LETTER_QUEUE,
       CI_PROJECTION_DEAD_LETTER_QUEUE,
     ];
@@ -236,7 +233,6 @@ describe("ensureAgentQueues", () => {
       REVIEW_QUEUE,
       ASK_QUEUE,
       DESCRIPTION_QUEUE,
-      TRIAGE_QUEUE,
       VERIFICATION_QUEUE,
       CI_PROJECTION_QUEUE,
     ];
@@ -299,7 +295,6 @@ describe("ensureAgentQueues", () => {
         policy: "standard",
         deadLetter: DESCRIPTION_DEAD_LETTER_QUEUE,
       }),
-      expect.objectContaining({ policy: "standard", deadLetter: TRIAGE_DEAD_LETTER_QUEUE }),
       expect.objectContaining({
         policy: "standard",
         deadLetter: VERIFICATION_DEAD_LETTER_QUEUE,
@@ -323,7 +318,6 @@ describe("ensureAgentQueues", () => {
     const policies: Record<string, string> = {
       [REVIEW_QUEUE]: "key_strict_fifo",
       [DESCRIPTION_QUEUE]: "standard",
-      [TRIAGE_QUEUE]: "standard",
       [VERIFICATION_QUEUE]: "standard",
     };
     const boss = {
@@ -391,7 +385,6 @@ describe("ensureAgentQueues", () => {
     [REVIEW_QUEUE, REVIEW_DEAD_LETTER_QUEUE],
     [ASK_QUEUE, ASK_DEAD_LETTER_QUEUE],
     [DESCRIPTION_QUEUE, DESCRIPTION_DEAD_LETTER_QUEUE],
-    [TRIAGE_QUEUE, TRIAGE_DEAD_LETTER_QUEUE],
     [VERIFICATION_QUEUE, VERIFICATION_DEAD_LETTER_QUEUE],
     [CI_PROJECTION_QUEUE, CI_PROJECTION_DEAD_LETTER_QUEUE],
   ]);

@@ -57,7 +57,6 @@ import {
   makeAskWorkItem,
   makeDescriptionWorkItem,
   makeReviewWorkItem,
-  makeTriageWorkItem,
   makeVerificationWorkItem,
 } from "./helpers/agentWorkItems.ts";
 import type { WorkCompletion } from "../src/analytics/workCompleted.ts";
@@ -494,54 +493,51 @@ describe("durableJob analytics forwarding", () => {
     );
   });
 
-  it.each([
-    makeReviewWorkItem,
-    makeAskWorkItem,
-    makeDescriptionWorkItem,
-    makeTriageWorkItem,
-    makeVerificationWorkItem,
-  ])("reports an aborted execution without inventing a terminal completion", async (makeItem) => {
-    const item = makeItem({ installationId: 99 });
-    vi.mocked(repo.getWorkItemCore).mockResolvedValue(coreOf(item));
-    vi.mocked(repo.getWorkItemPayload).mockResolvedValue(item.payload);
-    const abort = new AbortController();
-    const job = { ...reviewJob(item.id, 0, 3), signal: abort.signal };
-    await runDurableWorkItem({
-      type: item.type,
-      cfg,
-      pool,
-      boss,
-      job,
-      runtime: createDurableRuntime({ installationSurface }),
-      contextPolicy: { commenterId: () => undefined },
-      resolveHeadSha: async () => ({ headSha: item.headSha }),
-      execute: async (_item, execution) => {
-        await execution.beginAttempt();
-        abort.abort();
-        throw new AppError({
-          domain: "agent",
-          kind: "session_aborted",
-          message: "Aborted",
-        });
-      },
-    });
-    const capture = mockPostHog.instances[0]?.capture;
-    expect(capture).toHaveBeenCalledTimes(1);
-    expect(capture).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event: "work execution stopped",
-        properties: expect.objectContaining({
-          work_item_id: item.id,
-          work_type: item.type,
-          reason: "job_aborted",
-          execution_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
-          attempt_count: 1,
+  it.each([makeReviewWorkItem, makeAskWorkItem, makeDescriptionWorkItem, makeVerificationWorkItem])(
+    "reports an aborted execution without inventing a terminal completion",
+    async (makeItem) => {
+      const item = makeItem({ installationId: 99 });
+      vi.mocked(repo.getWorkItemCore).mockResolvedValue(coreOf(item));
+      vi.mocked(repo.getWorkItemPayload).mockResolvedValue(item.payload);
+      const abort = new AbortController();
+      const job = { ...reviewJob(item.id, 0, 3), signal: abort.signal };
+      await runDurableWorkItem({
+        type: item.type,
+        cfg,
+        pool,
+        boss,
+        job,
+        runtime: createDurableRuntime({ installationSurface }),
+        contextPolicy: { commenterId: () => undefined },
+        resolveHeadSha: async () => ({ headSha: item.headSha }),
+        execute: async (_item, execution) => {
+          await execution.beginAttempt();
+          abort.abort();
+          throw new AppError({
+            domain: "agent",
+            kind: "session_aborted",
+            message: "Aborted",
+          });
+        },
+      });
+      const capture = mockPostHog.instances[0]?.capture;
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: "work execution stopped",
+          properties: expect.objectContaining({
+            work_item_id: item.id,
+            work_type: item.type,
+            reason: "job_aborted",
+            execution_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+            attempt_count: 1,
+          }),
         }),
-      }),
-    );
-    expect(repo.markWorkFailed).not.toHaveBeenCalled();
-    expect(repo.markWorkCompleted).not.toHaveBeenCalled();
-  });
+      );
+      expect(repo.markWorkFailed).not.toHaveBeenCalled();
+      expect(repo.markWorkCompleted).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["won", "lost", "cleanup_throw"] as const)(
     "keeps the real lightweight review profiling interval but gates capture (%s)",
@@ -698,7 +694,6 @@ describe("durableJob analytics forwarding", () => {
       replyTargetKind: "prConversation",
       durableDegradation: "reply_outcome_unknown",
     },
-    { kind: "triage", outcome: "published", scope: "thread" },
     {
       kind: "verification",
       outcome: "degraded",
@@ -782,11 +777,9 @@ describe("durableJob analytics forwarding", () => {
       const item =
         completion.kind === "ask"
           ? makeAskWorkItem({ installationId: 99 })
-          : completion.kind === "triage"
-            ? makeTriageWorkItem({ installationId: 99 })
-            : completion.kind === "verification"
-              ? makeVerificationWorkItem({ installationId: 99 })
-              : makeReviewWorkItem({ installationId: 99 });
+          : completion.kind === "verification"
+            ? makeVerificationWorkItem({ installationId: 99 })
+            : makeReviewWorkItem({ installationId: 99 });
       vi.mocked(repo.getWorkItemCore).mockResolvedValue(coreOf(item));
       vi.mocked(repo.getWorkItemPayload).mockResolvedValue(item.payload);
       await runDurableWorkItem({
@@ -829,7 +822,6 @@ describe("durableJob analytics forwarding", () => {
                 }
               : {}),
             ...(completion.kind === "ask" ? { reply_target_kind: "prConversation" } : {}),
-            ...(completion.kind === "triage" ? { scope: "thread" } : {}),
             ...(completion.kind === "verification" ? { inventory_narrowed: true } : {}),
             ...(completion.outcome === "degraded"
               ? {

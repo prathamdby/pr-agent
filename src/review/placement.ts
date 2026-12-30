@@ -244,7 +244,11 @@ export type ReviewPreflightMetadata = {
 export function buildReviewPreflightMetadataFromPullRequestFiles(
   prFiles: ListPullRequestFilesResult,
 ): ReviewPreflightMetadata {
-  const files = prFiles.files.map((file) => ({ filename: file.filename }));
+  const files = prFiles.files.map((file) => ({
+    filename: file.filename,
+    status: file.status,
+    previousFilename: file.previousFilename ?? null,
+  }));
   return {
     files,
     truncated: prFiles.truncated,
@@ -256,7 +260,11 @@ export function buildReviewPreflightMetadataFromPullRequestFiles(
 export function buildReviewPreflightMetadataFromWorkspace(
   workspace: LocalPrWorkspace,
 ): ReviewPreflightMetadata {
-  const files = workspace.reader.changedFiles.map((file) => ({ filename: file.path }));
+  const files = workspace.reader.changedFiles.map((file) => ({
+    filename: file.path,
+    status: file.status,
+    previousFilename: null,
+  }));
   return {
     files,
     truncated: workspace.reader.stats.truncated,

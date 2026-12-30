@@ -1116,7 +1116,6 @@ describe("createPiSession seam", () => {
       ...(await walk("src/review")),
       ...(await walk("src/agent/ask")),
       ...(await walk("src/agent/description")),
-      ...(await walk("src/agent/triage")),
       ...(await walk("src/agent/verification")),
       "src/agent/providers.ts",
     ];

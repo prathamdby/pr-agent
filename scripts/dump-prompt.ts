@@ -50,12 +50,6 @@ import {
   DESCRIPTION_SUBMIT_ONLY_NUDGE,
   buildDescriptionUserContent,
   renderDescriptionRepairPrompt,
-  triageSystemPrompt,
-  buildTriageUserContent,
-  TRIAGE_FINALIZE_COMMIT_THEN_SUBMIT,
-  TRIAGE_SUBMIT_ONLY_NUDGE,
-  TRIAGE_VALIDATION_REPAIR_HINT,
-  renderTriageRepairPrompt,
   verificationSystemPrompt,
   buildVerificationUserContent,
   VERIFICATION_SUBMIT_ONLY_NUDGE,
@@ -69,7 +63,6 @@ import {
 } from "../src/prompts/orchestratorPrompt.ts";
 import type { Config } from "../src/settings/index.ts";
 import type { LocalPrWorkspace } from "../src/prWorkspace/localPrWorkspace.ts";
-import type { WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
 import { createCachedPrDiffIndex } from "../src/prWorkspace/reviewDiffIndex.ts";
 import { createFindingLedger } from "../src/review/orchestrator/orchestratorTypes.ts";
 import {
@@ -93,12 +86,6 @@ import {
   buildSubmitDescriptionTool,
   createSubmitDescriptionState,
 } from "../src/agent/description/descriptionRun.ts";
-import {
-  buildSubmitTriageTool,
-  buildTriageWorkspaceTools,
-  createSubmitTriageState,
-  createTriageWorkspaceToolState,
-} from "../src/agent/triage/triageRun.ts";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import { buildCodemodePiTool } from "../src/agent/runtime/codemode.ts";
 import { buildWorkspaceTools } from "../src/agent/tools/workspaceToolset.ts";
@@ -183,23 +170,6 @@ async function dumpAll() {
     },
     cleanup: unavailable,
   };
-  const checkout: WritablePrCheckout = {
-    dir: "",
-    reader: {
-      readSource: unavailable,
-      readFile: unavailable,
-      refuseFile: unavailable,
-      agentCwd: "",
-      grepLiteral: unavailable,
-      getDiffForPath: unavailable,
-    },
-    headRef: "",
-    baseSha: "",
-    commit: unavailable,
-    push: unavailable,
-    listCommittedShas: () => [],
-    listCommittedDetails: () => [],
-  };
   const local = buildWorkspaceTools(workspace.reader);
   const specialist = withCodemode([...local.piTools, buildSubmitFindingsReportPiTool()]);
   const phaseRef = { current: "recon" } satisfies Parameters<typeof buildSpecialistBriefTool>[0];
@@ -226,7 +196,6 @@ async function dumpAll() {
         describe: "off",
         verification: "off",
         ask: "off",
-        triage: "off",
         reviewLabels: "off",
         commitStatus: false,
         titleRewrite: false,
@@ -255,22 +224,6 @@ async function dumpAll() {
     state: createSubmitDescriptionState(),
     mapMode: "omit",
   }).piTool;
-  const workspaceState = createTriageWorkspaceToolState();
-  const triageWorkspace = buildTriageWorkspaceTools({
-    get cfg(): Config {
-      return unavailable();
-    },
-    checkout,
-    inventory: [],
-    state: workspaceState,
-  }).piTools;
-  const triage = buildSubmitTriageTool({
-    ...ctx,
-    inventory: [],
-    checkout,
-    workspaceState,
-    submitState: createSubmitTriageState(),
-  }).piTool;
   const verificationWorkspace = buildWorkspaceTools({
     profile: "verification",
     reader: workspace.reader,
@@ -290,7 +243,6 @@ async function dumpAll() {
       orchestrator: orchestratorSystemPrompt,
       ask: buildAskSystemPrompt(),
       description: descriptionSystemPrompt,
-      triage: triageSystemPrompt,
       verification: verificationSystemPrompt,
       ciSummary: CI_SUMMARY_SYSTEM_PROMPT,
       boundPolicyJudge: BOUND_POLICY_JUDGE_SYSTEM_PROMPT,
@@ -309,7 +261,6 @@ async function dumpAll() {
       ]),
       ask: withCodemode([...local.piTools]),
       description: withCodemode([...local.piTools, description]),
-      triage: withCodemode([...triageWorkspace, triage]),
       verification: withCodemode([...verificationWorkspace.piTools, verification]),
       ciSummary: [],
       boundPolicyJudge: [],
@@ -340,9 +291,6 @@ async function dumpAll() {
       orchestratorMissingSummary: ORCHESTRATOR_MISSING_SUMMARY_ERROR,
       orchestratorRecoverSummary: ORCHESTRATOR_RECOVER_SUMMARY_INSTRUCTION,
       specialistMissingReport: MISSING_REPORT_ERROR,
-      triageFinalizeCommitThenSubmit: TRIAGE_FINALIZE_COMMIT_THEN_SUBMIT,
-      triageSubmitOnly: TRIAGE_SUBMIT_ONLY_NUDGE,
-      triageValidationRepair: TRIAGE_VALIDATION_REPAIR_HINT,
       verificationSubmitOnly: VERIFICATION_SUBMIT_ONLY_NUDGE,
       orchestratorBrief: renderOrchestratorBriefRepair(sampleRepairError),
       orchestratorBriefMinimal: renderOrchestratorBriefRepair(""),
@@ -350,8 +298,6 @@ async function dumpAll() {
       orchestratorSummaryMinimal: renderOrchestratorSummaryRepair(""),
       specialistReport: renderSpecialistReportRepair(sampleRepairError),
       specialistReportMinimal: renderSpecialistReportRepair(""),
-      triageRepair: renderTriageRepairPrompt(sampleRepairError),
-      triageRepairMinimal: renderTriageRepairPrompt(""),
       verificationRepair: renderVerificationRepairPrompt(sampleRepairError),
       verificationRepairMinimal: renderVerificationRepairPrompt(""),
       descriptionRepair: renderDescriptionRepairPrompt(sampleRepairError),
@@ -605,24 +551,6 @@ function dumpUsers() {
     changedFiles: [{ path: "src/widget.ts", status: "modified" }],
   };
   return {
-    triage: buildTriageUserContent({
-      owner: "acme",
-      repo: "widgets",
-      prNumber: 7,
-      headSha: "abc123",
-      maxFixesPerRun: 3,
-      threads: sampleThreads,
-      scope: "all",
-    }),
-    triageThread: buildTriageUserContent({
-      owner: "acme",
-      repo: "widgets",
-      prNumber: 7,
-      headSha: "abc123",
-      maxFixesPerRun: 1,
-      threads: minimalThreads,
-      scope: "thread",
-    }),
     verification: buildVerificationUserContent({
       owner: "acme",
       repo: "widgets",

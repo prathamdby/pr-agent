@@ -70,6 +70,8 @@ import type { WorkSource } from "../reviewSchema.ts";
 
 export type PreflightFileEntry = {
   readonly filename: string;
+  readonly status?: string;
+  readonly previousFilename?: string | null;
 };
 
 export type TrivialChangeGateInput = {
@@ -82,20 +84,22 @@ export type TrivialChangeGateResult =
   | { readonly exempt: false; readonly reason: "truncated" | "empty" | "not_docs_only" };
 
 const ROOT_DOC_STEM = /^(readme|license|changelog)$/i;
-const DOCS_DIR_EXTENSIONS = new Set([".md", ".mdx"]);
 
 export function isDocsOnlyPath(filename: string): boolean {
-  const base = path.basename(filename);
-  const lower = filename.toLowerCase();
-  if (lower.startsWith("docs/") && DOCS_DIR_EXTENSIONS.has(path.extname(base).toLowerCase())) {
+  const normalized = filename.replaceAll("\\", "/");
+  if (normalized.startsWith("/") || normalized.includes("..")) return false;
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith(".github/")) return false;
+  const ext = path.extname(normalized).toLowerCase();
+  if (ext === ".mdx") return false;
+  if (lower.startsWith("docs/") && ext === ".md") {
     return true;
   }
-  const ext = path.extname(base).toLowerCase();
-  if (ext === "" || ext === ".md") {
-    const stem = ext ? base.slice(0, base.length - ext.length) : base;
+  if (!normalized.includes("/") && (ext === "" || ext === ".md")) {
+    const stem = ext ? normalized.slice(0, normalized.length - ext.length) : normalized;
     if (ROOT_DOC_STEM.test(stem)) return true;
   }
-  return lower.startsWith(".github/") && lower.endsWith(".md");
+  return false;
 }
 
 export function evaluateTrivialChangeExemption(
@@ -104,6 +108,12 @@ export function evaluateTrivialChangeExemption(
   if (input.truncated) return { exempt: false, reason: "truncated" };
   if (input.files.length === 0) return { exempt: false, reason: "empty" };
   for (const file of input.files) {
+    if (file.status !== "added" && file.status !== "modified") {
+      return { exempt: false, reason: "not_docs_only" };
+    }
+    if (file.previousFilename != null) {
+      return { exempt: false, reason: "not_docs_only" };
+    }
     if (!isDocsOnlyPath(file.filename)) return { exempt: false, reason: "not_docs_only" };
   }
   return { exempt: true };

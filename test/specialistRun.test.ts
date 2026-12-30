@@ -15,7 +15,6 @@ import {
   orchestratorSystemPrompt,
   renderBriefMessage,
 } from "../src/prompts/orchestratorPrompt.ts";
-import { triageSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { verificationSystemPrompt } from "../src/prompts/featurePrompts.ts";
 import { buildAutomatedSystemPrompt } from "../src/prompts/specialistPrompts.ts";
 import { specialistSharedPrefix } from "../src/prompts/shared.ts";
@@ -562,7 +561,6 @@ describe("runSpecialist", () => {
       orchestratorSystemPrompt,
       buildAskSystemPrompt(),
       CI_SUMMARY_SYSTEM_PROMPT,
-      triageSystemPrompt,
       verificationSystemPrompt,
     ];
     for (const prompt of carry) {
@@ -585,7 +583,6 @@ describe("runSpecialist", () => {
       CI_SUMMARY_SYSTEM_PROMPT,
       SUMMARIZATION_SYSTEM_PROMPT,
       descriptionSystemPrompt,
-      triageSystemPrompt,
       verificationSystemPrompt,
       BOUND_POLICY_JUDGE_SYSTEM_PROMPT,
     ];

@@ -13,8 +13,7 @@ export type WorkOutputArtifactKind =
   | "ask_reply"
   | "description_payload"
   | "verification_payload"
-  | "review_summary"
-  | "triage_payload";
+  | "review_summary";
 
 export type WorkOutputArtifactRow = {
   readonly workItemId: string;

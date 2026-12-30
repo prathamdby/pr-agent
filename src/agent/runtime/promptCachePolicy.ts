@@ -163,7 +163,6 @@ export function sessionRecordsPromptCacheBreak(role: AgentSessionRole): boolean 
     case "ci_summary":
     case "ask":
     case "description":
-    case "triage":
     case "verification":
       return true;
     default: {

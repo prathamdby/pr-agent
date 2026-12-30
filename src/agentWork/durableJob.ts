@@ -10,7 +10,6 @@ import {
   ASK_QUEUE,
   DESCRIPTION_QUEUE,
   REVIEW_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   type GithubReactionContent,
 } from "../settings/index.ts";
@@ -415,14 +414,12 @@ const WORK_TYPE_QUEUES: Readonly<Record<WorkType, string>> = {
   review: REVIEW_QUEUE,
   description: DESCRIPTION_QUEUE,
   ask: ASK_QUEUE,
-  triage: TRIAGE_QUEUE,
   verification: VERIFICATION_QUEUE,
 };
 
 function isFeatureDisabled(features: Config["features"], type: WorkType): boolean {
   if (type === "description") return features.describe === "off";
   if (type === "ask") return features.ask === "off";
-  if (type === "triage") return features.triage === "off";
   if (type === "verification") return features.verification === "off";
   return false;
 }
@@ -575,7 +572,6 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     if (
       spec.type !== "ask" &&
       spec.type !== "description" &&
-      spec.type !== "triage" &&
       spec.type !== "verification" &&
       spec.type !== "review"
     )
@@ -1319,8 +1315,7 @@ export function reactionTargetsForWorkItem(item: AgentWorkItem): readonly AckTar
 
   const targets: AckTarget[] = [{ kind: "pr", prNumber: item.prNumber }];
   switch (item.type) {
-    case "ask":
-    case "triage": {
+    case "ask": {
       const commentId = item.payload.commentId;
       if (item.payload.replyTarget.kind === "inlineReviewThread") {
         targets.push({ kind: "reviewComment", commentId });

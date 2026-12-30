@@ -3,7 +3,6 @@ import {
   DESCRIPTION_TITLE_MAX_LENGTH,
   REVIEW_SEED_LIST_MAX_ENTRIES,
 } from "../settings/index.ts";
-import type { TriageScope } from "../agentWork/types.ts";
 import type { AskCiState, AskRunParams } from "../agent/ask/askRun.ts";
 import type { DescriptionPayload } from "../agent/description/descriptionSchema.ts";
 import type {
@@ -20,11 +19,9 @@ import {
   formatPullRequestDiscussion,
   FULL_WORKSPACE_TOOL_NAMES,
   maintainerDecisionEvidenceGuidance,
-  nativeToolCallingGuidance,
   neutralizeForgedTrustHeaders,
   neutralizeMarkerEcho,
   noToolsTurnGuidance,
-  obstacleReportGuidance,
   reasoningDisciplineGuidance,
   rejectedFindingSubmissionGuidance,
   renderWorkspaceHarness,
@@ -499,95 +496,6 @@ export function renderDescriptionRepairPrompt(validationError: string): string {
     "Fix the payload and call submitDescription again with a complete DescriptionPayload.",
     `Shape-only example (active map hard rule decides prFiles):\n${JSON.stringify(DESCRIPTION_PAYLOAD_BASE_EXAMPLE, null, 2)}`,
   ].join("\n\n");
-}
-
-export const triageNativeTooling = [
-  "## Tools",
-  nativeToolCallingGuidance,
-  "Read-only inspection: `readWorkspaceFile`, `searchWorkspace` (literal match, not regex), `getWorkspaceDiff`, plus `codemode` for batched read-only inspection.",
-  "Write and terminal tools (call directly): `editWorkspaceFile`, `createWorkspaceFile`, `commitFix`, `submitTriage`, `report_obstacle`. Edits outside inventory-implicated files are refused.",
-  obstacleReportGuidance,
-].join("\n");
-
-export const triageSystemPrompt = [
-  "Triage prior PR Agent inline findings on this pull request, P3 threads included. Confirm each finding against the current workspace, commit minimal safe fixes a maintainer would accept (the server can push your commits to the PR branch), and submit one verdict per inventory item.",
-  "",
-  triageNativeTooling,
-  "",
-  "## Discipline and workflow",
-  "- Read the code at each finding before deciding its verdict. Keep every fix minimal and scoped to the inventory (no new findings, unrelated files, or extra refactors).",
-  "- Call `commitFix` right after each finding's edits (one commit per fixed finding, never mixing findings) and confirm the returned diff matches your intent.",
-  `- After all commits, submit one verdict per inventory item in one \`submitTriage\` call. ${rejectedFindingSubmissionGuidance}`,
-  "- Tests findings: when still valid you may add test files, wire Vitest, and mock dependencies (`test` commit type) within the fix budget and `commitFix` file/diff limits; skip with a reason if setup is too large for one commit.",
-  scopePushbackGuidance,
-  maintainerDecisionEvidenceGuidance,
-  "",
-  "## Verdicts (one per inventory item)",
-  "- `fixed`: valid finding with a minimal committed fix. Write `evidence` as one sentence citing the resolving file and line (<=500 chars; posted as inline thread reply).",
-  `${alreadyResolvedVerdictGuidance}. Write \`evidence\` as one sentence citing the file and line (<=500 chars; posted as inline thread reply).`,
-  "- `skipped`: valid but too risky/large, needs product input, or fix budget reached. Write `reason` as one clause (<=300 chars; rendered in summary table).",
-  `${dismissedVerdictGuidance} Write \`evidence\` as one reusable rule sentence stating the authorized maintainer decision (<=500 chars; rendered as a suggested \`.pr-agent\` instruction).`,
-  "",
-  "## Commit contract",
-  "- Prove every subject and body line from the committed diff only (no ticket, review, session, or branch language).",
-  "- Subject: `type: description` with no scope, lowercase imperative except names/terms, <=50 chars, no trailing period. Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `style`, `perf` (match most changed lines; use `chore` only as fallback). Prefer concrete verbs over update/change/address/improve.",
-  "- Optional body: 1-5 `- ` bullets, capitalized, no blank lines or trailing periods, carrying only material details absent from the subject.",
-  "",
-  communicationGuidance,
-  "",
-  reasoningDisciplineGuidance,
-].join("\n");
-
-type TriagePromptThread = Pick<
-  BotFindingThread,
-  | "rootCommentId"
-  | "lens"
-  | "path"
-  | "line"
-  | "severity"
-  | "titleSnippet"
-  | "humanReplies"
-  | "authorizedReplies"
-  | "untrustedReplies"
-  | "threadUrl"
->;
-
-export function buildTriageUserContent(params: {
-  readonly owner: string;
-  readonly repo: string;
-  readonly prNumber: number;
-  readonly headSha: string;
-  readonly maxFixesPerRun: number;
-  readonly threads: readonly TriagePromptThread[];
-  readonly scope?: TriageScope;
-}): string {
-  const lines = [
-    `Target repository: ${params.owner}/${params.repo}`,
-    `Pull request #: ${params.prNumber}`,
-    `Head commit SHA: ${params.headSha}`,
-    `Fix budget: ${params.maxFixesPerRun}`,
-    "",
-    params.scope === "thread"
-      ? "Triage only the single finding below."
-      : "Prior PR Agent findings to triage:",
-  ];
-
-  params.threads.forEach((thread, index) => {
-    lines.push(...formatFindingThreadInventoryLines(thread, index));
-  });
-
-  return lines.join("\n");
-}
-
-export const TRIAGE_FINALIZE_COMMIT_THEN_SUBMIT =
-  "call commitFix for each pending finding first, then call submitTriage once with a complete TriagePayload";
-
-export const TRIAGE_SUBMIT_ONLY_NUDGE = `Your last reply was text only, and the server reads only tool calls. If you have uncommitted workspace edits, ${TRIAGE_FINALIZE_COMMIT_THEN_SUBMIT}.`;
-
-export const TRIAGE_VALIDATION_REPAIR_HINT = `If needed, ${TRIAGE_FINALIZE_COMMIT_THEN_SUBMIT}.`;
-
-export function renderTriageRepairPrompt(validationError: string): string {
-  return [validationError, TRIAGE_VALIDATION_REPAIR_HINT].join("\n\n");
 }
 
 export const verificationInvestigationHarness = renderWorkspaceHarness({

@@ -53,9 +53,6 @@ import {
   REVIEW_QUEUE,
   REVIEW_SUMMARY_SENTINEL,
   DESCRIPTION_ALREADY_IN_PROGRESS,
-  TRIAGE_ALREADY_IN_PROGRESS,
-  TRIAGE_FULL_RUN_IN_PROGRESS,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
 } from "../../src/settings/index.ts";
 import type { AckJobData, QueueConfig } from "../../src/agentWork/types.ts";
@@ -72,7 +69,6 @@ const CLEANUP_QUEUES = [
   ACK_QUEUE,
   REVIEW_QUEUE,
   DESCRIPTION_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   ASK_QUEUE,
   CI_PROJECTION_QUEUE,
@@ -211,7 +207,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
   }
 
   it.each(
-    (["review", "description", "triage", "verification"] as const).flatMap((type) =>
+    (["review", "description", "verification"] as const).flatMap((type) =>
       (["queued", "running"] as const).map((status) => ({ type, status })),
     ),
   )("keeps $type intake when its $status winner races cancellation", async ({ type, status }) => {
@@ -345,13 +341,6 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
             kind: "user",
             login: "alice",
           });
-        } else if (type === "triage") {
-          await workItemRepository.cancelActiveTriage(
-            c,
-            resourceKey,
-            { kind: "user", login: "alice" },
-            77,
-          );
         } else {
           await c.query(
             "UPDATE agent_work_items SET status = 'completed', completed_at = now(), updated_at = now() WHERE id = $1",
@@ -397,9 +386,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
           resourceKey,
         ])
       ).rows,
-    ).toEqual([
-      { id: winnerId, status: type === "review" || type === "triage" ? "cancelled" : "completed" },
-    ]);
+    ).toEqual([{ id: winnerId, status: type === "review" ? "cancelled" : "completed" }]);
     const accepted = await pool.query(
       `SELECT e.id FROM webhook_events e JOIN webhook_event_replays r ON r.webhook_event_id = e.id
        WHERE e.delivery_id = $1`,
@@ -414,7 +401,6 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     const expectedBody = {
       review: "A `/review` run is already queued or in progress for this pull request.",
       description: DESCRIPTION_ALREADY_IN_PROGRESS,
-      triage: TRIAGE_ALREADY_IN_PROGRESS,
       verification: "A `/verify` run is already queued or in progress for this pull request.",
     }[type];
     expect(losingAck.reply?.body).toBe(expectedBody);
@@ -477,147 +463,8 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     }
   });
 
-  it("keeps the triage reply when cancellation races the resolved winner's payload read", async () => {
-    const repo = `triage-winner-${randomUUID().slice(0, 8)}`;
-    const resourceKey = prResourceKey(OWNER, repo, 77);
-    const input: SlashCommandInput = {
-      ...makeDescribeInput(repo, randomUUID(), 1000),
-      command: "triage",
-      body: "/triage",
-    };
-    await inTransaction(pool, (client) =>
-      applySlashCommandIntake(boss, client, input, testFeatures),
-    );
-    const incoming: SlashCommandInput = {
-      ...input,
-      headers: {
-        event: EVENT,
-        delivery: randomUUID(),
-        rawBody: Buffer.from(JSON.stringify({ repo, inline: true })),
-      },
-      commentId: 1001,
-      triageScope: "thread",
-      threadAnchorCommentId: 1001,
-      replyTarget: { kind: "inlineReviewThread", prNumber: 77, inReplyToCommentId: 1001 },
-    };
-    const b = await pool.connect();
-    const c = await pool.connect();
-    const observer = await pool.connect();
-    let resume = () => {};
-    const gate = new Promise<void>((resolve) => {
-      resume = resolve;
-    });
-    let resolved = false;
-    let cancelled = false;
-    let bOpen = false;
-    let cOpen = false;
-    const create = workItemRepository.createTriageWorkItem;
-    const spy = vi
-      .spyOn(workItemRepository, "createTriageWorkItem")
-      .mockImplementation(async (...args) => {
-        const result = await create(...args);
-        resolved = true;
-        await gate;
-        return result;
-      });
-    let intake: ReturnType<typeof applySlashCommandIntake> | undefined;
-    let cancellation: Promise<void> | undefined;
-    try {
-      for (const client of [b, c]) {
-        await client.query("SET lock_timeout = '10s'");
-        await client.query("SET statement_timeout = '15s'");
-      }
-      await b.query("BEGIN");
-      bOpen = true;
-      await c.query("BEGIN");
-      cOpen = true;
-      const bPid = (await b.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-      const cPid = (await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-      intake = applySlashCommandIntake(boss, b, incoming, testFeatures);
-      void intake.catch(() => undefined);
-      await expect.poll(() => resolved).toBe(true);
-      cancellation = (async () => {
-        await workItemRepository.cancelActiveTriage(
-          c,
-          resourceKey,
-          { kind: "user", login: "alice" },
-          77,
-        );
-        await c.query("COMMIT");
-        cOpen = false;
-        cancelled = true;
-      })();
-      void cancellation.catch(() => undefined);
-      await expect
-        .poll(
-          async () =>
-            cancelled ||
-            (await observer.query("SELECT $2 = ANY(pg_blocking_pids($1)) AS blocked", [cPid, bPid]))
-              .rows[0].blocked,
-        )
-        .toBe(true);
-      resume();
-      await intake;
-      await b.query("COMMIT");
-      bOpen = false;
-      await cancellation;
-    } finally {
-      resume();
-      await intake?.catch(() => undefined);
-      if (bOpen) await b.query("ROLLBACK");
-      await cancellation?.catch(() => undefined);
-      if (cOpen) await c.query("ROLLBACK");
-      spy.mockRestore();
-      for (const client of [b, c]) {
-        await client.query("RESET lock_timeout");
-        await client.query("RESET statement_timeout");
-        client.release();
-      }
-      observer.release();
-    }
-    expect(
-      (
-        await pool.query(
-          `SELECT e.id FROM webhook_events e JOIN webhook_event_replays r ON r.webhook_event_id = e.id
-       WHERE e.delivery_id = $1`,
-          [incoming.headers.delivery],
-        )
-      ).rows,
-    ).toHaveLength(1);
-    const ack = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).find(
-      (job) => job.data.delivery === incoming.headers.delivery,
-    )!.data;
-    expect(ack.reply).toEqual({ target: incoming.replyTarget, body: TRIAGE_FULL_RUN_IN_PROGRESS });
-    const jobs = await boss.findJobs<{ workItemId: string }>(TRIAGE_QUEUE, {});
-    const work = await pool.query("SELECT id FROM agent_work_items WHERE resource_key = $1", [
-      resourceKey,
-    ]);
-    expect(work.rows).toHaveLength(1);
-    expect(jobs.filter((job) => job.data.workItemId === work.rows[0].id)).toHaveLength(1);
-    const fake = createFakePrSurface({ owner: OWNER, repo, prNumber: 77 });
-    const tokenSpy = vi.spyOn(installationToken, "mintInstallationToken").mockResolvedValue({
-      token: "test-token",
-      expiresAtTs: Date.now() + 3_600_000,
-      ttlMs: 3_600_000,
-    });
-    const botSpy = vi
-      .spyOn(appAuth, "getAppBotIdentity")
-      .mockResolvedValue({ userId: 999, login: "test-bot" });
-    const surfaceSpy = vi.spyOn(prSurface, "createPrSurface").mockReturnValue(fake.surface);
-    try {
-      await executeAckJob(makeTestConfig(), pool, ack, boss);
-      expect(fake.controls.replies).toEqual([
-        { target: incoming.replyTarget, body: TRIAGE_FULL_RUN_IN_PROGRESS },
-      ]);
-    } finally {
-      tokenSpy.mockRestore();
-      botSpy.mockRestore();
-      surfaceSpy.mockRestore();
-    }
-  });
-
   it.each(
-    (["review", "description", "triage", "verification"] as const).flatMap((type) =>
+    (["review", "description", "verification"] as const).flatMap((type) =>
       [false, true].map((wait) => ({ type, wait })),
     ),
   )("creates fresh $type work after a terminal winner (wait=$wait)", async ({ type, wait }) => {
@@ -703,13 +550,6 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
           kind: "user",
           login: "alice",
         });
-      } else if (type === "triage") {
-        await workItemRepository.cancelActiveTriage(
-          c,
-          resourceKey,
-          { kind: "user", login: "alice" },
-          77,
-        );
       } else {
         await c.query(
           "UPDATE agent_work_items SET status = 'completed', completed_at = now(), updated_at = now() WHERE id = $1",
@@ -755,7 +595,7 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     );
     expect(items.rows).toHaveLength(2);
     expect(items.rows.find((item) => item.id === predecessorId)?.status).toBe(
-      type === "review" || type === "triage" ? "cancelled" : "completed",
+      type === "review" ? "cancelled" : "completed",
     );
     const fresh = items.rows.find((item) => item.id !== predecessorId)!;
     expect(fresh.status).toBe("queued");
@@ -775,7 +615,6 @@ describe.skipIf(!hasDatabase)("slash active uniqueness (integration)", () => {
     const queue = {
       review: REVIEW_QUEUE,
       description: DESCRIPTION_QUEUE,
-      triage: TRIAGE_QUEUE,
       verification: VERIFICATION_QUEUE,
     }[type];
     expect(

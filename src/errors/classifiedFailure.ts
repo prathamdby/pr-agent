@@ -93,7 +93,6 @@ const POSTHOG_SAFE_PHASES = new Set([
   "ci_summary",
   "ask",
   "description",
-  "triage",
   "verification",
 ]);
 

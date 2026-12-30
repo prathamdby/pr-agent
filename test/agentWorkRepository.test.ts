@@ -8,7 +8,7 @@ vi.mock("../src/db/postgres.ts", () => ({
 import { queryOne } from "../src/db/postgres.ts";
 import {
   getSummaryCommentGithubId,
-  listTriageEligibleInlineReviews,
+  listVerificationEligibleInlineReviews,
   loadReviewExecutorPublishContext,
   getProgressCommentOwner,
   getProgressCommentRevision,
@@ -153,7 +153,7 @@ describe("loadReviewExecutorPublishContext", () => {
   });
 });
 
-describe("listTriageEligibleInlineReviews", () => {
+describe("listVerificationEligibleInlineReviews", () => {
   it("maps completed inline_review publish rows to review id and lens", async () => {
     const query = vi.fn().mockResolvedValue({
       rows: [
@@ -165,7 +165,7 @@ describe("listTriageEligibleInlineReviews", () => {
     });
     const scopedPool = { query } as unknown as Pool;
 
-    await expect(listTriageEligibleInlineReviews(scopedPool, "o/r#1")).resolves.toEqual(
+    await expect(listVerificationEligibleInlineReviews(scopedPool, "o/r#1")).resolves.toEqual(
       new Map([
         [10, "review"],
         [11, "review-tests"],

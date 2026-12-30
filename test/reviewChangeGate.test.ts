@@ -5,12 +5,19 @@ import {
 } from "../src/review/run/reviewRunSetup.ts";
 
 describe("isDocsOnlyPath", () => {
-  it("accepts markdown and docs paths", () => {
+  it("accepts root markdown docs and docs/*.md paths", () => {
     expect(isDocsOnlyPath("README.md")).toBe(true);
     expect(isDocsOnlyPath("docs/configuration.md")).toBe(true);
     expect(isDocsOnlyPath("CHANGELOG.md")).toBe(true);
     expect(isDocsOnlyPath("LICENSE")).toBe(true);
-    expect(isDocsOnlyPath(".github/CONTRIBUTING.md")).toBe(true);
+  });
+
+  it("rejects non-root README/LICENSE/CHANGELOG, .github/**, and .mdx", () => {
+    expect(isDocsOnlyPath("packages/app/README.md")).toBe(false);
+    expect(isDocsOnlyPath("src/LICENSE")).toBe(false);
+    expect(isDocsOnlyPath("sub/CHANGELOG.md")).toBe(false);
+    expect(isDocsOnlyPath(".github/CONTRIBUTING.md")).toBe(false);
+    expect(isDocsOnlyPath("docs/reference.mdx")).toBe(false);
   });
 
   it("rejects code and config paths", () => {
@@ -35,26 +42,56 @@ describe("isDocsOnlyPath", () => {
     expect(isDocsOnlyPath("docs/snippets/helper.ts")).toBe(false);
   });
 
-  it("accepts markdown and mdx under docs/", () => {
+  it("accepts .md under docs/ and rejects .mdx", () => {
     expect(isDocsOnlyPath("docs/guide.md")).toBe(true);
-    expect(isDocsOnlyPath("docs/reference.mdx")).toBe(true);
+    expect(isDocsOnlyPath("docs/reference.mdx")).toBe(false);
   });
 });
 
 describe("evaluateTrivialChangeExemption", () => {
-  it("exempts when all files are docs-only", () => {
+  it("exempts when all files are added or modified docs-only", () => {
     expect(
       evaluateTrivialChangeExemption({
-        files: [{ filename: "README.md" }, { filename: "docs/guide.md" }],
+        files: [
+          { filename: "README.md", status: "modified", previousFilename: null },
+          { filename: "docs/guide.md", status: "added", previousFilename: null },
+        ],
         truncated: false,
       }),
     ).toEqual({ exempt: true });
   });
 
+  it("rejects renamed, removed, copied, or non-null previousFilename docs files", () => {
+    expect(
+      evaluateTrivialChangeExemption({
+        files: [{ filename: "README.md", status: "renamed", previousFilename: "src/auth.ts" }],
+        truncated: false,
+      }),
+    ).toEqual({ exempt: false, reason: "not_docs_only" });
+    expect(
+      evaluateTrivialChangeExemption({
+        files: [{ filename: "README.md", status: "removed", previousFilename: null }],
+        truncated: false,
+      }),
+    ).toEqual({ exempt: false, reason: "not_docs_only" });
+    expect(
+      evaluateTrivialChangeExemption({
+        files: [{ filename: "README.md", status: "copied", previousFilename: null }],
+        truncated: false,
+      }),
+    ).toEqual({ exempt: false, reason: "not_docs_only" });
+    expect(
+      evaluateTrivialChangeExemption({
+        files: [{ filename: "README.md", status: "modified", previousFilename: "OLD.md" }],
+        truncated: false,
+      }),
+    ).toEqual({ exempt: false, reason: "not_docs_only" });
+  });
+
   it("rejects truncated change sets", () => {
     expect(
       evaluateTrivialChangeExemption({
-        files: [{ filename: "README.md" }],
+        files: [{ filename: "README.md", status: "modified", previousFilename: null }],
         truncated: true,
       }),
     ).toEqual({ exempt: false, reason: "truncated" });
@@ -63,7 +100,10 @@ describe("evaluateTrivialChangeExemption", () => {
   it("rejects mixed docs and code", () => {
     expect(
       evaluateTrivialChangeExemption({
-        files: [{ filename: "README.md" }, { filename: "src/main.ts" }],
+        files: [
+          { filename: "README.md", status: "modified", previousFilename: null },
+          { filename: "src/main.ts", status: "modified", previousFilename: null },
+        ],
         truncated: false,
       }).exempt,
     ).toBe(false);

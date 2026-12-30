@@ -48,7 +48,6 @@ import {
   acquireAutoWorkIntakeLock,
   approveAwaiting,
   cancelActiveReviews,
-  cancelActiveTriage,
   coalesceQueuedVerificationWorkItem,
   countRecentAutoReplyVerifications,
   createDescriptionWorkItem,
@@ -505,27 +504,18 @@ async function applyCloseCancel(
     });
   }
   const cancelledReviews = await cancelActiveReviews(client, resourceKey, attribution);
-  const cancelledTriage = await cancelActiveTriage(client, resourceKey, attribution, ref.prNumber);
   tx.deferWorkLifecycle(
     ref,
-    [
-      ...cancelledReviews.map((r) => ({
-        ...r,
-        workType: "review" as const,
-        lifecycleStatus: "cancelled" as const,
-      })),
-      ...cancelledTriage.map((r) => ({
-        ...r,
-        workType: "triage" as const,
-        lifecycleStatus: "cancelled" as const,
-      })),
-    ],
+    cancelledReviews.map((r) => ({
+      ...r,
+      workType: "review" as const,
+      lifecycleStatus: "cancelled" as const,
+    })),
     observation.state === "merged" ? "pr_merged" : "pr_closed",
     correlation,
   );
   const reviewIds = cancelledReviews.map((r) => r.id);
-  const triageIds = cancelledTriage.map((r) => r.id);
-  if (cancelledReviews[0] || cancelledTriage[0]) {
+  if (cancelledReviews[0]) {
     const ackData: AckJobData = {
       kind: "ack",
       installationId: ref.installationId,
@@ -533,26 +523,11 @@ async function applyCloseCancel(
       repo: ref.repo,
       prNumber: ref.prNumber,
       targets: [],
-      ...(cancelledReviews[0]
-        ? {
-            cancelProgress: {
-              workItemId: cancelledReviews[0].id,
-              cancelledWorkItemIds: reviewIds,
-              attribution,
-            },
-          }
-        : {}),
-      ...(cancelledTriage[0]
-        ? {
-            cancelTriage: {
-              workItemId: cancelledTriage[0].id,
-              cancelledWorkItemIds: triageIds,
-              attribution,
-              targets: cancelledTriage[0].ackTargets,
-              replyTarget: cancelledTriage[0].replyTarget,
-            },
-          }
-        : {}),
+      cancelProgress: {
+        workItemId: cancelledReviews[0].id,
+        cancelledWorkItemIds: reviewIds,
+        attribution,
+      },
       ...correlation,
     };
     await enqueueAck(boss, client, ackData);
@@ -562,11 +537,9 @@ async function applyCloseCancel(
       name: REVIEW_CANCELLED_PR_CLOSED,
       fields: {
         resourceKey,
-        cancelledCount: reviewIds.length + triageIds.length,
-        cancelledIds: [...reviewIds, ...triageIds],
+        cancelledCount: reviewIds.length,
+        cancelledIds: reviewIds,
         cancelledReviewCount: reviewIds.length,
-        cancelledTriageCount: triageIds.length,
-        cancelledTriageIds: triageIds,
         prMerged: attribution.kind === "merged",
         ...correlation,
       },
@@ -634,13 +607,13 @@ async function applyPullRequest(
           ? { kind: "review" }
           : { kind: "await", workflowStartAdmits: authorTrust === "awaiting_approval" };
     }
-    if (features.describe === "auto") kinds.push("description");
+    if (features.describe === "auto" && authorTrust === "trusted") kinds.push("description");
   } else if (action === "synchronize") {
     if (features.review !== "manual") {
       kinds.push("reviewSupersede");
       if (features.review === "approval") kinds.push("reviewTrackAwaitingHead");
     }
-    if (features.verification === "auto") kinds.push("verification");
+    if (features.verification === "auto" && authorTrust === "trusted") kinds.push("verification");
   }
 
   if (kinds.length === 0 && !reviewAdmission) {
@@ -1042,18 +1015,12 @@ export async function runDelivery(
               },
             ];
           } else {
-            const recentCount =
-              triggerKind === "thread_reply"
-                ? await countRecentAutoReplyVerifications(
-                    client,
-                    resourceKey,
-                    VERIFICATION_AUTO_REPLY_WINDOW_MINUTES,
-                  )
-                : 0;
-            if (
-              triggerKind === "thread_reply" &&
-              recentCount >= VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW
-            ) {
+            const recentCount = await countRecentAutoReplyVerifications(
+              client,
+              resourceKey,
+              VERIFICATION_AUTO_REPLY_WINDOW_MINUTES,
+            );
+            if (recentCount >= VERIFICATION_AUTO_REPLY_MAX_PER_WINDOW) {
               events = [
                 {
                   name: "ignored_verification_reply_rate_limited",

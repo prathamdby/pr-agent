@@ -114,40 +114,22 @@ describe("pure intake commands", () => {
       });
     },
   );
-  it.each([undefined, 99])("triage scopes only an existing parent: parent=%s", (parent) => {
-    expect(toIntakeCommand(cfg, headers, commentEvent("/triage", true, parent), bot)).toMatchObject(
-      {
-        kind: "slash",
-        input: {
-          triageScope: parent == null ? undefined : "thread",
-          threadAnchorCommentId: parent,
-          needsThreadRootResolution: parent != null,
-          replyTarget: { inReplyToCommentId: parent ?? 100 },
-        },
-      },
-    );
-  });
-  it("parses and enqueues verification on pull_request_review_thread resolved and unresolved", () => {
+  it("parses and enqueues verification on authorized pull_request_review_thread resolved and unresolved", () => {
+    const threadHeaders = { event: "pull_request_review_thread", rawBody: Buffer.from("{}") };
     for (const action of ["resolved", "unresolved"] as const) {
       const event = parseGithubPayload("pull_request_review_thread", {
         action,
         installation: { id: 9 },
         repository,
-        pull_request: { number: 7 },
+        pull_request: { number: 7, author_association: "OWNER" },
+        sender: { id: 7, login: "maintainer", type: "User" },
         thread: {
           node_id: "PRRT_1",
           comments: [{ id: 99 }],
         },
       });
       expect(event.name).toBe("pull_request_review_thread");
-      expect(
-        toIntakeCommand(
-          cfg,
-          { event: "pull_request_review_thread", rawBody: Buffer.from("{}") },
-          event,
-          bot,
-        ),
-      ).toMatchObject({
+      expect(toIntakeCommand(cfg, threadHeaders, event, bot)).toMatchObject({
         kind: "verification_reply",
         owner: "acme",
         repo: "app",
@@ -156,8 +138,33 @@ describe("pure intake commands", () => {
         targetThreadCommentId: 99,
       });
     }
+    const missingSender = parseGithubPayload("pull_request_review_thread", {
+      action: "resolved",
+      installation: { id: 9 },
+      repository,
+      pull_request: { number: 7, author_association: "OWNER" },
+      thread: { node_id: "PRRT_1", comments: [{ id: 99 }] },
+    });
+    expect(toIntakeCommand(cfg, threadHeaders, missingSender, bot)).toMatchObject({
+      kind: "ignored",
+      decision: "ignored_unauthorized_slash",
+    });
+    for (const association of ["NONE", "FIRST_TIMER"] as const) {
+      const unauthorized = parseGithubPayload("pull_request_review_thread", {
+        action: "resolved",
+        installation: { id: 9 },
+        repository,
+        pull_request: { number: 7, author_association: association },
+        sender: { id: 7, login: "outsider", type: "User" },
+        thread: { node_id: "PRRT_1", comments: [{ id: 99 }] },
+      });
+      expect(toIntakeCommand(cfg, threadHeaders, unauthorized, bot)).toMatchObject({
+        kind: "ignored",
+        decision: "ignored_unauthorized_slash",
+      });
+    }
   });
-  it("enqueues verification for any non-self finding-thread reply (User or Bot)", () => {
+  it("enqueues verification for authorized non-bot finding-thread replies and rejects bots and unauthorized actors", () => {
     const userEvent = commentEvent("why?", true, 99, "OWNER", 7, "User");
     expect(toIntakeCommand(cfg, headers, userEvent, bot)).toEqual({
       kind: "verification_reply",
@@ -175,19 +182,31 @@ describe("pure intake commands", () => {
       toIntakeCommand(
         cfg,
         headers,
-        commentEvent("not reproduced", true, 99, "NONE", 7, "Bot"),
+        commentEvent("not reproduced", true, 99, "OWNER", 7, "Bot"),
         bot,
       ),
     ).toMatchObject({
-      kind: "verification_reply",
-      triggerKind: "thread_reply",
-      targetThreadCommentId: 99,
+      kind: "ignored",
+      decision: "ignored_bot_slash_command",
     });
+    for (const association of ["NONE", "FIRST_TIMER"] as const) {
+      expect(
+        toIntakeCommand(
+          cfg,
+          headers,
+          commentEvent("fixed locally", true, 99, association, 7, "User"),
+          bot,
+        ),
+      ).toMatchObject({
+        kind: "ignored",
+        decision: "ignored_unauthorized_slash",
+      });
+    }
     expect(
       toIntakeCommand(
         cfg,
         headers,
-        commentEvent("fixed locally", true, 99, "CONTRIBUTOR", 7, "User"),
+        commentEvent("fixed locally", true, 99, "COLLABORATOR", 7, "User"),
         bot,
       ),
     ).toMatchObject({
@@ -234,14 +253,10 @@ describe("pure intake commands", () => {
       ).toMatchObject(ignored);
     }
   });
-  it("conversation mentions and triage use the conversation surface", () => {
+  it("conversation mentions use the conversation surface", () => {
     expect(toIntakeCommand(cfg, headers, commentEvent("@pr-agent hey"), bot)).toMatchObject({
       kind: "slash",
       input: { command: "ask", replyTarget: { kind: "prConversation", prNumber: 7 } },
-    });
-    expect(toIntakeCommand(cfg, headers, commentEvent("/triage"), bot)).toMatchObject({
-      kind: "slash",
-      input: { command: "triage", triageScope: "all" },
     });
   });
   it("maps a fork contributor open to maintainer approval", () => {
@@ -347,7 +362,7 @@ describe("pure intake commands", () => {
         event,
         { userId: 99, login: "pr-agent[bot]" },
       ),
-    ).toMatchObject({ kind: "ignored", decision: "ignored_bot_thread_action" });
+    ).toMatchObject({ kind: "ignored", decision: "ignored_bot_slash_command" });
   });
 
   it.each([
@@ -371,7 +386,7 @@ describe("pure intake commands", () => {
           event,
           { userId: 99, login: "pr-agent[bot]" },
         ),
-      ).toMatchObject({ kind: "ignored", decision: "ignored_bot_thread_action" });
+      ).toMatchObject({ kind: "ignored", decision: "ignored_bot_slash_command" });
     },
   );
 });

@@ -33,7 +33,6 @@ import {
   type LocalPrWorkspace,
   prepareLocalPrWorkspace,
 } from "../src/prWorkspace/localPrWorkspace.ts";
-import { isTriageSearchPathAllowed } from "../src/agent/tools/workspaceToolset.ts";
 import {
   buildCheckoutCoverage,
   createPinnedRepositoryReader,
@@ -64,14 +63,7 @@ import {
   type ListPullRequestFilesResult,
   type PullRequestFileEntry,
 } from "../src/github/listPullRequestFiles.ts";
-import { makeTestConfig } from "./helpers/config.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
-import {
-  buildTriageWorkspaceTools,
-  createTriageWorkspaceToolState,
-} from "../src/agent/triage/triageRun.ts";
-import { type WritablePrCheckout } from "../src/prWorkspace/writablePrCheckout.ts";
-import { type BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 
 const exec = promisify(execFile);
 
@@ -2592,12 +2584,6 @@ describe("local workspace tools", () => {
         await expect(stat(join(workspace.agentCwd, "docs", "config.ts"))).rejects.toMatchObject({
           code: "ENOENT",
         });
-        await expect(isTriageSearchPathAllowed(workspace.agentCwd, "././.env")).resolves.toBe(
-          false,
-        );
-        await expect(isTriageSearchPathAllowed(workspace.agentCwd, "src/safe.ts")).resolves.toBe(
-          true,
-        );
         await expect(executors.searchWorkspace({ query: "TOKEN" })).resolves.toEqual({
           matches: [],
           truncated: false,
@@ -3470,253 +3456,6 @@ describe("local workspace tools", () => {
           matches: [{ path: "src/app.ts", line: 1, text: "export const needle = 1;" }],
           truncated: true,
         });
-      });
-    });
-  });
-}
-
-{
-  const exec = promisify(execFile);
-
-  function findingThread(overrides: Partial<BotFindingThread> = {}): BotFindingThread {
-    return {
-      rootCommentId: 101,
-      lens: "review",
-      path: "src/app.ts",
-      line: 1,
-      severity: "P1",
-      titleSnippet: "P1 · bug",
-      humanReplies: [],
-      threadUrl: "https://example.test/thread/101",
-      ...overrides,
-    };
-  }
-
-  function mockCheckout(
-    dir: string,
-    commitImpl?: WritablePrCheckout["commit"],
-  ): WritablePrCheckout {
-    return {
-      dir,
-      reader: createWritableRepositoryReader(dir),
-      headRef: "feature",
-      baseSha: "a".repeat(40),
-      commit:
-        commitImpl ??
-        (async ({ files, subject }) => ({
-          sha: "b".repeat(40),
-          diff: `diff for ${files.join(",")} (${subject})`,
-        })),
-      push: async () => {},
-      listCommittedShas: () => [],
-      listCommittedDetails: () => [],
-    };
-  }
-
-  async function initCheckout(files: Readonly<Record<string, string>>): Promise<string> {
-    const root = await mkdtemp(join(tmpdir(), "triage-ws-tools-"));
-    for (const [path, content] of Object.entries(files)) {
-      await mkdir(dirname(join(root, path)), { recursive: true });
-      await writeFile(join(root, path), content);
-    }
-    await exec("git", ["init"], { cwd: root });
-    await exec("git", ["config", "user.email", "test@example.com"], { cwd: root });
-    await exec("git", ["config", "user.name", "Test"], { cwd: root });
-    await exec("git", ["add", "."], { cwd: root });
-    await exec("git", ["commit", "-m", "seed"], { cwd: root });
-    return root;
-  }
-
-  describe("triage read profile", () => {
-    const roots: string[] = [];
-
-    afterEach(async () => {
-      await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
-    });
-
-    async function setup(params?: {
-      files?: Readonly<Record<string, string>>;
-      inventory?: readonly BotFindingThread[];
-      commit?: WritablePrCheckout["commit"];
-    }) {
-      const root = await initCheckout(
-        params?.files ?? {
-          "src/app.ts": "const value = 1;\n",
-          "package.json": '{"name":"app"}\n',
-        },
-      );
-      roots.push(root);
-      const inventory = params?.inventory ?? [findingThread()];
-      const state = createTriageWorkspaceToolState();
-      const { executors } = buildTriageWorkspaceTools({
-        cfg: makeTestConfig(),
-        checkout: mockCheckout(root, params?.commit),
-        inventory,
-        state,
-      });
-      return { root, executors, state, inventory };
-    }
-
-    it("bounds triage grep at the shared byte cap and reports incomplete output", async () => {
-      const { executors } = await setup({
-        files: {
-          "src/app.ts": ("needle " + "x".repeat(1000) + "\n").repeat(
-            Math.ceil(LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES / 1000) + 100,
-          ),
-        },
-      });
-      const out = await executors.searchWorkspace({ query: "needle", maxResults: 100_000 });
-      expect(out).toMatchObject({ truncated: true });
-      expect(Buffer.byteLength(JSON.stringify(out))).toBeLessThan(
-        LOCAL_WORKSPACE_SEARCH_MAX_TOTAL_BYTES * 2,
-      );
-    });
-
-    it("searches literal punctuation in colon-containing paths without dropping hits", async () => {
-      const { executors } = await setup({ files: { "src/colon:name.ts": "a.b*c\n" } });
-      await expect(executors.searchWorkspace({ query: "a.b*c" })).resolves.toEqual({
-        matches: [{ path: "src/colon:name.ts", line: 1, text: "a.b*c" }],
-        truncated: false,
-      });
-    });
-
-    it("blocks read of control-plane paths", async () => {
-      const { executors } = await setup();
-      await expect(executors.readWorkspaceFile({ path: "package.json" })).rejects.toMatchObject({
-        code: "triage.sensitive_path_blocked",
-      });
-    });
-
-    it("caps oversized reads at the shared response budget with a resume offset", async () => {
-      const bigFile = ("x".repeat(1_000) + "\n").repeat(400);
-      const { executors } = await setup({ files: { "src/app.ts": bigFile } });
-
-      const out = (await executors.readWorkspaceFile({ path: "src/app.ts" })) as {
-        truncated?: boolean;
-        truncationReason?: string;
-        resumeStartLine?: number;
-        endLine?: number;
-        returnedBytes?: number;
-      };
-
-      expect(out.truncated).toBe(true);
-      expect(out.truncationReason).toBe("response byte budget exceeded");
-      expect(out.returnedBytes).toBeLessThanOrEqual(LOCAL_WORKSPACE_READ_RESPONSE_BYTES);
-      expect(out.endLine).toBeGreaterThan(1);
-      expect(out.resumeStartLine).toBe(out.endLine);
-    });
-
-    it("supports line-window reads like every other feature", async () => {
-      const { executors } = await setup({ files: { "src/app.ts": "a\nb\nc\nd\n" } });
-
-      const out = (await executors.readWorkspaceFile({
-        path: "src/app.ts",
-        startLine: 2,
-        maxLines: 2,
-      })) as {
-        content?: string;
-        startLine?: number;
-        endLine?: number;
-        truncated?: boolean;
-        resumeStartLine?: number;
-        note?: string;
-      };
-
-      expect(out.content).toBe("b\nc");
-      expect(out.startLine).toBe(2);
-      expect(out.endLine).toBe(3);
-      expect(out.truncated).toBe(true);
-      expect(out.resumeStartLine).toBe(4);
-      expect(out.note).toBe("Line window ended at line 3 of 4. Resume with startLine 4.");
-    });
-
-    it("blocks read through absolute symlink escapes", async () => {
-      const outside = await mkdtemp(join(tmpdir(), "triage-ws-outside-"));
-      roots.push(outside);
-      await writeFile(join(outside, "secret.env"), "TOKEN=leak\n");
-      const root = await initCheckout({ "src/app.ts": "export {};\n" });
-      roots.push(root);
-      await mkdir(join(root, "docs"), { recursive: true });
-      await symlink(join(outside, "secret.env"), join(root, "docs/notes.md"));
-
-      const { executors } = buildTriageWorkspaceTools({
-        cfg: makeTestConfig(),
-        checkout: mockCheckout(root),
-        inventory: [findingThread()],
-        state: createTriageWorkspaceToolState(),
-      });
-
-      await expect(executors.readWorkspaceFile({ path: "docs/notes.md" })).rejects.toMatchObject({
-        code: "pr_workspace.symlink_escape",
-      });
-    });
-
-    it("returns empty matches when searchWorkspace finds nothing", async () => {
-      const { executors } = await setup();
-      const out = await executors.searchWorkspace({ query: "no-such-token-xyz" });
-      expect(out).toEqual({ matches: [], truncated: false });
-    });
-
-    it("filters blocked paths before applying the result cap", async () => {
-      const blockedText = "triage-private-value-475";
-      const { executors } = await setup({
-        files: {
-          ".env": `TOKEN=${blockedText} needle\n`,
-          ".npmrc": `//registry.example/:_authToken=${blockedText} needle\n`,
-          ".aws/credentials": `[default]\naws_secret_access_key=${blockedText} needle\n`,
-          "certs/signing.pem": `-----BEGIN PRIVATE KEY----- ${blockedText} needle\n`,
-          ".github/workflows/ci.yml": `name: ${blockedText} needle\n`,
-          "src/safe-a.ts": "export const safeA = needle;\n",
-          "src/safe-b.ts": "export const safeB = needle;\n",
-          "src/safe-c.ts": "export const safeC = needle;\n",
-        },
-      });
-
-      const out = (await executors.searchWorkspace({ query: "needle", maxResults: 2 })) as {
-        matches: Array<{ path: string; line: number; text: string }>;
-        truncated: boolean;
-        filtered?: boolean;
-      };
-
-      expect(out).toEqual({
-        matches: [
-          { path: "src/safe-a.ts", line: 1, text: "export const safeA = needle;" },
-          { path: "src/safe-b.ts", line: 1, text: "export const safeB = needle;" },
-        ],
-        truncated: true,
-        filtered: true,
-      });
-      expect(JSON.stringify(out)).not.toContain(blockedText);
-      expect(JSON.stringify(out)).not.toContain(".env");
-      expect(JSON.stringify(out)).not.toContain(".npmrc");
-    });
-
-    it("filters a symlink alias to a blocked target without exposing its text", async () => {
-      const { root, executors } = await setup({
-        files: {
-          ".env": "TOKEN=triage-private-value-475\n",
-          "src/safe.ts": "export const safe = true;\n",
-        },
-      });
-      await mkdir(join(root, "docs"), { recursive: true });
-      await symlink("../.env", join(root, "docs", "config.ts"));
-      await exec("git", ["add", "docs/config.ts"], { cwd: root });
-      await symlink("../.env.dangling", join(root, "docs", "broken.ts"));
-      await exec("git", ["add", "docs/broken.ts"], { cwd: root });
-      await exec("git", ["commit", "-m", "add symlink fixture"], { cwd: root });
-
-      await expect(isTriageSearchPathAllowed(root, "docs/config.ts")).resolves.toBe(false);
-      await expect(isTriageSearchPathAllowed(root, "././.env")).resolves.toBe(false);
-      await expect(isTriageSearchPathAllowed(root, "src/safe.ts")).resolves.toBe(true);
-      await expect(isTriageSearchPathAllowed(root, "././src/safe.ts")).resolves.toBe(true);
-      await expect(isTriageSearchPathAllowed(root, "docs/broken.ts")).resolves.toBe(false);
-      await expect(executors.searchWorkspace({ query: "../.env" })).resolves.toEqual({
-        matches: [],
-        truncated: false,
-      });
-      await expect(executors.searchWorkspace({ query: "../.env.dangling" })).resolves.toEqual({
-        matches: [],
-        truncated: false,
       });
     });
   });

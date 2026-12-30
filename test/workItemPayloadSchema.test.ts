@@ -11,7 +11,6 @@ import {
   makeAskWorkItem,
   makeDescriptionWorkItem,
   makeReviewWorkItem,
-  makeTriageWorkItem,
   makeVerificationWorkItem,
 } from "./helpers/agentWorkItems.ts";
 import { coreOf } from "./helpers/executorDurableHarness.ts";
@@ -31,7 +30,6 @@ const validByType = {
   review: () => makeReviewWorkItem().payload,
   ask: () => makeAskWorkItem().payload,
   description: () => makeDescriptionWorkItem().payload,
-  triage: () => makeTriageWorkItem().payload,
   verification: () => makeVerificationWorkItem().payload,
 } as const satisfies Record<WorkType, () => unknown>;
 
@@ -50,32 +48,6 @@ describe("parseWorkItemPayload", () => {
     for (const type of Object.keys(validByType) as WorkType[]) {
       expect(parseWorkItemPayload(type, validByType[type]())).toEqual(validByType[type]());
     }
-  });
-
-  it("defaults missing triage mode to apply and accepts bulk exclude lists", () => {
-    const base = {
-      source: "slash" as const,
-      commentId: 1,
-      scope: "all" as const,
-      replyTarget: { kind: "prConversation" as const, prNumber: 1 },
-    };
-    expect(parseWorkItemPayload("triage", base)).toMatchObject({ mode: "apply" });
-    expect(
-      parseWorkItemPayload("triage", {
-        ...base,
-        mode: "bulk",
-        excludeThreadRootCommentIds: [11, 22],
-      }),
-    ).toMatchObject({
-      mode: "bulk",
-      excludeThreadRootCommentIds: [11, 22],
-    });
-    expect(
-      parseWorkItemPayload("triage", {
-        ...base,
-        mode: "preview",
-      }),
-    ).toMatchObject({ mode: "preview" });
   });
 
   it("accepts slash source on verification payloads", () => {
@@ -106,9 +78,6 @@ describe("parseWorkItemPayload", () => {
       WorkItemPayloadValidationError,
     );
     expect(() => parseWorkItemPayload("ask", validByType.review())).toThrow(
-      WorkItemPayloadValidationError,
-    );
-    expect(() => parseWorkItemPayload("triage", validByType.verification())).toThrow(
       WorkItemPayloadValidationError,
     );
     expect(() => parseWorkItemPayload("verification", validByType.ask())).toThrow(
@@ -329,38 +298,6 @@ describe("parseWorkItemPayload", () => {
       payload: { question: "q", commentId: 1 },
     },
     { type: "description" as const, missing: "source", payload: {} },
-    {
-      type: "triage" as const,
-      missing: "source",
-      payload: {
-        commentId: 1,
-        scope: "all",
-        replyTarget: { kind: "prConversation", prNumber: 1 },
-      },
-    },
-    {
-      type: "triage" as const,
-      missing: "commentId",
-      payload: {
-        source: "slash",
-        scope: "all",
-        replyTarget: { kind: "prConversation", prNumber: 1 },
-      },
-    },
-    {
-      type: "triage" as const,
-      missing: "scope",
-      payload: {
-        source: "slash",
-        commentId: 1,
-        replyTarget: { kind: "prConversation", prNumber: 1 },
-      },
-    },
-    {
-      type: "triage" as const,
-      missing: "replyTarget",
-      payload: { source: "slash", commentId: 1, scope: "all" },
-    },
     { type: "verification" as const, missing: "source", payload: {} },
   ])("rejects $type payload missing required $missing", ({ type, payload }) => {
     expect(() => parseWorkItemPayload(type, payload)).toThrow(WorkItemPayloadValidationError);

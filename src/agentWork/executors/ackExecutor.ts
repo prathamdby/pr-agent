@@ -7,9 +7,7 @@ import {
   type Config,
   DEFERRED_HEAD_SHA,
   GITHUB_REACTION_EYES,
-  GITHUB_REACTION_MINUS_ONE,
   GITHUB_REACTION_PLUS_ONE,
-  triageCancelledNotice,
   type GithubReactionContent,
 } from "../../settings/index.ts";
 import type { Pool } from "pg";
@@ -205,24 +203,6 @@ async function publishCancelProgress(
   });
 }
 
-async function publishTriageCancellation(
-  prSurface: Awaited<ReturnType<typeof ackPrSurface>>,
-  data: AckJobData & { readonly cancelTriage: NonNullable<AckJobData["cancelTriage"]> },
-) {
-  if ((prSurface.capabilities?.access("reactionsWrite") ?? "available") === "available") {
-    await prSurface.setAcknowledgementReaction(
-      data.cancelTriage.targets,
-      GITHUB_REACTION_MINUS_ONE,
-    );
-  }
-  if ((prSurface.capabilities?.access("commentsWrite") ?? "available") === "available") {
-    await prSurface.replyAt(
-      data.cancelTriage.replyTarget,
-      triageCancelledNotice(data.cancelTriage.attribution),
-    );
-  }
-}
-
 export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, boss?: PgBoss) {
   if (data.commenterId != null) {
     try {
@@ -286,18 +266,6 @@ export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, b
     } catch (error) {
       logWarn("ack_cancel_progress_failed", {
         workItemId: data.cancelProgress.workItemId,
-        resourceKey,
-        message: errorMessage(error),
-      });
-    }
-  }
-
-  if (data.cancelTriage) {
-    try {
-      await publishTriageCancellation(prSurface, { ...data, cancelTriage: data.cancelTriage });
-    } catch (error) {
-      logWarn("ack_cancel_triage_failed", {
-        workItemId: data.cancelTriage.workItemId,
         resourceKey,
         message: errorMessage(error),
       });

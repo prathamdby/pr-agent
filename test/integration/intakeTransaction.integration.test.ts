@@ -82,7 +82,6 @@ import {
   DESCRIPTION_QUEUE,
   REVIEW_QUEUE,
   REVIEW_SUMMARY_SENTINEL,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
   DEFERRED_HEAD_SHA,
 } from "../../src/settings/index.ts";
@@ -98,7 +97,6 @@ const CLEANUP_QUEUES = [
   REVIEW_QUEUE,
   CI_PROJECTION_QUEUE,
   DESCRIPTION_QUEUE,
-  TRIAGE_QUEUE,
   VERIFICATION_QUEUE,
 ] as const;
 
@@ -407,7 +405,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       const ref = makePrRef();
       const key = prResourceKey(ref.owner, ref.repo, ref.prNumber);
       const cfg = makeTestConfig({
-        features: { ...intakeCfg.features, review: "auto", triage: "manual" },
+        features: { ...intakeCfg.features, review: "auto" },
       });
       await applyAutomatedPullRequestIntake(
         boss,
@@ -441,9 +439,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
               headers: headers("triage", randomUUID()),
               commentId: 102,
               body: "/triage",
-              command: "triage",
-              triageScope: "all",
-              triageMode: "apply",
+              command: "describe",
             },
           },
           intakeLog(),
@@ -1110,7 +1106,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     async (state) => {
       const ref = makePrRef();
       const cfg = makeTestConfig({
-        features: { ...intakeCfg.features, review: "auto", triage: "manual" },
+        features: { ...intakeCfg.features, review: "auto" },
       });
       await applyAutomatedPullRequestIntake(
         boss,
@@ -1165,12 +1161,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         },
         intakeLog(),
       );
-      const triageId = (
-        await pool.query(
-          "SELECT id FROM agent_work_items WHERE resource_key = $1 AND type = 'triage'",
-          [key],
-        )
-      ).rows[0].id;
       const h = headers("closed", randomUUID());
       await applyAutomatedPullRequestIntake(boss, pool, h, ref, "closed", intakeLog(), cfg, {
         lifecycle: { state, observedAt: "2026-10-01T00:00:01Z" },
@@ -1184,15 +1174,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         attribution: { kind: state },
       });
       expect(acks[0]!.data.cancelProgress?.cancelledWorkItemIds).toHaveLength(2);
-      expect(acks[0]!.data.cancelTriage).toMatchObject({
-        workItemId: triageId,
-        attribution: { kind: state },
-        targets: [
-          { kind: "pr", prNumber: ref.prNumber },
-          { kind: "issueComment", commentId: 101 },
-        ],
-        replyTarget: { kind: "prConversation", prNumber: ref.prNumber },
-      });
       expect(
         (await pool.query("SELECT status FROM agent_work_items WHERE resource_key = $1", [key]))
           .rows,
@@ -1242,15 +1223,8 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     const ack = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).find(
       (job) => job.data.delivery === h.delivery,
     )!.data;
-    const settings = await import("../../src/settings/index.ts");
     const expectedBody =
-      expected === "unknown"
-        ? settings.TRIAGE_UNKNOWN_SUBCOMMAND
-        : expected === "exclude"
-          ? settings.TRIAGE_INVALID_EXCLUDE
-          : command === "cancel"
-            ? "No review is queued or in progress for this pull request."
-            : expected;
+      command === "cancel" ? "No review is queued or in progress for this pull request." : expected;
     expect(ack.reply).toEqual({
       target: { kind: "prConversation", prNumber: ref.prNumber },
       body: expectedBody,
@@ -1346,66 +1320,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     );
     expect(ack.data.reply?.body).not.toContain("later pushes need a manual `/review`");
   });
-
-  it.each(["/triage", "/triage preview", "/triage all exclude 55 66"])(
-    "persists triage mode, scope, exclusions and matching queue: %s",
-    async (body) => {
-      const ref = makePrRef();
-      const h = headers("triage", randomUUID());
-      await runDelivery(
-        pool,
-        boss,
-        intakeCfg,
-        {
-          kind: "slash",
-          input: {
-            ...ref,
-            headers: h,
-            command: "triage",
-            body,
-            commentId: 99,
-            commenterId: 7,
-            triageScope: "thread",
-            threadAnchorCommentId: 98,
-            needsThreadRootResolution: true,
-            replyTarget: {
-              kind: "inlineReviewThread",
-              prNumber: ref.prNumber,
-              inReplyToCommentId: 98,
-            },
-          },
-        },
-        intakeLog(),
-      );
-      const row = (
-        await pool.query("SELECT id, payload FROM agent_work_items WHERE resource_key = $1", [
-          prResourceKey(ref.owner, ref.repo, ref.prNumber),
-        ])
-      ).rows[0];
-      expect(row.payload).toMatchObject({
-        scope: body.includes("all") ? "all" : "thread",
-
-        threadAnchorCommentId: 98,
-        needsThreadRootResolution: true,
-      });
-      expect(row.payload.mode ?? "apply").toBe(
-        body.includes("all") ? "bulk" : body.includes("preview") ? "preview" : "apply",
-      );
-      if (body.includes("all")) expect(row.payload.excludeThreadRootCommentIds).toEqual([55, 66]);
-      expect(
-        (
-          await boss.findJobs<import("../../src/agentWork/types.ts").TriageJobData>(
-            (await import("../../src/settings/index.ts")).TRIAGE_QUEUE,
-            {},
-          )
-        ).filter((job) => job.data.workItemId === row.id),
-      ).toHaveLength(1);
-      const ack = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).find(
-        (job) => job.data.delivery === h.delivery,
-      )!;
-      expect(ack.data.workItemId).toBe(row.id);
-    },
-  );
 
   it("selects the final automated decision at insertion after retained close", async () => {
     const ref = makePrRef();

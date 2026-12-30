@@ -50,7 +50,7 @@ import type { Pool } from "pg";
 import type { BotFindingThread } from "../src/review/run/reviewPriorFeedback.ts";
 import { legacyFindingId } from "../src/review/findingMarker.ts";
 import type { ReviewThreadResolution } from "../src/github/reviewThreadResolution.ts";
-import type { VerificationPayload } from "../src/review/triageSchema.ts";
+import type { VerificationPayload } from "../src/review/verificationSchema.ts";
 import {
   REVIEW_SUMMARY_SENTINEL,
   VERIFICATION_FAILURE_TEXT,
@@ -806,7 +806,7 @@ describe("publishVerification", () => {
     expect(controls.replies).toHaveLength(0);
   });
 
-  it("silently resolves fixed and already-resolved threads without replying", async () => {
+  it("silently resolves fixed threads without replying and leaves already-resolved threads untouched", async () => {
     const result = await publishVerification(
       baseParams({
         payload: {
@@ -830,7 +830,8 @@ describe("publishVerification", () => {
     expect(result).toEqual({ degradation: [] });
     expect(controls.replies).toHaveLength(0);
     expect(controls.events.filter((e) => e.kind === "editReviewComment")).toHaveLength(0);
-    expect(resolveThreadIds(controls)).toHaveLength(2);
+    expect(resolveThreadIds(controls)).toEqual(["PRRT_1"]);
+    expect(vi.mocked(recordPublishStep)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(recordPublishStep)).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -839,28 +840,6 @@ describe("publishVerification", () => {
           threads: {
             "1": {
               lastVerdict: "fixed",
-              lastHeadSha: "a".repeat(40),
-              terminal: true,
-              completion: expect.any(Object),
-            },
-          },
-        },
-      }),
-    );
-    expect(vi.mocked(recordPublishStep)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        step: "verification_thread_actions",
-        detail: {
-          threads: {
-            "1": {
-              lastVerdict: "fixed",
-              lastHeadSha: "a".repeat(40),
-              terminal: true,
-              completion: expect.any(Object),
-            },
-            "2": {
-              lastVerdict: "already-resolved",
               lastHeadSha: "a".repeat(40),
               terminal: true,
               completion: expect.any(Object),
@@ -1584,7 +1563,7 @@ describe("publishVerification", () => {
     const params = baseParams({
       inventory: [{ ...thread, objections: [findingObjection()] }],
       payload: {
-        verdicts: [{ verdict: "already-resolved", threadRootCommentId: 1, evidence: "gone" }],
+        verdicts: [{ verdict: "skipped", threadRootCommentId: 1, reason: "still open" }],
         objectionDecisions: [
           {
             decision: "concede",
