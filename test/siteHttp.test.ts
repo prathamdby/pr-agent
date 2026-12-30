@@ -328,7 +328,7 @@ describe("fixed-format markdown documents", () => {
   it("publishes the approved permissions and comparison copy in the landing Markdown", async () => {
     const body = await homeMarkdownDocumentResponse(null).text();
     expect(body).toContain(
-      "Issues and pull requests: read and write. Repository contents: read. Add write only for /triage pushes. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Add write only if you turn on commit-status posting.",
+      "Issues and pull requests: read and write. Repository contents: read. Add write only if you want PR Agent to resolve or reopen review threads. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Add write only if you turn on commit-status posting.",
     );
     expect(body).toContain(
       "| Cursor Bugbot | Hosted by Cursor | Reviews on GitHub, with fixes in Cursor and its background agent. |",

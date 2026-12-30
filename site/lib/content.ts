@@ -40,8 +40,8 @@ export const FEATURES: FeatureItem[] = [
   {
     title: "Feedback shows up on the pull request",
     detail:
-      "Notes appear next to the changed lines, plus a short summary in the conversation. Want more? Comment /describe, /ask, /triage, or mention the App bot. Replies stay in the same thread.",
-    cue: "/review · /describe · /ask · /triage",
+      "Notes appear next to the changed lines, plus a short summary in the conversation. Want more? Comment /describe, /ask, /verify, or mention the App bot. Replies stay in the same thread.",
+    cue: "/review · /describe · /ask · /verify",
     summary: "Reviews and replies posted in the pull request",
   },
   {
@@ -53,7 +53,7 @@ export const FEATURES: FeatureItem[] = [
   },
 ];
 
-export type CapabilityId = "review" | "describe" | "ask" | "verify" | "triage" | "docs-only";
+export type CapabilityId = "review" | "describe" | "ask" | "verify" | "dismiss" | "docs-only";
 
 type CapabilityItem = {
   id: CapabilityId;
@@ -92,17 +92,18 @@ export const CAPABILITIES: CapabilityItem[] = [
       "With no open findings, verification skips the agent. An older-head run completes degraded instead of clean. Switch to on-demand to limit token use.",
   },
   {
-    id: "triage",
-    title: "Revisit earlier findings on the pull request",
-    trigger: "Comment /triage, or /triage preview then /triage all, on the pull request",
+    id: "dismiss",
+    title: "Dismiss a finding you do not want to fix",
+    trigger: "Comment /dismiss <finding_id> on the pull request",
     detail:
-      "Preview the would-be diff, then apply the approved set. Bare /triage still fixes without a preview.",
+      "Only accounts with write access to the repo can dismiss a finding. PR Agent records the dismissal and stops flagging that thread.",
   },
   {
     id: "docs-only",
     title: "Skip AI review when the PR is only docs",
     trigger: "Runs automatically on small documentation-only changes",
-    detail: "Docs-only pull requests take a lighter path instead of a full review.",
+    detail:
+      "Docs-only pull requests take a lighter path and post a neutral comment instead of an approval.",
   },
 ];
 
@@ -370,7 +371,7 @@ export const QUICKSTART_STEPS: readonly [QuickstartStep, QuickstartStep, Quickst
   {
     n: "03",
     title: "Open a PR and comment /help",
-    body: "Open a pull request on an installed repo. Comment /help as a repo owner, member, or collaborator. Other accounts get no reply even though GitHub accepted the webhook.",
+    body: "Open a pull request on an installed repo. Comment /help from an account with write access to the repo. Other accounts get no reply even though GitHub accepted the webhook.",
   },
 ];
 
@@ -394,7 +395,7 @@ export const APP_FIELDS = [
   {
     label: "Permissions",
     value:
-      "Issues and pull requests: read and write. Repository contents: read. Add write only for /triage pushes. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Add write only if you turn on commit-status posting.",
+      "Issues and pull requests: read and write. Repository contents: read. Add write only if you want PR Agent to resolve or reopen review threads. Metadata: read. Checks: read and write. Actions: read. Commit statuses: read on every install. Add write only if you turn on commit-status posting.",
     mono: false,
   },
 ] as const;
@@ -410,11 +411,9 @@ export const SLASH_COMMANDS = [
   { cmd: "/review force", tip: "Restart the review on the latest commit" },
   { cmd: "/help", tip: "List available commands" },
   { cmd: "/ask …", tip: "Ask a question about the code in that thread" },
-  { cmd: "/triage", tip: "Apply fixes and push. Preview is optional." },
-  { cmd: "/triage preview", tip: "Show the would-be unified diff. Nothing is pushed." },
   {
-    cmd: "/triage all",
-    tip: "Apply the previewed set for this head. Refused without a matching preview.",
+    cmd: "/dismiss <finding_id>",
+    tip: "Dismiss an open finding as a repo maintainer with write access",
   },
 ] as const;
 

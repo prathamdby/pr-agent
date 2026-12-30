@@ -69,12 +69,12 @@ These rules are followed without exception. They are grouped the way the site ap
 ### Typography
 
 - Only `woff2`, self-hosted: `/fonts/Allo-Variable.woff2` and `/fonts/GeistMono-Variable.woff2`.
-- `font-variant-numeric: tabular-nums` on numbers that align or change: `table` applies it in `@layer base`, and the `.tabular` utility covers step numbers, `$0`, `#284`, tab counts, the copyright line, the price pill, check stats and timers, triage stats, and eyebrows. Both pair it with `text-rendering: geometricPrecision`, because Chromium’s hinted per-glyph advances otherwise vary digit to digit even with `tnum`; running prose stays proportional.
+- `font-variant-numeric: tabular-nums` on numbers that align or change: `table` applies it in `@layer base`, and the `.tabular` utility covers step numbers, `$0`, `#284`, tab counts, the copyright line, the price pill, check stats and timers, verification line numbers, and eyebrows. Both pair it with `text-rendering: geometricPrecision`, because Chromium’s hinted per-glyph advances otherwise vary digit to digit even with `tnum`; running prose stays proportional.
 - Long text stays at 60–75 characters per line. Descriptions cap at 46ch to 58ch (`maxWidth` in the component StyleX), and FAQ answers cap at 52ch. `ch` is the width of a zero, wider than Allo’s average letter, so check real lines: FAQ answers at 52ch run about 70 characters.
 - `text-wrap: balance` on `h1` to `h6`, and `text-wrap: pretty` on `p`, `li`, `dd`, `dt`, and `figcaption`; both set in `@layer base`. `.chip` balances its lines too. Short card titles such as the PR mock title use StyleX `textWrap: "balance"`; the capabilities detail paragraph is the only `.text-balance` class, and paragraphs, descriptions, and list items keep `.text-pretty`, even where an engine leaves a residual orphan. One paragraph carries a measured `text-balance` exception: the review capability detail at 320px, where Chromium `pretty` leaves `attention.` alone while `balance` wraps it with `that need attention.` Keep overrides to six lines or fewer and never override a heading with `text-wrap: wrap`, `text-wrap: pretty`, or `white-space: nowrap`. The CTA heading’s deliberate below-40rem pill stack (`display: "flex"` in its StyleX block) reads as three balanced display lines, an intentional exception to single-line balance.
 - `overflow-wrap: break-word` on paragraphs; `overflow-wrap: anywhere` on the 404 resource paths where a long token must wrap. Never use `word-break: break-all` or `line-break: anywhere`.
 - `white-space: nowrap` on labels that must not break in flex rows: `.btn`, `.menu-row`, `.menu-well`, `GhPill`, `Eyebrow`, the PR mock tabs, check labels, check stats, and `Details`, plus `.wordmark-sky`. A crowded mock row wraps as a row (`flex-wrap`) instead of squeezing a label; standalone callout chips keep `maxWidth: "100%"` and wrap on balanced lines.
-- Ellipsised text gets a tooltip only when it is cut: `TruncatedText` (`site/components/truncated-text.tsx`) sets `title` from the full visible text on pointer enter or focus when `scrollWidth > clientWidth`, and clears it otherwise. It wraps every truncated label (the clone command, header product name, mock URL, mock check status lines, triage finding, and `GhComment` header), with `shared.truncate` and StyleX `minWidth: 0` on the flex child so it can shrink.
+- Ellipsised text gets a tooltip only when it is cut: `TruncatedText` (`site/components/truncated-text.tsx`) sets `title` from the full visible text on pointer enter or focus when `scrollWidth > clientWidth`, and clears it otherwise. It wraps every truncated label (the clone command, header product name, mock URL, mock check status lines, verification finding, and `GhComment` header), with `shared.truncate` and StyleX `minWidth: 0` on the flex child so it can shrink.
 - Chinese typography is scoped with `:lang(zh)`; `<html lang="en">` keeps English rules. `:lang(zh)` gets `text-autospace: normal` and `text-spacing-trim: trim-start`; code, inputs, and monospaced text reset to `no-autospace` and `space-all`; Chinese paragraphs justify at `max-width: 26em`, excluding `.figure-sky`, `.inline-flex`, and `.tabular`. No Chinese copy or headings exist today, so BudouX break points and `word-break: keep-all` for Chinese headings stay unset rather than making headings unbreakable.
 - Non-breaking spaces (U+00A0) join only an em dash to its name and a number to its unit. The copy has no em dash pair. Published docs in `site/lib/llmsKnowledge.ts` join these number and unit pairs: `5 minutes`, `4 GB`, `65,536 UTF-16`, `14 days`, three `30 days`, two `1 MiB`, and `8 MiB`; `site/public/llms.txt` is regenerated from them.
 - Font smoothing on the root: `-webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale`.
@@ -105,7 +105,7 @@ These rules are followed without exception. They are grouped the way the site ap
 - Never block paste, keep submit enabled. Not exercised today. Keep it that way if a form arrives.
 - Hit areas are at least 24px, preferably 40–44px: `.btn` is 40px tall, header buttons 36px, mobile menu links and tabs 44px, footer links `minHeight: 2rem` via `styles.link`, the footer social marks `styles.socialLink` at 1.5rem. Small text links that cannot grow without moving the layout (the footer legal bar, the 404 resource paths, the `GhDetails` summary in mocks) take `.hit-area`, a `::after` that reaches 4px above and below and 6px to each side. Keep that inset under half the gap to the next target.
 - `.btn` sets `cursor: pointer` (preflight resets buttons to the default cursor), the shared `.btn` class sets `user-select: none`, and `html` clears `-webkit-tap-highlight-color` so the press scale is the only tap feedback.
-- Mock links are inert. The triage mock’s `thread` cells are styled like GitHub links but render as `span`, because a mock has no real thread to open.
+- Mock links are inert. Mocks render plain text and code spans because a mock has no real thread to open.
 - `pointer-events: none` on decoration: rails, the header sentinel, wash textures, the hero, pricing, and sky fold clouds, the hero fade, the comparison column wash, the wordmark.
 - Hover styles only inside `@media (hover: hover)` in `globals.css` and in StyleX property conditions.
 - `prefers-reduced-motion` is honoured: keyframe entrances set StyleX `animationName`/duration/timing/fill only inside `no-preference`, the `.disclosure` height animation is inside `no-preference`, and `reduce` removes the button lift, press scale, sheen, and copy ring, zeroes the `.btn-trailing` chevron, `.disclosure-icon`, `.menu-panel`, `.menu-scrim`, `.theme-thumb`, and `.swap` transitions, and turns smooth scrolling off.
@@ -224,7 +224,7 @@ The pattern: weights in the 480–530 range, tighter tracking as the size grows 
 | Small print         | `styles.hint` in `site/components/quickstart.tsx`: label size, text-tertiary                                                                            |
 | Mock body           | `styles.comment` in `site/components/github-output/primitives.tsx`: xs size, leading-mock, text; meta size for meta lines; badge size for the bot badge |
 
-Numbers that count or line up take `.tabular` (`font-variant-numeric: tabular-nums` with `text-rendering: geometricPrecision`): `$0`, `Step 1`, `#284`, tab counts, the copyright year, the price pill, check stats, triage stats, and eyebrows. Table cells inherit the same pair from `table` in `@layer base`.
+Numbers that count or line up take `.tabular` (`font-variant-numeric: tabular-nums` with `text-rendering: geometricPrecision`): `$0`, `Step 1`, `#284`, tab counts, the copyright year, the price pill, check stats, verification line numbers, and eyebrows. Table cells inherit the same pair from `table` in `@layer base`.
 
 ## Colour
 
@@ -345,7 +345,7 @@ Light is the default set of values; dark re-points a subset of them. There is on
 | -------------- | ----- | ---------------------------------------------------------------------------------------------------------- |
 | `--radius-xs`  | 6px   | Chips, inline code, small logos, compact copy buttons, `GhPre`                                             |
 | `--radius-sm`  | 8px   | Buttons, icon tiles, check-run boxes, the inline `GhComment` frame, the PR Agent comparison row on a phone |
-| `--radius-md`  | 12px  | `.window`, `CodeBlock`, wells, the CTA command box, the triage wash                                        |
+| `--radius-md`  | 12px  | `.window`, `CodeBlock`, wells, the CTA command box, the verification wash                                  |
 | `--radius-lg`  | 16px  | Cards, the comparison table, the FAQ card, quickstart steps                                                |
 | `--radius-xl`  | 20px  | Pricing shells                                                                                             |
 | `--radius-2xl` | 24px  | Tabs shell                                                                                                 |
@@ -555,7 +555,7 @@ The hero pairs a primary `ButtonLink` with `btn-sheen` and a trailing `ChevronRi
 | `GhPill`    | `styles.pill` plus `styles.toneSuccess`, `styles.toneDanger`, `styles.toneWarning`, `styles.toneNeutral`, or `styles.toneAccent`                                                                                      |
 | `GhPre`     | `ScrollArea` (`as="pre"`, `axis="x"`) with `styles.pre`: mono at meta size, leading-mock, raised well                                                                                                                 |
 
-Pill tones use the matching semantic pairs: success, danger, warning, neutral, and accent. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `triage-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
+Pill tones use the matching semantic pairs: success, danger, warning, neutral, and accent. The four mocks (`review-summary.tsx`, `description-block.tsx`, `ask-reply.tsx`, `verification-report.tsx`) mirror the real renderers named in their doc comments; keep their structure in step with the output the bot actually posts.
 
 ### Window and wash
 
@@ -577,7 +577,7 @@ Pill tones use the matching semantic pairs: success, danger, warning, neutral, a
 }
 ```
 
-`.wash-clouds::after` paints six white radial puffs over `inset: -20%` blurred by 12px at `z-index: -1`, staying under every child. The tab media well, pricing panels, and triage mock apply `wash wash-clouds`; the CTA word pill applies a bare `wash`.
+`.wash-clouds::after` paints six white radial puffs over `inset: -20%` blurred by 12px at `z-index: -1`, staying under every child. The tab media well, pricing panels, and verification verdict window apply `wash wash-clouds`; the CTA word pill applies a bare `wash`.
 
 ### Use-cases tabs
 
@@ -585,7 +585,7 @@ Pill tones use the matching semantic pairs: success, danger, warning, neutral, a
 
 ### Commands bento
 
-`site/components/capabilities.tsx` lays out five capabilities (docs-only stays in markdown) with `styles.grid`/`styles.gridColumns` (two columns from 40rem, three from 64rem), `styles.card`, `styles.cardHeader`, `styles.cardCopy`, `styles.iconTile`, `styles.chip`/`styles.chipCode`, `styles.title`, `styles.trigger`, and `styles.detail`. The review loop card uses `styles.reviewCard`/`styles.reviewGrid`, `styles.rail` plus `styles.railSvg`, `styles.railTop`/`styles.railInsetY`, `styles.commandRow`, `styles.middleRailRow`, `styles.middleNote`, `styles.infoBadge`, `styles.infoIcon`, and `styles.connector`. The triage card spans two columns through `styles.triageCard`, uses `styles.triageGrid`/`styles.triageColumn`, and wraps a small verdict window in `styles.verdicts` with `styles.verdictWindow`, `styles.verdictHeader`, `styles.verdictList`, `styles.verdictRow`, `styles.verdictRowDivider`, and `styles.verdictFinding`.
+`site/components/capabilities.tsx` lays out five capabilities (docs-only stays in markdown) with `styles.grid`/`styles.gridColumns` (two columns from 40rem, three from 64rem), `styles.card`, `styles.cardHeader`, `styles.cardCopy`, `styles.iconTile`, `styles.chip`/`styles.chipCode`, `styles.title`, `styles.trigger`, and `styles.detail`. The review loop card uses `styles.reviewCard`/`styles.reviewGrid`, `styles.rail` plus `styles.railSvg`, `styles.railTop`/`styles.railInsetY`, `styles.commandRow`, `styles.middleRailRow`, `styles.middleNote`, `styles.infoBadge`, `styles.infoIcon`, and `styles.connector`. The dismiss card spans two columns through `styles.dismissCard`, uses `styles.dismissGrid`/`styles.dismissColumn`, and wraps a small verdict window in `styles.verdicts` with `styles.verdictWindow`, `styles.verdictHeader`, `styles.verdictList`, `styles.verdictRow`, `styles.verdictRowDivider`, and `styles.verdictFinding`.
 
 ### Comparison matrix
 
@@ -656,7 +656,7 @@ The only hand-drawn SVGs on the page are illustration, not icons: the dashed rai
 - Sentence case for every heading, tab, button, and table header.
 - Short sentences. No puffery, no chatbot filler. If a sentence could sit in another product’s page unchanged, cut it.
 - No em dashes in site copy. Use a full stop, a comma, or a colon. En dashes only for ranges (`P0–P2`), the ellipsis character for elided arguments (`/ask …`), middle dots for inline lists (`Your servers · your keys`), and curly quotes when quoting.
-- Real product words, not marketing ones: `/review`, `/describe`, `/ask`, `/triage`, `FEATURE_*`, “pull request”, “GitHub App”.
+- Real product words, not marketing ones: `/review`, `/describe`, `/ask`, `/verify`, `/dismiss`, `FEATURE_*`, “pull request”, “GitHub App”.
 - Competitor claims stay factual and come from each product’s public pages. A hosted reviewer with a self-host tier counts as “partial” for the ownership rows. Do not add a criterion you cannot source.
 - The public docs rules in `AGENTS.md` (Public documentation) apply to the site as well. Update `llmsKnowledge.ts` and regenerate `site/public/llms.txt` in the same PR as relevant README and docs changes. If the human page also needs a factual correction, propose its exact wording and wait for explicit user approval without blocking the documentation updates.
 
@@ -784,7 +784,7 @@ Run these before calling a site change done. They are the checks the maintainer 
 | `site/components/provider-logos-deferred.tsx` | Below-fold model provider marks (DeepSeek, Grok, Moonshot AI)                                                                                          |
 | `site/components/features.tsx`                | “How it works” timeline                                                                                                                                |
 | `site/components/use-cases.tsx`               | Output example tabs                                                                                                                                    |
-| `site/components/capabilities.tsx`            | Commands bento, loop card, triage card                                                                                                                 |
+| `site/components/capabilities.tsx`            | Commands bento, loop card, dismiss card                                                                                                                |
 | `site/components/pricing.tsx`                 | Pricing sky band, cloud `$0` figure, and three shell cards                                                                                             |
 | `site/components/alternatives.tsx`            | Comparison table and cards                                                                                                                             |
 | `site/components/brand-logos.tsx`             | Competitor marks                                                                                                                                       |

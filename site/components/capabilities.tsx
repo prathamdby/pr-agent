@@ -189,19 +189,19 @@ const styles = stylex.create({
     width: "3.5rem",
     color: "var(--color-line)",
   },
-  triageCard: {
+  dismissCard: {
     gridColumn: {
       "@media (min-width: 40rem)": "span 2 / span 2",
     },
   },
-  triageGrid: {
+  dismissGrid: {
     display: "grid",
     gap: "var(--spacing-group)",
     gridTemplateColumns: {
       "@media (min-width: 48rem)": "repeat(2, minmax(0, 1fr))",
     },
   },
-  triageColumn: {
+  dismissColumn: {
     display: "flex",
     flexDirection: "column",
   },
@@ -387,16 +387,16 @@ type Verdict = {
 
 const VERDICTS: readonly Verdict[] = [
   { finding: "Ack races the write", tone: "success", verdict: "Fixed" },
-  { finding: "Stale head guard", tone: "accent", verdict: "Resolved" },
+  { finding: "Stale head guard", tone: "accent", verdict: "Still open" },
   { finding: "Retry flag unused", tone: "neutral", verdict: "Skipped" },
   { finding: "Docs skip ack wait", tone: "warning", verdict: "Dismissed" },
 ];
 
-function TriageVerdicts() {
+function VerificationVerdicts() {
   return (
     <div className={cx("wash wash-clouds", sx(styles.verdicts))} aria-hidden="true">
       <div className={cx("window", sx(styles.verdictWindow))}>
-        <div className={sx(styles.verdictHeader)}>PR Agent Triage</div>
+        <div className={sx(styles.verdictHeader)}>PR Agent Verification</div>
         <ul className={sx(styles.verdictList)}>
           {VERDICTS.map((row, index) => (
             <li
@@ -418,21 +418,21 @@ function TriageVerdicts() {
   );
 }
 
-function TriageCard({ items }: { readonly items: readonly CapabilityItem[] }) {
-  const triage = capability(items, "triage");
+function DismissCard({ items }: { readonly items: readonly CapabilityItem[] }) {
+  const dismiss = capability(items, "dismiss");
   return (
-    <li className={cx("card", sx(styles.card, styles.triageCard))}>
-      <div className={sx(styles.triageGrid)}>
-        <div className={sx(styles.triageColumn)}>
+    <li className={cx("card", sx(styles.card, styles.dismissCard))}>
+      <div className={sx(styles.dismissGrid)}>
+        <div className={sx(styles.dismissColumn)}>
           <div className={sx(styles.cardHeader)}>
             <IconTile icon={Wrench} />
-            <CommandChip value={command(triage.trigger)} />
+            <CommandChip value={command(dismiss.trigger)} />
           </div>
           <div className={sx(styles.cardCopy)}>
-            <Copy items={items} id="triage" />
+            <Copy items={items} id="dismiss" />
           </div>
         </div>
-        <TriageVerdicts />
+        <VerificationVerdicts />
       </div>
     </li>
   );
@@ -453,7 +453,7 @@ export function Capabilities() {
         <ReviewLoopCard items={items} />
         <Card items={items} id="describe" icon={Document} />
         <Card items={items} id="ask" icon={Question} />
-        <TriageCard items={items} />
+        <DismissCard items={items} />
       </ul>
     </Section>
   );
