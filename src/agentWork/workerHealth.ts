@@ -1107,6 +1107,8 @@ export async function reconcileStrandedVerdictProjections(params: {
     pool: params.pool,
     limit: params.limit,
     minAgeSeconds: params.minAgeSeconds,
+    resolveBotUserId: async () =>
+      (await productionInstallationSurface.botIdentity(params.cfg)).userId,
     createPrSurface: async (core, row) => {
       const saved = await loadGithubCapabilityObservation(params.pool, core);
       const available = availableInstallationCapabilities({

@@ -311,18 +311,18 @@ describe("prerendered hydration", () => {
       await setTheme(page, "dark");
       const immediate = await page.evaluate(async () => {
         const label = document.querySelector<HTMLLabelElement>(
-          'label[for="use-cases-radio-triage"]',
+          'label[for="use-cases-radio-verify"]',
         );
         if (label === null) {
-          throw new Error("Missing triage tab label");
+          throw new Error("Missing verify tab label");
         }
         label.scrollIntoView({ block: "center" });
         await new Promise((resolve) =>
           requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
         );
         label.click();
-        const radio = document.querySelector<HTMLInputElement>("#use-cases-radio-triage");
-        const panel = document.querySelector<HTMLElement>("#use-cases-panel-triage");
+        const radio = document.querySelector<HTMLInputElement>("#use-cases-radio-verify");
+        const panel = document.querySelector<HTMLElement>("#use-cases-panel-verify");
         return {
           checked: radio?.checked ?? false,
           display: panel ? getComputedStyle(panel).display : "",
@@ -351,17 +351,17 @@ describe("prerendered hydration", () => {
       const afterEnd = await page.evaluate(() => ({
         motion: document.querySelector<HTMLElement>(".tabs-shell")?.dataset.panelMotion ?? null,
         activeId: document.activeElement?.id ?? "",
-        triageChecked:
-          document.querySelector<HTMLInputElement>("#use-cases-radio-triage")?.checked ?? false,
-        triageDisplay: getComputedStyle(
-          document.querySelector<HTMLElement>("#use-cases-panel-triage")!,
+        verifyChecked:
+          document.querySelector<HTMLInputElement>("#use-cases-radio-verify")?.checked ?? false,
+        verifyDisplay: getComputedStyle(
+          document.querySelector<HTMLElement>("#use-cases-panel-verify")!,
         ).display,
       }));
       expect(afterEnd).toEqual({
         motion: null,
-        activeId: "use-cases-radio-triage",
-        triageChecked: true,
-        triageDisplay: "grid",
+        activeId: "use-cases-radio-verify",
+        verifyChecked: true,
+        verifyDisplay: "grid",
       });
 
       await page.keyboard.press("Home");

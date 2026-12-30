@@ -1764,7 +1764,7 @@ describe("ZeroTrustVerdictAuthority and Lane D security invariants", () => {
     expect(linesBeforeMarker).not.toContain("<!--");
   });
 
-  it("carries prior open summary-sourced findings across reviewed runs and requires delivered diff-hunk intersection coverage", () => {
+  it("drops unobserved summary-only findings after a complete reviewed run and requires delivered diff-hunk intersection coverage", () => {
     const summaryId = mintFindingId();
     const inventory = buildFindingInventory({
       threads: { status: "ok", threads: [] },
@@ -1796,8 +1796,8 @@ describe("ZeroTrustVerdictAuthority and Lane D security invariants", () => {
       },
       "P2",
     );
-    expect(view.rows.map((r) => r.id)).toEqual([summaryId]);
-    expect(view.blockingCount).toBe(1);
+    expect(view.rows.map((r) => r.id)).toEqual([]);
+    expect(view.blockingCount).toBe(0);
 
     const ledger = createEvidenceLedger(VA_HEAD_A);
     const diffIndex = createCachedPrDiffIndex();

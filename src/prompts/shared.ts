@@ -59,9 +59,6 @@ export const highStakesTrivialTrapGuidance = [
   "Small, docs-only, or formatting-heavy diffs can still break auth, migrations, config, or security invariants. Review high-stakes paths with full rigor regardless of diff size.",
 ].join("\n");
 
-export const alreadyResolvedVerdictGuidance =
-  "- already-resolved: the current code no longer has the issue";
-
 export const dismissedVerdictGuidance =
   "- dismissed: an authorized maintainer decision clearly says false positive, intentional, will-not-fix, or rejected for this finding thread.";
 

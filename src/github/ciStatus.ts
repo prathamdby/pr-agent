@@ -35,8 +35,15 @@ export type CiStatusSourcesResult = {
   };
 };
 
+export type CommitCompareFileDiff = {
+  readonly path: string;
+  readonly previousPath?: string | null;
+  readonly patch?: string;
+};
+
 export type ListCommitCompareFilesResult = {
   readonly files: string[];
+  readonly fileDiffs?: readonly CommitCompareFileDiff[];
   readonly truncated: boolean;
 };
 
@@ -343,10 +350,18 @@ export async function listCommitCompareFiles(params: {
     repo: params.repo,
     basehead: `${params.base}...${params.head}`,
   });
-  const files = (data.files ?? [])
-    .map((f) => f.filename)
-    .filter((f): f is string => typeof f === "string" && f.length > 0);
-  return { files, truncated: files.length >= 300 };
+  const fileDiffs = (data.files ?? []).flatMap((f): CommitCompareFileDiff[] => {
+    if (typeof f.filename !== "string" || f.filename.length === 0) return [];
+    return [
+      {
+        path: f.filename,
+        ...(typeof f.previous_filename === "string" ? { previousPath: f.previous_filename } : {}),
+        ...(typeof f.patch === "string" ? { patch: f.patch } : {}),
+      },
+    ];
+  });
+  const files = fileDiffs.map((file) => file.path);
+  return { files, fileDiffs, truncated: files.length >= 300 };
 }
 
 export async function listFailingActionsJobsForHead(

@@ -18,6 +18,22 @@ import type { DescriptionPayload, DescriptionVisual } from "./descriptionSchema.
 
 const FLOWCHART_HEADER = /^(flowchart|graph)\s+(LR|RL|TB|BT|TD)\s*$/i;
 
+export function splitDescriptionAgentBlock(body: string): {
+  readonly before: string;
+  readonly agentBlock: string;
+  readonly after: string;
+} | null {
+  const begin = body.indexOf(DESCRIPTION_AGENT_BODY_BEGIN);
+  if (begin < 0) return null;
+  const end = body.indexOf(DESCRIPTION_AGENT_BODY_END, begin + DESCRIPTION_AGENT_BODY_BEGIN.length);
+  const agentEnd = end < 0 ? body.length : end + DESCRIPTION_AGENT_BODY_END.length;
+  return {
+    before: body.slice(0, begin),
+    agentBlock: body.slice(begin, agentEnd),
+    after: body.slice(agentEnd),
+  };
+}
+
 export function extractMermaidDiagramBody(diagramRaw: string): string {
   const trimmed = diagramRaw.trim();
   if (!trimmed.startsWith("```mermaid")) return trimmed;

@@ -50,6 +50,7 @@ export type ReplyTarget =
 
 export type PrRef = PrResource & {
   readonly installationId: number;
+  readonly repoId?: number;
   readonly headSha: string;
   readonly repositorySizeKb?: number;
 };

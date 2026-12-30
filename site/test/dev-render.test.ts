@@ -373,15 +373,15 @@ describe("site dev server", () => {
         // Mutate SSR native controls before below-the-fold islands mount in DEV, then verify
         // ClientIsland actually replaces the DOM and preserves both radio and <details> state.
         const ssrPrepared = await page.evaluate(() => {
-          const triageRadio = document.querySelector<HTMLInputElement>("#use-cases-radio-triage");
+          const verifyRadio = document.querySelector<HTMLInputElement>("#use-cases-radio-verify");
           const faqDetail =
             document.querySelectorAll<HTMLDetailsElement>("#faq details.disclosure")[1];
-          if (triageRadio === null || faqDetail === undefined) {
+          if (verifyRadio === null || faqDetail === undefined) {
             return false;
           }
-          triageRadio.checked = true;
+          verifyRadio.checked = true;
           faqDetail.open = true;
-          Reflect.set(window, "__ssrTriageRadio", triageRadio);
+          Reflect.set(window, "__ssrVerifyRadio", verifyRadio);
           Reflect.set(window, "__ssrFaqDetail", faqDetail);
           return true;
         });
@@ -399,8 +399,8 @@ describe("site dev server", () => {
         islandsGate.resolve();
         await page.waitForFunction(
           () => {
-            const current = document.querySelector<HTMLInputElement>("#use-cases-radio-triage");
-            return current !== null && current !== Reflect.get(window, "__ssrTriageRadio");
+            const current = document.querySelector<HTMLInputElement>("#use-cases-radio-verify");
+            return current !== null && current !== Reflect.get(window, "__ssrVerifyRadio");
           },
           undefined,
           { timeout: 30_000 },
@@ -418,13 +418,13 @@ describe("site dev server", () => {
           { timeout: 30_000 },
         );
         const preservedAcrossMount = await page.evaluate(() => ({
-          triageChecked:
-            document.querySelector<HTMLInputElement>("#use-cases-radio-triage")?.checked ?? false,
+          verifyChecked:
+            document.querySelector<HTMLInputElement>("#use-cases-radio-verify")?.checked ?? false,
           faqOpen:
             document.querySelectorAll<HTMLDetailsElement>("#faq details.disclosure")[1]?.open ??
             false,
         }));
-        expect(preservedAcrossMount).toEqual({ triageChecked: true, faqOpen: true });
+        expect(preservedAcrossMount).toEqual({ verifyChecked: true, faqOpen: true });
 
         // Exercise scroll-bar-manager element registration, duplicate no-op guard, and cleanup.
         const scrollHelpers = await page.evaluate(async (modulePath: string) => {

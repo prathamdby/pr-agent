@@ -220,6 +220,7 @@ export async function releaseUnsentInFlightIntent(
     readonly workItemId: string;
     readonly operationKey: string;
     readonly leaseEpoch: number;
+    readonly allowAfterSendStart?: boolean;
   },
 ) {
   await queryOne(
@@ -232,11 +233,16 @@ export async function releaseUnsentInFlightIntent(
         AND status = 'pending'
         AND detail->'__mutating' = 'true'::jsonb
         AND NOT (detail ? '__result')
-        AND detail->'__sendStarted' = 'false'::jsonb
+        AND ($4::boolean OR detail->'__sendStarted' = 'false'::jsonb)
         AND jsonb_typeof(detail->'__mutatingEpoch') = 'number'
         AND detail->'__mutatingEpoch' = to_jsonb($3::bigint)
       RETURNING id`,
-    [params.workItemId, params.operationKey, params.leaseEpoch],
+    [
+      params.workItemId,
+      params.operationKey,
+      params.leaseEpoch,
+      params.allowAfterSendStart === true,
+    ],
   );
 }
 

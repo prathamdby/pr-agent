@@ -1,4 +1,5 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import { randomUUID } from "node:crypto";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import {
   CodemodeSandbox,
@@ -788,6 +789,15 @@ export type CodemodeAgentToolHandle = {
   readonly closeActive: () => Promise<void>;
 };
 
+export function resolveCodemodeTenantKey(params: {
+  readonly tenantKey?: string | number;
+  readonly workerPool?: CodemodeWorkerPool;
+}): string {
+  if (params.tenantKey !== undefined) return String(params.tenantKey);
+  if (params.workerPool !== undefined) return DEFAULT_TENANT_KEY;
+  return `session:${randomUUID()}`;
+}
+
 export function createCodemodeAgentTool(params: {
   readonly tools: readonly PiTool[];
   readonly executors: Record<string, AgentRunnerToolExecutor>;
@@ -808,7 +818,10 @@ export function createCodemodeAgentTool(params: {
   const sessionStore: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const activeSandboxes = new Set<CodemodeSandbox>();
   const workerPool = params.workerPool ?? defaultWorkerPool;
-  const tenantKey = params.tenantKey === undefined ? DEFAULT_TENANT_KEY : String(params.tenantKey);
+  const tenantKey = resolveCodemodeTenantKey({
+    ...(params.tenantKey !== undefined ? { tenantKey: params.tenantKey } : {}),
+    ...(params.workerPool !== undefined ? { workerPool: params.workerPool } : {}),
+  });
   const runTimeoutMs =
     typeof params.timeoutMs === "number" && params.timeoutMs > 0
       ? Math.min(params.timeoutMs, CODEMODE_DEFAULT_TIMEOUT_MS)

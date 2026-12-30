@@ -3,14 +3,14 @@ import { ButtonLink } from "@/components/button";
 import { AskReplyMock } from "@/components/github-output/ask-reply";
 import { DescriptionBlockMock } from "@/components/github-output/description-block";
 import { ReviewSummaryMock } from "@/components/github-output/review-summary";
-import { TriageReportMock } from "@/components/github-output/triage-report";
+import { VerificationReportMock } from "@/components/github-output/verification-report";
 import { ArrowUpRight } from "@/components/icons";
 import { Section, SectionHeading } from "@/components/section";
 import { REPO_URL } from "@/lib/site";
 import { cx, sx } from "@/lib/ui";
 import { shared } from "@/styles/shared";
 
-type CaseKind = "review" | "describe" | "ask" | "triage";
+type CaseKind = "review" | "describe" | "ask" | "verify";
 
 type UseCase = {
   readonly kind: CaseKind;
@@ -67,17 +67,17 @@ const CASES: readonly UseCase[] = [
     ],
   },
   {
-    kind: "triage",
-    command: "/triage",
-    tab: "Triage",
-    title: "Revisit earlier findings and push the fixes",
+    kind: "verify",
+    command: "/verify",
+    tab: "Verify",
+    title: "Recheck open findings after each push",
     description:
-      "Preview the would-be diff, then apply the approved set. Bare /triage still fixes without a preview.",
+      "PR Agent checks each open finding thread against the latest commit and posts a verdict in that thread.",
     bullets: [
-      "/triage preview renders the diff. Nothing is pushed",
-      "/triage all replays the previewed set for this head",
-      "Every finding gets a verdict, from fixed to dismissed",
-      "Dismissed findings come with policy suggestions for .pr-agent/*.mdc",
+      "Runs after each push when FEATURE_VERIFICATION=auto, or when you comment /verify",
+      "Marks a finding fixed only when a commit on the branch changes those lines",
+      "Maintainers with write access close false positives with /dismiss <finding_id>",
+      "Dismissed findings include a suggested .pr-agent/*.mdc rule",
     ],
   },
 ];
@@ -90,8 +90,8 @@ function CaseMock({ kind }: { readonly kind: CaseKind }) {
       return <DescriptionBlockMock />;
     case "ask":
       return <AskReplyMock />;
-    case "triage":
-      return <TriageReportMock />;
+    case "verify":
+      return <VerificationReportMock />;
     default: {
       const _exhaustive: never = kind;
       return _exhaustive;
@@ -241,7 +241,7 @@ export function UseCases() {
         id="examples-heading"
         eyebrow="Use cases"
         title="One App. Every pull request covered."
-        description="The same summary, description, ask, and triage formats PR Agent posts on a real pull request. Pick a command to see what lands."
+        description="The same summary, description, ask, and verification formats PR Agent posts on a real pull request. Pick a command to see what lands."
       />
 
       <div role="group" aria-label="Output examples" className={cx("tabs-shell", sx(styles.shell))}>

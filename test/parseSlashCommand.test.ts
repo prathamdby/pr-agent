@@ -6,6 +6,7 @@ import {
   parseDismissCommand,
   parseSlashCommand,
   stripBotMentions,
+  stripMarkdownForCommands,
 } from "../src/commands/parseCommand.ts";
 
 describe("parseSlashCommand", () => {
@@ -34,7 +35,8 @@ describe("parseSlashCommand", () => {
     expect(parseSlashCommand("`/review`")).toBe(null);
     expect(parseSlashCommand("<!-- /review -->")).toBe(null);
     expect(parseSlashCommand("> /review")).toBe(null);
-    expect(parseSlashCommand("> /review\n/help")).toBe("help");
+    expect(parseSlashCommand("> /review\n/help")).toBe(null);
+    expect(parseSlashCommand("> /review\n\n/help")).toBe("help");
     expect(parseSlashCommand("<!-- comment -->\n/review")).toBe("review");
     expect(parseSlashCommand("```\n/ask hidden\n```\n/describe")).toBe("describe");
     expect(parseSlashCommand("unclosed\n~~~\n/review")).toBe(null);
@@ -119,5 +121,28 @@ describe("markdown-aware bot mentions", () => {
       "`@pr-agent[bot]` why explain",
     );
     expect(stripBotMentions("mail foo@pr-agent.com", "pr-agent")).toBe("mail foo@pr-agent.com");
+  });
+});
+
+describe("blockquote lazy continuations", () => {
+  it("masks lazy continuation lines until a blank line", () => {
+    expect(parseSlashCommand("> Example command:\n/cancel")).toBe(null);
+    expect(parseSlashCommand("> Example command:\n/cancel\n/help")).toBe(null);
+    expect(parseSlashCommand("> Example command:\n\n/cancel")).toBe("cancel");
+    expect(parseDismissCommand("> Example:\n/dismiss f_0123456789ABCDEFGHJKMNPQRSTVWXYZ")).toEqual({
+      kind: "not_dismiss",
+    });
+  });
+
+  it("ends blockquote masking at a new block construct", () => {
+    expect(stripMarkdownForCommands("> quoted\n- item\n/review")).toContain("- item");
+    expect(stripMarkdownForCommands("> quoted\n- item\n/review")).toContain("/review");
+    expect(stripMarkdownForCommands("> quoted\n# heading\n/review")).toContain("# heading");
+    expect(stripMarkdownForCommands("> quoted\n```\ncode\n```\n/review")).toContain("/review");
+  });
+
+  it("masks indented blockquote markers too", () => {
+    expect(stripMarkdownForCommands("   > /review\n/cancel").trim()).toBe("");
+    expect(parseSlashCommand("   > /review")).toBe(null);
   });
 });

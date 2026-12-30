@@ -43,6 +43,7 @@ const actorType = v.optional(
 const user = v.object({ id: safeId, login: v.nullish(login) });
 const installation = v.object({ id: safeId });
 const repository = v.object({
+  id: v.optional(safeId),
   owner: v.object({ login }),
   name: repoName,
   size: v.optional(v.pipe(v.number(), v.finite(), v.minValue(0))),
@@ -153,7 +154,13 @@ export const pullRequestReviewThreadWebhookSchema = v.object({
     number: prNumber,
     author_association: v.optional(v.nullable(v.string())),
   }),
-  sender: v.optional(v.object({ ...user.entries, type: actorType })),
+  sender: v.optional(
+    v.object({
+      ...user.entries,
+      type: actorType,
+      author_association: v.optional(v.nullable(v.string())),
+    }),
+  ),
   thread: v.optional(
     v.object({
       node_id: v.optional(v.string()),

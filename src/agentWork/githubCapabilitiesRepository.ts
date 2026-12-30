@@ -1,9 +1,11 @@
 import type { Pool, PoolClient } from "pg";
 import type { CiSourceAccess, CiSourceAvailability } from "../review/ci.ts";
 import { RETENTION_DELETE_BATCH_SIZE } from "../settings/index.ts";
-import type {
-  InstallationCapabilities,
-  InstallationOperation,
+import {
+  parseInstallationPermissions,
+  type InstallationCapabilities,
+  type InstallationOperation,
+  type InstallationPermissions,
 } from "../github/installationCapabilities.ts";
 import { fencedWrite } from "./writeFence.ts";
 
@@ -12,6 +14,11 @@ export type GithubCapabilities = Partial<InstallationCapabilities["availability"
 export type GithubCapabilityObservation = {
   readonly generation: number;
   readonly capabilities: GithubCapabilities;
+  readonly permissions?: InstallationPermissions;
+};
+
+type StoredGithubCapabilities = GithubCapabilities & {
+  readonly permissions?: InstallationPermissions;
 };
 
 export type GithubRepositoryScope = {
@@ -48,15 +55,20 @@ export async function loadGithubCapabilityObservation(
   db: Pool | PoolClient,
   scope: GithubRepositoryScope,
 ): Promise<GithubCapabilityObservation | null> {
-  const result = await db.query<{ generation: string; capabilities: GithubCapabilities }>(
+  const result = await db.query<{ generation: string; capabilities: StoredGithubCapabilities }>(
     `SELECT generation, capabilities FROM github_repository_capabilities
       WHERE installation_id = $1 AND owner = $2 AND repo = $3`,
     [scope.installationId, scope.owner, scope.repo],
   );
   const row = result.rows[0];
-  return row == null
-    ? null
-    : { generation: Number(row.generation), capabilities: row.capabilities };
+  if (row == null) return null;
+  const { permissions: storedPermissions, ...capabilities } = row.capabilities;
+  const permissions = parseInstallationPermissions(storedPermissions);
+  return {
+    generation: Number(row.generation),
+    capabilities,
+    ...(permissions != null ? { permissions } : {}),
+  };
 }
 
 export async function saveGithubCapabilityObservation(
@@ -70,15 +82,25 @@ export async function saveGithubCapabilityObservation(
       ? {
           generation: Number(input.observation.generation),
           capabilities: input.observation.availability,
+          ...(input.observation.permissions != null
+            ? { permissions: input.observation.permissions }
+            : {}),
         }
       : input.observation;
   if (!Number.isSafeInteger(observation.generation) || observation.generation < 0) {
     throw new Error("GitHub capability observation requires an ordered numeric generation");
   }
+  const storedCapabilities: StoredGithubCapabilities =
+    observation.permissions != null
+      ? { ...observation.capabilities, permissions: observation.permissions }
+      : observation.capabilities;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const saved = await client.query<{ generation: string; capabilities: GithubCapabilities }>(
+    const saved = await client.query<{
+      generation: string;
+      capabilities: StoredGithubCapabilities;
+    }>(
       `INSERT INTO github_repository_capabilities
          (installation_id, owner, repo, generation, capabilities)
        VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -98,7 +120,7 @@ export async function saveGithubCapabilityObservation(
         input.owner,
         input.repo,
         observation.generation,
-        JSON.stringify(observation.capabilities),
+        JSON.stringify(storedCapabilities),
       ],
     );
     const row = saved.rows[0];
@@ -106,9 +128,10 @@ export async function saveGithubCapabilityObservation(
       await client.query("COMMIT");
       return false;
     }
+    const { permissions: _savedPermissions, ...savedAvailability } = row.capabilities;
     await fanoutObservation(client, input, {
       generation: Number(row.generation),
-      capabilities: row.capabilities,
+      capabilities: savedAvailability,
     });
     await client.query("COMMIT");
     return true;
@@ -130,7 +153,10 @@ export async function recordGithubCapabilityDenial(
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const result = await client.query<{ generation: string; capabilities: GithubCapabilities }>(
+    const result = await client.query<{
+      generation: string;
+      capabilities: StoredGithubCapabilities;
+    }>(
       `UPDATE github_repository_capabilities
           SET capabilities = jsonb_set(capabilities, ARRAY[$5::text], '"denied"'::jsonb),
               observed_at = now()
@@ -141,9 +167,10 @@ export async function recordGithubCapabilityDenial(
     );
     const row = result.rows[0];
     if (row != null) {
+      const { permissions: _deniedPermissions, ...deniedAvailability } = row.capabilities;
       await fanoutObservation(client, input, {
         generation: Number(row.generation),
-        capabilities: row.capabilities,
+        capabilities: deniedAvailability,
       });
     }
     await client.query("COMMIT");

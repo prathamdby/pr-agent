@@ -64,9 +64,9 @@ vi.mock("../src/prWorkspace/workspaceResource.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/prWorkspace/workspaceResource.ts")>();
   return {
     ...actual,
-    async createGitCredentialFiles(rootDir: string, token: string) {
+    async createGitCredentials(rootDir: string, token: string) {
       allocatedWorkspaceRoots.push(rootDir);
-      const created = await actual.createGitCredentialFiles(rootDir, token);
+      const created = await actual.createGitCredentials(rootDir, token);
       if (credentialHooks.failAfterWrite) {
         throw new Error("injected credential setup failure");
       }
@@ -1018,7 +1018,7 @@ describe("local PR workspace", () => {
 
     expect(error.code).toBe("pr_workspace.fetch_too_large");
     expect(error.context).toMatchObject({
-      operation: "checkout",
+      operation: "cat-file",
       signal: "SIGTERM",
       killed: true,
     });
@@ -1047,6 +1047,54 @@ describe("local PR workspace", () => {
       telemetry: workspaceCheckoutTelemetryFromError(error),
     };
     await expectAllocatedWorkspaceRootsRemoved();
+  });
+
+  it("counts shared blobs per materialized path before checkout", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-shared-blob-cap-"));
+    const repo = join(root, "repo");
+    const remote = join(root, "remote.git");
+    try {
+      await git(root, ["init", repo]);
+      await git(repo, ["config", "user.email", "test@example.com"]);
+      await git(repo, ["config", "user.name", "Test"]);
+      await writeFile(join(repo, "a.txt"), "a");
+      const shared = "S".repeat(4_096);
+      await writeFile(join(repo, "b.txt"), shared);
+      await writeFile(join(repo, "c.txt"), shared);
+      await git(repo, ["add", "-A"]);
+      await git(repo, ["commit", "-m", "base"]);
+      const baseSha = await git(repo, ["rev-parse", "HEAD"]);
+      await writeFile(join(repo, "a.txt"), "aa");
+      await git(repo, ["add", "a.txt"]);
+      await git(repo, ["commit", "-m", "head"]);
+      const headSha = await git(repo, ["rev-parse", "HEAD"]);
+      await git(root, ["init", "--bare", remote]);
+      await git(repo, ["push", remote, "HEAD:refs/pull/1/head"]);
+
+      const error = appErrorOf(
+        await rejectionOf(
+          prepareLocalPrWorkspace({
+            owner: "owner",
+            repo: "repo",
+            prNumber: 1,
+            headSha,
+            installationToken: "unused",
+            prFiles: await buildPrFilesFromRepo(repo, baseSha, headSha),
+            remoteUrlOverride: remote,
+            maxWorktreeBytes: 8_192,
+          }),
+        ),
+      );
+      expect(error.code).toBe("pr_workspace.fetch_too_large");
+      expect(error.context).toMatchObject({
+        worktreeFiles: 3,
+        worktreeBytes: 8_194,
+        maxWorktreeBytes: 8_192,
+      });
+      await expectAllocatedWorkspaceRootsRemoved();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("builds a symbol index for checkout paths and tolerates index build failure", async () => {
@@ -1223,7 +1271,54 @@ describe("local PR workspace", () => {
     }
   });
 
-  it("releases root and credential files after injected credential-setup failure", async () => {
+  it("skips denied workspace paths in the symbol index", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-symbol-denied-"));
+    const repo = join(root, "repo");
+    const remote = join(root, "remote.git");
+    try {
+      await git(root, ["init", repo]);
+      await git(repo, ["config", "user.email", "test@example.com"]);
+      await git(repo, ["config", "user.name", "Test"]);
+      await mkdir(join(repo, "secrets"), { recursive: true });
+      await writeFile(join(repo, "secrets", "config.ts"), "export function secretFn() {}\n");
+      await writeFile(join(repo, ".env.ts"), "export const envSecret = 1;\n");
+      await writeFile(join(repo, "src.ts"), "export function allowedFn() { return 1; }\n");
+      await git(repo, ["add", "-A"]);
+      await git(repo, ["commit", "-m", "base"]);
+      const baseSha = await git(repo, ["rev-parse", "HEAD"]);
+      await writeFile(join(repo, "src.ts"), "export function allowedFn() { return 2; }\n");
+      await git(repo, ["add", "src.ts"]);
+      await git(repo, ["commit", "-m", "head"]);
+      const headSha = await git(repo, ["rev-parse", "HEAD"]);
+      await git(root, ["init", "--bare", remote]);
+      await git(repo, ["push", remote, "HEAD:refs/pull/1/head"]);
+
+      const workspace = await prepareLocalPrWorkspace({
+        owner: "owner",
+        repo: "repo",
+        prNumber: 1,
+        headSha,
+        installationToken: "unused",
+        prFiles: await buildPrFilesFromRepo(repo, baseSha, headSha),
+        remoteUrlOverride: remote,
+      });
+      try {
+        await workspace.reader.whenSymbolIndexReady?.();
+        expect(workspace.reader.getSymbolIndexStatus().available).toBe(true);
+        expect(workspace.reader.lookupSymbol("allowedFn")).toEqual([
+          { path: "src.ts", line: 1, kind: "function" },
+        ]);
+        expect(workspace.reader.lookupSymbol("secretFn")).toEqual([]);
+        expect(workspace.reader.lookupSymbol("envSecret")).toEqual([]);
+      } finally {
+        await workspace.cleanup();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("releases root after injected credential-setup failure", async () => {
     credentialHooks.failAfterWrite = true;
     await expect(
       prepareLocalPrWorkspace({
@@ -1825,6 +1920,7 @@ type GitHttpRequestRecord = {
   readonly index: number;
   readonly method: string;
   readonly path: string;
+  readonly authorization: string | null;
   readonly at: number;
   closedAt: number | null;
 };
@@ -1900,6 +1996,7 @@ async function startGitHttpServer(
       index: requests.length,
       method: req.method ?? "",
       path: new URL(req.url ?? "/", "http://127.0.0.1").pathname,
+      authorization: headerText(req.headers.authorization) ?? null,
       at: performance.now(),
       closedAt: null,
     };
@@ -2011,6 +2108,44 @@ describe("workspace git fetch over HTTP", () => {
       .filter((line) => line.startsWith("-c core.hooksPath=/dev/null") && / fetch /.test(line));
   }
 
+  it("authenticates fetch with scoped in-memory HTTP Basic auth and writes no credential files", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-http-auth-"));
+    const { headSha, prFiles } = await makeHttpPrRemote(root);
+    const server = await startGitHttpServer(root, () => "serve");
+    const token = "ghs_workspace_auth_token_0123456789";
+    const expectedAuthorization = `Basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString(
+      "base64",
+    )}`;
+    try {
+      const workspace = await prepareLocalPrWorkspace({
+        owner: "owner",
+        repo: "repo",
+        prNumber: 1,
+        headSha,
+        installationToken: token,
+        prFiles,
+        remoteUrlOverride: server.url,
+      });
+      try {
+        expect(server.requests.length).toBeGreaterThan(0);
+        for (const request of server.requests) {
+          expect(request.authorization).toBe(expectedAuthorization);
+        }
+        const rootEntries = await readdir(workspace.rootDir);
+        expect(rootEntries).not.toContain("git-askpass.sh");
+        expect(rootEntries).not.toContain("git-token");
+        const invocationLog = readFileSync(shimLog, "utf8");
+        expect(invocationLog).not.toContain(token);
+        expect(invocationLog).not.toContain(expectedAuthorization);
+        expect(await readFile(join(workspace.agentCwd, "src.txt"), "utf8")).toContain("two");
+      } finally {
+        await workspace.cleanup();
+      }
+    } finally {
+      await server.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   it("falls back to sparse in the same attempt after a silent full fetch times out", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-silent-fetch-"));
     const { headSha, prFiles } = await makeHttpPrRemote(root);

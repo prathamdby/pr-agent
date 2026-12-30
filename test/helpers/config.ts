@@ -26,7 +26,7 @@ export type TestConfigOverrides = {
 };
 
 const baseTestConfig: Config = {
-  runtime: { port: 0, databaseUrl: "postgres://test", role: "web" },
+  runtime: { port: 0, workerHealthHost: "127.0.0.1", databaseUrl: "postgres://test", role: "web" },
   github: { appId: "1", privateKey: "test-private-key" },
   webhook: { secret: "secret", timeoutMs: 10_000, maxBodyBytes: 25_000_000 },
   associations: {

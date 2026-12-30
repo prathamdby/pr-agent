@@ -3,7 +3,11 @@ import * as v from "valibot";
 import { errorMessage } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
 import type { PrSurface } from "../github/prSurface.ts";
-import { threadMutationLock } from "../review/findingMarker.ts";
+import {
+  bindSurfaceBotUserId,
+  surfaceBotUserId,
+  threadMutationLock,
+} from "../review/findingMarker.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
 import { FINDING_INVENTORY_UNAVAILABLE_NOTE } from "../review/reviewSchema.ts";
 import {
@@ -240,6 +244,7 @@ export async function projectVerdictOutboxRow(params: {
     readonly degradation: readonly VerificationDegradationReason[];
     readonly resolutionDeniedRootCommentIds?: readonly number[];
     readonly canPublish: () => Promise<boolean>;
+    readonly botUserId?: number;
   };
   readonly closeOwnVerdict?: (input: {
     readonly payload: ReviewVerdictProjectionPayload;
@@ -306,6 +311,7 @@ export async function projectVerdictOutboxRow(params: {
       (async () =>
         verificationHeadFreshness(payload.headSha, await params.prSurface.getHeadSha()).kind ===
         "fresh");
+    const botUserId = params.verificationOverrides?.botUserId ?? surfaceBotUserId(params.prSurface);
     const outcome = await refreshReviewVerdictAfterVerification({
       cfg: {
         features: {
@@ -326,6 +332,7 @@ export async function projectVerdictOutboxRow(params: {
       canPublish,
       degradation,
       ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
+      ...(botUserId != null ? { botUserId } : {}),
       ...(params.holdingThreadMutationLock ? { holdingThreadMutationLock: true } : {}),
     });
 
@@ -493,6 +500,7 @@ export async function recoverStrandedVerdictProjections(params: {
     core: AgentWorkItemCore,
     row: VerdictProjectionRow,
   ) => Promise<PrSurface | null>;
+  readonly resolveBotUserId?: () => Promise<number>;
 }): Promise<{ readonly scanned: number; readonly projected: number; readonly failed: number }> {
   const rows = await listStrandedPendingVerdictProjections(params.pool, {
     limit: params.limit,
@@ -567,6 +575,15 @@ export async function recoverStrandedVerdictProjections(params: {
         if (prSurface == null) {
           await recordSurfaceFailure("surface_unavailable");
           return null;
+        }
+        if (
+          params.resolveBotUserId != null &&
+          latestRow.projectionKind === "verification_verdict"
+        ) {
+          const botUserId = await params.resolveBotUserId();
+          if (Number.isSafeInteger(botUserId) && botUserId > 0) {
+            bindSurfaceBotUserId(prSurface, botUserId);
+          }
         }
         return projectVerdictOutboxRow({
           pool: params.pool,

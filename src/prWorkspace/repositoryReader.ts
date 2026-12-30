@@ -19,6 +19,7 @@ import {
   execHardenedGitProcess,
   parseGitSandboxMode,
   POST_FETCH_READ_GIT_OPERATIONS,
+  type GitHttpAuth,
   type WorkspaceGitTestTransport,
 } from "./gitGateway.ts";
 import type { GitObjectStoreByteLimit, GitProcessResult } from "./gitProcess.ts";
@@ -189,8 +190,8 @@ export type WorkspaceGitOptions = {
   extraEnv?: Record<string, string>;
   stdin?: Buffer | string;
   timeoutMs: number;
-  tokenFile?: string;
-  askpass?: string;
+  httpAuth?: GitHttpAuth;
+  allowLazyFetch?: boolean;
   workTree?: string;
   processCwd?: string;
   maxBufferBytes?: number;
@@ -198,6 +199,7 @@ export type WorkspaceGitOptions = {
   objectStoreByteLimit?: GitObjectStoreByteLimit;
   redactSecrets?: readonly string[];
   sandboxMode?: GitSandboxMode;
+  execPaths?: readonly string[];
   testTransport?: WorkspaceGitTestTransport;
 };
 
@@ -401,8 +403,10 @@ function startWorkspaceGit(
   opts: WorkspaceGitOptions,
 ): Promise<GitProcessResult> {
   const op = workspaceGitOperation(args);
-  const noLazyFetch = POST_FETCH_READ_GIT_OPERATIONS.has(op);
-  const isRemoteTransfer = op === "fetch" || op === "checkout";
+  const allowLazyFetch = opts.allowLazyFetch === true;
+  const noLazyFetch = !allowLazyFetch && POST_FETCH_READ_GIT_OPERATIONS.has(op);
+  const isRemoteTransfer =
+    op === "fetch" || op === "checkout" || (allowLazyFetch && op === "cat-file");
   const cwd = opts.processCwd ?? opts.cwd;
   const isReadOnlyOp = noLazyFetch;
   const readOnlyPaths: string[] = [];
@@ -415,8 +419,6 @@ function startWorkspaceGit(
     writablePaths.push(cwd);
     if (opts.gitDir) writablePaths.push(opts.gitDir);
     if (opts.workTree) writablePaths.push(opts.workTree);
-    if (opts.askpass) readOnlyPaths.push(opts.askpass);
-    if (opts.tokenFile) readOnlyPaths.push(opts.tokenFile);
   }
   return execHardenedGitProcess({
     args,
@@ -426,8 +428,7 @@ function startWorkspaceGit(
     noLazyFetch,
     gitDir: opts.gitDir,
     workTree: opts.workTree,
-    askpass: opts.askpass,
-    tokenFile: opts.tokenFile,
+    httpAuth: isRemoteTransfer ? opts.httpAuth : undefined,
     stdin: opts.stdin,
     timeoutMs: opts.timeoutMs,
     maxBufferBytes: opts.maxBufferBytes ?? LOCAL_WORKSPACE_GIT_MAX_BUFFER_BYTES,
@@ -435,6 +436,7 @@ function startWorkspaceGit(
       ? opts.objectStoreByteLimit
       : undefined,
     sandboxMode: opts.sandboxMode ?? parseGitSandboxMode(process.env.GIT_SANDBOX_MODE),
+    execPaths: opts.execPaths,
     readOnlyPaths,
     writablePaths,
     testTransport: isRemoteTransfer ? opts.testTransport : undefined,

@@ -71,7 +71,7 @@ import {
   storePrNumbersForHead,
   type PrHeadCiStateRow,
 } from "../prHeadCiState.ts";
-import { httpStatus } from "../../github/githubErrors.ts";
+import { httpStatus, isGithubRateLimitError } from "../../github/githubErrors.ts";
 
 import { getProgressCommentOwner } from "../publishRecordRepository.ts";
 import { getWorkItemCore } from "../workItemStateRepository.ts";
@@ -602,6 +602,16 @@ async function projectOnePr(params: {
     try {
       await params.prSurface.editComment(comment.id, writeApply.body);
     } catch (error) {
+      if (isGithubRateLimitError(error)) {
+        logWarn("ci_projection_edit_failed", {
+          owner: params.data.owner,
+          repo: params.data.repo,
+          pr: params.prNumber,
+          commentId: comment.id,
+          message: errorMessage(error),
+        });
+        return "retry";
+      }
       const status = httpStatus(error);
       if (status === 404) {
         logDebug("ci_projection_comment_not_found", {

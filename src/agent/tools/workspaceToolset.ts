@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath, rmdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import type { Tool as PiTool } from "@earendil-works/pi-ai";
 import * as v from "valibot";
@@ -1373,6 +1373,18 @@ function buildInvestigationTools(
     disposeSpillFiles: async () => {
       const paths = spillPaths.splice(0, spillPaths.length);
       const outcomes = await Promise.allSettled(paths.map((p) => disposeSpillFile(p)));
+      if (jobSpillDirPromise !== undefined) {
+        const spillDir = await jobSpillDirPromise.catch(() => null);
+        if (spillDir !== null) {
+          const removed = await rmdir(spillDir).then(
+            () => true,
+            () => false,
+          );
+          if (removed) jobSpillDirPromise = undefined;
+        } else {
+          jobSpillDirPromise = undefined;
+        }
+      }
       return paths.filter((_, i) => outcomes[i]?.status === "rejected");
     },
   };

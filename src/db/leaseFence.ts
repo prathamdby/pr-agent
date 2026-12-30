@@ -11,7 +11,11 @@ export type CachedBotIdentity = {
 };
 
 function isPgPool(client: Pool | PoolClient): client is Pool {
-  return "connect" in client && typeof client.connect === "function";
+  return (
+    "connect" in client &&
+    typeof client.connect === "function" &&
+    !("release" in client && typeof client.release === "function")
+  );
 }
 
 function leaseLostError(fence: LeaseFenceToken): AppError {
@@ -81,6 +85,48 @@ export function createLeaseFenceRunner(
     run: <T>(_operationName: string, fn: (heldToken: LeaseFenceToken) => Promise<T>) =>
       withLeaseFence(client, token, () => fn(token)),
   };
+}
+
+export async function populateBotIdentityCacheWithRetry(params: {
+  readonly readIdentity: () => Promise<CachedBotIdentity>;
+  readonly writeIdentity: (identity: CachedBotIdentity) => Promise<void>;
+  readonly signal: AbortSignal;
+  readonly onFailure?: (error: unknown, attempt: number) => void;
+  readonly baseDelayMs?: number;
+  readonly maxDelayMs?: number;
+}): Promise<boolean> {
+  const baseDelayMs = params.baseDelayMs ?? 1_000;
+  const maxDelayMs = params.maxDelayMs ?? 60_000;
+  for (let attempt = 1; ; attempt += 1) {
+    if (params.signal.aborted) return false;
+    try {
+      const identity = await params.readIdentity();
+      params.signal.throwIfAborted();
+      await params.writeIdentity(identity);
+      return true;
+    } catch (error: unknown) {
+      if (params.signal.reason !== undefined && error === params.signal.reason) return false;
+      params.onFailure?.(error, attempt);
+    }
+    const delayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(attempt - 1, 30));
+    if (!(await waitForRetry(delayMs, params.signal))) return false;
+  }
+}
+
+function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, delayMs);
+    timer.unref();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function readCachedBotIdentity(

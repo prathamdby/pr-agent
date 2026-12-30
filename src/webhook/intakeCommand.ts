@@ -18,15 +18,108 @@ import {
 } from "../commands/parseCommand.ts";
 
 import { isOwnCiCheck, observedAtFromGithub } from "../review/ci.ts";
+import {
+  evaluateActorAdmission,
+  resolveActorPermissionSync,
+  type CollaboratorPermissionRequest,
+  type LivePermissionResolver,
+  type WebhookActorPermissionSource,
+} from "../security/actorAdmission.ts";
+import type { ActorCapability, RepoPermissionLevel, TenantScope } from "../security/contracts.ts";
 import type { ParsedGithubEvent } from "./parseGithubPayload.ts";
 import { codeAnchorFromReviewComment, prNumbersForCiHead } from "./payloads.ts";
+
+export type IntakeAuthorizationContext = {
+  readonly permission?: RepoPermissionLevel;
+  readonly senderPermission?: RepoPermissionLevel;
+  readonly reviewPermission?: RepoPermissionLevel;
+  readonly commentPermission?: RepoPermissionLevel;
+  readonly resolver?: LivePermissionResolver;
+  readonly scope?: TenantScope;
+};
+
+export type IntakeAuthorizationInput =
+  | IntakeAuthorizationContext
+  | RepoPermissionLevel
+  | LivePermissionResolver;
+
+function normalizeAuthorization(
+  input: IntakeAuthorizationInput | undefined,
+): IntakeAuthorizationContext {
+  if (input === undefined) return {};
+  if (typeof input === "string") {
+    return {
+      permission: input,
+      senderPermission: input,
+      reviewPermission: input,
+      commentPermission: input,
+    };
+  }
+  if ("peekPermission" in input && "evaluate" in input) {
+    return { resolver: input };
+  }
+  return input;
+}
+
+function capabilityForCommand(command: string): ActorCapability {
+  switch (command) {
+    case "ask":
+      return "ask_trigger";
+    case "describe":
+      return "describe_trigger";
+    case "verify":
+      return "verification_trigger";
+    case "cancel":
+      return "cancel_work";
+    case "dismiss":
+      return "dismiss_finding";
+    default:
+      return "review_trigger";
+  }
+}
+
+function actorScope(
+  installationId: number,
+  repository: {
+    readonly id?: number;
+    readonly owner: { readonly login: string };
+    readonly name: string;
+  },
+  prNumber: number,
+): TenantScope | undefined {
+  if (repository.id == null) return undefined;
+  return {
+    installationId,
+    repoId: repository.id,
+    owner: repository.owner.login,
+    repo: repository.name,
+    prNumber,
+  };
+}
+
+function permissionForActor(
+  auth: IntakeAuthorizationContext,
+  explicit: RepoPermissionLevel | undefined,
+  request: CollaboratorPermissionRequest,
+): RepoPermissionLevel | undefined {
+  if (explicit !== undefined) return explicit;
+  if (auth.permission !== undefined) return auth.permission;
+  if (auth.resolver === undefined) return undefined;
+  const source: WebhookActorPermissionSource = {
+    resolver: auth.resolver,
+    ...(auth.scope !== undefined ? { scope: auth.scope } : {}),
+  };
+  return resolveActorPermissionSync(source, request);
+}
 
 function findingReplyVerification(
   cfg: Pick<Config, "features" | "associations">,
   headers: WebhookHeaders,
   event: Extract<ParsedGithubEvent, { name: "pull_request_review_comment" }>,
   bot?: BotIdentity,
+  authInput?: IntakeAuthorizationInput,
 ): IntakeCommand | { readonly kind: "auth_required" } | undefined {
+  const auth = normalizeAuthorization(authInput);
   const { comment, installation, repository, pull_request: pr } = event.data;
   const body = comment.body ?? "";
   if (
@@ -44,7 +137,39 @@ function findingReplyVerification(
   if (comment.user.id === bot.userId) {
     return undefined;
   }
-  if (!isSlashAssociationAllowed(cfg.associations.slashAllowed, comment.author_association)) {
+  const scope = actorScope(installation.id, repository, pr.number);
+  const permission = permissionForActor(
+    { ...auth, ...(scope !== undefined ? { scope } : {}) },
+    auth.commentPermission,
+    {
+      installationId: installation.id,
+      repoId: repository.id ?? 0,
+      owner: repository.owner.login,
+      repo: repository.name,
+      username: comment.user.login ?? "",
+      userId: comment.user.id,
+    },
+  );
+  if (permission !== undefined) {
+    const decision = evaluateActorAdmission({
+      scope: scope ?? {
+        installationId: installation.id,
+        repoId: repository.id ?? 0,
+        owner: repository.owner.login,
+        repo: repository.name,
+        prNumber: pr.number,
+      },
+      actorLogin: comment.user.login ?? "",
+      ...(comment.user.type != null ? { actorType: comment.user.type } : {}),
+      permission,
+      capability: "verification_trigger",
+    });
+    if (!decision.allowed) {
+      return { kind: "ignored", headers, decision: IGNORED_UNAUTHORIZED_SLASH };
+    }
+  } else if (
+    !isSlashAssociationAllowed(cfg.associations.slashAllowed, comment.author_association)
+  ) {
     return { kind: "ignored", headers, decision: IGNORED_UNAUTHORIZED_SLASH };
   }
   return {
@@ -54,6 +179,7 @@ function findingReplyVerification(
     owner: repository.owner.login,
     repo: repository.name,
     prNumber: pr.number,
+    ...(repository.id != null ? { repoId: repository.id } : {}),
     ...(repository.size != null ? { repositorySizeKb: repository.size } : {}),
     triggerKind: "thread_reply",
     targetThreadCommentId: comment.in_reply_to_id,
@@ -65,12 +191,40 @@ export function toIntakeCommand(
   headers: WebhookHeaders,
   event: ParsedGithubEvent,
   bot?: BotIdentity,
+  authInput?: IntakeAuthorizationInput,
 ): IntakeCommand | { readonly kind: "auth_required" } {
   const ignored = (decision: string): IntakeCommand => ({ kind: "ignored", headers, decision });
-  const authorize = (id: number, association: string | null | undefined, type?: string) => {
+  const auth = normalizeAuthorization(authInput);
+  const authorize = (
+    id: number,
+    association: string | null | undefined,
+    type?: string,
+    options?: {
+      readonly permission?: RepoPermissionLevel;
+      readonly actorLogin?: string | null;
+      readonly capability?: ActorCapability;
+      readonly scope?: TenantScope;
+    },
+  ) => {
     if (type?.toLowerCase() === "bot") return ignored(IGNORED_BOT_SLASH_COMMAND);
     if (bot == null) return { kind: "auth_required" } as const;
     if (id === bot.userId) return ignored(IGNORED_BOT_SLASH_COMMAND);
+    if (options?.permission !== undefined) {
+      const decision = evaluateActorAdmission({
+        scope: options.scope ?? {
+          installationId: 0,
+          repoId: 0,
+          owner: "",
+          repo: "",
+          prNumber: 0,
+        },
+        actorLogin: options.actorLogin ?? "",
+        ...(type !== undefined ? { actorType: type } : {}),
+        permission: options.permission,
+        capability: options.capability ?? "review_trigger",
+      });
+      return decision.allowed ? bot : ignored(IGNORED_UNAUTHORIZED_SLASH);
+    }
     return isSlashAssociationAllowed(cfg.associations.slashAllowed, association)
       ? bot
       : ignored(IGNORED_UNAUTHORIZED_SLASH);
@@ -90,6 +244,7 @@ export function toIntakeCommand(
           prNumber: pr.number,
           headSha: pr.head.sha,
           installationId: installation.id,
+          ...(repository.id != null ? { repoId: repository.id } : {}),
           repositorySizeKb: repository.size,
         },
         action,
@@ -113,7 +268,25 @@ export function toIntakeCommand(
     case "pull_request_review": {
       if (cfg.features.review !== "approval") return ignored(IGNORED_REVIEW_APPROVAL_NOT_ENABLED);
       const { review, repository, pull_request: pr, installation } = event.data;
-      const gate = authorize(review.user.id, review.author_association, review.user.type);
+      const scope = actorScope(installation.id, repository, pr.number);
+      const reviewPermission = permissionForActor(
+        { ...auth, ...(scope !== undefined ? { scope } : {}) },
+        auth.reviewPermission,
+        {
+          installationId: installation.id,
+          repoId: repository.id ?? 0,
+          owner: repository.owner.login,
+          repo: repository.name,
+          username: review.user.login ?? "",
+          userId: review.user.id,
+        },
+      );
+      const gate = authorize(review.user.id, review.author_association, review.user.type, {
+        ...(reviewPermission !== undefined ? { permission: reviewPermission } : {}),
+        actorLogin: review.user.login,
+        capability: "review_trigger",
+        ...(scope !== undefined ? { scope } : {}),
+      });
       if ("kind" in gate) return gate;
       return {
         kind: "review_approved",
@@ -126,6 +299,7 @@ export function toIntakeCommand(
             prNumber: pr.number,
             headSha: pr.head.sha,
             installationId: installation.id,
+            ...(repository.id != null ? { repoId: repository.id } : {}),
             repositorySizeKb: repository.size,
           },
         },
@@ -139,7 +313,25 @@ export function toIntakeCommand(
       if (sender == null) {
         return ignored(IGNORED_UNAUTHORIZED_SLASH);
       }
-      const gate = authorize(sender.id, pr.author_association, sender.type);
+      const scope = actorScope(installation.id, repository, pr.number);
+      const senderPermission = permissionForActor(
+        { ...auth, ...(scope !== undefined ? { scope } : {}) },
+        auth.senderPermission,
+        {
+          installationId: installation.id,
+          repoId: repository.id ?? 0,
+          owner: repository.owner.login,
+          repo: repository.name,
+          username: sender.login ?? "",
+          userId: sender.id,
+        },
+      );
+      const gate = authorize(sender.id, sender.author_association ?? null, sender.type, {
+        ...(senderPermission !== undefined ? { permission: senderPermission } : {}),
+        actorLogin: sender.login,
+        capability: "verification_trigger",
+        ...(scope !== undefined ? { scope } : {}),
+      });
       if ("kind" in gate) return gate;
       const rootCommentId = thread?.comments?.[0]?.id;
       return {
@@ -149,6 +341,7 @@ export function toIntakeCommand(
         owner: repository.owner.login,
         repo: repository.name,
         prNumber: pr.number,
+        ...(repository.id != null ? { repoId: repository.id } : {}),
         ...(repository.size != null ? { repositorySizeKb: repository.size } : {}),
         triggerKind: action === "resolved" ? "thread_resolved" : "thread_unresolved",
         ...(rootCommentId != null ? { targetThreadCommentId: rootCommentId } : {}),
@@ -157,20 +350,41 @@ export function toIntakeCommand(
     case "issue_comment":
     case "pull_request_review_comment": {
       if (event.name === "pull_request_review_comment") {
-        const reply = findingReplyVerification(cfg, headers, event, bot);
+        const reply = findingReplyVerification(cfg, headers, event, bot, authInput);
         if (reply) return reply;
       }
       const { comment, installation, repository } = event.data;
       const body = comment.body ?? "";
       const slash = parseSlashCommand(body);
-      const gate = authorize(comment.user.id, comment.author_association, comment.user.type);
+      const command = slash ?? "ask";
+      const prNumber =
+        event.name === "issue_comment" ? event.data.issue.number : event.data.pull_request.number;
+      const scope = actorScope(installation.id, repository, prNumber);
+      const commentPermission = permissionForActor(
+        { ...auth, ...(scope !== undefined ? { scope } : {}) },
+        auth.commentPermission,
+        {
+          installationId: installation.id,
+          repoId: repository.id ?? 0,
+          owner: repository.owner.login,
+          repo: repository.name,
+          username: comment.user.login ?? "",
+          userId: comment.user.id,
+        },
+      );
+      const gate = authorize(comment.user.id, comment.author_association, comment.user.type, {
+        ...(commentPermission !== undefined ? { permission: commentPermission } : {}),
+        actorLogin: comment.user.login,
+        capability: capabilityForCommand(command),
+        ...(scope !== undefined ? { scope } : {}),
+      });
       if ("kind" in gate) return gate;
       if (!slash && !commentMentionsBot(body, gate.login))
         return ignored("ignored_no_slash_command");
-      const command = slash ?? "ask";
       let maintainerAuthorized = false;
       if (command === "dismiss") {
         if (
+          commentPermission === undefined &&
           !isSlashAssociationAllowed(
             cfg.associations.maintainerDecision,
             comment.author_association,
@@ -202,6 +416,7 @@ export function toIntakeCommand(
           installationId: installation.id,
           owner: repository.owner.login,
           repo: repository.name,
+          ...(repository.id != null ? { repoId: repository.id } : {}),
           repositorySizeKb: repository.size,
           ...fields,
           commenterId: comment.user.id,
@@ -303,4 +518,99 @@ export function toIntakeCommand(
       return ignored(`ignored_unhandled_${headers.event || "missing"}`);
     }
   }
+}
+
+async function resolveEventPermissions(
+  resolver: LivePermissionResolver,
+  event: ParsedGithubEvent,
+): Promise<IntakeAuthorizationContext> {
+  const evaluate = async (
+    scope: TenantScope | undefined,
+    actor: { readonly login?: string | null; readonly type?: string },
+    capability: ActorCapability,
+  ): Promise<RepoPermissionLevel | undefined> => {
+    if (scope === undefined) return undefined;
+    if (actor.login == null || actor.login.trim().length === 0) return "none";
+    try {
+      const decision = await resolver.evaluate({
+        scope,
+        actorLogin: actor.login,
+        ...(actor.type !== undefined ? { actorType: actor.type } : {}),
+        capability,
+      });
+      return decision.permission;
+    } catch {
+      return "none";
+    }
+  };
+  switch (event.name) {
+    case "pull_request_review": {
+      const { installation, repository, pull_request: pr, review } = event.data;
+      return {
+        reviewPermission: await evaluate(
+          actorScope(installation.id, repository, pr.number),
+          review.user,
+          "review_trigger",
+        ),
+      };
+    }
+    case "pull_request_review_thread": {
+      const { installation, repository, pull_request: pr, sender } = event.data;
+      if (sender == null) return {};
+      return {
+        senderPermission: await evaluate(
+          actorScope(installation.id, repository, pr.number),
+          sender,
+          "verification_trigger",
+        ),
+      };
+    }
+    case "issue_comment":
+    case "pull_request_review_comment": {
+      const { installation, repository, comment } = event.data;
+      const prNumber =
+        event.name === "issue_comment" ? event.data.issue.number : event.data.pull_request.number;
+      const slash = parseSlashCommand(comment.body ?? "");
+      const capability =
+        slash !== null
+          ? capabilityForCommand(slash)
+          : event.name === "pull_request_review_comment"
+            ? "verification_trigger"
+            : "ask_trigger";
+      return {
+        commentPermission: await evaluate(
+          actorScope(installation.id, repository, prNumber),
+          comment.user,
+          capability,
+        ),
+      };
+    }
+    case "ignored":
+    case "pull_request":
+    case "workflow_run_started":
+    case "workflow_run":
+    case "check_suite":
+    case "check_run":
+    case "status":
+      return {};
+    default: {
+      const exhaustive: never = event;
+      void exhaustive;
+      return {};
+    }
+  }
+}
+
+export async function resolveIntakeCommand(
+  cfg: Pick<Config, "features" | "associations" | "github">,
+  headers: WebhookHeaders,
+  event: ParsedGithubEvent,
+  options: { readonly bot?: BotIdentity; readonly resolver?: LivePermissionResolver } = {},
+): Promise<IntakeCommand | { readonly kind: "auth_required" }> {
+  const permissions =
+    options.resolver === undefined ? {} : await resolveEventPermissions(options.resolver, event);
+  return toIntakeCommand(cfg, headers, event, options.bot, {
+    ...permissions,
+    ...(options.resolver !== undefined ? { resolver: options.resolver } : {}),
+  });
 }

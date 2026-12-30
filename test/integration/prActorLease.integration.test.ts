@@ -777,6 +777,15 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
   it("orders a starting full review after verification and skips contended verdict timeouts", async () => {
     const repo = `verdict-order-${randomUUID()}`;
     const resourceKey = prResourceKey(OWNER, repo, 1);
+    const completedReviewId = await insertRunningWorkItem(resourceKey);
+    await pool.query(
+      `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
+       VALUES ($1, $2, $3, 'review', 'summary_comment', 'completed', '501', $4::jsonb)`,
+      [randomUUID(), completedReviewId, resourceKey, JSON.stringify({ headSha: "h" })],
+    );
+    await pool.query("UPDATE agent_work_items SET status = 'completed' WHERE id = $1", [
+      completedReviewId,
+    ]);
     const workItemId = await insertRunningWorkItem(resourceKey);
     await pool.query("UPDATE agent_work_items SET type = 'verification' WHERE id = $1", [
       workItemId,
@@ -811,6 +820,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       leaseEpoch: null,
       canPublish: async () => true,
       degradation: [],
+      botUserId: 999,
     };
     const fullParams = {
       pool,
@@ -915,7 +925,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
     expect(fake.controls.events.some((e) => e.kind === "setReviewCommitStatus")).toBe(false);
   });
 
-  it("carries H1 review coverage forward in manual mode and names H1 in the check summary", async () => {
+  it("does not carry H1 review coverage forward onto unreviewed H2 in manual mode", async () => {
     const repo = `verdict-manual-carry-${randomUUID()}`;
     const resourceKey = prResourceKey(OWNER, repo, 1);
     const h1 = "1111111111111111111111111111111111111111";
@@ -957,22 +967,11 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       canPublish: async () => true,
       degradation: [],
     });
-    expect(fake.controls.events).toContainEqual(
-      expect.objectContaining({
-        kind: "startReviewCheck",
-        headSha: h2,
-        summary: expect.stringContaining(h1.slice(0, 7)),
-      }),
-    );
-    expect(fake.controls.events).toContainEqual(
-      expect.objectContaining({
-        kind: "finishReviewCheck",
-        conclusion: "success",
-      }),
-    );
+    expect(fake.controls.events.some((e) => e.kind === "startReviewCheck")).toBe(false);
+    expect(fake.controls.events.some((e) => e.kind === "finishReviewCheck")).toBe(false);
   });
 
-  it("carries H1 review coverage forward in approval once mode and names H1 in the check summary", async () => {
+  it("does not carry H1 review coverage forward onto unreviewed H2 in approval once mode", async () => {
     const repo = `verdict-approval-carry-${randomUUID()}`;
     const resourceKey = prResourceKey(OWNER, repo, 1);
     const h1 = "1111111111111111111111111111111111111111";
@@ -1014,55 +1013,24 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       canPublish: async () => true,
       degradation: [],
     });
-    expect(fake.controls.events).toContainEqual(
-      expect.objectContaining({
-        kind: "startReviewCheck",
-        headSha: h2,
-        summary: expect.stringContaining(h1.slice(0, 7)),
-      }),
-    );
-    expect(fake.controls.events).toContainEqual(
-      expect.objectContaining({
-        kind: "finishReviewCheck",
-        conclusion: "success",
-      }),
-    );
-    const secondVerificationWorkId = await insertRunningWorkItem(resourceKey);
-    await pool.query("UPDATE agent_work_items SET type = 'verification' WHERE id = $1", [
-      secondVerificationWorkId,
-    ]);
-    await refreshReviewVerdictAfterVerification({
-      cfg: {
-        ...cfg,
-        features: { ...cfg.features, review: "approval", reviewCadence: "once" },
-      },
-      pool,
-      prSurface: fake.surface,
-      workItemId: secondVerificationWorkId,
-      resourceKey,
-      headSha: h2,
-      leaseEpoch: null,
-      canPublish: async () => true,
-      degradation: [],
-    });
-    expect(fake.controls.events.filter((e) => e.kind === "startReviewCheck")).toHaveLength(1);
+    expect(fake.controls.events.some((e) => e.kind === "startReviewCheck")).toBe(false);
+    expect(fake.controls.events.some((e) => e.kind === "finishReviewCheck")).toBe(false);
   });
 
   it("cancels a newly started verification check run when recordReviewCheckRun fails on stale lease", async () => {
     const repo = `verdict-orphan-check-${randomUUID()}`;
     const resourceKey = prResourceKey(OWNER, repo, 1);
-    const h1 = "1111111111111111111111111111111111111111";
     const h2 = "2222222222222222222222222222222222222222";
     const reviewWorkId = await insertRunningWorkItem(resourceKey);
     await pool.query(
       `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, github_id, detail)
-       VALUES ($1, $2, $3, 'review', 'check_run', 'completed', '504', $4::jsonb)`,
+       VALUES ($1, $2, $3, 'review', 'summary_comment', 'completed', '504', $4::jsonb)`,
       [
         randomUUID(),
         reviewWorkId,
         resourceKey,
         JSON.stringify({
-          headSha: h1,
+          headSha: h2,
           selectedOwnVerdict: { conclusion: "failure", summary: "1 finding" },
         }),
       ],
@@ -1089,6 +1057,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
       leaseEpoch: 999999,
       canPublish: async () => true,
       degradation: [],
+      botUserId: 999,
     });
     expect(fake.controls.events).toContainEqual(
       expect.objectContaining({ kind: "startReviewCheck", headSha: h2 }),
@@ -1786,11 +1755,15 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           },
         };
       });
+      const lightweightInstallationSurface = {
+        ...openInstallationSurface(),
+        botIdentity: async () => ({ userId: 999, login: "pr-agent[bot]" }),
+      };
       await createWorkDefinitions({
         cfg: cfg,
         pool: pool,
         boss: boss,
-        installationSurface: openInstallationSurface(),
+        installationSurface: lightweightInstallationSurface,
       }).review.dispatch(job);
       expect(interrupted).toBe(true);
       expect(await getWorkItem(pool, workItemId)).toMatchObject({
@@ -1831,7 +1804,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         cfg: cfg,
         pool: pool,
         boss: boss,
-        installationSurface: openInstallationSurface(),
+        installationSurface: lightweightInstallationSurface,
       }).review.dispatch({ ...job, id: randomUUID() });
       const expectedStatus = mode === "lightweight" ? "completed" : "failed";
       expect(await getWorkItem(pool, workItemId)).toMatchObject({
@@ -1847,7 +1820,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         expect(fake.controls.events).toContainEqual(
           expect.objectContaining({
             kind: "finishReviewCheck",
-            conclusion: "success",
+            conclusion: "neutral",
           }),
         );
         expect(fake.controls.reactions.map((reaction) => reaction.kind)).toEqual(["+1"]);
@@ -1859,7 +1832,7 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
         cfg: cfg,
         pool: pool,
         boss: boss,
-        installationSurface: openInstallationSurface(),
+        installationSurface: lightweightInstallationSurface,
       }).review.dispatch({ ...job, id: randomUUID() });
       expect(fake.controls.events).toHaveLength(eventCount);
       console.info(
@@ -4609,8 +4582,10 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           ) => {
             if (
               !intercepted &&
-              text.includes("UPDATE operation_intents") &&
-              values[0] === workItemId
+              text.includes("FROM pr_actor_leases") &&
+              text.includes("FOR SHARE") &&
+              values[0] === workItemId &&
+              values[1] === 1
             ) {
               intercepted = true;
               await pool.query(

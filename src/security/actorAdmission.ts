@@ -166,6 +166,28 @@ function permissionFromResponse(value: CollaboratorPermissionValue): RepoPermiss
   return normalizeRepoPermission(value.permission);
 }
 
+export type WebhookActorPermissionSource = {
+  readonly permission?: RepoPermissionLevel;
+  readonly resolver?: LivePermissionResolver;
+  readonly scope?: TenantScope;
+};
+
+export function resolveActorPermissionSync(
+  source: WebhookActorPermissionSource | undefined,
+  request: CollaboratorPermissionRequest | undefined,
+): RepoPermissionLevel | undefined {
+  if (source?.permission !== undefined) return source.permission;
+  if (source?.resolver === undefined) return undefined;
+  if (source.scope !== undefined) {
+    return source.resolver.peekPermission({
+      scope: source.scope,
+      actorLogin: request?.username ?? "",
+      ...(request?.userId !== undefined ? { userId: request.userId } : {}),
+    });
+  }
+  return request === undefined ? undefined : source.resolver.peekPermission(request);
+}
+
 function cacheKey(request: CollaboratorPermissionRequest): string {
   const actor = request.userId ?? request.username.trim().toLowerCase();
   return `${request.installationId}:${request.repoId}:${String(actor)}`;
@@ -201,6 +223,17 @@ export class CollaboratorPermissionCache {
 
   getPermission(request: CollaboratorPermissionRequest): Promise<RepoPermissionLevel> {
     return this.get(request);
+  }
+  peekPermission(request: CollaboratorPermissionRequest): RepoPermissionLevel | undefined {
+    const username = request.username.trim();
+    if (username.length === 0) return undefined;
+    const normalizedRequest = { ...request, username };
+    const key = cacheKey(normalizedRequest);
+    const cached = this.entries.get(key);
+    if (cached === undefined) return undefined;
+    if (cached.expiresAt > this.now()) return cached.permission;
+    this.entries.delete(key);
+    return undefined;
   }
 
   async get(request: CollaboratorPermissionRequest): Promise<RepoPermissionLevel> {
@@ -336,6 +369,9 @@ export class LivePermissionResolver {
 
   resolvePermission(input: PermissionLookupInput): Promise<RepoPermissionLevel> {
     return this.resolve(input);
+  }
+  peekPermission(input: PermissionLookupInput): RepoPermissionLevel | undefined {
+    return this.cache.peekPermission(toPermissionRequest(input));
   }
 
   async resolve(input: PermissionLookupInput): Promise<RepoPermissionLevel> {

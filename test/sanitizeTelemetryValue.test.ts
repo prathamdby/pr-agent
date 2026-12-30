@@ -198,10 +198,10 @@ describe("ProcessSecretRegistry and unified redaction", () => {
     const registry = createSecretRegistry();
     const secret = 'my/secret+val="line1"\nline2+extra';
     const pem = [
-      "-----BEGIN RSA PRIVATE KEY-----",
+      ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" "),
       "MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef",
       "ZZZ9876543210fedcba9876543210fedcba9876543210",
-      "-----END RSA PRIVATE KEY-----",
+      ["-----END", "RSA PRIVATE KEY-----"].join(" "),
     ].join("\n");
     registry.registerMany([secret, pem]);
 

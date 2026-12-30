@@ -650,8 +650,17 @@ export function buildFindingInventory(
     }
   }
   if (input.summary != null) {
+    const summaryReceipts = parseOwnedReceipts([input.summary], input.botUserId);
     for (const row of parseOwnedFindingRows(input.summary, input.botUserId)) {
       if (findings.has(row.id)) continue;
+      const duplicate = summaryReceipts.find(
+        (receipt) => receipt.kind === "duplicate" && receipt.id === row.id,
+      );
+      const closing = summaryReceipts.findLast(
+        (receipt) =>
+          (receipt.kind === "fixed" || receipt.kind === "dismissed") && receipt.id === row.id,
+      );
+      const resolved = closing != null;
       findings.set(row.id, {
         id: row.id,
         source: "summary",
@@ -661,7 +670,16 @@ export function buildFindingInventory(
         startLine: row.line,
         line: row.line,
         positionStale: row.line == null,
-        state: "open",
+        state: resolved ? "resolved" : "open",
+        ...(resolved
+          ? { resolution: closing.kind }
+          : duplicate?.kind === "duplicate"
+            ? { resolution: "duplicate" as const }
+            : {}),
+        hasOwnResolutionReceipt: closing != null || duplicate != null,
+        ...(duplicate?.kind === "duplicate" && duplicate.canonical !== row.id
+          ? { aliasOf: duplicate.canonical }
+          : {}),
         ...(row.reopens != null ? { reopens: row.reopens } : {}),
         lens: row.lens,
         severity: row.severity,

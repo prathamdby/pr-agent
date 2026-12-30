@@ -5,6 +5,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
   rm,
   symlink,
   writeFile,
@@ -24,6 +25,7 @@ import {
 } from "../src/agent/tools/workspaceToolset.ts";
 import {
   disposeSpillFile,
+  READ_SPILL_DIR_PREFIX,
   READ_SPILL_FILENAME_PREFIX,
 } from "../src/agent/tools/readWorkspaceTextFile.ts";
 import { createAskPathGate } from "../src/agent/ask/askSafety.ts";
@@ -530,6 +532,37 @@ describe("local workspace tools", () => {
       expect(basename(out.spillPath).startsWith(READ_SPILL_FILENAME_PREFIX)).toBe(true);
       await disposeSpillFile(out.spillPath);
       await expect(access(out.spillPath)).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes the owned spill directory on disposal when no read spilled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-tools-"));
+    try {
+      await writeWorkspaceFiles(root, {
+        "src/changed.ts": "export const changed = true;\n",
+      });
+      const spillDirsBefore = new Set(
+        (await readdir(tmpdir())).filter((name) => name.startsWith(READ_SPILL_DIR_PREFIX)),
+      );
+      const workspace = mockWorkspace(root, ["src/changed.ts"]);
+      const { executors, disposeSpillFiles } = buildWorkspaceTools(workspace.reader, {
+        limits: testLimits({ maxFileBytes: 1_000_000 }),
+        headSha: "deadbeef",
+        spillScope: { workItemId: "wi-spill", toolCall: "readWorkspaceFile" },
+      });
+      const out = (await executors.readWorkspaceFile?.({ path: "src/changed.ts" })) as {
+        spilled?: boolean;
+      };
+      expect(out.spilled).toBeUndefined();
+      const spillDirsDuring = (await readdir(tmpdir())).filter(
+        (name) => name.startsWith(READ_SPILL_DIR_PREFIX) && !spillDirsBefore.has(name),
+      );
+      expect(spillDirsDuring).toHaveLength(1);
+
+      await disposeSpillFiles();
+      expect(await readdir(tmpdir())).not.toContain(spillDirsDuring[0]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

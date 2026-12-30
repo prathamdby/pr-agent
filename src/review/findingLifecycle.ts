@@ -587,6 +587,9 @@ export function buildFindingView(
       (finding) =>
         finding.state === "open" &&
         finding.aliasOf == null &&
+        (finding.source === "thread" ||
+          outcomes.kind === "not_reviewed" ||
+          inventory.completeness !== "complete") &&
         !observedIds.has(finding.id) &&
         !cleanedIds.has(finding.id),
     )

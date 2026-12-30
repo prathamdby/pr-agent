@@ -26,8 +26,9 @@ import {
   WEBHOOK_MAX_CONNECTIONS,
   WEBHOOK_REQUEST_TIMEOUT_MS,
 } from "./settings/index.ts";
+import type { LivePermissionResolver } from "./security/actorAdmission.ts";
 import { isRecord } from "./util/typeGuards.ts";
-import { toIntakeCommand } from "./webhook/intakeCommand.ts";
+import { resolveIntakeCommand } from "./webhook/intakeCommand.ts";
 import {
   WebhookParseError,
   parseGithubPayload,
@@ -53,6 +54,7 @@ export type HandleWebhookInput = {
   readonly request: WebhookPostRequest;
   readonly intakeLog: RequestLogger;
   readonly getBotIdentity?: () => Promise<CachedBotIdentity | null>;
+  readonly permissionResolver?: LivePermissionResolver;
 };
 
 type BodyReadResult =
@@ -306,7 +308,13 @@ async function dispatchWithBudget(
   let submitPromise: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const runDispatch = async (): Promise<DispatchOutcome> => {
-    let command = toIntakeCommand(input.cfg, headers, parsed);
+    const resolver = input.permissionResolver;
+    let command = await resolveIntakeCommand(
+      input.cfg,
+      headers,
+      parsed,
+      resolver !== undefined ? { resolver } : {},
+    );
     if (command.kind === "auth_required") {
       try {
         let bot = input.getBotIdentity ? await input.getBotIdentity() : null;
@@ -315,7 +323,10 @@ async function dispatchWithBudget(
           bot = await getAppBotIdentity(input.cfg);
         }
         if (bot != null) {
-          command = toIntakeCommand(input.cfg, headers, parsed, bot);
+          command = await resolveIntakeCommand(input.cfg, headers, parsed, {
+            bot,
+            ...(resolver !== undefined ? { resolver } : {}),
+          });
         }
       } catch (cause) {
         const code = errorCode(cause);

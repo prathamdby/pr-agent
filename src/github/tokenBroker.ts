@@ -16,7 +16,7 @@ const DEFAULT_REVOKE_TIMEOUT_MS = 5_000;
 export const TOKEN_ROLE_PERMISSIONS: Readonly<
   Record<TokenRole, Readonly<Record<string, "read" | "write">>>
 > = {
-  clone_ro: { contents: "read" },
+  clone_ro: { contents: "read", metadata: "read" },
   read_api: {
     pull_requests: "read",
     issues: "read",
@@ -30,8 +30,9 @@ export const TOKEN_ROLE_PERMISSIONS: Readonly<
     issues: "write",
     checks: "write",
     statuses: "write",
+    metadata: "read",
   },
-  resolve_thread: { contents: "write", pull_requests: "write" },
+  resolve_thread: { contents: "write", pull_requests: "write", metadata: "read" },
 };
 
 export const tokenRolePermissions = TOKEN_ROLE_PERMISSIONS;
@@ -99,12 +100,17 @@ async function runWithTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(timeoutError("GitHub token broker request timed out"));
-  }, timeoutMs);
-  unrefTimer(timer);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = timeoutError("GitHub token broker request timed out");
+      controller.abort(error);
+      reject(error);
+    }, timeoutMs);
+    unrefTimer(timer);
+  });
   try {
-    return await operation(controller.signal);
+    return await Promise.race([operation(controller.signal), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -121,6 +127,10 @@ function parseGrantedPermissions(
   for (const [permission, grant] of Object.entries(value)) {
     const wanted = requested[permission];
     if (wanted === undefined) {
+      if (permission === "metadata" && grant === "read") {
+        granted[permission] = grant;
+        continue;
+      }
       throw scopedTokenError(
         `GitHub installation token granted unrequested permission ${permission}`,
       );
@@ -198,8 +208,8 @@ export class GitHubTokenBrokerImpl implements GitHubTokenBroker {
       permissions: requested,
     });
     const url = `${apiUrl}/app/installations/${params.scope.installationId}/access_tokens`;
-    const response = await runWithTimeout(timeoutMs, (signal) =>
-      fetchImpl(url, {
+    const raw = await runWithTimeout(timeoutMs, async (signal) => {
+      const response = await fetchImpl(url, {
         method: "POST",
         headers: {
           ...responseHeaders(`Bearer ${jwt}`, "application/vnd.github+json"),
@@ -207,36 +217,46 @@ export class GitHubTokenBrokerImpl implements GitHubTokenBroker {
         },
         body,
         signal,
-      }),
-    );
-    if (!response.ok) {
-      throw scopedTokenError(
-        `GitHub installation token mint failed with status ${response.status}`,
-      );
-    }
-    const raw: unknown = await response.json();
+      });
+      if (!response.ok) {
+        throw scopedTokenError(
+          `GitHub installation token mint failed with status ${response.status}`,
+        );
+      }
+      try {
+        return (await response.json()) as unknown;
+      } catch (error) {
+        if (isAbortError(error) || signal.aborted) throw error;
+        throw scopedTokenError("GitHub installation token response was not valid JSON", error);
+      }
+    });
     if (!isRecordLike(raw)) {
       throw scopedTokenError("GitHub installation token response was not an object");
     }
     if (typeof raw.token !== "string" || raw.token.length === 0) {
       throw scopedTokenError("GitHub installation token response omitted token");
     }
-    if (typeof raw.expires_at !== "string" || !Number.isFinite(Date.parse(raw.expires_at))) {
-      throw scopedTokenError("GitHub installation token response omitted expires_at");
+    try {
+      if (typeof raw.expires_at !== "string" || !Number.isFinite(Date.parse(raw.expires_at))) {
+        throw scopedTokenError("GitHub installation token response omitted expires_at");
+      }
+      const repository = parseScopedRepository(params.scope, raw);
+      const permissions = parseGrantedPermissions(raw.permissions, requested);
+      return {
+        token: raw.token,
+        role: params.role,
+        installationId: params.scope.installationId,
+        repositoryIds: [repository.id],
+        expiresAt: raw.expires_at,
+        permissions,
+      };
+    } catch (error) {
+      await this.#revokeToken(raw.token).catch(() => undefined);
+      throw error;
     }
-    const repository = parseScopedRepository(params.scope, raw);
-    const permissions = parseGrantedPermissions(raw.permissions, requested);
-    return {
-      token: raw.token,
-      role: params.role,
-      installationId: params.scope.installationId,
-      repositoryIds: [repository.id],
-      expiresAt: raw.expires_at,
-      permissions,
-    };
   }
 
-  async revoke(token: ScopedInstallationToken): Promise<void> {
+  async #revokeToken(token: string): Promise<void> {
     const apiUrl = (this.#options.apiUrl ?? GITHUB_API_URL).replace(/\/$/, "");
     const fetchImpl = this.#options.fetch ?? globalThis.fetch;
     const timeoutMs = this.#options.revokeTimeoutMs ?? DEFAULT_REVOKE_TIMEOUT_MS;
@@ -251,7 +271,7 @@ export class GitHubTokenBrokerImpl implements GitHubTokenBroker {
       try {
         const response = await fetchImpl(url, {
           method: "DELETE",
-          headers: responseHeaders(`Bearer ${token.token}`, "application/vnd.github+json"),
+          headers: responseHeaders(`Bearer ${token}`, "application/vnd.github+json"),
           signal: controller.signal,
         });
         if (response.status === 204 || response.status === 200) return;
@@ -279,6 +299,10 @@ export class GitHubTokenBrokerImpl implements GitHubTokenBroker {
     throw lastError instanceof Error
       ? scopedTokenError("GitHub installation token revocation failed", lastError)
       : scopedTokenError("GitHub installation token revocation failed");
+  }
+
+  async revoke(token: ScopedInstallationToken): Promise<void> {
+    await this.#revokeToken(token.token);
   }
 
   withScopedToken<T>(

@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { toIntakeCommand } from "../src/webhook/intakeCommand.ts";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createLivePermissionResolver,
+  type CollaboratorPermissionFetcher,
+} from "../src/security/actorAdmission.ts";
+import { resolveIntakeCommand, toIntakeCommand } from "../src/webhook/intakeCommand.ts";
 import { parseGithubPayload } from "../src/webhook/parseGithubPayload.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
@@ -124,7 +128,7 @@ describe("pure intake commands", () => {
         action,
         installation: { id: 9 },
         repository,
-        pull_request: { number: 7, author_association: "OWNER" },
+        pull_request: { number: 7, author_association: "NONE" },
         sender: { id: 7, login: "maintainer", type: "User" },
         thread: {
           node_id: "PRRT_1",
@@ -132,7 +136,9 @@ describe("pure intake commands", () => {
         },
       });
       expect(event.name).toBe("pull_request_review_thread");
-      expect(toIntakeCommand(cfg, threadHeaders, event, bot)).toMatchObject({
+      expect(
+        toIntakeCommand(cfg, threadHeaders, event, bot, { senderPermission: "maintain" }),
+      ).toMatchObject({
         kind: "verification_reply",
         owner: "acme",
         repo: "app",
@@ -484,4 +490,136 @@ describe("pure intake commands", () => {
       ).toMatchObject({ kind: "ignored", decision: "ignored_bot_slash_command" });
     },
   );
+});
+
+describe("toIntakeCommand live permission admission", () => {
+  const threadHeaders = {
+    event: "pull_request_review_thread",
+    delivery: "d1",
+    rawBody: Buffer.from("{}"),
+  };
+  const repoWithId = { id: 4242, owner: { login: "acme" }, name: "app", size: 10 };
+
+  function threadEvent(prAssociation: string | null, sender?: Record<string, unknown>) {
+    return parseGithubPayload("pull_request_review_thread", {
+      action: "resolved",
+      installation: { id: 9 },
+      repository: repoWithId,
+      pull_request: { number: 7, author_association: prAssociation },
+      ...(sender !== undefined ? { sender } : {}),
+      thread: { node_id: "PRRT_1", comments: [{ id: 99 }] },
+    });
+  }
+
+  function repoCommentEvent(body: string, association: string | null) {
+    return parseGithubPayload("issue_comment", {
+      action: "created",
+      installation: { id: 9 },
+      repository: repoWithId,
+      issue: { number: 7, pull_request: {} },
+      comment: {
+        id: 100,
+        user: { id: 7, login: "alice", type: "User" },
+        author_association: association,
+        body,
+      },
+    });
+  }
+
+  it("authorizes pull_request_review_thread on the sender, never the PR author", () => {
+    const event = threadEvent("OWNER", { id: 7, login: "outsider", type: "User" });
+    expect(toIntakeCommand(cfg, threadHeaders, event, bot)).toMatchObject({
+      kind: "ignored",
+      decision: "ignored_unauthorized_slash",
+    });
+
+    const maintainer = threadEvent("NONE", { id: 7, login: "maintainer", type: "User" });
+    expect(
+      toIntakeCommand(cfg, threadHeaders, maintainer, bot, { senderPermission: "maintain" }),
+    ).toMatchObject({
+      kind: "verification_reply",
+      repoId: 4242,
+      triggerKind: "thread_resolved",
+      targetThreadCommentId: 99,
+    });
+
+    expect(
+      toIntakeCommand(cfg, threadHeaders, maintainer, bot, { senderPermission: "read" }),
+    ).toMatchObject({ kind: "ignored", decision: "ignored_unauthorized_slash" });
+  });
+
+  it("denies read-only members and allows writers for commands and approvals", () => {
+    const slash = repoCommentEvent("/review", "MEMBER");
+    expect(
+      toIntakeCommand(cfg, { ...threadHeaders, event: "issue_comment" }, slash, bot, {
+        commentPermission: "read",
+      }),
+    ).toMatchObject({ kind: "ignored", decision: "ignored_unauthorized_slash" });
+
+    const outerWriter = repoCommentEvent("/review", "NONE");
+    expect(
+      toIntakeCommand(cfg, { ...threadHeaders, event: "issue_comment" }, outerWriter, bot, {
+        commentPermission: "write",
+      }),
+    ).toMatchObject({ kind: "slash", input: { command: "review", repoId: 4242 } });
+
+    const approvalCfg = makeTestConfig({ features: { review: "approval" } });
+    const review = parseGithubPayload("pull_request_review", {
+      action: "submitted",
+      installation: { id: 9 },
+      repository: repoWithId,
+      pull_request: { number: 7, head: { sha: "a".repeat(40) } },
+      review: {
+        id: 5,
+        state: "approved",
+        user: { id: 7, login: "maintainer", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(
+      toIntakeCommand(
+        approvalCfg,
+        { ...threadHeaders, event: "pull_request_review" },
+        review,
+        bot,
+        {
+          reviewPermission: "maintain",
+        },
+      ),
+    ).toMatchObject({
+      kind: "review_approved",
+      signal: { ref: { repoId: 4242, headSha: "a".repeat(40) } },
+    });
+  });
+
+  it("thread payload sender association is used only when live permission is absent", () => {
+    const event = threadEvent("NONE", {
+      id: 7,
+      login: "collaborator",
+      type: "User",
+      author_association: "COLLABORATOR",
+    });
+    expect(toIntakeCommand(cfg, threadHeaders, event, bot)).toMatchObject({
+      kind: "verification_reply",
+      repoId: 4242,
+    });
+  });
+
+  it("resolveIntakeCommand resolves the acting sender permission asynchronously", async () => {
+    const fetcher: CollaboratorPermissionFetcher = vi.fn(async (request) => {
+      if (request.username === "maintainer") return { permission: "write", role_name: "maintain" };
+      return { permission: "read", role_name: "read" };
+    });
+    const resolver = createLivePermissionResolver(fetcher);
+    const maintainer = threadEvent("NONE", { id: 7, login: "maintainer", type: "User" });
+    await expect(
+      resolveIntakeCommand(cfg, threadHeaders, maintainer, { bot, resolver }),
+    ).resolves.toMatchObject({ kind: "verification_reply", repoId: 4242 });
+
+    const outsider = threadEvent("OWNER", { id: 8, login: "outsider", type: "User" });
+    await expect(
+      resolveIntakeCommand(cfg, threadHeaders, outsider, { bot, resolver }),
+    ).resolves.toMatchObject({ kind: "ignored", decision: "ignored_unauthorized_slash" });
+    expect(fetcher).toHaveBeenCalled();
+  });
 });

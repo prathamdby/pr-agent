@@ -1,5 +1,14 @@
+import type { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInstallationOctokitCache } from "../src/github/appAuth.ts";
+import {
+  installationCapabilitiesFromPermissions,
+  surfacePermissionsForAvailability,
+} from "../src/github/installationCapabilities.ts";
+import {
+  loadGithubCapabilityObservation,
+  saveGithubCapabilityObservation,
+} from "../src/agentWork/githubCapabilitiesRepository.ts";
 import { INSTALLATION_TOKEN_FALLBACK_TTL_MS } from "../src/settings/index.ts";
 import { openInstallationSurface } from "../src/agentWork/installationSurface.ts";
 import { unfencedSurface } from "../src/agentWork/writeFence.ts";
@@ -156,6 +165,105 @@ describe("installationOctokit", () => {
       42,
       expect.objectContaining({ repositories: ["r"] }),
     );
+  });
+
+  it("derives installation capabilities from installation grants rather than the downscoped surface token", async () => {
+    const cfg = makeTestConfig();
+    const mintToken = vi.fn(async () => ({
+      token: "scoped",
+      expiresAtTs: Date.now() + 3_600_000,
+      ttlMs: 3_600_000,
+      permissions: { contents: "read", pull_requests: "write", metadata: "read" },
+      repositories: ["r"],
+      repositorySelection: "selected" as const,
+    }));
+    const adapter = openInstallationSurface({
+      lookupInstallation: async () => ({
+        id: 42,
+        app_id: cfg.github.appId,
+        suspended_at: null,
+        repository_selection: "selected",
+        permissions: { contents: "write", pull_requests: "write" },
+      }),
+      mintToken,
+      resolveBot: vi.fn(),
+      surface: vi.fn(),
+      now: Date.now,
+    });
+    const result = await adapter.preflight({
+      cfg,
+      installationId: 42,
+      owner: "o",
+      repo: "r",
+      generation: "7001",
+    });
+    expect(result.installation?.token).toBe("scoped");
+    expect(result.observation.availability.contentsWrite).toBe("available");
+    expect(result.observation.permissions).toEqual({
+      contents: "write",
+      pull_requests: "write",
+    });
+  });
+
+  it("selects pull_requests without ungranted issues when reconstructing surface permissions", () => {
+    const capabilities = installationCapabilitiesFromPermissions({
+      scope: { appId: "1", installationId: 42, owner: "o", repo: "r" },
+      generation: "1",
+      permissions: { pull_requests: "write", metadata: "read" },
+    });
+    const requested = surfacePermissionsForAvailability(capabilities.availability);
+    expect(requested).toEqual({
+      pull_requests: "write",
+      metadata: "read",
+    });
+    expect(requested).not.toHaveProperty("issues");
+  });
+
+  it("round-trips capability permission grants through the observation store", async () => {
+    let storedCapabilities: Record<string, unknown> | undefined;
+    const client = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("INSERT INTO github_repository_capabilities")) {
+          storedCapabilities = JSON.parse(String(params?.[4])) as Record<string, unknown>;
+          return {
+            rows: [{ generation: String(params?.[3]), capabilities: storedCapabilities }],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+      release: vi.fn(),
+    };
+    const pool = {
+      connect: vi.fn(async () => client),
+      query: vi.fn(async () => ({
+        rows: [{ generation: "9", capabilities: storedCapabilities }],
+        rowCount: 1,
+      })),
+    } as unknown as Pool;
+    const observation = installationCapabilitiesFromPermissions({
+      scope: { appId: "1", installationId: 42, owner: "o", repo: "r" },
+      generation: "9",
+      permissions: { pull_requests: "write", metadata: "read" },
+    });
+    const saved = await saveGithubCapabilityObservation(pool, {
+      installationId: 42,
+      owner: "o",
+      repo: "r",
+      observation,
+    });
+    expect(saved).toBe(true);
+    expect(storedCapabilities).toEqual({
+      ...observation.availability,
+      permissions: { pull_requests: "write", metadata: "read" },
+    });
+    await expect(
+      loadGithubCapabilityObservation(pool, { installationId: 42, owner: "o", repo: "r" }),
+    ).resolves.toEqual({
+      generation: 9,
+      capabilities: observation.availability,
+      permissions: { pull_requests: "write", metadata: "read" },
+    });
   });
 
   it("bounds cold mint and metadata by the same deadline", async () => {
@@ -392,7 +500,7 @@ describe("installationOctokit", () => {
       42,
       expect.objectContaining({ repositories: ["r"] }),
     );
-    expect(result.observation.availability.reviewWrite).toBe("denied");
+    expect(result.observation.availability.reviewWrite).toBe("available");
   });
 
   it("rejects token scope unexpectedly broadened by the provider", async () => {

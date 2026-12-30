@@ -79,6 +79,7 @@ services:
     environment:
       ROLE: "worker"
       PORT: "7225"
+      WORKER_HEALTH_HOST: "0.0.0.0"
       DATABASE_URL: "postgres://${POSTGRES_USER:-pr_agent}@postgres:5432/${POSTGRES_DB:-pr_agent}"
     command: ["node", "/app/boot-with-mock-key.cjs"]
     volumes:

@@ -127,7 +127,10 @@ function parseTokenPermissions(
   if (!parsed) return undefined;
   for (const [permission, grant] of Object.entries(parsed)) {
     const wanted = requested[permission];
-    if (wanted === undefined) return undefined;
+    if (wanted === undefined) {
+      if (permission === "metadata" && grant === "read") continue;
+      return undefined;
+    }
     if (grant === "admin") return undefined;
     if (grant !== "read" && grant !== "write") return undefined;
     if (grant === "write" && wanted !== "write") return undefined;
@@ -295,20 +298,7 @@ export function openInstallationSurface(
         minimalInstallationPermissions(metadata.permissions),
       );
       controller.signal.throwIfAborted();
-      const effective = { ...metadata.permissions };
-      if (installation.permissions) {
-        for (const permission of Object.keys(effective)) {
-          const grant = installation.permissions[permission];
-          if (!grant) delete effective[permission];
-          else if (grant === "read") effective[permission] = "read";
-        }
-      }
-      const observation = installationCapabilitiesFromPermissions({
-        scope,
-        generation,
-        permissions: effective,
-      });
-      return { observation, installation };
+      return { observation: observed, installation };
     };
     let entry: PendingPreflight;
     const pending = Promise.race([observe(), aborted])
@@ -486,6 +476,7 @@ export async function resolveInstallationPolicy(params: {
     observation = {
       ...unknown,
       availability: { ...unknown.availability, ...stored.capabilities },
+      ...(stored.permissions != null ? { permissions: stored.permissions } : {}),
     };
     if (params.fetchTokenWhenStored) {
       const permissions = observation.permissions

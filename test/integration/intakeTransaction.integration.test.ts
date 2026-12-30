@@ -129,7 +129,7 @@ function makePrRef(suffix = ""): PrRef {
     repo: `repo-${id}`,
     prNumber: 100 + id.charCodeAt(0),
     installationId: 9001,
-    headSha: `sha-${id}`,
+    headSha: createHash("sha256").update(id).digest("hex").slice(0, 40),
   };
 }
 
@@ -240,6 +240,12 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     await pool.query("DELETE FROM webhook_events WHERE delivery_id LIKE $1", [
       `${OWNER}-approval-%`,
     ]);
+    await pool.query(
+      `DELETE FROM webhook_event_replays
+        WHERE webhook_event_id IS NULL
+           OR webhook_event_id IN (SELECT id FROM webhook_events WHERE event_name = $1)`,
+      [EVENT],
+    );
     await pool.query("DELETE FROM webhook_delivery_duplicates WHERE event_name = $1", [EVENT]);
     boss = await createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
@@ -274,6 +280,12 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     await pool.query("DELETE FROM webhook_events WHERE delivery_id LIKE $1", [
       `${OWNER}-approval-%`,
     ]);
+    await pool.query(
+      `DELETE FROM webhook_event_replays
+        WHERE webhook_event_id IS NULL
+           OR webhook_event_id IN (SELECT id FROM webhook_events WHERE event_name = $1)`,
+      [EVENT],
+    );
     await pool.query("DELETE FROM webhook_delivery_duplicates WHERE event_name = $1", [EVENT]);
     initEvlog("error", { silent: true, suppressDrainWarning: true });
   });
@@ -436,9 +448,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
             kind: "slash",
             input: {
               ...input,
-              headers: headers("triage", randomUUID()),
+              headers: headers("describe", randomUUID()),
               commentId: 102,
-              body: "/triage",
+              body: "/describe",
               command: "describe",
             },
           },
@@ -576,6 +588,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         action,
         intakeLog(),
         cfg,
+        { authorTrust: "trusted" },
       );
       const original = (
         await pool.query("SELECT id FROM agent_work_items WHERE resource_key = $1", [
@@ -591,6 +604,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         action,
         intakeLog(),
         cfg,
+        { authorTrust: "trusted" },
       );
       expect(capture).toHaveBeenCalledExactlyOnceWith({
         distinctId: `installation:${ref.installationId}`,
@@ -761,11 +775,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       "SELECT id FROM agent_work_items WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
       [resourceKey],
     );
-    expect(afterUnresolve.rows).toHaveLength(1);
-    await pool.query(
-      "UPDATE agent_work_items SET status = 'completed' WHERE resource_key = $1 AND type = 'verification' AND status = 'queued'",
-      [resourceKey],
-    );
+    expect(afterUnresolve.rows).toHaveLength(0);
 
     await runDelivery(
       pool,
@@ -776,6 +786,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         headers: headers("synchronize", randomUUID()),
         action: "synchronize",
         ref: { ...ref, headSha: "b".repeat(40) },
+        opts: { authorTrust: "trusted" },
       },
       intakeLog(),
     );
@@ -1102,7 +1113,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
   );
 
   it.each(["closed", "merged"] as const)(
-    "close %s commits mixed review/triage cancellation and running-primary acknowledgement",
+    "close %s commits review cancellation and running-primary acknowledgement",
     async (state) => {
       const ref = makePrRef();
       const cfg = makeTestConfig({
@@ -1143,24 +1154,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         },
         intakeLog(),
       );
-      await runDelivery(
-        pool,
-        boss,
-        cfg,
-        {
-          kind: "slash",
-          input: {
-            ...ref,
-            headers: headers("triage", randomUUID()),
-            command: "triage",
-            body: "/triage",
-            commentId: 101,
-            commenterId: 7,
-            replyTarget: { kind: "prConversation", prNumber: ref.prNumber },
-          },
-        },
-        intakeLog(),
-      );
       const h = headers("closed", randomUUID());
       await applyAutomatedPullRequestIntake(boss, pool, h, ref, "closed", intakeLog(), cfg, {
         lifecycle: { state, observedAt: "2026-10-01T00:00:01Z" },
@@ -1177,7 +1170,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       expect(
         (await pool.query("SELECT status FROM agent_work_items WHERE resource_key = $1", [key]))
           .rows,
-      ).toEqual([{ status: "cancelled" }, { status: "cancelled" }, { status: "cancelled" }]);
+      ).toEqual([{ status: "cancelled" }, { status: "cancelled" }]);
       await applyAutomatedPullRequestIntake(boss, pool, h, ref, "closed", intakeLog(), cfg, {
         lifecycle: { state, observedAt: "2026-10-01T00:00:01Z" },
       });
@@ -1197,8 +1190,11 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       "Unknown command `/review-security`. Run `/help` for available commands.",
     ],
     ["/cancel", "cancel", "No review is queued or in progress for this pull request."],
-    ["/triage nonsense", "triage", "unknown"],
-    ["/triage all exclude nope", "triage", "exclude"],
+    [
+      "/triage nonsense",
+      "triage",
+      "Unknown command `/triage`. Run `/help` for available commands.",
+    ],
   ])("publishes durable slash acknowledgement: %s", async (body, command, expected) => {
     const ref = makePrRef();
     const h = headers(command, randomUUID());
@@ -1274,10 +1270,8 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         "- `/review` - review the PR for bugs (also runs when a PR opens in `auto`, or in `approval` mode for trusted authors and after maintainer approval for forks)",
         "- `/review force` - cancel any queued or in-progress review and start a new one on the latest commit",
         "- `/cancel` - cancel a queued or in-progress review on this PR",
-        "- `/triage` - fix earlier PR Agent findings on this PR. Post on the conversation for all findings, or reply `/triage` inside one finding thread for that finding only.",
-        "- `/triage preview` - render the would-be unified diff for eligible findings. No commits, no push.",
-        "- `/triage all` - apply the previewed set (one commit per finding). Optional `exclude <thread ids>`. Refused without a matching `/triage preview` on this head.",
         "- `/verify` - verify open findings against the current pull request head",
+        "- `/dismiss <finding_id>` - dismiss a finding (maintainers only)",
         "",
         "Notes:",
         "- What runs automatically depends on the `FEATURE_*` settings (see docs/features.md). Review and describe fire on PR open in `auto` mode; later pushes need a manual `/review`.",
@@ -2771,7 +2765,10 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     async (action) => {
       const ref = makePrRef();
       const cfg = makeTestConfig();
-      const opts = { lifecycle: { state: "closed", observedAt: "2026-10-01T00:00:02Z" } } as const;
+      const opts = {
+        authorTrust: "trusted" as const,
+        lifecycle: { state: "closed", observedAt: "2026-10-01T00:00:02Z" } as const,
+      };
       await applyAutomatedPullRequestIntake(
         boss,
         pool,
@@ -2785,7 +2782,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       const h = headers(action, randomUUID());
       initEvlog("info", { silent: true, suppressDrainWarning: true });
       const log = intakeLog();
-      await applyAutomatedPullRequestIntake(boss, pool, h, ref, action, log, cfg);
+      await applyAutomatedPullRequestIntake(boss, pool, h, ref, action, log, cfg, opts);
       expect(
         (
           await pool.query("SELECT type FROM agent_work_items WHERE resource_key = $1", [
@@ -3742,9 +3739,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
           intakeLog: intakeLog(),
         });
         expect(response).toEqual({ status: 200, body: "ok" });
-        const approved =
-          mode === "approval" && action === "in_progress" && event === "pull_request";
-        await expect(countWorkItems()).resolves.toBe(approved ? 1 : 0);
+        await expect(countWorkItems()).resolves.toBe(0);
         if (event === "pull_request" && action === "in_progress") {
           const decision = (
             await pool.query(
@@ -3753,7 +3748,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
             )
           ).rows[0].processing_decision;
           expect(decision).toBe(
-            mode === "approval" ? "review_approved" : "ignored_review_approval_not_enabled",
+            mode === "approval"
+              ? "ignored_review_approval_maintainer_required"
+              : "ignored_review_approval_not_enabled",
           );
         }
       }
@@ -3821,8 +3818,8 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       applyReviewApprovedIntake(
         boss,
         pool,
-        headers("in_progress", randomUUID()),
-        { kind: "workflow_run", ...ref, prNumbers: [other.prNumber, ref.prNumber] },
+        headers("submitted", randomUUID()),
+        { kind: "pull_request_review", ref: other },
         intakeLog(),
       ),
       applyReviewApprovedIntake(
@@ -3846,12 +3843,12 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       await pool.query("SELECT state FROM pr_review_approvals WHERE owner = $1", [OWNER])
     ).rows;
     expect(states).toEqual([{ state: "approved" }, { state: "approved" }]);
-    const unknown = headers("in_progress", randomUUID());
+    const unknown = headers("submitted", randomUUID());
     await applyReviewApprovedIntake(
       boss,
       pool,
       unknown,
-      { kind: "workflow_run", ...ref, prNumbers: [other.prNumber + 1] },
+      { kind: "pull_request_review", ref: { ...ref, prNumber: other.prNumber + 1 } },
       intakeLog(),
     );
     await expect(countWorkItems()).resolves.toBe(2);
@@ -3862,6 +3859,22 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         ])
       ).rows,
     ).toEqual([{ processing_decision: "ignored_review_approval_not_awaiting" }]);
+    const refusedWorkflow = headers("in_progress", randomUUID());
+    await applyReviewApprovedIntake(
+      boss,
+      pool,
+      refusedWorkflow,
+      { kind: "workflow_run", ...ref, prNumbers: [other.prNumber, ref.prNumber] },
+      intakeLog(),
+    );
+    await expect(countWorkItems()).resolves.toBe(2);
+    expect(
+      (
+        await pool.query("SELECT processing_decision FROM webhook_events WHERE delivery_id = $1", [
+          refusedWorkflow.delivery,
+        ])
+      ).rows,
+    ).toEqual([{ processing_decision: "ignored_review_approval_maintainer_required" }]);
     console.log(
       "approval-race-evidence",
       JSON.stringify({
@@ -3874,7 +3887,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     );
   });
 
-  it("approval mode: untrusted open awaits, workflow start approves once across signals and completion", async () => {
+  it("approval mode: untrusted open awaits, pull request review approves once across signals and completion", async () => {
     const ref = makePrRef("approval-first");
     const approvalCfg = makeTestConfig({
       features: { ...intakeCfg.features, review: "approval" },
@@ -3908,7 +3921,8 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     await executeAckJob(approvalCfg, pool, notice, boss);
     const waiting = fake.controls.getProgressComment(REVIEW_SUMMARY_SENTINEL)!;
     expect(waiting.body).toContain("> [!NOTE]\n> Review waiting for maintainer approval.");
-    expect(waiting.body).toContain("approve the workflow runs");
+    expect(waiting.body).toContain("approve this pull request");
+    expect(waiting.body).not.toContain("approve the workflow runs");
     expect(waiting.body).not.toContain("| Head");
     expect(fake.controls.reactions).toEqual([]);
     expect(
@@ -3937,8 +3951,16 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         owner: ref.owner,
         repo: ref.repo,
         headSha: ref.headSha,
-        prNumbers: [],
+        prNumbers: [ref.prNumber],
       },
+      intakeLog(),
+    );
+    await expect(countWorkItems()).resolves.toBe(0);
+    await applyReviewApprovedIntake(
+      boss,
+      pool,
+      headers("submitted", randomUUID()),
+      { kind: "pull_request_review", ref },
       intakeLog(),
     );
     await expect(countWorkItems()).resolves.toBe(1);
@@ -3946,7 +3968,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       `SELECT head_sha, status FROM agent_work_items WHERE owner = $1`,
       [OWNER],
     );
-    expect(rows[0]?.head_sha).toBe("deferred-to-worker");
+    expect(rows[0]?.head_sha).toBe(ref.headSha);
     expect(rows[0]?.status).toBe("queued");
     await expect(reviewJobsFor(ref)).resolves.toHaveLength(1);
     const queuedAck = (await boss.findJobs<AckJobData>(ACK_QUEUE, {})).find(
@@ -4781,25 +4803,15 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       new Date(before.updated_at).getTime(),
     );
     await expect(reviewJobsFor(ref)).resolves.toHaveLength(0);
-    const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
     const events = workflowLog.getContext().events;
     expect(Array.isArray(events)).toBe(true);
     expect(
       Array.isArray(events) &&
         events.some((entry) => {
           if (typeof entry !== "object" || entry === null) return false;
-          return (
-            "event" in entry &&
-            entry.event === "review_approval_signal_refused" &&
-            "resourceKey" in entry &&
-            entry.resourceKey === resourceKey &&
-            "signal" in entry &&
-            entry.signal === "workflow_run" &&
-            "reason" in entry &&
-            entry.reason === "maintainer_required"
-          );
+          return "event" in entry && entry.event === "review_approval_signal_refused";
         }),
-    ).toBe(true);
+    ).toBe(false);
     const replay = await postSigned(cfg, "workflow_run", workflowDelivery, workflowStart(ref));
     expect(replay.response).toEqual({ status: 200, body: "ok" });
     expect(await processingDecision(workflowDelivery)).toBe(
@@ -4837,7 +4849,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     expect(
       (await postSigned(cfg, "workflow_run", repeatWorkflow, workflowStart(ref, 56))).response,
     ).toEqual({ status: 200, body: "ok" });
-    expect(await processingDecision(repeatWorkflow)).toBe("ignored_review_approval_not_awaiting");
+    expect(await processingDecision(repeatWorkflow)).toBe(
+      "ignored_review_approval_maintainer_required",
+    );
     await expect(reviewJobsFor(ref)).resolves.toHaveLength(1);
   });
 
@@ -4947,7 +4961,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     },
   );
 
-  it("a refused workflow start leaves an admissible same-head row approved", async () => {
+  it("a refused workflow start leaves same-head awaiting rows unapproved", async () => {
     const held = makePrRef("mixed-held");
     const admitted = { ...held, prNumber: held.prNumber + 1 };
     const cfg = approvalCfg();
@@ -4970,28 +4984,32 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     const workflowDelivery = deliveryId();
     const posted = await postSigned(cfg, "workflow_run", workflowDelivery, workflowStart(held));
     expect(posted.response).toEqual({ status: 200, body: "ok" });
-    expect(await processingDecision(workflowDelivery)).toBe("review_approved");
+    expect(await processingDecision(workflowDelivery)).toBe(
+      "ignored_review_approval_maintainer_required",
+    );
     expect(await approvalRow(held)).toMatchObject({
       state: "awaiting",
+      approved_by: null,
       workflow_start_admits: false,
     });
     expect(new Date((await approvalRow(held)).updated_at).getTime()).toBe(
       new Date(before.updated_at).getTime(),
     );
     expect(await approvalRow(admitted)).toMatchObject({
-      state: "approved",
-      approved_by: "workflow_run",
+      state: "awaiting",
+      approved_by: null,
+      workflow_start_admits: false,
     });
     await expect(reviewJobsFor(held)).resolves.toHaveLength(0);
-    await expect(reviewJobsFor(admitted)).resolves.toHaveLength(1);
+    await expect(reviewJobsFor(admitted)).resolves.toHaveLength(0);
   });
 
-  it("a pre-upgrade awaiting row still accepts a workflow start", async () => {
+  it("a pre-upgrade awaiting row is not admitted by a workflow start", async () => {
     const ref = makePrRef("pre-upgrade");
     const cfg = approvalCfg();
     await pool.query(
-      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state)
-       VALUES ($1, $2, $3, $4, $5, 'awaiting')`,
+      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state, workflow_start_admits)
+       VALUES ($1, $2, $3, $4, $5, 'awaiting', true)`,
       [
         prResourceKey(ref.owner, ref.repo, ref.prNumber),
         ref.owner,
@@ -5005,11 +5023,14 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     expect(
       (await postSigned(cfg, "workflow_run", workflowDelivery, workflowStart(ref))).response,
     ).toEqual({ status: 200, body: "ok" });
-    expect(await processingDecision(workflowDelivery)).toBe("review_approved");
+    expect(await processingDecision(workflowDelivery)).toBe(
+      "ignored_review_approval_maintainer_required",
+    );
     expect(await approvalRow(ref)).toMatchObject({
-      state: "approved",
-      approved_by: "workflow_run",
+      state: "awaiting",
+      approved_by: null,
     });
+    await expect(reviewJobsFor(ref)).resolves.toHaveLength(0);
   });
 
   it("push keeps maintainer-only admission, and close then reopen adds no review", async () => {
@@ -5019,7 +5040,10 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       (await postSigned(cfg, "pull_request", deliveryId(), openedPull(ref, "CONTRIBUTOR", 2, 1)))
         .response.status,
     ).toBe(200);
-    const next = { ...ref, headSha: `sha-next-${randomUUID().slice(0, 8)}` };
+    const next = {
+      ...ref,
+      headSha: createHash("sha256").update(randomUUID()).digest("hex").slice(0, 40),
+    };
     expect(
       (
         await postSigned(cfg, "pull_request", deliveryId(), {

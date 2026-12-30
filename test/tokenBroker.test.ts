@@ -51,13 +51,16 @@ describe("GitHubTokenBroker mint", () => {
       installationId: 42,
       repositoryIds: [9001],
       expiresAt: "2026-12-30T23:00:00.000Z",
-      permissions: { contents: "read" },
+      permissions: { contents: "read", metadata: "read" },
     });
     const [url, init] = fetchMock.mock.calls[0] ?? [];
     expect(url).toBe("https://api.github.com/app/installations/42/access_tokens");
     expect(init?.method).toBe("POST");
     expect(init?.body).toBe(
-      JSON.stringify({ repositories: ["r"], permissions: { contents: "read" } }),
+      JSON.stringify({
+        repositories: ["r"],
+        permissions: { contents: "read", metadata: "read" },
+      }),
     );
     expect(init?.headers).toMatchObject({ Authorization: "Bearer app-jwt" });
   });
@@ -67,6 +70,7 @@ describe("GitHubTokenBroker mint", () => {
     expect(TOKEN_ROLE_PERMISSIONS.resolve_thread).toEqual({
       contents: "write",
       pull_requests: "write",
+      metadata: "read",
     });
     expect(TOKEN_ROLE_PERMISSIONS.read_api).toEqual({
       pull_requests: "read",
@@ -95,15 +99,79 @@ describe("GitHubTokenBroker mint", () => {
     ["widened permission", { permissions: { contents: "write" } }],
     ["extra permission", { permissions: { contents: "read", issues: "write" } }],
     ["admin permission", { permissions: { contents: "admin" } }],
+    ["metadata write", { permissions: { contents: "read", metadata: "write" } }],
+    ["unrequested admin", { permissions: { contents: "read", pull_requests: "admin" } }],
     ["missing permissions", { permissions: undefined }],
   ])("fail-closes on %s", async (_label, overrides) => {
     const broker = makeBroker(async () => mintResponse(overrides));
     await expect(broker.mint({ scope, role: "clone_ro" })).rejects.toThrow();
   });
 
+  it("accepts the implicit metadata read grant and rejects unrequested writes", async () => {
+    const accepted = makeBroker(async () =>
+      mintResponse({ permissions: { contents: "read", metadata: "read" } }),
+    );
+    await expect(accepted.mint({ scope, role: "clone_ro" })).resolves.toMatchObject({
+      permissions: { contents: "read", metadata: "read" },
+    });
+    const widened = makeBroker(async () =>
+      mintResponse({ permissions: { contents: "read", metadata: "read", issues: "write" } }),
+    );
+    await expect(widened.mint({ scope, role: "clone_ro" })).rejects.toThrow(/unrequested/i);
+  });
+
+  it("revokes a minted token when response validation fails", async () => {
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(mintResponse({ permissions: { contents: "write" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const broker = makeBroker(fetchMock);
+    await expect(broker.mint({ scope, role: "clone_ro" })).rejects.toThrow(/widened/i);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+      method: "DELETE",
+      headers: expect.objectContaining({ Authorization: "Bearer ghs_scoped" }),
+    });
+  });
+
   it("throws on non-2xx mint responses", async () => {
     const broker = makeBroker(async () => new Response("nope", { status: 422 }));
     await expect(broker.mint({ scope, role: "read_api" })).rejects.toThrow(/mint failed/i);
+  });
+
+  it("times out when the response body stalls past the mint deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn<FetchLike>(async (_input, init) => {
+        const body = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              controller.error(init.signal?.reason ?? new Error("aborted"));
+            });
+          },
+        });
+        return new Response(body, {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      });
+      const broker = createGitHubTokenBroker({
+        cfg: { github: { appId: "1", privateKey: "test-key" } },
+        jwt: async () => "app-jwt",
+        fetch: fetchMock,
+        mintTimeoutMs: 1_000,
+      });
+      const pending = broker.mint({ scope, role: "clone_ro" }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const timedOut = await pending;
+      expect(timedOut).toMatchObject({
+        name: "TimeoutError",
+        message: expect.stringMatching(/timed out/i),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

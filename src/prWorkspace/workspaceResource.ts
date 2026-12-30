@@ -21,24 +21,26 @@ import {
 } from "../settings/index.ts";
 import { isPlainObject } from "../util/typeGuards.ts";
 
-export const GIT_ASKPASS_NAME = "git-askpass.sh";
-export const GIT_TOKEN_FILE_NAME = "git-token";
 export const READONLY_WORKSPACE_ROOT_PREFIX = "pr-agent-workspace-";
+export const LEGACY_TRIAGE_WORKSPACE_ROOT_PREFIX = "pr-agent-triage-";
 export const LOCAL_WORKSPACE_MAX_WORKTREE_FILES = 100_000;
 
 const WORKSPACE_ROOT_PREFIXES = [READONLY_WORKSPACE_ROOT_PREFIX] as const;
+const WORKSPACE_CLEANUP_PREFIXES = [
+  ...WORKSPACE_ROOT_PREFIXES,
+  LEGACY_TRIAGE_WORKSPACE_ROOT_PREFIX,
+] as const;
 type WorkspaceRootPrefix = (typeof WORKSPACE_ROOT_PREFIXES)[number];
 const WORKSPACE_OWNER_MARKER_NAME = ".pr-agent-workspace-owner.json";
 
-export type GitCredentialFiles = {
-  readonly askpass: string;
-  readonly tokenFile: string;
+export type GitCredentials = {
+  readonly token: string | null;
   readonly cleanup: () => Promise<void>;
 };
 
 export type WorkspaceResource = {
   readonly rootDir: string;
-  readonly credentials: GitCredentialFiles;
+  readonly credentials: GitCredentials;
   readonly release: () => Promise<void>;
 };
 
@@ -67,32 +69,17 @@ function isMissingFsError(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-export async function createGitCredentialFiles(
-  rootDir: string,
+export async function createGitCredentials(
+  _rootDir: string,
   token: string,
-): Promise<GitCredentialFiles> {
-  const askpass = join(rootDir, GIT_ASKPASS_NAME);
-  const tokenFile = join(rootDir, GIT_TOKEN_FILE_NAME);
-  const script = [
-    "#!/bin/sh",
-    'token=""',
-    'if [ -n "$GIT_TOKEN_FILE" ] && [ -f "$GIT_TOKEN_FILE" ]; then',
-    '  token=$(cat "$GIT_TOKEN_FILE")',
-    "fi",
-    'case "$1" in',
-    "  *Username*) printf '%s\\n' x-access-token ;;",
-    "  *) printf '%s\\n' \"$token\" ;;",
-    "esac",
-    "",
-  ].join("\n");
-  await writeFile(askpass, script, { mode: 0o700 });
-  await writeFile(tokenFile, token, { mode: 0o600 });
+): Promise<GitCredentials> {
+  let activeToken: string | null = token;
   return {
-    askpass,
-    tokenFile,
+    get token() {
+      return activeToken;
+    },
     cleanup: async () => {
-      await rm(askpass, { force: true });
-      await rm(tokenFile, { force: true });
+      activeToken = null;
     },
   };
 }
@@ -362,15 +349,19 @@ async function removeWorkspaceRoot(rootDir: string) {
   await rm(rootDir, { recursive: true, force: true });
 }
 
+export function isWorkspaceAllocationPrefix(prefix: string): boolean {
+  return (WORKSPACE_ROOT_PREFIXES as readonly string[]).includes(prefix);
+}
+
 export async function allocateWorkspaceResource(params: {
   readonly prefix: WorkspaceRootPrefix;
   readonly installationToken: string;
-  readonly createCredentials?: (rootDir: string, token: string) => Promise<GitCredentialFiles>;
+  readonly createCredentials?: (rootDir: string, token: string) => Promise<GitCredentials>;
   readonly removeRoot?: (rootDir: string) => Promise<void>;
   readonly nowMs?: () => number;
   readonly heartbeatIntervalMs?: number;
 }): Promise<WorkspaceResource> {
-  if (!(WORKSPACE_ROOT_PREFIXES as readonly string[]).includes(params.prefix)) {
+  if (!isWorkspaceAllocationPrefix(params.prefix)) {
     throw new AppError({
       domain: "pr_workspace",
       kind: "unsafe_root_prefix",
@@ -379,7 +370,7 @@ export async function allocateWorkspaceResource(params: {
     });
   }
   const nowMs = params.nowMs ?? Date.now;
-  const createCredentials = params.createCredentials ?? createGitCredentialFiles;
+  const createCredentials = params.createCredentials ?? createGitCredentials;
   const removeRoot = params.removeRoot ?? removeWorkspaceRoot;
   const heartbeatIntervalMs =
     params.heartbeatIntervalMs ??
@@ -391,7 +382,7 @@ export async function allocateWorkspaceResource(params: {
   const rootDir = await mkdtemp(join(tmpdir(), params.prefix));
   let released = false;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
-  let credentials: GitCredentialFiles | undefined;
+  let credentials: GitCredentials | undefined;
 
   const isReleased = () => released;
   const logCleanupError = (step: string, error: unknown) => {
@@ -439,13 +430,6 @@ export async function allocateWorkspaceResource(params: {
     if (credentials) {
       await credentials.cleanup().catch((error: unknown) => {
         logCleanupError("credentials", error);
-      });
-    } else {
-      await rm(join(rootDir, GIT_ASKPASS_NAME), { force: true }).catch((error: unknown) => {
-        logCleanupError("askpass", error);
-      });
-      await rm(join(rootDir, GIT_TOKEN_FILE_NAME), { force: true }).catch((error: unknown) => {
-        logCleanupError("token_file", error);
       });
     }
     await removeRoot(rootDir).catch((error: unknown) => {
@@ -495,7 +479,7 @@ export async function sweepStaleOwnedWorkspaces(
   for (const entry of await readdir(tmp, { withFileTypes: true })) {
     if (
       !entry.isDirectory() ||
-      !WORKSPACE_ROOT_PREFIXES.some((prefix) => entry.name.startsWith(prefix))
+      !WORKSPACE_CLEANUP_PREFIXES.some((prefix) => entry.name.startsWith(prefix))
     ) {
       continue;
     }

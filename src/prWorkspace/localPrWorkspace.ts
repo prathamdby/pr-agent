@@ -23,6 +23,7 @@ import {
   LOCAL_WORKSPACE_FETCH_SLOW_WARN_RATIO,
   LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
   LOCAL_WORKSPACE_FULL_CLONE_MAX_REPO_KB,
+  LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE,
   LOCAL_WORKSPACE_MAX_FETCH_BYTES,
   LOCAL_WORKSPACE_MAX_FILE_BYTES,
   LOCAL_WORKSPACE_MIN_FREE_SPACE_BYTES,
@@ -55,7 +56,7 @@ import { createCachedPrDiffIndex, ingestListPullRequestFilesResult } from "./rev
 import {
   allocateWorkspaceResource,
   assertGitRepoPart,
-  createGitCredentialFiles,
+  createGitCredentials,
   assertGitSha,
   enforceObjectStoreByteCap,
   ensureWorkspaceFreeSpaceAfterSweep,
@@ -64,6 +65,7 @@ import {
   sweepStaleOwnedWorkspaces,
   type WorkspaceResource,
 } from "./workspaceResource.ts";
+import { isDeniedWorkspacePath } from "./workspaceVfs.ts";
 import {
   buildSymbolIndex,
   isIndexableSourcePath,
@@ -270,6 +272,206 @@ type WorktreeCapBudget = {
   files: number;
 };
 
+type TreeListingEntry = {
+  readonly mode: string;
+  readonly type: string;
+  readonly sha: string;
+  readonly path: string;
+};
+
+type LocalWorkspaceGit = (
+  args: readonly string[],
+  timeoutMs?: number,
+  io?: {
+    readonly stdin?: Buffer | string;
+    readonly extraEnv?: Record<string, string>;
+    readonly allowLazyFetch?: boolean;
+  },
+) => Promise<{ readonly stdout: string }>;
+
+const WORKTREE_BLOB_CHECK_BATCH_SIZE = 2_048;
+
+function parseLsTreeEntries(stdout: string): TreeListingEntry[] {
+  const entries: TreeListingEntry[] = [];
+  for (const record of stdout.split("\0")) {
+    if (record.length === 0) continue;
+    const tab = record.indexOf("\t");
+    if (tab <= 0) continue;
+    const [mode, type, sha] = record.slice(0, tab).split(" ");
+    const path = record.slice(tab + 1);
+    if (!mode || !type || !sha || path.length === 0) continue;
+    entries.push({ mode, type, sha, path });
+  }
+  return entries;
+}
+
+function isOutputLimitedGitError(error: unknown): boolean {
+  return (
+    isAppError(error) &&
+    error.code === "pr_workspace.git_failed" &&
+    error.context.outputLimited === true
+  );
+}
+
+function worktreeCapError(params: {
+  readonly files: number;
+  readonly bytes: number;
+  readonly budget: WorktreeCapBudget;
+}): AppError {
+  if (params.files > params.budget.maxFiles) {
+    return new AppError({
+      domain: "pr_workspace",
+      kind: "fetch_too_large",
+      message: `PR worktree file count (${params.files}) exceeds cap (${params.budget.maxFiles})`,
+      context: {
+        worktreeFiles: params.files,
+        maxWorktreeFiles: params.budget.maxFiles,
+        worktreeBytes: params.bytes,
+        maxWorktreeBytes: params.budget.maxBytes,
+      },
+    });
+  }
+  return new AppError({
+    domain: "pr_workspace",
+    kind: "fetch_too_large",
+    message: `PR uncompressed worktree (${params.bytes} bytes) exceeds cap (${params.budget.maxBytes})`,
+    context: {
+      worktreeBytes: params.bytes,
+      maxWorktreeBytes: params.budget.maxBytes,
+      worktreeFiles: params.files,
+      maxWorktreeFiles: params.budget.maxFiles,
+    },
+  });
+}
+
+async function listTreeEntriesRecursive(
+  git: LocalWorkspaceGit,
+  treeish: string,
+): Promise<TreeListingEntry[]> {
+  try {
+    const { stdout } = await git(["ls-tree", "-r", "-z", treeish]);
+    return parseLsTreeEntries(stdout);
+  } catch (error) {
+    if (!isOutputLimitedGitError(error)) throw error;
+  }
+  const { stdout } = await git(["ls-tree", "-z", treeish]);
+  const entries: TreeListingEntry[] = [];
+  for (const entry of parseLsTreeEntries(stdout)) {
+    if (entry.type === "tree") {
+      entries.push(...(await listTreeEntriesRecursive(git, entry.sha)));
+    } else {
+      entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+async function listTreeEntriesForPaths(
+  git: LocalWorkspaceGit,
+  treeish: string,
+  paths: readonly string[],
+): Promise<TreeListingEntry[]> {
+  const uniquePaths = [...new Set(paths)].toSorted();
+  if (uniquePaths.length === 0) return [];
+  const entries: TreeListingEntry[] = [];
+  for (
+    let offset = 0;
+    offset < uniquePaths.length;
+    offset += LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE
+  ) {
+    const chunk = uniquePaths
+      .slice(offset, offset + LOCAL_WORKSPACE_GREP_PATHSPEC_CHUNK_SIZE)
+      .map((path) => `:(literal)${path}`);
+    const { stdout } = await git(["ls-tree", "-r", "-z", treeish, "--", ...chunk]);
+    entries.push(...parseLsTreeEntries(stdout));
+  }
+  return entries;
+}
+
+async function measureMaterializedTree(params: {
+  readonly git: LocalWorkspaceGit;
+  readonly treeish: string;
+  readonly sparsePaths: readonly string[] | null;
+  readonly timeoutMs: number;
+  readonly budget: WorktreeCapBudget;
+}): Promise<{ readonly fileCount: number; readonly symlinkPaths: readonly string[] }> {
+  const entries =
+    params.sparsePaths === null
+      ? await listTreeEntriesRecursive(params.git, params.treeish)
+      : await listTreeEntriesForPaths(params.git, params.treeish, params.sparsePaths);
+  let fileCount = 0;
+  const blobCounts = new Map<string, number>();
+  const symlinkPaths: string[] = [];
+  for (const entry of entries) {
+    if (entry.mode === "120000") {
+      if (
+        !entry.path.startsWith("/") &&
+        !entry.path.split("/").includes("..") &&
+        entry.path.length > 0
+      ) {
+        symlinkPaths.push(entry.path);
+      }
+      continue;
+    }
+    if (entry.type !== "blob") continue;
+    fileCount += 1;
+    blobCounts.set(entry.sha, (blobCounts.get(entry.sha) ?? 0) + 1);
+  }
+  if (fileCount > params.budget.maxFiles) {
+    throw worktreeCapError({ files: fileCount, bytes: 0, budget: params.budget });
+  }
+  let totalBytes = 0;
+  const uniqueShas = [...blobCounts.keys()].toSorted();
+  for (let offset = 0; offset < uniqueShas.length; offset += WORKTREE_BLOB_CHECK_BATCH_SIZE) {
+    const batch = uniqueShas.slice(offset, offset + WORKTREE_BLOB_CHECK_BATCH_SIZE);
+    const { stdout } = await params.git(
+      ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+      params.timeoutMs,
+      { stdin: `${batch.join("\n")}\n`, allowLazyFetch: params.sparsePaths !== null },
+    );
+    const resolved = new Set<string>();
+    for (const line of stdout.split("\n")) {
+      if (line.length === 0) continue;
+      const [sha, type, sizeText] = line.split(" ");
+      if (!sha || type !== "blob" || sizeText == null || !/^\d+$/.test(sizeText)) {
+        throw new AppError({
+          domain: "pr_workspace",
+          kind: "git_failed",
+          message: "PR worktree blob size query failed",
+          context: { blobRecord: line },
+        });
+      }
+      const multiplicity = blobCounts.get(sha);
+      if (multiplicity === undefined) continue;
+      totalBytes += Number(sizeText) * multiplicity;
+      resolved.add(sha);
+    }
+    if (resolved.size !== batch.length) {
+      const missingSha = batch.find((sha) => !resolved.has(sha));
+      throw new AppError({
+        domain: "pr_workspace",
+        kind: "git_failed",
+        message: "PR worktree blob size query returned incomplete results",
+        context: { missingBlobSha: missingSha },
+      });
+    }
+    if (totalBytes > params.budget.maxBytes) {
+      throw worktreeCapError({ files: fileCount, bytes: totalBytes, budget: params.budget });
+    }
+  }
+  return { fileCount, symlinkPaths };
+}
+
+async function removeTrackedSymlinks(dir: string, paths: readonly string[]) {
+  for (let i = 0; i < paths.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
+    await Promise.all(
+      paths
+        .slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY)
+        .map((relPath) => rm(join(dir, relPath), { force: true })),
+    );
+  }
+}
+
 async function prepareCheckedOutTree(
   dir: string,
   budget: WorktreeCapBudget,
@@ -403,7 +605,9 @@ function sparseFallbackReason(error: unknown): WorkspaceFallbackReason | null {
   ) {
     return null;
   }
-  if (error.code === "pr_workspace.fetch_too_large") return "fetch_too_large";
+  if (error.code === "pr_workspace.fetch_too_large") {
+    return typeof error.context.operation === "string" ? "fetch_too_large" : null;
+  }
   if (error.context.operation !== "fetch") return null;
   if (error.code === "pr_workspace.fetch_timeout") return "fetch_timeout";
   if (error.code !== "pr_workspace.git_failed") return null;
@@ -437,7 +641,7 @@ export async function prepareLocalPrWorkspace(
   const resource = await allocateWorkspaceResource({
     prefix: READONLY_WORKSPACE_ROOT_PREFIX,
     installationToken: params.installationToken,
-    createCredentials: createGitCredentialFiles,
+    createCredentials: createGitCredentials,
   });
   const plannedMode = selectLocalPrWorkspaceCheckoutMode(params.repositorySizeKb);
   const recorder = {
@@ -507,14 +711,21 @@ async function buildLocalWorkspace(
   const git = (
     args: readonly string[],
     timeoutMs = LOCAL_WORKSPACE_FETCH_TIMEOUT_MS,
-    io?: { readonly stdin?: Buffer | string; readonly extraEnv?: Record<string, string> },
+    io?: {
+      readonly stdin?: Buffer | string;
+      readonly extraEnv?: Record<string, string>;
+      readonly allowLazyFetch?: boolean;
+    },
   ) =>
     runWorkspaceGit(args, {
       gitDir: privateGitDir,
       cwd: privateGitDir,
       timeoutMs,
-      tokenFile: resource.credentials.tokenFile,
-      askpass: resource.credentials.askpass,
+      httpAuth:
+        resource.credentials.token != null
+          ? { remoteUrl, token: resource.credentials.token }
+          : undefined,
+      allowLazyFetch: io?.allowLazyFetch,
       workTree: agentCwd,
       checkoutMode: currentMode(),
       objectStoreByteLimit: { objectsDir: join(privateGitDir, "objects"), maxBytes: maxFetchBytes },
@@ -574,7 +785,24 @@ async function buildLocalWorkspace(
         await git(["config", "core.sparseCheckoutCone", "false"], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
         await writeFile(join(privateGitDir, "info", "sparse-checkout"), sparsePatterns);
       }
+      const sparsePaths =
+        mode === "sparse"
+          ? changedFiles.filter((file) => file.status !== "deleted").map((file) => file.path)
+          : null;
+      const measurement = await measureMaterializedTree({
+        git,
+        treeish: PR_HEAD_REF,
+        sparsePaths,
+        timeoutMs: fetchTimeoutMs,
+        budget: {
+          maxBytes: maxWorktreeBytes,
+          maxFiles: maxWorktreeFiles,
+          bytes: 0,
+          files: 0,
+        },
+      });
       await git(["checkout", "-f", PR_HEAD_REF], LOCAL_WORKSPACE_CLONE_TIMEOUT_MS);
+      await removeTrackedSymlinks(agentCwd, measurement.symlinkPaths);
     } catch (error) {
       if (isAppError(error) && error.code === "pr_workspace.fetch_too_large") {
         const idx = recorder.fetchAttempts.findLastIndex(
@@ -652,24 +880,6 @@ async function buildLocalWorkspace(
         });
   await enforceObjectStoreByteCap(join(privateGitDir, "objects"), maxFetchBytes);
   await resource.credentials.cleanup();
-  const { stdout: headTreeListing } = await git(["ls-tree", "-r", "-z", "HEAD"]);
-  const trackedSymlinkPaths: string[] = [];
-  for (const record of headTreeListing.split("\0")) {
-    const tab = record.indexOf("\t");
-    if (tab <= 0) continue;
-    if (!record.startsWith("120000 ")) continue;
-    const relPath = record.slice(tab + 1);
-    if (relPath.length > 0 && !relPath.startsWith("/") && !relPath.split("/").includes("..")) {
-      trackedSymlinkPaths.push(relPath);
-    }
-  }
-  for (let i = 0; i < trackedSymlinkPaths.length; i += LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY) {
-    await Promise.all(
-      trackedSymlinkPaths
-        .slice(i, i + LOCAL_WORKSPACE_TREE_WALK_CONCURRENCY)
-        .map((relPath) => rm(join(agentCwd, relPath), { force: true })),
-    );
-  }
   const checkoutPaths = await prepareCheckedOutTree(agentCwd, {
     maxBytes: maxWorktreeBytes,
     maxFiles: maxWorktreeFiles,
@@ -678,7 +888,9 @@ async function buildLocalWorkspace(
   });
   const sortedCheckoutPaths = [...checkoutPaths].toSorted();
 
-  const indexablePaths = sortedCheckoutPaths.filter(isIndexableSourcePath);
+  const indexablePaths = sortedCheckoutPaths.filter(
+    (path) => isIndexableSourcePath(path) && !isDeniedWorkspacePath(path),
+  );
   let symbolIndex: SymbolIndex | null = null;
   let symbolIndexBuilding = false;
   let symbolIndexDisposed = false;
@@ -699,10 +911,15 @@ async function buildLocalWorkspace(
     symbolIndexTimeout = timeout;
     symbolIndexPending = buildSymbolIndex(
       indexablePaths,
-      (p) =>
-        !symbolIndexDisposed && checkoutPaths.has(p)
-          ? readRepositorySource(agentCwd, p, LOCAL_WORKSPACE_MAX_FILE_BYTES)
-          : Promise.resolve(null),
+      (p) => {
+        if (symbolIndexDisposed || !checkoutPaths.has(p)) return Promise.resolve(null);
+        return readRepositorySource(agentCwd, p, LOCAL_WORKSPACE_MAX_FILE_BYTES).catch(
+          (error: unknown) => {
+            if (isAppError(error) && error.code === "pr_workspace.sensitive_path") return null;
+            throw error;
+          },
+        );
+      },
       {
         maxSymbols: LOCAL_WORKSPACE_SYMBOL_INDEX_MAX_SYMBOLS,
         maxFileBytes: LOCAL_WORKSPACE_MAX_FILE_BYTES,

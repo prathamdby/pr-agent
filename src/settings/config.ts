@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { CronExpressionParser } from "cron-parser";
 import { AppError } from "../errors/appError.ts";
+import { assertNoWildcardMutationConfig } from "../security/actorAdmission.ts";
 import type { GitSandboxMode } from "../security/contracts.ts";
 
 import {
@@ -20,6 +21,7 @@ import {
   DEFAULT_ASK_REPOSITORY_REFILL_SECONDS,
   SEALED_MODELS_JSON_PATH,
   WEBHOOK_MAX_BODY_BYTES,
+  WORKER_HEALTH_DEFAULT_HOST,
   WEBHOOK_TIMEOUT_MS,
   checkOperatorEndpointUrl,
 } from "./constants.ts";
@@ -144,6 +146,7 @@ const ALLOWED_ASSOCIATIONS = new Set<string>(GITHUB_AUTHOR_ASSOCIATIONS);
 export type Config = {
   readonly runtime: {
     readonly port: number;
+    readonly workerHealthHost: string;
     readonly databaseUrl: string;
     readonly role: "web" | "worker";
   };
@@ -537,6 +540,9 @@ export async function loadConfig(): Promise<Config> {
       (v) => Number.isSafeInteger(v) && v >= 1 && v <= 65535,
       "PORT must be an integer between 1 and 65535",
     ),
+    workerHealthHost:
+      optionalEnv(ENV.WORKER_HEALTH_HOST, WORKER_HEALTH_DEFAULT_HOST).trim() ||
+      WORKER_HEALTH_DEFAULT_HOST,
     databaseUrl: requireEnv(ENV.DATABASE_URL),
     role,
   };
@@ -652,22 +658,26 @@ export async function loadConfig(): Promise<Config> {
     });
   }
 
+  const associations = {
+    slashAllowed: readAssociations(
+      ENV.SLASH_ALLOWED_ASSOCIATIONS,
+      DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
+      true,
+    ),
+    maintainerDecision: readAssociations(
+      ENV.MAINTAINER_DECISION_ASSOCIATIONS,
+      DEFAULT_MAINTAINER_DECISION_ASSOCIATIONS,
+      false,
+    ),
+  };
+  assertNoWildcardMutationConfig(associations.slashAllowed);
+  assertNoWildcardMutationConfig(associations.maintainerDecision);
+
   return {
     runtime,
     github,
     webhook,
-    associations: {
-      slashAllowed: readAssociations(
-        ENV.SLASH_ALLOWED_ASSOCIATIONS,
-        DEFAULT_SLASH_ALLOWED_ASSOCIATIONS,
-        true,
-      ),
-      maintainerDecision: readAssociations(
-        ENV.MAINTAINER_DECISION_ASSOCIATIONS,
-        DEFAULT_MAINTAINER_DECISION_ASSOCIATIONS,
-        false,
-      ),
-    },
+    associations,
     features: {
       review: reviewMode,
       reviewCadence,

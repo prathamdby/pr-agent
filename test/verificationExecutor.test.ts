@@ -352,6 +352,26 @@ function configureDefaultPrFiles() {
   durablePrSurfaceControls().setPushedCommits([
     { sha: "b".repeat(40), subject: "fix: guard user" },
   ]);
+  durablePrSurfaceControls().setCommitCompareFilesResult({
+    files: ["src/app.ts"],
+    fileDiffs: [{ path: "src/app.ts", patch: "@@ -1,1 +1,2 @@\n+const guard = true;" }],
+    truncated: false,
+  });
+}
+
+function setDefaultBaseSha(baseSha = "0".repeat(40)) {
+  durablePrSurfaceControls().setPullRequest({
+    title: "",
+    body: null,
+    additions: 0,
+    deletions: 0,
+    changed_files: 0,
+    state: "open",
+    merged: false,
+    merged_at: null,
+    head: { sha: "a".repeat(40), ref: "branch", repo: { full_name: "o/r" } },
+    base: { sha: baseSha, repo: { full_name: "o/r" } },
+  });
 }
 
 function completionGateCounts() {
@@ -1054,6 +1074,7 @@ describe("verification work definition", () => {
   });
 
   it("runs the verification agent and publishes when there are open findings", async () => {
+    setDefaultBaseSha();
     seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
     mocks.runVerification.mockResolvedValue({
       submitted: true,
@@ -1092,7 +1113,7 @@ describe("verification work definition", () => {
     );
     expect(
       durablePrSurfaceControls().events.some((event) => event.kind === "listCommitCompareFiles"),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it("passes an ok base snapshot through to verification publish", async () => {
@@ -1352,6 +1373,7 @@ describe("verification work definition", () => {
     "maps $label publish-gate outcome",
     async ({ source, liveHeadSha, expected, publishes }) => {
       const boundHeadSha = "a".repeat(40);
+      setDefaultBaseSha();
       const workItem = item({ source });
       seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
       mocks.runVerification.mockResolvedValue({
@@ -1408,6 +1430,7 @@ describe("verification work definition", () => {
   );
 
   it("does not publish when cancel was requested before publish", async () => {
+    setDefaultBaseSha();
     seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
     mocks.runVerification.mockResolvedValue({
       submitted: true,
@@ -1431,6 +1454,7 @@ describe("verification work definition", () => {
   });
 
   it("returns publish degradation reasons and emits no failure event", async () => {
+    setDefaultBaseSha();
     seedBotFindingThreads([findingThread(1, { path: "src/app.ts" })]);
     mocks.runVerification.mockResolvedValue({
       submitted: true,
@@ -1924,6 +1948,7 @@ describe("verification work definition", () => {
 
   it("rejects a fixed verdict citing a pushed commit that modifies an unrelated file", async () => {
     const unrelatedSha = "c".repeat(40);
+    setDefaultBaseSha();
     seedBotFindingThreads([findingThread(1, { path: "src/auth.ts", line: 20 })]);
     durablePrSurfaceControls().setChangedFilesResult({
       files: [

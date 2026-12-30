@@ -149,6 +149,28 @@ const LANDLOCK_PROBE_TIMEOUT_MS = 2_000;
 
 export type WorkspaceGitTestTransport = "http_loopback" | "local_file";
 
+export type GitHttpAuth = {
+  readonly remoteUrl: string;
+  readonly token: string;
+};
+
+export function buildGitHttpAuthConfig(
+  auth: GitHttpAuth,
+): { readonly key: string; readonly value: string } | null {
+  let remote: URL;
+  try {
+    remote = new URL(auth.remoteUrl);
+  } catch {
+    return null;
+  }
+  if (remote.protocol !== "https:" && remote.protocol !== "http:") return null;
+  const encoded = Buffer.from(`x-access-token:${auth.token}`, "utf8").toString("base64");
+  return {
+    key: `http.${remote.origin}/.extraheader`,
+    value: `Authorization: Basic ${encoded}`,
+  };
+}
+
 const resolvedGitBinaryCache = new Map<string, string>();
 const landlockProbeCache = new Map<string, Promise<boolean>>();
 const landlockProbeResultCache = new Map<string, boolean>();
@@ -328,8 +350,7 @@ export function buildHardenedGitEnv(params: {
   readonly noLazyFetch: boolean;
   readonly gitDir?: string;
   readonly workTree?: string;
-  readonly askpass?: string;
-  readonly tokenFile?: string;
+  readonly httpAuth?: GitHttpAuth;
   readonly testTransport?: WorkspaceGitTestTransport;
 }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -346,10 +367,6 @@ export function buildHardenedGitEnv(params: {
 
   if (params.gitDir) env.GIT_DIR = params.gitDir;
   if (params.workTree) env.GIT_WORK_TREE = params.workTree;
-  if (params.askpass) {
-    env.GIT_ASKPASS = params.askpass;
-    env.GIT_TOKEN_FILE = params.tokenFile ?? "";
-  }
 
   const allowedProtocol =
     params.testTransport === "local_file"
@@ -362,6 +379,12 @@ export function buildHardenedGitEnv(params: {
   env.GIT_CONFIG_GLOBAL = devNull;
   env.GIT_CONFIG_COUNT = "0";
   env.GIT_CONFIG_PARAMETERS = "";
+  const httpAuthConfig = params.httpAuth ? buildGitHttpAuthConfig(params.httpAuth) : null;
+  if (httpAuthConfig !== null) {
+    env.GIT_CONFIG_COUNT = "1";
+    env.GIT_CONFIG_KEY_0 = httpAuthConfig.key;
+    env.GIT_CONFIG_VALUE_0 = httpAuthConfig.value;
+  }
   env.GIT_ATTR_NOSYSTEM = "1";
   env.GIT_ALLOW_PROTOCOL = allowedProtocol;
   env.GIT_LFS_SKIP_SMUDGE = "1";
@@ -385,6 +408,23 @@ function isForbiddenReadOnlyFlag(arg: string): boolean {
   return false;
 }
 
+function isForbiddenReadOnlySubcommandFlag(subcommand: string, arg: string): boolean {
+  if (arg === "--output" || arg.startsWith("--output=")) return true;
+  if (subcommand === "grep") {
+    if (arg === "-O" || arg.startsWith("-O")) return true;
+    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    if (name.startsWith("--") && name.length >= 4 && "--open-files-in-pager".startsWith(name)) {
+      return true;
+    }
+  }
+  if (
+    (subcommand === "diff" || subcommand === "log" || subcommand === "show") &&
+    (arg === "--ext-diff" || arg === "--textconv")
+  ) {
+    return true;
+  }
+  return false;
+}
 export function assertReadOnlyGitArgs(args: readonly string[]): string {
   let subcommand: string | null = null;
   let subcommandIndex = -1;
@@ -422,11 +462,11 @@ export function assertReadOnlyGitArgs(args: readonly string[]): string {
   for (let i = subcommandIndex + 1; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--") break;
-    if (arg === "--output" || arg.startsWith("--output=")) {
+    if (isForbiddenReadOnlySubcommandFlag(subcommand, arg)) {
       throw new AppError({
         domain: "pr_workspace",
         kind: "git_failed",
-        message: `GitGateway rejected write flag on read-only git subcommand: ${arg}`,
+        message: `GitGateway rejected forbidden flag on read-only git subcommand: ${arg}`,
         context: { subcommand, flag: arg },
       });
     }
@@ -438,6 +478,7 @@ export function assertReadOnlyGitArgs(args: readonly string[]): string {
 function buildLandlockWrapperArgs(params: {
   readonly gitBinary: string;
   readonly gitArgs: readonly string[];
+  readonly execPaths: readonly string[];
   readonly readOnlyPaths: readonly string[];
   readonly writablePaths: readonly string[];
 }): string[] {
@@ -453,7 +494,7 @@ function buildLandlockWrapperArgs(params: {
     }
   };
   const pushRo = (path: string) => {
-    if (!seenRo.has(path) && !seenRw.has(path) && existsSync(path)) {
+    if (!seenRo.has(path) && !seenRw.has(path) && !seenExec.has(path) && existsSync(path)) {
       seenRo.add(path);
       wrapperArgs.push("--ro", path);
     }
@@ -467,6 +508,7 @@ function buildLandlockWrapperArgs(params: {
 
   for (const dir of SYSTEM_EXEC_DIRS) pushExec(dir);
   pushExec(dirname(params.gitBinary));
+  for (const path of params.execPaths) pushExec(path);
   for (const dir of SYSTEM_RO_DIRS) pushRo(dir);
   pushRw(devNull);
 
@@ -485,8 +527,7 @@ export type ExecHardenedGitParams = {
   readonly noLazyFetch: boolean;
   readonly gitDir?: string;
   readonly workTree?: string;
-  readonly askpass?: string;
-  readonly tokenFile?: string;
+  readonly httpAuth?: GitHttpAuth;
   readonly stdin?: Buffer | string;
   readonly timeoutMs: number;
   readonly maxBufferBytes: number;
@@ -495,6 +536,7 @@ export type ExecHardenedGitParams = {
   readonly sandboxMode: GitSandboxMode;
   readonly landlockHelperPath?: string;
   readonly gitBinary?: string;
+  readonly execPaths?: readonly string[];
   readonly readOnlyPaths?: readonly string[];
   readonly writablePaths?: readonly string[];
   readonly testTransport?: WorkspaceGitTestTransport;
@@ -532,8 +574,7 @@ export function execHardenedGitProcess(
     noLazyFetch: params.noLazyFetch,
     gitDir: params.gitDir,
     workTree: params.workTree,
-    askpass: params.askpass,
-    tokenFile: params.tokenFile,
+    httpAuth: params.httpAuth,
     testTransport: params.testTransport,
   });
 
@@ -547,6 +588,7 @@ export function execHardenedGitProcess(
       ? buildLandlockWrapperArgs({
           gitBinary,
           gitArgs,
+          execPaths: params.execPaths ?? [],
           readOnlyPaths: params.readOnlyPaths ?? [params.cwd],
           writablePaths: params.writablePaths ?? [],
         })

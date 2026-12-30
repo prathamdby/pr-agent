@@ -975,6 +975,9 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
     hostSignal: params.hostSignal,
     refreshBeforeTool: params.refreshBeforeTool,
     timeoutMs: params.cfg.provider.promptTimeoutMs,
+    ...(params.installationId !== undefined
+      ? { tenantKey: `installation:${params.installationId}` }
+      : {}),
   });
   const traceTools = codemodeHandle ? [...params.tools, codemodeHandle.piTool] : params.tools;
   const trace = createSessionTrace(params, model, sessionId, getAttempts, traceTools);

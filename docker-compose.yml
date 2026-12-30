@@ -50,12 +50,12 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=512m
-    pids_limit: 256
     deploy:
       resources:
         limits:
           cpus: "1.0"
           memory: 512M
+          pids: 256
     networks:
       - internal
       - egress
@@ -86,12 +86,12 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=512m
-    pids_limit: 512
     deploy:
       resources:
         limits:
           cpus: "2.0"
           memory: 2G
+          pids: 512
     networks:
       - internal
       - egress

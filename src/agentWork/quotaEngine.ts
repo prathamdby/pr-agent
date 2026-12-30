@@ -521,9 +521,15 @@ type LeaseRow = {
   readonly released_at: Date | string | null;
 };
 
-export async function releaseUniversalQuotaLease(
+export type UniversalQuotaLeaseSettlement = {
+  readonly providerTokensUsed?: number;
+  readonly executionId?: string;
+};
+
+export async function settleUniversalQuotaLease(
   client: PoolClient,
   leaseId: string,
+  options: UniversalQuotaLeaseSettlement | number = {},
 ): Promise<void> {
   const { rows } = await client.query<LeaseRow>(
     `SELECT feature, actor_scope_key, repository_scope_key, installation_scope_key,
@@ -542,6 +548,12 @@ export async function releaseUniversalQuotaLease(
     [leaseId],
   );
   const reservedProviderTokens = nonNegativeNumber(lease.reserved_provider_tokens);
+  const requestedProviderTokens =
+    typeof options === "number" ? options : options.providerTokensUsed;
+  const chargedProviderTokens =
+    requestedProviderTokens === undefined || !Number.isFinite(requestedProviderTokens)
+      ? reservedProviderTokens
+      : Math.max(0, Math.floor(requestedProviderTokens));
   const decrements: Array<[QuotaScope, string, number]> = [
     ["installation", lease.installation_scope_key, reservedProviderTokens],
     ["repository", lease.repository_scope_key, 0],
@@ -559,6 +571,22 @@ export async function releaseUniversalQuotaLease(
       [lease.feature, scope, key, reserved],
     );
   }
+  if (chargedProviderTokens > 0) {
+    await client.query(
+      `UPDATE universal_quota_buckets
+          SET provider_tokens_used = provider_tokens_used + $4,
+              updated_at = clock_timestamp()
+        WHERE feature = $1 AND scope = $2 AND scope_key = $3`,
+      [lease.feature, "installation", lease.installation_scope_key, chargedProviderTokens],
+    );
+  }
+}
+
+export async function releaseUniversalQuotaLease(
+  client: PoolClient,
+  leaseId: string,
+): Promise<void> {
+  await settleUniversalQuotaLease(client, leaseId);
 }
 
 export class PostgresUniversalQuotaEngine implements UniversalQuotaEngine {
@@ -581,6 +609,12 @@ export class PostgresUniversalQuotaEngine implements UniversalQuotaEngine {
   release(leaseId: string): Promise<void> {
     return inTransaction(this.pool, (client) => releaseUniversalQuotaLease(client, leaseId));
   }
+
+  settle(leaseId: string, options: UniversalQuotaLeaseSettlement | number = {}): Promise<void> {
+    return inTransaction(this.pool, (client) =>
+      settleUniversalQuotaLease(client, leaseId, options),
+    );
+  }
 }
 
 export class ClientUniversalQuotaEngine implements UniversalQuotaEngine {
@@ -601,18 +635,22 @@ export class ClientUniversalQuotaEngine implements UniversalQuotaEngine {
   release(leaseId: string): Promise<void> {
     return releaseUniversalQuotaLease(this.client, leaseId);
   }
+
+  settle(leaseId: string, options: UniversalQuotaLeaseSettlement | number = {}): Promise<void> {
+    return settleUniversalQuotaLease(this.client, leaseId, options);
+  }
 }
 
 export function createUniversalQuotaEngine(
   pool: Pool,
   options: UniversalQuotaEngineOptions = {},
-): UniversalQuotaEngine {
+): PostgresUniversalQuotaEngine {
   return new PostgresUniversalQuotaEngine(pool, options);
 }
 
 export function createClientUniversalQuotaEngine(
   client: PoolClient,
   options: UniversalQuotaEngineOptions = {},
-): UniversalQuotaEngine {
+): ClientUniversalQuotaEngine {
   return new ClientUniversalQuotaEngine(client, options);
 }

@@ -10,6 +10,7 @@ import {
   loadFindingInventoryFromThreads,
 } from "../../review/findingMarker.ts";
 import { loadRepoPolicy, type RepoPolicyResult } from "../../review/repoPolicy.ts";
+import type { ListCommitCompareFilesResult } from "../../github/ciStatus.ts";
 import { extractPullRequestBaseSha } from "../../github/prSurface.ts";
 import {
   fetchBotFindingThreads,
@@ -39,6 +40,28 @@ import {
 } from "../verdictProjector.ts";
 import { getWorkOutputArtifact } from "../workOutputArtifactRepository.ts";
 import { fenceForEpoch } from "../writeFence.ts";
+
+function commitDiffMetadataFromCompare(compared: ListCommitCompareFilesResult): CommitDiffMetadata {
+  const files: CommitFileDiffMetadata[] =
+    compared.fileDiffs != null
+      ? compared.fileDiffs.map((file) => {
+          const hunks =
+            typeof file.patch === "string" && file.patch.length > 0
+              ? parseCommentableRightLineRanges(file.patch)
+              : undefined;
+          return {
+            path: file.path,
+            ...(file.previousPath != null ? { previousPath: file.previousPath } : {}),
+            ...(hunks != null ? { hunks } : {}),
+          };
+        })
+      : compared.files.map((filePath) => ({ path: filePath }));
+  const complete =
+    !compared.truncated &&
+    compared.fileDiffs != null &&
+    files.every((file) => file.hunks != null && file.hunks.length > 0);
+  return { complete, files };
+}
 
 const repoPolicyDropSchema = v.strictObject({
   filename: v.string(),
@@ -367,6 +390,8 @@ export function createVerificationWorkExecution({
           canPublish: canPublish ?? (async () => (await checkCompletionGate()) == null),
           degradation,
           botUserId: botIdentity.userId,
+          installationId: item.installationId,
+          ...("repoId" in item && typeof item.repoId === "number" ? { repoId: item.repoId } : {}),
           ...(resolutionDeniedRootCommentIds != null ? { resolutionDeniedRootCommentIds } : {}),
         });
 
@@ -469,39 +494,16 @@ export function createVerificationWorkExecution({
       const baseSha = extractPullRequestBaseSha(resolvedHead.pullRequest);
       const fence = fenceForEpoch(env.leaseEpoch);
       const pushedShas = pushedCommits.map((commit) => commit.sha);
-      const prFileMetadataByPath = new Map<string, CommitFileDiffMetadata>();
-      const prFileMetadataList: CommitFileDiffMetadata[] = prFiles.files.map((file) => {
-        const entry: CommitFileDiffMetadata = {
-          path: file.filename,
-          ...(file.previousFilename != null ? { previousPath: file.previousFilename } : {}),
-          ...(typeof file.patch === "string" && file.patch.length > 0
-            ? { hunks: parseCommentableRightLineRanges(file.patch) }
-            : {}),
-        };
-        prFileMetadataByPath.set(file.filename, entry);
-        return entry;
-      });
       const baselineCommitDiffsBySha = new Map<string, CommitDiffMetadata>();
-      for (const commit of pushedCommits) {
-        const normalizedSha = commit.sha.toLowerCase();
-        if (
-          payload.pushBeforeSha != null &&
-          normalizedSha === headSha.toLowerCase() &&
-          pushDeltaFiles != null &&
-          !pushDeltaFiles.truncated
-        ) {
-          baselineCommitDiffsBySha.set(normalizedSha, {
-            complete: true,
-            files: pushDeltaFiles.files.map(
-              (filePath) => prFileMetadataByPath.get(filePath) ?? { path: filePath },
-            ),
-          });
-        } else if (!prFiles.truncated && prFileMetadataList.length > 0) {
-          baselineCommitDiffsBySha.set(normalizedSha, {
-            complete: true,
-            files: prFileMetadataList,
-          });
-        }
+      if (
+        payload.pushBeforeSha != null &&
+        pushDeltaFiles != null &&
+        pushedCommits.some((commit) => commit.sha.toLowerCase() === headSha.toLowerCase())
+      ) {
+        baselineCommitDiffsBySha.set(
+          headSha.toLowerCase(),
+          commitDiffMetadataFromCompare(pushDeltaFiles),
+        );
       }
       const sortedChangedFilePaths = [...changedFilePaths].toSorted();
       const fingerprintPayloadForInventory = (threadsForRun: readonly BotFindingThread[]) => ({
@@ -708,36 +710,24 @@ export function createVerificationWorkExecution({
                 ),
               );
               for (const citedSha of citedFixedShas) {
+                if (commitDiffsForValidation.has(citedSha)) continue;
                 const commitIndex = pushedCommits.findIndex(
                   (commit) => commit.sha.toLowerCase() === citedSha,
                 );
                 if (commitIndex < 0) continue;
                 const parentSha = commitIndex > 0 ? pushedCommits[commitIndex - 1]?.sha : baseSha;
-                if (
-                  parentSha == null ||
-                  (payload.pushBeforeSha != null &&
-                    parentSha === payload.pushBeforeSha &&
-                    citedSha === headSha.toLowerCase())
-                ) {
+                if (parentSha == null) {
+                  commitDiffsForValidation.set(citedSha, { complete: false, files: [] });
                   continue;
                 }
                 const compared = await prSurface.listCommitCompareFiles(parentSha, citedSha);
-                if (!compared.truncated) {
-                  commitDiffsForValidation.set(citedSha, {
-                    complete: true,
-                    files: compared.files.map(
-                      (filePath) => prFileMetadataByPath.get(filePath) ?? { path: filePath },
-                    ),
-                  });
-                }
+                commitDiffsForValidation.set(citedSha, commitDiffMetadataFromCompare(compared));
               }
               const validationIssues = validateVerificationVerdicts({
                 payload: runResult.payload,
                 inventory: validationInventoryFor(inventory),
                 pushedShas,
-                ...(commitDiffsForValidation.size > 0
-                  ? { commitDiffsBySha: commitDiffsForValidation }
-                  : {}),
+                commitDiffsBySha: commitDiffsForValidation,
               });
               if (validationIssues.length > 0) {
                 throw new AppError({

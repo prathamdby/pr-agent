@@ -65,7 +65,6 @@ const queueConfig: QueueConfig = makeTestConfig({
 const LEASED_QUEUES = [
   "agent-work-review",
   "agent-work-description",
-  "agent-work-triage",
   "agent-work-verification",
 ] as const;
 
@@ -1321,12 +1320,7 @@ describe.skipIf(!hasDatabase)("lease deferral and policy cutover (integration)",
         `SELECT name, policy FROM pgboss.queue WHERE name = ANY($1) ORDER BY name`,
         [LEASED_QUEUES],
       );
-      expect(after.map((row) => row.policy)).toEqual([
-        "standard",
-        "standard",
-        "standard",
-        "standard",
-      ]);
+      expect(after.map((row) => row.policy)).toEqual(["standard", "standard", "standard"]);
     } finally {
       if (pgbossExisted) {
         for (const [name, policy] of restore) {

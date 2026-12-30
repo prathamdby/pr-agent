@@ -117,15 +117,17 @@ int main(int argc, char **argv) {
     if (abi == 0) errno = ENOSYS;
     return fail("landlock unavailable");
   }
+  if (abi < 3) {
+    errno = ENOTSUP;
+    return fail("landlock abi < 3");
+  }
 
   struct pr_agent_landlock_ruleset_attr attr = {
-      .handled_access_fs = FS_ABI1,
+      .handled_access_fs = FS_ABI1 | FS_REFER | FS_TRUNCATE,
       .handled_access_net = 0,
       .scoped = 0,
   };
   size_t attr_size = sizeof(attr.handled_access_fs);
-  if (abi >= 2) attr.handled_access_fs |= FS_REFER;
-  if (abi >= 3) attr.handled_access_fs |= FS_TRUNCATE;
   if (abi >= 5) attr.handled_access_fs |= FS_IOCTL_DEV;
   if (abi >= 6) {
     attr.scoped = SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL;

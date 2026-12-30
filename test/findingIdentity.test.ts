@@ -1493,7 +1493,7 @@ describe("finding lifecycle view", () => {
     expect(view.rows).toMatchObject([{ id: A, status: "new" }]);
   });
 
-  it("carries an unobserved open summary row across a reviewed run alongside re-observed ones", () => {
+  it("drops an unobserved open summary row after a complete reviewed run", () => {
     const inventory = inventoryOf([], {
       summary: summaryWithRows([
         { id: A, severity: "P1" },
@@ -1506,10 +1506,8 @@ describe("finding lifecycle view", () => {
     );
     expect(view.rows).toMatchObject([
       { id: B, status: "summary_only", severity: "P1", observedThisRun: true },
-      { id: A, status: "summary_only", severity: "P1", observedThisRun: false },
     ]);
     expect(view.rows[0]?.held?.source).toBe("summary");
-    expect(view.rows[1]?.held?.source).toBe("summary");
   });
 
   it("carries every open summary row when no review ran", () => {

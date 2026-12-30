@@ -457,7 +457,8 @@ jobs:
           VERIFIED_TREE: ${{ needs.verify.outputs.verified_tree }}
         run: |
           set -euo pipefail
-          git fetch --prune origin +refs/heads/main:refs/remotes/origin/main +refs/tags/*:refs/tags/*
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" fetch --prune origin +refs/heads/main:refs/remotes/origin/main +refs/tags/*:refs/tags/*
 
           if git rev-parse --verify --quiet "refs/tags/$PLAN_TAG" >/dev/null; then
             VERIFY_ARGS=(--verify-tag "$PLAN_TAG" --main-ref origin/main --output-json)
@@ -524,9 +525,9 @@ jobs:
           node scripts/check-commit-messages.mjs --base HEAD^ --head HEAD
 
           git tag -a "$PLAN_TAG" -m "Release $PLAN_TAG"
-          git push --atomic origin HEAD:refs/heads/main "refs/tags/$PLAN_TAG:refs/tags/$PLAN_TAG"
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" push --atomic origin HEAD:refs/heads/main "refs/tags/$PLAN_TAG:refs/tags/$PLAN_TAG"
 
-          git fetch --tags origin
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" fetch --tags origin
           REMOTE_TAG_SHA="$(git rev-parse "refs/tags/$PLAN_TAG^{commit}")"
           RELEASE_SHA="$(git rev-parse HEAD)"
           test "$REMOTE_TAG_SHA" = "$RELEASE_SHA"

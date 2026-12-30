@@ -17,7 +17,11 @@ import {
   type FindingInventory,
 } from "../review/findingMarker.ts";
 import type { FindingCheck, FindingCheckConclusion } from "../review/findingLifecycle.ts";
-import { reviewSeverityToLedgerSeverity } from "../review/findingLedger.ts";
+import {
+  PostgresFindingLedgerV2,
+  reviewSeverityToLedgerSeverity,
+} from "../review/findingLedger.ts";
+import type { LedgerFindingRecord, TenantScope } from "../security/contracts.ts";
 import type { ReviewCoverage } from "../review/orchestrator/orchestratorTypes.ts";
 import { publishReviewVerdictEvent } from "../review/publish/reviewPublish.ts";
 import { zeroTrustVerdictAuthority } from "../review/verdictAuthority.ts";
@@ -1062,6 +1066,36 @@ export function refreshSummaryCommentVerdictBanner(
   return updated !== body ? updated : null;
 }
 
+function isPositiveTenantId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function resolveVerificationTenantScope(params: {
+  readonly prSurface: PrSurface;
+  readonly installationId?: number;
+  readonly repoId?: number;
+}): TenantScope | null {
+  const surfaceIds: Record<string, unknown> = { ...params.prSurface };
+  const installationId = isPositiveTenantId(params.installationId)
+    ? params.installationId
+    : isPositiveTenantId(surfaceIds.installationId)
+      ? surfaceIds.installationId
+      : undefined;
+  const repoId = isPositiveTenantId(params.repoId)
+    ? params.repoId
+    : isPositiveTenantId(surfaceIds.repoId)
+      ? surfaceIds.repoId
+      : undefined;
+  if (installationId == null || repoId == null) return null;
+  return {
+    installationId,
+    repoId,
+    owner: params.prSurface.owner,
+    repo: params.prSurface.repo,
+    prNumber: params.prSurface.prNumber,
+  };
+}
+
 export type VerificationVerdictRefreshOutcome =
   | { readonly kind: "applied" }
   | { readonly kind: "skipped"; readonly reason: string }
@@ -1083,8 +1117,11 @@ export async function refreshReviewVerdictAfterVerification(params: {
   readonly resolutionDeniedRootCommentIds?: readonly number[];
   readonly holdingThreadMutationLock?: boolean;
   readonly botUserId?: number;
+  readonly installationId?: number;
+  readonly repoId?: number;
 }): Promise<VerificationVerdictRefreshOutcome> {
   const { prSurface, pool, resourceKey, workItemId } = params;
+  const tenantScope = resolveVerificationTenantScope(params);
   let outcome: VerificationVerdictRefreshOutcome = { kind: "applied" };
   const skip = (reason: string) => {
     outcome = { kind: "skipped", reason };
@@ -1160,6 +1197,13 @@ export async function refreshReviewVerdictAfterVerification(params: {
         return;
       }
       const latestReview = await getLatestReviewVerdictState(pool, resourceKey, params.headSha);
+      const decisionScope: TenantScope = tenantScope ?? {
+        installationId: params.installationId ?? 0,
+        repoId: params.repoId ?? 0,
+        owner: prSurface.owner,
+        repo: prSurface.repo,
+        prNumber: prSurface.prNumber,
+      };
       const ledgerFindings = [...inventory.findings.values(), ...inventory.sameIdCopies].flatMap(
         (finding) => {
           if (finding.severity === "unknown") return [];
@@ -1167,13 +1211,7 @@ export async function refreshReviewVerdictAfterVerification(params: {
           return [
             {
               id: finding.id,
-              scope: {
-                installationId: 1,
-                repoId: 1,
-                owner: prSurface.owner,
-                repo: prSurface.repo,
-                prNumber: prSurface.prNumber,
-              },
+              scope: decisionScope,
               fingerprint: `${finding.path}:${finding.line ?? 0}:${finding.id}`,
               path: finding.path,
               line: finding.line ?? 0,
@@ -1188,17 +1226,25 @@ export async function refreshReviewVerdictAfterVerification(params: {
           ];
         },
       );
+      let decisionFindings: readonly LedgerFindingRecord[] = ledgerFindings;
+      if (tenantScope != null) {
+        const ledger = new PostgresFindingLedgerV2(pool);
+        if (params.leaseEpoch != null && ledgerFindings.length > 0) {
+          await ledger.upsertFindings(decisionScope, ledgerFindings, {
+            workItemId,
+            leaseEpoch: params.leaseEpoch,
+          });
+          decisionFindings = await ledger.listFindings(decisionScope);
+        } else {
+          const stored = await ledger.listFindings(decisionScope);
+          decisionFindings = stored.length > 0 ? stored : ledgerFindings;
+        }
+      }
       const authorityDecision = zeroTrustVerdictAuthority.decideStrict({
-        scope: {
-          installationId: 1,
-          repoId: 1,
-          owner: prSurface.owner,
-          repo: prSurface.repo,
-          prNumber: prSurface.prNumber,
-        },
+        scope: decisionScope,
         headSha: params.headSha,
         reviewedHeadSha: latestReview.outcome === "complete_published" ? params.headSha : null,
-        findings: ledgerFindings,
+        findings: decisionFindings,
         coverage: latestReview.outcome === "complete_published" ? "full" : "partial",
         degraded: params.degradation.length > 0,
         degradationReasons: params.degradation,

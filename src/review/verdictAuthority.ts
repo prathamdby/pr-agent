@@ -29,7 +29,7 @@ export interface StrictVerdictInput extends VerdictDecisionInput {
 }
 
 function isFullCoverage(coverage: VerdictCoverageStatus | undefined): boolean {
-  if (coverage === undefined) return true;
+  if (coverage === undefined) return false;
   if (typeof coverage === "string") return coverage === "full";
   return coverage.kind === "full";
 }
@@ -91,20 +91,18 @@ export class ZeroTrustVerdictAuthority implements VerdictAuthority {
       };
     }
 
-    if (input.reviewedHeadSha !== undefined) {
-      const reviewedHeadSha = input.reviewedHeadSha?.trim().toLowerCase() ?? "";
-      if (reviewedHeadSha.length === 0 || reviewedHeadSha !== headSha) {
-        return {
-          verdict: "comment",
-          blockingFindingIds: [],
-          openFindingCount: openCount,
-          reason: "Cannot approve because no full review completed on the exact current head SHA.",
-        };
-      }
+    const reviewedHeadSha = input.reviewedHeadSha?.trim().toLowerCase() ?? "";
+    if (reviewedHeadSha.length === 0 || reviewedHeadSha !== headSha) {
+      return {
+        verdict: "comment",
+        blockingFindingIds: [],
+        openFindingCount: openCount,
+        reason: "Cannot approve because no full review completed on the exact current head SHA.",
+      };
     }
 
     const degradationReasons = input.degradationReasons ?? [];
-    if (input.degraded === true || degradationReasons.length > 0) {
+    if (input.degraded !== false || degradationReasons.length > 0) {
       const suffix = degradationReasons.length > 0 ? `: ${degradationReasons.join(", ")}` : "";
       return {
         verdict: "comment",
@@ -114,7 +112,7 @@ export class ZeroTrustVerdictAuthority implements VerdictAuthority {
       };
     }
 
-    if (input.inventoryComplete === false) {
+    if (input.inventoryComplete !== true) {
       return {
         verdict: "comment",
         blockingFindingIds: [],

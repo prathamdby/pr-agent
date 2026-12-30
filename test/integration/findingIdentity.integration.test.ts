@@ -15,6 +15,7 @@ import { createFakePrSurface, type FakePrSurfaceControls } from "../helpers/fake
 import { reviewVerdict } from "../../src/agentWork/reviewVerdict.ts";
 import { publishVerification } from "../../src/agent/verification/publishVerification.ts";
 import {
+  bindSurfaceBotUserId,
   loadFindingInventory,
   loadFindingInventoryFromThreads,
   type FindingInventory,
@@ -88,7 +89,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
     for (const cleanup of rerunCleanups.splice(0)) await cleanup();
   });
 
-  async function seedReviewPublication(cfg = makeTestConfig()) {
+  async function seedReviewPublication(cfg = makeTestConfig(), botUserId = 999) {
     const workItemId = randomUUID();
     const repo = `r-${workItemId}`;
     const resourceKey = `finding-identity-it/${repo}#1`;
@@ -108,6 +109,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       repo,
       prNumber: 1,
     });
+    bindSurfaceBotUserId(surface, botUserId);
 
     const attempt = (
       client: Pool,
@@ -161,6 +163,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         workItemId,
         prSurface,
         findingInventory,
+        botUserId,
         cachedDiffIndex: extra?.diff ?? cachedDiffForLines("src/a.ts", [10, 11]),
         resolveProgressCommentUrl: async () =>
           `https://github.com/finding-identity-it/${repo}/pull/1#issuecomment-99`,
@@ -512,6 +515,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         prNumber: 1,
         headSha: HEAD_SHA,
         prSurface: surface,
+        botUserId,
         inventory: partial.found,
         resolutionByRootCommentId: partial.threads.byRootCommentId,
         payload: {
@@ -565,6 +569,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         prNumber: 1,
         headSha: HEAD_SHA,
         prSurface: surface,
+        botUserId,
         inventory: restored.found,
         resolutionByRootCommentId: restored.threads.byRootCommentId,
         payload: {
@@ -590,7 +595,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       expect(
         fixedRoot?.comments[0]?.body.split(`kind=fixed id=${silentlyFixed.findingId}`),
       ).toHaveLength(2);
-      const rebuilt = await loadFindingInventory(surface, noPathChanges);
+      const rebuilt = await loadFindingInventory(surface, { ...noPathChanges, botUserId });
       expect(rebuilt.findings.get(silentlyFixed.findingId)).toMatchObject({
         state: "resolved",
         resolution: "fixed",
@@ -1076,7 +1081,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
   it("serializes duplicate cleanup and verification on one PR so no thread gets a second receipt of a kind", async () => {
     const seeded = await seedReviewPublication();
     const { workItemId, resourceKey, surface, controls } = seeded;
-    const botUserId = 4242;
+    const botUserId = 999;
 
     try {
       const { reviewId, ids } = await publishCopies(seeded, lineTenCopies.slice(0, 2));
@@ -1137,6 +1142,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
           prNumber: 1,
           headSha: HEAD_SHA,
           prSurface: surface,
+          botUserId,
           inventory: verificationThreads,
           resolutionByRootCommentId: listed.byRootCommentId,
           payload: {
@@ -1172,7 +1178,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
   it("serializes an objection answer with a concurrent receipt on the same thread", async () => {
     const seeded = await seedReviewPublication();
     const { workItemId, resourceKey, surface, controls } = seeded;
-    const botUserId = 4242;
+    const botUserId = 999;
     const replyAt = "2026-01-02T14:32:47Z";
     const rootAt = "2026-01-01T14:00:00Z";
 
@@ -1261,6 +1267,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
           prNumber: 1,
           headSha: HEAD_SHA,
           prSurface: surface,
+          botUserId,
           inventory: verificationThreads,
           resolutionByRootCommentId: listed.byRootCommentId,
           payload: {
@@ -1305,7 +1312,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
   it("reconciles one objection answer after GitHub accepts it and the journal write does not", async () => {
     const seeded = await seedReviewPublication();
     const { workItemId, resourceKey, surface, controls } = seeded;
-    const botUserId = 4242;
+    const botUserId = 999;
     const replyAt = "2026-01-02T14:32:47Z";
     const rootAt = "2026-01-01T14:00:00Z";
 
@@ -1371,6 +1378,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         prNumber: 1,
         headSha: HEAD_SHA,
         prSurface: surface,
+        botUserId,
         inventory: verificationThreads,
         resolutionByRootCommentId: listed.byRootCommentId,
         payload: {

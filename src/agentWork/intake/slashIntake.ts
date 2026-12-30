@@ -53,6 +53,7 @@ export type SlashCommandInput = {
   readonly installationId: number;
   readonly owner: string;
   readonly repo: string;
+  readonly repoId?: number;
   readonly repositorySizeKb?: number;
   readonly prNumber: number;
   readonly commentId: number;
@@ -66,10 +67,15 @@ export type SlashCommandInput = {
   readonly maintainerAuthorized?: boolean;
 };
 
+export type DismissFindingOutcome =
+  | { readonly kind: "dismissed" }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "unavailable" };
+
 export type DismissFindingHook = (params: {
   readonly input: SlashCommandInput;
   readonly findingId: string;
-}) => Promise<void>;
+}) => Promise<DismissFindingOutcome | void>;
 
 export type AskIntakeInput = {
   readonly webhookEventId: string;
@@ -198,9 +204,6 @@ function slashHelpBody(reviewCadence: Features["reviewCadence"]): string {
     "- `/review` - review the PR for bugs (also runs when a PR opens in `auto`, or in `approval` mode for trusted authors and after maintainer approval for forks)",
     "- `/review force` - cancel any queued or in-progress review and start a new one on the latest commit",
     "- `/cancel` - cancel a queued or in-progress review on this PR",
-    "- `/triage` - fix earlier PR Agent findings on this PR. Post on the conversation for all findings, or reply `/triage` inside one finding thread for that finding only.",
-    "- `/triage preview` - render the would-be unified diff for eligible findings. No commits, no push.",
-    "- `/triage all` - apply the previewed set (one commit per finding). Optional `exclude <thread ids>`. Refused without a matching `/triage preview` on this head.",
     "- `/verify` - verify open findings against the current pull request head",
     "- `/dismiss <finding_id>` - dismiss a finding (maintainers only)",
     "",
@@ -242,6 +245,7 @@ export async function applySlashCommandIntake(
     repo: input.repo,
     prNumber: input.prNumber,
     installationId: input.installationId,
+    ...(input.repoId != null ? { repoId: input.repoId } : {}),
     headSha: DEFERRED_HEAD_SHA,
     repositorySizeKb: input.repositorySizeKb,
   };
@@ -549,7 +553,25 @@ export async function applySlashCommandIntake(
         });
         return events;
       }
-      await dismissFinding({ input, findingId: parsed.findingId });
+      const outcome = (await dismissFinding({ input, findingId: parsed.findingId })) ?? {
+        kind: "dismissed" as const,
+      };
+      if (outcome.kind === "not_found") {
+        await replyAck(`Finding \`${parsed.findingId}\` was not found on this pull request.`);
+        events.push({
+          name: "ignored_slash_dismiss_not_found",
+          fields: { findingId: parsed.findingId, ...correlation },
+        });
+        return events;
+      }
+      if (outcome.kind === "unavailable") {
+        await replyAck("Finding dismissal is not available on this deployment.");
+        events.push({
+          name: "ignored_slash_dismiss_unavailable",
+          fields: { findingId: parsed.findingId, ...correlation },
+        });
+        return events;
+      }
       await replyAck(`Dismissed finding \`${parsed.findingId}\`.`);
       events.push({
         name: "finding_dismissed",

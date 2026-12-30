@@ -33,6 +33,7 @@ async function boot(): Promise<void> {
     model: cfg.models.model,
   });
 
+  let stopBotIdentityCache: (() => void) | undefined;
   const handle =
     cfg.runtime.role === "worker"
       ? await (async () => {
@@ -40,7 +41,7 @@ async function boot(): Promise<void> {
             { getAppBotIdentity },
             { startAgentWorker },
             { createPgPool },
-            { writeCachedBotIdentity },
+            { populateBotIdentityCacheWithRetry, writeCachedBotIdentity },
           ] = await Promise.all([
             import("./github/appAuth.ts"),
             import("./worker.ts"),
@@ -48,22 +49,29 @@ async function boot(): Promise<void> {
             import("./db/leaseFence.ts"),
           ]);
           const workerHandle = await startAgentWorker(cfg);
-          void (async () => {
-            try {
-              const identity = await getAppBotIdentity(cfg);
+          const cacheAbort = new AbortController();
+          stopBotIdentityCache = () => {
+            cacheAbort.abort();
+          };
+          void populateBotIdentityCacheWithRetry({
+            readIdentity: () => getAppBotIdentity(cfg),
+            writeIdentity: async (identity) => {
               const cachePool = createPgPool(cfg, 1);
               try {
                 await writeCachedBotIdentity(cachePool, cfg.github.appId, identity);
               } finally {
                 await cachePool.end().catch(() => undefined);
               }
-            } catch (error: unknown) {
+            },
+            signal: cacheAbort.signal,
+            onFailure: (error: unknown, attempt: number) => {
               logWarn("bot_identity_cache_write_failed", {
                 githubAppId: cfg.github.appId,
+                attempt,
                 message: sanitizeErrorForTelemetry(error).message,
               });
-            }
-          })();
+            },
+          });
           return workerHandle;
         })()
       : await (async () => {
@@ -75,6 +83,7 @@ async function boot(): Promise<void> {
   const shutdown = (signal: NodeJS.Signals) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopBotIdentityCache?.();
     logInfo("shutdown", { signal, role: cfg.runtime.role });
     void handle
       .close()

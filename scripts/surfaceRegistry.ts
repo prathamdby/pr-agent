@@ -89,6 +89,7 @@ import {
   ROLE_VALUES,
   VERIFICATION_FEATURE_MODES,
   VERIFICATION_QUEUE,
+  WORKER_HEALTH_DEFAULT_HOST,
 } from "../src/settings/index.ts";
 
 export type EnvKey = (typeof ENV)[keyof typeof ENV];
@@ -758,6 +759,13 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     allowedValues: GIT_SANDBOX_MODES,
     notes: "controls OS-level sandboxing for local git subprocesses (`auto`, `strict`, or `off`).",
   },
+  WORKER_HEALTH_HOST: {
+    label: "Worker health bind host",
+    docSection: "tuning",
+    defaultSpec: { kind: "value", value: WORKER_HEALTH_DEFAULT_HOST },
+    notes:
+      "bind address for the worker `/ready` and `/health` listener (default `127.0.0.1`; set `0.0.0.0` only behind a private dev proxy).",
+  },
 };
 
 export const EXTERNAL_ENV_SURFACES: Readonly<Record<ExternalEnvKey, ExternalEnvSurfaceSpec>> = {
@@ -795,12 +803,12 @@ export const FEATURE_SURFACES: Readonly<Record<FeatureEnvKey, FeatureSurfaceSpec
   FEATURE_DESCRIBE: {
     spendsTokens: "yes",
     summary:
-      "Pull request description. `auto` runs when a pull request opens. `/describe` runs it again on demand.",
+      "Pull request description. `auto` runs when a pull request opens for a trusted author. `/describe` runs it again on demand.",
   },
   FEATURE_VERIFICATION: {
     spendsTokens: "yes",
     summary:
-      "Re-checks open or unreceipted findings on a push, on any non-self inline review-thread reply (human or bot), on `pull_request_review_thread` resolve/unresolve, or on `/verify`. Triggers coalesce into one queued run (rate-capped per PR window). A trigger during a running verification queues one follow-up. Externally resolved threads without a PR Agent receipt stay in the inventory and are verified against code. Refreshes standing review, check run, commit status, and summary banner together. `off` cancels work already queued when the worker picks it up.",
+      "Re-checks open or unreceipted findings on a push from a trusted author, on any non-self inline review-thread reply (human or bot), on `pull_request_review_thread` resolve/unresolve, or on `/verify`. Triggers coalesce into one queued run (rate-capped per PR window). A trigger during a running verification queues one follow-up. Externally resolved threads without a PR Agent receipt stay in the inventory and are verified against code. Refreshes standing review, check run, commit status, and summary banner together. `off` cancels work already queued when the worker picks it up.",
   },
   FEATURE_ASK: {
     spendsTokens: "yes",
@@ -903,6 +911,7 @@ export const CONFIGURATION_TUNING_ORDER: readonly EnvKey[] = [
   ENV.POSTHOG_CAPTURE_AI_CONTENT,
   ENV.STRICT_ROLE_SECRETS,
   ENV.GIT_SANDBOX_MODE,
+  ENV.WORKER_HEALTH_HOST,
 ];
 
 export const EXTERNAL_ENV_ORDER: readonly ExternalEnvKey[] = [
@@ -1023,7 +1032,7 @@ export const ENV_EXAMPLE_SECTIONS: readonly EnvExampleSection[] = [
   },
   {
     heading: "Security & sandboxing",
-    keys: [ENV.STRICT_ROLE_SECRETS, ENV.GIT_SANDBOX_MODE],
+    keys: [ENV.STRICT_ROLE_SECRETS, ENV.GIT_SANDBOX_MODE, ENV.WORKER_HEALTH_HOST],
   },
   {
     heading: "PostHog (optional analytics)",
