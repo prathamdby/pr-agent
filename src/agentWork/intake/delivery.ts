@@ -56,7 +56,6 @@ import {
   enqueueAck,
   enqueueLeasedWorkItem,
   fetchActiveVerificationWorkItem,
-  findAwaitingForHead,
   insertAwaitingApproval,
   jobCorrelation,
   loadAwaitingApproval,
@@ -605,7 +604,7 @@ async function applyPullRequest(
       reviewAdmission =
         authorTrust === "trusted"
           ? { kind: "review" }
-          : { kind: "await", workflowStartAdmits: authorTrust === "awaiting_approval" };
+          : { kind: "await", workflowStartAdmits: false };
     }
     if (features.describe === "auto" && authorTrust === "trusted") kinds.push("description");
   } else if (action === "synchronize") {
@@ -783,78 +782,60 @@ async function applyReviewApproved(
   signal: ReviewApprovalSignal,
 ): Promise<DeferredIntakeEvent[]> {
   const client = tx.client;
-  const targets =
-    signal.kind === "pull_request_review"
-      ? [signal.ref]
-      : [
-          ...(await findAwaitingForHead(client, signal.owner, signal.repo, signal.headSha)).map(
-            (r) => ({
-              owner: r.owner,
-              repo: r.repo,
-              prNumber: r.pr_number,
-              headSha: r.head_sha,
-              installationId: signal.installationId,
-            }),
-          ),
-          ...signal.prNumbers.map((prNumber) => ({ ...signal, prNumber })),
-        ];
-  const refs = new Map(targets.map((r) => [prResourceKey(r.owner, r.repo, r.prNumber), r]));
-  const admitted: PrRef[] = [];
-  const workflowRefused: string[] = [];
-  for (const [resourceKey, ref] of [...refs.entries()].toSorted(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  )) {
-    await tx.withReviewIntake(resourceKey, async (lifecycle) => {
-      if (lifecycle && lifecycle.state !== "open") return;
-      const awaiting = await loadAwaitingApproval(
-        client,
-        resourceKey,
-        signal.kind === "workflow_run" ? signal.headSha : undefined,
-      );
-      if (!awaiting) return;
-      if (signal.kind === "workflow_run" && !awaiting.workflow_start_admits)
-        workflowRefused.push(resourceKey);
-      else admitted.push(ref);
-    });
+  if (signal.kind === "workflow_run") {
+    const event = await tx.insert(IGNORED_REVIEW_APPROVAL_MAINTAINER_REQUIRED);
+    if (event.duplicate) return [];
+    const correlation = jobCorrelation(event.id, tx.headers);
+    return [
+      {
+        name: "review_approval_signal_refused",
+        fields: { signal: "workflow_run", reason: "workflow_start_disabled", ...correlation },
+      },
+      {
+        name: IGNORED_REVIEW_APPROVAL_MAINTAINER_REQUIRED,
+        fields: { signal: "workflow_run", ...correlation },
+      },
+    ];
   }
-  const decision =
-    admitted.length > 0
-      ? REVIEW_APPROVED
-      : workflowRefused.length > 0
-        ? IGNORED_REVIEW_APPROVAL_MAINTAINER_REQUIRED
-        : IGNORED_REVIEW_APPROVAL_NOT_AWAITING;
+  const ref = signal.ref;
+  const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
+  const admitted = await tx.withReviewIntake(resourceKey, async (lifecycle) => {
+    if (lifecycle && lifecycle.state !== "open") return false;
+    const awaiting = await loadAwaitingApproval(client, resourceKey, ref.headSha);
+    return awaiting !== null;
+  });
+  const decision = admitted ? REVIEW_APPROVED : IGNORED_REVIEW_APPROVAL_NOT_AWAITING;
   const event = await tx.insert(decision);
   if (event.duplicate) return [];
   const correlation = jobCorrelation(event.id, tx.headers);
-  const events: DeferredIntakeEvent[] = workflowRefused.map((resourceKey) => ({
-    name: "review_approval_signal_refused",
-    fields: { resourceKey, signal: "workflow_run", reason: "maintainer_required", ...correlation },
-  }));
-  for (const ref of admitted) {
-    const resourceKey = prResourceKey(ref.owner, ref.repo, ref.prNumber);
-    if (
-      !(await approveAwaiting(
-        client,
-        resourceKey,
-        signal.kind,
-        signal.kind === "workflow_run" ? signal.headSha : undefined,
-      ))
-    ) {
-      throw new Error("Locked awaiting approval changed during delivery");
-    }
-    const deferredRef = { ...ref, headSha: DEFERRED_HEAD_SHA };
-    events.push(
-      ...(await dispatchAutoWork(boss, tx, "review", deferredRef, resourceKey, correlation, () =>
-        createReviewWorkItem(client, {
-          webhookEventId: event.id,
-          ref: deferredRef,
-          source: "auto",
-          ackTargets: [{ kind: "pr", prNumber: ref.prNumber }],
-        }),
-      )),
-    );
+  if (!admitted) {
+    return [
+      { name: decision, fields: { signal: signal.kind, headSha: ref.headSha, ...correlation } },
+    ];
   }
-  events.push({ name: decision, fields: { signal: signal.kind, ...correlation } });
+  if (!(await approveAwaiting(client, resourceKey, "pull_request_review", ref.headSha))) {
+    throw new Error("Locked awaiting approval changed during delivery");
+  }
+  const deferredRef = { ...ref, headSha: DEFERRED_HEAD_SHA };
+  const events: DeferredIntakeEvent[] = await dispatchAutoWork(
+    boss,
+    tx,
+    "review",
+    deferredRef,
+    resourceKey,
+    correlation,
+    () =>
+      createReviewWorkItem(client, {
+        webhookEventId: event.id,
+        ref: deferredRef,
+        source: "auto",
+        ackTargets: [{ kind: "pr", prNumber: ref.prNumber }],
+      }),
+  );
+  events.push({
+    name: decision,
+    fields: { signal: signal.kind, headSha: ref.headSha, ...correlation },
+  });
   return events;
 }
 

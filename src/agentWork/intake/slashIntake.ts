@@ -4,6 +4,7 @@ import {
   ASK_QUESTION_TOO_LONG_HINT,
   isReviewForceCommand,
   parseAskQuestion,
+  parseDismissCommand,
 } from "../../commands/parseCommand.ts";
 import { redactOutboundSecrets } from "../../security/redact.ts";
 import {
@@ -62,7 +63,13 @@ export type SlashCommandInput = {
   readonly replyTarget: ReplyTarget;
   readonly codeAnchor?: CodeAnchor;
   readonly botLogin?: string;
+  readonly maintainerAuthorized?: boolean;
 };
+
+export type DismissFindingHook = (params: {
+  readonly input: SlashCommandInput;
+  readonly findingId: string;
+}) => Promise<void>;
 
 export type AskIntakeInput = {
   readonly webhookEventId: string;
@@ -195,6 +202,7 @@ function slashHelpBody(reviewCadence: Features["reviewCadence"]): string {
     "- `/triage preview` - render the would-be unified diff for eligible findings. No commits, no push.",
     "- `/triage all` - apply the previewed set (one commit per finding). Optional `exclude <thread ids>`. Refused without a matching `/triage preview` on this head.",
     "- `/verify` - verify open findings against the current pull request head",
+    "- `/dismiss <finding_id>` - dismiss a finding (maintainers only)",
     "",
     "Notes:",
     `- ${cadenceNote}`,
@@ -211,6 +219,7 @@ export async function applySlashCommandIntake(
   input: SlashCommandInput,
   features: Features,
   askQuota: AskQuotaConfig = defaultAskQuotaConfig(),
+  dismissFinding?: DismissFindingHook,
 ): Promise<DeferredIntakeEvent[]> {
   const client = tx.client;
   const events: DeferredIntakeEvent[] = [];
@@ -513,6 +522,38 @@ export async function applySlashCommandIntake(
           resourceKey,
           ...correlation,
         },
+      });
+      return events;
+    }
+
+    case "dismiss": {
+      const parsed = parseDismissCommand(input.body);
+      if (parsed.kind !== "ok") {
+        await replyAck("Usage: `/dismiss <finding_id>`.");
+        events.push({
+          name: "ignored_slash_dismiss_missing_finding_id",
+          fields: { resourceKey, ...correlation },
+        });
+        return events;
+      }
+      if (input.maintainerAuthorized !== true) {
+        await replyAck("Only maintainers can dismiss findings.");
+        events.push({ name: "ignored_unauthorized_slash", fields: { command, ...correlation } });
+        return events;
+      }
+      if (dismissFinding === undefined) {
+        await replyAck("Finding dismissal is not available on this deployment.");
+        events.push({
+          name: "ignored_slash_dismiss_unavailable",
+          fields: { findingId: parsed.findingId, ...correlation },
+        });
+        return events;
+      }
+      await dismissFinding({ input, findingId: parsed.findingId });
+      await replyAck(`Dismissed finding \`${parsed.findingId}\`.`);
+      events.push({
+        name: "finding_dismissed",
+        fields: { findingId: parsed.findingId, ...correlation },
       });
       return events;
     }

@@ -5,6 +5,9 @@ import { WebhookParseError, parseGithubPayload } from "../src/webhook/parseGithu
 import { prNumbersForCiHead } from "../src/webhook/payloads.ts";
 import { codeAnchorFromReviewComment } from "../src/webhook/payloads.ts";
 
+const SHA = "a".repeat(40);
+const CI_SHA = "abc123".padEnd(40, "0");
+
 describe("WebhookParseError", () => {
   it("preserves eventName and valibotError through AppError", () => {
     const valibotErr = new v.ValiError([
@@ -37,14 +40,14 @@ describe("parseGithubPayload", () => {
       action: "opened",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
     };
     const p = parseGithubPayload("pull_request", raw);
     expect(p.name).toBe("pull_request");
     if (p.name !== "pull_request") throw new Error("expected pull_request payload");
     expect(p.data.installation.id).toBe(42);
     expect(p.data.repository.size).toBe(1234);
-    expect(p.data.pull_request.head.sha).toBe("abc");
+    expect(p.data.pull_request.head.sha).toBe(SHA);
     expect(p.data.pull_request.merged).toBe(false);
     expect(p.data.before).toBeUndefined();
   });
@@ -62,7 +65,7 @@ describe("parseGithubPayload", () => {
         pull_request: {
           number: 3,
           author_association: association,
-          head: { sha: "abc", repo: headRepo },
+          head: { sha: SHA, repo: headRepo },
           base: { repo: baseRepo },
         },
       }),
@@ -85,7 +88,7 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: {
         number: 3,
-        head: { sha: "abc" },
+        head: { sha: SHA },
         merged: true,
         state: "closed",
         updated_at: "2026-10-01T00:00:01Z",
@@ -105,7 +108,7 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: {
         number: 3,
-        head: { sha: "abc" },
+        head: { sha: SHA },
         state: "closed",
         updated_at: "2026-10-01T00:00:01Z",
       },
@@ -131,7 +134,7 @@ describe("parseGithubPayload", () => {
         action: metadata.action,
         installation: { id: 42 },
         repository: { owner: { login: "o" }, name: "r" },
-        pull_request: { number: 3, head: { sha: "abc" }, ...metadata },
+        pull_request: { number: 3, head: { sha: SHA }, ...metadata },
       }),
     ).toThrow(WebhookParseError);
   });
@@ -143,7 +146,7 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "o" }, name: "r" },
       pull_request: {
         number: 3,
-        head: { sha: "abc" },
+        head: { sha: SHA },
         state: "open",
         updated_at: "2026-10-01T00:00:02Z",
       },
@@ -159,7 +162,7 @@ describe("parseGithubPayload", () => {
       action: "closed",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
-      pull_request: { number: 3, head: { sha: "abc" }, merged: null },
+      pull_request: { number: 3, head: { sha: SHA }, merged: null },
     };
     expect(() => parseGithubPayload("pull_request", raw)).toThrow(WebhookParseError);
   });
@@ -170,7 +173,7 @@ describe("parseGithubPayload", () => {
       before: "d".repeat(40),
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
     };
     const p = parseGithubPayload("pull_request", raw);
     expect(p.name).toBe("pull_request");
@@ -208,7 +211,7 @@ describe("parseGithubPayload", () => {
         head: {
           label: "o:feature",
           ref: "feature",
-          sha: "abc",
+          sha: SHA,
           user: { login: "o", id: 11 },
           repo: { name: "r", full_name: "o/r" },
         },
@@ -222,7 +225,7 @@ describe("parseGithubPayload", () => {
     expect(p.name).toBe("pull_request");
     if (p.name !== "pull_request") throw new Error("expected pull_request payload");
     expect(p.data.repository.owner.login).toBe("o");
-    expect(p.data.pull_request.head.sha).toBe("abc");
+    expect(p.data.pull_request.head.sha).toBe(SHA);
   });
 
   it("parses real-shaped issue_comment payloads with extra GitHub fields", () => {
@@ -294,7 +297,7 @@ describe("parseGithubPayload", () => {
         id: 12,
         node_id: "PR_kwDO",
         number: 3,
-        head: { sha: "abc" },
+        head: { sha: SHA },
       },
       comment: {
         url: "https://api.github.com/repos/o/r/pulls/comments/100",
@@ -417,30 +420,30 @@ describe("parseGithubPayload", () => {
       action: "opened",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
     };
     expect(() =>
       parseGithubPayload("pull_request", {
         ...base,
-        pull_request: { number: 1.5, head: { sha: "abc" } },
+        pull_request: { number: 1.5, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
       parseGithubPayload("pull_request", {
         ...base,
-        pull_request: { number: 0, head: { sha: "abc" } },
+        pull_request: { number: 0, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
       parseGithubPayload("pull_request", {
         ...base,
-        pull_request: { number: -1, head: { sha: "abc" } },
+        pull_request: { number: -1, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
       parseGithubPayload("pull_request", {
         ...base,
-        pull_request: { number: 2_147_483_648, head: { sha: "abc" } },
+        pull_request: { number: 2_147_483_648, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
@@ -614,10 +617,10 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "acme" }, name: "pr-agent" },
       workflow_run: {
         id: 55,
-        head_sha: "abc123",
+        head_sha: CI_SHA,
         status: "completed",
         conclusion: "failure",
-        pull_requests: [{ number: 12, head: { sha: "abc123" } }],
+        pull_requests: [{ number: 12, head: { sha: CI_SHA } }],
       },
     };
     expect(() =>
@@ -689,10 +692,10 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "acme" }, name: "pr-agent" },
       check_suite: {
         id: 55,
-        head_sha: "abc123",
+        head_sha: CI_SHA,
         status: "completed",
         conclusion: "success",
-        pull_requests: [{ number: 12, head: { sha: "abc123" } }],
+        pull_requests: [{ number: 12, head: { sha: CI_SHA } }],
       },
     };
     expect(() =>
@@ -728,10 +731,10 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "acme" }, name: "pr-agent" },
       workflow_run: {
         id: 55,
-        head_sha: "abc123",
+        head_sha: CI_SHA,
         status: "completed",
         conclusion: "failure",
-        pull_requests: [{ number: 12, head: { sha: "abc123" } }],
+        pull_requests: [{ number: 12, head: { sha: CI_SHA } }],
       },
     };
     expect(() =>
@@ -739,7 +742,7 @@ describe("parseGithubPayload", () => {
         ...workflowBase,
         workflow_run: {
           ...workflowBase.workflow_run,
-          pull_requests: [{ number: 2_147_483_648, head: { sha: "abc123" } }],
+          pull_requests: [{ number: 2_147_483_648, head: { sha: CI_SHA } }],
         },
       }),
     ).toThrow(WebhookParseError);
@@ -759,10 +762,10 @@ describe("parseGithubPayload", () => {
         repository: { owner: { login: "acme" }, name: "pr-agent" },
         check_suite: {
           id: 55,
-          head_sha: "abc123",
+          head_sha: CI_SHA,
           status: "completed",
           conclusion: "success",
-          pull_requests: [{ number: 2_147_483_648, head: { sha: "abc123" } }],
+          pull_requests: [{ number: 2_147_483_648, head: { sha: CI_SHA } }],
         },
       }),
     ).toThrow(WebhookParseError);
@@ -771,10 +774,10 @@ describe("parseGithubPayload", () => {
   it("accepts max-boundary valid identifiers", () => {
     const pullRequest = parseGithubPayload("pull_request", {
       action: "opened",
-      before: "a".repeat(64),
+      before: "a".repeat(40),
       installation: { id: Number.MAX_SAFE_INTEGER },
       repository: { owner: { login: "o".repeat(39) }, name: "r".repeat(100), size: 1234 },
-      pull_request: { number: 2_147_483_647, head: { sha: "a".repeat(64) } },
+      pull_request: { number: 2_147_483_647, head: { sha: "a".repeat(40) } },
     });
     expect(pullRequest.name).toBe("pull_request");
 
@@ -797,10 +800,10 @@ describe("parseGithubPayload", () => {
       repository: { owner: { login: "o".repeat(39) }, name: "r".repeat(100) },
       workflow_run: {
         id: Number.MAX_SAFE_INTEGER,
-        head_sha: "a".repeat(64),
+        head_sha: "a".repeat(40),
         status: "completed",
         conclusion: "failure",
-        pull_requests: [{ number: 2_147_483_647, head: { sha: "a".repeat(64) } }],
+        pull_requests: [{ number: 2_147_483_647, head: { sha: "a".repeat(40) } }],
       },
     });
     expect(workflowRun.name).toBe("workflow_run");
@@ -810,7 +813,7 @@ describe("parseGithubPayload", () => {
         action: "opened",
         installation: { id: 42 },
         repository: { owner: { login: "o" }, name: "r" },
-        pull_request: { number: 2_147_483_648, head: { sha: "abc" } },
+        pull_request: { number: 2_147_483_648, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
@@ -818,7 +821,7 @@ describe("parseGithubPayload", () => {
         action: "opened",
         installation: { id: 42 },
         repository: { owner: { login: "o".repeat(40) }, name: "r" },
-        pull_request: { number: 3, head: { sha: "abc" } },
+        pull_request: { number: 3, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
@@ -826,7 +829,7 @@ describe("parseGithubPayload", () => {
         action: "opened",
         installation: { id: 42 },
         repository: { owner: { login: "o" }, name: "r".repeat(101) },
-        pull_request: { number: 3, head: { sha: "abc" } },
+        pull_request: { number: 3, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
@@ -844,7 +847,7 @@ describe("parseGithubPayload", () => {
       action: "opened",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r", size: 1234 },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
     };
     expect(() =>
       parseGithubPayload("pull_request", {
@@ -855,19 +858,19 @@ describe("parseGithubPayload", () => {
     expect(() =>
       parseGithubPayload("pull_request", {
         ...pullRequestBase,
-        pull_request: { number: Number.NaN, head: { sha: "abc" } },
+        pull_request: { number: Number.NaN, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
       parseGithubPayload("pull_request", {
         ...pullRequestBase,
-        pull_request: { number: Number.POSITIVE_INFINITY, head: { sha: "abc" } },
+        pull_request: { number: Number.POSITIVE_INFINITY, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
       parseGithubPayload("pull_request", {
         ...pullRequestBase,
-        pull_request: { number: "3", head: { sha: "abc" } },
+        pull_request: { number: "3", head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
@@ -956,10 +959,10 @@ describe("parseGithubPayload", () => {
       },
       workflow_run: {
         id: 55,
-        head_sha: "abc123",
+        head_sha: CI_SHA,
         status: "completed",
         conclusion: "failure",
-        pull_requests: [{ number: 12, head: { sha: "abc123" } }],
+        pull_requests: [{ number: 12, head: { sha: CI_SHA } }],
       },
     });
     expect(parsed.name).toBe("workflow_run");
@@ -967,7 +970,7 @@ describe("parseGithubPayload", () => {
       throw new Error("expected workflow_run payload");
     }
     expect(parsed.data.installation.id).toBe(9);
-    expect(parsed.data.workflow_run.head_sha).toBe("abc123");
+    expect(parsed.data.workflow_run.head_sha).toBe(CI_SHA);
     expect(parsed.data.workflow_run.pull_requests).toHaveLength(1);
   });
 
@@ -989,7 +992,7 @@ describe("parseGithubPayload", () => {
         workflow_run: {
           id: 55,
           event,
-          head_sha: "abc",
+          head_sha: SHA,
           status: "in_progress",
           conclusion: null,
           pull_requests: [],
@@ -1008,7 +1011,7 @@ describe("parseGithubPayload", () => {
         workflow_run: {
           id: 55,
           event: "pull_request",
-          head_sha: "abc",
+          head_sha: SHA,
           status: "completed",
           conclusion: "failure",
           pull_requests: [],
@@ -1027,10 +1030,10 @@ describe("parseGithubPayload", () => {
       },
       check_suite: {
         id: 55,
-        head_sha: "abc123",
+        head_sha: CI_SHA,
         status: "completed",
         conclusion: "success",
-        pull_requests: [{ number: 12, head: { sha: "abc123" } }],
+        pull_requests: [{ number: 12, head: { sha: CI_SHA } }],
       },
     });
     expect(parsed.name).toBe("check_suite");
@@ -1038,7 +1041,7 @@ describe("parseGithubPayload", () => {
       throw new Error("expected check_suite payload");
     }
     expect(parsed.data.installation.id).toBe(9);
-    expect(parsed.data.check_suite.head_sha).toBe("abc123");
+    expect(parsed.data.check_suite.head_sha).toBe(CI_SHA);
     expect(parsed.data.check_suite.pull_requests).toHaveLength(1);
   });
 
@@ -1057,14 +1060,14 @@ describe("parseGithubPayload", () => {
       repository: { name: "pr-agent", owner: { login: "acme" } },
       check_run: {
         id: 77,
-        head_sha: "abc123",
+        head_sha: CI_SHA,
         status: "completed",
         conclusion: "failure",
         name: "build",
         html_url: "https://github.com/acme/pr-agent/runs/77",
         external_id: "job-1",
         app: { id: 15368 },
-        pull_requests: [{ number: 12, head: { sha: "abc123" } }],
+        pull_requests: [{ number: 12, head: { sha: CI_SHA } }],
         output: { title: "secret", summary: "do not store", text: "logs" },
       },
     };
@@ -1074,7 +1077,7 @@ describe("parseGithubPayload", () => {
       throw new Error("expected check_run payload");
     }
     expect(completed.data.check_run.id).toBe(77);
-    expect(completed.data.check_run.head_sha).toBe("abc123");
+    expect(completed.data.check_run.head_sha).toBe(CI_SHA);
     expect(completed.data.check_run.app?.id).toBe(15368);
     expect(completed.data.check_run).not.toHaveProperty("output");
 
@@ -1092,7 +1095,7 @@ describe("parseGithubPayload", () => {
 
   it("parses status events without an action", () => {
     const parsed = parseGithubPayload("status", {
-      sha: "abc123",
+      sha: CI_SHA,
       state: "failure",
       context: "Vercel",
       description: "Deployment failed",
@@ -1106,7 +1109,7 @@ describe("parseGithubPayload", () => {
     if (parsed.name !== "status") {
       throw new Error("expected status payload");
     }
-    expect(parsed.data.sha).toBe("abc123");
+    expect(parsed.data.sha).toBe(CI_SHA);
     expect(parsed.data.context).toBe("Vercel");
     expect(parsed.data.state).toBe("failure");
   });
@@ -1128,7 +1131,7 @@ describe("parseGithubPayload", () => {
       action: "submitted",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r" },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
       review: {
         id: 99,
         state: "approved",
@@ -1148,7 +1151,7 @@ describe("parseGithubPayload", () => {
       action: "submitted",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r" },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
       review: {
         id: 99,
         state: "APPROVED",
@@ -1164,7 +1167,7 @@ describe("parseGithubPayload", () => {
       action: "submitted",
       installation: { id: 42 },
       repository: { owner: { login: "o" }, name: "r" },
-      pull_request: { number: 3, head: { sha: "abc" } },
+      pull_request: { number: 3, head: { sha: SHA } },
     };
     for (const state of ["changes_requested", "commented", "dismissed"]) {
       const p = parseGithubPayload("pull_request_review", {

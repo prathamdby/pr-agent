@@ -1,6 +1,7 @@
 import {
   type Config,
   IGNORED_BOT_SLASH_COMMAND,
+  IGNORED_REVIEW_APPROVAL_MAINTAINER_REQUIRED,
   IGNORED_REVIEW_APPROVAL_NOT_ENABLED,
   IGNORED_UNAUTHORIZED_SLASH,
   OWN_COMMIT_STATUS_CONTEXT,
@@ -108,21 +109,7 @@ export function toIntakeCommand(
     }
     case "workflow_run_started":
       if (cfg.features.review !== "approval") return ignored(IGNORED_REVIEW_APPROVAL_NOT_ENABLED);
-      return {
-        kind: "review_approved",
-        headers,
-        signal: {
-          kind: "workflow_run",
-          installationId: event.data.installation.id,
-          owner: event.data.repository.owner.login,
-          repo: event.data.repository.name,
-          headSha: event.data.workflow_run.head_sha,
-          prNumbers: prNumbersForCiHead(
-            event.data.workflow_run.head_sha,
-            event.data.workflow_run.pull_requests,
-          ),
-        },
-      };
+      return ignored(IGNORED_REVIEW_APPROVAL_MAINTAINER_REQUIRED);
     case "pull_request_review": {
       if (cfg.features.review !== "approval") return ignored(IGNORED_REVIEW_APPROVAL_NOT_ENABLED);
       const { review, repository, pull_request: pr, installation } = event.data;
@@ -181,6 +168,18 @@ export function toIntakeCommand(
       if (!slash && !commentMentionsBot(body, gate.login))
         return ignored("ignored_no_slash_command");
       const command = slash ?? "ask";
+      let maintainerAuthorized = false;
+      if (command === "dismiss") {
+        if (
+          !isSlashAssociationAllowed(
+            cfg.associations.maintainerDecision,
+            comment.author_association,
+          )
+        ) {
+          return ignored(IGNORED_UNAUTHORIZED_SLASH);
+        }
+        maintainerAuthorized = true;
+      }
       const fields: Pick<SlashCommandInput, "prNumber" | "replyTarget" | "codeAnchor"> =
         event.name === "issue_comment"
           ? {
@@ -211,6 +210,7 @@ export function toIntakeCommand(
           body,
           command,
           ...(command === "ask" ? { botLogin: gate.login } : {}),
+          ...(maintainerAuthorized ? { maintainerAuthorized: true } : {}),
         },
       };
     }

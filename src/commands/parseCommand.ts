@@ -9,6 +9,8 @@ export const ASK_QUESTION_TOO_LONG_HINT = askQuestionTooLongHint();
 const SLASH_COMMAND_RE = /^\/([a-z0-9-]+)(?:\s|$)/;
 const REVIEW_FORCE_RE = /^\/review\s+force(?:\s|$)/;
 const ASK_COMMAND_RE = /^\/ask(?:\s+(.*))?$/;
+const DISMISS_COMMAND_RE = /^\/dismiss(?:\s+(.*))?$/;
+const FINDING_ID_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 export type AskQuestionParseResult =
   | { readonly kind: "ok"; readonly question: string }
@@ -16,18 +18,93 @@ export type AskQuestionParseResult =
   | { readonly kind: "missing" }
   | { readonly kind: "too_long" };
 
+export type DismissCommandParseResult =
+  | { readonly kind: "ok"; readonly findingId: string }
+  | { readonly kind: "not_dismiss" }
+  | { readonly kind: "missing_finding_id" };
+
 export type ReviewAuthorTrust = "trusted" | "awaiting_maintainer_approval" | "awaiting_approval";
+
+function blankPreservingNewlines(segment: string): string {
+  return segment.replace(/[^\n]/g, " ");
+}
+
+function stripFencedCodeBlocks(body: string): string {
+  const lines = body.split("\n");
+  const stripped: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLength = 0;
+  for (const line of lines) {
+    if (fenceChar === null) {
+      const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (open === null) {
+        stripped.push(line);
+        continue;
+      }
+      const marker = open[1] ?? "";
+      fenceChar = marker.startsWith("`") ? "`" : "~";
+      fenceLength = marker.length;
+      stripped.push(blankPreservingNewlines(line));
+      continue;
+    }
+    const candidate = line.replace(/^ {0,3}/, "").trimEnd();
+    if (candidate.length >= fenceLength && candidate === fenceChar.repeat(candidate.length)) {
+      fenceChar = null;
+      fenceLength = 0;
+    }
+    stripped.push(blankPreservingNewlines(line));
+  }
+  return stripped.join("\n");
+}
+
+export function stripMarkdownForCommands(body: string): string {
+  let text = body.replace(/<!--[\s\S]*?-->/g, blankPreservingNewlines);
+  text = text
+    .split("\n")
+    .map((line) => (/^\s*>/.test(line) ? blankPreservingNewlines(line) : line))
+    .join("\n");
+  text = stripFencedCodeBlocks(text);
+  return text.replace(/(`+)([\s\S]*?)\1/g, blankPreservingNewlines);
+}
+
+function firstActiveLine(body: string): {
+  readonly maskedLine: string;
+  readonly originalLine: string;
+} | null {
+  const masked = stripMarkdownForCommands(body);
+  const match = /^.*\S.*$/m.exec(masked);
+  if (match === null) return null;
+  const lineIndex = masked.slice(0, match.index).split("\n").length - 1;
+  return {
+    maskedLine: match[0],
+    originalLine: body.split("\n")[lineIndex] ?? "",
+  };
+}
 
 export function firstNonEmptyLine(text: string): string {
   return text.match(/^.*\S.*$/m)?.[0] ?? "";
 }
 
 export function parseSlashCommand(body: string): string | null {
-  return firstNonEmptyLine(body).match(SLASH_COMMAND_RE)?.[1] ?? null;
+  const active = firstActiveLine(body);
+  return active?.maskedLine.match(SLASH_COMMAND_RE)?.[1] ?? null;
 }
 
 export function isReviewForceCommand(body: string): boolean {
-  return REVIEW_FORCE_RE.test(firstNonEmptyLine(body));
+  const active = firstActiveLine(body);
+  return active !== null && REVIEW_FORCE_RE.test(active.maskedLine);
+}
+
+export function parseDismissCommand(body: string): DismissCommandParseResult {
+  const active = firstActiveLine(body);
+  if (active === null) return { kind: "not_dismiss" };
+  const match = active.maskedLine.match(DISMISS_COMMAND_RE);
+  if (match === null) return { kind: "not_dismiss" };
+  const findingId = (match[1] ?? "").trim();
+  if (findingId.length === 0 || !FINDING_ID_TOKEN_RE.test(findingId)) {
+    return { kind: "missing_finding_id" };
+  }
+  return { kind: "ok", findingId };
 }
 
 export function botMentionLogins(botLogin: string): readonly string[] {
@@ -45,17 +122,33 @@ function mentionPattern(botLogin: string): RegExp {
   const alt = botMentionLogins(botLogin)
     .map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("|");
-  return new RegExp(`(^|[^A-Za-z0-9_-])@(${alt})(?![A-Za-z0-9_-])`, "gi");
+  return new RegExp(`(^|[^A-Za-z0-9._%+-])@(${alt})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, "gi");
 }
 
 export function commentMentionsBot(body: string, botLogin: string): boolean {
-  return botLogin.trim().length > 0 && mentionPattern(botLogin).test(body);
+  if (botLogin.trim().length === 0) return false;
+  return mentionPattern(botLogin).test(stripMarkdownForCommands(body));
 }
 
 export function stripBotMentions(body: string, botLogin: string): string {
   if (!botLogin.trim()) return body;
-  return body
-    .replace(mentionPattern(botLogin), "$1")
+  const masked = stripMarkdownForCommands(body);
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  for (const match of masked.matchAll(mentionPattern(botLogin))) {
+    const leading = match[1] ?? "";
+    ranges.push({
+      start: match.index + leading.length,
+      end: match.index + match[0].length,
+    });
+  }
+  let stripped = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    stripped += body.slice(cursor, range.start);
+    cursor = range.end;
+  }
+  stripped += body.slice(cursor);
+  return stripped
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .replace(/[ \t]{2,}/g, " ")
@@ -69,8 +162,10 @@ function classifyAsk(text: string): AskQuestionParseResult {
 }
 
 export function parseAskQuestionResult(body: string): AskQuestionParseResult {
-  const match = firstNonEmptyLine(body).match(ASK_COMMAND_RE);
-  if (!match) return { kind: "not_ask" };
+  const active = firstActiveLine(body);
+  if (active === null || !ASK_COMMAND_RE.test(active.maskedLine)) return { kind: "not_ask" };
+  const match = active.originalLine.match(ASK_COMMAND_RE);
+  if (match === null) return { kind: "not_ask" };
   let rest = (match[1] ?? "").trim();
   if (
     (rest.startsWith('"') && rest.endsWith('"')) ||

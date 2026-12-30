@@ -5,21 +5,47 @@ import {
   GITHUB_LOGIN_MAX_CHARS,
   GITHUB_REPO_NAME_MAX_CHARS,
   GITHUB_SAFE_ID_MAX,
-  GITHUB_SHA_MAX_CHARS,
 } from "../settings/index.ts";
 
 const prNumber = v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(GITHUB_INT32_ID_MAX));
 const safeId = v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(GITHUB_SAFE_ID_MAX));
-const login = v.pipe(v.string(), v.minLength(1), v.maxLength(GITHUB_LOGIN_MAX_CHARS));
-const repoName = v.pipe(v.string(), v.minLength(1), v.maxLength(GITHUB_REPO_NAME_MAX_CHARS));
-const sha = v.pipe(v.string(), v.minLength(1), v.maxLength(GITHUB_SHA_MAX_CHARS));
+const login = v.pipe(
+  v.string(),
+  v.minLength(1),
+  v.maxLength(GITHUB_LOGIN_MAX_CHARS),
+  v.regex(
+    /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/,
+    "Expected a valid GitHub login",
+  ),
+  v.check(
+    (value) => !value.replace(/\[bot\]$/, "").includes("--"),
+    "GitHub login cannot contain consecutive hyphens",
+  ),
+);
+const repoName = v.pipe(
+  v.string(),
+  v.minLength(1),
+  v.maxLength(GITHUB_REPO_NAME_MAX_CHARS),
+  v.regex(/^[A-Za-z0-9._-]+$/, "Expected a valid GitHub repository name"),
+  v.check((value) => value !== "." && value !== "..", "Repository name cannot be a dot segment"),
+);
+const sha = v.pipe(
+  v.string(),
+  v.regex(/^[0-9a-fA-F]{40}$/, "Expected a 40-character hexadecimal commit SHA"),
+);
+const actorType = v.optional(
+  v.pipe(
+    v.string(),
+    v.check((value) => value.trim().length > 0, "Actor type cannot be empty"),
+  ),
+);
 
 const user = v.object({ id: safeId, login: v.nullish(login) });
 const installation = v.object({ id: safeId });
 const repository = v.object({
   owner: v.object({ login }),
   name: repoName,
-  size: v.optional(v.number()),
+  size: v.optional(v.pipe(v.number(), v.finite(), v.minValue(0))),
 });
 const ciHeadPr = v.object({ number: prNumber, head: v.object({ sha }) });
 const ciHeadRun = v.object({
@@ -77,7 +103,7 @@ export const pullRequestReviewWebhookSchema = v.object({
   review: v.object({
     id: safeId,
     state: v.string(),
-    user: v.object({ ...user.entries, type: v.optional(v.string()) }),
+    user: v.object({ ...user.entries, type: actorType }),
     author_association: v.nullish(v.string()),
   }),
 });
@@ -92,7 +118,7 @@ export const issueCommentWebhookSchema = v.object({
   ),
   comment: v.object({
     id: safeId,
-    user: v.object({ ...user.entries, type: v.optional(v.string()) }),
+    user: v.object({ ...user.entries, type: actorType }),
     author_association: v.nullish(v.string()),
     body: v.nullish(v.string()),
     in_reply_to_id: v.nullish(safeId),
@@ -106,7 +132,7 @@ export const pullRequestReviewCommentWebhookSchema = v.object({
   pull_request: v.object({ number: prNumber }),
   comment: v.object({
     id: safeId,
-    user: v.object({ ...user.entries, type: v.optional(v.string()) }),
+    user: v.object({ ...user.entries, type: actorType }),
     author_association: v.nullish(v.string()),
     body: v.nullish(v.string()),
     in_reply_to_id: v.nullish(safeId),
@@ -127,7 +153,7 @@ export const pullRequestReviewThreadWebhookSchema = v.object({
     number: prNumber,
     author_association: v.optional(v.nullable(v.string())),
   }),
-  sender: v.optional(v.object({ ...user.entries, type: v.optional(v.string()) })),
+  sender: v.optional(v.object({ ...user.entries, type: actorType })),
   thread: v.optional(
     v.object({
       node_id: v.optional(v.string()),

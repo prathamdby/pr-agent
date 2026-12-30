@@ -330,6 +330,176 @@ describe("makeAgentWorkScheduler automated describe", () => {
     expect(sentQueues).not.toContain(DESCRIPTION_QUEUE);
   });
 
+  it("stores fork awaiting approvals without workflow-start admission", async () => {
+    const sentQueues: string[] = [];
+    const boss = makeBoss(sentQueues);
+    const approvalInserts: unknown[][] = [];
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("FROM pr_head_ci_state") || sql.includes("FROM pr_review_lifecycle")) {
+        return { rows: [] };
+      }
+      if (sql.includes("INSERT INTO webhook_event_replays")) {
+        return { rows: [{ body_sha256: "hash" }] };
+      }
+      if (sql.includes("INSERT INTO webhook_events")) {
+        return { rows: [{ id: "event-1" }] };
+      }
+      if (sql.includes("INSERT INTO pr_review_approvals")) {
+        if (Array.isArray(params)) approvalInserts.push(params);
+        return { rows: [{ resource_key: "acme/app#7" }] };
+      }
+      if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
+      return { rows: [] };
+    });
+    const client = { query } as unknown as PoolClient;
+    const pool = {} as Pool;
+    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+
+    const scheduler = makeAgentWorkScheduler(pool, boss, {
+      features: { ...intakeCfg.features, review: "approval" },
+    });
+    const intakeLog = createOperationLogger({ method: "POST", path: "/webhooks" });
+
+    await scheduler.submit(
+      {
+        kind: "pull_request",
+        headers: makeAutomatedHeaders(),
+        ref: makePrRef(),
+        action: "opened",
+        opts: { authorTrust: "awaiting_maintainer_approval" },
+      },
+      intakeLog,
+    );
+
+    expect(approvalInserts).toHaveLength(1);
+    expect(approvalInserts[0]?.[6]).toBe(false);
+    expect(sentQueues).toContain(ACK_QUEUE);
+    expect(sentQueues).not.toContain(REVIEW_QUEUE);
+    expect(sentQueues).not.toContain(DESCRIPTION_QUEUE);
+  });
+
+  it("pins pull_request_review approval lookups and updates to the reviewed head", async () => {
+    const sentQueues: string[] = [];
+    const boss = makeBoss(sentQueues);
+    const statements: Array<{ readonly sql: string; readonly params: unknown[] }> = [];
+    const ref = makePrRef();
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      statements.push({ sql, params: Array.isArray(params) ? params : [] });
+      if (sql.includes("FROM pr_head_ci_state") || sql.includes("FROM pr_review_lifecycle")) {
+        return { rows: [] };
+      }
+      if (sql.includes("INSERT INTO webhook_event_replays")) {
+        return { rows: [{ body_sha256: "hash" }] };
+      }
+      if (sql.includes("INSERT INTO webhook_events")) {
+        return { rows: [{ id: "event-1" }] };
+      }
+      if (sql.includes("FROM pr_review_approvals") && sql.includes("FOR UPDATE")) {
+        return {
+          rows: [
+            {
+              resource_key: "acme/app#7",
+              owner: ref.owner,
+              repo: ref.repo,
+              pr_number: ref.prNumber,
+              head_sha: ref.headSha,
+              workflow_start_admits: false,
+            },
+          ],
+        };
+      }
+      if (sql.includes("UPDATE pr_review_approvals SET state = 'approved'")) {
+        return {
+          rows: [
+            {
+              resource_key: "acme/app#7",
+              owner: ref.owner,
+              repo: ref.repo,
+              pr_number: ref.prNumber,
+              head_sha: ref.headSha,
+            },
+          ],
+        };
+      }
+      if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
+      return { rows: [] };
+    });
+    const client = { query } as unknown as PoolClient;
+    const pool = {} as Pool;
+    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+
+    const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
+    const intakeLog = createOperationLogger({ method: "POST", path: "/webhooks" });
+    await scheduler.submit(
+      {
+        kind: "review_approved",
+        headers: {
+          event: "pull_request_review",
+          delivery: "d-approval",
+          rawBody: Buffer.from("{}"),
+        },
+        signal: { kind: "pull_request_review", ref },
+      },
+      intakeLog,
+    );
+
+    const awaitQuery = statements.find(
+      (entry) => entry.sql.includes("FROM pr_review_approvals") && entry.sql.includes("FOR UPDATE"),
+    );
+    expect(awaitQuery?.params).toEqual(["acme/app#7", ref.headSha]);
+    const approveQuery = statements.find((entry) =>
+      entry.sql.includes("UPDATE pr_review_approvals SET state = 'approved'"),
+    );
+    expect(approveQuery?.params).toEqual(["acme/app#7", "pull_request_review", ref.headSha]);
+    expect(sentQueues).toContain(REVIEW_QUEUE);
+    expect(sentQueues).toContain(ACK_QUEUE);
+  });
+
+  it("refuses workflow_run approval signals without touching awaiting rows", async () => {
+    const sentQueues: string[] = [];
+    const boss = makeBoss(sentQueues);
+    const decisions: unknown[] = [];
+    const statements: string[] = [];
+    const ref = makePrRef();
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      statements.push(sql);
+      if (sql.includes("INSERT INTO webhook_event_replays")) {
+        return { rows: [{ body_sha256: "hash" }] };
+      }
+      if (sql.includes("INSERT INTO webhook_events")) {
+        decisions.push(Array.isArray(params) ? params[5] : undefined);
+        return { rows: [{ id: "event-1" }] };
+      }
+      if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
+      return { rows: [] };
+    });
+    const client = { query } as unknown as PoolClient;
+    const pool = {} as Pool;
+    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+
+    const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
+    const intakeLog = createOperationLogger({ method: "POST", path: "/webhooks" });
+    await scheduler.submit(
+      {
+        kind: "review_approved",
+        headers: { event: "workflow_run", delivery: "d-workflow", rawBody: Buffer.from("{}") },
+        signal: {
+          kind: "workflow_run",
+          installationId: ref.installationId,
+          owner: ref.owner,
+          repo: ref.repo,
+          headSha: ref.headSha,
+          prNumbers: [ref.prNumber],
+        },
+      },
+      intakeLog,
+    );
+
+    expect(decisions).toEqual(["ignored_review_approval_maintainer_required"]);
+    expect(statements.some((sql) => sql.includes("pr_review_approvals"))).toBe(false);
+    expect(sentQueues).not.toContain(REVIEW_QUEUE);
+  });
+
   it("skips description on opened when FEATURE_DESCRIBE is manual", async () => {
     const sentQueues: string[] = [];
     const boss = makeBoss(sentQueues);
