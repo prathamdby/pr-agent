@@ -37,6 +37,7 @@ describe.skipIf(!hasDatabase)("webhook dedupe (integration)", () => {
   beforeAll(async () => {
     pool = integrationPool();
     await runMigrations(pool);
+    await pool.query("DELETE FROM webhook_event_replays WHERE webhook_event_id IS NULL");
   });
 
   afterAll(async () => {

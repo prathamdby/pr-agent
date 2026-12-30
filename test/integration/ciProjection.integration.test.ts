@@ -311,6 +311,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     await pool.query("DELETE FROM webhook_events WHERE event_name = ANY($1::text[])", [
       ["workflow_run", "check_run", "pull_request"],
     ]);
+    await pool.query("DELETE FROM webhook_event_replays WHERE webhook_event_id IS NULL");
     boss = await createStartedBoss(
       makeTestConfig({ runtime: { databaseUrl: DATABASE_URL, role: "web" } }),
     );
@@ -328,6 +329,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
     await pool.query("DELETE FROM webhook_events WHERE event_name = ANY($1::text[])", [
       ["workflow_run", "check_run", "pull_request"],
     ]);
+    await pool.query("DELETE FROM webhook_event_replays WHERE webhook_event_id IS NULL");
     await pool.query("DELETE FROM agent_work_items WHERE owner = $1", [OWNER]);
     await pool.query(
       "DELETE FROM pr_actor_leases WHERE resource_key = $1 AND work_type IN ('verification', 'review')",
@@ -1331,7 +1333,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
         [OWNER],
       );
       expect(rows.map((row) => row.type).toSorted()).toEqual(
-        authorTrust === "trusted" ? ["description", "review"] : ["description"],
+        authorTrust === "trusted" ? ["description", "review"] : [],
       );
     },
   );
@@ -1356,6 +1358,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       "synchronize",
       intakeLog(),
       approvalCfg,
+      { authorTrust: "trusted" },
     );
 
     await expect(webhookDecision(delivery)).resolves.toBe("automated_review_supersede_requested");
@@ -4875,7 +4878,7 @@ describe.skipIf(!hasDatabase)("CI projection against real pg-boss (integration)"
       { createSurface: async () => deletedCommentSurface, author: stubCiAuthor([]) },
     );
 
-    expect(editAttempts).toBe(2);
+    expect(editAttempts).toBe(1);
     const row = await loadPrHeadCiState(pool, OWNER, REPO, headSha);
     expect(asPrNumbers(row?.prNumbers)).toEqual([PR_NUMBER]);
     expect(row?.projectionRepairPending).toBe(false);

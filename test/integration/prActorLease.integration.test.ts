@@ -4609,8 +4609,10 @@ describe.skipIf(!hasDatabase)("PR actor lease (integration)", () => {
           ) => {
             if (
               !intercepted &&
-              text.includes("UPDATE operation_intents") &&
-              values[0] === workItemId
+              text.includes("FROM pr_actor_leases") &&
+              text.includes("FOR SHARE") &&
+              values[0] === workItemId &&
+              values[1] === 1
             ) {
               intercepted = true;
               await pool.query(

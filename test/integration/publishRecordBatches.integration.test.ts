@@ -337,7 +337,9 @@ raw.surface.publishThreadBatch = async (review) => {
     commitId: review.commitId, htmlUrl: "https://github.com/" + item.owner + "/" + item.repo + "/pull/1#pullrequestreview-" + id, state });
   for (const [index, comment] of (review.comments ?? []).entries()) effects.comments.push({
     id: id * 10 + index, inReplyToId: null, pullRequestReviewId: id, userId: 1,
-    authorLogin: "pr-agent[bot]", body: comment.body, path: comment.path, line: comment.line,
+    authorLogin: "pr-agent[bot]", authorType: "Bot", authorAssociation: "NONE",
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    body: comment.body, path: comment.path, line: comment.line,
     originalLine: comment.line, htmlUrl: "https://github.com/" + item.owner + "/" + item.repo + "/pull/1#discussion_r" + (id * 10 + index),
   });
   await persistEffects();
@@ -2793,6 +2795,7 @@ try {
         repo: "r",
         prNumber: 42,
         headSha,
+        botUserId: 1,
         inventory: [
           {
             rootCommentId: 702,
@@ -3174,6 +3177,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 88,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
         body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
         path: "src/app.ts",
         line: 10,
@@ -3201,6 +3208,11 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
               {
                 databaseId: 500,
                 authorLogin: "pr-agent[bot]",
+                authorType: "Bot",
+                authorUserId: 1,
+                authorAssociation: "NONE",
+                pullRequestReviewId: 88,
+                metadataComplete: true,
                 body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
                 createdAt: "2026-01-01T00:00:00Z",
                 updatedAt: "2026-01-01T00:00:00Z",
@@ -3778,6 +3790,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 99,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
         body: `<!-- pr-agent:finding v=1 id=f_${alphabet[idx]}1ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Finding ${idx}`,
         path: "src/app.ts",
         line: 10 + idx,
@@ -3805,6 +3821,11 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
               {
                 databaseId: commentId,
                 authorLogin: "pr-agent[bot]",
+                authorType: "Bot",
+                authorUserId: 1,
+                authorAssociation: "NONE",
+                pullRequestReviewId: 99,
+                metadataComplete: true,
                 body: `<!-- pr-agent:finding v=1 id=f_${alphabet[idx]}1ARZ3NDEKTSV4RRFFQ69G5FAV lens=correctness sev=P1 -->\n**[P1]** Finding ${idx}`,
                 createdAt: "2026-01-01T00:00:00Z",
                 updatedAt: "2026-01-01T00:00:00Z",
@@ -3947,12 +3968,15 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 101,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
         body: `<!-- pr-agent:finding v=1 id=${canonicalId} lens=correctness sev=P1 -->\n**P1** · **Canonical finding**\n\nBody`,
         path: "src/old.ts",
         line: 10,
         originalLine: 10,
         htmlUrl: "https://github.com/o/r/pull/13#discussion_r701",
         createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
       },
       {
         id: 702,
@@ -3960,12 +3984,15 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 101,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
         body: `<!-- pr-agent:finding v=1 id=${duplicateId} lens=correctness sev=P1 -->\n**P1** · **Duplicate finding**\n\nBody`,
         path: "src/old.ts",
         line: 11,
         originalLine: 11,
         htmlUrl: "https://github.com/o/r/pull/13#discussion_r702",
         createdAt: "2026-01-01T00:01:00Z",
+        updatedAt: "2026-01-01T00:01:00Z",
       },
       {
         id: 703,
@@ -3973,12 +4000,15 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 101,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
         body: `<!-- pr-agent:finding v=1 id=${deletedId} lens=correctness sev=P2 -->\n**P2** · **Deleted file finding**\n\nBody`,
         path: "src/gone.ts",
         line: 5,
         originalLine: 5,
         htmlUrl: "https://github.com/o/r/pull/13#discussion_r703",
         createdAt: "2026-01-01T00:02:00Z",
+        updatedAt: "2026-01-01T00:02:00Z",
       },
     ]);
     controls.setThreads(
@@ -5034,12 +5064,15 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 101,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
         body: `${renderFindingMarker({ id: canonicalId, severity: "P3", lens: "correctness" })}\nCanonical non-blocking finding`,
         path: "src/dup.ts",
         line: 12,
         originalLine: 12,
         htmlUrl: `https://github.com/${item.owner}/${item.repo}/pull/14#discussion_r501`,
         createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
       },
       {
         id: 502,
@@ -5047,12 +5080,15 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 101,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
         body: `${renderFindingMarker({ id: duplicateId, severity: "P1", lens: "correctness" })}\nDuplicate blocking bug`,
         path: "src/dup.ts",
         line: 12,
         originalLine: 12,
         htmlUrl: `https://github.com/${item.owner}/${item.repo}/pull/14#discussion_r502`,
         createdAt: "2026-01-01T00:01:00Z",
+        updatedAt: "2026-01-01T00:01:00Z",
       },
     ]);
     controls.setThreads(
@@ -5283,6 +5319,11 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       { owner: "o", repo: "r", prNumber: 204 },
       { headSha },
     );
+    controls.setCommitCompareFilesResult({
+      files: ["src/app.ts"],
+      fileDiffs: [{ path: "src/app.ts", patch: "@@ -9,0 +10,1 @@\n+guarded\n" }],
+      truncated: false,
+    });
     controls.setPushedCommits([{ sha: headSha, subject: "fix finding" }]);
     controls.setPullRequestReviews([
       {
@@ -5302,6 +5343,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 89,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
         body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FC1 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
         path: "src/app.ts",
         line: 10,
@@ -5329,6 +5374,11 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
               {
                 databaseId: 501,
                 authorLogin: "pr-agent[bot]",
+                authorType: "Bot",
+                authorUserId: 1,
+                authorAssociation: "NONE",
+                pullRequestReviewId: 89,
+                metadataComplete: true,
                 body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FC1 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
                 createdAt: "2026-01-01T00:00:00Z",
                 updatedAt: "2026-01-01T00:00:00Z",
@@ -5484,6 +5534,7 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         cfg,
         pool,
         minAgeSeconds: 30,
+        resolveBotUserId: async () => 1,
         createPrSurface: async (core) => (core.id === verifyId ? surface : null),
       });
       expect(recovered.projected).toBeGreaterThanOrEqual(1);
@@ -5559,6 +5610,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       ttlMs: 60_000,
     });
     vi.spyOn(productionInstallationSurface, "create").mockResolvedValue(surface);
+    vi.spyOn(productionInstallationSurface, "botIdentity").mockResolvedValue({
+      login: "pr-agent[bot]",
+      userId: 1,
+    });
 
     try {
       await reconcileStrandedVerdictProjections({ cfg, pool });
@@ -5648,6 +5703,11 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
       { owner: "o", repo: "r", prNumber: 207 },
       { headSha },
     );
+    controls.setCommitCompareFilesResult({
+      files: ["src/app.ts"],
+      fileDiffs: [{ path: "src/app.ts", patch: "@@ -9,0 +10,1 @@\n+guarded\n" }],
+      truncated: false,
+    });
     controls.setPushedCommits([{ sha: headSha, subject: "fix finding" }]);
     controls.setPullRequestReviews([
       {
@@ -5667,6 +5727,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 89,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
         body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FD9 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
         path: "src/app.ts",
         line: 10,
@@ -5829,6 +5893,10 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
         pullRequestReviewId: 89,
         userId: 1,
         authorLogin: "pr-agent[bot]",
+        authorType: "Bot",
+        authorAssociation: "NONE",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
         body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FD8 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
         path: "src/app.ts",
         line: 10,
@@ -5856,6 +5924,11 @@ describe.skipIf(!hasDatabase)("Rung 3 save-then-publish stage (integration)", ()
               {
                 databaseId: 501,
                 authorLogin: "pr-agent[bot]",
+                authorType: "Bot",
+                authorUserId: 1,
+                authorAssociation: "NONE",
+                pullRequestReviewId: 89,
+                metadataComplete: true,
                 body: `<!-- pr-agent:finding v=1 id=f_01ARZ3NDEKTSV4RRFFQ69G5FD8 lens=correctness sev=P1 -->\n**[P1]** Fix null check`,
                 createdAt: "2026-01-01T00:00:00Z",
                 updatedAt: "2026-01-01T00:00:00Z",

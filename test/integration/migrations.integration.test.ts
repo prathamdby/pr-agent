@@ -380,8 +380,8 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
     await pool.query(
       `INSERT INTO agent_work_items
          (id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, payload)
-       VALUES ($1, 'triage', 'auto', 'queued', 'migration-triage', 'r', 1, 1, 'head', 'triage', $2, '{}'::jsonb),
-              ($3, 'triage', 'auto', 'running', 'migration-triage', 'r', 1, 1, 'head', 'triage', $2, '{}'::jsonb),
+       VALUES ($1, 'triage', 'auto', 'queued', 'migration-triage', 'r', 1, 1, 'head', NULL, $2, '{}'::jsonb),
+              ($3, 'triage', 'auto', 'running', 'migration-triage', 'r', 1, 1, 'head', NULL, $2, '{}'::jsonb),
               ($4, 'review', 'auto', 'queued', 'migration-triage', 'r', 1, 1, 'head', 'review', $5, '{}'::jsonb)`,
       [queuedTriage, triageResource, runningTriage, reviewItem, reviewResource],
     );
@@ -1109,7 +1109,15 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
       const dbPool = productionTimeoutPool(dbUrl);
       const partialDir = mkdtempSync(join(tmpdir(), "pr-agent-mig-partial-"));
       try {
-        for (const name of EXPECTED_MIGRATIONS.slice(0, -1)) {
+        const omittedForPartialUpgrade: Record<string, true> = {
+          "051_validate_triage_artifact_kind.sql": true,
+          "052_retire_triage_work.sql": true,
+          "053_universal_quotas_and_admission.sql": true,
+          "054_finding_ledger_v2.sql": true,
+          "055_tenant_keys_and_db_lease_fencing.sql": true,
+        };
+        for (const name of EXPECTED_MIGRATIONS) {
+          if (omittedForPartialUpgrade[name]) continue;
           writeFileSync(join(partialDir, name), await readFile(join(MIGRATIONS_DIR, name), "utf8"));
         }
         await runMigrations(dbPool, { migrationsDir: partialDir });
