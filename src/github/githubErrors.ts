@@ -282,7 +282,8 @@ export function isKnownNoAcceptanceMutationError(error: unknown): boolean {
   if (
     isAppError(error) &&
     (error.code === "github.review_thread_resolution_denied" ||
-      error.code === "agent_work.execution_aborted") &&
+      error.code === "agent_work.execution_aborted" ||
+      error.code === "agent_work.pr_actor_lease_lost") &&
     error.context.mutationAccepted === false
   ) {
     return true;

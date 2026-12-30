@@ -475,18 +475,11 @@ export function withPrSurfaceMutationBoundary(
     };
     return boundary
       .run(selected, async () => {
-        let githubCallStarted = false;
+        throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
         try {
-          throwIfAborted(boundary.signal, { message: "PR-surface mutation aborted" });
           await boundary.confirmLeaseHeld();
-          githubCallStarted = true;
-          return await mutate();
         } catch (error) {
-          if (
-            !githubCallStarted &&
-            isAppError(error) &&
-            error.code === "agent_work.pr_actor_lease_lost"
-          ) {
+          if (isAppError(error) && error.code === "agent_work.pr_actor_lease_lost") {
             throw new AppError({
               domain: "agent_work",
               kind: "pr_actor_lease_lost",
@@ -497,6 +490,7 @@ export function withPrSurfaceMutationBoundary(
           }
           throw error;
         }
+        return mutate();
       })
       .then(selected.decodeResult);
   };
