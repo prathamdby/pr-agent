@@ -40,7 +40,9 @@ import { makeDurableJobMetadata } from "./helpers/executorDurableHarness.ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
+import { AppError } from "../src/errors/appError.ts";
 import { askFailureReplyOperationKey, askReplyOperationKey } from "../src/agentWork/publishOnce.ts";
+import { ASK_AUTH_FAILURE_MESSAGE, ASK_BILLING_FAILURE_MESSAGE } from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import {
   durablePrSurfaceControls,
@@ -561,6 +563,50 @@ describe("ask work definition", () => {
       "could not complete this ask after retries",
     );
     expect(durablePrSurfaceControls().replies[0]?.body).toContain("**Question:** what changed?");
+  });
+
+  it("refunds ask provider token reservation with zero usage and posts billing copy on provider.billing_exhausted", async () => {
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 raw-secret-provider-detail",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    mocks.runAskRun.mockRejectedValueOnce(billingError);
+    configureExecution(async (spec) => {
+      const item = askItem();
+      const prSurface = fakeDurablePrSurface();
+      await expect(
+        spec.execute(
+          item,
+          createDurableExecutionContext({
+            pool,
+            item,
+            prSurface,
+            headSha: "abc1234",
+            leaseEpoch: null,
+            job: makeDurableJobMetadata(),
+            beginAttempt: async () => mockWorkClaim(),
+            signal: new AbortController().signal,
+            getClaim: () => undefined,
+            getEscalation: () => undefined,
+          }),
+        ),
+      ).rejects.toBe(billingError);
+      await spec.onTerminalFailure?.(item, prSurface, billingError);
+    });
+
+    await runExecution();
+
+    expect(mocks.recordAskProviderUsage).toHaveBeenCalledWith(pool, {
+      workItemId: "wi-1",
+      executionId: expect.any(String),
+      usage: { estimated: false, totalTokens: 0 },
+    });
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain(ASK_BILLING_FAILURE_MESSAGE);
+    expect(durablePrSurfaceControls().replies[0]?.body).not.toContain("raw-secret-provider-detail");
+    expect(ASK_AUTH_FAILURE_MESSAGE).toContain("credentials");
   });
 
   it("posts exactly one failure reply when a fresh hook finds nothing durable", async () => {

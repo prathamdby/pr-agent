@@ -594,13 +594,13 @@ describe("createPiSession terminal provider outcomes", () => {
       eventSink: (event) => events.push(event),
     });
     await expect(runnerSession.send("question", ASK_SEND_OPTS)).rejects.toMatchObject({
-      code: "provider.request_failed",
+      code: "provider.rate_limited",
       message: "429 Too Many Requests: rate limit exceeded",
     });
     expect(events.map((event) => event.kind)).toContain("failure");
     expect(events.map((event) => event.kind)).not.toContain("completion");
     expect(events.find((event) => event.kind === "failure")?.failureCode).toBe(
-      "provider.request_failed",
+      "provider.rate_limited",
     );
     expect(JSON.stringify(events)).not.toMatch(/\b429\b/);
   });
@@ -702,7 +702,7 @@ describe("createPiSession terminal provider outcomes", () => {
       executors: {},
     });
     await expect(runnerSession.send("question", ASK_SEND_OPTS)).rejects.toMatchObject({
-      code: "provider.request_failed",
+      code: "provider.auth_failed",
       message: "401 Unauthorized invalid api key",
     });
   });
@@ -3561,6 +3561,115 @@ describe("Pi 1.0 compatibility", () => {
       expect(finalRequest).not.toContain("refused-body");
       expect(finalRequest).not.toContain("dup-tool-prompt-marker");
       expect(finalRequest).not.toContain("overflow-prompt-marker");
+      await session.dispose();
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("classifies HTTP 402 as provider.billing_exhausted with zero transport or turn retries even when body omits 402 or sends x-should-retry true", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    const events: Array<{
+      kind: string;
+      failureCode?: string;
+      errorKind?: string;
+      httpStatus?: number;
+    }> = [];
+    let requestCount = 0;
+    const loop = await startLoopback((_request, response) => {
+      requestCount += 1;
+      response.writeHead(402, {
+        "content-type": "application/json",
+        "x-should-retry": "true",
+      });
+      response.end(JSON.stringify({ error: { message: "Provider returned error" } }));
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const base = labConfig(path);
+      const session = await createPiRunnerSession({
+        cfg: {
+          ...base,
+          provider: { ...base.provider, retryMax: 2 },
+        },
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+        eventSink: (event) => events.push(event),
+      });
+      await expect(session.send("check-402", ASK_SEND_OPTS)).rejects.toMatchObject({
+        code: "provider.billing_exhausted",
+        context: expect.objectContaining({
+          httpStatus: 402,
+          billingReason: "http_402",
+        }),
+      });
+      expect(requestCount).toBe(1);
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_provider_http_error",
+        expect.objectContaining({
+          httpStatus: 402,
+          errorKind: "billing",
+          willRetry: false,
+        }),
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          kind: "failure",
+          failureCode: "provider.billing_exhausted",
+          errorKind: "billing",
+          httpStatus: 402,
+        }),
+      );
+      await session.dispose();
+    } finally {
+      warn.mockRestore();
+      await loop.close();
+    }
+  });
+
+  it("fails fast without compaction or turn retries on HTTP 400 credit balance exhaustion", async () => {
+    let requestCount = 0;
+    const loop = await startLoopback((_request, response) => {
+      requestCount += 1;
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message:
+              "Your credit balance is too low to access the API. Please purchase credits to continue.",
+          },
+        }),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const session = await createPiRunnerSession({
+        cfg: labConfig(path),
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+      });
+      await expect(session.send("check-400-credits", ASK_SEND_OPTS)).rejects.toMatchObject({
+        code: "provider.billing_exhausted",
+        context: expect.objectContaining({
+          httpStatus: 400,
+          billingReason: "credit_balance",
+        }),
+      });
+      expect(requestCount).toBe(1);
       await session.dispose();
     } finally {
       await loop.close();

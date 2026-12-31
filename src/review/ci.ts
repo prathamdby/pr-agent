@@ -22,6 +22,8 @@ import {
   REVIEW_CI_SUMMARY_MAX_FAILURES,
   REVIEW_CI_SUMMARY_REASON_MAX_CHARS,
   REVIEW_CI_SUMMARY_UNAVAILABLE,
+  VERIFICATION_AUTH_FAILURE_TEXT,
+  VERIFICATION_BILLING_FAILURE_TEXT,
   VERIFICATION_FAILURE_END,
   VERIFICATION_FAILURE_START,
   VERIFICATION_FAILURE_TEXT,
@@ -966,8 +968,34 @@ export function replaceCiRollupMarkerIfNewer(
 
 export type VerificationFailureSurface = "ci_cell" | "stub_line";
 
-export function renderVerificationFailureBlock(): string {
-  return `${VERIFICATION_FAILURE_START}${VERIFICATION_FAILURE_TEXT}${VERIFICATION_FAILURE_END}`;
+export type VerificationFailureReason = "generic" | "billing" | "auth";
+
+export function parseVerificationFailureReason(value: unknown): VerificationFailureReason {
+  if (value === "billing" || value === "auth") return value;
+  return "generic";
+}
+
+export function verificationFailureTextForReason(
+  reason: VerificationFailureReason = "generic",
+): string {
+  switch (reason) {
+    case "billing":
+      return VERIFICATION_BILLING_FAILURE_TEXT;
+    case "auth":
+      return VERIFICATION_AUTH_FAILURE_TEXT;
+    case "generic":
+      return VERIFICATION_FAILURE_TEXT;
+    default: {
+      const exhaustive: never = reason;
+      return exhaustive;
+    }
+  }
+}
+
+export function renderVerificationFailureBlock(
+  reason: VerificationFailureReason = "generic",
+): string {
+  return `${VERIFICATION_FAILURE_START}${verificationFailureTextForReason(reason)}${VERIFICATION_FAILURE_END}`;
 }
 
 export function injectVerificationFailureIntoCiCell(body: string, block: string): string {

@@ -1765,6 +1765,38 @@ describe("runOrchestratedPrReview", () => {
     });
   });
 
+  it("aborts sibling specialists and rejects when any specialist fails with provider.billing_exhausted", async () => {
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 Payment Required",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    const run = runOrchestratedPrReview(params());
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    await vi.waitFor(() => expect(testState.publishOrder).toEqual(["correctness"]));
+    testState.outcomes.get("security")?.resolve({
+      kind: "error",
+      specialist: "security",
+      durationMs: 1,
+      error: new AppError({
+        domain: "review",
+        kind: "specialist_failed",
+        message: "security specialist failed after 1 attempt(s)",
+        cause: billingError,
+      }),
+    });
+    testState.outcomes.get("quality")?.resolve(failed("quality", "aborted"));
+    testState.outcomes.get("tests")?.resolve(failed("tests", "aborted"));
+
+    await expect(run).rejects.toMatchObject({
+      code: "provider.billing_exhausted",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    expect(testState.deterministicSummaries).toHaveLength(0);
+    expect(testState.failureNotices).toBe(0);
+  });
+
   it("publishes a deterministic summary when synthesis never calls publish_summary", async () => {
     testState.synthesisPublishesSummary = false;
     const run = runOrchestratedPrReview(params());

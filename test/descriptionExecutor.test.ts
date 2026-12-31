@@ -46,7 +46,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
 import type { EscalationPlan } from "../src/agentWork/retryPolicy.ts";
-import { DESCRIPTION_AGENT_HEADER, DESCRIPTION_FAILURE_MESSAGE } from "../src/settings/index.ts";
+import {
+  DESCRIPTION_AGENT_HEADER,
+  DESCRIPTION_AUTH_FAILURE_MESSAGE,
+  DESCRIPTION_BILLING_FAILURE_MESSAGE,
+  DESCRIPTION_FAILURE_MESSAGE,
+} from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import { makeDescriptionWorkItem } from "./helpers/agentWorkItems.ts";
 import { mockLocalPrWorkspace } from "./helpers/mockWorkspace.ts";
@@ -265,6 +270,30 @@ describe("description work definition", () => {
     expect(durablePrSurfaceControls().replies.map((reply) => reply.body.split("\n\n")[0])).toEqual([
       DESCRIPTION_FAILURE_MESSAGE,
     ]);
+  });
+
+  it("posts safe billing and auth failure messages from onTerminalFailure without leaking AppError.message", async () => {
+    durablePrSurfaceControls().setPullRequestBody("manual pr body");
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 raw-provider-billing-detail",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    const item = descriptionItem("slash");
+    configureExecution(async (spec) => {
+      await spec.onTerminalFailure?.(item, fakeDurablePrSurface(), billingError, 1);
+    });
+
+    await runExecution();
+
+    expect(durablePrSurfaceControls().replies.map((reply) => reply.body.split("\n\n")[0])).toEqual([
+      DESCRIPTION_BILLING_FAILURE_MESSAGE,
+    ]);
+    expect(durablePrSurfaceControls().replies[0]?.body).not.toContain(
+      "raw-provider-billing-detail",
+    );
+    expect(DESCRIPTION_AUTH_FAILURE_MESSAGE).toContain("credentials");
   });
 
   it("stays silent for an unpublished description after the lease is lost", async () => {

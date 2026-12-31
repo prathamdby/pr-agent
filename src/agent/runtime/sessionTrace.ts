@@ -32,7 +32,8 @@ import {
   type TraceHandle,
   type TraceStatus,
 } from "../../traces/recorder.ts";
-import { exactUsageFromProviderUsage } from "../providers.ts";
+import { classifyProviderFailure, exactUsageFromProviderUsage } from "../providers.ts";
+import { providerStreamFailureMeta } from "./sessionStream.ts";
 import type { PiSessionCreateParams, PiSessionSendOptions } from "./types.ts";
 
 type ToolBody = {
@@ -253,6 +254,24 @@ function createRecording(
       isPlainObject(message.usage) && typeof message.usage.reasoning === "number"
         ? message.usage.reasoning
         : undefined;
+    const detailText = status === "error" ? message.errorMessage?.trim() || message.stopReason : "";
+    const meta = status === "error" ? providerStreamFailureMeta(message) : undefined;
+    const error =
+      status === "error"
+        ? errorDetail(
+            `provider.${
+              classifyProviderFailure({
+                httpStatus: meta?.httpStatus,
+                providerErrorCode: meta?.providerErrorCode,
+                providerErrorType: meta?.providerErrorType,
+                message: detailText,
+                provider: model.provider,
+                model: model.id,
+              }).appErrorKind
+            }`,
+            detailText,
+          )
+        : undefined;
     return {
       tokens: {
         ...(exact?.inputTokens != null ? { inputTokens: exact.inputTokens } : {}),
@@ -266,10 +285,7 @@ function createRecording(
         ...(catalogPriced && Number.isFinite(cost) && cost > 0 ? { costUsd: cost } : {}),
       },
       status,
-      error:
-        status === "error"
-          ? errorDetail("provider_error", message.errorMessage?.trim() || message.stopReason)
-          : undefined,
+      error,
       extra: {
         stop_reason: message.stopReason,
         raw_stop_reason: message.rawStopReason ?? null,

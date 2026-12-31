@@ -2,6 +2,7 @@ import type { PgBoss } from "pg-boss";
 import { errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
 import type { PrConversationComment } from "../../github/prSurface.ts";
+import type { VerificationFailureReason } from "../../review/ci.ts";
 import { parseReviewMetaFromCommentBody } from "../../review/run/reviewRender.ts";
 import {
   LEGACY_REVIEW_SUMMARY_SENTINELS,
@@ -1416,6 +1417,7 @@ type PublishVerificationFailureParams = {
   readonly leaseEpoch: number | null;
   readonly boss: PgBoss;
   readonly installationId: number;
+  readonly reason?: VerificationFailureReason;
 };
 
 function isReviewSummaryBody(body: string): boolean {
@@ -1494,7 +1496,13 @@ async function writeVerificationSignal(params: PublishVerificationFailureParams,
       reviewLens: VERIFICATION_PUBLISH_LENS,
       step: "verification_failure",
       leaseEpoch: params.leaseEpoch,
-      detail: { headSha: params.headSha, active },
+      detail: {
+        headSha: params.headSha,
+        active,
+        ...(active && params.reason !== undefined && params.reason !== "generic"
+          ? { reason: params.reason }
+          : {}),
+      },
     }).record();
     await requestHeadCiProjection(
       params.boss,

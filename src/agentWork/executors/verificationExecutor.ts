@@ -2,8 +2,26 @@ import * as v from "valibot";
 import type { WorkExecution, WorkExecutionDependencies } from "../durableJob.ts";
 import { productionInstallationSurface } from "../installationSurface.ts";
 
+import {
+  isProviderAuthFailedError,
+  isProviderBillingExhaustedError,
+} from "../../agent/providers.ts";
 import { AppError } from "../../errors/appError.ts";
 import { logInfo, logWarn } from "../../evlog.ts";
+import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
+import {
+  decodePostedReply,
+  recoverMarkedConversationReply,
+} from "../../github/prSurfaceMutation.ts";
+import {
+  verificationFailureTextForReason,
+  type VerificationFailureReason,
+} from "../../review/ci.ts";
+import {
+  operationIntentMarker,
+  publishOnce,
+  verificationFailureReplyOperationKey,
+} from "../publishOnce.ts";
 import { warnReviewThreadResolutionDegraded } from "../../github/reviewThreadResolution.ts";
 import {
   bindSurfaceBotUserId,
@@ -881,9 +899,14 @@ export function createVerificationWorkExecution({
         },
       });
     },
-    onTerminalFailure: async (item, prSurface, _error, leaseEpoch) => {
+    onTerminalFailure: async (item, prSurface, error, leaseEpoch) => {
       if (!prSurface) return;
-      await publishVerificationFailure({
+      const reason: VerificationFailureReason = isProviderBillingExhaustedError(error)
+        ? "billing"
+        : isProviderAuthFailedError(error)
+          ? "auth"
+          : "generic";
+      const signal = await publishVerificationFailure({
         pool,
         workItemId: item.id,
         resourceKey: item.resourceKey,
@@ -892,7 +915,33 @@ export function createVerificationWorkExecution({
         leaseEpoch: leaseEpoch ?? null,
         boss,
         installationId: item.installationId,
+        reason,
       });
+      if (
+        item.source === "slash" &&
+        signal.commentId === 0 &&
+        (prSurface.capabilities?.access("commentsWrite") ?? "available") === "available"
+      ) {
+        const operationKey = verificationFailureReplyOperationKey(item.resourceKey);
+        const noticeMarker = operationIntentMarker(operationKey, item.id);
+        await publishOnce({
+          client: pool,
+          workItemId: item.id,
+          operationKey,
+          mutationKind: "github.verification_failure_reply",
+          fence: fenceForEpoch(leaseEpoch ?? null),
+          detail: { resourceKey: item.resourceKey, operationMarker: noticeMarker, reason },
+          decodeResult: decodePostedReply,
+          recover: async () =>
+            recoverMarkedConversationReply(prSurface, noticeMarker, await prSurface.getBotLogin()),
+          isKnownNoAcceptanceError: isKnownNoAcceptanceMutationError,
+          mutate: () =>
+            prSurface.replyAt(
+              { kind: "prConversation", prNumber: item.prNumber },
+              `${verificationFailureTextForReason(reason)}\n\n${noticeMarker}`,
+            ),
+        });
+      }
     },
   };
 }

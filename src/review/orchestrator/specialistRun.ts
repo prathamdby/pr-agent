@@ -1,7 +1,7 @@
 import {
   classifyProviderError,
   isCancelAbortError,
-  isProviderRefusalError,
+  isNonRetryableProviderError,
   type AgentRunnerToolExecutor,
   type AgentRunnerTurn,
   type ProviderErrorKind,
@@ -456,7 +456,7 @@ async function runSpecialistOutcome(params: RunSpecialistParams): Promise<Specia
 
     if (
       isCancelAbortError(lastError) ||
-      isProviderRefusalError(lastError) ||
+      isNonRetryableProviderError(lastError) ||
       classification === "cancelled" ||
       params.signal?.aborted ||
       attempts >= MAX_SESSION_ATTEMPTS ||

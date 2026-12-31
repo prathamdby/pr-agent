@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { AppError, errorMessage } from "../errors/appError.ts";
+import { AppError, errorMessage, isAppError } from "../errors/appError.ts";
 import { fencedWrite, UNLEASED_WORK_TYPES, unleasedFence, type WriteFence } from "./writeFence.ts";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction, queryOne } from "../db/postgres.ts";
@@ -287,7 +287,8 @@ export async function getWorkItemPayload(pool: Pool, id: string): Promise<unknow
 }
 
 function sanitizeWorkError(error: unknown): string {
-  return sanitizeLogMessage(errorMessage(error));
+  const sanitized = sanitizeLogMessage(errorMessage(error));
+  return isAppError(error) ? `[${error.code}] ${sanitized}` : sanitized;
 }
 
 export type WorkClaim = {

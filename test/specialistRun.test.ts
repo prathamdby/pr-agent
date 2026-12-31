@@ -3,6 +3,7 @@ import { automatedReviewTestsSystemPrompt } from "../src/prompts/specialistPromp
 import { automatedSecuritySystemPrompt } from "../src/prompts/specialistPrompts.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRunnerTurn } from "../src/agent/providers.ts";
+import { AppError } from "../src/errors/appError.ts";
 import type { PiSession } from "../src/agent/runtime/types.ts";
 import { escalatedToolRounds, escalationForAttempt } from "../src/agentWork/retryPolicy.ts";
 import { buildAskSystemPrompt } from "../src/prompts/featurePrompts.ts";
@@ -1137,5 +1138,32 @@ describe("runSpecialist", () => {
     expect(runnerMocks.createSession).toHaveBeenCalledTimes(1);
     expect(runnerMocks.sessions[0]?.abort).toHaveBeenCalledTimes(1);
     expect(runnerMocks.sessions[0]?.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops after one attempt without ordinary retry on provider.billing_exhausted and provider.auth_failed", async () => {
+    for (const kind of ["billing_exhausted", "auth_failed"] as const) {
+      runnerMocks.createSession.mockClear();
+      runnerMocks.behaviors.length = 0;
+      const cause = new AppError({
+        domain: "provider",
+        kind,
+        message: kind === "billing_exhausted" ? "402 Payment Required" : "401 Unauthorized",
+        context: { httpStatus: kind === "billing_exhausted" ? 402 : 401 },
+      });
+      runnerMocks.behaviors.push({ kind: "error", error: cause });
+      const outcome = await runSpecialist(specialistArgs());
+      expect(outcome).toMatchObject({
+        kind: "error",
+        error: {
+          code: "review.specialist_failed",
+          cause,
+          context: {
+            classification: kind === "billing_exhausted" ? "billing" : "auth",
+            attempts: 1,
+          },
+        },
+      });
+      expect(runnerMocks.createSession).toHaveBeenCalledTimes(1);
+    }
   });
 });

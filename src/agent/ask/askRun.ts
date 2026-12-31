@@ -64,6 +64,7 @@ export type AskRunParams = {
   pool?: Pool;
   ciState?: AskCiState;
   signal?: AbortSignal;
+  onPartialUsage?: (usage: AgentRunnerUsageMetadata | undefined) => void;
 };
 
 export type AskRunResult = {
@@ -148,6 +149,7 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
         checkpointId: "ask:ask",
       });
       usage = mergeExactUsage(usage, firstTurn.usage);
+      params.onPartialUsage?.(usage);
       let answer = { text: firstTurn.text.trim(), end: firstTurn.end };
       let finalizeRounds = 0;
 
@@ -163,6 +165,7 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
           maxToolRounds: 0,
         });
         usage = mergeExactUsage(usage, finalizeTurn.usage);
+        params.onPartialUsage?.(usage);
         const text = finalizeTurn.text.trim();
         if (text) answer = { text, end: finalizeTurn.end };
       }

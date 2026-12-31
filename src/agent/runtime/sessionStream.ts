@@ -19,6 +19,8 @@ import { AppError, errorCode, errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
 import { specialistSharedPrefix } from "../../prompts/shared.ts";
 import { SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS } from "../../settings/index.ts";
+import { isRecord } from "../../util/typeGuards.ts";
+import { classifyHttpStatusErrorKind } from "../providers.ts";
 import {
   comparePromptCacheSections,
   promptCacheSections,
@@ -58,10 +60,79 @@ type ArgumentSize = {
   longestRun: number;
 };
 
+export type ProviderStreamFailureMeta = {
+  readonly httpStatus?: number;
+  readonly providerErrorCode?: string;
+  readonly providerErrorType?: string;
+  readonly retryAfterMs?: number;
+  readonly shouldRetryHeader?: string;
+  readonly abortedByTerminalHttp?: boolean;
+};
+
 const localFailures = new WeakMap<AssistantMessage, AppError>();
+const streamFailureMeta = new WeakMap<AssistantMessage, ProviderStreamFailureMeta>();
 
 export function toolCallArgumentFailure(message: AssistantMessage): AppError | undefined {
   return localFailures.get(message);
+}
+
+export function providerStreamFailureMeta(
+  message: AssistantMessage,
+): ProviderStreamFailureMeta | undefined {
+  return streamFailureMeta.get(message);
+}
+
+function validStatus(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+    ? value
+    : undefined;
+}
+
+function nonEmptyCode(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isInteger(value)) return String(value);
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractDiagnosticFailureMeta(message: AssistantMessage): ProviderStreamFailureMeta {
+  const raw: unknown = "diagnostics" in message ? message.diagnostics : undefined;
+  if (!Array.isArray(raw)) return {};
+  for (let i = raw.length - 1; i >= 0; i -= 1) {
+    const entry: unknown = raw[i];
+    if (!isRecord(entry) || !isRecord(entry.details)) continue;
+    const details = entry.details;
+    const httpStatus = validStatus(details.status);
+    const nestedError = isRecord(details.error) ? details.error : undefined;
+    const providerErrorCode = nonEmptyCode(details.errorCode) ?? nonEmptyCode(nestedError?.code);
+    const providerErrorType = nonEmptyCode(nestedError?.type);
+    if (
+      httpStatus !== undefined ||
+      providerErrorCode !== undefined ||
+      providerErrorType !== undefined
+    ) {
+      return {
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        ...(providerErrorCode !== undefined ? { providerErrorCode } : {}),
+        ...(providerErrorType !== undefined ? { providerErrorType } : {}),
+      };
+    }
+  }
+  return {};
+}
+
+function extractThrownErrorMeta(error: unknown): ProviderStreamFailureMeta {
+  if (!isRecord(error)) return {};
+  const direct = validStatus(error.status) ?? validStatus(error.statusCode);
+  const responseStatus = isRecord(error.response) ? validStatus(error.response.status) : undefined;
+  const httpStatus = direct ?? responseStatus;
+  const providerErrorCode = nonEmptyCode(error.code);
+  const providerErrorType = nonEmptyCode(error.type);
+  return {
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(providerErrorCode !== undefined ? { providerErrorCode } : {}),
+    ...(providerErrorType !== undefined ? { providerErrorType } : {}),
+  };
 }
 
 function argumentSize(
@@ -87,6 +158,7 @@ export function guardToolCallArguments(params: {
   readonly stop: (error: AppError) => void;
   readonly failure: (error: unknown, usage?: Usage) => AssistantMessage;
   readonly onRunaway: (runaway: ToolCallArgumentRunaway) => void;
+  readonly onFailureMessage?: (message: AssistantMessage) => void;
 }): AssistantMessageEventStream {
   const guarded = createAssistantMessageEventStream();
   const sizes = new Map<number, ArgumentSize>();
@@ -145,10 +217,16 @@ export function guardToolCallArguments(params: {
         for (const part of event.message.content) {
           if (part.type === "toolCall" && checkFinal(part, event.message.usage)) return;
         }
+      } else if (event.type === "error") {
+        params.onFailureMessage?.(event.error);
       }
       guarded.push(event);
     }
-    guarded.end(await params.stream.result());
+    const finalMessage = await params.stream.result();
+    if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
+      params.onFailureMessage?.(finalMessage);
+    }
+    guarded.end(finalMessage);
   };
   void forward().catch((error: unknown) => {
     logWarn("pi_session_stream_forward_failed", {
@@ -156,7 +234,9 @@ export function guardToolCallArguments(params: {
       errorCode: errorCode(error),
       message: errorMessage(error),
     });
-    fail(params.failure(error));
+    const message = params.failure(error);
+    params.onFailureMessage?.(message);
+    fail(message);
   });
   return guarded;
 }
@@ -188,15 +268,6 @@ export type SessionStream = {
 
 export function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 409 || status === 429 || status >= 500;
-}
-
-export function classifyHttpRetryError(status: number): string {
-  if (status === 429) return "rate_limit";
-  if (status === 408 || status === 504) return "timeout";
-  if (status === 409) return "conflict";
-  if (status === 503 || status === 529) return "overloaded";
-  if (status >= 500) return "server_error";
-  return "http_error";
 }
 
 function headerValue(
@@ -303,24 +374,43 @@ export function createSessionStreamFn(
       sessionId: options?.sessionId ?? defaults.sessionId,
     };
     const installedOnResponse = merged.onResponse;
+    const runawayStop = new AbortController();
+    const terminalHttpStop = new AbortController();
     let transportErrorCount = 0;
+    let lastErrorResponse:
+      | {
+          readonly status: number;
+          readonly retryAfterMs?: number;
+          readonly shouldRetryHeader?: string;
+        }
+      | undefined;
     merged.onResponse = async (response, responseModel) => {
-      const shouldRetryHeader = headerValue(response.headers, "x-should-retry")?.toLowerCase();
-      const statusRetryable =
-        shouldRetryHeader === "true"
-          ? true
-          : shouldRetryHeader === "false"
-            ? false
-            : isRetryableHttpStatus(response.status);
-      if (response.status >= 400 && (statusRetryable || isRetryableHttpStatus(response.status))) {
+      if (response.status < 400) {
+        lastErrorResponse = undefined;
+      } else {
+        const shouldRetryHeader = headerValue(response.headers, "x-should-retry")?.toLowerCase();
+        const retryAfterMs = parseRetryAfterMs(response.headers);
+        lastErrorResponse = {
+          status: response.status,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          ...(shouldRetryHeader !== undefined ? { shouldRetryHeader } : {}),
+        };
+        const hardStopStatus =
+          response.status === 401 || response.status === 402 || response.status === 403;
+        const statusRetryable = hardStopStatus
+          ? false
+          : shouldRetryHeader === "true"
+            ? true
+            : shouldRetryHeader === "false"
+              ? false
+              : isRetryableHttpStatus(response.status);
         const retryIndex = transportErrorCount;
         transportErrorCount += 1;
         const attempt = transportErrorCount;
         const maxRetries = merged.maxRetries ?? defaults.maxRetries;
         const maxRetryDelayMs = merged.maxRetryDelayMs ?? defaults.maxRetryDelayMs;
-        const retryAfterMs = parseRetryAfterMs(response.headers);
         const delayMs = estimateProviderBackoffMs(retryIndex, retryAfterMs);
-        const errorKind = classifyHttpRetryError(response.status);
+        const errorKind = classifyHttpStatusErrorKind(response.status);
         const exceedsMaxDelay =
           retryAfterMs !== undefined && maxRetryDelayMs > 0 && retryAfterMs > maxRetryDelayMs;
         const willRetry = statusRetryable && attempt <= maxRetries && !exceedsMaxDelay;
@@ -358,8 +448,44 @@ export function createSessionStreamFn(
             ...(exceedsMaxDelay ? { exceedsMaxDelay: true, retryAfterMs } : {}),
           });
         }
+        if (
+          hardStopStatus &&
+          (shouldRetryHeader === "true" ||
+            (responseModel.api === "openai-codex-responses" && maxRetries > 0))
+        ) {
+          terminalHttpStop.abort();
+        }
       }
       await installedOnResponse?.(response, responseModel);
+    };
+    const attachFailureMeta = (message: AssistantMessage, thrown?: unknown) => {
+      if (streamFailureMeta.has(message)) return;
+      const diag = extractDiagnosticFailureMeta(message);
+      const fromThrown = thrown !== undefined ? extractThrownErrorMeta(thrown) : {};
+      const httpStatus = lastErrorResponse?.status ?? diag.httpStatus ?? fromThrown.httpStatus;
+      const providerErrorCode = diag.providerErrorCode ?? fromThrown.providerErrorCode;
+      const providerErrorType = diag.providerErrorType ?? fromThrown.providerErrorType;
+      const retryAfterMs = lastErrorResponse?.retryAfterMs;
+      const shouldRetryHeader = lastErrorResponse?.shouldRetryHeader;
+      const abortedByTerminalHttp = terminalHttpStop.signal.aborted;
+      if (
+        httpStatus === undefined &&
+        providerErrorCode === undefined &&
+        providerErrorType === undefined &&
+        retryAfterMs === undefined &&
+        shouldRetryHeader === undefined &&
+        !abortedByTerminalHttp
+      ) {
+        return;
+      }
+      streamFailureMeta.set(message, {
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        ...(providerErrorCode !== undefined ? { providerErrorCode } : {}),
+        ...(providerErrorType !== undefined ? { providerErrorType } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        ...(shouldRetryHeader !== undefined ? { shouldRetryHeader } : {}),
+        ...(abortedByTerminalHttp ? { abortedByTerminalHttp: true } : {}),
+      });
     };
     if (model.api === "anthropic-messages" && systemPromptStartsWithSpecialistPrefix(systemText)) {
       const installed = merged.onPayload;
@@ -370,10 +496,9 @@ export function createSessionStreamFn(
         return next === undefined ? split : next;
       };
     }
-    const runawayStop = new AbortController();
-    merged.signal = merged.signal
-      ? AbortSignal.any([merged.signal, runawayStop.signal])
-      : runawayStop.signal;
+    const signalParts: AbortSignal[] = [runawayStop.signal, terminalHttpStop.signal];
+    if (merged.signal) signalParts.unshift(merged.signal);
+    merged.signal = AbortSignal.any(signalParts);
     lastOptions = merged;
     try {
       const request = declareAtLeastOneTool(context);
@@ -399,6 +524,9 @@ export function createSessionStreamFn(
             ...runaway,
           });
         },
+        onFailureMessage: (message) => {
+          attachFailureMeta(message);
+        },
       });
     } catch (error) {
       const stopReason = merged.signal.aborted ? "aborted" : "error";
@@ -411,6 +539,7 @@ export function createSessionStreamFn(
         message: errorMessage(error),
       });
       const message = failureMessage(model, stopReason, errorMessage(error));
+      attachFailureMeta(message, error);
       const stream = createAssistantMessageEventStream();
       stream.push({ type: "error", reason: stopReason, error: message });
       stream.end(message);

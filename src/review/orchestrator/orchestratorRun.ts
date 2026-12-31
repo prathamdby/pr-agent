@@ -4,8 +4,9 @@ import type { Pool } from "pg";
 import type { PgBoss } from "pg-boss";
 import {
   combineAbortSignals,
+  findFatalProviderError,
   isCancelAbortError,
-  isProviderRefusalError,
+  isNonRetryableProviderError,
   type TurnEnd,
 } from "../../agent/providers.ts";
 import {
@@ -972,13 +973,23 @@ export async function runOrchestratedPrReview(
       disposeLateSession(sessionCreation);
     } else {
       recordCreateFailure(creation.error);
+      const fatal = findFatalProviderError(creation.error);
+      if (fatal !== undefined) throw fatal;
     }
   } catch (error) {
     recordCreateFailure(error);
+    const fatal = findFatalProviderError(error);
+    if (fatal !== undefined) throw fatal;
   }
 
   const specialistControllers = new Map<SpecialistId, AbortController>();
   let sessionRetired = session == null;
+  const fatalProviderState: { error: AppError | null } = { error: null };
+  const abortForFatalProviderError = (error: AppError) => {
+    fatalProviderState.error ??= error;
+    for (const controller of specialistControllers.values()) controller.abort();
+    void judgmentPool.abortAll(params.timing.returnByMs);
+  };
   let lastText = "";
   let publishAttempts = 0;
   let publishStepCount = 0;
@@ -1242,7 +1253,15 @@ export async function runOrchestratedPrReview(
           await stopForHostAbort();
           return { kind: "failed", error: appError };
         }
-        if (isProviderRefusalError(appError)) {
+        const fatal = findFatalProviderError(appError);
+        if (fatal !== undefined) {
+          recordClassifiedFailure(classifyFailure(fatal, { phase }));
+          abortForFatalProviderError(fatal);
+          if (target.kind === "primary") await retireSession();
+          else await target.session.abort().catch(() => undefined);
+          throw fatal;
+        }
+        if (isNonRetryableProviderError(appError)) {
           if (target.kind === "primary") await retireSession();
           else await target.session.abort().catch(() => undefined);
           break;
@@ -1339,6 +1358,11 @@ export async function runOrchestratedPrReview(
           ...errorLogFields(outcome.error),
           ...classifiedFailureLogFields(failure),
         });
+        const fatal = findFatalProviderError(outcome.error);
+        if (fatal !== undefined) {
+          abortForFatalProviderError(fatal);
+          return;
+        }
         scheduleTick();
       }
     });
@@ -1610,6 +1634,11 @@ export async function runOrchestratedPrReview(
         judgmentPool.release(lane);
       }
     } catch (error) {
+      const fatal = findFatalProviderError(error);
+      if (fatal !== undefined) {
+        abortForFatalProviderError(fatal);
+        return;
+      }
       await recordOutcome(outcome);
       if (outcome.kind !== "report") throw error;
       await recordUnjudgedReport(outcome, { reason: "judgment_failed", error });
@@ -1712,7 +1741,8 @@ export async function runOrchestratedPrReview(
             0,
             Math.min(params.cfg.review.specialistTimeoutMs, params.timing.remainingModelMs()),
           ),
-          shouldContinue: () => state.lifecycle.kind === "running",
+          shouldContinue: () =>
+            state.lifecycle.kind === "running" && fatalProviderState.error == null,
           signal: combineAbortSignals([params.signal, controller.signal]),
           evidenceLedger: setup.specialistLedgers[specialist],
           headSha: params.headSha,
@@ -1727,11 +1757,12 @@ export async function runOrchestratedPrReview(
 
     outcomes = await pumpSpecialistCompletions({
       pending,
-      shouldContinue: () => state.lifecycle.kind === "running",
+      shouldContinue: () => state.lifecycle.kind === "running" && fatalProviderState.error == null,
       onOutcome: handleSpecialistOutcome,
       maxInFlight: ORCHESTRATOR_JUDGMENT_MAX_SESSIONS,
     });
     await judgmentPool.disposeAll();
+    if (fatalProviderState.error != null) throw fatalProviderState.error;
     if (state.lifecycle.kind !== "running") return;
     for (const outcome of outcomes) {
       if (state.outcomes[outcome.specialist] != null) continue;
@@ -1765,6 +1796,7 @@ export async function runOrchestratedPrReview(
   };
 
   const runStep = async (step: ReviewStep) => {
+    if (fatalProviderState.error != null) throw fatalProviderState.error;
     switch (step.kind) {
       case "recon": {
         const recon = await sendWithRetry(
@@ -1927,6 +1959,7 @@ export async function runOrchestratedPrReview(
     let step = nextStep(null, stepFacts());
     while (step.kind !== "done") {
       await runStep(step);
+      if (fatalProviderState.error != null) throw fatalProviderState.error;
       step = nextStep(step.kind, stepFacts());
     }
   } catch (error) {

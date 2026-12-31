@@ -17,8 +17,10 @@ import {
   getSupportedThinkingLevels,
   isContextOverflow,
   isRetryableAssistantError,
+  type Api,
   type AssistantMessage,
   type Message,
+  type Model,
   type Tool as PiTool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
@@ -27,7 +29,7 @@ import {
   AppError,
   errorCode,
   errorMessage,
-  toAppError,
+  isAppError,
   type AppErrorCode,
 } from "../../errors/appError.ts";
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
@@ -50,11 +52,14 @@ import {
 } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
 import {
-  classifyProviderError,
+  classifyHttpStatusErrorKind,
+  classifyProviderFailure,
   combineAbortSignals,
+  createProviderAppError,
   exactUsageFromProviderUsage,
   mergeExactUsage,
   promptMetadataFromText,
+  providerErrorHttpStatus,
   type AgentRunnerToolExecutor,
   type TurnEnd,
 } from "../providers.ts";
@@ -70,9 +75,9 @@ import {
   systemPromptStartsWithSpecialistPrefix,
 } from "./promptCachePolicy.ts";
 import {
-  classifyHttpRetryError,
   createSessionStreamFn,
   isRetryableHttpStatus,
+  providerStreamFailureMeta,
   toolCallArgumentFailure,
   type ProviderRetryEvent,
 } from "./sessionStream.ts";
@@ -689,30 +694,49 @@ function absorbProducedMessages(
   }
 }
 
-const HTTP_STATUS_RE = /\b([45]\d{2})\b/g;
-
-function classifyTurnRetryError(message: string): {
-  readonly errorKind: string;
-  readonly httpStatus?: number;
-} {
-  let httpStatus: number | undefined;
-  for (const match of message.matchAll(HTTP_STATUS_RE)) {
+function extractRetryableStatusFromText(message: string): number | undefined {
+  for (const match of message.matchAll(/\b([45]\d{2})\b/g)) {
     const status = Number(match[1]);
-    if (isRetryableHttpStatus(status)) {
-      httpStatus = status;
-      break;
-    }
+    if (isRetryableHttpStatus(status)) return status;
   }
-  const providerKind = classifyProviderError(
-    new AppError({ domain: "provider", kind: "request_failed", message }),
-  );
-  const errorKind =
-    providerKind !== "unknown"
-      ? providerKind
-      : httpStatus !== undefined
-        ? classifyHttpRetryError(httpStatus)
-        : "provider_error";
-  return httpStatus !== undefined ? { errorKind, httpStatus } : { errorKind };
+  return undefined;
+}
+
+function assistantProviderFailure(assistant: AssistantMessage, model: Model<Api>) {
+  const meta = providerStreamFailureMeta(assistant);
+  const message =
+    assistant.errorMessage?.trim() ||
+    (meta?.httpStatus !== undefined
+      ? `HTTP ${meta.httpStatus}`
+      : assistant.stopReason === "aborted"
+        ? "Provider aborted the response stream"
+        : "Provider request failed");
+  return {
+    meta,
+    message,
+    classified: classifyProviderFailure({
+      httpStatus: meta?.httpStatus,
+      providerErrorCode: meta?.providerErrorCode,
+      providerErrorType: meta?.providerErrorType,
+      message,
+      provider: model.provider,
+      model: model.id,
+    }),
+  };
+}
+
+function toProviderAppError(assistant: AssistantMessage, model: Model<Api>): AppError {
+  const argumentFailure = toolCallArgumentFailure(assistant);
+  if (argumentFailure) return argumentFailure;
+  const { meta, message } = assistantProviderFailure(assistant, model);
+  return createProviderAppError({
+    httpStatus: meta?.httpStatus,
+    providerErrorCode: meta?.providerErrorCode,
+    providerErrorType: meta?.providerErrorType,
+    message,
+    provider: model.provider,
+    model: model.id,
+  });
 }
 
 async function runSessionTurn(
@@ -777,6 +801,17 @@ async function runSessionTurn(
     const assistant = lastAssistant(messages);
     if (!assistant || assistant.stopReason !== "error" || isProviderRefusal(assistant)) break;
     const argumentFailure = toolCallArgumentFailure(assistant);
+    const providerFailure =
+      argumentFailure === undefined
+        ? assistantProviderFailure(assistant, rt.config.model)
+        : undefined;
+    if (
+      providerFailure !== undefined &&
+      (providerFailure.classified.appErrorKind === "billing_exhausted" ||
+        providerFailure.classified.appErrorKind === "auth_failed")
+    ) {
+      break;
+    }
     if (!argumentFailure && isContextOverflow(assistant, rt.config.model.contextWindow)) {
       if (!(await rt.compaction.recoverOverflow(messages))) break;
       try {
@@ -797,14 +832,22 @@ async function runSessionTurn(
     dropTrailingErrorAssistant(messages);
     turnRetries += 1;
     const delayMs = SESSION_TURN_RETRY_BASE_DELAY_MS * 2 ** (turnRetries - 1);
-    const classified = classifyTurnRetryError(assistant.errorMessage ?? "");
+    const httpStatus =
+      providerFailure?.classified.httpStatus ??
+      extractRetryableStatusFromText(assistant.errorMessage ?? "");
+    const errorKind =
+      providerFailure !== undefined && providerFailure.classified.errorKind !== "unknown"
+        ? providerFailure.classified.errorKind
+        : httpStatus !== undefined
+          ? classifyHttpStatusErrorKind(httpStatus)
+          : "provider_error";
     rt.onRetry({
       attempt: turnRetries,
-      errorKind: classified.errorKind,
-      ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
+      errorKind,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
       delayMs,
       backoffMs: delayMs,
-      reason: classified.errorKind,
+      reason: errorKind,
     });
     try {
       await sleepForRetry(delayMs, rt.signal);
@@ -1258,24 +1301,18 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           const assistant = event.message;
           if (!workingMessages.includes(assistant)) workingMessages.push(assistant);
           if (isProviderRefusal(assistant)) turnFlags.refused = true;
-          if (assistant.stopReason === "error" && assistant.errorMessage?.trim()) {
-            terminalProviderError =
-              toolCallArgumentFailure(assistant) ??
-              new AppError({
-                domain: "provider",
-                kind: "request_failed",
-                message: assistant.errorMessage,
-              });
+          if (
+            assistant.stopReason === "error" &&
+            (assistant.errorMessage?.trim() ||
+              providerStreamFailureMeta(assistant)?.httpStatus !== undefined)
+          ) {
+            terminalProviderError = toProviderAppError(assistant, model);
           } else if (
             assistant.stopReason === "aborted" &&
             !isSessionAborted() &&
             !loopSignal.aborted
           ) {
-            terminalProviderError = new AppError({
-              domain: "provider",
-              kind: "request_failed",
-              message: assistant.errorMessage?.trim() || "Provider aborted the response stream",
-            });
+            terminalProviderError = toProviderAppError(assistant, model);
           } else if (assistant.stopReason !== "error") {
             terminalProviderError = undefined;
           }
@@ -1384,7 +1421,14 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
           throw terminalProviderError;
         }
         if (loopError !== undefined && !budget.stopped) {
-          throw toAppError(loopError, { domain: "provider", kind: "request_failed" });
+          if (isAppError(loopError)) throw loopError;
+          throw createProviderAppError({
+            httpStatus: providerErrorHttpStatus(loopError),
+            message: errorMessage(loopError),
+            provider: model.provider,
+            model: model.id,
+            cause: loopError,
+          });
         }
         dropTrailingErrorAssistant(workingMessages);
         committedMessages = workingMessages;
@@ -1442,6 +1486,7 @@ export async function createPiSession(params: PiSessionCreateParams): Promise<Pi
               : ("runtime.session_send_failed" satisfies AppErrorCode),
           failureDomain: classified.failureDomain,
           errorKind: classified.errorKind,
+          ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
           durationMs,
           ...usagePayload(aggregatedUsage),
         });

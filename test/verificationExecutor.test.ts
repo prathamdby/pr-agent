@@ -5,7 +5,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool, PoolClient } from "pg";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
 import type { PgBoss } from "pg-boss";
+import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
+import {
+  VERIFICATION_AUTH_FAILURE_TEXT,
+  VERIFICATION_BILLING_FAILURE_TEXT,
+} from "../src/settings/index.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 import {
   durablePrSurfaceControls,
@@ -2262,8 +2267,78 @@ describe("verification work definition", () => {
         resourceKey: expect.any(String),
         headSha: "a".repeat(40),
         leaseEpoch: 1,
+        reason: "generic",
       }),
     );
     expect(mocks.publishVerification).not.toHaveBeenCalled();
+  });
+
+  it("propagates billing reason and posts a slash fallback reply when no review summary comment exists", async () => {
+    mocks.publishVerificationFailure.mockResolvedValueOnce({
+      headSha: "a".repeat(40),
+      commentId: 0,
+      surface: "ci_cell",
+    });
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 raw-secret-credit-error",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    configureExecution(async (spec) => {
+      await spec.onTerminalFailure?.(
+        { ...item(), source: "slash" },
+        fakeDurablePrSurface(),
+        billingError,
+        1,
+      );
+    });
+
+    await runExecution();
+
+    expect(mocks.publishVerificationFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workItemId: "wi-1",
+        reason: "billing",
+      }),
+    );
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain(
+      VERIFICATION_BILLING_FAILURE_TEXT,
+    );
+    expect(durablePrSurfaceControls().replies[0]?.body).not.toContain("raw-secret-credit-error");
+
+    resetDurablePrSurface({ headSha: "a".repeat(40) });
+    mocks.publishVerificationFailure.mockClear();
+    mocks.publishVerificationFailure.mockResolvedValueOnce({
+      headSha: "a".repeat(40),
+      commentId: 0,
+      surface: "ci_cell",
+    });
+    const authError = new AppError({
+      domain: "provider",
+      kind: "auth_failed",
+      message: "401 raw-secret-key",
+      context: { httpStatus: 401 },
+    });
+    configureExecution(async (spec) => {
+      await spec.onTerminalFailure?.(
+        { ...item(), source: "slash" },
+        fakeDurablePrSurface(),
+        authError,
+        1,
+      );
+    });
+    await runExecution();
+
+    expect(mocks.publishVerificationFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workItemId: "wi-1",
+        reason: "auth",
+      }),
+    );
+    expect(durablePrSurfaceControls().replies).toHaveLength(1);
+    expect(durablePrSurfaceControls().replies[0]?.body).toContain(VERIFICATION_AUTH_FAILURE_TEXT);
+    expect(durablePrSurfaceControls().replies[0]?.body).not.toContain("raw-secret-key");
   });
 });
