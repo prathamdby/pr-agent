@@ -124,6 +124,27 @@ describe("verification failure projection transitions", () => {
       ),
     ).toBe(true);
   });
+
+  it("advances the CI revision when the verification failure reason changes on the same head", () => {
+    expect(
+      isEffectiveVerificationSignalTransition(
+        { active: true, headSha: "same-head", reason: "generic" },
+        { active: true, headSha: "same-head", reason: "billing" },
+      ),
+    ).toBe(true);
+    expect(
+      isEffectiveVerificationSignalTransition(
+        { active: true, headSha: "same-head", reason: "billing" },
+        { active: true, headSha: "same-head", reason: "auth" },
+      ),
+    ).toBe(true);
+    expect(
+      isEffectiveVerificationSignalTransition(
+        { active: true, headSha: "same-head", reason: "billing" },
+        { active: true, headSha: "same-head", reason: "billing" },
+      ),
+    ).toBe(false);
+  });
 });
 
 const OBJECTION_UPDATED_AT = "2026-01-01T14:32:47Z";

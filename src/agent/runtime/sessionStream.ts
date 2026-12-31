@@ -20,7 +20,11 @@ import { logWarn } from "../../evlog.ts";
 import { specialistSharedPrefix } from "../../prompts/shared.ts";
 import { SESSION_TOOL_CALL_ARGUMENT_MAX_CHARS } from "../../settings/index.ts";
 import { isRecord } from "../../util/typeGuards.ts";
-import { classifyHttpStatusErrorKind } from "../providers.ts";
+import {
+  classifyHttpStatusErrorKind,
+  classifyProviderFailure,
+  type ClassifiedProviderFailure,
+} from "../providers.ts";
 import {
   comparePromptCacheSections,
   promptCacheSections,
@@ -64,6 +68,7 @@ export type ProviderStreamFailureMeta = {
   readonly httpStatus?: number;
   readonly providerErrorCode?: string;
   readonly providerErrorType?: string;
+  readonly bodyMessage?: string;
   readonly retryAfterMs?: number;
   readonly shouldRetryHeader?: string;
   readonly abortedByTerminalHttp?: boolean;
@@ -374,6 +379,7 @@ export function createSessionStreamFn(
       sessionId: options?.sessionId ?? defaults.sessionId,
     };
     const installedOnResponse = merged.onResponse;
+    const baseFetch = merged.fetch ?? globalThis.fetch;
     const runawayStop = new AbortController();
     const terminalHttpStop = new AbortController();
     let transportErrorCount = 0;
@@ -382,21 +388,60 @@ export function createSessionStreamFn(
           readonly status: number;
           readonly retryAfterMs?: number;
           readonly shouldRetryHeader?: string;
+          readonly bodyMessage?: string;
+          readonly classified?: ClassifiedProviderFailure;
         }
       | undefined;
+    merged.fetch = async (input, init) => {
+      const response = await baseFetch(input, init);
+      if (response.status < 400) {
+        lastErrorResponse = undefined;
+      } else {
+        try {
+          const bodyMessage = (await response.clone().text()).slice(0, 16_384).trim();
+          const classified =
+            bodyMessage.length > 0
+              ? classifyProviderFailure({
+                  httpStatus: response.status,
+                  message: bodyMessage,
+                  provider: model.provider,
+                  model: model.id,
+                })
+              : undefined;
+          lastErrorResponse = {
+            status: response.status,
+            ...(bodyMessage.length > 0 ? { bodyMessage } : {}),
+            ...(classified !== undefined ? { classified } : {}),
+          };
+        } catch {
+          lastErrorResponse = { status: response.status };
+        }
+      }
+      return response;
+    };
     merged.onResponse = async (response, responseModel) => {
       if (response.status < 400) {
         lastErrorResponse = undefined;
       } else {
+        const prior = lastErrorResponse?.status === response.status ? lastErrorResponse : undefined;
         const shouldRetryHeader = headerValue(response.headers, "x-should-retry")?.toLowerCase();
         const retryAfterMs = parseRetryAfterMs(response.headers);
+        const priorClassified = prior?.classified;
         lastErrorResponse = {
           status: response.status,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
           ...(shouldRetryHeader !== undefined ? { shouldRetryHeader } : {}),
+          ...(prior?.bodyMessage !== undefined ? { bodyMessage: prior.bodyMessage } : {}),
+          ...(priorClassified !== undefined ? { classified: priorClassified } : {}),
         };
+        const bodyTerminal =
+          priorClassified?.appErrorKind === "billing_exhausted" ||
+          priorClassified?.appErrorKind === "auth_failed";
         const hardStopStatus =
-          response.status === 401 || response.status === 402 || response.status === 403;
+          response.status === 401 ||
+          response.status === 402 ||
+          response.status === 403 ||
+          bodyTerminal;
         const statusRetryable = hardStopStatus
           ? false
           : shouldRetryHeader === "true"
@@ -410,7 +455,10 @@ export function createSessionStreamFn(
         const maxRetries = merged.maxRetries ?? defaults.maxRetries;
         const maxRetryDelayMs = merged.maxRetryDelayMs ?? defaults.maxRetryDelayMs;
         const delayMs = estimateProviderBackoffMs(retryIndex, retryAfterMs);
-        const errorKind = classifyHttpStatusErrorKind(response.status);
+        const errorKind =
+          priorClassified !== undefined && priorClassified.errorKind !== "unknown"
+            ? priorClassified.errorKind
+            : classifyHttpStatusErrorKind(response.status);
         const exceedsMaxDelay =
           retryAfterMs !== undefined && maxRetryDelayMs > 0 && retryAfterMs > maxRetryDelayMs;
         const willRetry = statusRetryable && attempt <= maxRetries && !exceedsMaxDelay;
@@ -448,11 +496,12 @@ export function createSessionStreamFn(
             ...(exceedsMaxDelay ? { exceedsMaxDelay: true, retryAfterMs } : {}),
           });
         }
-        if (
-          hardStopStatus &&
+        const sdkWouldRetry =
+          maxRetries > 0 &&
           (shouldRetryHeader === "true" ||
-            (responseModel.api === "openai-codex-responses" && maxRetries > 0))
-        ) {
+            (shouldRetryHeader !== "false" && isRetryableHttpStatus(response.status)) ||
+            responseModel.api === "openai-codex-responses");
+        if (hardStopStatus && sdkWouldRetry) {
           terminalHttpStop.abort();
         }
       }
@@ -463,8 +512,12 @@ export function createSessionStreamFn(
       const diag = extractDiagnosticFailureMeta(message);
       const fromThrown = thrown !== undefined ? extractThrownErrorMeta(thrown) : {};
       const httpStatus = lastErrorResponse?.status ?? diag.httpStatus ?? fromThrown.httpStatus;
-      const providerErrorCode = diag.providerErrorCode ?? fromThrown.providerErrorCode;
+      const providerErrorCode =
+        diag.providerErrorCode ??
+        lastErrorResponse?.classified?.providerErrorCode ??
+        fromThrown.providerErrorCode;
       const providerErrorType = diag.providerErrorType ?? fromThrown.providerErrorType;
+      const bodyMessage = lastErrorResponse?.bodyMessage;
       const retryAfterMs = lastErrorResponse?.retryAfterMs;
       const shouldRetryHeader = lastErrorResponse?.shouldRetryHeader;
       const abortedByTerminalHttp = terminalHttpStop.signal.aborted;
@@ -472,6 +525,7 @@ export function createSessionStreamFn(
         httpStatus === undefined &&
         providerErrorCode === undefined &&
         providerErrorType === undefined &&
+        bodyMessage === undefined &&
         retryAfterMs === undefined &&
         shouldRetryHeader === undefined &&
         !abortedByTerminalHttp
@@ -482,6 +536,7 @@ export function createSessionStreamFn(
         ...(httpStatus !== undefined ? { httpStatus } : {}),
         ...(providerErrorCode !== undefined ? { providerErrorCode } : {}),
         ...(providerErrorType !== undefined ? { providerErrorType } : {}),
+        ...(bodyMessage !== undefined ? { bodyMessage } : {}),
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         ...(shouldRetryHeader !== undefined ? { shouldRetryHeader } : {}),
         ...(abortedByTerminalHttp ? { abortedByTerminalHttp: true } : {}),

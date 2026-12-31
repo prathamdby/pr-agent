@@ -985,11 +985,6 @@ export async function runOrchestratedPrReview(
   const specialistControllers = new Map<SpecialistId, AbortController>();
   let sessionRetired = session == null;
   const fatalProviderState: { error: AppError | null } = { error: null };
-  const abortForFatalProviderError = (error: AppError) => {
-    fatalProviderState.error ??= error;
-    for (const controller of specialistControllers.values()) controller.abort();
-    void judgmentPool.abortAll(params.timing.returnByMs);
-  };
   let lastText = "";
   let publishAttempts = 0;
   let publishStepCount = 0;
@@ -1083,6 +1078,17 @@ export async function runOrchestratedPrReview(
       };
     },
   });
+
+  const abortForFatalProviderError = (error: AppError) => {
+    fatalProviderState.error ??= error;
+    markPrimaryBootstrapDelivered();
+    for (const controller of specialistControllers.values()) controller.abort();
+    void judgmentPool.abortAll(params.timing.returnByMs);
+    if (!sessionRetired) {
+      sessionRetired = true;
+      if (session) void session.abort().catch(() => undefined);
+    }
+  };
 
   const retireSession = async () => {
     markPrimaryBootstrapDelivered();

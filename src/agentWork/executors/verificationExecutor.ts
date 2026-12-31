@@ -930,6 +930,7 @@ export function createVerificationWorkExecution({
           operationKey,
           mutationKind: "github.verification_failure_reply",
           fence: fenceForEpoch(leaseEpoch ?? null),
+          leaseEpoch: leaseEpoch ?? null,
           detail: { resourceKey: item.resourceKey, operationMarker: noticeMarker, reason },
           decodeResult: decodePostedReply,
           recover: async () =>

@@ -127,6 +127,7 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
       pathGate: createAskPathGate(),
       extraAllowedPaths: params.codeAnchor?.path ? [params.codeAnchor.path] : undefined,
     });
+    let observedEventUsage: AskRunResult["usage"];
     const session = await createFeaturePiSession({
       role: "ask",
       cfg,
@@ -136,6 +137,34 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
       executors: wrapExecutorsWithRateLimitCircuit(bundle.executors),
       sessionContext: params.sessionContext,
       hostSignal: params.signal,
+      eventSink: (event) => {
+        if (event.kind !== "usage") return;
+        if (
+          !(
+            (event.totalTokens ?? 0) > 0 ||
+            (event.inputTokens ?? 0) > 0 ||
+            (event.outputTokens ?? 0) > 0
+          )
+        ) {
+          return;
+        }
+        observedEventUsage = mergeExactUsage(observedEventUsage, {
+          estimated: false,
+          ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
+          ...(event.outputTokens !== undefined ? { outputTokens: event.outputTokens } : {}),
+          ...(event.cacheReadTokens !== undefined
+            ? { cacheReadTokens: event.cacheReadTokens }
+            : {}),
+          ...(event.cacheWriteTokens !== undefined
+            ? { cacheWriteTokens: event.cacheWriteTokens }
+            : {}),
+          ...(event.cacheWrite1hTokens !== undefined
+            ? { cacheWrite1hTokens: event.cacheWrite1hTokens }
+            : {}),
+          ...(event.totalTokens !== undefined ? { totalTokens: event.totalTokens } : {}),
+        });
+        params.onPartialUsage?.(observedEventUsage);
+      },
     });
 
     try {
@@ -149,7 +178,7 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
         checkpointId: "ask:ask",
       });
       usage = mergeExactUsage(usage, firstTurn.usage);
-      params.onPartialUsage?.(usage);
+      params.onPartialUsage?.(observedEventUsage ?? usage);
       let answer = { text: firstTurn.text.trim(), end: firstTurn.end };
       let finalizeRounds = 0;
 
@@ -165,7 +194,7 @@ export async function runAskRun(params: AskRunParams): Promise<AskRunResult> {
           maxToolRounds: 0,
         });
         usage = mergeExactUsage(usage, finalizeTurn.usage);
-        params.onPartialUsage?.(usage);
+        params.onPartialUsage?.(observedEventUsage ?? usage);
         const text = finalizeTurn.text.trim();
         if (text) answer = { text, end: finalizeTurn.end };
       }

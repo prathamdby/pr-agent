@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool, PoolClient } from "pg";
 import { mockWorkClaim } from "./helpers/executorDurableHarness.ts";
 import type { PgBoss } from "pg-boss";
+import { publishOnce, verificationFailureReplyOperationKey } from "../src/agentWork/publishOnce.ts";
 import { AppError } from "../src/errors/appError.ts";
 import * as evlog from "../src/evlog.ts";
 import {
@@ -2300,6 +2301,12 @@ describe("verification work definition", () => {
       expect.objectContaining({
         workItemId: "wi-1",
         reason: "billing",
+      }),
+    );
+    expect(vi.mocked(publishOnce)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operationKey: verificationFailureReplyOperationKey("o/r#1"),
+        leaseEpoch: 1,
       }),
     );
     expect(durablePrSurfaceControls().replies).toHaveLength(1);

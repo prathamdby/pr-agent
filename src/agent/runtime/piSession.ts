@@ -705,7 +705,9 @@ function extractRetryableStatusFromText(message: string): number | undefined {
 function assistantProviderFailure(assistant: AssistantMessage, model: Model<Api>) {
   const meta = providerStreamFailureMeta(assistant);
   const message =
+    (meta?.abortedByTerminalHttp ? meta.bodyMessage : undefined) ||
     assistant.errorMessage?.trim() ||
+    meta?.bodyMessage ||
     (meta?.httpStatus !== undefined
       ? `HTTP ${meta.httpStatus}`
       : assistant.stopReason === "aborted"

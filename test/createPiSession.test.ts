@@ -3675,4 +3675,62 @@ describe("Pi 1.0 compatibility", () => {
       await loop.close();
     }
   });
+
+  it("stops transport retries immediately on HTTP 429 insufficient_quota", async () => {
+    const warn = vi.spyOn(evlog, "logWarn").mockImplementation(() => undefined);
+    let requestCount = 0;
+    const loop = await startLoopback((_request, response) => {
+      requestCount += 1;
+      response.writeHead(429, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            message: "You exceeded your current quota, please check your plan and billing details.",
+            type: "insufficient_quota",
+            code: "insufficient_quota",
+          },
+        }),
+      );
+    });
+    try {
+      const path = writeCatalog(tempDir(), "lab", {
+        baseUrl: `${loop.origin}/v1`,
+        api: "openai-completions",
+        apiKey: EXPLICIT_LAB_KEY,
+        models: [{ id: "lab-model" }],
+      });
+      const base = labConfig(path);
+      const session = await createPiRunnerSession({
+        cfg: {
+          ...base,
+          provider: { ...base.provider, retryMax: 2 },
+        },
+        systemPrompt: SYS_MARKER,
+        tools: [],
+        executors: {},
+      });
+      await expect(session.send("check-429-quota", ASK_SEND_OPTS)).rejects.toMatchObject({
+        code: "provider.billing_exhausted",
+        context: expect.objectContaining({
+          httpStatus: 429,
+          providerErrorCode: "insufficient_quota",
+          billingReason: "insufficient_quota",
+        }),
+      });
+      expect(requestCount).toBe(1);
+      expect(warn).toHaveBeenCalledWith(
+        "pi_session_provider_http_error",
+        expect.objectContaining({
+          httpStatus: 429,
+          errorKind: "quota",
+          willRetry: false,
+        }),
+      );
+      expect(warn).not.toHaveBeenCalledWith("pi_session_provider_retry", expect.anything());
+      await session.dispose();
+    } finally {
+      warn.mockRestore();
+      await loop.close();
+    }
+  });
 });

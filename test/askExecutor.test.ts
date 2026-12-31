@@ -607,6 +607,41 @@ describe("ask work definition", () => {
     expect(durablePrSurfaceControls().replies[0]?.body).toContain(ASK_BILLING_FAILURE_MESSAGE);
     expect(durablePrSurfaceControls().replies[0]?.body).not.toContain("raw-secret-provider-detail");
     expect(ASK_AUTH_FAILURE_MESSAGE).toContain("credentials");
+
+    mocks.recordAskProviderUsage.mockClear();
+    mocks.runAskRun.mockImplementationOnce(async (runParams) => {
+      runParams.onPartialUsage?.({ estimated: false, totalTokens: 1200 });
+      throw billingError;
+    });
+    configureExecution(async (spec) => {
+      const item = askItem();
+      const prSurface = fakeDurablePrSurface();
+      await expect(
+        spec.execute(
+          item,
+          createDurableExecutionContext({
+            pool,
+            item,
+            prSurface,
+            headSha: "abc1234",
+            leaseEpoch: null,
+            job: makeDurableJobMetadata(),
+            beginAttempt: async () => mockWorkClaim(),
+            signal: new AbortController().signal,
+            getClaim: () => undefined,
+            getEscalation: () => undefined,
+          }),
+        ),
+      ).rejects.toBe(billingError);
+    });
+
+    await runExecution();
+
+    expect(mocks.recordAskProviderUsage).toHaveBeenCalledWith(pool, {
+      workItemId: "wi-1",
+      executionId: expect.any(String),
+      usage: { estimated: false, totalTokens: 1200 },
+    });
   });
 
   it("posts exactly one failure reply when a fresh hook finds nothing durable", async () => {

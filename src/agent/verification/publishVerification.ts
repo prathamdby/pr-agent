@@ -2,7 +2,7 @@ import type { PgBoss } from "pg-boss";
 import { errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
 import type { PrConversationComment } from "../../github/prSurface.ts";
-import type { VerificationFailureReason } from "../../review/ci.ts";
+import { parseVerificationFailureReason, type VerificationFailureReason } from "../../review/ci.ts";
 import { parseReviewMetaFromCommentBody } from "../../review/run/reviewRender.ts";
 import {
   LEGACY_REVIEW_SUMMARY_SENTINELS,
@@ -1459,6 +1459,7 @@ function priorFromDetail(detail: Record<string, unknown> | null): VerificationSi
   return {
     active: detail.active !== false && headSha != null,
     headSha,
+    reason: parseVerificationFailureReason(detail.reason),
   };
 }
 
@@ -1483,6 +1484,7 @@ async function writeVerificationSignal(params: PublishVerificationFailureParams,
     const effective = isEffectiveVerificationSignalTransition(priorFromDetail(priorDetail), {
       active,
       headSha: params.headSha,
+      reason: params.reason ?? "generic",
     });
     await advancePrHeadCiRevisionForVerificationSignal(client, {
       owner: params.prSurface.owner,
