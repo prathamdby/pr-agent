@@ -257,7 +257,13 @@ describe("classifyFailure", () => {
                       error.code === "github.review_thread_resolution_denied" ||
                       error.code === "github.essential_access_denied"
                         ? "forbidden"
-                        : "unknown",
+                        : error.code === "provider.billing_exhausted"
+                          ? "billing"
+                          : error.code === "provider.auth_failed"
+                            ? "auth"
+                            : error.code === "provider.rate_limited"
+                              ? "rate_limit"
+                              : "unknown",
                   }
                 : {
                     failureDomain: "internal",
@@ -576,8 +582,42 @@ describe("retryDispositionFor", () => {
   it.each([
     { domain: "agent", kind: "session_aborted" },
     { domain: "review", kind: "specialist_aborted" },
+    { domain: "provider", kind: "billing_exhausted" },
+    { domain: "provider", kind: "auth_failed" },
+    { domain: "provider", kind: "refusal" },
+    { domain: "provider", kind: "model_not_found" },
+    { domain: "provider", kind: "missing_tool_executor" },
   ] as const)("classifies %j as terminal", (shape) => {
-    expect(retryDispositionFor(new AppError({ ...shape, message: "aborted" }))).toBe("terminal");
+    expect(retryDispositionFor(new AppError({ ...shape, message: "terminal" }))).toBe("terminal");
+  });
+
+  it("keeps provider.rate_limited transient and preserves httpStatus 402 through specialist_failed causes", () => {
+    const rateLimited = new AppError({
+      domain: "provider",
+      kind: "rate_limited",
+      message: "429 Too Many Requests",
+      context: { httpStatus: 429 },
+    });
+    expect(retryDispositionFor(rateLimited)).toBe("transient");
+
+    const billing = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 Payment Required",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    const wrapped = new AppError({
+      domain: "review",
+      kind: "specialist_failed",
+      message: "correctness specialist failed after 1 attempt(s)",
+      cause: billing,
+    });
+    expect(retryDispositionFor(wrapped)).toBe("terminal");
+    expect(classifyFailure(wrapped)).toMatchObject({
+      failureDomain: "provider",
+      errorKind: "billing",
+      httpStatus: 402,
+    });
   });
 
   it("does not terminalise an unrelated AppError code", () => {

@@ -7,7 +7,10 @@ import {
   type Model,
 } from "@earendil-works/pi-ai";
 import { errorCode, errorMessage } from "../../errors/appError.ts";
+import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { logWarn } from "../../evlog.ts";
+import { createProviderAppError, isNonRetryableProviderError } from "../providers.ts";
+import { providerStreamFailureMeta } from "./sessionStream.ts";
 import {
   CONTEXT_SATURATION_WARN_RATIO,
   SESSION_OVERFLOW_COMPACT_MAX,
@@ -197,12 +200,37 @@ async function summarizeMessages(
     const response = await stream.result();
     trace?.endCompaction(response);
     if (response.stopReason === "error" || response.stopReason === "aborted") {
+      const meta = providerStreamFailureMeta(response);
+      const appError =
+        response.stopReason === "error" || meta?.abortedByTerminalHttp
+          ? createProviderAppError({
+              httpStatus: meta?.httpStatus,
+              providerErrorCode: meta?.providerErrorCode,
+              providerErrorType: meta?.providerErrorType,
+              message:
+                response.errorMessage?.trim() ||
+                (meta?.httpStatus !== undefined
+                  ? `HTTP ${meta.httpStatus}`
+                  : "Provider compaction failed"),
+              provider: model.provider,
+              model: model.id,
+            })
+          : undefined;
       logWarn("session_compaction_summarize_failed", {
         provider: model.provider,
         model: model.id,
         stopReason: response.stopReason,
-        ...(response.errorMessage ? { message: response.errorMessage } : {}),
+        ...(appError !== undefined
+          ? classifiedFailureLogFields(
+              classifyFailure(appError, { provider: model.provider, model: model.id }),
+            )
+          : response.errorMessage
+            ? { message: response.errorMessage }
+            : {}),
       });
+      if (appError !== undefined && isNonRetryableProviderError(appError)) {
+        throw appError;
+      }
       return undefined;
     }
     const text = contentText(response.content).trim();
@@ -216,6 +244,7 @@ async function summarizeMessages(
     return text;
   } catch (error) {
     trace?.endCompaction(undefined);
+    if (isNonRetryableProviderError(error)) throw error;
     logWarn("session_compaction_summarize_failed", {
       provider: model.provider,
       model: model.id,

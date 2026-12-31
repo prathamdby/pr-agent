@@ -22,12 +22,14 @@ import {
 } from "../../github/rateLimitCircuit.ts";
 import {
   injectVerificationFailureIntoCiCell,
+  parseVerificationFailureReason,
   renderVerificationFailureBlock,
   applyCiProjectionBodyUpdate,
   decideCiProjectionBodyUpdate,
   renderCiSummaryCell,
   shouldRenderCiSummaryRow,
   formatReviewActionLineCiStatus,
+  type VerificationFailureReason,
 } from "../../review/ci.ts";
 import {
   CI_SUMMARY_SYSTEM_PROMPT,
@@ -76,7 +78,8 @@ import { httpStatus, isGithubRateLimitError } from "../../github/githubErrors.ts
 import { getProgressCommentOwner } from "../publishRecordRepository.ts";
 import { getWorkItemCore } from "../workItemStateRepository.ts";
 import { prResourceKey, type CiProjectionJobData } from "../types.ts";
-import { errorMessage } from "../../errors/appError.ts";
+import { errorLogFields, errorMessage } from "../../errors/appError.ts";
+import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import {
   loadGithubCapabilityObservation,
   loadGithubCiSourceAvailability,
@@ -135,7 +138,10 @@ function createAgentCiSummaryAuthor(cfg: Config): CiSummaryAuthor {
       });
       return fields;
     } catch (error) {
-      logWarn("review_ci_summary_author_failed", { message: errorMessage(error) });
+      logWarn("review_ci_summary_author_failed", {
+        ...errorLogFields(error),
+        ...classifiedFailureLogFields(classifyFailure(error, { phase: "ci_summary" })),
+      });
       return null;
     } finally {
       await session.dispose();
@@ -268,29 +274,34 @@ async function reconcileOwnVerdicts(params: {
   }
 }
 
-async function verificationFailureActive(
+async function verificationFailureState(
   pool: Pool,
   resourceKey: string,
   headSha: string,
-): Promise<boolean> {
+): Promise<VerificationFailureReason | null> {
   const detail = await createPublishContext(pool, {
     resourceKey: resourceKey,
     reviewLens: VERIFICATION_PUBLISH_LENS,
   }).latest("verification_failure");
-  if (detail == null) return false;
-  if (detail.active === false) return false;
-  return detail.headSha === headSha;
+  if (detail == null) return null;
+  if (detail.active === false) return null;
+  if (detail.headSha !== headSha) return null;
+  return parseVerificationFailureReason(detail.reason);
 }
 
-function renderProjectedCell(row: PrHeadCiStateRow, injectFailure: boolean): string | null {
+function renderProjectedCell(
+  row: PrHeadCiStateRow,
+  failureReason: VerificationFailureReason | null,
+): string | null {
   const rendered = ciSummaryFromFacts(row.checks, row.version, row.authored, {
     checkRunsComplete: headCiFactsAreComplete(row.rollup),
     sourceAvailability: row.sourceAvailability,
   });
   if (!shouldRenderCiSummaryRow(rendered.summary)) return null;
   let cell = renderCiSummaryCell(rendered.summary, row.headSha, rendered.version);
-  if (injectFailure)
-    cell = injectVerificationFailureIntoCiCell(cell, renderVerificationFailureBlock());
+  if (failureReason !== null) {
+    cell = injectVerificationFailureIntoCiCell(cell, renderVerificationFailureBlock(failureReason));
+  }
   return cell;
 }
 
@@ -428,7 +439,7 @@ async function projectOnePr(params: {
     });
   }
 
-  const [, injectFailure, commentsResult] = await Promise.all([
+  const [, verificationFailureReason, commentsResult] = await Promise.all([
     staleHead
       ? Promise.resolve()
       : reconcileOwnVerdicts({
@@ -440,13 +451,13 @@ async function projectOnePr(params: {
           prNumber: params.prNumber,
           headSha: params.data.headSha,
         }),
-    verificationFailureActive(params.pool, resourceKey, params.data.headSha),
+    verificationFailureState(params.pool, resourceKey, params.data.headSha),
     params.prSurface.listConversationComments().then(
       (result) => ({ ok: true as const, comments: result.comments }),
       (error: unknown) => ({ ok: false as const, error }),
     ),
   ]);
-  const nextCell = renderProjectedCell(params.row, injectFailure);
+  const nextCell = renderProjectedCell(params.row, verificationFailureReason);
   const actionPhrase = projectedActionPhrase(params.row);
 
   if (!commentsResult.ok) {
@@ -1099,7 +1110,8 @@ export async function executeCiProjectionJob(
       owner: data.owner,
       repo: data.repo,
       headSha: data.headSha,
-      message: errorMessage(error),
+      ...errorLogFields(error),
+      ...classifiedFailureLogFields(classifyFailure(error, { phase: "ci_summary" })),
     });
   }
 

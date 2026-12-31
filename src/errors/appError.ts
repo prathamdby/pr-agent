@@ -113,9 +113,12 @@ export const APP_ERROR_KINDS = {
     "unsafe_root_prefix",
   ],
   provider: [
+    "auth_failed",
+    "billing_exhausted",
     "missing_tool_executor",
     "model_not_found",
     "protocol_invalid",
+    "rate_limited",
     "refusal",
     "request_failed",
     "tool_call_arguments_exceeded",

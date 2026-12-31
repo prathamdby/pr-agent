@@ -149,6 +149,10 @@ export function verificationThreadOperationKey(rootCommentId: number): string {
   return `verification:thread:${rootCommentId}`;
 }
 
+export function verificationFailureReplyOperationKey(resourceKey: string): string {
+  return `verification:failure_reply:${resourceKey}`;
+}
+
 export function verificationObjectionAnswerOperationKey(
   rootCommentId: number,
   objectionCommentId: number,

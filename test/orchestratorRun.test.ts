@@ -1765,6 +1765,114 @@ describe("runOrchestratedPrReview", () => {
     });
   });
 
+  it("aborts sibling specialists and rejects when any specialist fails with provider.billing_exhausted", async () => {
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 Payment Required",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    const run = runOrchestratedPrReview(params());
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    await vi.waitFor(() => expect(testState.publishOrder).toEqual(["correctness"]));
+    testState.outcomes.get("security")?.resolve({
+      kind: "error",
+      specialist: "security",
+      durationMs: 1,
+      error: new AppError({
+        domain: "review",
+        kind: "specialist_failed",
+        message: "security specialist failed after 1 attempt(s)",
+        cause: billingError,
+      }),
+    });
+    testState.outcomes.get("quality")?.resolve(failed("quality", "aborted"));
+    testState.outcomes.get("tests")?.resolve(failed("tests", "aborted"));
+
+    await expect(run).rejects.toMatchObject({
+      code: "provider.billing_exhausted",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    expect(testState.deterministicSummaries).toHaveLength(0);
+    expect(testState.failureNotices).toBe(0);
+  });
+
+  it("aborts an active primary judgment session immediately when another specialist fails with provider.billing_exhausted", async () => {
+    let resolveJudgmentStart = () => undefined;
+    const judgmentStarted = new Promise<void>((resolve) => {
+      resolveJudgmentStart = () => {
+        resolve();
+      };
+    });
+    let resolveJudgmentGate = () => undefined;
+    const judgmentGate = new Promise<void>((resolve) => {
+      resolveJudgmentGate = () => {
+        resolve();
+      };
+    });
+    const primaryAbort = vi.fn(async () => {
+      resolveJudgmentGate();
+    });
+    const customCreateSession = vi.fn(
+      async (sessionParams: {
+        readonly executors: Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
+      }) => ({
+        role: "orchestrator" as const,
+        send: vi.fn(async (_prompt: string, opts?: { readonly phase?: string }) => {
+          if (opts?.phase === "recon") {
+            await sessionParams.executors.submit_specialist_brief?.(defaultSubmittedBrief());
+            return { text: "brief submitted", end: "completed" as const };
+          }
+          if (opts?.phase === "judgment") {
+            resolveJudgmentStart();
+            await judgmentGate;
+            throw new AppError({
+              domain: "agent",
+              kind: "session_aborted",
+              message: "aborted during judgment",
+            });
+          }
+          return { text: "ok", end: "completed" as const };
+        }),
+        abort: primaryAbort,
+        dispose: vi.fn(async () => undefined),
+      }),
+    );
+
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 Payment Required",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    const run = runOrchestratedPrReview({
+      ...params(),
+      createSession: customCreateSession as never,
+    });
+    testState.outcomes.get("correctness")?.resolve(report("correctness"));
+    await judgmentStarted;
+    testState.outcomes.get("security")?.resolve({
+      kind: "error",
+      specialist: "security",
+      durationMs: 1,
+      error: new AppError({
+        domain: "review",
+        kind: "specialist_failed",
+        message: "security specialist failed after 1 attempt(s)",
+        cause: billingError,
+      }),
+    });
+    testState.outcomes.get("quality")?.resolve(failed("quality", "aborted"));
+    testState.outcomes.get("tests")?.resolve(failed("tests", "aborted"));
+
+    await expect(run).rejects.toMatchObject({
+      code: "provider.billing_exhausted",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    expect(primaryAbort).toHaveBeenCalled();
+    expect(testState.publishOrder).toEqual([]);
+  });
+
   it("publishes a deterministic summary when synthesis never calls publish_summary", async () => {
     testState.synthesisPublishesSummary = false;
     const run = runOrchestratedPrReview(params());

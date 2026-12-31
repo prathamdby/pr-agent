@@ -439,7 +439,7 @@ export async function setReviewCommitStatus(
     sha,
     state: params.state,
     context: OWN_COMMIT_STATUS_CONTEXT,
-    description: params.description,
+    description: params.description.slice(0, 140),
     target_url: params.targetUrl,
   });
 }

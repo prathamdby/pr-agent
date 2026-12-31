@@ -73,6 +73,7 @@ export type AgentLifecycleEvent = BaseEvent &
         readonly failureCode: string;
         readonly failureDomain?: string;
         readonly errorKind?: string;
+        readonly httpStatus?: number;
         readonly durationMs?: number;
       } & TokenCounts)
   );
@@ -264,6 +265,14 @@ export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent |
       if (!failureCode) return dropLifecycleEvent("invalid_failure_code", kind);
       const failureDomain = matchStr(raw.failureDomain, /^[a-z][a-z0-9_.]{0,127}$/i);
       const errorKind = matchStr(raw.errorKind, /^[a-z][a-z0-9_.]{0,127}$/i);
+      const rawHttpStatus = asFinite(raw.httpStatus);
+      const httpStatus =
+        rawHttpStatus != null &&
+        Number.isInteger(rawHttpStatus) &&
+        rawHttpStatus >= 100 &&
+        rawHttpStatus <= 599
+          ? rawHttpStatus
+          : undefined;
       return {
         ...base,
         kind,
@@ -273,6 +282,7 @@ export function sanitizeAgentLifecycleEvent(raw: unknown): AgentLifecycleEvent |
         failureCode,
         ...(failureDomain ? { failureDomain } : {}),
         ...(errorKind ? { errorKind } : {}),
+        ...(httpStatus != null ? { httpStatus } : {}),
         ...pickMetrics(raw),
       };
     }
@@ -378,6 +388,7 @@ export function lifecycleEventToInsertRow(
       failureCode = event.failureCode;
       if (event.failureDomain != null) detail.failureDomain = event.failureDomain;
       if (event.errorKind != null) detail.errorKind = event.errorKind;
+      if (event.httpStatus != null) detail.httpStatus = event.httpStatus;
       if (event.durationMs != null) detail.durationMs = event.durationMs;
       copyTokens(event);
       break;

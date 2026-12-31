@@ -18,8 +18,46 @@ import {
   cancelPendingPushFollowUp,
   cancelPendingStaleHeadReplacement,
 } from "../reviewReschedule.ts";
+import {
+  isProviderAuthFailedError,
+  isProviderBillingExhaustedError,
+} from "../../agent/providers.ts";
 import { errorCode, errorMessage, isAppError } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
+import {
+  REVIEW_AUTH_FAILURE_NOTE,
+  REVIEW_BILLING_FAILURE_NOTE,
+  REVIEW_CHECK_RUN_AUTH_SUMMARY,
+  REVIEW_CHECK_RUN_BILLING_SUMMARY,
+} from "../../settings/index.ts";
+
+function reviewTerminalFailureCopy(error: unknown): {
+  readonly note?: string;
+  readonly suffix: string;
+  readonly checkSummary?: string;
+} {
+  if (isProviderBillingExhaustedError(error)) {
+    return {
+      note: REVIEW_BILLING_FAILURE_NOTE,
+      suffix: "",
+      checkSummary: REVIEW_CHECK_RUN_BILLING_SUMMARY,
+    };
+  }
+  if (isProviderAuthFailedError(error)) {
+    return {
+      note: REVIEW_AUTH_FAILURE_NOTE,
+      suffix: "",
+      checkSummary: REVIEW_CHECK_RUN_AUTH_SUMMARY,
+    };
+  }
+  if (isAppError(error) && error.code === "github.essential_access_denied") {
+    return {
+      suffix:
+        "\n\nGitHub installation access is missing for this review. Restore the repository grants, then run `/review`.",
+    };
+  }
+  return { suffix: "" };
+}
 
 export function createReviewWorkExecution({
   cfg,
@@ -110,6 +148,11 @@ export function createReviewWorkExecution({
         }).close(ownVerdictFromSummaryDetail(summaryDetail));
         return;
       }
+      const failureCopy = reviewTerminalFailureCopy(error);
+      const crashedOutcome =
+        failureCopy.checkSummary !== undefined
+          ? ({ kind: "crashed", summary: failureCopy.checkSummary } as const)
+          : ({ kind: "crashed" } as const);
       if ((prSurface.capabilities?.access("commentsWrite") ?? "available") !== "available") {
         await reviewVerdict({
           pool,
@@ -123,38 +166,45 @@ export function createReviewWorkExecution({
           headSha: item.headSha,
           leaseEpoch,
           commitStatusEnabled: cfg.features.commitStatus,
-        }).close({ kind: "crashed" });
+        }).close(crashedOutcome);
         return;
       }
       const owner = await getProgressCommentOwner(pool, item.resourceKey, reviewLens);
       const weOwnStub = owner == null || owner.workItemId === item.id;
       let commentId: number | null = null;
       if (weOwnStub) {
-        const missingInstallationAccess =
-          isAppError(error) && error.code === "github.essential_access_denied";
-        const accessSuffix = missingInstallationAccess
-          ? "\n\nGitHub installation access is missing for this review. Restore the repository grants, then run `/review`."
-          : "";
-        const findingView = buildFindingView(
-          await loadFindingInventoryOrUnavailable(prSurface, {
-            renames: new Map(),
-            deletedPaths: new Set(),
-          }),
-          { kind: "not_reviewed" },
-          cfg.review.checkFailSeverity,
-        );
-        const notice = `${renderFailureNoticeWithFindings(reviewLens, findingView, accessSuffix.length)}${accessSuffix}`;
-        const summary = await createReviewSummaryComment({
-          prSurface,
-          reviewLens,
-          coordination: {
-            pool,
-            resourceKey: item.resourceKey,
+        try {
+          const findingView = buildFindingView(
+            await loadFindingInventoryOrUnavailable(prSurface, {
+              renames: new Map(),
+              deletedPaths: new Set(),
+            }),
+            { kind: "not_reviewed" },
+            cfg.review.checkFailSeverity,
+          );
+          const notice = `${renderFailureNoticeWithFindings(reviewLens, findingView, failureCopy.suffix.length, failureCopy.note)}${failureCopy.suffix}`;
+          const summary = await createReviewSummaryComment({
+            prSurface,
+            reviewLens,
+            coordination: {
+              pool,
+              resourceKey: item.resourceKey,
+              workItemId: item.id,
+              leaseEpoch,
+            },
+          }).conclude({ body: notice });
+          commentId = summary.id > 0 ? summary.id : null;
+        } catch (commentError) {
+          const code = errorCode(commentError);
+          logWarn("review_terminal_failure_comment_failed", {
             workItemId: item.id,
-            leaseEpoch,
-          },
-        }).conclude({ body: notice });
-        commentId = summary.id > 0 ? summary.id : null;
+            owner: item.owner,
+            repo: item.repo,
+            pr: item.prNumber,
+            errorMessage: errorMessage(commentError),
+            ...(code !== undefined ? { errorCode: code } : {}),
+          });
+        }
       }
       await reviewVerdict({
         pool,
@@ -169,7 +219,7 @@ export function createReviewWorkExecution({
         leaseEpoch,
         commitStatusEnabled: cfg.features.commitStatus,
         summaryCommentId: commentId,
-      }).close({ kind: "crashed" });
+      }).close(crashedOutcome);
     },
   };
 }

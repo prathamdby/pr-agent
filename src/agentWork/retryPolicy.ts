@@ -1,4 +1,4 @@
-import { isCancelAbortError } from "../agent/providers.ts";
+import { isCancelAbortError, isNonRetryableProviderError } from "../agent/providers.ts";
 import { resolveModelPolicy } from "../agent/runtime/types.ts";
 import type { ModelAssignment } from "../agent/runtime/types.ts";
 import {
@@ -22,6 +22,7 @@ const DETERMINISTIC_FAILURE_CODES: ReadonlySet<AppErrorCode> = new Set([
 export function retryDispositionFor(error: unknown): RetryDisposition {
   if (isStaleHeadReplacementExhausted(error)) return "terminal";
   if (isCancelAbortError(error)) return "terminal";
+  if (isNonRetryableProviderError(error)) return "terminal";
   if (
     isAppError(error) &&
     (error.code === "agent_work.attempts_exhausted" ||

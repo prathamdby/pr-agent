@@ -38,6 +38,14 @@ export const AGENT_FIX_PROMPT_ACCORDION_SUMMARY = "Fix all findings (agent promp
 
 export const REVIEW_OVERVIEW_ALERT = "NOTE";
 export const REVIEW_FAILURE_ALERT = "CAUTION";
+export const REVIEW_BILLING_FAILURE_NOTE =
+  "Review could not run because the AI provider rejected the request for billing or credit limits. Ask the instance operator to restore provider credits, then run `/review`.";
+export const REVIEW_AUTH_FAILURE_NOTE =
+  "Review could not run because the AI provider rejected the configured credentials. Ask the instance operator to check the provider API key, then run `/review`.";
+export const REVIEW_CHECK_RUN_BILLING_SUMMARY =
+  "PR Agent could not run the review: AI provider credits or billing limit reached.";
+export const REVIEW_CHECK_RUN_AUTH_SUMMARY =
+  "PR Agent could not run the review: AI provider authentication failed.";
 export const REVIEW_PROGRESS_NOTE = "Review in progress on the latest commit.";
 export const REVIEW_PROGRESS_QUEUED_NOTE = "Review queued on the latest commit.";
 export const REVIEW_AWAITING_APPROVAL_NOTE =

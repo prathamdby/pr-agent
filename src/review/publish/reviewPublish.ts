@@ -37,7 +37,8 @@ import {
 import { prResourceKey } from "../../agentWork/types.ts";
 import { fenceForEpoch } from "../../agentWork/writeFence.ts";
 import { withSessionLock } from "../../db/sessionLock.ts";
-import { AppError, errorMessage, isAppError } from "../../errors/appError.ts";
+import { AppError, errorLogFields, errorMessage, isAppError } from "../../errors/appError.ts";
+import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { logWarn } from "../../evlog.ts";
 import {
   isDefinitelyNoAcceptanceReviewError,
@@ -948,7 +949,10 @@ export async function resolveBoundPolicyFootersWithStatus(params: {
   try {
     yesIds = await params.judge(judgePairs);
   } catch (error) {
-    logWarn("bound_policy_judge_failed", { message: errorMessage(error) });
+    logWarn("bound_policy_judge_failed", {
+      ...errorLogFields(error),
+      ...classifiedFailureLogFields(classifyFailure(error, { phase: "ci_summary" })),
+    });
     return { ok: false, boundByKey: new Map() };
   }
   return { ok: true, boundByKey: attachJudgedBoundPaths({ pairs: numbered, yesIds }) };

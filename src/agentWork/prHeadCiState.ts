@@ -23,6 +23,7 @@ import {
   type CiCheckRunSnapshot,
   type CiLegacyStatus,
   type CiRollup,
+  type VerificationFailureReason,
   type CiSourceAvailability,
   type RenderableHeadCi,
 } from "../review/ci.ts";
@@ -86,6 +87,7 @@ export type TerminalReviewForHead = {
 export type VerificationSignalPrior = {
   readonly active: boolean;
   readonly headSha: string | null;
+  readonly reason?: VerificationFailureReason;
 };
 export type ProjectionRepairCandidate = {
   readonly owner: string;
@@ -542,10 +544,16 @@ export function refreshPrHeadCiFromGithubSnapshot(pool: Pool, input: GithubSnaps
 
 export function isEffectiveVerificationSignalTransition(
   prior: VerificationSignalPrior | null,
-  next: { readonly active: boolean; readonly headSha: string },
+  next: {
+    readonly active: boolean;
+    readonly headSha: string;
+    readonly reason?: VerificationFailureReason;
+  },
 ): boolean {
   if (prior == null || !prior.active) return next.active;
-  return next.active ? prior.headSha !== next.headSha : prior.headSha === next.headSha;
+  if (!next.active) return prior.headSha === next.headSha;
+  if (prior.headSha !== next.headSha) return true;
+  return (prior.reason ?? "generic") !== (next.reason ?? "generic");
 }
 
 export async function advancePrHeadCiRevisionForVerificationSignal(

@@ -312,7 +312,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     defaultSpec: { kind: "value", value: DEFAULT_PI_FALLBACK_PROVIDER },
     docDefaultOverride: "empty",
     notes:
-      "Optional shared fallback provider; must be set with `PI_FALLBACK_MODEL`. Retry escalation runs attempt 2 and later on the fallback model",
+      "Optional shared fallback provider; must be set with `PI_FALLBACK_MODEL`. Retry escalation runs attempt 2 and later on the fallback model for retryable failures only (terminal provider billing and authentication errors fail fast without fallback)",
     exampleComments: [
       "Optional shared fallback (both required to enable; availability failures only)",
     ],
@@ -339,7 +339,7 @@ export const ENV_SURFACES: Readonly<Record<EnvKey, EnvSurfaceSpec>> = {
     docSection: "required",
     defaultSpec: { kind: "value", value: DEFAULT_PI_PROVIDER_RETRY_MAX },
     notes:
-      "Extra transport attempts per provider request on retryable 429/5xx/network failures; `0` disables provider transport retry, not Core turn retry after a retryable assistant error (`SESSION_TURN_RETRY_MAX`)",
+      "Extra transport attempts per provider request on retryable 429/5xx/network failures (never 401/402/403 or confirmed billing exhaustion); `0` disables provider transport retry, not Core turn retry after a retryable assistant error (`SESSION_TURN_RETRY_MAX`)",
     exampleComments: [
       "Extra transport attempts per provider request on retryable 429/5xx/network failures; 0 disables transport retry",
     ],

@@ -253,7 +253,12 @@ export function classifyFailure(error: unknown, hints?: ClassifyFailureHints): C
   if (hints?.domain === "github")
     return finalize(error, "github", classifyGithubError(error), hints);
   if (hints?.domain === "provider") {
-    const kind = classifyProviderError(error);
+    const nodes = walkErrors(error);
+    const providerNode = nodes.find((node) => isAppError(node) && node.domain === "provider");
+    const kind =
+      providerNode !== undefined
+        ? classifyProviderError(providerNode)
+        : classifyProviderError(error);
     return finalize(
       error,
       "provider",

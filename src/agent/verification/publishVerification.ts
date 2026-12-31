@@ -2,6 +2,7 @@ import type { PgBoss } from "pg-boss";
 import { errorMessage } from "../../errors/appError.ts";
 import { logWarn } from "../../evlog.ts";
 import type { PrConversationComment } from "../../github/prSurface.ts";
+import { parseVerificationFailureReason, type VerificationFailureReason } from "../../review/ci.ts";
 import { parseReviewMetaFromCommentBody } from "../../review/run/reviewRender.ts";
 import {
   LEGACY_REVIEW_SUMMARY_SENTINELS,
@@ -1416,6 +1417,7 @@ type PublishVerificationFailureParams = {
   readonly leaseEpoch: number | null;
   readonly boss: PgBoss;
   readonly installationId: number;
+  readonly reason?: VerificationFailureReason;
 };
 
 function isReviewSummaryBody(body: string): boolean {
@@ -1457,6 +1459,7 @@ function priorFromDetail(detail: Record<string, unknown> | null): VerificationSi
   return {
     active: detail.active !== false && headSha != null,
     headSha,
+    reason: parseVerificationFailureReason(detail.reason),
   };
 }
 
@@ -1481,6 +1484,7 @@ async function writeVerificationSignal(params: PublishVerificationFailureParams,
     const effective = isEffectiveVerificationSignalTransition(priorFromDetail(priorDetail), {
       active,
       headSha: params.headSha,
+      reason: params.reason ?? "generic",
     });
     await advancePrHeadCiRevisionForVerificationSignal(client, {
       owner: params.prSurface.owner,
@@ -1494,7 +1498,13 @@ async function writeVerificationSignal(params: PublishVerificationFailureParams,
       reviewLens: VERIFICATION_PUBLISH_LENS,
       step: "verification_failure",
       leaseEpoch: params.leaseEpoch,
-      detail: { headSha: params.headSha, active },
+      detail: {
+        headSha: params.headSha,
+        active,
+        ...(active && params.reason !== undefined && params.reason !== "generic"
+          ? { reason: params.reason }
+          : {}),
+      },
     }).record();
     await requestHeadCiProjection(
       params.boss,

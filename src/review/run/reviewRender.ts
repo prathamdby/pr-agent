@@ -485,6 +485,7 @@ export function renderReviewProgressComment(params: {
 export function renderReviewFailureNotice(params: {
   mode: AnyReviewLens;
   retryCommand: string;
+  note?: string;
   findingsSection?: string;
 }): string {
   return [
@@ -492,7 +493,7 @@ export function renderReviewFailureNotice(params: {
     "",
     renderGitHubAlert(
       REVIEW_FAILURE_ALERT,
-      `Review did not finish. Run \`${params.retryCommand}\` to try again.`,
+      params.note ?? `Review did not finish. Run \`${params.retryCommand}\` to try again.`,
     ),
     ...(params.findingsSection != null && params.findingsSection.length > 0
       ? ["", params.findingsSection]
@@ -515,8 +516,9 @@ export function renderFailureNoticeWithFindings(
   mode: AnyReviewLens,
   findingView: FindingView,
   reservedChars = 0,
+  note?: string,
 ): string {
-  const notice = { mode, retryCommand: "/review" };
+  const notice = { mode, retryCommand: "/review", ...(note !== undefined ? { note } : {}) };
   const blankLine = "\n\n";
   const budget =
     REVIEW_SUMMARY_BODY_MAX_CHARS -

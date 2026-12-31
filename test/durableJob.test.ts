@@ -1230,6 +1230,36 @@ describe("runDurableWorkItem", () => {
     expect(repo.markWorkCompleted).toHaveBeenCalledWith(pool, "wi-1", 1);
     expect(onTerminalFailure).not.toHaveBeenCalled();
   });
+
+  it("terminates immediately without queue retries on provider.billing_exhausted", async () => {
+    mockFetchedItem(makeItem());
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 Payment Required",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    const onTerminalFailure = vi.fn().mockResolvedValue(undefined);
+    const execute = vi.fn().mockRejectedValue(billingError);
+
+    await expect(
+      runReviewWorkItem({
+        execute,
+        onTerminalFailure,
+        job: makeJob(0, cfg.queue.retryLimit),
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(repo.markWorkRetrying).not.toHaveBeenCalled();
+    expect(repo.markWorkFailed).toHaveBeenCalledWith(pool, "wi-1", billingError, 1);
+    expect(onTerminalFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "wi-1" }),
+      expect.anything(),
+      billingError,
+      1,
+    );
+  });
 });
 
 describe("durable execution context policies", () => {

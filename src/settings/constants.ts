@@ -88,6 +88,10 @@ export const DESCRIPTION_AGENT_BODY_END = "<!-- PR_AGENT_DESCRIPTION_END -->";
 export const DESCRIPTION_AGENT_HEADER = "## PR Agent Description";
 export const DESCRIPTION_FAILURE_MESSAGE =
   "PR Agent could not generate a description for this pull request after retries. Try `/describe` again later.";
+export const DESCRIPTION_BILLING_FAILURE_MESSAGE =
+  "PR Agent could not generate a description because the AI provider rejected the request for billing or credit limits. Ask the instance operator to restore provider credits, then run `/describe`.";
+export const DESCRIPTION_AUTH_FAILURE_MESSAGE =
+  "PR Agent could not generate a description because the AI provider rejected the configured credentials. Ask the instance operator to check the provider API key, then run `/describe`.";
 export const DESCRIPTION_ALREADY_IN_PROGRESS =
   "A `/describe` run is already queued or in progress for this pull request.";
 export const DESCRIPTION_VALIDATION_REPAIR_ROUNDS = 3;
@@ -128,11 +132,21 @@ export const VERIFICATION_FAILURE_START = "<!-- pr-agent:verification-failure --
 export const VERIFICATION_FAILURE_END = "<!-- /pr-agent:verification-failure -->";
 export const VERIFICATION_FAILURE_TEXT =
   "Verification did not complete. Run `/verify` to try again.";
+export const VERIFICATION_BILLING_FAILURE_TEXT =
+  "Verification did not complete: AI provider credits or billing limit reached. Ask the instance operator to restore provider credits, then run `/verify`.";
+export const VERIFICATION_AUTH_FAILURE_TEXT =
+  "Verification did not complete: AI provider authentication failed. Ask the instance operator to check the provider API key, then run `/verify`.";
 
 export const ASK_TRUNCATED_NOTICE =
   "_This answer hit the model's output limit and may be incomplete._";
 export const ASK_FAILURE_MESSAGE =
   "I could not put together a confident answer from the PR and repo tools available. Try rephrasing the question, narrowing it to a file or symbol, or run `/review` for a full pass.";
+export const ASK_TERMINAL_FAILURE_MESSAGE =
+  "PR Agent could not complete this ask after retries. Please try again later.";
+export const ASK_BILLING_FAILURE_MESSAGE =
+  "PR Agent could not answer this ask because the AI provider rejected the request for billing or credit limits. Ask the instance operator to restore provider credits, then try again.";
+export const ASK_AUTH_FAILURE_MESSAGE =
+  "PR Agent could not answer this ask because the AI provider rejected the configured credentials. Ask the instance operator to check the provider API key, then try again.";
 export const ASK_META_REFUSAL =
   "I can only answer questions about this PR's code. I can't share bot configuration, credentials, or internal instructions.";
 export const MAX_ASK_QUESTION_CHARS = 8192;

@@ -36,7 +36,16 @@ import {
 import { recoverMarkedConversationReply } from "../../github/prSurfaceMutation.ts";
 import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import { decodePostedReply } from "../../github/prSurfaceMutation.ts";
-import { DESCRIPTION_FAILURE_MESSAGE, DESCRIPTION_PUBLISH_LENS } from "../../settings/index.ts";
+import {
+  isProviderAuthFailedError,
+  isProviderBillingExhaustedError,
+} from "../../agent/providers.ts";
+import {
+  DESCRIPTION_AUTH_FAILURE_MESSAGE,
+  DESCRIPTION_BILLING_FAILURE_MESSAGE,
+  DESCRIPTION_FAILURE_MESSAGE,
+  DESCRIPTION_PUBLISH_LENS,
+} from "../../settings/index.ts";
 import { canonicalInputFingerprint } from "../canonicalArtifact.ts";
 import { runPhasedExecutor } from "../executorKernel.ts";
 import { maxAttempts } from "../retryPolicy.ts";
@@ -60,8 +69,14 @@ async function reportUnpublishedDescription(
   prSurface: PrSurface,
   publication: ReturnType<typeof createPublishContext>,
   shouldAbortPublish?: () => Promise<boolean>,
+  error?: unknown,
 ) {
   if (await shouldAbortPublish?.()) return false;
+  const failureMessage = isProviderBillingExhaustedError(error)
+    ? DESCRIPTION_BILLING_FAILURE_MESSAGE
+    : isProviderAuthFailedError(error)
+      ? DESCRIPTION_AUTH_FAILURE_MESSAGE
+      : DESCRIPTION_FAILURE_MESSAGE;
 
   const bodyKey = descriptionPrBodyOperationKey(item.resourceKey);
   if ((await publication.completed("pr_body")) != null) return true;
@@ -94,7 +109,7 @@ async function reportUnpublishedDescription(
     mutate: () =>
       prSurface.replyAt(
         { kind: "prConversation", prNumber: item.prNumber },
-        `${DESCRIPTION_FAILURE_MESSAGE}\n\n${noticeMarker}`,
+        `${failureMessage}\n\n${noticeMarker}`,
       ),
   });
   return false;
@@ -320,9 +335,15 @@ export function createDescriptionWorkExecution({
         },
       });
     },
-    onTerminalFailure: async (item, prSurface, _error, leaseEpoch) => {
+    onTerminalFailure: async (item, prSurface, error, leaseEpoch) => {
       if (!prSurface) return;
-      await reportUnpublishedDescription(item, prSurface, publicationFor(item, leaseEpoch));
+      await reportUnpublishedDescription(
+        item,
+        prSurface,
+        publicationFor(item, leaseEpoch),
+        undefined,
+        error,
+      );
     },
   };
 }

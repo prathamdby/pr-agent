@@ -51,6 +51,12 @@ import { escalationForAttempt, type EscalationPlan } from "../src/agentWork/retr
 import type { PullRequestForFileList } from "../src/github/listPullRequestFiles.ts";
 import { makeReviewWorkItem } from "./helpers/agentWorkItems.ts";
 import { AppError } from "../src/errors/appError.ts";
+import {
+  REVIEW_AUTH_FAILURE_NOTE,
+  REVIEW_BILLING_FAILURE_NOTE,
+  REVIEW_CHECK_RUN_AUTH_SUMMARY,
+  REVIEW_CHECK_RUN_BILLING_SUMMARY,
+} from "../src/settings/index.ts";
 import { DESCRIPTION_AGENT_HEADER } from "../src/settings/index.ts";
 import { REVIEW_SUMMARY_SENTINEL } from "../src/review/reviewSchema.ts";
 import { makeTestConfig } from "./helpers/config.ts";
@@ -1913,6 +1919,62 @@ describe("review work definition", () => {
         }),
       ]),
     );
+  });
+
+  it("posts safe billing and auth copy, never leaks raw AppError message, and still closes the check if comment conclude fails", async () => {
+    durableSurfaceBundle.controls.setProgressComment(REVIEW_SUMMARY_SENTINEL, "landed", 4242);
+    const billingError = new AppError({
+      domain: "provider",
+      kind: "billing_exhausted",
+      message: "402 raw secret-provider-detail balance depleted",
+      context: { httpStatus: 402, billingReason: "http_402" },
+    });
+    configureExecution(async (spec) => {
+      await spec.onTerminalFailure?.(makeItem("slash"), durableSurfaceBundle.surface, billingError);
+    });
+
+    await runExecution();
+
+    const body = mocks.summaryConclude.mock.calls[0]?.[1]?.body ?? "";
+    expect(body).toContain(REVIEW_BILLING_FAILURE_NOTE);
+    expect(body).not.toContain("secret-provider-detail");
+    expect(
+      verdictMethods.close.mock.calls.map(([outcome]) => verdictOwner.ownVerdictSurfaces(outcome)),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          checkRun: "action_required",
+          summary: REVIEW_CHECK_RUN_BILLING_SUMMARY,
+        }),
+      ]),
+    );
+
+    mocks.summaryConclude.mockReset();
+    mocks.summaryConclude.mockRejectedValueOnce(new Error("comment write 500"));
+    verdictMethods.close.mockClear();
+    const authError = new AppError({
+      domain: "provider",
+      kind: "auth_failed",
+      message: "401 invalid_api_key raw-secret",
+      context: { httpStatus: 401 },
+    });
+    configureExecution(async (spec) => {
+      await spec.onTerminalFailure?.(makeItem("slash"), durableSurfaceBundle.surface, authError);
+    });
+
+    await runExecution();
+
+    expect(
+      verdictMethods.close.mock.calls.map(([outcome]) => verdictOwner.ownVerdictSurfaces(outcome)),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          checkRun: "action_required",
+          summary: REVIEW_CHECK_RUN_AUTH_SUMMARY,
+        }),
+      ]),
+    );
+    expect(REVIEW_AUTH_FAILURE_NOTE).toContain("credentials");
   });
 
   it("does not overwrite a completed summary from the terminal failure hook", async () => {

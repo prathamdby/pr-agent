@@ -107,4 +107,45 @@ describe("runAskRun finalize", () => {
     expect(result.answer).toContain(`Cut answer\n\n${ASK_TRUNCATED_NOTICE}`);
     expect(result.answer).not.toContain(ASK_FAILURE_MESSAGE);
   });
+
+  it("reports per-turn eventSink usage to onPartialUsage when a later model turn rejects inside send", async () => {
+    const partialUsages: Array<{ readonly totalTokens?: number } | undefined> = [];
+    vi.mocked(createFeaturePiSession).mockImplementationOnce(async (options) => ({
+      role: "ask",
+      primary: { provider: "openai", model: "gpt-4o" },
+      send: vi.fn(async () => {
+        options.eventSink?.({
+          kind: "usage",
+          role: "ask",
+          phase: "ask",
+          provider: "openai",
+          model: "gpt-4o",
+          inputTokens: 900,
+          outputTokens: 300,
+          totalTokens: 1200,
+        });
+        throw new Error("402 Payment Required");
+      }),
+      abort: vi.fn(async () => undefined),
+      dispose: disposeMock,
+    }));
+
+    await expect(
+      runAskRun({
+        ...askParams,
+        onPartialUsage: (usage) => {
+          partialUsages.push(usage);
+        },
+      }),
+    ).rejects.toThrow("402 Payment Required");
+
+    expect(partialUsages).toEqual([
+      expect.objectContaining({
+        estimated: false,
+        inputTokens: 900,
+        outputTokens: 300,
+        totalTokens: 1200,
+      }),
+    ]);
+  });
 });

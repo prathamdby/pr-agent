@@ -15,7 +15,13 @@ import { createPublishContext } from "../publishOnce.ts";
 import type { Pool } from "pg";
 
 import type { PrSurface } from "../../github/prSurface.ts";
-import { runAskRun } from "../../agent/ask/askRun.ts";
+import { runAskRun, type AskRunResult } from "../../agent/ask/askRun.ts";
+import {
+  isNonRetryableProviderError,
+  isProviderAuthFailedError,
+  isProviderBillingExhaustedError,
+  type AgentRunnerUsageMetadata,
+} from "../../agent/providers.ts";
 import { loadPullRequestDiscussion } from "../../agent/discussion/pullRequestDiscussion.ts";
 import { formatAskReply, sanitizeAskAnswerText } from "../../agent/ask/askSafety.ts";
 import {
@@ -26,7 +32,13 @@ import {
 import { classifyFailure, classifiedFailureLogFields } from "../../errors/classifiedFailure.ts";
 import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
 import { logWarn } from "../../evlog.ts";
-import { ASK_PUBLISH_LENS, POSTGRES_LOCK_TIMEOUT_MS } from "../../settings/index.ts";
+import {
+  ASK_AUTH_FAILURE_MESSAGE,
+  ASK_BILLING_FAILURE_MESSAGE,
+  ASK_PUBLISH_LENS,
+  ASK_TERMINAL_FAILURE_MESSAGE,
+  POSTGRES_LOCK_TIMEOUT_MS,
+} from "../../settings/index.ts";
 import { getOperationIntent } from "../operationIntentRepository.ts";
 import {
   askFailureReplyOperationKey,
@@ -607,27 +619,51 @@ export function createAskWorkExecution({
             async (repositoryView) => {
               const discussion = await discussionPromise;
               const executionId = createAskExecutionId();
-              const result = await runAskRun({
-                cfg,
-                prSurface,
-                owner: item.owner,
-                repo: item.repo,
-                prNumber: item.prNumber,
-                headSha,
-                question: payload.question,
-                replyTarget: payload.replyTarget,
-                codeAnchor: payload.codeAnchor,
-                discussion,
-                discussionTrigger:
-                  payload.replyTarget.kind === "inlineReviewThread"
-                    ? { kind: "inline", commentId: payload.replyTarget.inReplyToCommentId }
-                    : { kind: "conversation", commentId: payload.commentId },
-                cwd: repositoryView.agentCwd,
-                workspace: repositoryView.workspace,
-                sessionContext: env.durability,
-                pool,
-                signal: env.signal,
-              });
+              let partialUsage: AgentRunnerUsageMetadata | undefined;
+              let result: AskRunResult;
+              try {
+                result = await runAskRun({
+                  cfg,
+                  prSurface,
+                  owner: item.owner,
+                  repo: item.repo,
+                  prNumber: item.prNumber,
+                  headSha,
+                  question: payload.question,
+                  replyTarget: payload.replyTarget,
+                  codeAnchor: payload.codeAnchor,
+                  discussion,
+                  discussionTrigger:
+                    payload.replyTarget.kind === "inlineReviewThread"
+                      ? { kind: "inline", commentId: payload.replyTarget.inReplyToCommentId }
+                      : { kind: "conversation", commentId: payload.commentId },
+                  cwd: repositoryView.agentCwd,
+                  workspace: repositoryView.workspace,
+                  sessionContext: env.durability,
+                  pool,
+                  signal: env.signal,
+                  onPartialUsage: (usage) => {
+                    partialUsage = usage;
+                  },
+                });
+              } catch (error) {
+                if (isNonRetryableProviderError(error)) {
+                  try {
+                    await recordAskProviderUsage(pool, {
+                      workItemId: item.id,
+                      executionId,
+                      usage: partialUsage ?? { estimated: false, totalTokens: 0 },
+                    });
+                  } catch (refundError) {
+                    logWarn("ask_provider_usage_refund_failed", {
+                      workItemId: item.id,
+                      executionId,
+                      message: errorMessage(refundError),
+                    });
+                  }
+                }
+                throw error;
+              }
               await recordAskProviderUsage(pool, {
                 workItemId: item.id,
                 executionId,
@@ -710,8 +746,13 @@ export function createAskWorkExecution({
           }),
       });
     },
-    onTerminalFailure: async (item, prSurface) => {
+    onTerminalFailure: async (item, prSurface, error) => {
       if (!prSurface) return;
+      const failureAnswer = isProviderBillingExhaustedError(error)
+        ? ASK_BILLING_FAILURE_MESSAGE
+        : isProviderAuthFailedError(error)
+          ? ASK_AUTH_FAILURE_MESSAGE
+          : ASK_TERMINAL_FAILURE_MESSAGE;
       await withAskPublishClaim(pool, item.id, async () => {
         if (
           (await decideAskFailureReply({
@@ -761,8 +802,7 @@ export function createAskWorkExecution({
               item,
               formatAskReply({
                 question: payload.question,
-                answer:
-                  "PR Agent could not complete this ask after retries. Please try again later.",
+                answer: failureAnswer,
                 replyTarget: payload.replyTarget,
               }),
               operationKey,
