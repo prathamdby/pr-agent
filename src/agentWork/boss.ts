@@ -21,9 +21,13 @@ import {
   PG_BOSS_EVENT_LOG_WINDOW_MS,
   PG_BOSS_POOL_MAX_WEB,
   PG_BOSS_POOL_MAX_WORKER,
+  POSTGRES_CONNECTION_TIMEOUT_MS,
+  POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+  POSTGRES_LOCK_TIMEOUT_MS,
   POSTGRES_METADATA_LOCK_RETRIES,
   POSTGRES_METADATA_LOCK_RETRY_BASE_DELAY_MS,
   POSTGRES_METADATA_LOCK_TIMEOUT_MS,
+  POSTGRES_STATEMENT_TIMEOUT_MS,
   REVIEW_DEAD_LETTER_QUEUE,
   REVIEW_QUEUE,
   VERIFICATION_DEAD_LETTER_QUEUE,
@@ -118,7 +122,7 @@ export function deterministicPgBossChildIndexName(schemaName: string, tableName:
   return `pgboss_jnsk_${hash}`;
 }
 
-function queueDefaults(cfg: QueueConfig): QueueOptions {
+export function queueDefaults(cfg: Pick<QueueConfig, "queue">): QueueOptions {
   return {
     retryLimit: cfg.queue.retryLimit,
     retryDelay: cfg.queue.retryDelaySeconds,
@@ -131,7 +135,7 @@ function queueDefaults(cfg: QueueConfig): QueueOptions {
   };
 }
 
-function queueOptionDiff(
+export function queueOptionDiff(
   current: QueueResult,
   desired: UpdateQueueOptions,
 ): UpdateQueueOptions | null {
@@ -187,6 +191,12 @@ export function bossConstructorOptions(cfg: BossConfig): ConstructorOptions {
     connectionString: cfg.runtime.databaseUrl,
     application_name: "pr-agent",
     max: workerOwnsMaintenance ? PG_BOSS_POOL_MAX_WORKER : PG_BOSS_POOL_MAX_WEB,
+    connectionTimeoutMillis: POSTGRES_CONNECTION_TIMEOUT_MS,
+    options: [
+      `-c statement_timeout=${POSTGRES_STATEMENT_TIMEOUT_MS}`,
+      `-c lock_timeout=${POSTGRES_LOCK_TIMEOUT_MS}`,
+      `-c idle_in_transaction_session_timeout=${POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS}`,
+    ].join(" "),
     schedule: workerOwnsMaintenance,
     supervise: workerOwnsMaintenance,
     useListenNotify: workerOwnsMaintenance,

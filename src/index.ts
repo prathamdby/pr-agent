@@ -1,4 +1,5 @@
 import {
+  BOT_IDENTITY_CACHE_REFRESH_INTERVAL_MS,
   LOG_MAX_WIDE_EVENTS,
   WEBHOOK_SECRET_MIN_RECOMMENDED_LENGTH,
   isWeakWebhookSecret,
@@ -40,12 +41,10 @@ async function boot(): Promise<void> {
           const [
             { getAppBotIdentity },
             { startAgentWorker },
-            { createPgPool },
             { populateBotIdentityCacheWithRetry, writeCachedBotIdentity },
           ] = await Promise.all([
             import("./github/appAuth.ts"),
             import("./worker.ts"),
-            import("./db/postgres.ts"),
             import("./db/leaseFence.ts"),
           ]);
           const workerHandle = await startAgentWorker(cfg);
@@ -53,25 +52,23 @@ async function boot(): Promise<void> {
           stopBotIdentityCache = () => {
             cacheAbort.abort();
           };
-          void populateBotIdentityCacheWithRetry({
-            readIdentity: () => getAppBotIdentity(cfg),
-            writeIdentity: async (identity) => {
-              const cachePool = createPgPool(cfg, 1);
-              try {
-                await writeCachedBotIdentity(cachePool, cfg.github.appId, identity);
-              } finally {
-                await cachePool.end().catch(() => undefined);
-              }
-            },
-            signal: cacheAbort.signal,
-            onFailure: (error: unknown, attempt: number) => {
-              logWarn("bot_identity_cache_write_failed", {
-                githubAppId: cfg.github.appId,
-                attempt,
-                message: sanitizeErrorForTelemetry(error).message,
-              });
-            },
-          });
+          if (workerHandle.pool != null) {
+            const workerPool = workerHandle.pool;
+            void populateBotIdentityCacheWithRetry({
+              readIdentity: () => getAppBotIdentity(cfg),
+              writeIdentity: (identity) =>
+                writeCachedBotIdentity(workerPool, cfg.github.appId, identity),
+              signal: cacheAbort.signal,
+              refreshIntervalMs: BOT_IDENTITY_CACHE_REFRESH_INTERVAL_MS,
+              onFailure: (error: unknown, attempt: number) => {
+                logWarn("bot_identity_cache_write_failed", {
+                  githubAppId: cfg.github.appId,
+                  attempt,
+                  message: sanitizeErrorForTelemetry(error).message,
+                });
+              },
+            });
+          }
           return workerHandle;
         })()
       : await (async () => {

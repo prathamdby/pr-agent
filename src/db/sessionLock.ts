@@ -17,7 +17,7 @@ type TrySessionLockOptions = {
   readonly mode: "try";
   readonly unleased: boolean;
   readonly capacityError: (poolMax: number) => Error;
-  readonly onContended: (client: PoolClient) => Promise<unknown>;
+  readonly onContended: () => Promise<unknown>;
 };
 
 type WaitSessionLockOptions = {
@@ -51,9 +51,6 @@ async function tryAcquireSessionLock(
     if (options.mode === "wait" && performance.now() >= deadline) throw options.timeoutError;
     destroy = false;
     locked = result.rows[0]?.locked ?? false;
-    if (!locked && options.mode === "try") {
-      await options.onContended(client);
-    }
   } catch (error) {
     acquireFailure = { error };
   } finally {
@@ -68,6 +65,9 @@ async function tryAcquireSessionLock(
     }
   }
   if (acquireFailure != null) throw acquireFailure.error;
+  if (!locked && options.mode === "try") {
+    await options.onContended();
+  }
   return locked ? client : undefined;
 }
 
@@ -75,31 +75,31 @@ export function withSessionLock<T>(
   pool: Pool,
   key: Extract<SessionLockKey, { kind: "progress" }>,
   options: WaitSessionLockOptions,
-  apply: (client: PoolClient) => Promise<T>,
+  apply: () => Promise<T>,
 ): Promise<T>;
 export function withSessionLock<T>(
   pool: Pool,
   key: Extract<SessionLockKey, { kind: "thread_mutation" }>,
   options: WaitSessionLockOptions,
-  apply: (client: PoolClient) => Promise<T>,
+  apply: () => Promise<T>,
 ): Promise<T>;
 export function withSessionLock<T>(
   pool: Pool,
   key: Extract<SessionLockKey, { kind: "ask_publish" }>,
   options: WaitSessionLockOptions,
-  apply: (client: PoolClient) => Promise<T>,
+  apply: () => Promise<T>,
 ): Promise<T>;
 export function withSessionLock<T>(
   pool: Pool,
   key: Extract<SessionLockKey, { kind: "own_verdict" }>,
   options: TrySessionLockOptions,
-  apply: (client: PoolClient) => Promise<T>,
+  apply: () => Promise<T>,
 ): Promise<T | undefined>;
 export async function withSessionLock<T>(
   pool: Pool,
   key: SessionLockKey,
   options: TrySessionLockOptions | WaitSessionLockOptions,
-  apply: (client: PoolClient) => Promise<T>,
+  apply: () => Promise<T>,
 ): Promise<T | undefined> {
   const poolMax = (pool.options.max as number | undefined) ?? (key.kind === "own_verdict" ? 10 : 0);
   const capacity = Math.max(options.mode === "try" ? 1 : 0, Math.floor(poolMax / 2));
@@ -144,7 +144,7 @@ export async function withSessionLock<T>(
   let failure: { readonly error: unknown } | undefined;
   let destroy = false;
   try {
-    value = await apply(client);
+    value = await apply();
   } catch (error) {
     failure = { error };
   } finally {

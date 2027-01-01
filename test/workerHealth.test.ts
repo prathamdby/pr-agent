@@ -16,8 +16,6 @@ import {
   WORKER_CONSUMER_QUEUES,
 } from "../src/agentWork/workerHealth.ts";
 import {
-  createLeaseFenceRunner,
-  lockLeaseForShare,
   populateBotIdentityCacheWithRetry,
   readCachedBotIdentity,
   withEpochLeaseFence,
@@ -25,6 +23,7 @@ import {
   writeCachedBotIdentity,
 } from "../src/db/leaseFence.ts";
 import { parseMigrationSql } from "../src/db/migrationSql.ts";
+import { withTransaction } from "../src/db/postgres.ts";
 import { AppError } from "../src/errors/appError.ts";
 import { REVIEW_QUEUE } from "../src/settings/index.ts";
 import * as evlog from "../src/evlog.ts";
@@ -915,10 +914,18 @@ describe("DB lease fencing (withLeaseFence)", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
-  it("locks directly on a PoolClient without starting a nested transaction", async () => {
-    const calls: string[] = [];
-    const client = {
+  it("rejects bare autocommit PoolClient and locks directly inside withTransaction without nested BEGIN", async () => {
+    const bareClient = {
       connect: vi.fn(),
+      release: vi.fn(),
+      query: vi.fn(async () => okLeaseRowResult()),
+    } as unknown as PoolClient;
+    await expect(
+      withLeaseFence(bareClient, { workItemId: "wi-2", leaseEpoch: 2 }, async () => 42),
+    ).rejects.toMatchObject({ domain: "db", kind: "transaction_required" });
+
+    const calls: string[] = [];
+    const txClient = {
       release: vi.fn(),
       query: vi.fn(async (text: string) => {
         calls.push(text.trim());
@@ -926,20 +933,19 @@ describe("DB lease fencing (withLeaseFence)", () => {
         return emptyQueryResult(1);
       }),
     } as unknown as PoolClient;
+    const pool = { connect: vi.fn(async () => txClient) } as unknown as Pool;
 
-    const result = await withLeaseFence(
-      client,
-      { workItemId: "wi-2", leaseEpoch: 2 },
-      async (tx) => {
-        await tx.query("UPDATE publish_records SET status = 'completed'");
+    const result = await withTransaction(pool, (tx) =>
+      withLeaseFence(tx, { workItemId: "wi-2", leaseEpoch: 2 }, async (held) => {
+        await held.query("UPDATE publish_records SET status = 'completed'");
         return 42;
-      },
+      }),
     );
 
     expect(result).toBe(42);
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toContain("FOR SHARE");
-    expect(calls[1]).toContain("UPDATE publish_records");
+    expect(calls.filter((c) => c === "BEGIN")).toHaveLength(1);
+    expect(calls.some((c) => c.includes("FOR SHARE"))).toBe(true);
+    expect(calls.some((c) => c.includes("UPDATE publish_records"))).toBe(true);
   });
 
   it("skips locking in withEpochLeaseFence when leaseEpoch is nullish", async () => {
@@ -1005,23 +1011,6 @@ describe("DB lease fencing (withLeaseFence)", () => {
     expect(writeIdentity).not.toHaveBeenCalled();
   });
 
-  it("exposes LeaseFenceRunner with assertHeld and run", async () => {
-    const client = {
-      query: vi.fn(async () => okLeaseRowResult()),
-    } as unknown as PoolClient;
-    const runner = createLeaseFenceRunner(
-      client,
-      { installationId: 10, repoId: 20, owner: "acme", repo: "app", prNumber: 5 },
-      { workItemId: "wi-runner", leaseEpoch: 4 },
-    );
-
-    await expect(runner.assertHeld()).resolves.toBeUndefined();
-    await expect(
-      runner.run("publish", async (token) => `${token.workItemId}:${token.leaseEpoch}`),
-    ).resolves.toBe("wi-runner:4");
-    await expect(lockLeaseForShare(client, runner.token)).resolves.toBeUndefined();
-  });
-
   it("fences reconciled-intent replay in reconcilePendingIntents with FOR SHARE", async () => {
     const sqlLog: string[] = [];
     const client = {
@@ -1076,7 +1065,7 @@ describe("DB lease fencing (withLeaseFence)", () => {
 });
 
 describe("bot_identity_cache helpers", () => {
-  it("reads cached bot identity by app_id and falls back to latest row when appId is blank", async () => {
+  it("reads cached bot identity by app_id and fails closed when appId is blank", async () => {
     const query = vi.fn(async (text: string, values?: unknown[]) => {
       if (text.includes("WHERE app_id = $1")) {
         expect(values).toEqual(["12345"]);
@@ -1088,13 +1077,7 @@ describe("bot_identity_cache helpers", () => {
           fields: [],
         };
       }
-      return {
-        rows: [{ bot_user_id: 777, bot_login: "fallback-bot[bot]" }],
-        rowCount: 1,
-        command: "SELECT",
-        oid: 0,
-        fields: [],
-      };
+      throw new Error("unscoped bot_identity_cache query must not run");
     });
     const client = { query } as unknown as PoolClient;
 
@@ -1102,13 +1085,12 @@ describe("bot_identity_cache helpers", () => {
       userId: 9988,
       login: "pr-agent[bot]",
     });
-    expect(await readCachedBotIdentity(client, "")).toEqual({
-      userId: 777,
-      login: "fallback-bot[bot]",
-    });
+    expect(await readCachedBotIdentity(client, "")).toBeNull();
+    expect(await readCachedBotIdentity(client, "   ")).toBeNull();
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
-  it("upserts bot identity into bot_identity_cache", async () => {
+  it("upserts bot identity into bot_identity_cache and rejects blank appId", async () => {
     const query = vi.fn(async (_sql: string, _values?: unknown[]) => emptyQueryResult(1));
     const client = { query } as unknown as PoolClient;
 
@@ -1119,5 +1101,9 @@ describe("bot_identity_cache helpers", () => {
     expect(sql).toContain("INSERT INTO bot_identity_cache");
     expect(sql).toContain("ON CONFLICT (app_id)");
     expect(params).toEqual(["12345", 9988, "pr-agent[bot]"]);
+
+    await expect(
+      writeCachedBotIdentity(client, "", { userId: 9988, login: "pr-agent[bot]" }),
+    ).rejects.toMatchObject({ domain: "db", kind: "invalid_bot_identity" });
   });
 });

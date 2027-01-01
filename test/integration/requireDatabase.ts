@@ -42,10 +42,24 @@ export async function assertIntegrationDatabaseReady(env: NodeJS.ProcessEnv = pr
     throw formatMissingDatabaseUrlError();
   }
 
-  const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+  const pool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2_000 });
   try {
-    await pool.query("SELECT 1");
+    const res = await pool.query<{ version_num: string }>(
+      "SELECT current_setting('server_version_num') AS version_num",
+    );
+    const versionNum = Number(res.rows[0]?.version_num ?? "0");
+    if (!Number.isSafeInteger(versionNum) || versionNum < 180000) {
+      throw new Error(
+        `Integration tests require PostgreSQL 18+ (server_version_num >= 180000), got ${res.rows[0]?.version_num ?? "unknown"}`,
+      );
+    }
   } catch (cause) {
+    if (
+      cause instanceof Error &&
+      cause.message.startsWith("Integration tests require PostgreSQL")
+    ) {
+      throw cause;
+    }
     throw formatUnreachableDatabaseError(cause);
   } finally {
     await pool.end();

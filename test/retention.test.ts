@@ -44,6 +44,7 @@ describe("runRetention batched delete loop", () => {
           return { rowCount: batch };
         }
         if (text.includes("webhook_delivery_duplicates")) return { rowCount: 0 };
+        if (text.includes("webhook_event_replays")) return { rowCount: 0 };
         if (text.includes("agent_events")) {
           return { rowCount: 0 };
         }
@@ -92,6 +93,7 @@ describe("runRetention batched delete loop", () => {
           return { rowCount: 0 };
         }
         if (text.includes("webhook_delivery_duplicates")) return { rowCount: 0 };
+        if (text.includes("webhook_event_replays")) return { rowCount: 0 };
         if (text.includes("ask_quota_buckets")) {
           return { rowCount: 0 };
         }
@@ -123,6 +125,7 @@ describe("runRetention batched delete loop", () => {
       if (text.includes("DELETE FROM agent_work_items")) return { rowCount: 0 };
       if (text.includes("webhook_events")) return { rowCount: 0 };
       if (text.includes("webhook_delivery_duplicates")) return { rowCount: 0 };
+      if (text.includes("webhook_event_replays")) return { rowCount: 0 };
       if (text.includes("ask_quota_buckets")) return { rowCount: 0 };
       if (text.includes("DELETE FROM pr_head_ci_state")) return { rowCount: 0 };
       if (text.includes("DELETE FROM pr_review_approvals")) return { rowCount: 0 };
@@ -156,6 +159,7 @@ describe("runRetention batched delete loop", () => {
       if (text.includes("DELETE FROM agent_work_items")) return { rowCount: 0 };
       if (text.includes("webhook_events")) return { rowCount: 0 };
       if (text.includes("webhook_delivery_duplicates")) return { rowCount: 0 };
+      if (text.includes("webhook_event_replays")) return { rowCount: 0 };
       if (text.includes("ask_quota_buckets")) return { rowCount: 0 };
       if (text.includes("DELETE FROM pr_head_ci_state")) return { rowCount: 0 };
       if (text.includes("DELETE FROM pr_review_approvals")) return { rowCount: 0 };
@@ -188,6 +192,7 @@ describe("runRetention batched delete loop", () => {
       if (text.includes("DELETE FROM agent_work_items")) return { rowCount: 0 };
       if (text.includes("webhook_events")) return { rowCount: 0 };
       if (text.includes("webhook_delivery_duplicates")) return { rowCount: 0 };
+      if (text.includes("webhook_event_replays")) return { rowCount: 0 };
       if (text.includes("ask_quota_buckets")) return { rowCount: 0 };
       if (text.includes("agent_events")) return { rowCount: 0 };
       if (text.includes("DELETE FROM pr_review_approvals")) return { rowCount: 0 };
@@ -219,6 +224,7 @@ describe("runRetention bounded scheduling", () => {
       agent_work_items: 1,
       webhook_events: 2,
       webhook_delivery_duplicates: 3,
+      webhook_event_replays: 10,
       agent_events: 4,
       agent_feedback: 5,
       ask_quota_buckets: 6,
@@ -251,6 +257,7 @@ describe("runRetention bounded scheduling", () => {
       workItemsDeleted: 1,
       webhookEventsDeleted: 2,
       webhookDuplicatesDeleted: 3,
+      webhookReplaysDeleted: 10,
       agentEventsDeleted: 4,
       agentFeedbackDeleted: 5,
       askQuotaBucketsDeleted: 6,
@@ -303,6 +310,7 @@ describe("runRetention bounded scheduling", () => {
         "agent_work_items",
         "webhook_events",
         "webhook_delivery_duplicates",
+        "webhook_event_replays",
         "agent_events",
         "agent_feedback",
         "ask_quota_buckets",
@@ -311,6 +319,6 @@ describe("runRetention bounded scheduling", () => {
       ]),
     );
     expect(attempted).not.toContain("github_repository_capabilities");
-    expect(attempted).toHaveLength(8);
+    expect(attempted).toHaveLength(9);
   });
 });

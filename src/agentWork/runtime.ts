@@ -6,7 +6,7 @@ import {
   SHUTDOWN_SETTLE_TIMEOUT_MS,
 } from "../settings/index.ts";
 import { runMigrations } from "../db/migrations.ts";
-import { createPgPool } from "../db/postgres.ts";
+import { createHealthPool, createPgPool } from "../db/postgres.ts";
 import { retryTransientConnect } from "../db/transientConnect.ts";
 import { shutdownAnalytics } from "../analytics/index.ts";
 import { initTraces } from "../traces/recorder.ts";
@@ -26,33 +26,30 @@ export function makeAgentWorkScheduler(
   pool: Pool,
   boss: PgBoss,
   cfg: Pick<Config, "features"> & { readonly ask?: Partial<AskQuotaConfig> },
+  healthPool: Pool = pool,
 ): AgentWorkScheduler {
+  let pingInFlight: Promise<boolean> | null = null;
   return {
     submit: (command, log) => runDelivery(pool, boss, cfg, command, log),
-    ping: async () => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          pool.query("SELECT 1"),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              reject(new Error("db ping timeout"));
-            }, HEALTH_DB_PING_TIMEOUT_MS);
-            timer.unref();
-          }),
-        ]);
-        return true;
-      } catch (error) {
-        const code = errorCode(error);
-        logWarn("web_readiness_postgres_failed", {
-          message: errorMessage(error),
-          ...(code != null ? { errorCode: code } : {}),
-          timeoutMs: HEALTH_DB_PING_TIMEOUT_MS,
-        });
-        return false;
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
+    ping: () => {
+      if (pingInFlight !== null) return pingInFlight;
+      pingInFlight = (async () => {
+        try {
+          await healthPool.query("SELECT 1");
+          return true;
+        } catch (error) {
+          const code = errorCode(error);
+          logWarn("web_readiness_postgres_failed", {
+            message: errorMessage(error),
+            ...(code != null ? { errorCode: code } : {}),
+            timeoutMs: HEALTH_DB_PING_TIMEOUT_MS,
+          });
+          return false;
+        } finally {
+          pingInFlight = null;
+        }
+      })();
+      return pingInFlight;
     },
   };
 }
@@ -69,12 +66,14 @@ export type AgentWorkBossHandle = {
 };
 
 export type AgentWorkSchedulerHandle = {
+  readonly pool: Pool;
   readonly scheduler: AgentWorkScheduler;
   readonly close: () => Promise<void>;
 };
 
 export type AgentWorkWorkerResources = {
   readonly pool: Pool;
+  readonly healthPool: Pool;
   readonly boss: PgBoss;
   readonly executions: ExecutionTracker;
   readonly close: () => Promise<void>;
@@ -131,10 +130,12 @@ export async function openAgentWorkBoss(
 
 export async function openAgentWorkScheduler(cfg: Config): Promise<AgentWorkSchedulerHandle> {
   const poolHandle = await openAgentWorkPool(cfg);
+  const healthPool = createHealthPool(cfg);
   let bossHandle: AgentWorkBossHandle;
   try {
     bossHandle = await openAgentWorkBoss(cfg, poolHandle.pool);
   } catch (error) {
+    await healthPool.end().catch(() => undefined);
     await poolHandle.close().catch((closeError: unknown) => {
       const code = errorCode(closeError);
       logWarn("agent_work_pool_close_failed", {
@@ -145,7 +146,8 @@ export async function openAgentWorkScheduler(cfg: Config): Promise<AgentWorkSche
     throw error;
   }
   return {
-    scheduler: makeAgentWorkScheduler(poolHandle.pool, bossHandle.boss, cfg),
+    pool: poolHandle.pool,
+    scheduler: makeAgentWorkScheduler(poolHandle.pool, bossHandle.boss, cfg, healthPool),
     close: async () => {
       await bossHandle.close().catch((closeError: unknown) => {
         const code = errorCode(closeError);
@@ -154,6 +156,7 @@ export async function openAgentWorkScheduler(cfg: Config): Promise<AgentWorkSche
           ...(code != null ? { errorCode: code } : {}),
         });
       });
+      await healthPool.end().catch(() => undefined);
       await poolHandle.close();
     },
   };
@@ -165,10 +168,12 @@ export async function openAgentWorkWorkerResources(
 ): Promise<AgentWorkWorkerResources> {
   const settleTimeoutMs = options?.settleTimeoutMs ?? SHUTDOWN_SETTLE_TIMEOUT_MS;
   const poolHandle = await openAgentWorkPool(cfg);
+  const healthPool = createHealthPool(cfg);
   let bossHandle: AgentWorkBossHandle;
   try {
     bossHandle = await openAgentWorkBoss(cfg, poolHandle.pool, { shutdownAnalytics: false });
   } catch (error) {
+    await healthPool.end().catch(() => undefined);
     await poolHandle.close().catch((closeError: unknown) => {
       const code = errorCode(closeError);
       logWarn("agent_work_pool_close_failed", {
@@ -184,6 +189,7 @@ export async function openAgentWorkWorkerResources(
   });
   return {
     pool: poolHandle.pool,
+    healthPool,
     boss: bossHandle.boss,
     executions,
     close: async () => {
@@ -206,6 +212,7 @@ export async function openAgentWorkWorkerResources(
         });
       }
       outcomes.push(...(await Promise.allSettled([bossHandle.close()])));
+      outcomes.push(...(await Promise.allSettled([healthPool.end()])));
       outcomes.push(...(await Promise.allSettled([poolHandle.close()])));
       for (const outcome of outcomes) {
         if (outcome.status === "rejected") throw outcome.reason;

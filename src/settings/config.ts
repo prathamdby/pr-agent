@@ -26,6 +26,37 @@ import {
   checkOperatorEndpointUrl,
 } from "./constants.ts";
 
+export function assertDirectOrSessionDatabaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return trimmed;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const port = parsed.port;
+  const pgbouncerParam = parsed.searchParams.get("pgbouncer")?.toLowerCase();
+  const poolModeParam = parsed.searchParams.get("pool_mode")?.toLowerCase();
+  const isPooledHost = host.endsWith("-pooler") || host.includes("-pooler.");
+  const isTransactionPooler =
+    port === "6543" ||
+    isPooledHost ||
+    pgbouncerParam === "true" ||
+    pgbouncerParam === "1" ||
+    poolModeParam === "transaction";
+  if (isTransactionPooler) {
+    throw new AppError({
+      domain: "config",
+      kind: "invalid_database_url",
+      message:
+        "DATABASE_URL points to a transaction-mode connection pooler; pr-agent requires a direct or session-mode PostgreSQL connection for session advisory locks, startup timeouts, and LISTEN/NOTIFY",
+      context: { host, port: port || undefined },
+    });
+  }
+  return trimmed;
+}
+
 function requireSafeOperatorEndpointUrl(rawUrl: string, fieldName: string): string {
   const checked = checkOperatorEndpointUrl(rawUrl, fieldName);
   if (!checked.ok) {
@@ -533,6 +564,7 @@ export async function loadConfig(): Promise<Config> {
     GIT_SANDBOX_MODES,
     DEFAULT_GIT_SANDBOX_MODE,
   );
+  const databaseUrl = assertDirectOrSessionDatabaseUrl(requireEnv(ENV.DATABASE_URL));
   const runtime = {
     port: readNum(
       ENV.PORT,
@@ -543,7 +575,7 @@ export async function loadConfig(): Promise<Config> {
     workerHealthHost:
       optionalEnv(ENV.WORKER_HEALTH_HOST, WORKER_HEALTH_DEFAULT_HOST).trim() ||
       WORKER_HEALTH_DEFAULT_HOST,
-    databaseUrl: requireEnv(ENV.DATABASE_URL),
+    databaseUrl,
     role,
   };
   enforceOrScrubRoleSecrets(role, strictRoleSecrets);
