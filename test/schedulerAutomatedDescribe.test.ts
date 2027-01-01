@@ -11,7 +11,6 @@ import {
   REVIEW_QUEUE,
   VERIFICATION_QUEUE,
 } from "../src/settings/index.ts";
-import * as postgres from "../src/db/postgres.ts";
 import { makeTestConfig } from "./helpers/config.ts";
 
 const intakeCfg = makeTestConfig();
@@ -61,12 +60,24 @@ function mockAutomatedClient() {
       ) {
         return { rows: [] };
       }
-      if (sql.includes("pg_advisory_xact_lock")) {
+      if (sql.includes("pg_advisory_xact_lock") || sql.includes("FROM pr_actor_leases")) {
         return { rows: [] };
       }
       throw new Error(`unexpected query: ${sql.slice(0, 120)}`);
     }),
   } as unknown as PoolClient;
+}
+
+function makeFakeTxPool(client: PoolClient): Pool {
+  return {
+    connect: vi.fn(async () => ({
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] };
+        return client.query(sql, values);
+      },
+      release: vi.fn(),
+    })),
+  } as unknown as Pool;
 }
 
 function makeBoss(sentQueues: string[]): PgBoss {
@@ -91,8 +102,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
     const boss = makeBoss(sentQueues);
 
     const client = mockAutomatedClient();
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -122,8 +132,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
     const boss = makeBoss(sentQueues);
 
     const client = mockAutomatedClient();
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -164,7 +173,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
       if (sql.includes("UPDATE agent_work_items")) {
         return { rows: [] };
       }
-      if (sql.includes("pg_advisory_xact_lock")) {
+      if (sql.includes("pg_advisory_xact_lock") || sql.includes("FROM pr_actor_leases")) {
         return { rows: [] };
       }
       throw new Error(`unexpected query: ${sql.slice(0, 120)}`);
@@ -173,9 +182,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
       query,
       connect: vi.fn(async () => ({ query, release: vi.fn() })),
     } as unknown as Pool;
-    const txSpy = vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => {
-      return fn({ query } as unknown as PoolClient);
-    });
+    const txSpy = vi.spyOn(pool, "connect");
     txSpy.mockClear();
 
     const scheduler = makeAgentWorkScheduler(pool, boss, {
@@ -235,15 +242,14 @@ describe("makeAgentWorkScheduler automated describe", () => {
       if (sql.includes("INSERT INTO publish_records")) {
         return { rows: [] };
       }
-      if (sql.includes("pg_advisory_xact_lock")) {
+      if (sql.includes("pg_advisory_xact_lock") || sql.includes("FROM pr_actor_leases")) {
         return { rows: [] };
       }
       throw new Error(`unexpected query: ${sql.slice(0, 120)}`);
     });
 
     const client = { query } as unknown as PoolClient;
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -267,7 +273,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
     expect(sentQueues).toContain(VERIFICATION_QUEUE);
     expect(sentQueues).toContain(CI_PROJECTION_QUEUE);
     const replacementInsert = workItemInserts.find((params) => params[2] === "review");
-    expect(replacementInsert?.[8]).toBe(DEFERRED_HEAD_SHA);
+    expect(replacementInsert?.[9]).toBe(DEFERRED_HEAD_SHA);
   });
 
   it("enqueues verification on synchronize with default verification actions", async () => {
@@ -275,8 +281,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
     const boss = makeBoss(sentQueues);
 
     const client = mockAutomatedClient();
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -306,8 +311,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
     const boss = makeBoss(sentQueues);
 
     const client = mockAutomatedClient();
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -352,8 +356,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
       return { rows: [] };
     });
     const client = { query } as unknown as PoolClient;
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, {
       features: { ...intakeCfg.features, review: "approval" },
@@ -372,7 +375,8 @@ describe("makeAgentWorkScheduler automated describe", () => {
     );
 
     expect(approvalInserts).toHaveLength(1);
-    expect(approvalInserts[0]?.[6]).toBe(false);
+    expect(approvalInserts[0]?.[0]).toBe("acme/app#7");
+    expect(approvalInserts[0]?.[4]).toBe("abc123");
     expect(sentQueues).toContain(ACK_QUEUE);
     expect(sentQueues).not.toContain(REVIEW_QUEUE);
     expect(sentQueues).not.toContain(DESCRIPTION_QUEUE);
@@ -403,12 +407,11 @@ describe("makeAgentWorkScheduler automated describe", () => {
               repo: ref.repo,
               pr_number: ref.prNumber,
               head_sha: ref.headSha,
-              workflow_start_admits: false,
             },
           ],
         };
       }
-      if (sql.includes("UPDATE pr_review_approvals SET state = 'approved'")) {
+      if (sql.includes("UPDATE pr_review_approvals") && sql.includes("SET state = 'approved'")) {
         return {
           rows: [
             {
@@ -425,8 +428,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
       return { rows: [] };
     });
     const client = { query } as unknown as PoolClient;
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({ method: "POST", path: "/webhooks" });
@@ -447,8 +449,10 @@ describe("makeAgentWorkScheduler automated describe", () => {
       (entry) => entry.sql.includes("FROM pr_review_approvals") && entry.sql.includes("FOR UPDATE"),
     );
     expect(awaitQuery?.params).toEqual(["acme/app#7", ref.headSha]);
-    const approveQuery = statements.find((entry) =>
-      entry.sql.includes("UPDATE pr_review_approvals SET state = 'approved'"),
+    const approveQuery = statements.find(
+      (entry) =>
+        entry.sql.includes("UPDATE pr_review_approvals") &&
+        entry.sql.includes("SET state = 'approved'"),
     );
     expect(approveQuery?.params).toEqual(["acme/app#7", "pull_request_review", ref.headSha]);
     expect(sentQueues).toContain(REVIEW_QUEUE);
@@ -474,8 +478,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
       return { rows: [] };
     });
     const client = { query } as unknown as PoolClient;
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({ method: "POST", path: "/webhooks" });
@@ -505,8 +508,7 @@ describe("makeAgentWorkScheduler automated describe", () => {
     const boss = makeBoss(sentQueues);
 
     const client = mockAutomatedClient();
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, {
       features: { ...intakeCfg.features, describe: "manual" },

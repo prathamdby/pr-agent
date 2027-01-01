@@ -14,7 +14,7 @@ import {
 
 const SHA = "a".repeat(40);
 const INSTALLATION = { id: 9 };
-const REPOSITORY = { owner: { login: "acme" }, name: "app", size: 0 };
+const REPOSITORY = { id: 100, owner: { login: "acme" }, name: "app", size: 0 };
 
 function pullRequestPayload(overrides: Record<string, unknown> = {}) {
   return {
@@ -182,7 +182,24 @@ describe("webhook identity validation", () => {
       expect(() =>
         v.parse(
           pullRequestWebhookSchema,
-          pullRequestPayload({ repository: { owner: { login }, name: "app" } }),
+          pullRequestPayload({ repository: { id: 100, owner: { login }, name: "app" } }),
+        ),
+      ).toThrow();
+    }
+  });
+
+  it("requires positive safe integer repository.id", () => {
+    expect(() =>
+      v.parse(
+        pullRequestWebhookSchema,
+        pullRequestPayload({ repository: { owner: { login: "acme" }, name: "app" } }),
+      ),
+    ).toThrow();
+    for (const id of [0, -1, 1.5, "100", null]) {
+      expect(() =>
+        v.parse(
+          pullRequestWebhookSchema,
+          pullRequestPayload({ repository: { id, owner: { login: "acme" }, name: "app" } }),
         ),
       ).toThrow();
     }
@@ -193,7 +210,7 @@ describe("webhook identity validation", () => {
       expect(() =>
         v.parse(
           pullRequestWebhookSchema,
-          pullRequestPayload({ repository: { owner: { login: "acme" }, name } }),
+          pullRequestPayload({ repository: { id: 100, owner: { login: "acme" }, name } }),
         ),
       ).not.toThrow();
     }
@@ -201,7 +218,7 @@ describe("webhook identity validation", () => {
       expect(() =>
         v.parse(
           pullRequestWebhookSchema,
-          pullRequestPayload({ repository: { owner: { login: "acme" }, name } }),
+          pullRequestPayload({ repository: { id: 100, owner: { login: "acme" }, name } }),
         ),
       ).toThrow();
     }
@@ -212,7 +229,9 @@ describe("webhook identity validation", () => {
       expect(
         v.parse(
           pullRequestWebhookSchema,
-          pullRequestPayload({ repository: { owner: { login: "acme" }, name: "app", size } }),
+          pullRequestPayload({
+            repository: { id: 100, owner: { login: "acme" }, name: "app", size },
+          }),
         ).repository.size,
       ).toBe(size);
     }
@@ -220,14 +239,18 @@ describe("webhook identity validation", () => {
       expect(() =>
         v.parse(
           pullRequestWebhookSchema,
-          pullRequestPayload({ repository: { owner: { login: "acme" }, name: "app", size } }),
+          pullRequestPayload({
+            repository: { id: 100, owner: { login: "acme" }, name: "app", size },
+          }),
         ),
       ).toThrow();
     }
     expect(() =>
       v.parse(
         pullRequestWebhookSchema,
-        pullRequestPayload({ repository: { owner: { login: "acme" }, name: "app", size: "10" } }),
+        pullRequestPayload({
+          repository: { id: 100, owner: { login: "acme" }, name: "app", size: "10" },
+        }),
       ),
     ).toThrow();
   });

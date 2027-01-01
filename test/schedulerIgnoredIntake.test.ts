@@ -45,7 +45,7 @@ describe("webhook request admission boundary", () => {
       JSON.stringify({
         action: "opened",
         installation: { id: 1 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: { number: 1.5, head: { sha: "a" } },
       }),
       true,
@@ -57,7 +57,7 @@ describe("webhook request admission boundary", () => {
       JSON.stringify({
         action: "opened",
         installation: { id: 1 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: { number: 2147483648, head: { sha: "a" } },
       }),
       true,
@@ -69,7 +69,7 @@ describe("webhook request admission boundary", () => {
       JSON.stringify({
         action: "opened",
         installation: { id: 1 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: { number: "bad", head: { sha: "a" } },
       }),
       true,
@@ -132,7 +132,7 @@ describe("webhook request admission boundary", () => {
       JSON.stringify({
         action: "created",
         installation: { id: 1 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         issue: { number: 3, pull_request: {} },
         comment: { id: 99, user: { id: 7 }, author_association: "OWNER", body: "/review" },
       }),
@@ -172,7 +172,7 @@ describe("webhook request admission boundary", () => {
       JSON.stringify({
         action: "created",
         installation: { id: 1 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         issue: { number: 3, pull_request: {} },
         comment: { id: 99, user: { id: 7 }, author_association: "NONE", body: "/review" },
       }),

@@ -35,26 +35,26 @@ function baseInput(overrides: Record<string, unknown> = {}) {
 
 function askQuotaQuery(
   sql: string,
-  params?: unknown[],
+  _params?: unknown[],
   overrides: { readonly outstandingCount?: number } = {},
 ) {
   if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
   if (sql.includes("payload->'replyTarget'")) return { rows: [] };
-  if (sql.includes("INSERT INTO ask_quota_buckets")) return { rows: [] };
-  if (sql.includes("FROM ask_quota_buckets") && sql.includes("FOR UPDATE")) {
+  if (sql.includes("INSERT INTO ask_quota_buckets")) {
+    const nowMs = Date.now();
     return {
       rows: [
         {
-          scope: params?.[0],
-          scope_key: params?.[1],
           token_balance: 100,
-          last_refill_at: new Date(),
           outstanding_count: overrides.outstandingCount ?? 0,
           provider_tokens_used: 0,
           provider_tokens_reserved: 0,
-          provider_window_started_at: new Date(),
+          db_now_ms: nowMs,
+          last_refill_ms: nowMs,
+          window_expired: false,
         },
       ],
+      rowCount: 1,
     };
   }
   if (sql.includes("UPDATE ask_quota_buckets")) return { rows: [], rowCount: 1 };
@@ -355,7 +355,7 @@ describe("promoteAskFromWebhookEvent", () => {
         const quotaResult = askQuotaQuery(sql, values);
         if (quotaResult) return quotaResult;
         if (sql.includes("INSERT INTO agent_work_items")) {
-          payloadJson = typeof values?.[12] === "string" ? values[12] : "";
+          payloadJson = typeof values?.[13] === "string" ? values[13] : "";
           return { rows: [{ id: "ask-redacted" }] };
         }
         throw new Error(`unexpected: ${sql.slice(0, 80)}`);

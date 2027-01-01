@@ -11,13 +11,6 @@ export interface LeaseFenceToken {
   readonly leaseEpoch: number;
 }
 
-export interface LeaseFenceRunner {
-  readonly scope: TenantScope;
-  readonly token: LeaseFenceToken;
-  assertHeld(): Promise<void>;
-  run<T>(operationName: string, fn: (token: LeaseFenceToken) => Promise<T>): Promise<T>;
-}
-
 export type RepoPermissionLevel = "admin" | "maintain" | "write" | "triage" | "read" | "none";
 
 export type ActorCapability =
@@ -55,46 +48,6 @@ export interface ActorAdmissionPolicy {
     readonly capability: ActorCapability;
     readonly isForkPr?: boolean;
   }): ActorAdmissionDecision;
-}
-
-export type QuotaFeature =
-  | "review"
-  | "ask"
-  | "description"
-  | "verification"
-  | "ci_projection"
-  | "ack";
-
-export interface QuotaAdmissionRequest {
-  readonly scope: TenantScope;
-  readonly feature: QuotaFeature;
-  readonly actorLogin?: string;
-  readonly workItemId?: string;
-  readonly cost?: number;
-}
-
-export type QuotaAdmissionResult =
-  | {
-      readonly allowed: true;
-      readonly feature: QuotaFeature;
-      readonly remaining: number;
-      readonly limit: number;
-      readonly resetAt?: string;
-      readonly leaseId?: string;
-    }
-  | {
-      readonly allowed: false;
-      readonly feature: QuotaFeature;
-      readonly remaining: 0;
-      readonly limit: number;
-      readonly retryAfterSeconds?: number;
-      readonly resetAt?: string;
-      readonly reason: string;
-    };
-
-export interface UniversalQuotaEngine {
-  admit(request: QuotaAdmissionRequest): Promise<QuotaAdmissionResult>;
-  release(leaseId: string): Promise<void>;
 }
 
 export interface PrMutationTarget {

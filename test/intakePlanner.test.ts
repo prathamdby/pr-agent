@@ -13,7 +13,7 @@ const OTHER_SHA = "b".repeat(40);
 const cfg = makeTestConfig();
 const bot = { userId: 42, login: "pr-agent[bot]" };
 const headers = { event: "issue_comment", delivery: "d1", rawBody: Buffer.from("{}") };
-const repository = { owner: { login: "acme" }, name: "app", size: 10 };
+const repository = { id: 100, owner: { login: "acme" }, name: "app", size: 10 };
 function commentEvent(
   body: string,
   inline = false,
@@ -179,6 +179,7 @@ describe("pure intake commands", () => {
       kind: "verification_reply",
       headers,
       installationId: 9,
+      repoId: 100,
       owner: "acme",
       repo: "app",
       prNumber: 7,

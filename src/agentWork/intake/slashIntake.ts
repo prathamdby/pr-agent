@@ -34,7 +34,8 @@ import {
 } from "../types.ts";
 import type { DeferredIntakeEvent, DeliveryTx } from "./delivery.ts";
 import {
-  approveAwaiting,
+  acquireAutoWorkIntakeLock,
+  approveAnyAwaiting,
   cancelActiveReviews,
   coalesceQueuedVerificationWorkItem,
   createDescriptionWorkItem,
@@ -75,7 +76,7 @@ export type DismissFindingOutcome =
 export type DismissFindingHook = (params: {
   readonly input: SlashCommandInput;
   readonly findingId: string;
-}) => Promise<DismissFindingOutcome | void>;
+}) => Promise<DismissFindingOutcome>;
 
 export type AskIntakeInput = {
   readonly webhookEventId: string;
@@ -327,6 +328,7 @@ export async function applySlashCommandIntake(
     }
 
     case "describe": {
+      await acquireAutoWorkIntakeLock(client, { kind: "description", resourceKey });
       const insert = await createDescriptionWorkItem(client, {
         webhookEventId: event.id,
         ref,
@@ -437,7 +439,7 @@ export async function applySlashCommandIntake(
             }
           : {}),
       });
-      await approveAwaiting(client, resourceKey, "slash");
+      await approveAnyAwaiting(client, resourceKey, "slash");
       await enqueueLeasedWorkItem(boss, client, "review", ref, insert.id, correlation);
       events.push({
         name: "agent_work_enqueued",
@@ -455,6 +457,7 @@ export async function applySlashCommandIntake(
     }
 
     case "cancel": {
+      await acquireAutoWorkIntakeLock(client, { kind: "review", resourceKey });
       const attribution = {
         kind: "user" as const,
         login: sanitizeGithubLogin(input.commenterLogin ?? ""),
@@ -499,6 +502,7 @@ export async function applySlashCommandIntake(
     }
 
     case "verify": {
+      await acquireAutoWorkIntakeLock(client, { kind: "verification", resourceKey });
       const queued = await fetchActiveVerificationWorkItem(client, resourceKey, ["queued"]);
       if (queued && (await coalesceQueuedVerificationWorkItem(client, queued.id, undefined))) {
         await replyAck("A `/verify` run is already queued or in progress for this pull request.");
@@ -553,9 +557,7 @@ export async function applySlashCommandIntake(
         });
         return events;
       }
-      const outcome = (await dismissFinding({ input, findingId: parsed.findingId })) ?? {
-        kind: "dismissed" as const,
-      };
+      const outcome = await dismissFinding({ input, findingId: parsed.findingId });
       if (outcome.kind === "not_found") {
         await replyAck(`Finding \`${parsed.findingId}\` was not found on this pull request.`);
         events.push({

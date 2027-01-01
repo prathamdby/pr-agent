@@ -80,8 +80,8 @@ const VERIFICATION_SLASH_CONFLICT = `(resource_key, type, review_lens) WHERE sou
   AND type = 'verification' AND status IN ('queued', 'running')
   AND (payload->>'staleHeadRescheduled') IS DISTINCT FROM 'true'`;
 const INSERT_COLS =
-  "id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, head_sha, review_lens, resource_key, priority, payload";
-const INSERT_VALS = "$1, $2, $3, $4, 'queued', $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb";
+  "id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, repo_id, head_sha, review_lens, resource_key, priority, payload";
+const INSERT_VALS = "$1, $2, $3, $4, 'queued', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb";
 
 const LEASED_QUEUE = {
   review: REVIEW_QUEUE,
@@ -112,7 +112,32 @@ async function requireSend(
   }
 }
 
+function deterministicAckJobId(data: AckJobData): string | undefined {
+  if (!data.webhookEventId) return undefined;
+  const purpose = [
+    data.webhookEventId,
+    data.workItemId ?? "",
+    data.awaitingApproval ? "awaiting" : "",
+    data.closedApproval ? "closed" : "",
+    data.progress?.lens ?? "",
+    data.cancelProgress?.workItemId ?? "",
+    data.reply ? `${data.reply.target.kind}:${data.reply.target.prNumber}` : "",
+  ].join("\0");
+  const hex = crypto.createHash("sha256").update(purpose).digest("hex").slice(0, 32);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
 export async function enqueueAck(boss: PgBoss, client: PoolClient, data: AckJobData) {
+  const id = deterministicAckJobId(data);
+  if (id != null) {
+    await boss.send(ACK_QUEUE, data, {
+      db: pgBossDb(client),
+      id,
+      priority: 100,
+      group: { id: installationGroupId(data.installationId) },
+    });
+    return;
+  }
   await requireSend(boss, ACK_QUEUE, data, {
     db: pgBossDb(client),
     priority: 100,
@@ -189,6 +214,10 @@ export async function supersedeActiveAutoWork(
   readonly lifecycleChanges: readonly AutoWorkLifecycleChange[];
 }> {
   await acquireAutoWorkIntakeLock(client, target);
+  await client.query(
+    `SELECT 1 FROM pr_actor_leases WHERE resource_key = $1 AND work_type = $2 FOR UPDATE`,
+    [target.resourceKey, target.kind],
+  );
   const preserve = options?.preserveQueuedIds ?? [];
   const selector: TransitionSelector =
     target.kind === "review"
@@ -288,20 +317,34 @@ export async function recordReviewLifecycleObservation(
   resourceKey: string,
   observation: ReviewLifecycleObservation,
   webhookEventId: string,
+  tenant?: { readonly installationId?: number; readonly repoId?: number },
 ): Promise<boolean> {
   const { rows } = await client.query<{ state: ReviewLifecycleObservation["state"] }>(
-    `INSERT INTO pr_review_lifecycle (resource_key, state, observed_at, webhook_event_id)
-     VALUES ($1, $2, $3::timestamptz, $4)
+    `INSERT INTO pr_review_lifecycle (
+       resource_key, state, observed_at, webhook_event_id, installation_id, repo_id
+     )
+     VALUES ($1, $2, $3::timestamptz, $4, $5, $6)
      ON CONFLICT (resource_key) DO UPDATE
-       SET state = EXCLUDED.state, observed_at = EXCLUDED.observed_at,
-           webhook_event_id = EXCLUDED.webhook_event_id, updated_at = now()
+       SET state = EXCLUDED.state,
+           observed_at = EXCLUDED.observed_at,
+           webhook_event_id = EXCLUDED.webhook_event_id,
+           installation_id = COALESCE(EXCLUDED.installation_id, pr_review_lifecycle.installation_id),
+           repo_id = COALESCE(EXCLUDED.repo_id, pr_review_lifecycle.repo_id),
+           updated_at = now()
      WHERE pr_review_lifecycle.state <> 'merged'
        AND (EXCLUDED.observed_at > pr_review_lifecycle.observed_at
          OR (EXCLUDED.observed_at = pr_review_lifecycle.observed_at
            AND (EXCLUDED.state = 'merged'
              OR (EXCLUDED.state = 'closed' AND pr_review_lifecycle.state = 'open'))))
      RETURNING state`,
-    [resourceKey, observation.state, observation.observedAt, webhookEventId],
+    [
+      resourceKey,
+      observation.state,
+      observation.observedAt,
+      webhookEventId,
+      tenant?.installationId ?? null,
+      tenant?.repoId ?? null,
+    ],
   );
   return rows[0] != null;
 }
@@ -310,12 +353,14 @@ export async function insertAwaitingApproval(
   client: PoolClient,
   ref: PrRef,
   eventId: string,
-  workflowStartAdmits = false,
+  observedAt?: string,
 ) {
   const { rows } = await client.query(
-    `INSERT INTO pr_review_approvals
-       (resource_key, owner, repo, pr_number, head_sha, state, webhook_event_id, workflow_start_admits)
-     SELECT $1, $2, $3, $4, $5, 'awaiting', $6, $7
+    `INSERT INTO pr_review_approvals (
+       resource_key, owner, repo, pr_number, head_sha, state,
+       webhook_event_id, installation_id, repo_id, head_observed_at
+     )
+     SELECT $1, $2, $3, $4, $5, 'awaiting', $6, $7, $8, COALESCE($9::timestamptz, now())
      WHERE NOT EXISTS (SELECT 1 FROM agent_work_items WHERE resource_key = $1 AND type = 'review')
      ON CONFLICT DO NOTHING RETURNING resource_key`,
     [
@@ -325,31 +370,62 @@ export async function insertAwaitingApproval(
       ref.prNumber,
       ref.headSha,
       eventId,
-      workflowStartAdmits,
+      ref.installationId,
+      ref.repoId ?? null,
+      observedAt ?? null,
     ],
   );
   return rows.length > 0;
 }
 
-export async function moveAwaitingHead(client: PoolClient, resourceKey: string, headSha: string) {
+export async function moveAwaitingHead(
+  client: PoolClient,
+  resourceKey: string,
+  headSha: string,
+  observedAt?: string,
+) {
   await client.query(
-    "UPDATE pr_review_approvals SET head_sha = $2, updated_at = now() WHERE resource_key = $1 AND state = 'awaiting'",
-    [resourceKey, headSha],
+    `UPDATE pr_review_approvals
+        SET head_sha = $2,
+            head_observed_at = COALESCE($3::timestamptz, now()),
+            updated_at = now()
+      WHERE resource_key = $1
+        AND state = 'awaiting'
+        AND (
+          $3::timestamptz IS NULL
+          OR head_observed_at IS NULL
+          OR $3::timestamptz >= head_observed_at
+        )`,
+    [resourceKey, headSha, observedAt ?? null],
   );
 }
 
 export async function approveAwaiting(
   client: PoolClient,
   resourceKey: string,
-  by: "workflow_run" | "pull_request_review" | "slash",
-  headSha?: string,
+  by: "pull_request_review" | "slash",
+  headSha: string,
 ) {
-  const extra = by === "workflow_run" ? " AND workflow_start_admits" : "";
   const { rows } = await client.query<ApprovalTarget>(
-    `UPDATE pr_review_approvals SET state = 'approved', approved_by = $2, updated_at = now()
-      WHERE resource_key = $1 AND state = 'awaiting' AND ($3::text IS NULL OR head_sha = $3)${extra}
+    `UPDATE pr_review_approvals
+        SET state = 'approved', approved_by = $2, updated_at = now()
+      WHERE resource_key = $1
+        AND state = 'awaiting'
+        AND head_sha = $3
       RETURNING resource_key, owner, repo, pr_number, head_sha`,
-    [resourceKey, by, headSha ?? null],
+    [resourceKey, by, headSha],
+  );
+  return rows[0] ?? null;
+}
+
+export async function approveAnyAwaiting(client: PoolClient, resourceKey: string, by: "slash") {
+  const { rows } = await client.query<ApprovalTarget>(
+    `UPDATE pr_review_approvals
+        SET state = 'approved', approved_by = $2, updated_at = now()
+      WHERE resource_key = $1
+        AND state = 'awaiting'
+      RETURNING resource_key, owner, repo, pr_number, head_sha`,
+    [resourceKey, by],
   );
   return rows[0] ?? null;
 }
@@ -368,17 +444,31 @@ export async function reviewPushAdmitted(
   return rows.length > 0;
 }
 
+export async function hasAwaitingApproval(
+  client: PoolClient,
+  resourceKey: string,
+): Promise<boolean> {
+  const { rows } = await client.query(
+    `SELECT 1
+       FROM pr_review_approvals
+      WHERE resource_key = $1 AND state = 'awaiting'
+      FOR UPDATE`,
+    [resourceKey],
+  );
+  return rows.length > 0;
+}
+
 export async function loadAwaitingApproval(
   client: PoolClient,
   resourceKey: string,
-  headSha?: string,
+  headSha: string,
 ) {
-  const { rows } = await client.query<ApprovalTarget & { workflow_start_admits: boolean }>(
-    `SELECT resource_key, owner, repo, pr_number, head_sha, workflow_start_admits
+  const { rows } = await client.query<ApprovalTarget>(
+    `SELECT resource_key, owner, repo, pr_number, head_sha
        FROM pr_review_approvals
-      WHERE resource_key = $1 AND state = 'awaiting' AND ($2::text IS NULL OR head_sha = $2)
+      WHERE resource_key = $1 AND state = 'awaiting' AND head_sha = $2
       FOR UPDATE`,
-    [resourceKey, headSha ?? null],
+    [resourceKey, headSha],
   );
   return rows[0] ?? null;
 }
@@ -406,7 +496,7 @@ export async function findAwaitingForHead(
 }
 
 export async function canPublishApprovalNotice(
-  client: PoolClient,
+  client: Pool | PoolClient,
   resourceKey: string,
   state: "awaiting" | "withdrawn",
 ) {
@@ -429,7 +519,9 @@ export async function deleteExpiredReviewApprovals(pool: Pool, retentionSeconds:
       `DELETE FROM pr_review_approvals
         WHERE resource_key IN (
           SELECT resource_key FROM pr_review_approvals
-           WHERE updated_at < now() - ($1::bigint * interval '1 second') LIMIT $2::int
+           WHERE updated_at < now() - ($1::bigint * interval '1 second')
+           ORDER BY updated_at ASC
+           LIMIT $2::int
         ) AND updated_at < now() - ($1::bigint * interval '1 second')`,
       [retentionSeconds, RETENTION_DELETE_BATCH_SIZE],
     );
@@ -488,6 +580,7 @@ async function insertWorkItem(
     row.ref.repo,
     row.ref.prNumber,
     row.ref.installationId,
+    row.ref.repoId ?? null,
     row.ref.headSha,
     row.reviewLens,
     row.resourceKey,
@@ -795,6 +888,10 @@ async function cancelActiveWork(
   resourceKey: string,
   attribution: ReviewCancelAttribution,
 ) {
+  await client.query(
+    `SELECT 1 FROM pr_actor_leases WHERE resource_key = $1 AND work_type = $2 FOR UPDATE`,
+    [resourceKey, workType],
+  );
   const cancel = {
     selector: { resourceKey, type: workType },
     to: "cancelled",
