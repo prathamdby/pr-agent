@@ -85,6 +85,11 @@ const EXPECTED_MIGRATIONS = [
   "053_universal_quotas_and_admission.sql",
   "054_finding_ledger_v2.sql",
   "055_tenant_keys_and_db_lease_fencing.sql",
+  "056_missing_fk_and_query_indexes.sql",
+  "057_tenant_keys_and_finding_ledger_expand.sql",
+  "058_constraint_hardening_not_valid.sql",
+  "059_validate_constraints_and_harden_triggers.sql",
+  "060_drop_dead_tables_and_columns.sql",
 ].toSorted();
 
 function migrationFilesOnDisk(): string[] {
@@ -112,26 +117,49 @@ describe.skipIf(!hasDatabase)("migrations (integration)", () => {
     expect(versions).toEqual(migrationFilesOnDisk());
   });
 
-  it("keeps review artifact identities indexed without restoring runtime transcripts", async () => {
-    const indexes = await pool.query<{ indexdef: string }>(
-      "SELECT indexdef FROM pg_indexes WHERE tablename = 'review_run_artifacts'",
-    );
-    const definitions = indexes.rows.map((row) => row.indexdef).join("\n");
-    expect(definitions).toContain("(work_item_id, logical_key)");
-    expect(definitions).toContain("(work_item_id, artifact_order)");
-    const constraints = await pool.query<{ definition: string }>(
-      "SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = 'review_run_artifacts'::regclass",
-    );
-    expect(constraints.rows.map((row) => row.definition).join("\n")).toContain(
-      "REFERENCES agent_work_items(id) ON DELETE CASCADE",
-    );
+  it("drops dead compatibility and duplicate quota tables without leaving invalid indexes or unvalidated constraints", async () => {
     expect(
       (
         await pool.query(
-          "SELECT to_regclass('agent_phase_checkpoints') AS checkpoints, to_regclass('agent_resume_snapshots') AS snapshots",
+          `SELECT to_regclass('agent_phase_checkpoints') AS checkpoints,
+                  to_regclass('agent_resume_snapshots') AS snapshots,
+                  to_regclass('review_run_artifacts') AS review_artifacts,
+                  to_regclass('code_index_snapshots') AS code_index_snapshots,
+                  to_regclass('code_index_chunks') AS code_index_chunks,
+                  to_regclass('universal_quota_buckets') AS universal_quota_buckets,
+                  to_regclass('universal_quota_leases') AS universal_quota_leases`,
         )
       ).rows,
-    ).toEqual([{ checkpoints: null, snapshots: null }]);
+    ).toEqual([
+      {
+        checkpoints: null,
+        snapshots: null,
+        review_artifacts: null,
+        code_index_snapshots: null,
+        code_index_chunks: null,
+        universal_quota_buckets: null,
+        universal_quota_leases: null,
+      },
+    ]);
+
+    const invalidIndexes = await pool.query<{ index_name: string }>(
+      `SELECT i.indexrelid::regclass::text AS index_name
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND NOT i.indisvalid`,
+    );
+    expect(invalidIndexes.rows).toEqual([]);
+
+    const unvalidatedConstraints = await pool.query<{ conname: string }>(
+      `SELECT con.conname
+         FROM pg_constraint con
+         JOIN pg_namespace n ON n.oid = con.connamespace
+        WHERE n.nspname = 'public'
+          AND NOT con.convalidated`,
+    );
+    expect(unvalidatedConstraints.rows).toEqual([]);
   });
 
   it("drops the local agent trace tables and keeps work items", async () => {
@@ -1891,6 +1919,44 @@ describe.skipIf(!hasDatabase)("partition-aware pg-boss index reconciliation (int
         blocker.release();
         await blockerPool.end();
         await dbPool.end();
+      }
+    });
+
+    it("applies migrations 001..060 and pg-boss index helper under a non-superuser DB-owner role", async () => {
+      const roleName = `pr_agent_nosuper_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+      const dbName = `pr_agent_nosuper_db_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+      const rolePassword = `pw_${randomUUID().replaceAll("-", "")}`;
+      const adminPool = integrationPool();
+      const baseUrl = new URL(connectionStringForDatabase(process.env.DATABASE_URL ?? "", dbName));
+      let rolePool: Pool | undefined;
+      try {
+        await adminPool.query(
+          `CREATE ROLE ${quoteDatabaseIdent(roleName)} LOGIN PASSWORD '${rolePassword}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`,
+        );
+        await adminPool.query(
+          `CREATE DATABASE ${quoteDatabaseIdent(dbName)} OWNER ${quoteDatabaseIdent(roleName)}`,
+        );
+        baseUrl.username = roleName;
+        baseUrl.password = rolePassword;
+        rolePool = disposablePool(baseUrl.toString());
+        await runMigrations(rolePool);
+        const { rows: priv } = await rolePool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+          "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+        );
+        expect(priv).toEqual([{ rolsuper: false, rolbypassrls: false }]);
+        const { rows: migs } = await rolePool.query<{ count: string }>(
+          "SELECT count(*)::text AS count FROM schema_migrations",
+        );
+        expect(Number(migs[0]?.count ?? 0)).toBe(EXPECTED_MIGRATIONS.length);
+      } finally {
+        await rolePool?.end();
+        await adminPool.query(
+          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+          [dbName],
+        );
+        await adminPool.query(`DROP DATABASE IF EXISTS ${quoteDatabaseIdent(dbName)}`);
+        await adminPool.query(`DROP ROLE IF EXISTS ${quoteDatabaseIdent(roleName)}`);
+        await adminPool.end();
       }
     });
   });

@@ -6,7 +6,6 @@ import {
   POSTGRES_ADVISORY_LOCK_POLL_MAX_MS,
   POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS,
   POSTGRES_INDEX_CLEANUP_TIMEOUT_MS,
-  POSTGRES_LOCK_TIMEOUT_MS,
   POSTGRES_METADATA_LOCK_TIMEOUT_MS,
   POSTGRES_MIGRATION_LOCK_WAIT_TIMEOUT_MS,
 } from "../settings/index.ts";
@@ -1000,7 +999,7 @@ export async function ensureConcurrentIndex(
       session,
       {
         statementTimeoutMs: POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS,
-        lockTimeoutMs: POSTGRES_LOCK_TIMEOUT_MS,
+        lockTimeoutMs: 0,
       },
       async () => {
         await client.query(dropSql);
@@ -1025,7 +1024,7 @@ export async function ensureConcurrentIndex(
       session,
       {
         statementTimeoutMs: POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS,
-        lockTimeoutMs: POSTGRES_LOCK_TIMEOUT_MS,
+        lockTimeoutMs: 0,
       },
       async () => {
         await client.query(descriptor.sql);
@@ -1237,7 +1236,7 @@ export async function dropConcurrentIndexSafely(
     session,
     {
       statementTimeoutMs: POSTGRES_CONCURRENT_INDEX_STATEMENT_TIMEOUT_MS,
-      lockTimeoutMs: POSTGRES_LOCK_TIMEOUT_MS,
+      lockTimeoutMs: 0,
     },
     async () => {
       await client.query(dropSql);
