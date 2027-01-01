@@ -778,11 +778,11 @@ async function closeReviewVerdict(
   const lockedResult = await withOwnVerdictClose(
     params.pool,
     { ...params, leaseEpoch },
-    async (client): Promise<CloseOwnVerdictResult> => {
+    async (): Promise<CloseOwnVerdictResult> => {
       const statusEnabled =
         params.commitStatusEnabled ||
-        (await hasOwnVerdictSurfaceAcceptance(client, params, "status"));
-      const record = await claimOwnVerdict(client, {
+        (await hasOwnVerdictSurfaceAcceptance(params.pool, params, "status"));
+      const record = await claimOwnVerdict(params.pool, {
         ...params,
         leaseEpoch,
         selected: {
@@ -796,7 +796,7 @@ async function closeReviewVerdict(
       if (!record || !selected) {
         return { applied: false, reason: "claim_not_acquired" };
       }
-      if (!record.checkApplied) await completeSelectedCheck(client, { ...params, leaseEpoch });
+      if (!record.checkApplied) await completeSelectedCheck(params.pool, { ...params, leaseEpoch });
       if (
         ownVerdictStatusApplicable(selected) &&
         !record.statusApplied &&
@@ -804,7 +804,7 @@ async function closeReviewVerdict(
         selected.status
       ) {
         const applied = await writeOwnCommitStatus({
-          pool: client,
+          pool: params.pool,
           prSurface: params.prSurface,
           workItemId: params.workItemId,
           resourceKey: params.resourceKey,
@@ -819,22 +819,22 @@ async function closeReviewVerdict(
         });
         if (applied) {
           await recordOwnVerdictSurfaceApplied(
-            client,
+            params.pool,
             { ...params, leaseEpoch, selected },
             "status",
           );
         } else {
           const available = hasAccess(params.prSurface, "statusesWrite");
-          const applicable = await hasOwnVerdictSurfaceAcceptance(client, params, "status");
+          const applicable = await hasOwnVerdictSurfaceAcceptance(params.pool, params, "status");
           await recordOwnVerdictSurfaceState(
-            client,
+            params.pool,
             { ...params, leaseEpoch, selected },
             "status",
             available ? "unresolved" : applicable ? "blocked" : "skipped-for-this-run",
           );
         }
       }
-      const finalRecord = await getOwnVerdictCloseRecord(client, params);
+      const finalRecord = await getOwnVerdictCloseRecord(params.pool, params);
       const checkResolved =
         finalRecord?.checkApplied === true || finalRecord?.checkState === "skipped-for-this-run";
       const statusResolved =
@@ -927,6 +927,16 @@ export function reviewVerdict(params: ReviewVerdictParams) {
   };
   return {
     async pending(): Promise<number | null> {
+      throwIfExecutionAborted(params.signal, {
+        workItemId: params.workItemId,
+        resourceKey: params.resourceKey,
+      });
+      if (params.leaseEpoch == null && typeof params.pool.query === "function") {
+        const core = await getWorkItemCore(params.pool, params.workItemId);
+        if (core != null && (isTerminalWorkStatus(core.status) || core.cancelRequestedAt != null)) {
+          return null;
+        }
+      }
       const checkId = await ensureReviewCheckRunStarted(params.pool, params);
       if (params.commitStatusEnabled) {
         await writeOwnCommitStatus({
@@ -1230,10 +1240,15 @@ export async function refreshReviewVerdictAfterVerification(params: {
       if (tenantScope != null) {
         const ledger = new PostgresFindingLedgerV2(pool);
         if (params.leaseEpoch != null && ledgerFindings.length > 0) {
-          await ledger.upsertFindings(decisionScope, ledgerFindings, {
-            workItemId,
-            leaseEpoch: params.leaseEpoch,
-          });
+          await ledger.upsertFindings(
+            decisionScope,
+            ledgerFindings,
+            {
+              workItemId,
+              leaseEpoch: params.leaseEpoch,
+            },
+            { leaseWorkType: "verification" },
+          );
           decisionFindings = await ledger.listFindings(decisionScope);
         } else {
           const stored = await ledger.listFindings(decisionScope);
@@ -1282,9 +1297,38 @@ export async function refreshReviewVerdictAfterVerification(params: {
         try {
           let checkRunId: number | null = latestReview.checkRunIdForHead;
           if (checkRunId == null) {
-            const startedId = (
-              await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary)
-            ).id;
+            const startedCheck =
+              typeof pool.query === "function"
+                ? await publishOnce<{ readonly id: number }>({
+                    client: pool,
+                    workItemId,
+                    operationKey: `verification:check_run:${workItemId}:${params.headSha}`,
+                    mutationKind: "verification_check_run_start",
+                    leaseEpoch: params.leaseEpoch,
+                    fence: fenceForEpoch(params.leaseEpoch),
+                    detail: { headSha: params.headSha },
+                    mutate: () =>
+                      prSurface.startReviewCheck(params.headSha, workItemId, checkSummary),
+                    decodeResult: (value) => {
+                      if (
+                        typeof value === "object" &&
+                        value !== null &&
+                        "id" in value &&
+                        typeof value.id === "number"
+                      ) {
+                        return { id: value.id };
+                      }
+                      throw new Error("Invalid check run id");
+                    },
+                    recover: async () => {
+                      const found = await prSurface.findReviewCheck(params.headSha, workItemId);
+                      return found != null
+                        ? { kind: "reconciled", value: { id: found.id } }
+                        : { kind: "absent" };
+                    },
+                  })
+                : await prSurface.startReviewCheck(params.headSha, workItemId, checkSummary);
+            const startedId = startedCheck.id;
             checkRunId = startedId;
             if (typeof pool.query === "function") {
               try {

@@ -727,6 +727,10 @@ export function createVerificationWorkExecution({
                   verdict.verdict === "fixed" ? [verdict.commitSha.toLowerCase()] : [],
                 ),
               );
+              const pendingCompares: Array<{
+                readonly citedSha: string;
+                readonly parentSha: string;
+              }> = [];
               for (const citedSha of citedFixedShas) {
                 if (commitDiffsForValidation.has(citedSha)) continue;
                 const commitIndex = pushedCommits.findIndex(
@@ -738,8 +742,20 @@ export function createVerificationWorkExecution({
                   commitDiffsForValidation.set(citedSha, { complete: false, files: [] });
                   continue;
                 }
-                const compared = await prSurface.listCommitCompareFiles(parentSha, citedSha);
-                commitDiffsForValidation.set(citedSha, commitDiffMetadataFromCompare(compared));
+                pendingCompares.push({ citedSha, parentSha });
+              }
+              const COMPARE_CONCURRENCY = 4;
+              for (let i = 0; i < pendingCompares.length; i += COMPARE_CONCURRENCY) {
+                const slice = pendingCompares.slice(i, i + COMPARE_CONCURRENCY);
+                const results = await Promise.all(
+                  slice.map(async ({ citedSha, parentSha }) => ({
+                    citedSha,
+                    compared: await prSurface.listCommitCompareFiles(parentSha, citedSha),
+                  })),
+                );
+                for (const { citedSha, compared } of results) {
+                  commitDiffsForValidation.set(citedSha, commitDiffMetadataFromCompare(compared));
+                }
               }
               const validationIssues = validateVerificationVerdicts({
                 payload: runResult.payload,

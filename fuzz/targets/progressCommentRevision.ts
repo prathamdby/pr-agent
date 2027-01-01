@@ -87,6 +87,7 @@ function createPublisher() {
 
   const pool = {
     options: { max: 4 },
+    query: client.query.bind(client),
     async connect() {
       return client;
     },

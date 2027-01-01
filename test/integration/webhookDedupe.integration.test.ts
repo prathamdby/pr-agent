@@ -417,7 +417,7 @@ describe.skipIf(!hasDatabase)("webhook HTTP server end-to-end (integration)", ()
     const payload = JSON.stringify({
       action: "opened",
       installation: { id: 9101 },
-      repository: { owner: { login: HTTP_OWNER }, name: repoName },
+      repository: { id: 100, owner: { login: HTTP_OWNER }, name: repoName },
       pull_request: { number: 11, head: { sha: "a".repeat(40) } },
     });
 
@@ -468,7 +468,7 @@ describe.skipIf(!hasDatabase)("webhook HTTP server end-to-end (integration)", ()
     const rawBody = JSON.stringify({
       action: "opened",
       installation: { id: 9102 },
-      repository: { owner: { login: HTTP_OWNER }, name: repoName },
+      repository: { id: 100, owner: { login: HTTP_OWNER }, name: repoName },
       pull_request: { number: 12, head: { sha: "b".repeat(40) } },
     });
     const signature = sign(rawBody);

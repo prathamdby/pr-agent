@@ -37,14 +37,13 @@ Approval-gated fork pull request admission from awaiting maintainer or workflow 
 - Spec: [`spec/review_admission.spock`](../spec/review_admission.spock) (`approval: ApprovalState`)
 - Owner: [`src/agentWork/intake/workItemRepository.ts`](../src/agentWork/intake/workItemRepository.ts)
 - Positive models: `safe`, `history`
-- Negative counterexample models: `bug_workflow_ignores_flag`
-- Checked invariants: `no_unauthorized_workflow_approve`, `awaiting_never_coexists_with_review`, `approved_implies_review_admitted`
+- Negative counterexample models: `bug_approve_wrong_head`
+- Checked invariants: `no_mismatched_head_approve`, `awaiting_never_coexists_with_review`, `approved_implies_review_admitted`
 
 ```mermaid
 stateDiagram-v2
   [*] --> NoneRow
   NoneRow --> Awaiting: insert_awaiting
-  Awaiting --> Approved: approve_by_workflow_run
   Awaiting --> Approved: approve_by_maintainer
   Awaiting --> Approved: slash_review
   Awaiting --> Withdrawn: close_pr

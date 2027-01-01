@@ -90,7 +90,7 @@ export function buildFixture(scenario, options = {}) {
   const installationId = options.installationId ?? 1001;
   const actorLogin = options.actorLogin ?? "octo-dev";
   const commentId = options.commentId ?? crypto.randomInt(1000, 1_000_000_000);
-  const repository = { owner: { login: owner }, name: repo };
+  const repository = { id: options.repoId ?? 2001, owner: { login: owner }, name: repo };
   const installation = { id: installationId };
 
   switch (scenario) {

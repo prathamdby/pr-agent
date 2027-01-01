@@ -66,7 +66,17 @@ export function startLeaseRenewal(
   );
   let lastRenewedAtMs = Date.now();
   let consecutiveFailures = 0;
-  const timer = setInterval(() => {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const scheduleNext = () => {
+    if (stopped) return;
+    timer = setTimeout(runTick, intervalMs);
+    timer.unref();
+  };
+
+  const runTick = () => {
+    if (stopped) return;
     const startedAtMs = Date.now();
     void renewPrActorLease(pool, {
       ...key,
@@ -75,9 +85,11 @@ export function startLeaseRenewal(
       ttlSeconds: cfg.queue.prActorLeaseTtlSeconds,
     }).then(
       (renewed) => {
+        if (stopped) return;
         const nowMs = Date.now();
         const elapsedMs = Math.max(0, nowMs - startedAtMs);
         if (!renewed) {
+          stopped = true;
           logWarn("pr_actor_lease_lost", {
             workItemId,
             resourceKey: key.resourceKey,
@@ -86,7 +98,7 @@ export function startLeaseRenewal(
             elapsedMs,
             consecutiveFailures,
           });
-          clearInterval(timer);
+          clearTimeout(timer);
           onLost();
           return;
         }
@@ -104,8 +116,10 @@ export function startLeaseRenewal(
             ttlHeadroomMs,
           });
         }
+        scheduleNext();
       },
       (error: unknown) => {
+        if (stopped) return;
         const nowMs = Date.now();
         const elapsedMs = Math.max(0, nowMs - startedAtMs);
         consecutiveFailures += 1;
@@ -122,12 +136,15 @@ export function startLeaseRenewal(
           elapsedMs,
           ttlHeadroomMs,
         });
+        scheduleNext();
       },
     );
-  }, intervalMs);
-  timer.unref();
+  };
+
+  scheduleNext();
   return () => {
-    clearInterval(timer);
+    stopped = true;
+    clearTimeout(timer);
   };
 }
 
@@ -139,7 +156,15 @@ export function startCancelObserve(params: {
 }): () => void {
   let stopped = false;
   const isStopped = (): boolean => stopped;
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const scheduleNext = () => {
+    if (isStopped()) return;
+    timer = setTimeout(() => {
+      void tick();
+    }, REVIEW_CANCEL_POLL_INTERVAL_MS);
+    timer.unref();
+  };
 
   const tick = async () => {
     if (isStopped()) return;
@@ -150,9 +175,12 @@ export function startCancelObserve(params: {
         params.leaseEpoch,
       );
       if (isStopped()) return;
-      if (!skip && held) return;
+      if (!skip && held) {
+        scheduleNext();
+        return;
+      }
       stopped = true;
-      if (timer) clearInterval(timer);
+      clearTimeout(timer);
       params.abort(skip ? "cancellation_observed" : "lease_lost");
     } catch (error) {
       logWarn("agent_work_cancel_observe_failed", {
@@ -160,18 +188,14 @@ export function startCancelObserve(params: {
         leaseEpoch: params.leaseEpoch,
         message: errorMessage(error),
       });
+      scheduleNext();
     }
   };
 
   void tick();
-  const interval = setInterval(() => {
-    void tick();
-  }, REVIEW_CANCEL_POLL_INTERVAL_MS);
-  timer = interval;
-  interval.unref();
   return () => {
     stopped = true;
-    clearInterval(interval);
+    clearTimeout(timer);
   };
 }
 
@@ -209,17 +233,6 @@ export async function acquireAndClaimWorkItem(params: {
         ttlSeconds: params.ttlSeconds,
       });
       if (!acquisition.acquired) {
-        if (!params.seededLiveHop) {
-          await armLeaseWatchdogHop(params.boss, {
-            queue: params.queue,
-            data: { workItemId: params.core.id },
-            singletonKey: params.core.id,
-            priority: params.priority,
-            groupId: installationGroupId(params.core.installationId),
-            workItemId: params.core.id,
-            onSendFailure: "throw",
-          });
-        }
         return acquisition;
       }
       const claimed = await claimWorkForExecution(client, params.core.id, acquisition.leaseEpoch);
@@ -232,12 +245,28 @@ export async function acquireAndClaimWorkItem(params: {
       }
       return { ...acquisition, claimed };
     });
+  let result: AtomicClaimResult;
   try {
-    return await attempt();
+    result = await attempt();
   } catch (error) {
-    if (isPostgresDeadlockError(error)) return attempt();
-    throw error;
+    if (isPostgresDeadlockError(error)) {
+      result = await attempt();
+    } else {
+      throw error;
+    }
   }
+  if (result != null && !result.acquired && !params.seededLiveHop) {
+    await armLeaseWatchdogHop(params.boss, {
+      queue: params.queue,
+      data: { workItemId: params.core.id },
+      singletonKey: params.core.id,
+      priority: params.priority,
+      groupId: installationGroupId(params.core.installationId),
+      workItemId: params.core.id,
+      onSendFailure: "throw",
+    });
+  }
+  return result;
 }
 
 async function wakeNextQueuedLeaseWaiter(params: {

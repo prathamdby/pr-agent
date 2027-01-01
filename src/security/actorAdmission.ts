@@ -62,7 +62,7 @@ export function evaluateActorAdmission(input: ActorAdmissionInput): ActorAdmissi
     return denied(input, actorLogin, "unknown_actor", "Actor login is required for admission");
   }
   if (input.capability === "ask_trigger") {
-    if (input.isForkPr === true && !ASK_TRUSTED_PERMISSIONS.has(input.permission)) {
+    if (input.isForkPr !== false && !ASK_TRUSTED_PERMISSIONS.has(input.permission)) {
       return denied(
         input,
         actorLogin,

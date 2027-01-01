@@ -83,35 +83,34 @@ function createAskQuotaDb(burst: number) {
       }
       if (sql.includes("INSERT INTO ask_quota_buckets")) {
         const k = bKey(String(values?.[0]), String(values?.[1]));
-        if (!buckets.has(k)) {
-          const now = new Date();
-          buckets.set(k, {
+        const windowSeconds = Number(values?.[3] ?? 86_400);
+        const now = new Date();
+        let row = buckets.get(k);
+        if (!row) {
+          row = {
             tokenBalance: Number(values?.[2] ?? burst),
             lastRefillAt: now,
             outstandingCount: 0,
             providerTokensUsed: 0,
             providerTokensReserved: 0,
             providerWindowStartedAt: now,
-          });
+          };
+          buckets.set(k, row);
         }
-        return { rows: [], rowCount: 1 };
-      }
-      if (sql.includes("FROM ask_quota_buckets") && sql.includes("last_refill_at")) {
-        const row = buckets.get(bKey(String(values?.[0]), String(values?.[1])));
+        const nowMs = now.getTime();
         return {
-          rows: row
-            ? [
-                {
-                  token_balance: row.tokenBalance,
-                  last_refill_at: row.lastRefillAt,
-                  outstanding_count: row.outstandingCount,
-                  provider_tokens_used: row.providerTokensUsed,
-                  provider_tokens_reserved: row.providerTokensReserved,
-                  provider_window_started_at: row.providerWindowStartedAt,
-                },
-              ]
-            : [],
-          rowCount: row ? 1 : 0,
+          rows: [
+            {
+              token_balance: row.tokenBalance,
+              outstanding_count: row.outstandingCount,
+              provider_tokens_used: row.providerTokensUsed,
+              provider_tokens_reserved: row.providerTokensReserved,
+              db_now_ms: nowMs,
+              last_refill_ms: row.lastRefillAt.getTime(),
+              window_expired: nowMs - row.providerWindowStartedAt.getTime() >= windowSeconds * 1000,
+            },
+          ],
+          rowCount: 1,
         };
       }
       if (sql.includes("UPDATE ask_quota_buckets") && sql.includes("last_refill_at =")) {
@@ -119,8 +118,10 @@ function createAskQuotaDb(burst: number) {
         if (row) {
           row.tokenBalance = Math.floor(Number(values?.[2]));
           row.lastRefillAt = new Date();
-          row.providerTokensUsed = Number(values?.[3]);
-          row.providerWindowStartedAt = new Date(values?.[4] as Date);
+          if (values?.[3] === true) {
+            row.providerTokensUsed = 0;
+            row.providerWindowStartedAt = new Date();
+          }
         }
         return { rows: [], rowCount: row ? 1 : 0 };
       }
@@ -172,7 +173,7 @@ function createAskQuotaDb(burst: number) {
                   provider_usage_known: res.providerUsageKnown,
                   released_at: res.releasedAt,
                   unknown_usage_charged: res.unknownUsageCharged,
-                  unknown_usage_window_started_at: res.unknownUsageWindowStartedAt,
+                  unknown_usage_window_text: res.unknownUsageWindowStartedAt?.toISOString() ?? null,
                 },
               ]
             : [],
@@ -187,10 +188,10 @@ function createAskQuotaDb(burst: number) {
           rowCount: existing !== undefined ? 1 : 0,
         };
       }
-      if (sql.includes("SELECT provider_window_started_at FROM ask_quota_buckets")) {
+      if (sql.includes("provider_window_started_at") && sql.includes("FROM ask_quota_buckets")) {
         const row = buckets.get(bKey("installation", String(values?.[0])));
         return {
-          rows: row ? [{ provider_window_started_at: row.providerWindowStartedAt }] : [],
+          rows: row ? [{ bucket_window_text: row.providerWindowStartedAt.toISOString() }] : [],
           rowCount: row ? 1 : 0,
         };
       }

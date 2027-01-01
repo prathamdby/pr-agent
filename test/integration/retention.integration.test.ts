@@ -90,25 +90,27 @@ describe.skipIf(!hasDatabase)("retention (integration)", () => {
     expect(ids).toContain(freshSuperseded);
   });
 
-  it("cascades an aged work item's artifact row and keeps the fresh row", async () => {
-    const aged = await insertWorkItem("completed", daysAgo(60));
-    const fresh = await insertWorkItem("completed", daysAgo(1));
+  it("deletes aged webhook_event_replays rows while keeping fresh replays", async () => {
+    const agedSha = `${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
+    const freshSha = `${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
     await pool.query(
-      `INSERT INTO review_run_artifacts
-         (work_item_id, logical_key, artifact_order, kind, input_fingerprint, payload_hash, envelope)
-       VALUES ($1, 'brief', 0, 'brief', repeat('a', 64), repeat('b', 64), '{}'),
-              ($2, 'brief', 0, 'brief', repeat('a', 64), repeat('b', 64), '{}')`,
-      [aged, fresh],
+      `INSERT INTO webhook_event_replays (body_sha256, accepted_at)
+       VALUES ($1, $3),
+              ($2, $4)`,
+      [agedSha, freshSha, daysAgo(120), daysAgo(1)],
     );
-    await runRetention(pool, RETENTION);
-    expect(
-      (
-        await pool.query(
-          "SELECT work_item_id FROM review_run_artifacts WHERE work_item_id = ANY($1::uuid[])",
-          [[aged, fresh]],
-        )
-      ).rows,
-    ).toEqual([{ work_item_id: fresh }]);
+    try {
+      await runRetention(pool, RETENTION);
+      const { rows } = await pool.query<{ body_sha256: string }>(
+        "SELECT body_sha256 FROM webhook_event_replays WHERE body_sha256 = ANY($1::text[])",
+        [[agedSha, freshSha]],
+      );
+      expect(rows).toEqual([{ body_sha256: freshSha }]);
+    } finally {
+      await pool.query("DELETE FROM webhook_event_replays WHERE body_sha256 = ANY($1::text[])", [
+        [agedSha, freshSha],
+      ]);
+    }
   });
 
   it("cascades an aged work item's work_output_artifacts row and keeps the fresh row", async () => {

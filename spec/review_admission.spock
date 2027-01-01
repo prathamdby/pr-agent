@@ -16,18 +16,17 @@ type PrState =
     | Closed
     | Merged
 
-const CHECK_WORKFLOW_FLAG: Bool;
+const CHECK_HEAD_MATCH: Bool;
 
 struct State {
     pr_state: PrState,
     approval: ApprovalState,
     awaiting_head: Option<Head>,
-    workflow_start_admits: Bool,
     has_review_work_item: Bool,
     has_progress_comment: Bool,
     awaiting_notice_published: Bool,
     withdrawn_notice_published: Bool,
-    unauthorized_workflow_approve: Bool,
+    mismatched_head_approve: Bool,
 }
 
 impl State {
@@ -36,18 +35,17 @@ impl State {
             pr_state: Open,
             approval: NoneRow,
             awaiting_head: None,
-            workflow_start_admits: false,
             has_review_work_item: false,
             has_progress_comment: false,
             awaiting_notice_published: false,
             withdrawn_notice_published: false,
-            unauthorized_workflow_approve: false,
+            mismatched_head_approve: false,
         }
     }
 
     // insertAwaitingApproval: creates awaiting row only when no review work item exists
     // and no approval row exists yet.
-    action insert_awaiting(self, head: Head, wf_admits: Bool) -> State {
+    action insert_awaiting(self, head: Head) -> State {
         require self.pr_state == Open;
         require self.approval == NoneRow;
         require !self.has_review_work_item;
@@ -55,7 +53,6 @@ impl State {
             ..self,
             approval: Awaiting,
             awaiting_head: Some(head),
-            workflow_start_admits: wf_admits,
         }
     }
 
@@ -69,27 +66,16 @@ impl State {
         }
     }
 
-    // approveAwaiting(by = "workflow_run"): requires matching head AND workflow_start_admits.
-    action approve_by_workflow_run(self, head: Head) -> State {
+    // approveAwaiting(by = "pull_request_review", headSha): requires matching head SHA.
+    action approve_by_maintainer(self, head: Head) -> State {
         require self.approval == Awaiting;
-        require self.awaiting_head == Some(head);
-        require !CHECK_WORKFLOW_FLAG || self.workflow_start_admits;
+        require !CHECK_HEAD_MATCH || self.awaiting_head == Some(head);
         Self {
             ..self,
             approval: Approved,
             has_review_work_item: true,
-            unauthorized_workflow_approve:
-                self.unauthorized_workflow_approve || !self.workflow_start_admits,
-        }
-    }
-
-    // approveAwaiting(by = "pull_request_review" | "slash"): does not need workflow_start_admits.
-    action approve_by_maintainer(self) -> State {
-        require self.approval == Awaiting;
-        Self {
-            ..self,
-            approval: Approved,
-            has_review_work_item: true,
+            mismatched_head_approve:
+                self.mismatched_head_approve || self.awaiting_head != Some(head),
         }
     }
 
@@ -183,12 +169,10 @@ impl State {
     action next(self) -> State {
         any {
             any h: Head {
-                self.insert_awaiting(h, true),
-                self.insert_awaiting(h, false),
+                self.insert_awaiting(h),
                 self.move_awaiting_head(h),
-                self.approve_by_workflow_run(h),
+                self.approve_by_maintainer(h),
             },
-            self.approve_by_maintainer(),
             self.enqueue_direct_review(),
             self.slash_review(),
             self.publish_progress_comment(),
@@ -200,8 +184,8 @@ impl State {
         }
     }
 
-    fn no_unauthorized_workflow_approve(self) -> Bool {
-        !self.unauthorized_workflow_approve
+    fn no_mismatched_head_approve(self) -> Bool {
+        !self.mismatched_head_approve
     }
 
     fn awaiting_never_coexists_with_review(self) -> Bool {
@@ -233,11 +217,11 @@ impl State {
 }
 
 model safe {
-    const CHECK_WORKFLOW_FLAG = true;
+    const CHECK_HEAD_MATCH = true;
     init = State::init;
     next = State::next;
     invariants = [
-        State::no_unauthorized_workflow_approve,
+        State::no_mismatched_head_approve,
         State::awaiting_never_coexists_with_review,
         State::approved_implies_review_admitted,
     ];
@@ -249,17 +233,17 @@ model safe {
 }
 
 model history {
-    const CHECK_WORKFLOW_FLAG = true;
+    const CHECK_HEAD_MATCH = true;
     init = State::init;
     next = State::next;
     properties = [State::withdrawn_notice_had_closed_or_merged];
     deadlock = false;
 }
 
-model bug_workflow_ignores_flag {
+model bug_approve_wrong_head {
     ..safe;
-    const CHECK_WORKFLOW_FLAG = false;
-    invariants = [State::no_unauthorized_workflow_approve];
+    const CHECK_HEAD_MATCH = false;
+    invariants = [State::no_mismatched_head_approve];
     step_properties = [];
-    expect = invariant(State::no_unauthorized_workflow_approve);
+    expect = invariant(State::no_mismatched_head_approve);
 }

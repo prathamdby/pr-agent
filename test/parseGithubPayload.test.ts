@@ -39,7 +39,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "opened",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: { number: 3, head: { sha: SHA } },
     };
     const p = parseGithubPayload("pull_request", raw);
@@ -61,7 +61,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("pull_request", {
         action: "opened",
         installation: { id: 42 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: {
           number: 3,
           author_association: association,
@@ -85,7 +85,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "closed",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: {
         number: 3,
         head: { sha: SHA },
@@ -105,7 +105,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "closed",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: {
         number: 3,
         head: { sha: SHA },
@@ -133,7 +133,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("pull_request", {
         action: metadata.action,
         installation: { id: 42 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: { number: 3, head: { sha: SHA }, ...metadata },
       }),
     ).toThrow(WebhookParseError);
@@ -143,7 +143,7 @@ describe("parseGithubPayload", () => {
     const p = parseGithubPayload("pull_request", {
       action: "reopened",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: {
         number: 3,
         head: { sha: SHA },
@@ -161,7 +161,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "closed",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: { number: 3, head: { sha: SHA }, merged: null },
     };
     expect(() => parseGithubPayload("pull_request", raw)).toThrow(WebhookParseError);
@@ -172,7 +172,7 @@ describe("parseGithubPayload", () => {
       action: "synchronize",
       before: "d".repeat(40),
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: { number: 3, head: { sha: SHA } },
     };
     const p = parseGithubPayload("pull_request", raw);
@@ -335,6 +335,7 @@ describe("parseGithubPayload", () => {
       action: "created",
       installation: { id: 42 },
       repository: {
+        id: 100,
         owner: { login: "o" },
         name: "r",
       },
@@ -365,7 +366,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "created",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3 },
       comment: {
         id: 102,
@@ -393,7 +394,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "created",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3 },
       comment: {
         id: 100,
@@ -419,7 +420,7 @@ describe("parseGithubPayload", () => {
     const base = {
       action: "opened",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: { number: 3, head: { sha: SHA } },
     };
     expect(() =>
@@ -525,7 +526,7 @@ describe("parseGithubPayload", () => {
     const base = {
       action: "created",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       issue: { number: 3, pull_request: {} },
       comment: { id: 99, user: { id: 15, login: "c" }, body: "/review" },
     };
@@ -569,7 +570,7 @@ describe("parseGithubPayload", () => {
     const base = {
       action: "created",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3 },
       comment: {
         id: 100,
@@ -614,7 +615,7 @@ describe("parseGithubPayload", () => {
     const base = {
       action: "completed",
       installation: { id: 9 },
-      repository: { owner: { login: "acme" }, name: "pr-agent" },
+      repository: { id: 100, owner: { login: "acme" }, name: "pr-agent" },
       workflow_run: {
         id: 55,
         head_sha: CI_SHA,
@@ -689,7 +690,7 @@ describe("parseGithubPayload", () => {
     const base = {
       action: "completed",
       installation: { id: 9 },
-      repository: { owner: { login: "acme" }, name: "pr-agent" },
+      repository: { id: 100, owner: { login: "acme" }, name: "pr-agent" },
       check_suite: {
         id: 55,
         head_sha: CI_SHA,
@@ -728,7 +729,7 @@ describe("parseGithubPayload", () => {
     const workflowBase = {
       action: "completed",
       installation: { id: 9 },
-      repository: { owner: { login: "acme" }, name: "pr-agent" },
+      repository: { id: 100, owner: { login: "acme" }, name: "pr-agent" },
       workflow_run: {
         id: 55,
         head_sha: CI_SHA,
@@ -759,7 +760,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("check_suite", {
         action: "completed",
         installation: { id: 9 },
-        repository: { owner: { login: "acme" }, name: "pr-agent" },
+        repository: { id: 100, owner: { login: "acme" }, name: "pr-agent" },
         check_suite: {
           id: 55,
           head_sha: CI_SHA,
@@ -776,7 +777,7 @@ describe("parseGithubPayload", () => {
       action: "opened",
       before: "a".repeat(40),
       installation: { id: Number.MAX_SAFE_INTEGER },
-      repository: { owner: { login: "o".repeat(39) }, name: "r".repeat(100), size: 1234 },
+      repository: { id: 100, owner: { login: "o".repeat(39) }, name: "r".repeat(100), size: 1234 },
       pull_request: { number: 2_147_483_647, head: { sha: "a".repeat(40) } },
     });
     expect(pullRequest.name).toBe("pull_request");
@@ -784,7 +785,7 @@ describe("parseGithubPayload", () => {
     const issueComment = parseGithubPayload("issue_comment", {
       action: "created",
       installation: { id: Number.MAX_SAFE_INTEGER },
-      repository: { owner: { login: "o".repeat(39) }, name: "r".repeat(100) },
+      repository: { id: 100, owner: { login: "o".repeat(39) }, name: "r".repeat(100) },
       issue: { number: 2_147_483_647, pull_request: {} },
       comment: {
         id: Number.MAX_SAFE_INTEGER,
@@ -797,7 +798,7 @@ describe("parseGithubPayload", () => {
     const workflowRun = parseGithubPayload("workflow_run", {
       action: "completed",
       installation: { id: Number.MAX_SAFE_INTEGER },
-      repository: { owner: { login: "o".repeat(39) }, name: "r".repeat(100) },
+      repository: { id: 100, owner: { login: "o".repeat(39) }, name: "r".repeat(100) },
       workflow_run: {
         id: Number.MAX_SAFE_INTEGER,
         head_sha: "a".repeat(40),
@@ -812,7 +813,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("pull_request", {
         action: "opened",
         installation: { id: 42 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: { number: 2_147_483_648, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
@@ -828,7 +829,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("pull_request", {
         action: "opened",
         installation: { id: 42 },
-        repository: { owner: { login: "o" }, name: "r".repeat(101) },
+        repository: { id: 100, owner: { login: "o" }, name: "r".repeat(101) },
         pull_request: { number: 3, head: { sha: SHA } },
       }),
     ).toThrow(WebhookParseError);
@@ -836,7 +837,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("pull_request", {
         action: "opened",
         installation: { id: 42 },
-        repository: { owner: { login: "o" }, name: "r" },
+        repository: { id: 100, owner: { login: "o" }, name: "r" },
         pull_request: { number: 3, head: { sha: "a".repeat(65) } },
       }),
     ).toThrow(WebhookParseError);
@@ -846,13 +847,13 @@ describe("parseGithubPayload", () => {
     const pullRequestBase = {
       action: "opened",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r", size: 1234 },
+      repository: { id: 100, owner: { login: "o" }, name: "r", size: 1234 },
       pull_request: { number: 3, head: { sha: SHA } },
     };
     expect(() =>
       parseGithubPayload("pull_request", {
         ...pullRequestBase,
-        repository: { owner: { login: "o" }, name: "r".repeat(101) },
+        repository: { id: 100, owner: { login: "o" }, name: "r".repeat(101) },
       }),
     ).toThrow(WebhookParseError);
     expect(() =>
@@ -883,7 +884,7 @@ describe("parseGithubPayload", () => {
     const reviewCommentBase = {
       action: "created",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3 },
       comment: {
         id: 100,
@@ -954,6 +955,7 @@ describe("parseGithubPayload", () => {
       action: "completed",
       installation: { id: 9 },
       repository: {
+        id: 100,
         name: "pr-agent",
         owner: { login: "acme" },
       },
@@ -988,7 +990,7 @@ describe("parseGithubPayload", () => {
       const parsed = parseGithubPayload("workflow_run", {
         action: "in_progress",
         installation: { id: 9 },
-        repository: { name: "r", owner: { login: "o" } },
+        repository: { id: 100, name: "r", owner: { login: "o" } },
         workflow_run: {
           id: 55,
           event,
@@ -1007,7 +1009,7 @@ describe("parseGithubPayload", () => {
       parseGithubPayload("workflow_run", {
         action: "completed",
         installation: { id: 9 },
-        repository: { name: "r", owner: { login: "o" } },
+        repository: { id: 100, name: "r", owner: { login: "o" } },
         workflow_run: {
           id: 55,
           event: "pull_request",
@@ -1025,6 +1027,7 @@ describe("parseGithubPayload", () => {
       action: "completed",
       installation: { id: 9 },
       repository: {
+        id: 100,
         name: "pr-agent",
         owner: { login: "acme" },
       },
@@ -1057,7 +1060,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "completed",
       installation: { id: 9 },
-      repository: { name: "pr-agent", owner: { login: "acme" } },
+      repository: { id: 100, name: "pr-agent", owner: { login: "acme" } },
       check_run: {
         id: 77,
         head_sha: CI_SHA,
@@ -1103,7 +1106,7 @@ describe("parseGithubPayload", () => {
       created_at: "2026-09-13T00:00:00Z",
       updated_at: "2026-09-13T00:00:01Z",
       installation: { id: 9 },
-      repository: { name: "pr-agent", owner: { login: "acme" } },
+      repository: { id: 100, name: "pr-agent", owner: { login: "acme" } },
     });
     expect(parsed.name).toBe("status");
     if (parsed.name !== "status") {
@@ -1121,7 +1124,7 @@ describe("parseGithubPayload", () => {
         state: "pending",
         context: "Vercel",
         installation: { id: 9 },
-        repository: { name: "pr-agent", owner: { login: "acme" } },
+        repository: { id: 100, name: "pr-agent", owner: { login: "acme" } },
       }),
     ).toThrow(WebhookParseError);
   });
@@ -1130,7 +1133,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "submitted",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3, head: { sha: SHA } },
       review: {
         id: 99,
@@ -1150,7 +1153,7 @@ describe("parseGithubPayload", () => {
     const raw = {
       action: "submitted",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3, head: { sha: SHA } },
       review: {
         id: 99,
@@ -1166,7 +1169,7 @@ describe("parseGithubPayload", () => {
     const base = {
       action: "submitted",
       installation: { id: 42 },
-      repository: { owner: { login: "o" }, name: "r" },
+      repository: { id: 100, owner: { login: "o" }, name: "r" },
       pull_request: { number: 3, head: { sha: SHA } },
     };
     for (const state of ["changes_requested", "commented", "dismissed"]) {

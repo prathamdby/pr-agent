@@ -12,7 +12,6 @@ import {
   MAX_ASK_QUESTION_CHARS,
 } from "../src/settings/index.ts";
 import { ASK_QUESTION_TOO_LONG_HINT } from "../src/commands/parseCommand.ts";
-import * as postgres from "../src/db/postgres.ts";
 
 function makeSlashInput(body: string) {
   const command = body.slice(1).split(/\s+/, 1)[0] ?? "";
@@ -34,29 +33,41 @@ function makeSlashInput(body: string) {
   };
 }
 
-function askQuotaQuery(sql: string, params?: unknown[]) {
+function askQuotaQuery(sql: string, _params?: unknown[]) {
   if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
   if (sql.includes("payload->'replyTarget'")) return { rows: [] };
-  if (sql.includes("INSERT INTO ask_quota_buckets")) return { rows: [] };
-  if (sql.includes("FROM ask_quota_buckets") && sql.includes("FOR UPDATE")) {
+  if (sql.includes("INSERT INTO ask_quota_buckets")) {
+    const nowMs = Date.now();
     return {
       rows: [
         {
-          scope: params?.[0],
-          scope_key: params?.[1],
           token_balance: 100,
-          last_refill_at: new Date(),
           outstanding_count: 0,
           provider_tokens_used: 0,
           provider_tokens_reserved: 0,
-          provider_window_started_at: new Date(),
+          db_now_ms: nowMs,
+          last_refill_ms: nowMs,
+          window_expired: false,
         },
       ],
+      rowCount: 1,
     };
   }
   if (sql.includes("UPDATE ask_quota_buckets")) return { rows: [], rowCount: 1 };
   if (sql.includes("INSERT INTO ask_quota_reservations")) return { rows: [], rowCount: 1 };
   return undefined;
+}
+
+function makeFakeTxPool(client: PoolClient): Pool {
+  return {
+    connect: vi.fn(async () => ({
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] };
+        return client.query(sql, values);
+      },
+      release: vi.fn(),
+    })),
+  } as unknown as Pool;
 }
 
 describe("makeAgentWorkScheduler /ask slash", () => {
@@ -81,8 +92,7 @@ describe("makeAgentWorkScheduler /ask slash", () => {
       }),
     } as unknown as PoolClient;
 
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -123,8 +133,7 @@ describe("makeAgentWorkScheduler /ask slash", () => {
       }),
     } as unknown as PoolClient;
 
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({
@@ -169,8 +178,7 @@ describe("makeAgentWorkScheduler /ask slash", () => {
       }),
     } as unknown as PoolClient;
 
-    const pool = {} as Pool;
-    vi.spyOn(postgres, "inTransaction").mockImplementation(async (_pool, fn) => fn(client));
+    const pool = makeFakeTxPool(client);
 
     const scheduler = makeAgentWorkScheduler(pool, boss, intakeCfg);
     const intakeLog = createOperationLogger({

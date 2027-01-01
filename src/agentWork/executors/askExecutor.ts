@@ -502,13 +502,35 @@ export function createAskWorkExecution({
         return { kind: "completed" };
       }
 
-      const recoveredReply = await recoverDeliveredAskReplyCommentId({
-        getBotIdentity,
-        pool,
-        prSurface,
-        item,
-      });
-      if (recoveredReply?.kind === "recovered") {
+      const startupRecoveryResult = await withAskPublishClaim(pool, item.id, async () => {
+        if (await askReplyPublished()) {
+          await cleanupWorkOutputArtifactBestEffort({
+            client: pool,
+            workItemId: item.id,
+            artifactKind: "ask_reply",
+            fence,
+          });
+          return { kind: "completed" as const };
+        }
+        const recoveredReply = await recoverDeliveredAskReplyCommentId({
+          getBotIdentity,
+          pool,
+          prSurface,
+          item,
+        });
+        if (recoveredReply?.kind === "outcome_unknown") {
+          return {
+            kind: "completed" as const,
+            degradation: ["reply_outcome_unknown"] satisfies readonly AskDegradationReason[],
+            completion: {
+              kind: "ask" as const,
+              outcome: "degraded" as const,
+              replyTargetKind: payload.replyTarget.kind,
+              durableDegradation: "reply_outcome_unknown" as const,
+            },
+          };
+        }
+        if (recoveredReply?.kind !== "recovered") return null;
         const status = await finalizeAskReplyPublish({
           pool,
           item,
@@ -524,37 +546,26 @@ export function createAskWorkExecution({
         });
         if (status === "degraded") {
           return {
-            kind: "completed",
+            kind: "completed" as const,
             degradation: ["reply_recovery_degraded"] satisfies readonly AskDegradationReason[],
             completion: {
-              kind: "ask",
-              outcome: "degraded",
+              kind: "ask" as const,
+              outcome: "degraded" as const,
               replyTargetKind: recoveredReply.targetKind,
-              durableDegradation: "reply_recovery_degraded",
+              durableDegradation: "reply_recovery_degraded" as const,
             },
           };
         }
         return {
-          kind: "completed",
+          kind: "completed" as const,
           completion: {
-            kind: "ask",
-            outcome: "published",
+            kind: "ask" as const,
+            outcome: "published" as const,
             replyTargetKind: recoveredReply.targetKind,
           },
         };
-      }
-      if (recoveredReply?.kind === "outcome_unknown") {
-        return {
-          kind: "completed",
-          degradation: ["reply_outcome_unknown"] satisfies readonly AskDegradationReason[],
-          completion: {
-            kind: "ask",
-            outcome: "degraded",
-            replyTargetKind: payload.replyTarget.kind,
-            durableDegradation: "reply_outcome_unknown",
-          },
-        };
-      }
+      });
+      if (startupRecoveryResult != null) return startupRecoveryResult;
 
       const executionGeneration = env.durability.executionId;
       const inputFingerprintParts = {

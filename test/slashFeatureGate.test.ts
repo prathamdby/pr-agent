@@ -144,6 +144,7 @@ describe("slash command feature gating", () => {
       features,
       async ({ findingId: requested }) => {
         dismissed.push(requested);
+        return { kind: "dismissed" as const };
       },
     );
     expect(dismissed).toEqual([findingId]);
@@ -160,7 +161,7 @@ describe("slash command feature gating", () => {
       makeClient(),
       makeInput("dismiss", { body: "/dismiss f_0123456789ABCDEFGHJKMNPQRSTVWXYZ" }),
       features,
-      async () => undefined,
+      async () => ({ kind: "dismissed" as const }),
     );
     expect(events.map((event) => event.name)).toContain("ignored_unauthorized_slash");
     const unauthorizedAck = sent[0]?.data as AckJobData;
@@ -172,7 +173,7 @@ describe("slash command feature gating", () => {
       makeClient(),
       makeInput("dismiss", { body: "/dismiss", maintainerAuthorized: true }),
       features,
-      async () => undefined,
+      async () => ({ kind: "dismissed" as const }),
     );
     expect(missingEvents.map((event) => event.name)).toContain(
       "ignored_slash_dismiss_missing_finding_id",

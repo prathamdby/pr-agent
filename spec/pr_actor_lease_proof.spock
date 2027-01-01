@@ -61,7 +61,7 @@ impl State {
 
     action renew(self, w: Worker) -> State {
         require self.row_owner(w);
-        require self.lease_expired;
+        require !self.lease_expired;
         Self {
             ..self,
             lease_expired: false,

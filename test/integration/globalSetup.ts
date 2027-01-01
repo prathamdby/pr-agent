@@ -34,7 +34,30 @@ async function databaseAcceptsConnections(connectionString: string): Promise<boo
   }
 }
 
+const LOOPBACK_HOSTS: Readonly<Record<string, true>> = {
+  localhost: true,
+  "127.0.0.1": true,
+  "::1": true,
+};
+
+function assertDisposableIntegrationTarget(adminUrl: string): void {
+  if (process.env.INTEGRATION_ALLOW_REMOTE_DB === "1") return;
+  let parsed: URL;
+  try {
+    parsed = new URL(adminUrl);
+  } catch {
+    throw new Error("Refusing destructive integration database setup: invalid DATABASE_URL");
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (LOOPBACK_HOSTS[host] !== true) {
+    throw new Error(
+      `Refusing DROP DATABASE ... WITH (FORCE) against non-loopback host "${host}". Set INTEGRATION_ALLOW_REMOTE_DB=1 only for an explicit disposable remote test instance.`,
+    );
+  }
+}
+
 async function recreateWorkerDatabases(adminUrl: string, names: readonly string[]) {
+  assertDisposableIntegrationTarget(adminUrl);
   const pool = new Pool({ connectionString: adminUrl, max: 1 });
   try {
     for (const name of names) {
@@ -48,6 +71,7 @@ async function recreateWorkerDatabases(adminUrl: string, names: readonly string[
 }
 
 async function dropWorkerDatabases(adminUrl: string, names: readonly string[]) {
+  assertDisposableIntegrationTarget(adminUrl);
   const pool = new Pool({ connectionString: adminUrl, max: 1 });
   try {
     for (const name of names) {

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import type { AgentRunnerUsageMetadata } from "../agent/providers.ts";
-import { inTransaction } from "../db/postgres.ts";
+import { parsePgNonNegBigint } from "../db/decode.ts";
+import { withTransaction } from "../db/postgres.ts";
 import { AppError } from "../errors/appError.ts";
 import {
   DEFAULT_ASK_ACTOR_BURST,
@@ -19,7 +20,7 @@ import {
   type Config,
 } from "../settings/index.ts";
 import { createAskWorkItem } from "./intake/workItemRepository.ts";
-import { refillTokenBalance } from "./quotaEngine.ts";
+import { refillTokenBalance } from "./tokenBucket.ts";
 import { prResourceKey } from "./types.ts";
 
 export type AskQuotaConfig = Config["ask"];
@@ -90,8 +91,7 @@ export function createAskExecutionId(): string {
 }
 
 function nonNegNum(value: string | number): number {
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
+  return parsePgNonNegBigint(value, "ask_quota_counter");
 }
 
 const instKey = (id: number) => `installation:${id}`;
@@ -104,29 +104,30 @@ async function lockAndRefillBucket(
   desc: ScopeDescriptor,
   config: AskQuotaConfig,
 ): Promise<LoadedBucket> {
-  await client.query(
+  const { rows } = await client.query<{
+    token_balance: number;
+    outstanding_count: number;
+    provider_tokens_used: string | number;
+    provider_tokens_reserved: string | number;
+    db_now_ms: string | number;
+    last_refill_ms: string | number;
+    window_expired: boolean;
+  }>(
     `INSERT INTO ask_quota_buckets (
        scope, scope_key, token_balance, last_refill_at,
        outstanding_count, provider_tokens_used, provider_tokens_reserved,
        provider_window_started_at, updated_at
-     ) VALUES ($1, $2, $3, now(), 0, 0, 0, now(), now())
-     ON CONFLICT (scope, scope_key) DO NOTHING`,
-    [desc.scope, desc.key, desc.burst],
-  );
-  const { rows } = await client.query<{
-    token_balance: number;
-    last_refill_at: Date | string;
-    outstanding_count: number;
-    provider_tokens_used: string | number;
-    provider_tokens_reserved: string | number;
-    provider_window_started_at: Date | string;
-  }>(
-    `SELECT token_balance, last_refill_at, outstanding_count, provider_tokens_used,
-            provider_tokens_reserved, provider_window_started_at
-       FROM ask_quota_buckets
-      WHERE scope = $1 AND scope_key = $2
-      FOR UPDATE`,
-    [desc.scope, desc.key],
+     ) VALUES ($1, $2, $3, clock_timestamp(), 0, 0, 0, clock_timestamp(), clock_timestamp())
+     ON CONFLICT (scope, scope_key) DO UPDATE
+       SET updated_at = ask_quota_buckets.updated_at
+     RETURNING token_balance,
+               outstanding_count,
+               provider_tokens_used,
+               provider_tokens_reserved,
+               EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS db_now_ms,
+               EXTRACT(EPOCH FROM last_refill_at) * 1000 AS last_refill_ms,
+               (clock_timestamp() - provider_window_started_at >= ($4::bigint * interval '1 second')) AS window_expired`,
+    [desc.scope, desc.key, desc.burst, config.providerBudgetWindowSeconds],
   );
   const row = rows[0];
   if (!row) {
@@ -137,30 +138,30 @@ async function lockAndRefillBucket(
       context: { scope: desc.scope },
     });
   }
-  const now = Date.now();
+  const dbNowMs = Number(row.db_now_ms);
+  const lastRefillMs = Number(row.last_refill_ms);
   const tokenBalance = refillTokenBalance({
     tokenBalance: row.token_balance,
-    lastRefillAt: new Date(row.last_refill_at).getTime(),
-    now,
+    lastRefillAt: Number.isFinite(lastRefillMs) ? lastRefillMs : dbNowMs,
+    now: Number.isFinite(dbNowMs) ? dbNowMs : Date.now(),
     burst: desc.burst,
     refillSeconds: desc.refillSeconds,
   });
-  let providerTokensUsed = nonNegNum(row.provider_tokens_used);
-  let providerWindowStartedAt = new Date(row.provider_window_started_at);
-  if (
-    desc.scope === "installation" &&
-    config.providerBudgetTokens > 0 &&
-    now - providerWindowStartedAt.getTime() >= config.providerBudgetWindowSeconds * 1000
-  ) {
-    providerTokensUsed = 0;
-    providerWindowStartedAt = new Date(now);
-  }
+  const resetProviderWindow =
+    desc.scope === "installation" && config.providerBudgetTokens > 0 && row.window_expired;
+  const providerTokensUsed = resetProviderWindow ? 0 : nonNegNum(row.provider_tokens_used);
   await client.query(
     `UPDATE ask_quota_buckets
-        SET token_balance = $3, last_refill_at = clock_timestamp(),
-            provider_tokens_used = $4, provider_window_started_at = $5, updated_at = clock_timestamp()
+        SET token_balance = $3,
+            last_refill_at = clock_timestamp(),
+            provider_tokens_used = CASE WHEN $4::boolean THEN 0 ELSE provider_tokens_used END,
+            provider_window_started_at = CASE
+              WHEN $4::boolean THEN clock_timestamp()
+              ELSE provider_window_started_at
+            END,
+            updated_at = clock_timestamp()
       WHERE scope = $1 AND scope_key = $2`,
-    [desc.scope, desc.key, tokenBalance, providerTokensUsed, providerWindowStartedAt],
+    [desc.scope, desc.key, tokenBalance, resetProviderWindow],
   );
   return {
     scope: desc.scope,
@@ -239,17 +240,18 @@ export async function recordAskProviderUsage(
     });
   }
   const actualTokens = Math.floor(totalTokens);
-  await inTransaction(pool, async (client) => {
+  await withTransaction(pool, { retryable: true }, async (client) => {
     const resRows = await client.query<{
       installation_scope_key: string;
       reserved_provider_tokens: string | number;
       provider_usage_known: boolean;
       released_at: Date | null;
       unknown_usage_charged: string | number;
-      unknown_usage_window_started_at: Date | string | null;
+      unknown_usage_window_text: string | null;
     }>(
       `SELECT installation_scope_key, reserved_provider_tokens, provider_usage_known,
-              released_at, unknown_usage_charged, unknown_usage_window_started_at
+              released_at, unknown_usage_charged,
+              unknown_usage_window_started_at::text AS unknown_usage_window_text
          FROM ask_quota_reservations WHERE work_item_id = $1 FOR UPDATE`,
       [params.workItemId],
     );
@@ -273,8 +275,8 @@ export async function recordAskProviderUsage(
       return;
     }
 
-    const bucket = await client.query<{ provider_window_started_at: Date | string }>(
-      `SELECT provider_window_started_at FROM ask_quota_buckets
+    const bucket = await client.query<{ bucket_window_text: string }>(
+      `SELECT provider_window_started_at::text AS bucket_window_text FROM ask_quota_buckets
         WHERE scope = 'installation' AND scope_key = $1 FOR UPDATE`,
       [res.installation_scope_key],
     );
@@ -293,14 +295,15 @@ export async function recordAskProviderUsage(
 
     const unknownCharged = nonNegNum(res.unknown_usage_charged);
     const sameWindow =
-      res.unknown_usage_window_started_at == null ||
-      new Date(res.unknown_usage_window_started_at).getTime() ===
-        new Date(bucket.rows[0].provider_window_started_at).getTime();
+      res.unknown_usage_window_text == null ||
+      res.unknown_usage_window_text === bucket.rows[0].bucket_window_text;
 
     if (res.released_at != null && unknownCharged > 0 && !sameWindow) {
       await client.query(
         `UPDATE ask_quota_reservations
-            SET provider_usage_known = true, provider_tokens_used = provider_tokens_used + $2, updated_at = clock_timestamp()
+            SET provider_usage_known = true,
+                provider_tokens_used = provider_tokens_used + $2,
+                updated_at = clock_timestamp()
           WHERE work_item_id = $1`,
         [params.workItemId, actualTokens],
       );
@@ -317,8 +320,12 @@ export async function recordAskProviderUsage(
         : actualTokens - unknownCharged;
     await client.query(
       `UPDATE ask_quota_reservations
-          SET provider_usage_known = true, provider_tokens_used = provider_tokens_used + $2,
-              reserved_provider_tokens = 0, unknown_usage_charged = 0, updated_at = clock_timestamp()
+          SET provider_usage_known = true,
+              provider_tokens_used = provider_tokens_used + $2,
+              reserved_provider_tokens = 0,
+              unknown_usage_charged = 0,
+              unknown_usage_window_started_at = NULL,
+              updated_at = clock_timestamp()
         WHERE work_item_id = $1`,
       [params.workItemId, actualTokens],
     );
@@ -346,13 +353,26 @@ export async function deleteExpiredAskQuotaState(
           SELECT b.scope, b.scope_key FROM ask_quota_buckets b
            WHERE b.updated_at < now() - ($1::bigint * interval '1 second')
              AND b.outstanding_count = 0 AND b.provider_tokens_reserved = 0
-             AND NOT EXISTS (
-               SELECT 1 FROM ask_quota_reservations r
-                WHERE r.released_at IS NULL AND (
-                  (b.scope = 'actor' AND r.actor_scope_key = b.scope_key)
-                  OR (b.scope = 'repository' AND r.repository_scope_key = b.scope_key)
-                  OR (b.scope = 'installation' AND r.installation_scope_key = b.scope_key)
-                )
+             AND NOT (
+               b.scope = 'actor'
+               AND EXISTS (
+                 SELECT 1 FROM ask_quota_reservations r
+                  WHERE r.released_at IS NULL AND r.actor_scope_key = b.scope_key
+               )
+             )
+             AND NOT (
+               b.scope = 'repository'
+               AND EXISTS (
+                 SELECT 1 FROM ask_quota_reservations r
+                  WHERE r.released_at IS NULL AND r.repository_scope_key = b.scope_key
+               )
+             )
+             AND NOT (
+               b.scope = 'installation'
+               AND EXISTS (
+                 SELECT 1 FROM ask_quota_reservations r
+                  WHERE r.released_at IS NULL AND r.installation_scope_key = b.scope_key
+               )
              )
            LIMIT $2::int
         )`,

@@ -46,5 +46,8 @@
   "045_source_qualified_ci_facts.sql": "719505958bd3c2b73d88e729dd91c4776d666d2953bac52a23707ead38f577d0",
   "046_relight_unknown_ci_rollup.sql": "36634721c0c4b767a0927caa341335f2a430952a3eb7f25e7c7e7da7cfcc70cd",
   "047_ci_state_checks_trigger_scope.sql": "33f8672e9df930daf24621082e0fc37ef6ce91b0dcd4c2ed2a37d8afcc18d616",
-  "048_work_output_artifacts.sql": "266b35ece6e8edc4d52ecd0ad3881a8fae8d567903c195577b57b50cc723a9e7"
+  "048_work_output_artifacts.sql": "266b35ece6e8edc4d52ecd0ad3881a8fae8d567903c195577b57b50cc723a9e7",
+  "049_verdict_projections.sql": "d8e99112d9a20ec6f07e81b6d77997699801ac49c4ef3e2054bff975b95a637d",
+  "050_triage_artifact_kind.sql": "55d0a5e3ab41e448837de7f483a4e15b8281cfdbd4a7c41b97e2b7a6ca117667",
+  "051_validate_triage_artifact_kind.sql": "2673945a97991cf418c5a1463ec39b39ba4259757ab87835e2fed1d792fe6ecd"
 }

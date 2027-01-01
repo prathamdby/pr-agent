@@ -2,7 +2,8 @@ const NO_TRANSACTION_DIRECTIVE = "-- migration: no-transaction";
 const MIGRATION_FILENAME_RE = /^(\d{3,})_([a-z][a-z0-9_]*)\.sql$/;
 const MAX_POSTGRES_IDENTIFIER_BYTES = 63;
 
-export const HISTORICAL_MIGRATION_MAX_NUMBER = 48;
+export const HISTORICAL_MIGRATION_MAX_NUMBER = 51;
+export const STRICT_DDL_MIGRATION_MIN_NUMBER = 56;
 
 export type MigrationErrorKind = "invalid_migration_directive" | "migration_statement_disallowed";
 
@@ -1782,7 +1783,16 @@ export function parseMigrationSql(file: string, rawSql: string): MigrationParseR
     };
   }
 
+  const numericPrefixMatch = /^(\d{3,})_/.exec(file);
+  const fileNumber = numericPrefixMatch?.[1] != null ? Number(numericPrefixMatch[1]) : null;
+  const strictDdlPolicy =
+    fileNumber !== null &&
+    Number.isSafeInteger(fileNumber) &&
+    fileNumber >= STRICT_DDL_MIGRATION_MIN_NUMBER;
   const createdTables = new Set<string>();
+  let sawLockingAlterTable = false;
+  let sawNotValidConstraint = false;
+  let sawValidateConstraint = false;
   for (const stmt of statements) {
     if (isTransactionControlStatement(stmt.tokens)) {
       diagnostics.push({
@@ -1882,6 +1892,115 @@ export function parseMigrationSql(file: string, rawSql: string): MigrationParseR
           "Use explicit schema qualification instead of SET search_path or set_config('search_path', ...)",
       });
       continue;
+    }
+
+    if (strictDdlPolicy) {
+      if (isKeyword(stmt.tokens[0], "lock")) {
+        diagnostics.push({
+          file,
+          line: stmt.line,
+          kind: "migration_statement_disallowed",
+          reason: "LOCK TABLE is not allowed in migrations >= 056",
+          suggestion:
+            "Use non-blocking DDL (NOT VALID + separate VALIDATE, CONCURRENTLY) instead of LOCK TABLE",
+        });
+        continue;
+      }
+
+      if (
+        (isKeyword(stmt.tokens[0], "alter") && isKeyword(stmt.tokens[1], "system")) ||
+        ((isKeyword(stmt.tokens[0], "create") || isKeyword(stmt.tokens[0], "drop")) &&
+          (isKeyword(stmt.tokens[1], "database") || isKeyword(stmt.tokens[1], "role")))
+      ) {
+        diagnostics.push({
+          file,
+          line: stmt.line,
+          kind: "migration_statement_disallowed",
+          reason:
+            "Cluster-level DDL (ALTER SYSTEM / DATABASE / ROLE) is not allowed in migrations >= 056",
+          suggestion: "Manage cluster settings and roles outside application schema migrations",
+        });
+        continue;
+      }
+
+      const isDml =
+        isKeyword(stmt.tokens[0], "update") ||
+        isKeyword(stmt.tokens[0], "insert") ||
+        isKeyword(stmt.tokens[0], "delete");
+      if (isDml && sawLockingAlterTable) {
+        diagnostics.push({
+          file,
+          line: stmt.line,
+          kind: "migration_statement_disallowed",
+          reason:
+            "DML after a locking ALTER TABLE in the same transaction extends ACCESS EXCLUSIVE lock hold time",
+          suggestion: "Split the schema change and batched backfill into separate migrations",
+        });
+      }
+
+      if (isKeyword(stmt.tokens[0], "alter") && isKeyword(stmt.tokens[1], "table")) {
+        let targetIdx = 2;
+        if (
+          isKeyword(stmt.tokens[targetIdx], "if") &&
+          isKeyword(stmt.tokens[targetIdx + 1], "exists")
+        ) {
+          targetIdx += 2;
+        }
+        if (isKeyword(stmt.tokens[targetIdx], "only")) {
+          targetIdx += 1;
+        }
+        const parsedTarget = parseQualifiedName(stmt.tokens, targetIdx);
+        const isExistingTable =
+          !parsedTarget.ok || !createdTables.has(tableKey(parsedTarget.schema, parsedTarget.name));
+        const hasValidate = stmt.tokens.some(
+          (tok, idx) => isKeyword(tok, "validate") && isKeyword(stmt.tokens[idx + 1], "constraint"),
+        );
+        const hasNotValid = stmt.tokens.some(
+          (tok, idx) => isKeyword(tok, "not") && isKeyword(stmt.tokens[idx + 1], "valid"),
+        );
+        if (hasValidate) sawValidateConstraint = true;
+        if (hasNotValid) sawNotValidConstraint = true;
+        if (sawNotValidConstraint && sawValidateConstraint) {
+          diagnostics.push({
+            file,
+            line: stmt.line,
+            kind: "migration_statement_disallowed",
+            reason:
+              "ADD CONSTRAINT ... NOT VALID and VALIDATE CONSTRAINT must not run in the same migration transaction",
+            suggestion:
+              "Commit NOT VALID in one migration and run VALIDATE CONSTRAINT in a following migration",
+          });
+        }
+        if (isExistingTable && !hasValidate) {
+          sawLockingAlterTable = true;
+          const addsCheckOrFk = stmt.tokens.some(
+            (tok, idx) =>
+              isKeyword(tok, "add") &&
+              (isKeyword(stmt.tokens[idx + 1], "constraint") ||
+                isKeyword(stmt.tokens[idx + 1], "check") ||
+                isKeyword(stmt.tokens[idx + 1], "foreign")) &&
+              stmt.tokens
+                .slice(idx + 1)
+                .some(
+                  (inner, offset) =>
+                    isKeyword(inner, "check") ||
+                    (isKeyword(inner, "foreign") &&
+                      isKeyword(stmt.tokens[idx + 1 + offset + 1], "key")),
+                ),
+          );
+          if (addsCheckOrFk && !hasNotValid) {
+            diagnostics.push({
+              file,
+              line: stmt.line,
+              kind: "migration_statement_disallowed",
+              reason:
+                "Adding a validated CHECK or FOREIGN KEY constraint on an existing table blocks concurrent writes",
+              suggestion:
+                "Add the constraint with NOT VALID first, then run VALIDATE CONSTRAINT in a later migration",
+            });
+          }
+        }
+      }
     }
 
     const alterIndexDdl = detectBlockingAlterTableIndexDdl(stmt.tokens);

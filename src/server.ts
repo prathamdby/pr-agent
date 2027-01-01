@@ -4,7 +4,6 @@ import { openAgentWorkScheduler, type AgentWorkScheduler } from "./agentWork/run
 import type { WebhookHeaders } from "./agentWork/types.ts";
 import { captureWebhookReceived } from "./analytics/workCompleted.ts";
 import { readCachedBotIdentity, type CachedBotIdentity } from "./db/leaseFence.ts";
-import { createPgPool } from "./db/postgres.ts";
 import { errorCode, errorMessage } from "./errors/appError.ts";
 import {
   createOperationLogger,
@@ -685,6 +684,7 @@ function createCachedReadyProbe(
 ): () => Promise<boolean> {
   let cached: { readonly ready: boolean; readonly expiresAt: number } | null = null;
   let inFlight: Promise<boolean> | null = null;
+  let activePing: Promise<boolean> | null = null;
 
   return async () => {
     const now = Date.now();
@@ -694,33 +694,38 @@ function createCachedReadyProbe(
     if (inFlight !== null) {
       return inFlight;
     }
-    inFlight = (async () => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const ready = await Promise.race([
-          ping(),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => {
-              logWarn("web_readiness_probe_timeout", { timeoutMs });
-              resolve(false);
-            }, timeoutMs);
-            timer.unref();
-          }),
-        ]);
-        if (cacheTtlMs > 0) {
-          cached = { ready, expiresAt: Date.now() + cacheTtlMs };
-        }
-        return ready;
-      } catch (error: unknown) {
+    if (activePing !== null) {
+      return false;
+    }
+    const rawPing = Promise.resolve()
+      .then(() => ping())
+      .catch((error: unknown) => {
         const code = errorCode(error);
         logWarn("web_readiness_probe_failed", {
           message: errorMessage(error),
           ...(code != null ? { errorCode: code } : {}),
         });
-        if (cacheTtlMs > 0) {
-          cached = { ready: false, expiresAt: Date.now() + cacheTtlMs };
-        }
         return false;
+      });
+    activePing = rawPing;
+    void rawPing.finally(() => {
+      if (activePing === rawPing) activePing = null;
+    });
+    inFlight = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          logWarn("web_readiness_probe_timeout", { timeoutMs });
+          resolve(false);
+        }, timeoutMs);
+        timer.unref();
+      });
+      try {
+        const ready = await Promise.race([rawPing, timeoutPromise]);
+        if (cacheTtlMs > 0) {
+          cached = { ready, expiresAt: Date.now() + cacheTtlMs };
+        }
+        return ready;
       } finally {
         clearTimeout(timer);
         inFlight = null;
@@ -896,13 +901,12 @@ export async function startWebhookServerWithScheduler(
 
 export async function startWebhookServer(cfg: Config): Promise<WebhookServerHandle> {
   const handle = await openAgentWorkScheduler(cfg);
-  const botCachePool = createPgPool(cfg, 1);
   let cachedBot: { readonly value: CachedBotIdentity; readonly expiresAt: number } | null = null;
   const getBotIdentity = async (): Promise<CachedBotIdentity | null> => {
     if (cachedBot !== null && Date.now() < cachedBot.expiresAt) {
       return cachedBot.value;
     }
-    const row = await readCachedBotIdentity(botCachePool, cfg.github.appId);
+    const row = await readCachedBotIdentity(handle.pool, cfg.github.appId);
     if (row !== null) {
       cachedBot = { value: row, expiresAt: Date.now() + BOT_IDENTITY_CACHE_TTL_MS };
     }
@@ -914,7 +918,6 @@ export async function startWebhookServer(cfg: Config): Promise<WebhookServerHand
       getBotIdentity,
     });
   } catch (error) {
-    await botCachePool.end().catch(() => undefined);
     await handle.close().catch(() => undefined);
     throw error;
   }
@@ -922,7 +925,6 @@ export async function startWebhookServer(cfg: Config): Promise<WebhookServerHand
     server: serverHandle.server,
     close: async () => {
       await serverHandle.close().catch(() => undefined);
-      await botCachePool.end().catch(() => undefined);
       await handle.close();
     },
   };

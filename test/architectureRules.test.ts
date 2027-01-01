@@ -1124,6 +1124,45 @@ END $$;`,
       const res = parseMigrationSql(`049_${label}.sql`, sql);
       expect({ label, ok: res.ok }).toEqual({ label, ok: true });
     }
+
+    for (const [label, sql] of [
+      [
+        "strict-validated-check",
+        "ALTER TABLE agent_work_items ADD CONSTRAINT agent_work_items_chk CHECK (id IS NOT NULL);",
+      ],
+      [
+        "strict-validated-fk",
+        "ALTER TABLE publish_records ADD CONSTRAINT pr_fk FOREIGN KEY (work_item_id) REFERENCES agent_work_items(id);",
+      ],
+      [
+        "strict-not-valid-and-validate-same-file",
+        "ALTER TABLE agent_work_items ADD CONSTRAINT c1 CHECK (attempt_count >= 0) NOT VALID;\nALTER TABLE agent_work_items VALIDATE CONSTRAINT c1;",
+      ],
+      [
+        "strict-alter-then-update",
+        "ALTER TABLE agent_work_items ADD COLUMN x text;\nUPDATE agent_work_items SET x = 'a';",
+      ],
+      ["strict-lock-table", "LOCK TABLE agent_work_items IN ACCESS EXCLUSIVE MODE;"],
+      ["strict-alter-system", "ALTER SYSTEM SET work_mem = '64MB';"],
+    ] as const) {
+      const res = parseMigrationSql(`056_${label}.sql`, sql);
+      expect({ label, ok: res.ok }).toEqual({ label, ok: false });
+    }
+
+    for (const [label, sql] of [
+      [
+        "strict-not-valid-check",
+        "ALTER TABLE agent_work_items ADD CONSTRAINT c1 CHECK (attempt_count >= 0) NOT VALID;",
+      ],
+      ["strict-validate-only", "ALTER TABLE agent_work_items VALIDATE CONSTRAINT c1;"],
+      [
+        "strict-fresh-table-check",
+        "CREATE TABLE fresh_items (id int);\nALTER TABLE fresh_items ADD CONSTRAINT c1 CHECK (id > 0);",
+      ],
+    ] as const) {
+      const res = parseMigrationSql(`056_${label}.sql`, sql);
+      expect({ label, ok: res.ok }).toEqual({ label, ok: true });
+    }
   });
 
   it("validates exact directive placement, LF/CRLF, UTF-8 BOM, and empty files", async () => {
@@ -1392,45 +1431,45 @@ describe("concurrent index domain guards and migration generator", () => {
       expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([]);
 
       writeFileSync(
-        join(migDir, "049_good_concurrent.sql"),
+        join(migDir, "052_good_concurrent.sql"),
         "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS good_idx ON public.agent_work_items (status);\n",
       );
       expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([]);
 
       writeFileSync(
-        join(migDir, "049_good_concurrent.sql"),
+        join(migDir, "052_good_concurrent.sql"),
         "CREATE INDEX bad_blocking_idx ON public.agent_work_items (status);\n",
       );
       expect(checkMigrationsGuard({ migrationsDir: migDir, baselinePath })).toEqual([
-        expect.stringContaining("049_good_concurrent.sql"),
+        expect.stringContaining("052_good_concurrent.sql"),
       ]);
 
       writeFileSync(
-        join(migDir, "049_good_concurrent.sql"),
+        join(migDir, "052_good_concurrent.sql"),
         "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS good_idx_a ON public.agent_work_items (status);\n",
       );
       writeFileSync(
-        join(migDir, "049_second_concurrent.sql"),
+        join(migDir, "052_second_concurrent.sql"),
         "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS good_idx_b ON public.agent_work_items (status);\n",
       );
       expect(
         checkMigrationsGuard({ migrationsDir: migDir, baselinePath }).some((m: string) =>
-          m.includes("duplicate migration numbers: 49"),
+          m.includes("duplicate migration numbers: 52"),
         ),
       ).toBe(true);
-      rmSync(join(migDir, "049_good_concurrent.sql"));
-      rmSync(join(migDir, "049_second_concurrent.sql"));
+      rmSync(join(migDir, "052_good_concurrent.sql"));
+      rmSync(join(migDir, "052_second_concurrent.sql"));
 
       writeFileSync(
-        join(migDir, "049_Bad.sql"),
+        join(migDir, "052_Bad.sql"),
         "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS bad_name_idx ON public.agent_work_items (status);\n",
       );
       expect(
         checkMigrationsGuard({ migrationsDir: migDir, baselinePath }).some((m: string) =>
-          m.includes("invalid migration filename: 049_Bad.sql"),
+          m.includes("invalid migration filename: 052_Bad.sql"),
         ),
       ).toBe(true);
-      rmSync(join(migDir, "049_Bad.sql"));
+      rmSync(join(migDir, "052_Bad.sql"));
 
       const orig001 = readFileSync(join(migDir, "001_agent_work.sql"));
       writeFileSync(join(migDir, "001_agent_work.sql"), Buffer.concat([orig001, Buffer.from(" ")]));
@@ -1443,7 +1482,7 @@ describe("concurrent index domain guards and migration generator", () => {
       if (lastHistorical === undefined) throw new Error("expected historical migrations");
       const origLast = readFileSync(join(migDir, lastHistorical));
       rmSync(join(migDir, lastHistorical));
-      writeFileSync(join(migDir, "048_renamed.sql"), origLast);
+      writeFileSync(join(migDir, "051_renamed.sql"), origLast);
       const renamedFailures = checkMigrationsGuard({ migrationsDir: migDir, baselinePath });
       expect(
         renamedFailures.some((m: string) =>
@@ -1452,18 +1491,18 @@ describe("concurrent index domain guards and migration generator", () => {
       ).toBe(true);
       expect(
         renamedFailures.some((m: string) =>
-          m.includes("unexpected historical migration outside baseline: 048_renamed.sql"),
+          m.includes("unexpected historical migration outside baseline: 051_renamed.sql"),
         ),
       ).toBe(true);
-      rmSync(join(migDir, "048_renamed.sql"));
+      rmSync(join(migDir, "051_renamed.sql"));
 
       writeFileSync(
-        join(migDir, "049_after_gap.sql"),
+        join(migDir, "052_after_gap.sql"),
         "-- migration: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS gap_idx ON public.agent_work_items (status);\n",
       );
       expect(
         checkMigrationsGuard({ migrationsDir: migDir, baselinePath }).some((m: string) =>
-          m.includes("migration numbering gap: expected 048"),
+          m.includes("migration numbering gap: expected 051"),
         ),
       ).toBe(true);
     } finally {

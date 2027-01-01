@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import type { JobWithMetadata, PgBoss } from "pg-boss";
+import { parsePgNonNegBigint } from "../db/decode.ts";
 import { queryOne } from "../db/postgres.ts";
 import { AppError } from "../errors/appError.ts";
 import type { WorkType } from "./types.ts";
@@ -30,21 +31,26 @@ export async function acquirePrActorLease(
   const acquired = await queryOne<{ lease_epoch: string | number }>(
     db,
     `INSERT INTO pr_actor_leases AS l (resource_key, work_type, lease_epoch, work_item_id, holder_id,
-                                       acquired_at, renewed_at, expires_at)
-     VALUES ($1, $2, 1, $3, $4, now(), now(), now() + ($5 * interval '1 second'))
+                                       acquired_at, renewed_at, expires_at, installation_id, repo_id)
+     SELECT $1, $2, 1, $3, $4, now(), now(), now() + ($5 * interval '1 second'),
+            awi.installation_id, awi.repo_id
+       FROM (SELECT 1) AS _seed
+       LEFT JOIN agent_work_items AS awi ON awi.id = $3
      ON CONFLICT (resource_key, work_type) DO UPDATE
-       SET lease_epoch  = l.lease_epoch + 1,
-           work_item_id = EXCLUDED.work_item_id,
-           holder_id    = EXCLUDED.holder_id,
-           acquired_at  = now(),
-           renewed_at   = now(),
-           expires_at   = EXCLUDED.expires_at
+       SET lease_epoch     = l.lease_epoch + 1,
+           work_item_id    = EXCLUDED.work_item_id,
+           holder_id       = EXCLUDED.holder_id,
+           acquired_at     = now(),
+           renewed_at      = now(),
+           expires_at      = EXCLUDED.expires_at,
+           installation_id = COALESCE(EXCLUDED.installation_id, l.installation_id),
+           repo_id         = COALESCE(EXCLUDED.repo_id, l.repo_id)
      WHERE l.work_item_id IS NULL OR l.expires_at <= now()
      RETURNING lease_epoch`,
     [params.resourceKey, params.workType, params.workItemId, params.holderId, params.ttlSeconds],
   );
   if (acquired) {
-    return { acquired: true, leaseEpoch: Number(acquired.lease_epoch) };
+    return { acquired: true, leaseEpoch: parsePgNonNegBigint(acquired.lease_epoch, "lease_epoch") };
   }
   const holder = await queryOne<{ work_item_id: string | null; lease_epoch: string | number }>(
     db,
@@ -56,7 +62,7 @@ export async function acquirePrActorLease(
   return {
     acquired: false,
     heldByWorkItemId: holder?.work_item_id ?? null,
-    leaseEpoch: Number(holder?.lease_epoch ?? 0),
+    leaseEpoch: holder == null ? 0 : parsePgNonNegBigint(holder.lease_epoch, "lease_epoch"),
   };
 }
 
@@ -71,11 +77,21 @@ export async function renewPrActorLease(
   const result = await db.query(
     `UPDATE pr_actor_leases
         SET renewed_at = now(),
-            expires_at = now() + ($4 * interval '1 second')
+            expires_at = GREATEST(expires_at, now() + ($4 * interval '1 second'))
       WHERE resource_key = $1
         AND work_type = $2
         AND lease_epoch = $3
-        AND work_item_id = $5`,
+        AND work_item_id = $5
+        AND expires_at > now()
+        AND NOT EXISTS (
+          SELECT 1
+            FROM agent_work_items w
+           WHERE w.id = $5
+             AND (
+               w.status NOT IN ('queued', 'running')
+               OR w.cancel_requested_at IS NOT NULL
+             )
+        )`,
     [params.resourceKey, params.workType, params.leaseEpoch, params.ttlSeconds, params.workItemId],
   );
   return (result.rowCount ?? 0) > 0;

@@ -393,7 +393,7 @@ Session behavior, migration 036, and the Pi 1.8.0 pin are in [If a run is interr
 
 ## Review reliability rollout
 
-Skip this on a first install. Booting the new image applies `037_review_run_artifacts.sql` (retained for schema compatibility; workers no longer read or write it) and `038_github_capabilities.sql`. You do not apply those files by hand. Stop every worker and start them together on that image. `038` records installation and repository observations, whether CI for a head could be read, and how many times the permission check failed. It stores no credentials and does not change CI facts. Do not mix old and new workers on verdicts or CI projection.
+Skip this on a first install. Booting the new image applies pending schema migrations automatically, including `056`–`062` (non-blocking concurrent FK/query indexes, tenant keys and finding ledger schema, validated constraints, atomic quota trigger hardening, removal of retired tables `review_run_artifacts`, `code_index_*`, and `universal_quota_*`, legacy receipt deduplication, and the concurrent receipt idempotency unique index). You do not apply migration files by hand. Stop every worker and start them together on the new image. `DATABASE_URL` must point to direct Postgres or a session-mode pooler; transaction-mode pooler URLs (`:6543`, `-pooler`, `pgbouncer=true`, `pool_mode=transaction`) are rejected at startup because advisory locks and `pg-boss` require session semantics. Health checks (`/readyz` and worker readiness) use a dedicated single-connection health pool with a `1500ms` statement timeout so saturation on the main pool cannot hide readiness probes or leak unchecked queries.
 
 Before you roll back, stop the workers. Deploy the previous image and keep the tables.
 
@@ -436,23 +436,25 @@ before new output admission; optional cleanup cannot invalidate proven completio
 Recovery runs on every review that can bind a base commit. Upgrade web and worker together so a denied thread and a recovered publish are handled the same way. A timeout or a rate limit is unknown access, not a missing grant.
 
 Postgres does not keep review briefs, specialist reports, or session
-transcripts. Workers do not read or write `review_run_artifacts`. Before GitHub
-delivery, `ask`, `description`, `verification`, and `review` persist their
-validated, secret-redacted publication output in `work_output_artifacts`
-(migration 048) bound to work item, head SHA, input fingerprint, and lease
-epoch so pre-acceptance delivery retries resend without rerunning the model.
-Migration 049 adds `verdict_projections` as the durable verdict projection
-outbox for the phased executor kernel (`runPhasedExecutor`). `review` and
-`verification` use it to project their verdicts.
+transcripts. Migration `060` drops the retired `review_run_artifacts`,
+`code_index_snapshots`, `code_index_chunks`, `universal_quota_buckets`, and
+`universal_quota_leases` tables. Before GitHub delivery, `ask`, `description`,
+`verification`, and `review` persist their validated, secret-redacted
+publication output in `work_output_artifacts` (migration 048) bound to work
+item, head SHA, input fingerprint, and lease epoch so pre-acceptance delivery
+retries resend without rerunning the model. Migration 049 adds
+`verdict_projections` as the durable verdict projection outbox for the phased
+executor kernel (`runPhasedExecutor`). `review` and `verification` use it to
+project their verdicts. Scheduled retention also prunes `webhook_event_replays`
+after 90 days alongside work items, webhook events, and quota state.
 Rows are deleted after publication completes and cascade with
 `agent_work_items` retention. A configured PostHog project still keeps
 credential-redacted prompts and tool arguments. An empty
 `POSTHOG_PROJECT_TOKEN` sends nothing. Ordinary work events stay metadata.
 
 Rollback deploys the previous release and keeps the tables. Do not reset
-accepted intents. A lost lease epoch stops writes and publication. Leftover
-`review_run_artifacts` rows are not recovery authority. Publish records and
-operation intents remain the live recovery path.
+accepted intents. A lost lease epoch stops writes and publication. Publish
+records and operation intents remain the live recovery path.
 
 Before you downgrade verification, stop the workers and leave queued verification jobs unstarted until the previous image is up. `FEATURE_VERIFICATION=off` cancels queued verification when a worker picks it up so the job does not run. Keep accepted replies and receipts. Run `/verify` again only after the work item shows `github.review_thread_resolution_denied` and the App has Contents: write accepted on that installation.
 

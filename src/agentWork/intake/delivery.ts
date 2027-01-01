@@ -8,7 +8,7 @@ import {
   installationDistinctId,
 } from "../../analytics/workCompleted.ts";
 import type { ReviewAuthorTrust } from "../../commands/parseCommand.ts";
-import { inTransaction } from "../../db/postgres.ts";
+import { withTransaction } from "../../db/postgres.ts";
 import { errorCode, errorMessage } from "../../errors/appError.ts";
 import { logWarn, recordEvent, type RequestLogger, type WideEventLevel } from "../../evlog.ts";
 import type { CiCheckFact } from "../../review/ci.ts";
@@ -62,6 +62,7 @@ import {
   enqueueAck,
   enqueueLeasedWorkItem,
   fetchActiveVerificationWorkItem,
+  hasAwaitingApproval,
   insertAwaitingApproval,
   jobCorrelation,
   loadAwaitingApproval,
@@ -493,7 +494,12 @@ async function applyCloseCancel(
       },
     ];
   }
-  if (!(await recordReviewLifecycleObservation(client, resourceKey, observation, event.id))) {
+  if (
+    !(await recordReviewLifecycleObservation(client, resourceKey, observation, event.id, {
+      installationId: ref.installationId,
+      repoId: ref.repoId,
+    }))
+  ) {
     throw new Error("Locked lifecycle observation changed during delivery");
   }
   const attribution = reviewCancelAttributionForClosedPr(observation.state === "merged");
@@ -599,19 +605,13 @@ async function applyPullRequest(
   }
 
   const authorTrust: ReviewAuthorTrust = opts?.authorTrust ?? "awaiting_maintainer_approval";
-  let reviewAdmission:
-    | { readonly kind: "review" }
-    | { readonly kind: "await"; readonly workflowStartAdmits: boolean }
-    | undefined;
+  let reviewAdmission: { readonly kind: "review" } | { readonly kind: "await" } | undefined;
   let kinds: ("reviewSupersede" | "reviewTrackAwaitingHead" | "description" | "verification")[] =
     [];
   if (action === "opened") {
     if (features.review === "auto") reviewAdmission = { kind: "review" };
     else if (features.review === "approval") {
-      reviewAdmission =
-        authorTrust === "trusted"
-          ? { kind: "review" }
-          : { kind: "await", workflowStartAdmits: false };
+      reviewAdmission = authorTrust === "trusted" ? { kind: "review" } : { kind: "await" };
     }
     if (features.describe === "auto" && authorTrust === "trusted") kinds.push("description");
   } else if (action === "synchronize") {
@@ -642,7 +642,10 @@ async function applyPullRequest(
     if (reopenAccepted != null && opts?.lifecycle) {
       if (
         reopenAccepted &&
-        !(await recordReviewLifecycleObservation(client, resourceKey, opts.lifecycle, event.id))
+        !(await recordReviewLifecycleObservation(client, resourceKey, opts.lifecycle, event.id, {
+          installationId: ref.installationId,
+          repoId: ref.repoId,
+        }))
       ) {
         throw new Error("Locked lifecycle observation changed during delivery");
       }
@@ -688,7 +691,7 @@ async function applyPullRequest(
 
   const ackTargets: AckTarget[] = [{ kind: "pr", prNumber: ref.prNumber }];
   if (reviewAdmission?.kind === "await") {
-    if (await insertAwaitingApproval(client, ref, event.id, reviewAdmission.workflowStartAdmits)) {
+    if (await insertAwaitingApproval(client, ref, event.id, opts?.lifecycle?.observedAt)) {
       await enqueueAck(boss, client, {
         kind: "ack",
         installationId: ref.installationId,
@@ -697,14 +700,13 @@ async function applyPullRequest(
         prNumber: ref.prNumber,
         targets: [],
         awaitingApproval: true,
-        ...(reviewAdmission.workflowStartAdmits ? {} : { awaitingApprovalMaintainerOnly: true }),
+        awaitingApprovalMaintainerOnly: true,
         ...correlation,
       });
       events.push({
         name: "review_awaiting_approval",
         fields: {
           resourceKey,
-          workflowStartAdmits: reviewAdmission.workflowStartAdmits,
           ...correlation,
         },
       });
@@ -718,12 +720,12 @@ async function applyPullRequest(
   }
 
   if (kinds.includes("reviewTrackAwaitingHead"))
-    await moveAwaitingHead(client, resourceKey, ref.headSha);
+    await moveAwaitingHead(client, resourceKey, ref.headSha, opts?.lifecycle?.observedAt);
   if (kinds.includes("reviewSupersede")) {
     const everyPushAdmitted =
       features.reviewCadence === "every_push" &&
       (features.review !== "approval" ||
-        ((await loadAwaitingApproval(client, resourceKey)) == null &&
+        (!(await hasAwaitingApproval(client, resourceKey)) &&
           (await reviewPushAdmitted(client, resourceKey))));
     events.push(
       ...(everyPushAdmitted
@@ -793,31 +795,14 @@ function findingDismissHook(client: PoolClient): DismissFindingHook {
       repo: input.repo,
       prNumber: input.prNumber,
     };
-    const { rows } = await client.query<{
-      readonly head_sha: string;
-      readonly work_item_id: string;
-      readonly lease_epoch: string | number;
-    }>(
-      `SELECT head_sha, work_item_id, lease_epoch
-         FROM finding_ledger_v2
-        WHERE installation_id = $1 AND repo_id = $2 AND pr_number = $3 AND finding_id = $4`,
-      [scope.installationId, scope.repoId, scope.prNumber, findingId],
-    );
-    const row = rows[0];
-    if (row === undefined) return { kind: "not_found" };
     const ledger = new PostgresFindingLedgerV2(client);
-    const updated = await ledger.recordVerifiedReceipt({
+    const updated = await ledger.recordMaintainerDismissal({
       scope,
       findingId,
-      kind: "dismissed",
       actorLogin: input.commenterLogin ?? `user:${input.commenterId}`,
       actorUserId: input.commenterId,
-      headSha: row.head_sha,
       reason: "slash_dismiss",
-      fence: {
-        workItemId: row.work_item_id,
-        leaseEpoch: Number(row.lease_epoch),
-      },
+      webhookEventId: input.headers.delivery ?? `slash-dismiss:${input.commentId}`,
     });
     return updated == null ? { kind: "not_found" } : { kind: "dismissed" };
   };
@@ -892,7 +877,7 @@ export async function runDelivery(
   command: IntakeCommand,
   log: RequestLogger,
 ) {
-  const completed = await inTransaction(pool, async (client) => {
+  const completed = await withTransaction(pool, { retryable: true }, async (client) => {
     const tx = new DeliveryTx(
       client,
       command.kind === "slash" ? command.input.headers : command.headers,

@@ -37,7 +37,7 @@ describe("Wave 0 P0 containment regressions", () => {
       data: {
         action: "created",
         installation: { id: 1 },
-        repository: { name: "repo", owner: { login: "org" } },
+        repository: { id: 100, name: "repo", owner: { login: "org" } },
         pull_request: { number: 10 },
         comment: {
           id: 500,
@@ -91,7 +91,7 @@ describe("Wave 0 P0 containment regressions", () => {
         data: {
           action: "resolved",
           installation: { id: 1 },
-          repository: { name: "repo", owner: { login: "org" } },
+          repository: { id: 100, name: "repo", owner: { login: "org" } },
           pull_request: { number: 10, author_association: "MEMBER" },
           thread: { node_id: "T_1", comments: [{ id: 100 }] },
         },
@@ -112,7 +112,7 @@ describe("Wave 0 P0 containment regressions", () => {
         data: {
           action: "resolved",
           installation: { id: 1 },
-          repository: { name: "repo", owner: { login: "org" } },
+          repository: { id: 100, name: "repo", owner: { login: "org" } },
           pull_request: { number: 10, author_association: "FIRST_TIME_CONTRIBUTOR" },
           sender: { id: 42, login: "outsider", type: "User" },
           thread: { node_id: "T_1", comments: [{ id: 100 }] },

@@ -172,7 +172,7 @@ function writeSummary(params: {
   readonly body: string;
   readonly progressRevision: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
   readonly hintCommentId?: number | null;
-  readonly shouldPublish?: (client: PoolClient) => Promise<boolean>;
+  readonly shouldPublish?: (client: Pool | PoolClient) => Promise<boolean>;
 }) {
   const summary = createReviewSummaryComment({
     prSurface: params.prSurface,
@@ -209,10 +209,10 @@ describe("createReviewSummaryComment", () => {
   });
 
   it("creates when claim won and no stored id", async () => {
-    const { client, pool: lockedPool } = createLockedPool();
+    const { pool: lockedPool } = createLockedPool();
     await writeSummary({ ...claimBase(), pool: lockedPool, progressRevision: 2 });
 
-    expect(claimSummaryCommentCreation).toHaveBeenCalledWith(client, "wi-1", "o/r#1", "review");
+    expect(claimSummaryCommentCreation).toHaveBeenCalledWith(lockedPool, "wi-1", "o/r#1", "review");
     expect(harness.findProgressComment).toHaveBeenCalledTimes(1);
     expect(harness.upsertProgressComment).toHaveBeenCalledWith(
       expect.stringContaining("summary body"),
@@ -333,7 +333,7 @@ describe("createReviewSummaryComment", () => {
   });
 
   it("writes a failure notice under the lock with a terminal revision marker", async () => {
-    const { client, pool: lockedPool, query } = createLockedPool();
+    const { pool: lockedPool, query } = createLockedPool();
     harness.findProgressComment.mockResolvedValue({
       id: 88,
       url: "https://example.com/88",
@@ -354,7 +354,7 @@ describe("createReviewSummaryComment", () => {
       expect.objectContaining({ id: 88, url: "https://example.com/88" }),
     );
     expect(recordPublishStep).toHaveBeenCalledWith(
-      client,
+      lockedPool,
       expect.objectContaining({
         step: "progress_comment",
         detail: expect.objectContaining({ progressRevision: 7 }),
@@ -702,7 +702,7 @@ describe("createReviewSummaryComment", () => {
   });
 
   it("records a revision after the GitHub upsert and unlocks on failure", async () => {
-    const { client, pool: lockedPool, query, release } = createLockedPool();
+    const { pool: lockedPool, query, release } = createLockedPool();
     vi.mocked(getProgressCommentRevision).mockResolvedValue({ workItemId: "wi-1", revision: 0 });
     harness.findProgressComment.mockResolvedValue({
       id: 88,
@@ -719,9 +719,9 @@ describe("createReviewSummaryComment", () => {
       }),
     ).rejects.toThrow("write failed");
 
-    expect(getProgressCommentRevision).toHaveBeenCalledWith(client, "o/r#1", "review");
+    expect(getProgressCommentRevision).toHaveBeenCalledWith(lockedPool, "o/r#1", "review");
     expect(recordPublishStep).toHaveBeenCalledWith(
-      client,
+      lockedPool,
       expect.objectContaining({
         step: "progress_comment",
         detail: expect.objectContaining({ progressRevision: 2 }),
@@ -782,7 +782,7 @@ describe("createReviewSummaryComment", () => {
     expect(order.indexOf("upsert")).toBeLessThan(order.lastIndexOf("record"));
     expect(order.lastIndexOf("record")).toBeLessThan(order.indexOf("unlock"));
     expect(order.indexOf("unlock")).toBeLessThan(order.indexOf("release"));
-    expect(recordPublishStep).toHaveBeenLastCalledWith(client, expect.anything());
+    expect(recordPublishStep).toHaveBeenLastCalledWith(pool, expect.anything());
   });
 
   it("releases contended clients before retrying and preserves publication", async () => {
@@ -1060,7 +1060,7 @@ describe("createReviewSummaryComment", () => {
   it.each(["checkout", "lock query", "contention callback"] as const)(
     "restores try-lock capacity after a failed %s",
     async (stage) => {
-      const { pool: lockedPool, query, release, client } = createLockedPool();
+      const { pool: lockedPool, query, release } = createLockedPool();
       lockedPool.options.max = 2;
       const failure = new Error(`${stage} failed`);
       const onContended = vi.fn(async () => {
@@ -1071,7 +1071,7 @@ describe("createReviewSummaryComment", () => {
       if (stage === "contention callback")
         query.mockResolvedValueOnce({ rows: [{ locked: false }] });
 
-      const tryLock = (apply: (client: PoolClient) => Promise<boolean>) =>
+      const tryLock = (apply: () => Promise<boolean>) =>
         withSessionLock(
           lockedPool,
           { kind: "own_verdict", workItemId: "wi-1", reviewLens: "review" },
@@ -1087,7 +1087,7 @@ describe("createReviewSummaryComment", () => {
       await expect(tryLock(apply)).rejects.toBe(failure);
       expect(apply).not.toHaveBeenCalled();
       if (stage === "contention callback") {
-        expect(onContended).toHaveBeenCalledExactlyOnceWith(client);
+        expect(onContended).toHaveBeenCalledTimes(1);
       } else {
         expect(onContended).not.toHaveBeenCalled();
       }
@@ -1096,7 +1096,7 @@ describe("createReviewSummaryComment", () => {
       );
 
       await expect(tryLock(apply)).resolves.toBe(true);
-      expect(apply).toHaveBeenCalledExactlyOnceWith(client);
+      expect(apply).toHaveBeenCalledTimes(1);
     },
   );
 

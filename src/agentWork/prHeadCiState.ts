@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import type { PgBoss } from "pg-boss";
 import * as v from "valibot";
 import type { CiWorkTelemetry } from "../analytics/workCompleted.ts";
+import { parsePgNonNegBigint, parsePgOptionalPositiveBigint } from "../db/decode.ts";
 import { inTransaction, pgBossDb } from "../db/postgres.ts";
 import { AppError, errorCode, errorMessage } from "../errors/appError.ts";
 import { logDebug, logWarn } from "../evlog.ts";
@@ -317,11 +318,13 @@ export async function storePrHeadCiAuthored(
   repo: string,
   headSha: string,
   authored: CiAuthoredCache,
+  expectedVersion?: number,
 ) {
   await pool.query(
     `UPDATE pr_head_ci_state SET authored = $4::jsonb, updated_at = now()
-      WHERE owner = $1 AND repo = $2 AND head_sha = $3`,
-    [owner, repo, headSha, JSON.stringify(authored)],
+      WHERE owner = $1 AND repo = $2 AND head_sha = $3
+        AND ($5::bigint IS NULL OR version = $5)`,
+    [owner, repo, headSha, JSON.stringify(authored), expectedVersion ?? null],
   );
 }
 
@@ -410,10 +413,15 @@ export async function listTerminalReviewsForHead(
     pr_number: number;
     head_sha: string;
   }>(
-    `SELECT id, status, resource_key, review_lens, pr_number, head_sha
+    `SELECT DISTINCT ON (review_lens)
+            id, status, resource_key, review_lens, pr_number, head_sha
        FROM agent_work_items
       WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND head_sha = $4
-        AND type = 'review' AND status IN ('completed', 'failed', 'cancelled', 'superseded')`,
+        AND type = 'review'
+        AND review_lens IS NOT NULL
+        AND status IN ('completed', 'failed', 'cancelled', 'superseded')
+      ORDER BY review_lens, COALESCE(completed_at, updated_at) DESC, id DESC
+      LIMIT 20`,
     [owner, repo, prNumber, headSha],
   );
   return rows.flatMap((row) =>
@@ -644,7 +652,24 @@ export async function listProjectionRepairPendingHeads(
     version: string | number;
     installation_id: string | number | null;
   }>(
-    `SELECT s.owner, s.repo, s.head_sha, s.version,
+    `WITH repair_candidates AS (
+       SELECT s.owner, s.repo, s.head_sha, s.version, s.updated_at
+         FROM pr_head_ci_state s
+        WHERE s.projection_repair_pending = true
+       UNION
+       SELECT s.owner, s.repo, s.head_sha, s.version, s.updated_at
+         FROM pr_head_ci_state s
+         JOIN github_head_ci_sources c
+           ON c.owner = s.owner AND c.repo = s.repo AND c.head_sha = s.head_sha
+         JOIN github_repository_capabilities o
+           ON o.installation_id = c.installation_id AND o.owner = c.owner AND o.repo = c.repo
+        WHERE c.generation < o.generation
+           OR (
+             c.generation = o.generation AND c.access <> 'denied'
+             AND o.capabilities->>(CASE c.source WHEN 'checks' THEN 'checksRead' ELSE 'statusesRead' END) = 'denied'
+           )
+     )
+     SELECT s.owner, s.repo, s.head_sha, s.version,
             COALESCE((
               SELECT c.installation_id
                 FROM github_head_ci_sources c
@@ -661,18 +686,8 @@ export async function listProjectionRepairPendingHeads(
                WHERE w.owner = s.owner AND w.repo = s.repo AND w.head_sha = s.head_sha
                ORDER BY w.created_at DESC LIMIT 1
             )) AS installation_id
-       FROM pr_head_ci_state s
-      WHERE (s.projection_repair_pending = true OR EXISTS (
-        SELECT 1 FROM github_head_ci_sources c
-          JOIN github_repository_capabilities o
-            ON o.installation_id = c.installation_id AND o.owner = c.owner AND o.repo = c.repo
-         WHERE c.owner = s.owner AND c.repo = s.repo AND c.head_sha = s.head_sha
-           AND (c.generation < o.generation OR (
-             c.generation = o.generation AND c.access <> 'denied'
-             AND o.capabilities->>(CASE c.source WHEN 'checks' THEN 'checksRead' ELSE 'statusesRead' END) = 'denied'
-           ))
-      ))
-        AND NOT EXISTS (
+       FROM repair_candidates s
+      WHERE NOT EXISTS (
           SELECT 1
             FROM generate_series(1, $3::int) AS attempt
             JOIN pgboss.job j
@@ -688,11 +703,11 @@ export async function listProjectionRepairPendingHeads(
     owner: row.owner,
     repo: row.repo,
     headSha: row.head_sha,
-    version: Number(row.version),
+    version: parsePgNonNegBigint(row.version, "version"),
     installationId:
       row.installation_id == null || Number(row.installation_id) <= 0
         ? null
-        : Number(row.installation_id),
+        : parsePgOptionalPositiveBigint(row.installation_id, "installation_id"),
   }));
 }
 
@@ -701,11 +716,14 @@ export async function clearProjectionRepairPending(
   owner: string,
   repo: string,
   headSha: string,
+  expectedVersion?: number,
 ): Promise<boolean> {
   const result = await pool.query(
     `UPDATE pr_head_ci_state SET projection_repair_pending = false, updated_at = now()
-      WHERE owner = $1 AND repo = $2 AND head_sha = $3 AND projection_repair_pending = true`,
-    [owner, repo, headSha],
+      WHERE owner = $1 AND repo = $2 AND head_sha = $3
+        AND projection_repair_pending = true
+        AND ($4::bigint IS NULL OR version = $4)`,
+    [owner, repo, headSha, expectedVersion ?? null],
   );
   return (result.rowCount ?? 0) > 0;
 }
@@ -717,16 +735,22 @@ export async function deleteExpiredPrHeadCiState(
   let deleted = 0;
   for (;;) {
     const result = await pool.query(
-      `DELETE FROM pr_head_ci_state
-        WHERE (owner, repo, head_sha) IN (
+      `DELETE FROM pr_head_ci_state AS target
+        WHERE (target.owner, target.repo, target.head_sha) IN (
           SELECT s.owner, s.repo, s.head_sha FROM pr_head_ci_state s
            WHERE s.updated_at < now() - ($1::bigint * interval '1 second')
              AND NOT EXISTS (
                SELECT 1 FROM agent_work_items w
                 WHERE w.owner = s.owner AND w.repo = s.repo AND w.head_sha = s.head_sha
              )
+           ORDER BY s.updated_at ASC
            LIMIT $2::int
-        )`,
+        )
+          AND target.updated_at < now() - ($1::bigint * interval '1 second')
+          AND NOT EXISTS (
+            SELECT 1 FROM agent_work_items w
+             WHERE w.owner = target.owner AND w.repo = target.repo AND w.head_sha = target.head_sha
+          )`,
       [agentWorkRetentionSeconds, RETENTION_DELETE_BATCH_SIZE],
     );
     const batch = result.rowCount ?? 0;

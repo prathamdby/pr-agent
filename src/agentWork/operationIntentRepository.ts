@@ -169,6 +169,7 @@ export async function mergeOperationIntentDetail(
     readonly operationKey: string;
     readonly leaseEpoch?: number | null;
     readonly detail: Record<string, unknown>;
+    readonly requireUnclaimedMutating?: boolean;
   },
 ): Promise<OperationIntentRow | null> {
   const row = await fencedWrite(
@@ -197,6 +198,14 @@ export async function mergeOperationIntentDetail(
       WHERE work_item_id = $1
         AND operation_key = $2
         AND status IN ('pending', 'failed')
+        AND (
+          $5::boolean = false
+          OR (
+            NOT (detail ? '__result')
+            AND COALESCE(detail->>'__mutating', 'false') <> 'true'
+            AND COALESCE(detail->>'__sendStarted', 'false') <> 'true'
+          )
+        )
         AND ($3::bigint IS NULL OR EXISTS (
           SELECT 1 FROM pr_actor_leases
            WHERE work_item_id = $1 AND lease_epoch = $3
@@ -208,6 +217,7 @@ export async function mergeOperationIntentDetail(
           params.operationKey,
           params.leaseEpoch ?? null,
           JSON.stringify(params.detail),
+          params.requireUnclaimedMutating === true,
         ],
       ),
   );
@@ -219,7 +229,7 @@ export async function releaseUnsentInFlightIntent(
   params: {
     readonly workItemId: string;
     readonly operationKey: string;
-    readonly leaseEpoch: number;
+    readonly leaseEpoch: number | null;
     readonly allowAfterSendStart?: boolean;
   },
 ) {
@@ -234,8 +244,14 @@ export async function releaseUnsentInFlightIntent(
         AND detail->'__mutating' = 'true'::jsonb
         AND NOT (detail ? '__result')
         AND ($4::boolean OR detail->'__sendStarted' = 'false'::jsonb)
-        AND jsonb_typeof(detail->'__mutatingEpoch') = 'number'
-        AND detail->'__mutatingEpoch' = to_jsonb($3::bigint)
+        AND (
+          ($3::bigint IS NULL AND NOT (detail ? '__mutatingEpoch'))
+          OR (
+            $3::bigint IS NOT NULL
+            AND jsonb_typeof(detail->'__mutatingEpoch') = 'number'
+            AND detail->'__mutatingEpoch' = to_jsonb($3::bigint)
+          )
+        )
       RETURNING id`,
     [
       params.workItemId,
@@ -348,7 +364,7 @@ export async function reconcileOperationIntent(
               WHEN $5::jsonb IS NULL THEN detail
               ELSE detail || $5::jsonb
             END,
-            reconciled_at = now(),
+            reconciled_at = CASE WHEN $3 = 'reconciled' THEN now() ELSE reconciled_at END,
             updated_at = now()
       WHERE work_item_id = $1
         AND operation_key = $2

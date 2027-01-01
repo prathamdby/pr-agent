@@ -214,7 +214,11 @@ export async function upsertSharedRateLimitCircuit(
      VALUES ($1, $2, $3)
      ON CONFLICT (installation_id) DO UPDATE SET
        open_until = GREATEST(github_installation_rate_limit_circuits.open_until, EXCLUDED.open_until),
-       last_error_kind = EXCLUDED.last_error_kind`,
+       last_error_kind = CASE
+         WHEN EXCLUDED.open_until >= github_installation_rate_limit_circuits.open_until
+         THEN EXCLUDED.last_error_kind
+         ELSE github_installation_rate_limit_circuits.last_error_kind
+       END`,
     [params.installationId, params.openUntil, params.lastErrorKind],
   );
 }

@@ -1775,16 +1775,25 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
         reviewLens: "review" as const,
         leaseEpoch: null,
       };
+      let lockClient: PoolClient | undefined;
       if (mode === "before_lock") {
         vi.spyOn(pool, "connect").mockRejectedValueOnce(new Error("synthetic close failure"));
+      } else if (mode === "unlock") {
+        const origConnect = pool.connect.bind(pool);
+        vi.spyOn(pool, "connect").mockImplementationOnce(async () => {
+          const client = await origConnect();
+          lockClient = client;
+          return client;
+        });
       }
       let disconnected: Promise<void> | undefined;
       await expect(
-        closeRepository.withOwnVerdictClose(pool, params, async (client) => {
+        closeRepository.withOwnVerdictClose(pool, params, async () => {
           if (mode === "application") throw new Error("synthetic close failure");
-          if (mode === "unlock") {
-            disconnected = new Promise<void>((resolve) => client.once("end", resolve));
-            vi.spyOn(client, "query").mockRejectedValueOnce(new Error("synthetic close failure"));
+          if (mode === "unlock" && lockClient != null) {
+            const c = lockClient;
+            disconnected = new Promise<void>((resolve) => c.once("end", resolve));
+            vi.spyOn(c, "query").mockRejectedValueOnce(new Error("synthetic close failure"));
           }
           return true;
         }),
@@ -1804,34 +1813,35 @@ describe.skipIf(!hasDatabase)("agent work repository (integration)", () => {
       leaseEpoch: null,
     };
     const released = vi.fn();
+    let activeClient: PoolClient | undefined;
+    const origConnect = scopedPool.connect.bind(scopedPool);
+    vi.spyOn(scopedPool, "connect").mockImplementation(async () => {
+      const client = await origConnect();
+      activeClient = client;
+      return client;
+    });
     try {
-      const firstPid = await closeRepository.withOwnVerdictClose(
-        scopedPool,
-        identity,
-        async (client) => {
-          const release = client.release.bind(client);
-          vi.spyOn(client, "release").mockImplementation((destroy) => {
-            released(destroy);
-            release(destroy);
-          });
-          const { rows } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-          const unlocked = await client.query<{ unlocked: boolean }>(
-            "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
-            [`own-verdict:${id}:review`],
-          );
-          expect(unlocked.rows[0]!.unlocked).toBe(true);
-          return rows[0]!.pid;
-        },
-      );
+      const firstPid = await closeRepository.withOwnVerdictClose(scopedPool, identity, async () => {
+        const client = activeClient!;
+        const release = client.release.bind(client);
+        vi.spyOn(client, "release").mockImplementation((destroy) => {
+          released(destroy);
+          release(destroy);
+        });
+        const { rows } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+        const unlocked = await client.query<{ unlocked: boolean }>(
+          "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
+          [`own-verdict:${id}:review`],
+        );
+        expect(unlocked.rows[0]!.unlocked).toBe(true);
+        return rows[0]!.pid;
+      });
       expect(released).toHaveBeenCalledExactlyOnceWith(true);
-      const nextPid = await closeRepository.withOwnVerdictClose(
-        scopedPool,
-        identity,
-        async (client) => {
-          const { rows } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-          return rows[0]!.pid;
-        },
-      );
+      const nextPid = await closeRepository.withOwnVerdictClose(scopedPool, identity, async () => {
+        const client = activeClient!;
+        const { rows } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+        return rows[0]!.pid;
+      });
       expect(firstPid).toEqual(expect.any(Number));
       expect(nextPid).toEqual(expect.any(Number));
       expect(nextPid).not.toBe(firstPid);

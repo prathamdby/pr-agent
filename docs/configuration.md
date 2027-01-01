@@ -714,12 +714,13 @@ limits do not change the pool defaults below or add an environment setting.
 
 | Symbol                                           | Default | Role                                                                                                           |
 | ------------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------- |
-| `POSTGRES_POOL_MAX`                              | 10      | app pool size                                                                                                  |
+| `POSTGRES_POOL_MAX`                              | 16      | app pool size                                                                                                  |
 | `PG_BOSS_POOL_MAX_WEB`                           | 4       | pg-boss pool size for `ROLE=web`                                                                               |
 | `PG_BOSS_POOL_MAX_WORKER`                        | 8       | pg-boss pool size for `ROLE=worker`                                                                            |
 | `POSTGRES_IDLE_TIMEOUT_MS`                       | 30000   | idle client reap                                                                                               |
 | `POSTGRES_CONNECTION_TIMEOUT_MS`                 | 5000    | connect timeout                                                                                                |
 | `POSTGRES_STATEMENT_TIMEOUT_MS`                  | 60000   | per-statement timeout                                                                                          |
+| `POSTGRES_QUERY_TIMEOUT_MS`                      | 65000   | client-side query timeout (exceeds `POSTGRES_STATEMENT_TIMEOUT_MS`)                                            |
 | `POSTGRES_KEEPALIVE_INITIAL_DELAY_MS`            | 10000   | TCP keepalive initial delay                                                                                    |
 | `POSTGRES_LOCK_TIMEOUT_MS`                       | 10000   | per-statement lock acquisition timeout                                                                         |
 | `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS`        | 60000   | idle-in-transaction session timeout                                                                            |
@@ -783,7 +784,10 @@ The `MIGRATIONS_DIR_NAME` and `MIGRATION_ADVISORY_LOCK_KEY` rows live in
 | `WEBHOOK_MAX_BODY_BYTES`                            | 25000000 (GitHub payload cap)                                                   |
 | `WEBHOOK_TIMEOUT_MS`                                | 10000 (intake 503 budget)                                                       |
 | `LOG_MAX_WIDE_EVENTS`                               | 128                                                                             |
-| `HEALTH_DB_PING_TIMEOUT_MS`                         | 2000 (`/ready` Postgres ping budget)                                            |
+| `HEALTH_DB_PING_TIMEOUT_MS`                         | 2000 (`/ready` Postgres ping budget and dedicated health-pool query timeout)    |
+| `HEALTH_DB_PING_STATEMENT_TIMEOUT_MS`               | 1500 (server-side statement timeout on the dedicated health pool)               |
+| `BOT_IDENTITY_CACHE_REFRESH_INTERVAL_MS`            | 3600000 (worker periodic refresh interval for `bot_identity_cache`)             |
+| `WEBHOOK_REPLAY_RETENTION_SECONDS`                  | 7776000 (90-day retention floor for `webhook_event_replays`)                    |
 
 Prompt prose lives in `src/prompts/` (`shared.ts`, `orchestratorPrompt.ts`, `specialistPrompts.ts`, `featurePrompts.ts`).
 

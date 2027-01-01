@@ -260,10 +260,15 @@ function registerMetadataQueue<T extends JobCorrelation>(
   });
 }
 
-export function retentionQueueWorkOptions(): Parameters<PgBoss["work"]>[1] {
+export function retentionQueueWorkOptions(
+  cfg?: Pick<Config, "queue">,
+): Parameters<PgBoss["work"]>[1] {
+  const heartbeatRefreshSeconds =
+    cfg != null ? Math.max(1, Math.floor(cfg.queue.heartbeatSeconds / 2)) : undefined;
   return {
     localConcurrency: 1,
     pollingIntervalSeconds: RETENTION_QUEUE_POLLING_INTERVAL_SECONDS,
+    ...(heartbeatRefreshSeconds != null ? { heartbeatRefreshSeconds } : {}),
   };
 }
 
@@ -333,6 +338,7 @@ async function runWorkerDiagnostics(
 }
 
 export type WorkerHandle = {
+  readonly pool?: Pool;
   readonly close: () => Promise<void>;
 };
 
@@ -341,7 +347,10 @@ export async function startWorkerConsumers(
   pool: Pool,
   boss: PgBoss,
   executions: ExecutionTracker,
+  options?: { readonly healthPool?: Pool },
 ): Promise<WorkerHandle> {
+  const healthPool = options?.healthPool ?? pool;
+  const retentionAbort = new AbortController();
   const heartbeatRefresh = Math.max(1, Math.floor(cfg.queue.heartbeatSeconds / 2));
   const durableQueueOptions = {
     groupConcurrency: cfg.concurrency.installationGroup,
@@ -387,22 +396,28 @@ export async function startWorkerConsumers(
         registeredQueues.add(definition.queue);
       }),
     ),
-    registerPlainQueue(boss, executions, RETENTION_QUEUE, retentionQueueWorkOptions(), async () => {
-      try {
-        const result = await runRetention(pool, cfg);
-        logInfo("retention_cleanup", result);
-      } catch (e) {
-        logError(
-          "retention_cleanup_failed",
-          {
-            message: errorMessage(e),
-            ...errorLogFields(e),
-          },
-          e,
-        );
-        throw e;
-      }
-    }).then(() => {
+    registerPlainQueue(
+      boss,
+      executions,
+      RETENTION_QUEUE,
+      retentionQueueWorkOptions(cfg),
+      async () => {
+        try {
+          const result = await runRetention(pool, cfg, { signal: retentionAbort.signal });
+          logInfo("retention_cleanup", result);
+        } catch (e) {
+          logError(
+            "retention_cleanup_failed",
+            {
+              message: errorMessage(e),
+              ...errorLogFields(e),
+            },
+            e,
+          );
+          throw e;
+        }
+      },
+    ).then(() => {
       registeredQueues.add(RETENTION_QUEUE);
     }),
   ]);
@@ -432,7 +447,7 @@ export async function startWorkerConsumers(
       port: cfg.runtime.port,
       host: cfg.runtime.workerHealthHost,
       getReadiness: async () => {
-        const deps = await probeWorkerDependencies(pool, boss);
+        const deps = await probeWorkerDependencies(healthPool, boss);
         return evaluateWorkerReadiness({
           registeredQueues,
           requiredQueues: WORKER_CONSUMER_QUEUES,
@@ -442,13 +457,16 @@ export async function startWorkerConsumers(
       },
     });
   } catch (error) {
+    retentionAbort.abort();
     diagnostics.stop();
     await stopWorkerConsumers(boss).catch(() => undefined);
     throw error;
   }
 
   return {
+    pool,
     close: async () => {
+      retentionAbort.abort();
       diagnostics.stop();
       await health.close().catch((error: unknown) => {
         logWarn("worker_health_server_close_failed", {
@@ -470,6 +488,7 @@ export async function startAgentWorkWorker(cfg: Config): Promise<WorkerHandle> {
       resources.pool,
       resources.boss,
       resources.executions,
+      { healthPool: resources.healthPool },
     );
   } catch (error) {
     await resources.close().catch((closeError: unknown) => {
@@ -481,6 +500,7 @@ export async function startAgentWorkWorker(cfg: Config): Promise<WorkerHandle> {
     throw error;
   }
   return {
+    pool: resources.pool,
     close: async () => {
       await consumers.close().catch((closeError: unknown) => {
         logWarn("worker_consumers_close_failed", {

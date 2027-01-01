@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Pool, PoolClient } from "pg";
 import { AppError, errorLogFields, errorMessage } from "../errors/appError.ts";
 import { logInfo, logWarn } from "../evlog.ts";
+import { POSTGRES_LOCK_TIMEOUT_MS } from "../settings/index.ts";
 import {
   dropConcurrentIndexSafely,
   ensureConcurrentIndex,
@@ -73,6 +74,9 @@ async function applyTransactionalMigration(
   try {
     await client.query("BEGIN");
     inTx = true;
+    await client.query("SELECT set_config('lock_timeout', $1, true)", [
+      `${POSTGRES_LOCK_TIMEOUT_MS}ms`,
+    ]);
     await client.query(sql);
     await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [fileName]);
     await client.query("COMMIT");

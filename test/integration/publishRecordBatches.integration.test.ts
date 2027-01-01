@@ -581,11 +581,6 @@ try {
         expect(boundary.sourceEntry).toBe(sourceEntry);
         await stop(initial.child);
         expect(initial.child.signalCode).toBe("SIGKILL");
-        const artifactsBefore = await pool.query<{ count: string }>(
-          "SELECT count(*)::text AS count FROM review_run_artifacts WHERE work_item_id = $1",
-          [id],
-        );
-        expect(Number(artifactsBefore.rows[0]?.count ?? 0)).toBe(0);
         const intentsBefore = await pool.query<{ mutation_kind: string; status: string }>(
           "SELECT mutation_kind, status FROM operation_intents WHERE work_item_id = $1 ORDER BY created_at",
           [id],

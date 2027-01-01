@@ -27,6 +27,7 @@ import {
   WEBHOOK_HEADERS_TIMEOUT_MS,
   WEBHOOK_KEEP_ALIVE_TIMEOUT_MS,
   WEBHOOK_MAX_CONNECTIONS,
+  WEBHOOK_REPLAY_RETENTION_SECONDS,
   WEBHOOK_REQUEST_TIMEOUT_MS,
   WORKER_HEALTH_DEFAULT_HOST,
 } from "../settings/index.ts";
@@ -35,7 +36,7 @@ import {
   createReviewCapabilityPolicy,
   unknownInstallationCapabilities,
 } from "../github/installationCapabilities.ts";
-import { AGENT_DEAD_LETTER_QUEUES } from "./boss.ts";
+import { AGENT_DEAD_LETTER_QUEUES, queueDefaults, queueOptionDiff } from "./boss.ts";
 import { deleteExpiredAskQuotaState } from "./askQuota.ts";
 import { deleteExpiredPrHeadCiState } from "./prHeadCiState.ts";
 import { deleteExpiredReviewApprovals } from "./intake/workItemRepository.ts";
@@ -390,12 +391,11 @@ export async function collectQueueDiagnostics(params: {
     (async () => {
       try {
         const oldestQuery = params.pool.query<{ age_ms: string | number | null }>(
-          `SELECT EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000 AS age_ms
+          `SELECT EXTRACT(EPOCH FROM (statement_timestamp() - started_at)) * 1000 AS age_ms
              FROM agent_work_items
             WHERE status = 'running' AND started_at IS NOT NULL
             ORDER BY started_at ASC
             LIMIT 1`,
-          [nowIso],
         );
         const staleQuery = params.pool.query<{
           id: string;
@@ -406,15 +406,15 @@ export async function collectQueueDiagnostics(params: {
           `SELECT w.id::text AS id,
                   w.resource_key,
                   w.type AS work_type,
-                  EXTRACT(EPOCH FROM ($1::timestamptz - w.created_at)) AS age_seconds
+                  EXTRACT(EPOCH FROM (statement_timestamp() - w.created_at)) AS age_seconds
              FROM agent_work_items w
             WHERE w.type IN ('review', 'description', 'verification', 'ask')
               AND w.status = 'queued'
-              AND w.created_at < $1::timestamptz - ($2 * interval '1 second')
-              ${staleQueuedWorkLivenessSql("$1::timestamptz")}
+              AND w.created_at < statement_timestamp() - ($1 * interval '1 second')
+              ${staleQueuedWorkLivenessSql("statement_timestamp()")}
             ORDER BY w.created_at ASC
-            LIMIT $3::int`,
-          [nowIso, STALE_QUEUED_WORK_GRACE_SECONDS, STALE_QUEUED_WORK_BATCH_SIZE],
+            LIMIT $2::int`,
+          [STALE_QUEUED_WORK_GRACE_SECONDS, STALE_QUEUED_WORK_BATCH_SIZE],
         );
         const lostQuery = params.pool.query<{
           id: string;
@@ -425,16 +425,16 @@ export async function collectQueueDiagnostics(params: {
           `SELECT w.id::text AS id,
                   w.resource_key,
                   w.type AS work_type,
-                  EXTRACT(EPOCH FROM ($1::timestamptz - w.started_at)) AS age_seconds
+                  EXTRACT(EPOCH FROM (statement_timestamp() - w.started_at)) AS age_seconds
              FROM agent_work_items w
             WHERE w.type IN ('review', 'description', 'verification', 'ask')
               AND w.status = 'running'
               AND w.started_at IS NOT NULL
-              AND w.started_at < $1::timestamptz - ($2 * interval '1 second')
-              ${lostRunningWorkLivenessSql("$1::timestamptz")}
+              AND w.started_at < statement_timestamp() - ($1 * interval '1 second')
+              ${lostRunningWorkLivenessSql("statement_timestamp()")}
             ORDER BY w.started_at ASC
-            LIMIT $3::int`,
-          [nowIso, lostRunningMinAgeSeconds, STALE_QUEUED_WORK_BATCH_SIZE],
+            LIMIT $2::int`,
+          [lostRunningMinAgeSeconds, STALE_QUEUED_WORK_BATCH_SIZE],
         );
         const [result, stale, lost] = await Promise.all([oldestQuery, staleQuery, lostQuery]);
         let oldestRunningWorkItemAgeMs: number | null = null;
@@ -692,6 +692,7 @@ export async function startWorkerHealthServer(params: {
   let cached: { readonly snapshot: WorkerReadinessSnapshot; readonly expiresAt: number } | null =
     null;
   let inFlight: Promise<WorkerReadinessSnapshot> | null = null;
+  let activeProbe: Promise<WorkerReadinessSnapshot> | null = null;
 
   const resolveReadiness = (): Promise<WorkerReadinessSnapshot> => {
     const now = Date.now();
@@ -701,42 +702,50 @@ export async function startWorkerHealthServer(params: {
     if (inFlight !== null) {
       return inFlight;
     }
-    inFlight = (async () => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const snapshot = await Promise.race([
-          params.getReadiness(),
-          new Promise<WorkerReadinessSnapshot>((resolve) => {
-            timer = setTimeout(() => {
-              logWarn("worker_readiness_probe_timeout", { timeoutMs });
-              resolve({
-                ready: false,
-                reasons: ["readiness_probe_timeout"],
-                missingQueues: [],
-              });
-            }, timeoutMs);
-            timer.unref();
-          }),
-        ]);
-        if (cacheTtlMs > 0) {
-          cached = { snapshot, expiresAt: Date.now() + cacheTtlMs };
-        }
-        return snapshot;
-      } catch (error: unknown) {
+    if (activeProbe !== null) {
+      return Promise.resolve({
+        ready: false,
+        reasons: ["readiness_probe_timeout"],
+        missingQueues: [],
+      });
+    }
+    const rawProbe = Promise.resolve()
+      .then(() => params.getReadiness())
+      .catch((error: unknown): WorkerReadinessSnapshot => {
         const code = errorCode(error);
         logWarn("worker_readiness_probe_failed", {
           message: errorMessage(error),
           ...(code != null ? { errorCode: code } : {}),
         });
-        const failedSnapshot: WorkerReadinessSnapshot = {
+        return {
           ready: false,
           reasons: ["readiness_probe_failed"],
           missingQueues: [],
         };
+      });
+    activeProbe = rawProbe;
+    void rawProbe.finally(() => {
+      if (activeProbe === rawProbe) activeProbe = null;
+    });
+    inFlight = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<WorkerReadinessSnapshot>((resolve) => {
+        timer = setTimeout(() => {
+          logWarn("worker_readiness_probe_timeout", { timeoutMs });
+          resolve({
+            ready: false,
+            reasons: ["readiness_probe_timeout"],
+            missingQueues: [],
+          });
+        }, timeoutMs);
+        timer.unref();
+      });
+      try {
+        const snapshot = await Promise.race([rawProbe, timeoutPromise]);
         if (cacheTtlMs > 0) {
-          cached = { snapshot: failedSnapshot, expiresAt: Date.now() + cacheTtlMs };
+          cached = { snapshot, expiresAt: Date.now() + cacheTtlMs };
         }
-        return failedSnapshot;
+        return snapshot;
       } finally {
         clearTimeout(timer);
         inFlight = null;
@@ -1231,6 +1240,7 @@ export type RetentionResult = {
   readonly workItemsDeleted: number;
   readonly webhookEventsDeleted: number;
   readonly webhookDuplicatesDeleted: number;
+  readonly webhookReplaysDeleted: number;
   readonly agentEventsDeleted: number;
   readonly agentFeedbackDeleted: number;
   readonly askQuotaBucketsDeleted: number;
@@ -1264,9 +1274,10 @@ async function runBounded<T>(tasks: readonly (() => Promise<T>)[], concurrency: 
   return results;
 }
 
-async function deleteInBatches(pool: Pool, sql: string, values: unknown[]) {
+async function deleteInBatches(pool: Pool, sql: string, values: unknown[], signal?: AbortSignal) {
   let deleted = 0;
   for (;;) {
+    if (signal?.aborted) return deleted;
     const result = await pool.query(sql, values);
     const batch = result.rowCount ?? 0;
     deleted += batch;
@@ -1277,11 +1288,14 @@ async function deleteInBatches(pool: Pool, sql: string, values: unknown[]) {
 export async function runRetention(
   pool: Pool,
   cfg: Pick<Config, "retention" | "agentEvents">,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<RetentionResult> {
+  const signal = options?.signal;
   const [
     workItemsDeleted = 0,
     webhookEventsDeleted = 0,
     webhookDuplicatesDeleted = 0,
+    webhookReplaysDeleted = 0,
     agentEventsDeleted = 0,
     agentFeedbackDeleted = 0,
     askQuotaBucketsDeleted = 0,
@@ -1300,6 +1314,7 @@ export async function runRetention(
                  LIMIT $3::int
               )`,
           [TERMINAL_STATUSES, cfg.retention.agentWorkSeconds, RETENTION_DELETE_BATCH_SIZE],
+          signal,
         ),
       () =>
         deleteInBatches(
@@ -1311,6 +1326,7 @@ export async function runRetention(
                  LIMIT $2::int
               )`,
           [cfg.retention.webhookEventsSeconds, RETENTION_DELETE_BATCH_SIZE],
+          signal,
         ),
       () =>
         deleteInBatches(
@@ -1322,6 +1338,23 @@ export async function runRetention(
                  LIMIT $2::int
               )`,
           [cfg.retention.webhookEventsSeconds, RETENTION_DELETE_BATCH_SIZE],
+          signal,
+        ),
+      () =>
+        deleteInBatches(
+          pool,
+          `DELETE FROM webhook_event_replays
+              WHERE body_sha256 IN (
+                SELECT body_sha256 FROM webhook_event_replays
+                 WHERE accepted_at < now() - ($1::bigint * interval '1 second')
+                 ORDER BY accepted_at ASC
+                 LIMIT $2::int
+              )`,
+          [
+            Math.max(cfg.retention.webhookEventsSeconds, WEBHOOK_REPLAY_RETENTION_SECONDS),
+            RETENTION_DELETE_BATCH_SIZE,
+          ],
+          signal,
         ),
       async () => {
         if (cfg.agentEvents.retentionSeconds <= 0) return 0;
@@ -1334,6 +1367,7 @@ export async function runRetention(
                  LIMIT $2::int
               )`,
           [cfg.agentEvents.retentionSeconds, RETENTION_DELETE_BATCH_SIZE],
+          signal,
         );
       },
       async () => {
@@ -1347,6 +1381,7 @@ export async function runRetention(
                  LIMIT $2::int
               )`,
           [cfg.agentEvents.retentionSeconds, RETENTION_DELETE_BATCH_SIZE],
+          signal,
         );
       },
       () =>
@@ -1365,6 +1400,7 @@ export async function runRetention(
     workItemsDeleted,
     webhookEventsDeleted,
     webhookDuplicatesDeleted,
+    webhookReplaysDeleted,
     agentEventsDeleted,
     agentFeedbackDeleted,
     askQuotaBucketsDeleted,
@@ -1377,7 +1413,7 @@ let warnedAgentEventsRetentionDisabled = false;
 
 export async function ensureRetentionSchedule(
   boss: PgBoss,
-  cfg: Pick<Config, "retention" | "agentEvents">,
+  cfg: Pick<Config, "retention" | "agentEvents"> & { readonly queue?: Config["queue"] },
 ) {
   if (
     cfg.agentEvents.enabled &&
@@ -1387,7 +1423,22 @@ export async function ensureRetentionSchedule(
     warnedAgentEventsRetentionDisabled = true;
     logWarn("agent_events_retention_disabled");
   }
-  await boss.createQueue(RETENTION_QUEUE, { policy: "standard" });
+  const desired = cfg.queue != null ? queueDefaults({ queue: cfg.queue }) : null;
+  await boss.createQueue(RETENTION_QUEUE, {
+    ...desired,
+    policy: "standard",
+  });
+  if (
+    desired != null &&
+    typeof boss.getQueue === "function" &&
+    typeof boss.updateQueue === "function"
+  ) {
+    const current = await boss.getQueue(RETENTION_QUEUE);
+    if (current != null) {
+      const diff = queueOptionDiff(current, desired);
+      if (diff != null) await boss.updateQueue(RETENTION_QUEUE, diff);
+    }
+  }
   if (cfg.retention.enabled) {
     await boss.schedule(RETENTION_QUEUE, cfg.retention.cron);
   } else {

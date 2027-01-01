@@ -7,7 +7,8 @@ import type { Pool } from "pg";
 import { runMigrations } from "../../src/db/migrations.ts";
 import { createLeaseMutationBoundary } from "../../src/agentWork/leasedExecution.ts";
 import { getOperationIntent } from "../../src/agentWork/operationIntentRepository.ts";
-import { releasePrActorLease } from "../../src/agentWork/prActorLease.ts";
+import { acquirePrActorLease, releasePrActorLease } from "../../src/agentWork/prActorLease.ts";
+import { PostgresFindingLedgerV2 } from "../../src/review/findingLedger.ts";
 import { reviewDuplicateOperationKey } from "../../src/agentWork/publishOnce.ts";
 import { renderObjectionAnswerMarker } from "../../src/review/findingMarker.ts";
 import { withPrSurfaceMutationBoundary, type PrSurface } from "../../src/github/prSurface.ts";
@@ -406,8 +407,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         (
           await pool.query<{ count: string }>(
             `SELECT (SELECT count(*) FROM publish_records WHERE work_item_id = $1)
-                  + (SELECT count(*) FROM operation_intents WHERE work_item_id = $1)
-                  + (SELECT count(*) FROM review_run_artifacts WHERE work_item_id = $1) AS count`,
+                  + (SELECT count(*) FROM operation_intents WHERE work_item_id = $1) AS count`,
             [workItemId],
           )
         ).rows[0]?.count;
@@ -1765,6 +1765,189 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       expect(recovered.kind).toBe("published");
     } finally {
       await seeded.cleanup();
+    }
+  });
+
+  it("enforces lease fencing, cross-work-type epochs, summary/dismissal preservation, and RESTRICT receipts on PostgresFindingLedgerV2", async () => {
+    const owner = "ledger-v2-owner";
+    const repo = `ledger-v2-${randomUUID().slice(0, 8)}`;
+    const prNumber = 91;
+    const installationId = 777;
+    const repoId = 888_001;
+    const ledgerHeadSha = "a".repeat(40);
+    const resourceKey = `${owner}/${repo}#${prNumber}`;
+    const reviewId = randomUUID();
+    const verifyId = randomUUID();
+    const webhookEventId = randomUUID();
+    const ledger = new PostgresFindingLedgerV2(pool);
+    const scope = {
+      installationId,
+      repoId,
+      owner,
+      repo,
+      prNumber,
+    };
+
+    try {
+      await pool.query(
+        `INSERT INTO agent_work_items (
+           id, type, source, status, owner, repo, pr_number, installation_id, repo_id,
+           head_sha, review_lens, resource_key, payload
+         ) VALUES
+           ($1, 'review', 'slash', 'running', $3, $4, $5, $6, $7, $8, 'review', $9, '{}'::jsonb),
+           ($2, 'verification', 'slash', 'running', $3, $4, $5, $6, $7, $8, 'review', $9, '{}'::jsonb)`,
+        [
+          reviewId,
+          verifyId,
+          owner,
+          repo,
+          prNumber,
+          installationId,
+          repoId,
+          ledgerHeadSha,
+          resourceKey,
+        ],
+      );
+
+      const reviewLease = await acquirePrActorLease(pool, {
+        resourceKey,
+        workType: "review",
+        workItemId: reviewId,
+        holderId: "ledger-review-holder",
+        ttlSeconds: 300,
+      });
+      const verifyLease = await acquirePrActorLease(pool, {
+        resourceKey,
+        workType: "verification",
+        workItemId: verifyId,
+        holderId: "ledger-verify-holder",
+        ttlSeconds: 300,
+      });
+      if (!reviewLease.acquired || !verifyLease.acquired) {
+        throw new Error("expected active review and verification leases");
+      }
+
+      const findingId = "f_000000000000000000000000AA";
+      await ledger.upsertExtendedFindings(
+        scope,
+        [
+          {
+            id: findingId,
+            scope,
+            fingerprint: "fp-summary-1",
+            status: "open",
+            source: "summary",
+            path: "src/app.ts",
+            line: 10,
+            endLine: 12,
+            severity: "high",
+            title: "Missing null check",
+            headSha: ledgerHeadSha,
+            workItemId: reviewId,
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        { workItemId: reviewId, leaseEpoch: reviewLease.leaseEpoch },
+      );
+
+      const afterSummary = await ledger.listExtendedFindings(scope);
+      expect(afterSummary.find((row) => row.id === findingId)).toMatchObject({
+        status: "open",
+        source: "summary",
+      });
+
+      await ledger.recordMaintainerDismissal({
+        scope,
+        findingId,
+        actorLogin: "maintainer",
+        actorUserId: 9001,
+        reason: "accepted risk",
+        webhookEventId,
+      });
+
+      await ledger.upsertExtendedFindings(
+        scope,
+        [
+          {
+            id: findingId,
+            scope,
+            fingerprint: "fp-summary-1",
+            status: "open",
+            source: "thread",
+            path: "src/app.ts",
+            line: 10,
+            endLine: 12,
+            severity: "high",
+            title: "Missing null check",
+            commentId: 7777,
+            headSha: ledgerHeadSha,
+            workItemId: verifyId,
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        { workItemId: verifyId, leaseEpoch: verifyLease.leaseEpoch },
+      );
+
+      const afterReimport = await ledger.listExtendedFindings(scope);
+      expect(afterReimport.find((row) => row.id === findingId)).toMatchObject({
+        status: "dismissed",
+      });
+
+      await ledger.recordVerifiedReceipt({
+        scope,
+        findingId,
+        kind: "fixed",
+        actorLogin: "pr-agent[bot]",
+        actorUserId: 42,
+        headSha: ledgerHeadSha,
+        reason: "Fixed",
+        fence: { workItemId: reviewId, leaseEpoch: reviewLease.leaseEpoch },
+      });
+
+      await expect(
+        pool.query("DELETE FROM finding_ledger_v2 WHERE finding_id = $1", [findingId]),
+      ).rejects.toMatchObject({ code: "23503" });
+
+      await pool.query(
+        "UPDATE pr_actor_leases SET expires_at = now() - interval '5 seconds' WHERE work_item_id = $1",
+        [reviewId],
+      );
+      await expect(
+        ledger.upsertExtendedFindings(
+          scope,
+          [
+            {
+              id: "f_000000000000000000000000BB",
+              scope,
+              fingerprint: "fp-expired-1",
+              status: "open",
+              source: "thread",
+              path: "src/b.ts",
+              line: 1,
+              endLine: 1,
+              severity: "medium",
+              title: "Expired lease write must fail",
+              headSha: ledgerHeadSha,
+              workItemId: reviewId,
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+          { workItemId: reviewId, leaseEpoch: reviewLease.leaseEpoch },
+        ),
+      ).rejects.toMatchObject({ code: "agent_work.pr_actor_lease_lost" });
+    } finally {
+      await pool.query(
+        "DELETE FROM finding_ledger_receipts WHERE installation_id = $1 AND repo_id = $2",
+        [installationId, repoId],
+      );
+      await pool.query(
+        "DELETE FROM finding_ledger_v2 WHERE installation_id = $1 AND repo_id = $2",
+        [installationId, repoId],
+      );
+      await pool.query("DELETE FROM pr_actor_leases WHERE resource_key = $1", [resourceKey]);
+      await pool.query("DELETE FROM agent_work_items WHERE id = ANY($1::uuid[])", [
+        [reviewId, verifyId],
+      ]);
     }
   });
 });

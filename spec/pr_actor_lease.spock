@@ -131,14 +131,14 @@ impl State {
         }
     }
 
-    // renewPrActorLease. Matches epoch and work_item_id. Does not read expires_at.
+    // renewPrActorLease. Matches epoch, work_item_id, and live expires_at > now().
     action renew(self, w: Worker) -> State {
         require self.phase[w] == Held
         || self.phase[w] == Mutating
         || self.phase[w] == Armed
         || self.phase[w] == Sent;
         require self.row_owner(w);
-        require self.lease_expired;
+        require !self.lease_expired;
         Self {
             ..self,
             lease_expired: false,

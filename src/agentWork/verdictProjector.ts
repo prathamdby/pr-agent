@@ -337,12 +337,20 @@ export async function projectVerdictOutboxRow(params: {
     });
 
     if (outcome.kind === "applied") {
-      await store.markVerdictProjectionProjected(params.pool, {
+      const marked = await store.markVerdictProjectionProjected(params.pool, {
         workItemId: row.workItemId,
         projectionKind: row.projectionKind,
         payloadHash: row.payloadHash,
         fence: params.fence,
       });
+      if (!marked) {
+        logWarn("verdict_projection_mark_projected_missed", {
+          workItemId: row.workItemId,
+          projectionKind: row.projectionKind,
+          payloadHash: row.payloadHash,
+        });
+        return { kind: "superseded" };
+      }
       logInfo("verdict_projection_projected", {
         workItemId: row.workItemId,
         projectionKind: row.projectionKind,
@@ -355,6 +363,7 @@ export async function projectVerdictOutboxRow(params: {
       await store.markVerdictProjectionSuperseded(params.pool, {
         workItemId: row.workItemId,
         projectionKind: row.projectionKind,
+        payloadHash: row.payloadHash,
         fence: params.fence,
       });
       return { kind: "superseded" };
@@ -475,12 +484,20 @@ export async function projectVerdictOutboxRow(params: {
     throw error;
   }
 
-  await store.markVerdictProjectionProjected(params.pool, {
+  const marked = await store.markVerdictProjectionProjected(params.pool, {
     workItemId: row.workItemId,
     projectionKind: row.projectionKind,
     payloadHash: row.payloadHash,
     fence: params.fence,
   });
+  if (!marked) {
+    logWarn("verdict_projection_mark_projected_missed", {
+      workItemId: row.workItemId,
+      projectionKind: row.projectionKind,
+      payloadHash: row.payloadHash,
+    });
+    return { kind: "superseded" };
+  }
   logInfo("verdict_projection_projected", {
     workItemId: row.workItemId,
     projectionKind: row.projectionKind,
@@ -532,6 +549,7 @@ export async function recoverStrandedVerdictProjections(params: {
           await store.markVerdictProjectionSuperseded(params.pool, {
             workItemId: latestRow.workItemId,
             projectionKind: latestRow.projectionKind,
+            payloadHash: latestRow.payloadHash,
             fence: fenceForEpoch(null),
           });
           return null;
@@ -551,6 +569,7 @@ export async function recoverStrandedVerdictProjections(params: {
             await store.markVerdictProjectionSuperseded(params.pool, {
               workItemId: latestRow.workItemId,
               projectionKind: latestRow.projectionKind,
+              payloadHash: latestRow.payloadHash,
               fence: fenceForEpoch(null),
             });
             return null;

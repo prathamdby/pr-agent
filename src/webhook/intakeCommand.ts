@@ -78,16 +78,36 @@ function capabilityForCommand(command: string): ActorCapability {
   }
 }
 
+const SAME_REPO_ASSOCIATIONS: Readonly<Record<string, true>> = {
+  OWNER: true,
+  MEMBER: true,
+  COLLABORATOR: true,
+};
+
+function commentEventIsForkPr(
+  event: Extract<ParsedGithubEvent, { name: "issue_comment" | "pull_request_review_comment" }>,
+): boolean {
+  if (event.name === "pull_request_review_comment") {
+    const headRepo = event.data.pull_request.head?.repo;
+    const baseRepo = event.data.pull_request.base?.repo;
+    if (headRepo === null) return true;
+    if (headRepo?.id != null && baseRepo?.id != null) {
+      return headRepo.id !== baseRepo.id;
+    }
+  }
+  const assoc = event.data.comment.author_association?.trim().toUpperCase() ?? "";
+  return SAME_REPO_ASSOCIATIONS[assoc] !== true;
+}
+
 function actorScope(
   installationId: number,
   repository: {
-    readonly id?: number;
+    readonly id: number;
     readonly owner: { readonly login: string };
     readonly name: string;
   },
   prNumber: number,
-): TenantScope | undefined {
-  if (repository.id == null) return undefined;
+): TenantScope {
   return {
     installationId,
     repoId: repository.id,
@@ -138,27 +158,17 @@ function findingReplyVerification(
     return undefined;
   }
   const scope = actorScope(installation.id, repository, pr.number);
-  const permission = permissionForActor(
-    { ...auth, ...(scope !== undefined ? { scope } : {}) },
-    auth.commentPermission,
-    {
-      installationId: installation.id,
-      repoId: repository.id ?? 0,
-      owner: repository.owner.login,
-      repo: repository.name,
-      username: comment.user.login ?? "",
-      userId: comment.user.id,
-    },
-  );
+  const permission = permissionForActor({ ...auth, scope }, auth.commentPermission, {
+    installationId: installation.id,
+    repoId: repository.id,
+    owner: repository.owner.login,
+    repo: repository.name,
+    username: comment.user.login ?? "",
+    userId: comment.user.id,
+  });
   if (permission !== undefined) {
     const decision = evaluateActorAdmission({
-      scope: scope ?? {
-        installationId: installation.id,
-        repoId: repository.id ?? 0,
-        owner: repository.owner.login,
-        repo: repository.name,
-        prNumber: pr.number,
-      },
+      scope,
       actorLogin: comment.user.login ?? "",
       ...(comment.user.type != null ? { actorType: comment.user.type } : {}),
       permission,
@@ -179,7 +189,7 @@ function findingReplyVerification(
     owner: repository.owner.login,
     repo: repository.name,
     prNumber: pr.number,
-    ...(repository.id != null ? { repoId: repository.id } : {}),
+    repoId: repository.id,
     ...(repository.size != null ? { repositorySizeKb: repository.size } : {}),
     triggerKind: "thread_reply",
     targetThreadCommentId: comment.in_reply_to_id,
@@ -204,24 +214,20 @@ export function toIntakeCommand(
       readonly actorLogin?: string | null;
       readonly capability?: ActorCapability;
       readonly scope?: TenantScope;
+      readonly isForkPr?: boolean;
     },
   ) => {
     if (type?.toLowerCase() === "bot") return ignored(IGNORED_BOT_SLASH_COMMAND);
     if (bot == null) return { kind: "auth_required" } as const;
     if (id === bot.userId) return ignored(IGNORED_BOT_SLASH_COMMAND);
-    if (options?.permission !== undefined) {
+    if (options?.permission !== undefined && options.scope !== undefined) {
       const decision = evaluateActorAdmission({
-        scope: options.scope ?? {
-          installationId: 0,
-          repoId: 0,
-          owner: "",
-          repo: "",
-          prNumber: 0,
-        },
+        scope: options.scope,
         actorLogin: options.actorLogin ?? "",
         ...(type !== undefined ? { actorType: type } : {}),
         permission: options.permission,
         capability: options.capability ?? "review_trigger",
+        ...(options.isForkPr !== undefined ? { isForkPr: options.isForkPr } : {}),
       });
       return decision.allowed ? bot : ignored(IGNORED_UNAUTHORIZED_SLASH);
     }
@@ -244,7 +250,7 @@ export function toIntakeCommand(
           prNumber: pr.number,
           headSha: pr.head.sha,
           installationId: installation.id,
-          ...(repository.id != null ? { repoId: repository.id } : {}),
+          repoId: repository.id,
           repositorySizeKb: repository.size,
         },
         action,
@@ -269,23 +275,19 @@ export function toIntakeCommand(
       if (cfg.features.review !== "approval") return ignored(IGNORED_REVIEW_APPROVAL_NOT_ENABLED);
       const { review, repository, pull_request: pr, installation } = event.data;
       const scope = actorScope(installation.id, repository, pr.number);
-      const reviewPermission = permissionForActor(
-        { ...auth, ...(scope !== undefined ? { scope } : {}) },
-        auth.reviewPermission,
-        {
-          installationId: installation.id,
-          repoId: repository.id ?? 0,
-          owner: repository.owner.login,
-          repo: repository.name,
-          username: review.user.login ?? "",
-          userId: review.user.id,
-        },
-      );
+      const reviewPermission = permissionForActor({ ...auth, scope }, auth.reviewPermission, {
+        installationId: installation.id,
+        repoId: repository.id,
+        owner: repository.owner.login,
+        repo: repository.name,
+        username: review.user.login ?? "",
+        userId: review.user.id,
+      });
       const gate = authorize(review.user.id, review.author_association, review.user.type, {
         ...(reviewPermission !== undefined ? { permission: reviewPermission } : {}),
         actorLogin: review.user.login,
         capability: "review_trigger",
-        ...(scope !== undefined ? { scope } : {}),
+        scope,
       });
       if ("kind" in gate) return gate;
       return {
@@ -299,7 +301,7 @@ export function toIntakeCommand(
             prNumber: pr.number,
             headSha: pr.head.sha,
             installationId: installation.id,
-            ...(repository.id != null ? { repoId: repository.id } : {}),
+            repoId: repository.id,
             repositorySizeKb: repository.size,
           },
         },
@@ -314,23 +316,19 @@ export function toIntakeCommand(
         return ignored(IGNORED_UNAUTHORIZED_SLASH);
       }
       const scope = actorScope(installation.id, repository, pr.number);
-      const senderPermission = permissionForActor(
-        { ...auth, ...(scope !== undefined ? { scope } : {}) },
-        auth.senderPermission,
-        {
-          installationId: installation.id,
-          repoId: repository.id ?? 0,
-          owner: repository.owner.login,
-          repo: repository.name,
-          username: sender.login ?? "",
-          userId: sender.id,
-        },
-      );
+      const senderPermission = permissionForActor({ ...auth, scope }, auth.senderPermission, {
+        installationId: installation.id,
+        repoId: repository.id,
+        owner: repository.owner.login,
+        repo: repository.name,
+        username: sender.login ?? "",
+        userId: sender.id,
+      });
       const gate = authorize(sender.id, sender.author_association ?? null, sender.type, {
         ...(senderPermission !== undefined ? { permission: senderPermission } : {}),
         actorLogin: sender.login,
         capability: "verification_trigger",
-        ...(scope !== undefined ? { scope } : {}),
+        scope,
       });
       if ("kind" in gate) return gate;
       const rootCommentId = thread?.comments?.[0]?.id;
@@ -341,7 +339,7 @@ export function toIntakeCommand(
         owner: repository.owner.login,
         repo: repository.name,
         prNumber: pr.number,
-        ...(repository.id != null ? { repoId: repository.id } : {}),
+        repoId: repository.id,
         ...(repository.size != null ? { repositorySizeKb: repository.size } : {}),
         triggerKind: action === "resolved" ? "thread_resolved" : "thread_unresolved",
         ...(rootCommentId != null ? { targetThreadCommentId: rootCommentId } : {}),
@@ -360,23 +358,21 @@ export function toIntakeCommand(
       const prNumber =
         event.name === "issue_comment" ? event.data.issue.number : event.data.pull_request.number;
       const scope = actorScope(installation.id, repository, prNumber);
-      const commentPermission = permissionForActor(
-        { ...auth, ...(scope !== undefined ? { scope } : {}) },
-        auth.commentPermission,
-        {
-          installationId: installation.id,
-          repoId: repository.id ?? 0,
-          owner: repository.owner.login,
-          repo: repository.name,
-          username: comment.user.login ?? "",
-          userId: comment.user.id,
-        },
-      );
+      const isForkPr = commentEventIsForkPr(event);
+      const commentPermission = permissionForActor({ ...auth, scope }, auth.commentPermission, {
+        installationId: installation.id,
+        repoId: repository.id,
+        owner: repository.owner.login,
+        repo: repository.name,
+        username: comment.user.login ?? "",
+        userId: comment.user.id,
+      });
       const gate = authorize(comment.user.id, comment.author_association, comment.user.type, {
         ...(commentPermission !== undefined ? { permission: commentPermission } : {}),
         actorLogin: comment.user.login,
         capability: capabilityForCommand(command),
-        ...(scope !== undefined ? { scope } : {}),
+        scope,
+        isForkPr,
       });
       if ("kind" in gate) return gate;
       if (!slash && !commentMentionsBot(body, gate.login))
@@ -416,7 +412,7 @@ export function toIntakeCommand(
           installationId: installation.id,
           owner: repository.owner.login,
           repo: repository.name,
-          ...(repository.id != null ? { repoId: repository.id } : {}),
+          repoId: repository.id,
           repositorySizeKb: repository.size,
           ...fields,
           commenterId: comment.user.id,
@@ -525,11 +521,11 @@ async function resolveEventPermissions(
   event: ParsedGithubEvent,
 ): Promise<IntakeAuthorizationContext> {
   const evaluate = async (
-    scope: TenantScope | undefined,
+    scope: TenantScope,
     actor: { readonly login?: string | null; readonly type?: string },
     capability: ActorCapability,
-  ): Promise<RepoPermissionLevel | undefined> => {
-    if (scope === undefined) return undefined;
+    isForkPr?: boolean,
+  ): Promise<RepoPermissionLevel> => {
     if (actor.login == null || actor.login.trim().length === 0) return "none";
     try {
       const decision = await resolver.evaluate({
@@ -537,8 +533,9 @@ async function resolveEventPermissions(
         actorLogin: actor.login,
         ...(actor.type !== undefined ? { actorType: actor.type } : {}),
         capability,
+        ...(isForkPr !== undefined ? { isForkPr } : {}),
       });
-      return decision.permission;
+      return decision.allowed ? decision.permission : "none";
     } catch {
       return "none";
     }
@@ -582,6 +579,7 @@ async function resolveEventPermissions(
           actorScope(installation.id, repository, prNumber),
           comment.user,
           capability,
+          commentEventIsForkPr(event),
         ),
       };
     }

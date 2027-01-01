@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 import { gen, property, type PropertyOptions } from "@anomaly/tear/pbt";
 import { assertConforms, createSpockTrace } from "tear-spock";
 import {
+  approveAnyAwaiting,
   approveAwaiting,
   canPublishApprovalNotice,
   insertAwaitingApproval,
@@ -20,10 +21,9 @@ type ApprovalState = "NoneRow" | "Awaiting" | "Approved" | "Withdrawn";
 type PrState = "Open" | "Closed" | "Merged";
 
 type Step =
-  | { readonly op: "insert_awaiting"; readonly head: Head; readonly wfAdmits: boolean }
+  | { readonly op: "insert_awaiting"; readonly head: Head }
   | { readonly op: "move_awaiting_head"; readonly head: Head }
-  | { readonly op: "approve_workflow"; readonly head: Head }
-  | { readonly op: "approve_maintainer" }
+  | { readonly op: "approve_maintainer"; readonly head: Head }
   | { readonly op: "enqueue_direct" }
   | { readonly op: "slash_review" }
   | { readonly op: "publish_progress" }
@@ -37,17 +37,15 @@ const stepGen = gen.oneOf(
   gen.record({
     op: gen.constant("insert_awaiting" as const),
     head: gen.constantFrom("H1" as const, "H2" as const),
-    wfAdmits: gen.bool(),
   }),
   gen.record({
     op: gen.constant("move_awaiting_head" as const),
     head: gen.constantFrom("H1" as const, "H2" as const),
   }),
   gen.record({
-    op: gen.constant("approve_workflow" as const),
+    op: gen.constant("approve_maintainer" as const),
     head: gen.constantFrom("H1" as const, "H2" as const),
   }),
-  gen.constant({ op: "approve_maintainer" as const }),
   gen.constant({ op: "enqueue_direct" as const }),
   gen.constant({ op: "slash_review" as const }),
   gen.constant({ op: "publish_progress" as const }),
@@ -63,7 +61,6 @@ function createAdmissionDb() {
   let approvalRow: {
     headSha: Head;
     state: "awaiting" | "approved" | "withdrawn";
-    workflowStartAdmits: boolean;
   } | null = null;
   let hasReviewWorkItem = false;
   let hasProgressComment = false;
@@ -75,7 +72,6 @@ function createAdmissionDb() {
         approvalRow = {
           headSha: values?.[4] as Head,
           state: "awaiting",
-          workflowStartAdmits: Boolean(values?.[6]),
         };
         return { rows: [{ resource_key: values?.[0] }], rowCount: 1 };
       }
@@ -87,13 +83,12 @@ function createAdmissionDb() {
         return { rows: [], rowCount: 0 };
       }
       if (sql.includes("SET state = 'approved'")) {
-        const headSha = values?.[2] as Head | null;
-        const requireWf = sql.includes("AND workflow_start_admits");
+        const checksHead = sql.includes("AND head_sha = $3");
+        const headSha = checksHead ? (values?.[2] as Head | undefined) : undefined;
         if (
           approvalRow !== null &&
           approvalRow.state === "awaiting" &&
-          (headSha === null || approvalRow.headSha === headSha) &&
-          (!requireWf || approvalRow.workflowStartAdmits)
+          (!checksHead || approvalRow.headSha === headSha)
         ) {
           approvalRow.state = "approved";
           return {
@@ -145,7 +140,6 @@ function createAdmissionDb() {
       prState,
       approval: spockApproval(),
       awaitingHead: approvalRow?.headSha ?? null,
-      workflowStartAdmits: approvalRow?.workflowStartAdmits ?? false,
       hasReviewWorkItem,
       hasProgressComment,
     }),
@@ -178,12 +172,11 @@ export const reviewAdmissionTarget: FuzzTarget = {
           pr_state: st.prState,
           approval: st.approval,
           awaiting_head: st.awaitingHead,
-          workflow_start_admits: st.workflowStartAdmits,
           has_review_work_item: st.hasReviewWorkItem,
           has_progress_comment: st.hasProgressComment,
           awaiting_notice_published: awaitingNoticePublished,
           withdrawn_notice_published: withdrawnNoticePublished,
-          unauthorized_workflow_approve: false,
+          mismatched_head_approve: false,
         };
       };
 
@@ -198,15 +191,15 @@ export const reviewAdmissionTarget: FuzzTarget = {
               db.client,
               {
                 installationId: 1,
+                repoId: 100,
                 owner: "acme",
                 repo: "app",
                 prNumber: 1,
                 headSha: step.head,
               },
               "evt-1",
-              step.wfAdmits,
             );
-            if (inserted) trace.step(observe(), "insert_awaiting", [step.head, step.wfAdmits]);
+            if (inserted) trace.step(observe(), "insert_awaiting", [step.head]);
             break;
           }
           case "move_awaiting_head": {
@@ -215,25 +208,17 @@ export const reviewAdmissionTarget: FuzzTarget = {
             trace.step(observe(), "move_awaiting_head", [step.head]);
             break;
           }
-          case "approve_workflow": {
+          case "approve_maintainer": {
             const approved = await approveAwaiting(
               db.client,
               resourceKey,
-              "workflow_run",
+              "pull_request_review",
               step.head,
             );
             if (approved) {
-              assert.equal(st.workflowStartAdmits, true);
+              assert.equal(st.awaitingHead, step.head);
               db.setHasReviewWorkItem();
-              trace.step(observe(), "approve_by_workflow_run", [step.head]);
-            }
-            break;
-          }
-          case "approve_maintainer": {
-            const approved = await approveAwaiting(db.client, resourceKey, "pull_request_review");
-            if (approved) {
-              db.setHasReviewWorkItem();
-              trace.step(observe(), "approve_by_maintainer", []);
+              trace.step(observe(), "approve_by_maintainer", [step.head]);
             }
             break;
           }
@@ -246,7 +231,7 @@ export const reviewAdmissionTarget: FuzzTarget = {
           }
           case "slash_review": {
             if (st.prState === "Open" && !st.hasReviewWorkItem) {
-              await approveAwaiting(db.client, resourceKey, "slash");
+              await approveAnyAwaiting(db.client, resourceKey, "slash");
               db.setHasReviewWorkItem();
               trace.step(observe(), "slash_review", []);
             }

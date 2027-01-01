@@ -181,6 +181,8 @@ export function createDurableExecutionContext(
             ...options,
             ...(skipPolicySnapshot ? { baseSha: undefined } : {}),
             ...(resolvedBaseSha !== undefined ? { baseSha: resolvedBaseSha } : {}),
+            installationId: item.installationId,
+            ...(item.repoId != null ? { repoId: item.repoId } : {}),
             owner: item.owner,
             repo: item.repo,
             prNumber: item.prNumber,
@@ -467,6 +469,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
     return runtime.installationSurface.create({
       cfg: spec.cfg,
       installationId: workItemCore.installationId,
+      ...(workItemCore.repoId != null ? { repoId: workItemCore.repoId } : {}),
       owner: workItemCore.owner,
       repo: workItemCore.repo,
       prNumber: workItemCore.prNumber,
@@ -847,6 +850,7 @@ export async function runDurableWorkItem<T extends WorkType>(spec: DurableJobSpe
       const prSurface = await runtime.installationSurface.create({
         cfg: spec.cfg,
         installationId: item.installationId,
+        ...(item.repoId != null ? { repoId: item.repoId } : {}),
         owner: item.owner,
         repo: item.repo,
         prNumber: item.prNumber,

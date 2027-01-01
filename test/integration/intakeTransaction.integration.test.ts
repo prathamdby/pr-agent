@@ -924,7 +924,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       JSON.stringify({
         action: "opened",
         installation: { id: ref.installationId },
-        repository: { owner: { login: ref.owner }, name: ref.repo },
+        repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
         pull_request: { number: ref.prNumber, head: { sha: ref.headSha } },
       }),
     );
@@ -997,7 +997,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         JSON.stringify({
           action: "submitted",
           installation: { id: ref.installationId },
-          repository: { owner: { login: ref.owner }, name: ref.repo },
+          repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
           pull_request: { number: ref.prNumber, head: { sha: ref.headSha } },
           review: {
             id: 99,
@@ -1052,7 +1052,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         const delivery = `${OWNER}-approval-${randomUUID()}`;
         const common = {
           installation: { id: ref.installationId },
-          repository: { owner: { login: ref.owner }, name: ref.repo },
+          repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
         };
         const payload =
           name === "status"
@@ -3712,7 +3712,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
           JSON.stringify({
             action,
             installation: { id: ref.installationId },
-            repository: { owner: { login: ref.owner }, name: ref.repo },
+            repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
             workflow_run: {
               id: 55,
               event,
@@ -4224,11 +4224,11 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       cfg,
     );
     const key = prResourceKey(ref.owner, ref.repo, ref.prNumber);
-    const waiting = await pool.query<{ head_sha: string; workflow_start_admits: boolean }>(
-      `SELECT head_sha, workflow_start_admits FROM pr_review_approvals WHERE resource_key = $1`,
+    const waiting = await pool.query<{ head_sha: string }>(
+      `SELECT head_sha FROM pr_review_approvals WHERE resource_key = $1`,
       [key],
     );
-    expect(waiting.rows).toEqual([{ head_sha: pushed.headSha, workflow_start_admits: false }]);
+    expect(waiting.rows).toEqual([{ head_sha: pushed.headSha }]);
     const blocked = await pool.query(
       `SELECT id FROM agent_work_items WHERE resource_key = $1 AND type = 'review'`,
       [key],
@@ -4771,7 +4771,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     expect(await processingDecision(openDelivery)).toBe("review_awaiting_approval");
     expect(await approvalRow(ref)).toMatchObject({
       state: "awaiting",
-      workflow_start_admits: false,
       approved_by: null,
     });
     await expect(reviewJobsFor(ref)).resolves.toHaveLength(0);
@@ -4797,7 +4796,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     );
     expect(await approvalRow(ref)).toMatchObject({
       state: "awaiting",
-      workflow_start_admits: false,
     });
     expect(new Date((await approvalRow(ref)).updated_at).getTime()).toBe(
       new Date(before.updated_at).getTime(),
@@ -4933,7 +4931,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       expect(await processingDecision(openDelivery)).toBe("review_awaiting_approval");
       expect(await approvalRow(ref)).toMatchObject({
         state: "awaiting",
-        workflow_start_admits: false,
         approved_by: null,
       });
       await expect(reviewJobsFor(ref)).resolves.toHaveLength(0);
@@ -4952,7 +4949,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       );
       expect(await approvalRow(ref)).toMatchObject({
         state: "awaiting",
-        workflow_start_admits: false,
       });
       expect(new Date((await approvalRow(ref)).updated_at).getTime()).toBe(
         new Date(before.updated_at).getTime(),
@@ -4990,7 +4986,6 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     expect(await approvalRow(held)).toMatchObject({
       state: "awaiting",
       approved_by: null,
-      workflow_start_admits: false,
     });
     expect(new Date((await approvalRow(held)).updated_at).getTime()).toBe(
       new Date(before.updated_at).getTime(),
@@ -4998,18 +4993,17 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     expect(await approvalRow(admitted)).toMatchObject({
       state: "awaiting",
       approved_by: null,
-      workflow_start_admits: false,
     });
     await expect(reviewJobsFor(held)).resolves.toHaveLength(0);
     await expect(reviewJobsFor(admitted)).resolves.toHaveLength(0);
   });
 
-  it("a pre-upgrade awaiting row is not admitted by a workflow start", async () => {
+  it("an awaiting row is never admitted by a workflow start", async () => {
     const ref = makePrRef("pre-upgrade");
     const cfg = approvalCfg();
     await pool.query(
-      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state, workflow_start_admits)
-       VALUES ($1, $2, $3, $4, $5, 'awaiting', true)`,
+      `INSERT INTO pr_review_approvals (resource_key, owner, repo, pr_number, head_sha, state)
+       VALUES ($1, $2, $3, $4, $5, 'awaiting')`,
       [
         prResourceKey(ref.owner, ref.repo, ref.prNumber),
         ref.owner,
@@ -5018,7 +5012,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         ref.headSha,
       ],
     );
-    expect(await approvalRow(ref)).toMatchObject({ workflow_start_admits: true });
+    expect(await approvalRow(ref)).toMatchObject({ state: "awaiting" });
     const workflowDelivery = deliveryId();
     expect(
       (await postSigned(cfg, "workflow_run", workflowDelivery, workflowStart(ref))).response,
@@ -5083,7 +5077,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
         await postSigned(cfg, "pull_request", deliveryId(), {
           action: "reopened",
           installation: { id: ref.installationId },
-          repository: { owner: { login: ref.owner }, name: ref.repo },
+          repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
           pull_request: {
             number: ref.prNumber,
             author_association: "CONTRIBUTOR",
@@ -5152,7 +5146,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     return {
       action: "opened" as const,
       installation: { id: ref.installationId },
-      repository: { owner: { login: ref.owner }, name: ref.repo, size: 1 },
+      repository: { id: 100, owner: { login: ref.owner }, name: ref.repo, size: 1 },
       pull_request: {
         number: ref.prNumber,
         author_association: association,
@@ -5166,7 +5160,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     return {
       action: "in_progress" as const,
       installation: { id: ref.installationId },
-      repository: { owner: { login: ref.owner }, name: ref.repo },
+      repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
       workflow_run: {
         id: runId,
         event: "pull_request",
@@ -5182,7 +5176,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     return {
       action: "submitted" as const,
       installation: { id: ref.installationId },
-      repository: { owner: { login: ref.owner }, name: ref.repo },
+      repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
       pull_request: { number: ref.prNumber, head: { sha: ref.headSha } },
       review: {
         id: reviewId,
@@ -5197,7 +5191,7 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
     return {
       action: "created" as const,
       installation: { id: ref.installationId },
-      repository: { owner: { login: ref.owner }, name: ref.repo },
+      repository: { id: 100, owner: { login: ref.owner }, name: ref.repo },
       issue: { number: ref.prNumber, pull_request: {} },
       comment: {
         id: 100,
@@ -5221,10 +5215,9 @@ describe.skipIf(!hasDatabase)("intake transaction (integration)", () => {
       state: string;
       approved_by: string | null;
       head_sha: string;
-      workflow_start_admits: boolean;
       updated_at: Date;
     }>(
-      `SELECT state, approved_by, head_sha, workflow_start_admits, updated_at
+      `SELECT state, approved_by, head_sha, updated_at
        FROM pr_review_approvals WHERE resource_key = $1`,
       [prResourceKey(ref.owner, ref.repo, ref.prNumber)],
     );

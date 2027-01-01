@@ -114,7 +114,13 @@ describe("actor admission policy", () => {
           code: "insufficient_permission",
         });
       }
-      expect(evaluate(policy, permission, "ask_trigger")).toMatchObject({ allowed: true });
+      expect(evaluate(policy, permission, "ask_trigger", { isForkPr: false })).toMatchObject({
+        allowed: true,
+      });
+      expect(evaluate(policy, permission, "ask_trigger")).toMatchObject({
+        allowed: false,
+        code: "untrusted_fork",
+      });
       expect(evaluate(policy, permission, "ask_trigger", { isForkPr: true })).toMatchObject({
         allowed: false,
         code: "untrusted_fork",
@@ -122,14 +128,20 @@ describe("actor admission policy", () => {
     },
   );
 
-  it("allows triage only for metered trusted asks", () => {
+  it("allows triage only for metered non-fork asks and fails closed when fork status is unknown", () => {
     for (const capability of MUTATING_CAPABILITIES) {
       expect(evaluate(policy, "triage", capability)).toMatchObject({
         allowed: false,
         code: "insufficient_permission",
       });
     }
-    expect(evaluate(policy, "triage", "ask_trigger")).toMatchObject({ allowed: true });
+    expect(evaluate(policy, "triage", "ask_trigger", { isForkPr: false })).toMatchObject({
+      allowed: true,
+    });
+    expect(evaluate(policy, "triage", "ask_trigger")).toMatchObject({
+      allowed: false,
+      code: "untrusted_fork",
+    });
     expect(evaluate(policy, "triage", "ask_trigger", { isForkPr: true })).toMatchObject({
       allowed: false,
       code: "untrusted_fork",

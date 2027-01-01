@@ -59,26 +59,55 @@ class FakeQuotaClient {
     if (text.includes("INSERT INTO ask_quota_buckets")) {
       const scope = String(values[0]);
       const scopeKey = String(values[1]);
+      const windowSeconds = Number(values[3] ?? 86_400);
       const key = `${scope}:${scopeKey}`;
-      if (!this.buckets.has(key)) {
-        this.buckets.set(key, {
+      const now = new Date();
+      let bucket = this.buckets.get(key);
+      if (!bucket) {
+        bucket = {
           scope,
           scope_key: scopeKey,
           token_balance: Number(values[2]),
-          last_refill_at: new Date(),
+          last_refill_at: now,
           outstanding_count: 0,
           provider_tokens_used: 0,
           provider_tokens_reserved: 0,
-          provider_window_started_at: new Date(),
-        });
+          provider_window_started_at: now,
+        };
+        this.buckets.set(key, bucket);
       }
-      return { rows: [], rowCount: 1 };
+      const nowMs = now.getTime();
+      return {
+        rows: [
+          {
+            token_balance: bucket.token_balance,
+            outstanding_count: bucket.outstanding_count,
+            provider_tokens_used: bucket.provider_tokens_used,
+            provider_tokens_reserved: bucket.provider_tokens_reserved,
+            db_now_ms: nowMs,
+            last_refill_ms: bucket.last_refill_at.getTime(),
+            window_expired:
+              nowMs - bucket.provider_window_started_at.getTime() >= windowSeconds * 1000,
+          },
+        ],
+        rowCount: 1,
+      };
     }
 
     if (text.includes("FROM ask_quota_buckets") && text.includes("FOR UPDATE")) {
       if (text.includes("scope = 'installation'")) {
         const bucket = this.buckets.get(`installation:${keyPart(values[0])}`);
-        return { rows: bucket ? [bucket] : [], rowCount: bucket ? 1 : 0 };
+        return {
+          rows: bucket
+            ? [
+                {
+                  ...bucket,
+                  bucket_window_text: bucket.provider_window_started_at.toISOString(),
+                },
+              ]
+            : [],
+          rowCount: bucket ? 1 : 0,
+        };
       }
       const bucket = this.buckets.get(`${keyPart(values[0])}:${keyPart(values[1])}`);
       return { rows: bucket ? [bucket] : [], rowCount: bucket ? 1 : 0 };
@@ -111,12 +140,14 @@ class FakeQuotaClient {
         return { rows: [], rowCount: 1 };
       }
 
-      if (text.includes("provider_tokens_used = $4")) {
+      if (text.includes("last_refill_at = clock_timestamp()")) {
         const bucket = this.buckets.get(`${keyPart(values[0])}:${keyPart(values[1])}`);
         if (!bucket) return { rows: [], rowCount: 0 };
         bucket.token_balance = Number(values[2]);
-        bucket.provider_tokens_used = Number(values[3]);
-        bucket.provider_window_started_at = values[4] as Date;
+        if (values[3] === true) {
+          bucket.provider_tokens_used = 0;
+          bucket.provider_window_started_at = new Date();
+        }
         bucket.last_refill_at = new Date();
         return { rows: [], rowCount: 1 };
       }
@@ -182,7 +213,8 @@ class FakeQuotaClient {
                 provider_usage_known: reservation.provider_usage_known,
                 released_at: reservation.released_at,
                 unknown_usage_charged: reservation.unknown_usage_charged,
-                unknown_usage_window_started_at: reservation.unknown_usage_window_started_at,
+                unknown_usage_window_text:
+                  reservation.unknown_usage_window_started_at?.toISOString() ?? null,
               },
             ]
           : [],

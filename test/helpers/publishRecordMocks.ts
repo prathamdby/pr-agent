@@ -21,9 +21,8 @@ export function createOwnVerdictCloseMock() {
       checkApplied: false,
       statusApplied: false,
     })),
-    withOwnVerdictClose: vi.fn(
-      async (client: unknown, _params: unknown, apply: (client: unknown) => unknown) =>
-        apply(client),
+    withOwnVerdictClose: vi.fn(async (_pool: unknown, _params: unknown, apply: () => unknown) =>
+      apply(),
     ),
     claimOwnVerdict: vi.fn(async (_client: unknown, params: { selected: unknown }) => {
       selected = params.selected;

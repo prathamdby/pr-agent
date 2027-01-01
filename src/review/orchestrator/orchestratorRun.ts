@@ -183,6 +183,7 @@ export type OrchestratedReviewRunParams = ReviewRunParams & {
 type ProgressTickBase = {
   readonly pool: Pool;
   readonly workItemId: string;
+  readonly leaseEpoch?: number | null;
   readonly resourceKey: string;
   readonly owner: string;
   readonly repo: string;
@@ -211,6 +212,7 @@ export type TickProgressCommentArgs = ProgressTickBase &
 export type WriteCancelledProgressCommentArgs = {
   readonly pool: Pool;
   readonly workItemId: string;
+  readonly leaseEpoch?: number | null;
   readonly resourceKey: string;
   readonly owner: string;
   readonly repo: string;
@@ -237,6 +239,7 @@ export async function tickProgressComment(args: TickProgressCommentArgs) {
         pool: args.pool,
         resourceKey: args.resourceKey,
         workItemId: args.workItemId,
+        ...(args.leaseEpoch !== undefined ? { leaseEpoch: args.leaseEpoch } : {}),
       },
     });
     const write = {
@@ -256,16 +259,18 @@ export async function tickProgressComment(args: TickProgressCommentArgs) {
     };
     if (args.progressRevision === 7) await summary.conclude(write);
     else await summary.tick({ ...write, progressRevision: args.progressRevision });
-    await requestHeadCiProjection(
-      args.boss,
-      {
-        installationId: args.installationId ?? 0,
-        owner: args.owner,
-        repo: args.repo,
-        headSha: args.headSha,
-      },
-      { kind: "when_due", pool: args.pool, renderedVersion: rendered.version },
-    );
+    if (args.installationId != null && args.installationId > 0) {
+      await requestHeadCiProjection(
+        args.boss,
+        {
+          installationId: args.installationId,
+          owner: args.owner,
+          repo: args.repo,
+          headSha: args.headSha,
+        },
+        { kind: "when_due", pool: args.pool, renderedVersion: rendered.version },
+      );
+    }
   } catch (error) {
     logWarn("review_progress_tick_failed", {
       mode: args.mode,
@@ -347,6 +352,7 @@ export async function writeCancelledProgressComment(args: WriteCancelledProgress
         pool: args.pool,
         resourceKey: args.resourceKey,
         workItemId: args.workItemId,
+        ...(args.leaseEpoch !== undefined ? { leaseEpoch: args.leaseEpoch } : {}),
       },
     }).conclude({
       body: renderReviewCancelledNotice({

@@ -2,6 +2,7 @@ import * as v from "valibot";
 import { AppError, errorMessage, isAppError } from "../errors/appError.ts";
 import { fencedWrite, UNLEASED_WORK_TYPES, unleasedFence, type WriteFence } from "./writeFence.ts";
 import type { Pool, PoolClient } from "pg";
+import { parsePgOptionalPositiveBigint, parsePgPositiveBigint } from "../db/decode.ts";
 import { inTransaction, queryOne } from "../db/postgres.ts";
 import { logWarn } from "../evlog.ts";
 import { sanitizeLogMessage } from "../security/redact.ts";
@@ -42,7 +43,8 @@ type AgentWorkRow = {
   owner: string;
   repo: string;
   pr_number: number;
-  installation_id: string;
+  installation_id: string | number;
+  repo_id?: string | number | null;
   head_sha: string;
   review_lens: AnyReviewLens | "description" | "ask" | "verification" | null;
   resource_key: string;
@@ -52,6 +54,7 @@ type AgentWorkRow = {
 };
 
 function workItemRowBase(row: Omit<AgentWorkRow, "payload" | "type" | "source" | "review_lens">) {
+  const repoId = parsePgOptionalPositiveBigint(row.repo_id, "repo_id");
   return {
     id: row.id,
     webhookEventId: row.webhook_event_id,
@@ -59,7 +62,8 @@ function workItemRowBase(row: Omit<AgentWorkRow, "payload" | "type" | "source" |
     owner: row.owner,
     repo: row.repo,
     prNumber: row.pr_number,
-    installationId: Number(row.installation_id),
+    installationId: parsePgPositiveBigint(row.installation_id, "installation_id"),
+    ...(repoId != null ? { repoId } : {}),
     headSha: row.head_sha,
     resourceKey: row.resource_key,
     attemptCount: row.attempt_count,
@@ -138,7 +142,7 @@ export async function getWorkItem(
 ): Promise<AgentWorkItem | null> {
   const row = await queryOne<AgentWorkRow>(
     client,
-    `SELECT id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, head_sha,
+    `SELECT id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, repo_id, head_sha,
 		        review_lens, resource_key, attempt_count, payload, cancel_requested_at
 		   FROM agent_work_items
 		  WHERE id = $1`,
@@ -150,7 +154,7 @@ export async function getWorkItem(
 export async function getWorkItemCore(pool: Pool, id: string): Promise<AgentWorkItemCore | null> {
   const row = await queryOne<Omit<AgentWorkRow, "payload">>(
     pool,
-    `SELECT id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, head_sha,
+    `SELECT id, webhook_event_id, type, source, status, owner, repo, pr_number, installation_id, repo_id, head_sha,
 		        review_lens, resource_key, attempt_count, cancel_requested_at
 		   FROM agent_work_items
 		  WHERE id = $1`,
@@ -501,20 +505,18 @@ async function markOrphanedWorkFailed(
       queryState.protected = true;
       const unleased = (UNLEASED_WORK_TYPES as readonly string[]).includes(target.type);
       if (!unleased) {
-        const leaseSql = `SELECT 1 FROM pr_actor_leases
-          WHERE resource_key = $1 AND work_type = $2 FOR UPDATE NOWAIT`;
-        const lease = await client.query(leaseSql, [target.resource_key, target.type]);
-        if (lease.rows.length === 0) {
-          await client.query("LOCK TABLE pr_actor_leases IN SHARE MODE NOWAIT");
-          await client.query(leaseSql, [target.resource_key, target.type]);
-        }
+        await client.query(
+          `SELECT 1 FROM pr_actor_leases
+            WHERE resource_key = $1 AND work_type = $2 FOR UPDATE SKIP LOCKED`,
+          [target.resource_key, target.type],
+        );
       }
-      await client.query("LOCK TABLE pgboss.job IN SHARE MODE NOWAIT");
-      await client.query("LOCK TABLE agent_work_items IN ROW EXCLUSIVE MODE NOWAIT");
       const locked = await client.query(
         `SELECT id FROM agent_work_items
-          WHERE id = $1 AND resource_key = $2 AND type = $3 FOR UPDATE NOWAIT`,
-        [id, target.resource_key, target.type],
+          WHERE id = $1 AND resource_key = $2 AND type = $3
+            AND status = $4 AND cancel_requested_at IS NULL
+          FOR UPDATE SKIP LOCKED`,
+        [id, target.resource_key, target.type, status],
       );
       if (locked.rows.length === 0) {
         queryState.protected = false;
@@ -529,6 +531,19 @@ async function markOrphanedWorkFailed(
         where: (bind) => where(bind, target.type),
         fence: unleasedFence(),
       });
+      if (result.rowCount > 0 && !unleased) {
+        await client.query(
+          `UPDATE pr_actor_leases
+              SET work_item_id = NULL,
+                  holder_id = NULL,
+                  expires_at = now()
+            WHERE resource_key = $1
+              AND work_type = $2
+              AND work_item_id = $3
+              AND expires_at <= now()`,
+          [target.resource_key, target.type, id],
+        );
+      }
       queryState.protected = false;
       return result.rowCount > 0;
     });
@@ -932,9 +947,7 @@ export async function transition<K extends TransitionColumn = never>(
   if (spec.unlessCancelRequested) predicates.push("w.cancel_requested_at IS NULL");
   const extra = [
     spec.where?.(bind),
-    spec.fence.kind === "lease" && spec.executionEpoch === undefined
-      ? leaseFenceSql("w.id", bind(spec.fence.epoch))
-      : undefined,
+    spec.fence.kind === "lease" ? leaseFenceSql("w.id", bind(spec.fence.epoch)) : undefined,
   ].filter((fragment) => fragment !== undefined);
 
   const returning = (spec.returning ?? []).map((column) =>

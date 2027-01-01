@@ -3,6 +3,7 @@ import {
   resolveInstallationPolicy,
 } from "../installationSurface.ts";
 import { unfencedSurface } from "../writeFence.ts";
+import { operationIntentMarker } from "../publishOnce.ts";
 import {
   type Config,
   DEFERRED_HEAD_SHA,
@@ -10,10 +11,9 @@ import {
   GITHUB_REACTION_PLUS_ONE,
   type GithubReactionContent,
 } from "../../settings/index.ts";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type { PgBoss } from "pg-boss";
 import { logWarn } from "../../evlog.ts";
-import { REVIEW_SUMMARY_SENTINEL } from "../../review/reviewSchema.ts";
 import { createReviewSummaryComment } from "../../review/publish/reviewPublish.ts";
 import { getProgressCommentOwner } from "../publishRecordRepository.ts";
 import {
@@ -23,7 +23,6 @@ import {
 } from "../workItemStateRepository.ts";
 import { closeReviewVerdictsForWorkItems, reviewVerdict } from "../reviewVerdict.ts";
 import { loadRenderableHeadCi, requestHeadCiProjection } from "../prHeadCiState.ts";
-import { parseProgressRevisionState } from "../../review/run/reviewRender.ts";
 import {
   renderReviewCancelledNotice,
   renderReviewAwaitingApprovalNotice,
@@ -36,15 +35,19 @@ import { errorMessage } from "../../errors/appError.ts";
 import type { ReviewCapabilityPolicy } from "../../github/installationCapabilities.ts";
 
 export async function canAckPublishProgress(
-  pool: Pool,
+  pool: Pool | PoolClient,
   params: {
     readonly workItemId: string;
     readonly resourceKey: string;
     readonly reviewLens: ReviewMode;
   },
 ): Promise<boolean> {
-  const workItem = await getWorkItemCore(pool, params.workItemId);
-  if (workItem == null || !(ACTIVE_WORK_STATUSES as readonly string[]).includes(workItem.status)) {
+  const workItem = await getWorkItemCore(pool as Pool, params.workItemId);
+  if (
+    workItem == null ||
+    workItem.cancelRequestedAt != null ||
+    !(ACTIVE_WORK_STATUSES as readonly string[]).includes(workItem.status)
+  ) {
     return false;
   }
   const owner = await getProgressCommentOwner(pool, params.resourceKey, params.reviewLens);
@@ -110,16 +113,31 @@ async function publishAckProgress(
     progressRevision: 0,
     progressWorkItemId: data.workItemId,
   });
-  await createReviewSummaryComment({
+  const progressWorkItemId = data.workItemId;
+  const progressLens = data.progress.lens;
+  const progressResult = await createReviewSummaryComment({
     prSurface,
-    reviewLens: data.progress.lens,
-    coordination: { pool, resourceKey, workItemId: data.workItemId },
+    reviewLens: progressLens,
+    coordination: { pool, resourceKey, workItemId: progressWorkItemId },
   }).tick({
     body,
     progressRevision: 0,
     ciHeadSha: headSha,
     ciVersion: rendered.version,
+    ...(progressWorkItemId != null
+      ? {
+          shouldPublish: (client) =>
+            canAckPublishProgress(client, {
+              workItemId: progressWorkItemId,
+              resourceKey,
+              reviewLens: progressLens,
+            }),
+        }
+      : {}),
   });
+  if (progressResult.skipped && progressWorkItemId != null) {
+    return;
+  }
   await Promise.all([
     requestHeadCiProjection(
       boss,
@@ -153,32 +171,19 @@ async function publishCancelProgress(
 ) {
   const commentsAvailable =
     (prSurface.capabilities?.access("commentsWrite") ?? "available") === "available";
-  const existing = commentsAvailable
-    ? await prSurface.findProgressComment(REVIEW_SUMMARY_SENTINEL)
-    : null;
-  const rev = existing?.body != null ? parseProgressRevisionState(existing.body) : null;
-  const ownedComment =
-    existing != null &&
-    (rev?.workItemId == null || rev.workItemId === data.cancelProgress.workItemId)
-      ? existing
-      : null;
   const body = renderReviewCancelledNotice({
     attribution: data.cancelProgress.attribution,
-    progressRevision: ownedComment != null ? (rev?.revision ?? 0) : 0,
+    progressRevision: 7,
     progressWorkItemId: data.cancelProgress.workItemId,
   });
 
   if (commentsAvailable) {
     try {
-      if (ownedComment != null) {
-        await prSurface.editComment(ownedComment.id, body);
-      } else {
-        await createReviewSummaryComment({
-          prSurface,
-          reviewLens: "review",
-          coordination: { pool, resourceKey, workItemId: data.cancelProgress.workItemId },
-        }).tick({ body, progressRevision: 0 });
-      }
+      await createReviewSummaryComment({
+        prSurface,
+        reviewLens: "review",
+        coordination: { pool, resourceKey, workItemId: data.cancelProgress.workItemId },
+      }).conclude({ body });
     } catch (error) {
       logWarn("ack_cancel_comment_failed", {
         workItemId: data.cancelProgress.workItemId,
@@ -298,7 +303,19 @@ export async function executeAckJob(cfg: Config, pool: Pool, data: AckJobData, b
     data.reply &&
     (prSurface.capabilities?.access("commentsWrite") ?? "available") === "available"
   ) {
-    await prSurface.replyAt(data.reply.target, data.reply.body);
+    const reply = data.reply;
+    if (reply.target.kind === "prConversation" && data.webhookEventId != null) {
+      const marker = operationIntentMarker(
+        `ack:reply:${data.webhookEventId}`,
+        data.workItemId ?? data.webhookEventId,
+      );
+      const existing = await prSurface.findProgressComment(marker);
+      if (existing == null) {
+        await prSurface.replyAt(reply.target, `${reply.body}\n\n${marker}`);
+      }
+    } else {
+      await prSurface.replyAt(reply.target, reply.body);
+    }
   }
 
   if (data.reply && data.workItemId == null) {
