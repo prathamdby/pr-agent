@@ -40,8 +40,14 @@ export async function claimSummaryCommentCreation(
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
         tx.query(
-          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
-     SELECT $1, $2, $3, $4, 'summary_comment_claim', 'completed', $5, '{}'::jsonb
+          `INSERT INTO publish_records (
+             id, work_item_id, resource_key, review_lens, step, status,
+             lease_epoch, detail, installation_id, repo_id
+           )
+     SELECT $1, $2, $3, $4, 'summary_comment_claim', 'completed', $5, '{}'::jsonb,
+            awi.installation_id, awi.repo_id
+       FROM (SELECT 1) AS _seed
+       LEFT JOIN agent_work_items AS awi ON awi.id = $2
       WHERE $5::bigint IS NULL OR EXISTS (
         SELECT 1 FROM pr_actor_leases
          WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
@@ -240,33 +246,78 @@ export async function getLatestReviewVerdictState(
   if (typeof pool.query !== "function") {
     return { checkRunIdForHead: null, outcome: "none" };
   }
-  const [checkForHead, headCheck, headSummary] = await Promise.all([
-    getLatestReviewCheckRunGithubIdForHead(pool, resourceKey, headSha),
-    queryOne<ReviewCheckRecordRow>(
-      pool,
-      `SELECT work_item_id, detail, detail->>'headSha' AS head_sha
-		     FROM publish_records
-		    WHERE resource_key = $1
-		      AND step = 'check_run'
-		      AND detail->>'headSha' = $2
-		    ORDER BY updated_at DESC, id DESC
-		    LIMIT 1`,
-      [resourceKey, headSha],
-    ),
-    queryOne<ReviewSummaryRecordRow>(
-      pool,
-      `SELECT pr.work_item_id, pr.status, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
-		     FROM publish_records pr
-		     LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
-		    WHERE pr.resource_key = $1
-		      AND pr.step IN ('summary_comment', 'summary')
-		      AND pr.review_lens != 'verification'
-		      AND COALESCE(pr.detail->>'headSha', awi.head_sha) = $2
-		    ORDER BY pr.updated_at DESC, pr.id DESC
-		    LIMIT 1`,
-      [resourceKey, headSha],
-    ),
-  ]);
+  const row = await queryOne<{
+    check_github_id: string | null;
+    check_work_item_id: string | null;
+    check_detail: Record<string, unknown> | null;
+    check_head_sha: string | null;
+    summary_work_item_id: string | null;
+    summary_status: string | null;
+    summary_detail: Record<string, unknown> | null;
+    summary_head_sha: string | null;
+  }>(
+    pool,
+    `WITH latest_check_id AS (
+       SELECT github_id
+         FROM publish_records
+        WHERE resource_key = $1
+          AND step = 'check_run'
+          AND github_id IS NOT NULL
+          AND detail->>'headSha' = $2
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 1
+     ),
+     latest_check AS (
+       SELECT work_item_id, detail, detail->>'headSha' AS head_sha
+         FROM publish_records
+        WHERE resource_key = $1
+          AND step = 'check_run'
+          AND detail->>'headSha' = $2
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 1
+     ),
+     latest_summary AS (
+       SELECT pr.work_item_id, pr.status, pr.detail, COALESCE(pr.detail->>'headSha', awi.head_sha) AS head_sha
+         FROM publish_records pr
+         LEFT JOIN agent_work_items awi ON awi.id = pr.work_item_id
+        WHERE pr.resource_key = $1
+          AND pr.step = 'summary_comment'
+          AND pr.review_lens <> 'verification'
+          AND COALESCE(pr.detail->>'headSha', awi.head_sha) = $2
+        ORDER BY pr.updated_at DESC, pr.id DESC
+        LIMIT 1
+     )
+     SELECT (SELECT github_id FROM latest_check_id) AS check_github_id,
+            lc.work_item_id AS check_work_item_id,
+            lc.detail AS check_detail,
+            lc.head_sha AS check_head_sha,
+            ls.work_item_id AS summary_work_item_id,
+            ls.status AS summary_status,
+            ls.detail AS summary_detail,
+            ls.head_sha AS summary_head_sha
+       FROM (SELECT 1) AS _seed
+       LEFT JOIN latest_check lc ON true
+       LEFT JOIN latest_summary ls ON true`,
+    [resourceKey, headSha],
+  );
+  const checkForHead = finiteGithubId(row?.check_github_id);
+  const headCheck: ReviewCheckRecordRow | null =
+    row?.check_work_item_id != null && row.check_detail != null
+      ? {
+          work_item_id: row.check_work_item_id,
+          detail: row.check_detail,
+          head_sha: row.check_head_sha,
+        }
+      : null;
+  const headSummary: ReviewSummaryRecordRow | null =
+    row?.summary_work_item_id != null && row.summary_status != null && row.summary_detail != null
+      ? {
+          work_item_id: row.summary_work_item_id,
+          status: row.summary_status,
+          detail: row.summary_detail,
+          head_sha: row.summary_head_sha,
+        }
+      : null;
   if (headCheck != null || headSummary != null) {
     return {
       checkRunIdForHead: checkForHead,
@@ -577,18 +628,25 @@ export async function claimOwnVerdict(
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
         tx.query(
-          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
+          `INSERT INTO publish_records (
+             id, work_item_id, resource_key, review_lens, step, status,
+             lease_epoch, detail, installation_id, repo_id
+           )
        SELECT $1, $2, $3, $4, 'check_run', 'pending', $5,
-              jsonb_build_object('selectedOwnVerdict', $6::jsonb)
-        WHERE EXISTS (
-          SELECT 1 FROM agent_work_items WHERE id = $2 AND type = 'review'
-            AND resource_key = $3 AND review_lens = $4
-            AND ($5::bigint IS NOT NULL OR status IN ('completed', 'failed', 'cancelled', 'superseded'))
-        ) AND ($5::bigint IS NULL OR EXISTS (
-          SELECT 1 FROM pr_actor_leases WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
-        ))
+              jsonb_build_object('selectedOwnVerdict', $6::jsonb),
+              awi.installation_id, awi.repo_id
+         FROM agent_work_items AS awi
+        WHERE awi.id = $2 AND awi.type = 'review'
+          AND awi.resource_key = $3 AND awi.review_lens = $4
+          AND ($5::bigint IS NOT NULL OR awi.status IN ('completed', 'failed', 'cancelled', 'superseded'))
+          AND ($5::bigint IS NULL OR EXISTS (
+            SELECT 1 FROM pr_actor_leases WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
+          ))
        ON CONFLICT (work_item_id, review_lens, step) WHERE step = 'check_run'
-       DO UPDATE SET detail = publish_records.detail || EXCLUDED.detail, updated_at = now()
+       DO UPDATE SET detail = publish_records.detail || EXCLUDED.detail,
+                     installation_id = COALESCE(EXCLUDED.installation_id, publish_records.installation_id),
+                     repo_id = COALESCE(EXCLUDED.repo_id, publish_records.repo_id),
+                     updated_at = now()
        WHERE publish_records.resource_key = EXCLUDED.resource_key
          AND NOT (publish_records.detail ? 'selectedOwnVerdict')
          AND COALESCE(publish_records.detail->>'conclusion', '') = ''
@@ -712,7 +770,7 @@ export async function recordOwnVerdictSurfaceApplied(
 export async function withOwnVerdictClose<T>(
   pool: Pool,
   params: OwnVerdictIdentity,
-  apply: (client: PoolClient) => Promise<T>,
+  apply: () => Promise<T>,
 ): Promise<T | undefined> {
   return withSessionLock(
     pool,
@@ -727,7 +785,7 @@ export async function withOwnVerdictClose<T>(
           message: "Leased own verdict close requires nested database capacity",
           context: { workItemId: params.workItemId },
         }),
-      onContended: (client) => getOwnVerdictCloseRecord(client, params),
+      onContended: () => getOwnVerdictCloseRecord(pool, params),
     },
     apply,
   );
@@ -751,8 +809,14 @@ export async function reserveReviewCheckRun(
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
         tx.query(
-          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, status, lease_epoch, detail)
-			 SELECT $1, $2, $3, $4, 'check_run', 'pending', $5, $6::jsonb
+          `INSERT INTO publish_records (
+             id, work_item_id, resource_key, review_lens, step, status,
+             lease_epoch, detail, installation_id, repo_id
+           )
+			 SELECT $1, $2, $3, $4, 'check_run', 'pending', $5, $6::jsonb,
+			        awi.installation_id, awi.repo_id
+			   FROM (SELECT 1) AS _seed
+			   LEFT JOIN agent_work_items AS awi ON awi.id = $2
 			  WHERE $5::bigint IS NULL OR EXISTS (
 			    SELECT 1 FROM pr_actor_leases
 			     WHERE work_item_id = $2 AND lease_epoch = $5 AND expires_at > now()
@@ -760,6 +824,8 @@ export async function reserveReviewCheckRun(
 			 ON CONFLICT (work_item_id, review_lens, step) WHERE step = 'check_run'
 			 DO UPDATE SET detail = publish_records.detail || EXCLUDED.detail,
                            lease_epoch = COALESCE(EXCLUDED.lease_epoch, publish_records.lease_epoch),
+                           installation_id = COALESCE(EXCLUDED.installation_id, publish_records.installation_id),
+                           repo_id = COALESCE(EXCLUDED.repo_id, publish_records.repo_id),
                            updated_at = now()
          WHERE publish_records.resource_key = EXCLUDED.resource_key
            AND publish_records.status = 'pending' AND publish_records.github_id IS NULL
@@ -803,8 +869,14 @@ export async function recordReviewCheckRun(
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
         tx.query(
-          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
-         SELECT $1, $2, $3, $4, 'check_run', $5, 'completed', $6, $7::jsonb
+          `INSERT INTO publish_records (
+             id, work_item_id, resource_key, review_lens, step, github_id,
+             status, lease_epoch, detail, installation_id, repo_id
+           )
+         SELECT $1, $2, $3, $4, 'check_run', $5, 'completed', $6, $7::jsonb,
+                awi.installation_id, awi.repo_id
+           FROM (SELECT 1) AS _seed
+           LEFT JOIN agent_work_items AS awi ON awi.id = $2
           WHERE $6::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
              WHERE work_item_id = $2 AND lease_epoch = $6 AND expires_at > now()
@@ -814,6 +886,8 @@ export async function recordReviewCheckRun(
 			               github_id = EXCLUDED.github_id,
 			               status = 'completed',
 			               lease_epoch = COALESCE(EXCLUDED.lease_epoch, publish_records.lease_epoch),
+			               installation_id = COALESCE(EXCLUDED.installation_id, publish_records.installation_id),
+			               repo_id = COALESCE(EXCLUDED.repo_id, publish_records.repo_id),
                detail = publish_records.detail || EXCLUDED.detail,
                updated_at = now()
          WHERE EXCLUDED.lease_epoch IS NULL OR EXISTS (

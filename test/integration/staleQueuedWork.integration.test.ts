@@ -1133,7 +1133,7 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
       const connect = vi.spyOn(pool, "connect").mockImplementationOnce(async () => sweeper);
       vi.spyOn(sweeper, "query").mockImplementation(async (text, values) => {
         const result = await read(text, values);
-        if (text === "LOCK TABLE pgboss.job IN SHARE MODE NOWAIT") {
+        if (typeof text === "string" && text.includes("FOR UPDATE SKIP LOCKED")) {
           locked?.();
           await barrier;
         }
@@ -1159,19 +1159,21 @@ describe.skipIf(!hasDatabase)("stale queued work diagnostic (integration)", () =
                 [randomUUID(), REVIEW_QUEUE, JSON.stringify({ owner: OWNER, workItemId: id })],
               )
         ).catch((error: unknown) => error);
-        await expect
-          .poll(async () => {
-            const { rows } = await observer.query<{ blocked: boolean }>(
+        if (revival === "renewal") {
+          expect(await revivalResult).toBe(false);
+        } else {
+          expect(await revivalResult).toMatchObject({ rowCount: 1 });
+        }
+        expect(
+          (
+            await observer.query<{ blocked: boolean }>(
               "SELECT $1 = ANY(pg_blocking_pids($2)) AS blocked",
               [sweepPid[0]?.pid, writerPid[0]?.pid],
-            );
-            return rows[0]?.blocked;
-          })
-          .toBe(true);
+            )
+          ).rows[0]?.blocked,
+        ).toBe(false);
         proceed?.();
         expect(await marking).toBe(true);
-        if (revival === "renewal") expect(await revivalResult).toBe(true);
-        else expect(await revivalResult).toMatchObject({ rowCount: 1 });
         expect(
           (await observer.query("SELECT status FROM agent_work_items WHERE id = $1", [id])).rows,
         ).toEqual([{ status: "failed" }]);

@@ -185,12 +185,27 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
           });
         }
 
-        const nextPublicationAttempt =
-          (await artifactStore.incrementWorkOutputArtifactAttempt(params.pool, {
+        const incrementedAttempt = await artifactStore.incrementWorkOutputArtifactAttempt(
+          params.pool,
+          {
             workItemId: params.workItemId,
             artifactKind: params.artifactKind,
             fence: params.fence,
-          })) ?? (decoded.legacyFingerprintMatched ? 1 : existingRow.attemptCount + 1);
+          },
+        );
+        if (incrementedAttempt == null) {
+          throw new AppError({
+            domain: "agent_work",
+            kind: "pr_actor_lease_lost",
+            message: "Artifact attempt increment rejected; lease or artifact is no longer held",
+            context: {
+              workItemId: params.workItemId,
+              artifactKind: params.artifactKind,
+              ...(params.fence.kind === "lease" ? { leaseEpoch: params.fence.epoch } : {}),
+            },
+          });
+        }
+        const nextPublicationAttempt = incrementedAttempt;
 
         ensurePublicationBudget({
           workItemId: params.workItemId,
@@ -369,14 +384,27 @@ export async function runPhasedExecutor<TOutput extends Record<string, unknown>,
     if (roundtripped != null) outputToProject = roundtripped;
   }
 
-  const publicationAttempt =
-    committedRow != null
-      ? ((await artifactStore.incrementWorkOutputArtifactAttempt(params.pool, {
+  let publicationAttempt = priorOversizedAttempts + 1;
+  if (committedRow != null) {
+    const incremented = await artifactStore.incrementWorkOutputArtifactAttempt(params.pool, {
+      workItemId: params.workItemId,
+      artifactKind: params.artifactKind,
+      fence: params.fence,
+    });
+    if (incremented == null) {
+      throw new AppError({
+        domain: "agent_work",
+        kind: "pr_actor_lease_lost",
+        message: "Artifact attempt increment rejected; lease or artifact is no longer held",
+        context: {
           workItemId: params.workItemId,
           artifactKind: params.artifactKind,
-          fence: params.fence,
-        })) ?? priorOversizedAttempts + 1)
-      : priorOversizedAttempts + 1;
+          ...(params.fence.kind === "lease" ? { leaseEpoch: params.fence.epoch } : {}),
+        },
+      });
+    }
+    publicationAttempt = incremented;
+  }
 
   ensurePublicationBudget({
     workItemId: params.workItemId,

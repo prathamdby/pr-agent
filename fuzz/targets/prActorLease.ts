@@ -107,7 +107,12 @@ function createInMemoryLeaseDb() {
         const workItemId = values?.[4] as ItemId;
         const checksEpoch = /AND\s+lease_epoch\s*=\s*\$3/i.test(sql);
         const checksItem = /AND\s+work_item_id\s*=\s*\$5/i.test(sql);
-        if ((!checksEpoch || leaseEpoch === epoch) && (!checksItem || leaseItem === workItemId)) {
+        const checksExpiry = /AND\s+expires_at\s*>\s*now\(\)/i.test(sql);
+        if (
+          (!checksEpoch || leaseEpoch === epoch) &&
+          (!checksItem || leaseItem === workItemId) &&
+          (!checksExpiry || !leaseExpired)
+        ) {
           leaseExpired = false;
           return { rows: [], rowCount: 1 };
         }

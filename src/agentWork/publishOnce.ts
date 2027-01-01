@@ -405,6 +405,23 @@ async function recoverAfterMutatingWithoutResult<T>(
   params: PublishOnceParams<T>,
   intent: OperationIntentRow,
 ): Promise<unknown> {
+  const isForeignIntent = intent.workItemId !== params.workItemId;
+  if (isForeignIntent && intent.mutationKind !== params.mutationKind) {
+    throw new AppError({
+      domain: "operation_intent",
+      kind: "foreign_in_flight_mutation_blocked",
+      message:
+        "Another work item has an unrelated in-flight mutation on this resource; refusing to overwrite or skip the current operation",
+      context: {
+        workItemId: params.workItemId,
+        operationKey: params.operationKey,
+        mutationKind: params.mutationKind,
+        foreignWorkItemId: intent.workItemId,
+        foreignOperationKey: intent.operationKey,
+        foreignMutationKind: intent.mutationKind,
+      },
+    });
+  }
   let publishRecordId: string | null;
   try {
     publishRecordId = await findCompletedPublishRecordId(params.client, intent.workItemId, intent);
@@ -432,7 +449,7 @@ async function recoverAfterMutatingWithoutResult<T>(
   }
   if (recovered.found) return recovered.value;
 
-  if (publishRecordId != null && allowsUndefinedSuccess(params)) {
+  if (!isForeignIntent && publishRecordId != null && allowsUndefinedSuccess(params)) {
     return finishVoidSuccess(
       params,
       intent,
@@ -639,38 +656,48 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
     return recoverAfterMutatingWithoutResult(params, inFlight);
   }
 
-  await runIntentWrite(params, (tx) =>
+  const claimedMutating = await runIntentWrite(params, (tx) =>
     (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
       workItemId: params.workItemId,
       operationKey: params.operationKey,
       ...leaseEpochDetail(params),
+      requireUnclaimedMutating: true,
       detail: {
         ...params.mutationDetail,
         [OPERATION_INTENT_MUTATING_KEY]: true,
+        [OPERATION_INTENT_SEND_STARTED_KEY]: false,
         ...(params.leaseEpoch != null
-          ? {
-              [OPERATION_INTENT_SEND_STARTED_KEY]: false,
-              [OPERATION_INTENT_MUTATING_EPOCH_KEY]: params.leaseEpoch,
-            }
+          ? { [OPERATION_INTENT_MUTATING_EPOCH_KEY]: params.leaseEpoch }
           : {}),
       },
     }),
   );
+  if (claimedMutating == null) {
+    const raced = await (params.store ?? postgresPublishStore).findInFlightMutatingIntent(
+      params.client,
+      { workItemId: params.workItemId, operationKey: params.operationKey },
+    );
+    if (raced != null) {
+      return recoverAfterMutatingWithoutResult(params, raced);
+    }
+    await assertMutationReady(params);
+    throw unknownOutcomeError(params, UNKNOWN_MUTATION_MESSAGE, true);
+  }
 
   let mutateSucceeded = false;
   let sendStarted = false;
   try {
     await assertMutationReady(params);
-    if (params.leaseEpoch != null) {
-      const marked = await runIntentWrite(params, (tx) =>
-        (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
-          workItemId: params.workItemId,
-          operationKey: params.operationKey,
-          ...leaseEpochDetail(params),
-          detail: { [OPERATION_INTENT_SEND_STARTED_KEY]: true },
-        }),
-      );
-      if (marked == null) {
+    const marked = await runIntentWrite(params, (tx) =>
+      (params.store ?? postgresPublishStore).mergeOperationIntentDetail(tx, {
+        workItemId: params.workItemId,
+        operationKey: params.operationKey,
+        ...leaseEpochDetail(params),
+        detail: { [OPERATION_INTENT_SEND_STARTED_KEY]: true },
+      }),
+    );
+    if (marked == null) {
+      if (params.leaseEpoch != null) {
         throw new AppError({
           domain: "agent_work",
           kind: "pr_actor_lease_lost",
@@ -678,8 +705,9 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
           context: { workItemId: params.workItemId, leaseEpoch: params.leaseEpoch },
         });
       }
-      sendStarted = true;
+      throw unknownOutcomeError(params, UNKNOWN_MUTATION_MESSAGE, true);
     }
+    sendStarted = true;
     const result = await params.mutate();
     mutateSucceeded = true;
     decodePublishResult(params, result);
@@ -711,15 +739,16 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
     if (
       (!sendStarted || knownNoAcceptance) &&
       !mutateSucceeded &&
-      params.leaseEpoch != null &&
-      isAppError(error) &&
-      error.code === "agent_work.pr_actor_lease_lost"
+      ((params.leaseEpoch == null && !sendStarted) ||
+        (params.leaseEpoch != null &&
+          isAppError(error) &&
+          error.code === "agent_work.pr_actor_lease_lost"))
     ) {
       try {
         await (params.store ?? postgresPublishStore).releaseUnsentInFlightIntent(params.client, {
           workItemId: params.workItemId,
           operationKey: params.operationKey,
-          leaseEpoch: params.leaseEpoch,
+          leaseEpoch: params.leaseEpoch ?? null,
           ...(knownNoAcceptance ? { allowAfterSendStart: true } : {}),
         });
       } catch (releaseError) {
@@ -729,7 +758,9 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
           message: errorMessage(releaseError),
         });
       }
-      throw error;
+      if (isAppError(error) && error.code === "agent_work.pr_actor_lease_lost") {
+        throw error;
+      }
     }
     if (!mutateSucceeded) {
       if (!knownNoAcceptance && (params.recover != null || isRemoteMutationError(error))) {
@@ -754,6 +785,7 @@ async function publishOnceBody<T>(params: PublishOnceParams<T>): Promise<unknown
           detail: {
             ...resolveReconcileDetail(params),
             [OPERATION_INTENT_MUTATING_KEY]: false,
+            ...(knownNoAcceptance ? { [OPERATION_INTENT_SEND_STARTED_KEY]: false } : {}),
             errorCode: knownNoAcceptance
               ? ("operation_intent.mutation_failed" satisfies AppErrorCode)
               : ("operation_intent.mutation_outcome_unknown" satisfies AppErrorCode),
@@ -883,8 +915,14 @@ async function recordPublishStep(
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
         tx.query(
-          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
-         SELECT $1, $2, $3, $4, $5, $6, 'completed', $7, $8::jsonb
+          `INSERT INTO publish_records (
+             id, work_item_id, resource_key, review_lens, step, github_id,
+             status, lease_epoch, detail, installation_id, repo_id
+           )
+         SELECT $1, $2, $3, $4, $5, $6, 'completed', $7, $8::jsonb,
+                awi.installation_id, awi.repo_id
+           FROM (SELECT 1) AS _seed
+           LEFT JOIN agent_work_items AS awi ON awi.id = $2
           WHERE $7::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
              WHERE work_item_id = $2 AND lease_epoch = $7
@@ -895,6 +933,8 @@ async function recordPublishStep(
 				               github_id = EXCLUDED.github_id,
 				               status = 'completed',
 				               lease_epoch = COALESCE(EXCLUDED.lease_epoch, publish_records.lease_epoch),
+				               installation_id = COALESCE(EXCLUDED.installation_id, publish_records.installation_id),
+				               repo_id = COALESCE(EXCLUDED.repo_id, publish_records.repo_id),
 			               detail = CASE
 			                 WHEN EXCLUDED.step = 'inline_review'
                          AND jsonb_typeof(EXCLUDED.detail->'batches') = 'array'
@@ -976,17 +1016,26 @@ async function recordAskPublishStep(
       { before: false, rejected: (written) => (written.rowCount ?? 0) === 0 },
       () =>
         tx.query(
-          `INSERT INTO publish_records (id, work_item_id, resource_key, review_lens, step, github_id, status, lease_epoch, detail)
-         SELECT $1, $2, $3, $4, $5, $6, 'completed', $7, $8::jsonb
+          `INSERT INTO publish_records (
+             id, work_item_id, resource_key, review_lens, step, github_id,
+             status, lease_epoch, detail, installation_id, repo_id
+           )
+         SELECT $1, $2, $3, $4, $5, $6, 'completed', $7, $8::jsonb,
+                awi.installation_id, awi.repo_id
+           FROM (SELECT 1) AS _seed
+           LEFT JOIN agent_work_items AS awi ON awi.id = $2
           WHERE $7::bigint IS NULL OR EXISTS (
             SELECT 1 FROM pr_actor_leases
              WHERE work_item_id = $2 AND lease_epoch = $7
+               AND expires_at > now()
           )
 				 ON CONFLICT (work_item_id, review_lens, step) WHERE review_lens = 'ask'
 				 DO UPDATE SET resource_key = EXCLUDED.resource_key,
 				               github_id = EXCLUDED.github_id,
 				               status = 'completed',
 				               lease_epoch = COALESCE(EXCLUDED.lease_epoch, publish_records.lease_epoch),
+				               installation_id = COALESCE(EXCLUDED.installation_id, publish_records.installation_id),
+				               repo_id = COALESCE(EXCLUDED.repo_id, publish_records.repo_id),
 				               detail = EXCLUDED.detail,
 			               updated_at = now()`,
           [

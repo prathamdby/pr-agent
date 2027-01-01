@@ -156,7 +156,12 @@ function checkSpecs() {
 function checkAnchors() {
   const lease = readRepo("src/agentWork/prActorLease.ts");
   const acquire = sliceExport(lease, "export async function acquirePrActorLease");
-  requireIncludes("acquirePrActorLease", acquire, "lease_epoch  = l.lease_epoch + 1");
+  requireNormalizedClause(
+    "acquirePrActorLease",
+    acquire,
+    /lease_epoch\s*=\s*l\.lease_epoch\s*\+\s*1/,
+    "lease_epoch = l.lease_epoch + 1",
+  );
   requireNormalizedClause(
     "acquirePrActorLease",
     acquire,
@@ -168,7 +173,7 @@ function checkAnchors() {
   requireIncludes("renewPrActorLease", renew, "AND lease_epoch = $3");
   requireIncludes("renewPrActorLease", renew, "AND work_item_id = $5");
   const renewWhere = renew?.slice(renew.indexOf("WHERE resource_key"));
-  requireExcludes("renewPrActorLease WHERE", renewWhere, "expires_at");
+  requireIncludes("renewPrActorLease WHERE", renewWhere, "expires_at > now()");
 
   const clear = sliceExport(lease, "export async function releasePrActorLeaseHeldByWorkItems");
   requireIncludes("releasePrActorLeaseHeldByWorkItems", clear, "SET work_item_id = NULL");
@@ -433,11 +438,7 @@ function checkAnchors() {
 
   const intakeRepo = readRepo("src/agentWork/intake/workItemRepository.ts");
   const approve = sliceExport(intakeRepo, "export async function approveAwaiting");
-  requireIncludes(
-    "approveAwaiting",
-    approve,
-    'by === "workflow_run" ? " AND workflow_start_admits" : ""',
-  );
+  requireIncludes("approveAwaiting", approve, "AND head_sha = $3");
 
   const workState = readRepo("src/agentWork/workItemStateRepository.ts");
   requireIncludes("workItemStateRepository", workState, "UPDATE agent_work_items AS w");
