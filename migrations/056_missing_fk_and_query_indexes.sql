@@ -44,6 +44,3 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS ask_quota_reservations_active_repo_idx
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ask_quota_reservations_active_inst_idx
   ON ask_quota_reservations (installation_scope_key)
   WHERE released_at IS NULL;
-
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS finding_ledger_receipts_idempotency_uidx
-  ON finding_ledger_receipts (installation_id, repo_id, pr_number, finding_id, kind, receipt_sha);

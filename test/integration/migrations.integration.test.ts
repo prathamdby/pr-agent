@@ -90,6 +90,8 @@ const EXPECTED_MIGRATIONS = [
   "058_constraint_hardening_not_valid.sql",
   "059_validate_constraints_and_harden_triggers.sql",
   "060_drop_dead_tables_and_columns.sql",
+  "061_dedupe_finding_ledger_receipts.sql",
+  "062_finding_ledger_receipts_idempotency_index.sql",
 ].toSorted();
 
 function migrationFilesOnDisk(): string[] {
@@ -1137,15 +1139,8 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
       const dbPool = productionTimeoutPool(dbUrl);
       const partialDir = mkdtempSync(join(tmpdir(), "pr-agent-mig-partial-"));
       try {
-        const omittedForPartialUpgrade: Record<string, true> = {
-          "051_validate_triage_artifact_kind.sql": true,
-          "052_retire_triage_work.sql": true,
-          "053_universal_quotas_and_admission.sql": true,
-          "054_finding_ledger_v2.sql": true,
-          "055_tenant_keys_and_db_lease_fencing.sql": true,
-        };
         for (const name of EXPECTED_MIGRATIONS) {
-          if (omittedForPartialUpgrade[name]) continue;
+          if (Number(name.slice(0, 3)) >= 51) continue;
           writeFileSync(join(partialDir, name), await readFile(join(MIGRATIONS_DIR, name), "utf8"));
         }
         await runMigrations(dbPool, { migrationsDir: partialDir });
@@ -1180,7 +1175,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
     await withDisposableDatabase("txfail", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl);
       const dir = createFixtureDir({
-        "049_tx_rollback.sql":
+        "052_tx_rollback.sql":
           "CREATE TABLE tx_rollback_probe (id bigint PRIMARY KEY);\nSELECT 1 / 0;\n",
       });
       try {
@@ -1193,7 +1188,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         expect(
           (
             await dbPool.query("SELECT version FROM schema_migrations WHERE version = $1", [
-              "049_tx_rollback.sql",
+              "052_tx_rollback.sql",
             ])
           ).rows,
         ).toEqual([]);
@@ -1208,18 +1203,18 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
     await withDisposableDatabase("notx", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl, 1);
       const setupDir = createFixtureDir({
-        "049_create_items.sql":
+        "052_create_items.sql":
           "CREATE TABLE fixture_items (id bigint PRIMARY KEY, code text, created_at timestamptz);\n",
       });
       const invalidSecondDir = createFixtureDir({
-        "050_invalid_second.sql": [
+        "053_invalid_second.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS fixture_items_created_idx ON fixture_items (created_at);",
           "ALTER TABLE fixture_items ADD COLUMN forbidden text;",
         ].join("\n"),
       });
       const multiDir = createFixtureDir({
-        "050_multi_concurrent.sql": [
+        "053_multi_concurrent.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS fixture_items_created_idx ON fixture_items (created_at DESC NULLS LAST);",
           "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS fixture_items_code_uidx ON fixture_items (code) WHERE code IS NOT NULL;",
@@ -1255,7 +1250,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         expect(
           (
             await dbPool.query("SELECT version FROM schema_migrations WHERE version = $1", [
-              "050_multi_concurrent.sql",
+              "053_multi_concurrent.sql",
             ])
           ).rows,
         ).toEqual([]);
@@ -1294,7 +1289,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         const uniqueOid = afterResume.rows[0]?.oid;
 
         await dbPool.query("DELETE FROM schema_migrations WHERE version = $1", [
-          "050_multi_concurrent.sql",
+          "053_multi_concurrent.sql",
         ]);
         await runMigrations(dbPool, { migrationsDir: multiDir });
 
@@ -1311,7 +1306,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         expect(
           (
             await dbPool.query("SELECT version FROM schema_migrations WHERE version = $1", [
-              "050_multi_concurrent.sql",
+              "053_multi_concurrent.sql",
             ])
           ).rows,
         ).toHaveLength(1);
@@ -1348,31 +1343,31 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
     await withDisposableDatabase("recover", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl);
       const recoverDir = createFixtureDir({
-        "049_unique_code.sql": [
+        "052_unique_code.sql": [
           "-- migration: no-transaction",
           "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS items_code_uidx ON items (code);",
         ].join("\n"),
       });
       const mismatchIndexDir = createFixtureDir({
-        "050_mismatch_idx.sql": [
+        "053_mismatch_idx.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS items_wrong_idx ON items (code);",
         ].join("\n"),
       });
       const mismatchTableDir = createFixtureDir({
-        "051_mismatch_rel.sql": [
+        "054_mismatch_rel.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS colliding_table ON items (code);",
         ].join("\n"),
       });
       const dropDir = createFixtureDir({
-        "052_drop_idx.sql": [
+        "055_drop_idx.sql": [
           "-- migration: no-transaction",
           "DROP INDEX CONCURRENTLY IF EXISTS public.items_code_uidx;",
         ].join("\n"),
       });
       const dropProtectedDir = createFixtureDir({
-        "053_drop_pk.sql": [
+        "056_drop_pk.sql": [
           "-- migration: no-transaction",
           "DROP INDEX CONCURRENTLY IF EXISTS public.items_pkey;",
         ].join("\n"),
@@ -1443,7 +1438,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         expect(
           (await dbPool.query("SELECT to_regclass('items_code_uidx') AS rel")).rows[0]?.rel,
         ).toBeNull();
-        await dbPool.query("DELETE FROM schema_migrations WHERE version = '052_drop_idx.sql'");
+        await dbPool.query("DELETE FROM schema_migrations WHERE version = '055_drop_idx.sql'");
         await runMigrations(dbPool, { migrationsDir: dropDir });
         expect(
           (await dbPool.query("SELECT to_regclass('items_code_uidx') AS rel")).rows[0]?.rel,
@@ -1472,7 +1467,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
       const restrictedRole = `pr_agent_npriv_${randomUUID().replaceAll("-", "").slice(0, 8)}`;
       const restrictedPassword = randomUUID().replaceAll("-", "");
       const migDir = createFixtureDir({
-        "049_active_idx.sql": [
+        "052_active_idx.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS active_items_val_idx ON active_items (val);",
         ].join("\n"),
@@ -1594,7 +1589,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
       const poolA = productionTimeoutPool(dbUrl, 2);
       const poolB = productionTimeoutPool(dbUrl, 2);
       const migDir = createFixtureDir({
-        "049_concurrent_contended.sql": [
+        "052_concurrent_contended.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS contended_items_k_idx ON contended_items (k);",
         ].join("\n"),
@@ -1627,7 +1622,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
         await Promise.all([waiterA, waiterB]);
 
         const migRows = await holder.query<{ version: string }>(
-          "SELECT version FROM schema_migrations WHERE version = '049_concurrent_contended.sql'",
+          "SELECT version FROM schema_migrations WHERE version = '052_concurrent_contended.sql'",
         );
         expect(migRows.rows).toHaveLength(1);
         const idx = await holder.query<{
@@ -1657,7 +1652,7 @@ describe.skipIf(!hasDatabase)("concurrent index migrations (integration)", () =>
     await withDisposableDatabase("missing_tbl", async (dbUrl) => {
       const dbPool = productionTimeoutPool(dbUrl);
       const migDir = createFixtureDir({
-        "049_missing_table.sql": [
+        "052_missing_table.sql": [
           "-- migration: no-transaction",
           "CREATE INDEX CONCURRENTLY IF NOT EXISTS missing_tbl_idx ON nonexistent_table (val);",
         ].join("\n"),
@@ -1921,43 +1916,43 @@ describe.skipIf(!hasDatabase)("partition-aware pg-boss index reconciliation (int
         await dbPool.end();
       }
     });
+  });
 
-    it("applies migrations 001..060 and pg-boss index helper under a non-superuser DB-owner role", async () => {
-      const roleName = `pr_agent_nosuper_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
-      const dbName = `pr_agent_nosuper_db_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
-      const rolePassword = `pw_${randomUUID().replaceAll("-", "")}`;
-      const adminPool = integrationPool();
-      const baseUrl = new URL(connectionStringForDatabase(process.env.DATABASE_URL ?? "", dbName));
-      let rolePool: Pool | undefined;
-      try {
-        await adminPool.query(
-          `CREATE ROLE ${quoteDatabaseIdent(roleName)} LOGIN PASSWORD '${rolePassword}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`,
-        );
-        await adminPool.query(
-          `CREATE DATABASE ${quoteDatabaseIdent(dbName)} OWNER ${quoteDatabaseIdent(roleName)}`,
-        );
-        baseUrl.username = roleName;
-        baseUrl.password = rolePassword;
-        rolePool = disposablePool(baseUrl.toString());
-        await runMigrations(rolePool);
-        const { rows: priv } = await rolePool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
-          "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
-        );
-        expect(priv).toEqual([{ rolsuper: false, rolbypassrls: false }]);
-        const { rows: migs } = await rolePool.query<{ count: string }>(
-          "SELECT count(*)::text AS count FROM schema_migrations",
-        );
-        expect(Number(migs[0]?.count ?? 0)).toBe(EXPECTED_MIGRATIONS.length);
-      } finally {
-        await rolePool?.end();
-        await adminPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [dbName],
-        );
-        await adminPool.query(`DROP DATABASE IF EXISTS ${quoteDatabaseIdent(dbName)}`);
-        await adminPool.query(`DROP ROLE IF EXISTS ${quoteDatabaseIdent(roleName)}`);
-        await adminPool.end();
-      }
-    });
+  it("applies migrations 001..062 under a non-superuser DB-owner role", async () => {
+    const roleName = `pr_agent_nosuper_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const dbName = `pr_agent_nosuper_db_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const roleSecret = randomUUID().replaceAll("-", "");
+    const adminPool = integrationPool();
+    const baseUrl = new URL(connectionStringForDatabase(process.env.DATABASE_URL ?? "", dbName));
+    let rolePool: Pool | undefined;
+    try {
+      await adminPool.query(
+        `CREATE ROLE ${quoteDatabaseIdent(roleName)} LOGIN PASSWORD '${roleSecret}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`,
+      );
+      await adminPool.query(
+        `CREATE DATABASE ${quoteDatabaseIdent(dbName)} OWNER ${quoteDatabaseIdent(roleName)}`,
+      );
+      baseUrl.username = roleName;
+      baseUrl.password = roleSecret;
+      rolePool = disposablePool(baseUrl.toString());
+      await runMigrations(rolePool);
+      const { rows: priv } = await rolePool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+        "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+      );
+      expect(priv).toEqual([{ rolsuper: false, rolbypassrls: false }]);
+      const { rows: migs } = await rolePool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM schema_migrations",
+      );
+      expect(Number(migs[0]?.count ?? 0)).toBe(EXPECTED_MIGRATIONS.length);
+    } finally {
+      await rolePool?.end();
+      await adminPool.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [dbName],
+      );
+      await adminPool.query(`DROP DATABASE IF EXISTS ${quoteDatabaseIdent(dbName)}`);
+      await adminPool.query(`DROP ROLE IF EXISTS ${quoteDatabaseIdent(roleName)}`);
+      await adminPool.end();
+    }
   });
 });

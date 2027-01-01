@@ -1774,6 +1774,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
     const prNumber = 91;
     const installationId = 777;
     const repoId = 888_001;
+    const ledgerHeadSha = "a".repeat(40);
     const resourceKey = `${owner}/${repo}#${prNumber}`;
     const reviewId = randomUUID();
     const verifyId = randomUUID();
@@ -1795,7 +1796,17 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
          ) VALUES
            ($1, 'review', 'slash', 'running', $3, $4, $5, $6, $7, $8, 'review', $9, '{}'::jsonb),
            ($2, 'verification', 'slash', 'running', $3, $4, $5, $6, $7, $8, 'review', $9, '{}'::jsonb)`,
-        [reviewId, verifyId, owner, repo, prNumber, installationId, repoId, HEAD_SHA, resourceKey],
+        [
+          reviewId,
+          verifyId,
+          owner,
+          repo,
+          prNumber,
+          installationId,
+          repoId,
+          ledgerHeadSha,
+          resourceKey,
+        ],
       );
 
       const reviewLease = await acquirePrActorLease(pool, {
@@ -1831,7 +1842,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
             endLine: 12,
             severity: "high",
             title: "Missing null check",
-            headSha: HEAD_SHA,
+            headSha: ledgerHeadSha,
             workItemId: reviewId,
             updatedAt: new Date().toISOString(),
           },
@@ -1869,7 +1880,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
             severity: "high",
             title: "Missing null check",
             commentId: 7777,
-            headSha: HEAD_SHA,
+            headSha: ledgerHeadSha,
             workItemId: verifyId,
             updatedAt: new Date().toISOString(),
           },
@@ -1888,7 +1899,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
         kind: "fixed",
         actorLogin: "pr-agent[bot]",
         actorUserId: 42,
-        headSha: HEAD_SHA,
+        headSha: ledgerHeadSha,
         reason: "Fixed",
         fence: { workItemId: reviewId, leaseEpoch: reviewLease.leaseEpoch },
       });
@@ -1916,7 +1927,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
               endLine: 1,
               severity: "medium",
               title: "Expired lease write must fail",
-              headSha: HEAD_SHA,
+              headSha: ledgerHeadSha,
               workItemId: reviewId,
               updatedAt: new Date().toISOString(),
             },
@@ -1926,7 +1937,7 @@ describe.skipIf(!hasDatabase)("finding identity (integration)", () => {
       ).rejects.toMatchObject({ code: "agent_work.pr_actor_lease_lost" });
     } finally {
       await pool.query(
-        "DELETE FROM finding_receipts_v2 WHERE installation_id = $1 AND repo_id = $2",
+        "DELETE FROM finding_ledger_receipts WHERE installation_id = $1 AND repo_id = $2",
         [installationId, repoId],
       );
       await pool.query(

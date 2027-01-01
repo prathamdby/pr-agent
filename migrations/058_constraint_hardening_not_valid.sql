@@ -60,7 +60,7 @@ ALTER TABLE verdict_projections
   CHECK (lease_epoch IS NULL OR lease_epoch >= 0) NOT VALID;
 
 ALTER TABLE pr_review_approvals
-  ADD CONSTRAINT pr_review_approvals_approved_by_check
+  ADD CONSTRAINT pr_review_approvals_approved_state_requires_actor_check
   CHECK (state <> 'approved' OR approved_by IS NOT NULL) NOT VALID;
 
 ALTER TABLE github_repository_capabilities

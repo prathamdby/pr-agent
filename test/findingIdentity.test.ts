@@ -2664,7 +2664,11 @@ describe("FindingLedgerV2", () => {
     expect(
       queries.some((q) => q.sql.includes("FROM pr_actor_leases") && q.sql.includes("FOR SHARE")),
     ).toBe(true);
-    expect(queries.some((q) => q.sql.includes("jsonb_to_recordset"))).toBe(true);
+    expect(
+      queries.some(
+        (q) => q.sql.includes("jsonb_to_recordset") && !q.sql.includes("WITH ORDINALITY"),
+      ),
+    ).toBe(true);
     expect(
       queries.some((q) => q.sql.includes("finding_ledger_v2.lease_epoch <= EXCLUDED.lease_epoch")),
     ).toBe(true);

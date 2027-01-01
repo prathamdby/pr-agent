@@ -65,6 +65,22 @@ export function createHealthPool(cfg: Pick<Config, "runtime">): Pool {
   return attachPoolErrorListeners(pool);
 }
 
+export function createMigrationPool(cfg: Pick<Config, "runtime">): Pool {
+  const pool = new Pool({
+    connectionString: cfg.runtime.databaseUrl,
+    max: 1,
+    idleTimeoutMillis: POSTGRES_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: POSTGRES_CONNECTION_TIMEOUT_MS,
+    statement_timeout: POSTGRES_STATEMENT_TIMEOUT_MS,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: POSTGRES_KEEPALIVE_INITIAL_DELAY_MS,
+    lock_timeout: POSTGRES_LOCK_TIMEOUT_MS,
+    idle_in_transaction_session_timeout: POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+    application_name: `pr-agent-${cfg.runtime.role}-migrations`,
+  });
+  return attachPoolErrorListeners(pool);
+}
+
 export function pgBossDb(client: PoolClient): Db {
   return {
     executeSql: async (text: string, values?: unknown[]) => client.query(text, values),

@@ -660,11 +660,29 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
     validateFence(fence);
     if (findings.length === 0) return;
 
-    const batchPayload = findings.map((finding) => {
+    const dedupedById = new Map<
+      string,
+      {
+        readonly finding_id: string;
+        readonly fingerprint: string;
+        readonly status: LedgerFindingStatus;
+        readonly severity: LedgerFindingRecord["severity"];
+        readonly file: string;
+        readonly line: number;
+        readonly end_line: number;
+        readonly title: string;
+        readonly source: FindingLedgerSource | null;
+        readonly comment_id: number | null;
+        readonly thread_node_id: string | null;
+        readonly bot_user_id: number;
+        readonly head_sha: string;
+      }
+    >();
+    for (const finding of findings) {
       assertSameScope(scope, finding.scope, finding.id);
       const line = normalizeFindingLine(finding.line);
       const endLine = normalizeEndLine(line, finding.endLine);
-      return {
+      dedupedById.set(finding.id, {
         finding_id: finding.id,
         fingerprint: finding.fingerprint,
         status: finding.status,
@@ -678,16 +696,16 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
         thread_node_id: finding.threadId ?? null,
         bot_user_id: finding.botUserId ?? 0,
         head_sha: finding.headSha,
-      };
-    });
-    const dedupedCount = new Set(batchPayload.map((item) => item.finding_id)).size;
+      });
+    }
+    const batchPayload = [...dedupedById.values()];
+    const dedupedCount = batchPayload.length;
 
     await runAtomic(this.db, async (client) => {
       await lockLeaseForShare(client, fence);
       const result = await client.query<{ finding_id: string }>(
         `WITH incoming AS (
-           SELECT DISTINCT ON (r.finding_id)
-                  r.finding_id,
+           SELECT r.finding_id,
                   r.fingerprint,
                   r.status,
                   r.severity,
@@ -700,7 +718,7 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
                   r.thread_node_id,
                   r.bot_user_id,
                   r.head_sha
-             FROM jsonb_to_recordset($8::jsonb) WITH ORDINALITY AS r(
+             FROM jsonb_to_recordset($8::jsonb) AS r(
                finding_id text,
                fingerprint text,
                status text,
@@ -713,10 +731,8 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
                comment_id bigint,
                thread_node_id text,
                bot_user_id bigint,
-               head_sha text,
-               ord bigint
+               head_sha text
              )
-            ORDER BY r.finding_id, r.ord DESC
          ),
          upserted AS (
            INSERT INTO finding_ledger_v2 (

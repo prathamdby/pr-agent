@@ -8,7 +8,10 @@ import {
   parsePgPositiveBigint,
 } from "../src/db/decode.ts";
 import { isTx, withSavepoint, withTransaction } from "../src/db/tx.ts";
+import { createMigrationPool, createPgPool } from "../src/db/postgres.ts";
 import { assertDirectOrSessionDatabaseUrl } from "../src/settings/config.ts";
+import { POSTGRES_QUERY_TIMEOUT_MS } from "../src/settings/constants.ts";
+import { makeTestConfig } from "./helpers/config.ts";
 
 function makeFakePool(handler: (sql: string, values?: unknown[]) => Promise<unknown>) {
   const releaseCalls: Array<boolean | undefined> = [];
@@ -166,5 +169,21 @@ describe("assertDirectOrSessionDatabaseUrl", () => {
     "postgres://user:pass@localhost:5432/pr_agent?pool_mode=transaction",
   ])("rejects transaction-mode pooler URL %s", (url) => {
     expect(() => assertDirectOrSessionDatabaseUrl(url)).toThrow(/transaction-mode/);
+  });
+});
+
+describe("createMigrationPool", () => {
+  it("omits client-side query_timeout so long concurrent index builds rely on session timeouts", async () => {
+    const cfg = makeTestConfig();
+    const appPool = createPgPool(cfg);
+    const migPool = createMigrationPool(cfg);
+    try {
+      expect(appPool.options.query_timeout).toBe(POSTGRES_QUERY_TIMEOUT_MS);
+      expect(migPool.options.query_timeout).toBeUndefined();
+      expect(migPool.options.max).toBe(1);
+    } finally {
+      await appPool.end();
+      await migPool.end();
+    }
   });
 });

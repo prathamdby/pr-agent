@@ -1344,8 +1344,8 @@ export async function runRetention(
         deleteInBatches(
           pool,
           `DELETE FROM webhook_event_replays
-              WHERE body_dedupe_key IN (
-                SELECT body_dedupe_key FROM webhook_event_replays
+              WHERE body_sha256 IN (
+                SELECT body_sha256 FROM webhook_event_replays
                  WHERE accepted_at < now() - ($1::bigint * interval '1 second')
                  ORDER BY accepted_at ASC
                  LIMIT $2::int

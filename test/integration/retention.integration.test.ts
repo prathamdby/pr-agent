@@ -91,21 +91,26 @@ describe.skipIf(!hasDatabase)("retention (integration)", () => {
   });
 
   it("deletes aged webhook_event_replays rows while keeping fresh replays", async () => {
-    const agedDelivery = `aged-replay-${randomUUID()}`;
-    const freshDelivery = `fresh-replay-${randomUUID()}`;
+    const agedSha = `${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
+    const freshSha = `${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
     await pool.query(
-      `INSERT INTO webhook_event_replays (delivery_id, event_name, body_sha256, received_at)
-       VALUES ($1, 'pull_request', repeat('a', 64), $3),
-              ($2, 'pull_request', repeat('b', 64), $4)`,
-      [agedDelivery, freshDelivery, daysAgo(120), daysAgo(1)],
+      `INSERT INTO webhook_event_replays (body_sha256, accepted_at)
+       VALUES ($1, $3),
+              ($2, $4)`,
+      [agedSha, freshSha, daysAgo(120), daysAgo(1)],
     );
-    await runRetention(pool, RETENTION);
-    const { rows } = await pool.query<{ delivery_id: string }>(
-      "SELECT delivery_id FROM webhook_event_replays WHERE delivery_id = ANY($1::text[])",
-      [[agedDelivery, freshDelivery]],
-    );
-    expect(rows).toEqual([{ delivery_id: freshDelivery }]);
-    await pool.query("DELETE FROM webhook_event_replays WHERE delivery_id = $1", [freshDelivery]);
+    try {
+      await runRetention(pool, RETENTION);
+      const { rows } = await pool.query<{ body_sha256: string }>(
+        "SELECT body_sha256 FROM webhook_event_replays WHERE body_sha256 = ANY($1::text[])",
+        [[agedSha, freshSha]],
+      );
+      expect(rows).toEqual([{ body_sha256: freshSha }]);
+    } finally {
+      await pool.query("DELETE FROM webhook_event_replays WHERE body_sha256 = ANY($1::text[])", [
+        [agedSha, freshSha],
+      ]);
+    }
   });
 
   it("cascades an aged work item's work_output_artifacts row and keeps the fresh row", async () => {

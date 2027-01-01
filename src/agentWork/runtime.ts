@@ -6,7 +6,7 @@ import {
   SHUTDOWN_SETTLE_TIMEOUT_MS,
 } from "../settings/index.ts";
 import { runMigrations } from "../db/migrations.ts";
-import { createHealthPool, createPgPool } from "../db/postgres.ts";
+import { createHealthPool, createMigrationPool, createPgPool } from "../db/postgres.ts";
 import { retryTransientConnect } from "../db/transientConnect.ts";
 import { shutdownAnalytics } from "../analytics/index.ts";
 import { initTraces } from "../traces/recorder.ts";
@@ -80,19 +80,19 @@ export type AgentWorkWorkerResources = {
 };
 
 export async function openAgentWorkPool(cfg: Config): Promise<AgentWorkPoolHandle> {
-  const pool = createPgPool(cfg);
+  const migrationPool = createMigrationPool(cfg);
   try {
-    await retryTransientConnect(() => runMigrations(pool));
-  } catch (error) {
-    await pool.end().catch((closeError: unknown) => {
+    await retryTransientConnect(() => runMigrations(migrationPool));
+  } finally {
+    await migrationPool.end().catch((closeError: unknown) => {
       const code = errorCode(closeError);
       logWarn("agent_work_pool_close_failed", {
         message: errorMessage(closeError),
         ...(code != null ? { errorCode: code } : {}),
       });
     });
-    throw error;
   }
+  const pool = createPgPool(cfg);
   return {
     pool,
     close: () => pool.end(),
@@ -101,13 +101,14 @@ export async function openAgentWorkPool(cfg: Config): Promise<AgentWorkPoolHandl
 
 export async function openAgentWorkBoss(
   cfg: Config,
-  pool: Pool,
+  _pool: Pool,
   options?: { readonly shutdownAnalytics?: boolean },
 ): Promise<AgentWorkBossHandle> {
   const boss = await retryTransientConnect(() => createStartedBoss(cfg));
   const drainTimeoutMs = cfg.queue.shutdownDrainTimeoutSeconds * 1000;
+  const migrationPool = createMigrationPool(cfg);
   try {
-    await ensureAgentQueues(boss, cfg, pool);
+    await ensureAgentQueues(boss, cfg, migrationPool);
   } catch (error) {
     await stopBoss(boss, drainTimeoutMs).catch((closeError: unknown) => {
       const code = errorCode(closeError);
@@ -117,6 +118,14 @@ export async function openAgentWorkBoss(
       });
     });
     throw error;
+  } finally {
+    await migrationPool.end().catch((closeError: unknown) => {
+      const code = errorCode(closeError);
+      logWarn("agent_work_pool_close_failed", {
+        message: errorMessage(closeError),
+        ...(code != null ? { errorCode: code } : {}),
+      });
+    });
   }
   return {
     boss,

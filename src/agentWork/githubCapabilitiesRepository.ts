@@ -358,7 +358,6 @@ export async function recordGithubCiSourceReads(
     if ((locked.rowCount ?? 0) === 0) return false;
     const observation = await loadGithubCapabilityObservation(client, input);
     await syncSources(client, input, observation);
-    const effectiveGeneration = Math.max(input.generation, observation?.generation ?? 0);
     let changedCount = 0;
     for (const read of input.reads) {
       const updated = await client.query<{ changed: boolean }>(
@@ -383,7 +382,7 @@ export async function recordGithubCiSourceReads(
           read.source,
           read.access,
           !(read.access === "available" && read.complete),
-          effectiveGeneration,
+          input.generation,
         ],
       );
       if (updated.rows.some((row) => row.changed)) changedCount += 1;
