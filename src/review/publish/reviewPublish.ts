@@ -223,7 +223,7 @@ type SummaryCommentUpsertParams = {
   progressRevision?: ProgressCommentRevision;
   ciHeadSha?: string;
   ciVersion?: number;
-  shouldPublish?: (client: PoolClient) => Promise<boolean>;
+  shouldPublish?: (client: Pool | PoolClient) => Promise<boolean>;
 };
 
 type RevisionedUpsertParams = Omit<SummaryCommentUpsertParams, "pool" | "progressRevision"> & {
@@ -312,12 +312,18 @@ async function prepareSummaryCommentAtRevision(
     readonly progressRevision: ProgressCommentRevision;
     readonly currentComment: IssueCommentRef | null;
   },
-  client: PoolClient,
+  client: Pool | PoolClient,
 ): Promise<PreparedRevisionUpsert> {
-  const [progressOwner, storedRevision] = await Promise.all([
-    getProgressCommentOwner(client, params.resourceKey, params.reviewLens),
-    getProgressCommentRevision(client, params.resourceKey, params.reviewLens),
-  ]);
+  const progressOwner = await getProgressCommentOwner(
+    client,
+    params.resourceKey,
+    params.reviewLens,
+  );
+  const storedRevision = await getProgressCommentRevision(
+    client,
+    params.resourceKey,
+    params.reviewLens,
+  );
   const currentComment = params.currentComment;
   const bodyRevision = currentComment
     ? parseProgressRevisionState(currentComment.body ?? "")
@@ -448,23 +454,23 @@ async function upsertSummaryCommentAtRevision(
         });
       },
     },
-    async (client) => {
+    async () => {
       const currentComment = await params.prSurface.findProgressComment(params.sentinel);
       const prepared = await prepareSummaryCommentAtRevision(
         { ...params, progressRevision, currentComment },
-        client,
+        params.pool,
       );
       if (prepared.kind === "skipped") return prepared.result;
       const result = await upsertSummaryCommentWithoutRevision({
         ...params,
-        pool: client,
+        pool: params.pool,
         body: prepared.body,
         hintCommentId: prepared.hintCommentId,
         knownExisting: currentComment,
         alreadyScanned: true,
       });
       if (params.workItemId != null) {
-        await createPublishContext(client, {
+        await createPublishContext(params.pool, {
           workItemId: params.workItemId,
           resourceKey: params.resourceKey,
           reviewLens: params.reviewLens,
@@ -507,7 +513,7 @@ type ReviewSummaryCommentWrite = {
 
 export type ReviewSummaryCommentTick = ReviewSummaryCommentWrite & {
   readonly progressRevision: TickRevision;
-  readonly shouldPublish?: (client: PoolClient) => Promise<boolean>;
+  readonly shouldPublish?: (client: Pool | PoolClient) => Promise<boolean>;
 };
 
 export function createReviewSummaryComment(deps: ReviewSummaryCommentDeps) {

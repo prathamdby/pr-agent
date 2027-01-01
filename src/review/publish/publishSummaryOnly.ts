@@ -306,10 +306,10 @@ export async function publishReviewSummaryOnly(
   if (summary.skipped === true) {
     return { kind: "stopped", reason: "superseded" };
   }
-  if (ciPool != null) {
+  if (ciPool != null && session.installationId != null && session.installationId > 0) {
     await requestHeadCiProjection(
       session.boss,
-      { installationId: session.installationId ?? 0, owner, repo, headSha },
+      { installationId: session.installationId, owner, repo, headSha },
       { kind: "when_due", pool: ciPool, renderedVersion: renderedCi.version },
     );
   }

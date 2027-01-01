@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { isTx, withSavepoint, withTransaction } from "../db/postgres.ts";
 import type { Config } from "../settings/index.ts";
 import { logWarn } from "../evlog.ts";
 import { errorMessage } from "../errors/appError.ts";
@@ -104,64 +105,26 @@ function isPoolClient(db: Pool | PoolClient): db is PoolClient {
   return "release" in db && typeof db.release === "function";
 }
 
-function rejectAfter(ms: number) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const promise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error("obstacle_report_budget"));
-    }, ms);
-  });
-  return {
-    promise,
-    cancel: () => {
-      if (timer != null) clearTimeout(timer);
-    },
-  };
-}
-
 async function withFeedbackClient<T>(
   db: Pool | PoolClient,
   run: (client: Pool | PoolClient) => Promise<T>,
 ): Promise<T> {
-  if (isPoolClient(db)) {
-    const budget = rejectAfter(FEEDBACK_BUDGET_MS);
-    try {
-      return await Promise.race([run(db), budget.promise]);
-    } finally {
-      budget.cancel();
-    }
-  }
-  const budget = rejectAfter(FEEDBACK_BUDGET_MS);
-  const connected = db.connect();
-  let client: PoolClient;
-  try {
-    client = await Promise.race([connected, budget.promise]);
-  } catch (error) {
-    void connected
-      .then((late) => {
-        late.release();
-      })
-      .catch(() => undefined);
-    throw error;
-  } finally {
-    budget.cancel();
-  }
-  try {
-    await client.query("BEGIN");
-    await client.query("SELECT set_config('statement_timeout', $1, true)", [
-      `${FEEDBACK_BUDGET_MS}ms`,
-    ]);
-    const result = await run(client);
-    await client.query("COMMIT");
-    return result;
-  } catch (error) {
-    await client.query("ROLLBACK").catch((rollbackError) => {
-      logWarn("agent_feedback_rollback_failed", { message: errorMessage(rollbackError) });
+  if (isTx(db)) {
+    return withSavepoint(db, "sp_agent_feedback", async (sp) => {
+      await sp.query("SELECT set_config('statement_timeout', $1, true)", [
+        `${FEEDBACK_BUDGET_MS}ms`,
+      ]);
+      return run(sp);
     });
-    throw error;
-  } finally {
-    client.release();
   }
+  if (isPoolClient(db)) {
+    return run(db);
+  }
+  return withTransaction(
+    db,
+    { statementTimeoutMs: FEEDBACK_BUDGET_MS, lockTimeoutMs: FEEDBACK_BUDGET_MS },
+    run,
+  );
 }
 
 export async function insertAgentFeedback(db: Pool | PoolClient, row: AgentFeedbackInsert) {

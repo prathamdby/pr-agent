@@ -433,7 +433,7 @@ describe("executeAckJob", () => {
     expect(summaryWrite).not.toHaveBeenCalled();
   });
 
-  it("replaces an owned progress stub on cancelProgress without upserting", async () => {
+  it("routes cancelProgress through the locked summary conclude path instead of unguarded editComment", async () => {
     const stub = renderReviewProgressComment({
       mode: "review",
       headSha: "sha",
@@ -452,12 +452,18 @@ describe("executeAckJob", () => {
       },
     });
 
-    const edit = surfaceBundle.controls.events.find((event) => event.kind === "editComment");
-    expect(edit).toMatchObject({ kind: "editComment", commentId: 99 });
-    const body = edit?.kind === "editComment" ? edit.body : "";
-    expect(body).toContain(reviewProgressCancelledNote({ kind: "user", login: "alice" }));
+    expect(surfaceBundle.controls.events.some((event) => event.kind === "editComment")).toBe(false);
+    expect(summaryWrite).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workItemId: "wi-cancel",
+        progressRevision: 7,
+        body: expect.stringContaining(
+          reviewProgressCancelledNote({ kind: "user", login: "alice" }),
+        ),
+      }),
+    );
+    const body = vi.mocked(summaryWrite).mock.calls[0]?.[0]?.body ?? "";
     expect(body).not.toContain("<strong>Recon</strong>");
-    expect(summaryWrite).not.toHaveBeenCalled();
     expect(closeReviewVerdictsForWorkItems).toHaveBeenCalledWith(
       pool,
       expect.objectContaining({
@@ -469,7 +475,7 @@ describe("executeAckJob", () => {
     );
   });
 
-  it("falls back to upsert when cancelProgress finds a foreign stub", async () => {
+  it("uses locked summary conclude for both foreign stubs and merged cancellations", async () => {
     const foreign = renderReviewProgressComment({
       mode: "review",
       headSha: "sha",
@@ -492,6 +498,7 @@ describe("executeAckJob", () => {
     expect(summaryWrite).toHaveBeenCalledWith(
       expect.objectContaining({
         workItemId: "wi-cancel",
+        progressRevision: 7,
         body: expect.stringContaining(
           reviewProgressCancelledNote({ kind: "user", login: "alice" }),
         ),
@@ -517,11 +524,14 @@ describe("executeAckJob", () => {
       },
     });
 
-    const edit = surfaceBundle.controls.events.find((event) => event.kind === "editComment");
-    expect(edit).toMatchObject({ kind: "editComment", commentId: 101 });
-    const body = edit?.kind === "editComment" ? edit.body : "";
-    expect(body).toContain(reviewProgressCancelledNote({ kind: "merged" }));
-    expect(summaryWrite).not.toHaveBeenCalled();
+    expect(surfaceBundle.controls.events.some((event) => event.kind === "editComment")).toBe(false);
+    expect(summaryWrite).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workItemId: "wi-cancel",
+        progressRevision: 7,
+        body: expect.stringContaining(reviewProgressCancelledNote({ kind: "merged" })),
+      }),
+    );
     expect(closeReviewVerdictsForWorkItems).toHaveBeenCalledWith(
       pool,
       expect.objectContaining({
@@ -607,8 +617,9 @@ describe("executeAckJob", () => {
       }),
     ).resolves.toBeUndefined();
 
-    const edit = surfaceBundle.controls.events.find((event) => event.kind === "editComment");
-    expect(edit).toMatchObject({ kind: "editComment", commentId: 99 });
+    expect(summaryWrite).toHaveBeenCalledWith(
+      expect.objectContaining({ workItemId: "wi-cancel", progressRevision: 7 }),
+    );
     expect(logWarn).toHaveBeenCalledWith(
       "ack_cancel_progress_failed",
       expect.objectContaining({
@@ -627,7 +638,7 @@ describe("executeAckJob", () => {
       progressWorkItemId: "wi-cancel",
     });
     surfaceBundle.controls.setProgressComment(REVIEW_SUMMARY_SENTINEL, stub, 99);
-    vi.spyOn(surfaceBundle.surface, "editComment").mockRejectedValueOnce(new Error("edit 403"));
+    vi.mocked(summaryWrite).mockRejectedValueOnce(new Error("edit 403"));
 
     await expect(
       executeAckJob(cfg, pool, {
@@ -681,23 +692,30 @@ describe("executeAckJob", () => {
       },
     });
 
-    const edit = surfaceBundle.controls.events.find((event) => event.kind === "editComment");
-    expect(edit).toMatchObject({ kind: "editComment", commentId: 99 });
-    const editBody = edit?.kind === "editComment" ? edit.body : "";
-    expect(editBody).toContain(reviewProgressCancelledNote({ kind: "user", login: "alice" }));
+    expect(summaryWrite).toHaveBeenCalledTimes(2);
+    expect(summaryWrite).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        workItemId: "wi-old",
+        progressRevision: 7,
+        body: expect.stringContaining(
+          reviewProgressCancelledNote({ kind: "user", login: "alice" }),
+        ),
+      }),
+    );
     expect(closeReviewVerdictsForWorkItems).toHaveBeenCalledWith(
       pool,
       expect.objectContaining({ workItemIds: ["wi-old"] }),
     );
-    expect(summaryWrite).toHaveBeenCalledTimes(1);
-    expect(summaryWrite).toHaveBeenCalledWith(
+    expect(summaryWrite).toHaveBeenNthCalledWith(
+      2,
       expect.objectContaining({
         workItemId: "wi-new",
         body: expect.stringContaining(REVIEW_PROGRESS_QUEUED_NOTE),
       }),
     );
     const cancelOrder = vi.mocked(closeReviewVerdictsForWorkItems).mock.invocationCallOrder[0]!;
-    const progressOrder = vi.mocked(summaryWrite).mock.invocationCallOrder[0]!;
+    const progressOrder = vi.mocked(summaryWrite).mock.invocationCallOrder[1]!;
     expect(cancelOrder).toBeLessThan(progressOrder);
   });
 
@@ -710,7 +728,7 @@ describe("executeAckJob", () => {
       progressWorkItemId: "wi-old",
     });
     surfaceBundle.controls.setProgressComment(REVIEW_SUMMARY_SENTINEL, stub, 99);
-    vi.spyOn(surfaceBundle.surface, "editComment").mockRejectedValueOnce(new Error("edit 403"));
+    vi.mocked(summaryWrite).mockRejectedValueOnce(new Error("edit 403"));
     vi.mocked(getWorkItemCore).mockResolvedValueOnce({
       id: "wi-new",
       status: "queued",
@@ -737,8 +755,9 @@ describe("executeAckJob", () => {
       pool,
       expect.objectContaining({ workItemIds: ["wi-old"] }),
     );
-    expect(summaryWrite).toHaveBeenCalledTimes(1);
-    expect(summaryWrite).toHaveBeenCalledWith(
+    expect(summaryWrite).toHaveBeenCalledTimes(2);
+    expect(summaryWrite).toHaveBeenNthCalledWith(
+      2,
       expect.objectContaining({
         workItemId: "wi-new",
         body: expect.stringContaining(REVIEW_PROGRESS_QUEUED_NOTE),
@@ -779,8 +798,9 @@ describe("executeAckJob", () => {
       "ack_cancel_progress_failed",
       expect.objectContaining({ workItemId: "wi-old", message: "cancel boom" }),
     );
-    expect(summaryWrite).toHaveBeenCalledTimes(1);
-    expect(summaryWrite).toHaveBeenCalledWith(
+    expect(summaryWrite).toHaveBeenCalledTimes(2);
+    expect(summaryWrite).toHaveBeenNthCalledWith(
+      2,
       expect.objectContaining({
         workItemId: "wi-new",
         body: expect.stringContaining(REVIEW_PROGRESS_QUEUED_NOTE),
@@ -789,10 +809,9 @@ describe("executeAckJob", () => {
     expect(surfaceBundle.controls.replies.map((reply) => reply.body)).toContain("restarted");
   });
 
-  it("still publishes the queued stub and reply when the cancel progress lookup throws", async () => {
-    vi.spyOn(surfaceBundle.surface, "findProgressComment").mockRejectedValueOnce(
-      new Error("lookup boom"),
-    );
+  it("still publishes the queued stub and reply when the cancel verdict closure throws", async () => {
+    vi.mocked(summaryWrite).mockRejectedValueOnce(new Error("cancel write boom"));
+    vi.mocked(closeReviewVerdictsForWorkItems).mockRejectedValueOnce(new Error("lookup boom"));
     vi.mocked(getWorkItemCore).mockResolvedValueOnce({
       id: "wi-new",
       status: "queued",
@@ -812,12 +831,16 @@ describe("executeAckJob", () => {
     });
 
     expect(logWarn).toHaveBeenCalledWith(
+      "ack_cancel_comment_failed",
+      expect.objectContaining({ workItemId: "wi-old", message: "cancel write boom" }),
+    );
+    expect(logWarn).toHaveBeenCalledWith(
       "ack_cancel_progress_failed",
       expect.objectContaining({ workItemId: "wi-old", message: "lookup boom" }),
     );
-    expect(closeReviewVerdictsForWorkItems).not.toHaveBeenCalled();
-    expect(summaryWrite).toHaveBeenCalledTimes(1);
-    expect(summaryWrite).toHaveBeenCalledWith(
+    expect(summaryWrite).toHaveBeenCalledTimes(2);
+    expect(summaryWrite).toHaveBeenNthCalledWith(
+      2,
       expect.objectContaining({
         workItemId: "wi-new",
         body: expect.stringContaining(REVIEW_PROGRESS_QUEUED_NOTE),

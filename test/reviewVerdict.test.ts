@@ -57,7 +57,7 @@ vi.mock("../src/agentWork/publishRecordRepository.ts", async (importOriginal) =>
     recordReviewCheckRun: vi.fn(async () => undefined),
     releaseUnstartedReviewCheckRunReservation: vi.fn(async () => true),
     reserveReviewCheckRun: vi.fn(async () => true),
-    withOwnVerdictClose: vi.fn(async (client, _params, apply) => apply(client)),
+    withOwnVerdictClose: vi.fn(async (_pool, _params, apply) => apply()),
     claimOwnVerdict: vi.fn(async (_client, params) => {
       const existing = records.get(params.workItemId);
       if (existing) return existing;

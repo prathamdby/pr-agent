@@ -1,5 +1,11 @@
 import type { Pool, PoolClient } from "pg";
-import { inTransaction } from "../db/postgres.ts";
+import {
+  parsePgNonNegBigint,
+  parsePgOptionalPositiveBigint,
+  parsePgPositiveBigint,
+} from "../db/decode.ts";
+import { lockLeaseForShare } from "../db/leaseFence.ts";
+import { withTransaction } from "../db/postgres.ts";
 import { AppError } from "../errors/appError.ts";
 import type {
   FindingLedgerV2,
@@ -571,12 +577,12 @@ function toIsoString(value: Date | string): string {
 }
 
 function rowToExtendedRecord(row: FindingLedgerRow): ExtendedLedgerFindingRecord {
-  const commentId = row.comment_id == null ? undefined : Number(row.comment_id);
+  const commentId = parsePgOptionalPositiveBigint(row.comment_id, "comment_id") ?? undefined;
   return {
     id: row.finding_id,
     scope: {
-      installationId: Number(row.installation_id),
-      repoId: Number(row.repo_id),
+      installationId: parsePgPositiveBigint(row.installation_id, "installation_id"),
+      repoId: parsePgPositiveBigint(row.repo_id, "repo_id"),
       owner: row.owner,
       repo: row.repo,
       prNumber: row.pr_number,
@@ -593,7 +599,7 @@ function rowToExtendedRecord(row: FindingLedgerRow): ExtendedLedgerFindingRecord
     source: row.source,
     ...(row.thread_node_id != null ? { threadId: row.thread_node_id } : {}),
     ...(commentId != null ? { commentId } : {}),
-    botUserId: Number(row.bot_user_id),
+    botUserId: parsePgNonNegBigint(row.bot_user_id, "bot_user_id"),
     updatedAt: toIsoString(row.updated_at),
   };
 }
@@ -606,7 +612,7 @@ async function runAtomic<T>(
   poolOrClient: Pool | PoolClient,
   fn: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
-  if (isPool(poolOrClient)) return inTransaction(poolOrClient, fn);
+  if (isPool(poolOrClient)) return withTransaction(poolOrClient, fn);
   return fn(poolOrClient);
 }
 
@@ -639,52 +645,110 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
     scope: TenantScope,
     findings: readonly LedgerFindingRecord[],
     fence: LeaseFenceToken,
+    options?: { readonly leaseWorkType?: "review" | "verification" | "description" },
   ): Promise<void> {
-    await this.upsertExtendedFindings(scope, findings, fence);
+    await this.upsertExtendedFindings(scope, findings, fence, options);
   }
 
   async upsertExtendedFindings(
     scope: TenantScope,
     findings: readonly ExtendedLedgerFindingRecord[],
     fence: LeaseFenceToken,
+    options?: { readonly leaseWorkType?: "review" | "verification" | "description" },
   ): Promise<void> {
     validateScope(scope);
     validateFence(fence);
     if (findings.length === 0) return;
 
-    for (const finding of findings) {
+    const batchPayload = findings.map((finding) => {
       assertSameScope(scope, finding.scope, finding.id);
       const line = normalizeFindingLine(finding.line);
-      normalizeEndLine(line, finding.endLine);
-    }
+      const endLine = normalizeEndLine(line, finding.endLine);
+      return {
+        finding_id: finding.id,
+        fingerprint: finding.fingerprint,
+        status: finding.status,
+        severity: finding.severity,
+        file: finding.path,
+        line,
+        end_line: endLine,
+        title: finding.title,
+        source: finding.source ?? null,
+        comment_id: finding.commentId ?? null,
+        thread_node_id: finding.threadId ?? null,
+        bot_user_id: finding.botUserId ?? 0,
+        head_sha: finding.headSha,
+      };
+    });
+    const dedupedCount = new Set(batchPayload.map((item) => item.finding_id)).size;
 
     await runAtomic(this.db, async (client) => {
-      for (const finding of findings) {
-        const line = normalizeFindingLine(finding.line);
-        const endLine = normalizeEndLine(line, finding.endLine);
-        const result = await client.query<{ finding_id: string }>(
-          `INSERT INTO finding_ledger_v2 (
+      await lockLeaseForShare(client, fence);
+      const result = await client.query<{ finding_id: string }>(
+        `WITH incoming AS (
+           SELECT DISTINCT ON (r.finding_id)
+                  r.finding_id,
+                  r.fingerprint,
+                  r.status,
+                  r.severity,
+                  r.file,
+                  r.line,
+                  r.end_line,
+                  r.title,
+                  r.source,
+                  r.comment_id,
+                  r.thread_node_id,
+                  r.bot_user_id,
+                  r.head_sha
+             FROM jsonb_to_recordset($8::jsonb) WITH ORDINALITY AS r(
+               finding_id text,
+               fingerprint text,
+               status text,
+               severity text,
+               file text,
+               line integer,
+               end_line integer,
+               title text,
+               source text,
+               comment_id bigint,
+               thread_node_id text,
+               bot_user_id bigint,
+               head_sha text,
+               ord bigint
+             )
+            ORDER BY r.finding_id, r.ord DESC
+         ),
+         upserted AS (
+           INSERT INTO finding_ledger_v2 (
              installation_id, repo_id, owner, repo, pr_number, finding_id, fingerprint,
              status, severity, file, line, end_line, title, source, comment_id,
-             thread_node_id, bot_user_id, head_sha, work_item_id, lease_epoch, updated_at
+             thread_node_id, bot_user_id, head_sha, work_item_id, lease_epoch,
+             lease_work_type, updated_at
            )
-           VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             $8, $9, $10, $11, $12, $13, $14, $15,
-             $16, $17, $18, $19, $20, now()
-           )
+           SELECT $1, $2, $3, $4, $5,
+                  i.finding_id, i.fingerprint, i.status, i.severity, i.file, i.line, i.end_line,
+                  i.title, COALESCE(i.source, 'thread'), i.comment_id, i.thread_node_id,
+                  i.bot_user_id, i.head_sha, $6, $7, $9, now()
+             FROM incoming AS i
            ON CONFLICT (installation_id, repo_id, pr_number, finding_id)
            DO UPDATE SET
              owner = EXCLUDED.owner,
              repo = EXCLUDED.repo,
              fingerprint = EXCLUDED.fingerprint,
-             status = EXCLUDED.status,
+             status = CASE
+               WHEN finding_ledger_v2.status = 'dismissed' AND EXCLUDED.status = 'open'
+               THEN 'dismissed'
+               ELSE EXCLUDED.status
+             END,
              severity = EXCLUDED.severity,
              file = EXCLUDED.file,
              line = EXCLUDED.line,
              end_line = EXCLUDED.end_line,
              title = EXCLUDED.title,
-             source = COALESCE(EXCLUDED.source, finding_ledger_v2.source),
+             source = COALESCE(
+               (SELECT i.source FROM incoming i WHERE i.finding_id = EXCLUDED.finding_id),
+               finding_ledger_v2.source
+             ),
              comment_id = COALESCE(EXCLUDED.comment_id, finding_ledger_v2.comment_id),
              thread_node_id = COALESCE(EXCLUDED.thread_node_id, finding_ledger_v2.thread_node_id),
              bot_user_id = CASE
@@ -694,41 +758,107 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
              head_sha = EXCLUDED.head_sha,
              work_item_id = EXCLUDED.work_item_id,
              lease_epoch = EXCLUDED.lease_epoch,
+             lease_work_type = COALESCE(EXCLUDED.lease_work_type, finding_ledger_v2.lease_work_type),
              updated_at = now()
-           WHERE finding_ledger_v2.lease_epoch <= EXCLUDED.lease_epoch
-           RETURNING finding_id`,
-          [
-            scope.installationId,
-            scope.repoId,
-            scope.owner,
-            scope.repo,
-            scope.prNumber,
-            finding.id,
-            finding.fingerprint,
-            finding.status,
-            finding.severity,
-            finding.path,
-            line,
-            endLine,
-            finding.title,
-            finding.source ?? "thread",
-            finding.commentId ?? null,
-            finding.threadId ?? null,
-            finding.botUserId ?? 0,
-            finding.headSha,
-            fence.workItemId,
-            fence.leaseEpoch,
-          ],
-        );
-        if ((result.rowCount ?? 0) === 0) {
-          throw new AppError({
-            domain: "agent_work",
-            kind: "pr_actor_lease_lost",
-            message: `Lease epoch ${fence.leaseEpoch} is stale for finding ${finding.id}.`,
-            context: { findingId: finding.id, leaseEpoch: fence.leaseEpoch },
-          });
-        }
+           WHERE finding_ledger_v2.lease_work_type IS DISTINCT FROM EXCLUDED.lease_work_type
+              OR finding_ledger_v2.lease_epoch <= EXCLUDED.lease_epoch
+           RETURNING finding_id
+         )
+         SELECT finding_id FROM upserted`,
+        [
+          scope.installationId,
+          scope.repoId,
+          scope.owner,
+          scope.repo,
+          scope.prNumber,
+          fence.workItemId,
+          fence.leaseEpoch,
+          JSON.stringify(batchPayload),
+          options?.leaseWorkType ?? null,
+        ],
+      );
+      if (result.rows.length < dedupedCount) {
+        throw new AppError({
+          domain: "agent_work",
+          kind: "pr_actor_lease_lost",
+          message: `Lease epoch ${fence.leaseEpoch} is stale for finding ledger upsert.`,
+          context: { leaseEpoch: fence.leaseEpoch, workItemId: fence.workItemId },
+        });
       }
+    });
+  }
+
+  async recordMaintainerDismissal(params: {
+    readonly scope: TenantScope;
+    readonly findingId: string;
+    readonly actorLogin: string;
+    readonly actorUserId: number | null;
+    readonly reason?: string;
+    readonly webhookEventId: string;
+  }): Promise<ExtendedLedgerFindingRecord | null> {
+    validateScope(params.scope);
+    if (params.actorLogin.trim().length === 0) {
+      throw new AppError({
+        domain: "agent_work",
+        kind: "invalid_payload",
+        message: "FindingLedgerV2 dismissal requires a non-empty actorLogin.",
+      });
+    }
+    if (
+      params.actorUserId != null &&
+      (!Number.isSafeInteger(params.actorUserId) || params.actorUserId <= 0)
+    ) {
+      throw new AppError({
+        domain: "agent_work",
+        kind: "invalid_payload",
+        message: "FindingLedgerV2 dismissal actorUserId must be a positive integer when provided.",
+      });
+    }
+
+    return runAtomic(this.db, async (client) => {
+      const updated = await client.query<FindingLedgerRow>(
+        `WITH locked AS (
+           SELECT installation_id, repo_id, pr_number, finding_id, head_sha, lease_epoch
+             FROM finding_ledger_v2
+            WHERE installation_id = $1 AND repo_id = $2 AND pr_number = $3 AND finding_id = $4
+            FOR UPDATE
+         ),
+         receipt AS (
+           INSERT INTO finding_ledger_receipts (
+             installation_id, repo_id, pr_number, finding_id, kind, receipt_sha,
+             actor_user_id, actor_login, reason, work_item_id, lease_epoch
+           )
+           SELECT l.installation_id, l.repo_id, l.pr_number, l.finding_id, 'dismissed',
+                  l.head_sha, $5, $6, $7, $8, l.lease_epoch
+             FROM locked l
+           ON CONFLICT (installation_id, repo_id, pr_number, finding_id, kind, receipt_sha)
+           DO NOTHING
+         )
+         UPDATE finding_ledger_v2 AS f
+            SET status = 'dismissed',
+                updated_at = now()
+           FROM locked AS l
+          WHERE f.installation_id = l.installation_id
+            AND f.repo_id = l.repo_id
+            AND f.pr_number = l.pr_number
+            AND f.finding_id = l.finding_id
+         RETURNING f.installation_id, f.repo_id, f.owner, f.repo, f.pr_number, f.finding_id,
+                   f.fingerprint, f.status, f.severity, f.file, f.line, f.end_line, f.title,
+                   f.source, f.comment_id, f.thread_node_id, f.bot_user_id, f.head_sha,
+                   f.work_item_id, f.lease_epoch, f.updated_at`,
+        [
+          params.scope.installationId,
+          params.scope.repoId,
+          params.scope.prNumber,
+          params.findingId,
+          params.actorUserId,
+          params.actorLogin,
+          params.reason ?? null,
+          params.webhookEventId,
+        ],
+      );
+      const row = updated.rows[0];
+      return row == null ? null : rowToExtendedRecord(row);
     });
   }
 
@@ -780,8 +910,12 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
     }
 
     return runAtomic(this.db, async (client) => {
-      const locked = await client.query<{ lease_epoch: string | number }>(
-        `SELECT lease_epoch
+      await lockLeaseForShare(client, params.fence);
+      const locked = await client.query<{
+        lease_epoch: string | number;
+        lease_work_type: string | null;
+      }>(
+        `SELECT lease_epoch, lease_work_type
            FROM finding_ledger_v2
           WHERE installation_id = $1 AND repo_id = $2 AND pr_number = $3 AND finding_id = $4
           FOR UPDATE`,
@@ -789,8 +923,8 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
       );
       const existing = locked.rows[0];
       if (existing == null) return null;
-      const storedEpoch = Number(existing.lease_epoch);
-      if (params.fence.leaseEpoch < storedEpoch) {
+      const storedEpoch = parsePgNonNegBigint(existing.lease_epoch, "lease_epoch");
+      if (existing.lease_work_type == null && params.fence.leaseEpoch < storedEpoch) {
         throw new AppError({
           domain: "agent_work",
           kind: "pr_actor_lease_lost",
@@ -807,7 +941,9 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
            installation_id, repo_id, pr_number, finding_id, kind, receipt_sha,
            actor_user_id, actor_login, reason, work_item_id, lease_epoch
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (installation_id, repo_id, pr_number, finding_id, kind, receipt_sha)
+         DO NOTHING`,
         [
           params.scope.installationId,
           params.scope.repoId,
@@ -874,19 +1010,19 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
     return rows.map((row) => ({
       findingId: row.finding_id,
       scope: {
-        installationId: Number(row.installation_id),
-        repoId: Number(row.repo_id),
+        installationId: parsePgPositiveBigint(row.installation_id, "installation_id"),
+        repoId: parsePgPositiveBigint(row.repo_id, "repo_id"),
         owner: row.owner,
         repo: row.repo,
         prNumber: row.pr_number,
       },
       kind: row.kind,
       receiptSha: row.receipt_sha,
-      actorUserId: row.actor_user_id == null ? null : Number(row.actor_user_id),
+      actorUserId: parsePgOptionalPositiveBigint(row.actor_user_id, "actor_user_id"),
       actorLogin: row.actor_login,
       ...(row.reason != null ? { reason: row.reason } : {}),
       workItemId: row.work_item_id,
-      leaseEpoch: Number(row.lease_epoch),
+      leaseEpoch: parsePgNonNegBigint(row.lease_epoch, "lease_epoch"),
       createdAt: toIsoString(row.created_at),
     }));
   }
@@ -906,57 +1042,89 @@ export class PostgresFindingLedgerV2 implements FindingLedgerV2Store {
         skippedExistingCount: 0,
       };
     }
-    let importedCount = 0;
     let rejectedCount = 0;
-    let skippedExistingCount = 0;
-    await runAtomic(this.db, async (client) => {
-      for (const candidate of params.candidates) {
-        if (!isVerifiedLegacyBotFindingAuthor(candidate, params.botUserId)) {
-          rejectedCount += 1;
-          continue;
-        }
-        const line = normalizeFindingLine(candidate.line);
-        const endLine = normalizeEndLine(line, candidate.endLine);
-        const inserted = await client.query<{ finding_id: string }>(
-          `INSERT INTO finding_ledger_v2 (
-             installation_id, repo_id, owner, repo, pr_number, finding_id, fingerprint,
-             status, severity, file, line, end_line, title, source, comment_id,
-             thread_node_id, bot_user_id, head_sha, work_item_id, lease_epoch
-           )
-           VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             $8, $9, $10, $11, $12, $13, $14, $15,
-             $16, $17, $18, $19, $20
-           )
-           ON CONFLICT (installation_id, repo_id, pr_number, finding_id) DO NOTHING
-           RETURNING finding_id`,
-          [
-            params.scope.installationId,
-            params.scope.repoId,
-            params.scope.owner,
-            params.scope.repo,
-            params.scope.prNumber,
-            candidate.findingId,
-            candidate.fingerprint,
-            candidate.status ?? "open",
-            candidate.severity,
-            candidate.file,
-            line,
-            endLine,
-            candidate.title,
-            candidate.source,
-            candidate.commentId ?? null,
-            candidate.threadNodeId ?? null,
-            params.botUserId,
-            candidate.headSha,
-            params.fence.workItemId,
-            params.fence.leaseEpoch,
-          ],
-        );
-        if ((inserted.rowCount ?? 0) > 0) importedCount += 1;
-        else skippedExistingCount += 1;
+    const validCandidates: Array<{
+      readonly finding_id: string;
+      readonly fingerprint: string;
+      readonly status: LedgerFindingStatus;
+      readonly severity: LedgerFindingRecord["severity"];
+      readonly file: string;
+      readonly line: number;
+      readonly end_line: number;
+      readonly title: string;
+      readonly source: FindingLedgerSource;
+      readonly comment_id: number | null;
+      readonly thread_node_id: string | null;
+      readonly head_sha: string;
+    }> = [];
+    for (const candidate of params.candidates) {
+      if (!isVerifiedLegacyBotFindingAuthor(candidate, params.botUserId)) {
+        rejectedCount += 1;
+        continue;
       }
+      const line = normalizeFindingLine(candidate.line);
+      const endLine = normalizeEndLine(line, candidate.endLine);
+      validCandidates.push({
+        finding_id: candidate.findingId,
+        fingerprint: candidate.fingerprint,
+        status: candidate.status ?? "open",
+        severity: candidate.severity,
+        file: candidate.file,
+        line,
+        end_line: endLine,
+        title: candidate.title,
+        source: candidate.source,
+        comment_id: candidate.commentId ?? null,
+        thread_node_id: candidate.threadNodeId ?? null,
+        head_sha: candidate.headSha,
+      });
+    }
+    if (validCandidates.length === 0) {
+      return { importedCount: 0, rejectedCount, skippedExistingCount: 0 };
+    }
+    let importedCount = 0;
+    await runAtomic(this.db, async (client) => {
+      await lockLeaseForShare(client, params.fence);
+      const inserted = await client.query<{ finding_id: string }>(
+        `INSERT INTO finding_ledger_v2 (
+           installation_id, repo_id, owner, repo, pr_number, finding_id, fingerprint,
+           status, severity, file, line, end_line, title, source, comment_id,
+           thread_node_id, bot_user_id, head_sha, work_item_id, lease_epoch
+         )
+         SELECT $1, $2, $3, $4, $5,
+                r.finding_id, r.fingerprint, r.status, r.severity, r.file, r.line, r.end_line,
+                r.title, r.source, r.comment_id, r.thread_node_id, $6, r.head_sha, $7, $8
+           FROM jsonb_to_recordset($9::jsonb) AS r(
+             finding_id text,
+             fingerprint text,
+             status text,
+             severity text,
+             file text,
+             line integer,
+             end_line integer,
+             title text,
+             source text,
+             comment_id bigint,
+             thread_node_id text,
+             head_sha text
+           )
+         ON CONFLICT (installation_id, repo_id, pr_number, finding_id) DO NOTHING
+         RETURNING finding_id`,
+        [
+          params.scope.installationId,
+          params.scope.repoId,
+          params.scope.owner,
+          params.scope.repo,
+          params.scope.prNumber,
+          params.botUserId,
+          params.fence.workItemId,
+          params.fence.leaseEpoch,
+          JSON.stringify(validCandidates),
+        ],
+      );
+      importedCount = inserted.rows.length;
     });
+    const skippedExistingCount = Math.max(0, validCandidates.length - importedCount);
     return { importedCount, rejectedCount, skippedExistingCount };
   }
 }

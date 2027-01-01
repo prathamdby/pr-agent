@@ -113,6 +113,8 @@ export type LocalPrWorkspace = {
 };
 
 export type PrepareLocalPrWorkspaceParams = {
+  readonly installationId?: number;
+  readonly repoId?: number;
   readonly owner: string;
   readonly repo: string;
   readonly prNumber: number;
@@ -139,6 +141,8 @@ export type PrRepositoryView = {
 };
 
 export type PreparePrRepositoryViewParams = PrResource & {
+  readonly installationId?: number;
+  readonly repoId?: number;
   readonly headSha: string;
   readonly gitCredentialAuth: () => Promise<{
     readonly token: string;
@@ -1033,6 +1037,8 @@ const viewCache = new Map<string, ViewCacheEntry>();
 function viewCacheKey(
   p: Pick<
     PreparePrRepositoryViewParams,
+    | "installationId"
+    | "repoId"
     | "owner"
     | "repo"
     | "prNumber"
@@ -1044,7 +1050,8 @@ function viewCacheKey(
 ): string {
   const policyKey =
     p.includePolicySnapshot === false ? "policy:skipped" : (p.baseSha ?? "base:missing");
-  return `${p.owner}/${p.repo}#${p.prNumber}:${p.headSha}:${selectLocalPrWorkspaceCheckoutMode(p.repositorySizeKb)}:${policyKey}`;
+  const tenantPrefix = `${p.installationId ?? "inst:none"}:${p.repoId ?? "repo:none"}`;
+  return `${tenantPrefix}:${p.owner}/${p.repo}#${p.prNumber}:${p.headSha}:${selectLocalPrWorkspaceCheckoutMode(p.repositorySizeKb)}:${policyKey}`;
 }
 
 export async function withPrRepositoryView<T>(

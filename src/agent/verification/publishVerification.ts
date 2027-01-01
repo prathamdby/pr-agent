@@ -24,6 +24,7 @@ import {
 import { createPublishContext } from "../../agentWork/publishOnce.ts";
 import * as v from "valibot";
 import type { Pool } from "pg";
+import { withTransaction } from "../../db/postgres.ts";
 import type { PrSurface } from "../../github/prSurface.ts";
 import { findCommentIdByMarker } from "../../github/prSurface.ts";
 import { isKnownNoAcceptanceMutationError } from "../../github/githubErrors.ts";
@@ -1471,9 +1472,7 @@ function assertPositiveInstallationId(params: PublishVerificationFailureParams) 
 
 async function writeVerificationSignal(params: PublishVerificationFailureParams, active: boolean) {
   assertPositiveInstallationId(params);
-  const client = await params.pool.connect();
-  try {
-    await client.query("BEGIN");
+  await withTransaction(params.pool, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       `verification-failure:${params.resourceKey}`,
     ]);
@@ -1516,25 +1515,28 @@ async function writeVerificationSignal(params: PublishVerificationFailureParams,
       },
       { kind: "intake", client },
     );
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 export async function publishVerificationFailure(
   params: PublishVerificationFailureParams,
 ): Promise<VerificationFailureSignal> {
+  let commentId = 0;
+  try {
+    const comments = await botOwnedComments(params.prSurface);
+    commentId = findHeadReviewComment(comments, params.headSha)?.id ?? 0;
+  } catch (error) {
+    logWarn("verification_failure_comment_lookup_failed", {
+      workItemId: params.workItemId,
+      resourceKey: params.resourceKey,
+      message: errorMessage(error),
+    });
+  }
   await writeVerificationSignal(params, true);
 
-  const comments = await botOwnedComments(params.prSurface);
-  const headReview = findHeadReviewComment(comments, params.headSha);
   const signal: VerificationFailureSignal = {
     headSha: params.headSha,
-    commentId: headReview?.id ?? 0,
+    commentId,
     surface: "ci_cell",
   };
   const ledger = await loadVerificationThreadLedger(params.pool, {

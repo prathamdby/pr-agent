@@ -2603,11 +2603,14 @@ describe("FindingLedgerV2", () => {
     const client = {
       query: vi.fn(async (sql: string, params: readonly unknown[] = []) => {
         queries.push({ sql, params });
+        if (sql.includes("FROM pr_actor_leases") && sql.includes("FOR SHARE")) {
+          return { rowCount: 1, rows: [{ ok: 1 }] };
+        }
         if (sql.includes("INSERT INTO finding_ledger_v2")) {
           return { rowCount: 1, rows: [{ finding_id: "f_0000000000000000000000000A" }] };
         }
         if (sql.includes("SELECT lease_epoch")) {
-          return { rowCount: 1, rows: [{ lease_epoch: "1" }] };
+          return { rowCount: 1, rows: [{ lease_epoch: "1", lease_work_type: null }] };
         }
         if (sql.includes("UPDATE finding_ledger_v2")) {
           return {
@@ -2659,9 +2662,11 @@ describe("FindingLedgerV2", () => {
     expect(updated?.commentId).toBe(9001);
     expect(queries.some((q) => q.sql.includes("INSERT INTO finding_ledger_receipts"))).toBe(true);
     expect(
-      queries.some((q) =>
-        q.sql.includes("WHERE finding_ledger_v2.lease_epoch <= EXCLUDED.lease_epoch"),
-      ),
+      queries.some((q) => q.sql.includes("FROM pr_actor_leases") && q.sql.includes("FOR SHARE")),
+    ).toBe(true);
+    expect(queries.some((q) => q.sql.includes("jsonb_to_recordset"))).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes("finding_ledger_v2.lease_epoch <= EXCLUDED.lease_epoch")),
     ).toBe(true);
 
     const staleClient = {

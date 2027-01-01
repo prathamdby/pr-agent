@@ -133,8 +133,8 @@ function createVerificationIntakeHarness(priorRecentCount: number) {
         const id = String(params[0]);
         const type = String(params[2]);
         const source = String(params[3]);
-        const resourceKey = String(params[10]);
-        const payloadRaw = typeof params[12] === "string" ? params[12] : "{}";
+        const resourceKey = String(params[11]);
+        const payloadRaw = typeof params[13] === "string" ? params[13] : "{}";
         const payload = JSON.parse(payloadRaw) as {
           triggerKind?: string;
           targetThreadCommentIds?: number[];

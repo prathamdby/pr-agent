@@ -500,7 +500,24 @@ export async function resolveInstallationPolicy(params: {
     });
     observation = preflight.observation;
     installation = preflight.installation;
-    await saveGithubCapabilityObservation(params.pool, { ...params.scope, observation });
+    const saved = await saveGithubCapabilityObservation(params.pool, {
+      ...params.scope,
+      observation,
+    });
+    if (!saved) {
+      const winner = await loadGithubCapabilityObservation(params.pool, params.scope);
+      if (winner != null) {
+        const unknown = unknownInstallationCapabilities(
+          { appId: params.cfg.github.appId, ...params.scope },
+          String(winner.generation),
+        );
+        observation = {
+          ...unknown,
+          availability: { ...unknown.availability, ...winner.capabilities },
+          ...(winner.permissions != null ? { permissions: winner.permissions } : {}),
+        };
+      }
+    }
   }
   const policy = createReviewCapabilityPolicy(observation, async (operation) => {
     await recordGithubCapabilityDenial(params.pool, {

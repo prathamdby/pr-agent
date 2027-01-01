@@ -107,9 +107,12 @@ export async function upsertVerdictProjection(
           `INSERT INTO verdict_projections (
              work_item_id, projection_kind, resource_key, review_lens, head_sha,
              verdict_status, payload_hash, payload, lease_epoch, publication_attempts,
-             last_error, projected_at, updated_at
+             last_error, projected_at, installation_id, repo_id, updated_at
            )
-           SELECT $1, $2, $3, $4, $5, 'pending', $6, $7::jsonb, $8, 0, NULL, NULL, now()
+           SELECT $1, $2, $3, $4, $5, 'pending', $6, $7::jsonb, $8, 0, NULL, NULL,
+                  awi.installation_id, awi.repo_id, now()
+             FROM (SELECT 1) AS _seed
+             LEFT JOIN agent_work_items AS awi ON awi.id = $1
             WHERE EXISTS (
               SELECT 1
                 FROM pr_actor_leases l
@@ -135,6 +138,8 @@ export async function upsertVerdictProjection(
                  payload_hash = EXCLUDED.payload_hash,
                  payload = EXCLUDED.payload,
                  lease_epoch = EXCLUDED.lease_epoch,
+                 installation_id = COALESCE(EXCLUDED.installation_id, verdict_projections.installation_id),
+                 repo_id = COALESCE(EXCLUDED.repo_id, verdict_projections.repo_id),
                  last_error = CASE
                    WHEN verdict_projections.payload_hash = EXCLUDED.payload_hash
                     AND verdict_projections.verdict_status = 'projected'
@@ -177,9 +182,12 @@ export async function upsertVerdictProjection(
         `INSERT INTO verdict_projections (
            work_item_id, projection_kind, resource_key, review_lens, head_sha,
            verdict_status, payload_hash, payload, lease_epoch, publication_attempts,
-           last_error, projected_at, updated_at
+           last_error, projected_at, installation_id, repo_id, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7::jsonb, NULL, 0, NULL, NULL, now())
+         SELECT $1, $2, $3, $4, $5, 'pending', $6, $7::jsonb, NULL, 0, NULL, NULL,
+                awi.installation_id, awi.repo_id, now()
+           FROM (SELECT 1) AS _seed
+           LEFT JOIN agent_work_items AS awi ON awi.id = $1
          ON CONFLICT (work_item_id, projection_kind) DO UPDATE
            SET resource_key = EXCLUDED.resource_key,
                review_lens = EXCLUDED.review_lens,
@@ -197,7 +205,9 @@ export async function upsertVerdictProjection(
                END,
                payload_hash = EXCLUDED.payload_hash,
                payload = EXCLUDED.payload,
-               lease_epoch = NULL,
+               lease_epoch = verdict_projections.lease_epoch,
+               installation_id = COALESCE(EXCLUDED.installation_id, verdict_projections.installation_id),
+               repo_id = COALESCE(EXCLUDED.repo_id, verdict_projections.repo_id),
                last_error = CASE
                  WHEN verdict_projections.payload_hash = EXCLUDED.payload_hash
                   AND verdict_projections.verdict_status = 'projected'
@@ -211,6 +221,7 @@ export async function upsertVerdictProjection(
                  ELSE NULL
                END,
                updated_at = now()
+         WHERE verdict_projections.lease_epoch IS NULL
          RETURNING ${SELECT_COLUMNS}`,
         [
           params.workItemId,
@@ -384,6 +395,7 @@ export async function markVerdictProjectionSuperseded(
   params: {
     readonly workItemId: string;
     readonly projectionKind: VerdictProjectionKind;
+    readonly payloadHash?: string;
     readonly fence: WriteFence;
   },
 ): Promise<boolean> {
@@ -397,6 +409,7 @@ export async function markVerdictProjectionSuperseded(
             WHERE work_item_id = $1
               AND projection_kind = $2
               AND verdict_status = 'pending'
+              AND ($4::text IS NULL OR payload_hash = $4)
               AND (lease_epoch IS NULL OR lease_epoch <= $3)
               AND EXISTS (
                 SELECT 1
@@ -405,7 +418,7 @@ export async function markVerdictProjectionSuperseded(
                    AND l.lease_epoch = $3
                    AND l.expires_at > now()
               )`,
-        [params.workItemId, params.projectionKind, leaseEpoch],
+        [params.workItemId, params.projectionKind, leaseEpoch, params.payloadHash ?? null],
       );
       return (res.rowCount ?? 0) > 0;
     }
@@ -415,8 +428,9 @@ export async function markVerdictProjectionSuperseded(
                 updated_at = now()
           WHERE work_item_id = $1
             AND projection_kind = $2
-            AND verdict_status = 'pending'`,
-      [params.workItemId, params.projectionKind],
+            AND verdict_status = 'pending'
+            AND ($3::text IS NULL OR payload_hash = $3)`,
+      [params.workItemId, params.projectionKind, params.payloadHash ?? null],
     );
     return (res.rowCount ?? 0) > 0;
   });
@@ -427,6 +441,7 @@ export async function markVerdictProjectionFailed(
   params: {
     readonly workItemId: string;
     readonly projectionKind: VerdictProjectionKind;
+    readonly payloadHash?: string;
     readonly error: string;
     readonly fence: WriteFence;
   },
@@ -443,6 +458,7 @@ export async function markVerdictProjectionFailed(
             WHERE work_item_id = $1
               AND projection_kind = $2
               AND verdict_status = 'pending'
+              AND ($5::text IS NULL OR payload_hash = $5)
               AND (lease_epoch IS NULL OR lease_epoch <= $4)
               AND EXISTS (
                 SELECT 1
@@ -451,7 +467,13 @@ export async function markVerdictProjectionFailed(
                    AND l.lease_epoch = $4
                    AND l.expires_at > now()
               )`,
-        [params.workItemId, params.projectionKind, sanitizedError, leaseEpoch],
+        [
+          params.workItemId,
+          params.projectionKind,
+          sanitizedError,
+          leaseEpoch,
+          params.payloadHash ?? null,
+        ],
       );
       return (res.rowCount ?? 0) > 0;
     }
@@ -462,8 +484,9 @@ export async function markVerdictProjectionFailed(
                 updated_at = now()
           WHERE work_item_id = $1
             AND projection_kind = $2
-            AND verdict_status = 'pending'`,
-      [params.workItemId, params.projectionKind, sanitizedError],
+            AND verdict_status = 'pending'
+            AND ($4::text IS NULL OR payload_hash = $4)`,
+      [params.workItemId, params.projectionKind, sanitizedError, params.payloadHash ?? null],
     );
     return (res.rowCount ?? 0) > 0;
   });
@@ -551,7 +574,13 @@ export async function listStrandedPendingVerdictProjections(
           w.status IN ('failed', 'cancelled', 'superseded')
           OR (
             w.status = 'completed'
-            AND COALESCE((vp.payload->>'provisional')::boolean, false) = false
+            AND (
+              CASE
+                WHEN jsonb_typeof(vp.payload->'provisional') = 'boolean'
+                THEN (vp.payload->>'provisional')::boolean
+                ELSE false
+              END
+            ) = false
             AND (
               vp.publication_attempts = 0
               OR vp.updated_at < now() - (
